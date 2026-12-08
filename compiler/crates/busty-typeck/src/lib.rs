@@ -1683,6 +1683,47 @@ enum Lookup {
     Missing,
 }
 
+/// One side of a comparison: a place, borrowed rather than read, or a value that
+/// was already checked and goes in a temporary of its own.
+#[derive(Clone, Debug)]
+pub enum ComparisonOperand {
+    Place(TPlace, Ty),
+    Value(TExpr, Ty),
+}
+
+impl ComparisonOperand {
+    fn ty(&self) -> Ty {
+        match self {
+            ComparisonOperand::Place(_, ty) | ComparisonOperand::Value(_, ty) => *ty,
+        }
+    }
+
+    /// The operand as the value of its own type, which is what the `&str` leaf
+    /// takes.
+    fn value(self, wanted: Ty, span: Span) -> TExpr {
+        match self {
+            ComparisonOperand::Place(place, _) => TExpr { ty: wanted, span, kind: TExprKind::Read { place } },
+            ComparisonOperand::Value(expr, _) => expr,
+        }
+    }
+
+    /// The operand as the reference the impl's method takes.
+    fn reference(self, borrowed: Ty, span: Span) -> TExpr {
+        match self {
+            ComparisonOperand::Place(place, ty) if ty == borrowed => {
+                TExpr { ty: borrowed, span, kind: TExprKind::Read { place } }
+            }
+            ComparisonOperand::Place(place, _) => {
+                TExpr { ty: borrowed, span, kind: TExprKind::Borrow { place, mutable: false } }
+            }
+            ComparisonOperand::Value(expr, ty) if ty == borrowed => expr,
+            ComparisonOperand::Value(expr, _) => {
+                TExpr { ty: borrowed, span, kind: TExprKind::TempRef { value: Box::new(expr), mutable: false } }
+            }
+        }
+    }
+}
+
 impl<'a> Checker<'a> {
     /// A checker for one item's code, with no locals yet: a function's body
     /// declares its parameters next, a constant's initialiser declares none.
@@ -2210,7 +2251,14 @@ impl<'a> Checker<'a> {
             // of a struct moves with it — `[P; N]` is not `Copy`, and rustc's
             // E0382 for a second use of it is the rule `is_copy` already states.
             // A vector owns its buffer, so a whole-value read of one moves it, and
-            // so does the `Option` holding a bindable payload.
+            // so does the `Option` holding a bindable payload. An array of a
+            // struct is moved here whatever the struct's own `Copy` impl says — the
+            // one case below is a bare struct or enum.
+            //
+            // A struct or an enum that implements `Copy` is read rather than
+            // moved: `#[derive(Copy)]` is exactly what makes the second use of a
+            // value legal, and this build honours it here.
+            Ty::Adt(_) | Ty::App(_) if self.res.is_copy(ty) => false,
             Ty::Adt(_) | Ty::App(_) | Ty::Vec { .. } | Ty::String | Ty::Option { elem: ElemTy::Adt(_) } | Ty::Array { elem: ElemTy::Adt(_), .. } => {
                 let decl = &mut self.locals[local as usize];
                 let was = decl.moved;
@@ -3146,6 +3194,189 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Whether a pair of operand types is compared by an impl this build calls,
+    /// rather than by an instruction.
+    fn comparable_by_impl(&self, left: Ty, right: Ty) -> bool {
+        let left = self.representative(left);
+        let right = self.representative(right);
+        match (left, right) {
+            (Ty::Str, Ty::Str) => true,
+            (Ty::Adt(a), Ty::Adt(b)) => a == b,
+            // Both sides behind a reference, which is what an enum's payload has
+            // after a match through `&self`. `T == &T` is rustc's E0308 and is not
+            // this path's business.
+            (Ty::Ref { def: a, .. }, Ty::Ref { def: b, .. }) => a == b,
+            _ => false,
+        }
+    }
+
+    /// A comparison whose answer is a trait impl rather than an instruction:
+    /// rustc's `a == b` on a struct is `PartialEq::eq(&a, &b)`, and `a < b` is
+    /// `PartialOrd::lt(&a, &b)` — the methods a `#[derive]` writes, borrowed
+    /// rather than read so a comparison does not move what it looks at.
+    ///
+    /// `None` when this is not that shape, so the numeric and `bool` operands
+    /// keep their own answers and their own diagnostics.
+    fn comparison_call(
+        &mut self,
+        op: BinOp,
+        left: ComparisonOperand,
+        right: ComparisonOperand,
+        span: Span,
+    ) -> Option<Result<(Ty, TExprKind), ()>> {
+        let left_ty = self.representative(left.ty());
+        let right_ty = self.representative(right.ty());
+        if !self.comparable_by_impl(left_ty, right_ty) {
+            return None;
+        }
+        // A `&str` comparison is one kernel-free byte walk, `memcmp`'s answer
+        // under a length check: rustc's `PartialEq<str>`.
+        if matches!((left_ty, right_ty), (Ty::Str, Ty::Str)) {
+            return match op {
+                BinOp::Eq | BinOp::Ne => {
+                    let equal = TExpr {
+                        ty: Ty::Bool,
+                        span,
+                        kind: TExprKind::Intrinsic {
+                            id: busty_resolve::Intrinsic::StrEq,
+                            receiver: None,
+                            args: vec![left.value(Ty::Str, span), right.value(Ty::Str, span)],
+                        },
+                    };
+                    let kind = match op {
+                        BinOp::Ne => TExprKind::Binary(
+                            BinOp::Eq,
+                            Box::new(equal),
+                            Box::new(TExpr { ty: Ty::Bool, span, kind: TExprKind::Bool(false) }),
+                        ),
+                        _ => equal.kind,
+                    };
+                    Some(Ok((Ty::Bool, kind)))
+                }
+                // An ordering of two `&str`s is not an operator this build
+                // lowers, and answering one would be a program it never checked.
+                _ => {
+                    refusal(self.diags, span, "an ordering comparison (`<`, `<=`, `>`, `>=`) between two `&str`s");
+                    Some(Err(()))
+                }
+            };
+        }
+        let def = match (left_ty, right_ty) {
+            (Ty::Adt(a), Ty::Adt(b)) if a == b => a,
+            (Ty::Adt(a), Ty::Ref { def, .. }) if a == def => a,
+            (Ty::Ref { def, .. }, Ty::Adt(a)) if a == def => a,
+            (Ty::Ref { def: a, .. }, Ty::Ref { def: b, .. }) if a == b => a,
+            _ => return None,
+        };
+        let method = match op {
+            BinOp::Eq | BinOp::Ne => "eq",
+            BinOp::Lt => "lt",
+            BinOp::Le => "le",
+            BinOp::Gt => "gt",
+            BinOp::Ge => "ge",
+            _ => return None,
+        };
+        // The method is the *trait's*, not any method of that name: an inherent
+        // `fn eq` and a crate's own `trait Mine { fn eq }` are different functions,
+        // and rustc's `a == b` calls `PartialEq::eq` or nothing.
+        let trait_name = match matches!(op, BinOp::Eq | BinOp::Ne) {
+            true => "PartialEq",
+            false => "PartialOrd",
+        };
+        let found = self
+            .res
+            .builtin_trait_def(trait_name)
+            .and_then(|trait_def| self.res.impl_method(Ty::Adt(def), trait_def, method))
+            .and_then(|(callee, inst)| self.res.method_by_def(callee).map(|row| (row.clone(), inst)));
+        let Some((found, inst)) = found else {
+            // No impl to call: rustc's operator-trait code, the same one the
+            // numeric path gives an operand that has no operator.
+            self.diags.error(
+                Code::BAD_OPERATOR_OPERAND,
+                span,
+                format!(
+                    "binary operation `{}` cannot be applied to type `{}`: it has no `{}` impl",
+                    op.symbol(),
+                    self.shown(Ty::Adt(def)),
+                    if matches!(op, BinOp::Eq | BinOp::Ne) { "PartialEq" } else { "PartialOrd" }
+                ),
+            );
+            return Some(Err(()));
+        };
+        let shape = self.shape_of_sig(&found.sig, &inst);
+        let borrowed = Ty::Ref { def, mutable: false };
+        let receiver = left.reference(borrowed, span);
+        let argument = right.reference(borrowed, span);
+        let checked = match self.coerce(span, shape.params.get(1).copied().unwrap_or(borrowed), argument) {
+            Ok(checked) => checked,
+            Err(()) => return Some(Err(())),
+        };
+        let call = TExpr {
+            ty: shape.ret,
+            span,
+            kind: TExprKind::MethodCall {
+                callee: found.def,
+                inst,
+                receiver: Box::new(receiver),
+                autoref: None,
+                args: vec![checked],
+            },
+        };
+        let kind = match op {
+            BinOp::Ne => TExprKind::Binary(
+                BinOp::Eq,
+                Box::new(call),
+                Box::new(TExpr { ty: Ty::Bool, span, kind: TExprKind::Bool(false) }),
+            ),
+            _ => call.kind,
+        };
+        Some(Ok((Ty::Bool, kind)))
+    }
+
+    /// A comparison of two places: neither is read, so comparing two structs moves
+    /// neither — which is what rustc's `==` does and what leaves a value usable
+    /// after a comparison.
+    ///
+    /// `None` when either side is not a place; the operands below then check both
+    /// as values and put them back the way they were.
+    fn place_comparison(
+        &mut self,
+        op: BinOp,
+        left: &ExprTree,
+        right: &ExprTree,
+        span: Span,
+    ) -> Option<Result<(Ty, TExprKind), ()>> {
+        if !self.is_place(left) || !self.is_place(right) {
+            return None;
+        }
+        // A place this layer can borrow is one the comparison uses; one it cannot —
+        // the dereference of a primitive reference, `*a` on an `&u8` — is a *read*
+        // of each side instead, which is the value path below. The probe is
+        // speculative, so a place refused here takes its diagnostic back with it
+        // rather than leaving a refusal about a dereference on a comparison.
+        let mark = self.diags.checkpoint();
+        let (left_place, left_ty) = match self.check_place(left) {
+            Ok(found) => found,
+            Err(()) => {
+                self.diags.rewind(mark);
+                return None;
+            }
+        };
+        let (right_place, right_ty) = match self.check_place(right) {
+            Ok(found) => found,
+            Err(()) => {
+                self.diags.rewind(mark);
+                return None;
+            }
+        };
+        self.comparison_call(
+            op,
+            ComparisonOperand::Place(left_place, left_ty),
+            ComparisonOperand::Place(right_place, right_ty),
+            span,
+        )
+    }
+
     fn check_binary(
         &mut self,
         op: BinOp,
@@ -3153,6 +3384,20 @@ impl<'a> Checker<'a> {
         right: &ExprTree,
         span: Span,
     ) -> Result<(Ty, TExprKind), ()> {
+        // A comparison of two places of one type this crate declares is that
+        // type's own `PartialEq`/`PartialOrd` impl, and a `&str` place compares
+        // byte for byte. It is decided on the places themselves — borrowing them
+        // rather than reading them — so a comparison does not move what it looks
+        // at, which is what rustc's `==` does with two structs.
+        if op.is_comparison() {
+            if let Some(made) = self.place_comparison(op, left, right, span) {
+                return made;
+            }
+        }
+        // A comparison reads what it looks at: an operand checked as a value for
+        // the shapes below is put back the way it was, so comparing two structs
+        // does not move either of them.
+        let saved_moves = op.is_comparison().then(|| self.move_flags());
         let left = self.check_expr(left, None)?;
         let left_ty = self.representative(left.ty);
         // An `Option` on the left names the right-hand side's payload: `next() !=
@@ -3162,6 +3407,36 @@ impl<'a> Checker<'a> {
             _ => self.check_expr(right, None)?,
         };
         let right_ty = self.representative(right.ty);
+        // A comparison of two values of one type this crate declares is that
+        // type's own `PartialEq`/`PartialOrd` impl — the one a `#[derive]` wrote or
+        // a program did — and a `&str` compares byte for byte. Both are decided
+        // before the numeric operators, which own everything below.
+        // A comparison of two values that are not places — two variant
+        // constructors, two call results — takes the same impl, each side in a
+        // temporary of its own. A place on either side was answered above, where
+        // borrowing it did not read it; here the operand was read as a value, so
+        // the *place* it read is put back. What the operand's own subexpressions
+        // moved stands: `x == wrap(t)` still moves `t`, exactly as rustc's does.
+        if op.is_comparison() && self.comparable_by_impl(left_ty, right_ty) {
+            let mut read: Vec<LocalId> = Vec::new();
+            for operand in [&left, &right] {
+                match &operand.kind {
+                    TExprKind::Read { place } | TExprKind::Borrow { place, .. } => read.push(place.local),
+                    TExprKind::Local(local) => read.push(*local),
+                    _ => {}
+                }
+            }
+            if let Some(saved) = saved_moves {
+                for local in read {
+                    if let Some(flag) = saved.get(local as usize) {
+                        self.locals[local as usize].moved = *flag;
+                    }
+                }
+            }
+            return self
+                .comparison_call(op, ComparisonOperand::Value(left, left_ty), ComparisonOperand::Value(right, right_ty), span)
+                .expect("a comparable pair");
+        }
         // `String + &str`: rustc's `Add<&str> for String`, which takes the left
         // side by value and grows its buffer. It is not the numeric operator, so it
         // is read before the two sides are unified.
@@ -6983,7 +7258,10 @@ impl<'a> Checker<'a> {
         match self.representative(ty) {
             // A box owns an allocation: a copy would free it twice. An object that
             // owns its value is the same box behind two words.
-            Ty::Box(_) | Ty::Adt(_) | Ty::App(_) | Ty::Dyn { owned: true, .. } => false,
+            Ty::Box(_) | Ty::App(_) | Ty::Dyn { owned: true, .. } => false,
+            // A struct or an enum is copyable when an `impl Copy` of it exists —
+            // the marker a `#[derive(Copy)]` writes.
+            Ty::Adt(_) => self.res.is_copy(ty),
             // A written capture makes the closure a thing with state: copying it
             // would give two values one environment, so it is moved like a struct.
             Ty::Closure(id) => self
@@ -10004,14 +10282,27 @@ impl<'a> Checker<'a> {
                     refusal(self.diags, span, what);
                     return Err(());
                 };
-                // `[v; N]` needs `Copy`, and no struct in this build derives it —
-                // rustc's E0277 for the same program, at the same place.
-                if matches!(elem, ElemTy::Adt(_)) {
+                // `[v; N]` needs `Copy`, and a repeat over a struct is one this
+                // backend does not emit — rustc's E0277 for a type that is not
+                // `Copy`, and a refusal by name for one that is.
+                if let ElemTy::Adt(def) = elem {
                     let name = self.shown(elem.ty());
+                    // A struct that is not `Copy` is rustc's E0277; one that is
+                    // `Copy` is a program rustc compiles, and the refusal is this
+                    // backend's own.
+                    let code = match self.res.is_copy(Ty::Adt(def)) {
+                        true => Code::UNSUPPORTED,
+                        false => Code::TRAIT_NOT_IMPLEMENTED,
+                    };
                     self.diags.error(
-                        Code::TRAIT_NOT_IMPLEMENTED,
+                        code,
                         span,
-                        format!("the trait bound `{name}: Copy` is not satisfied: a repeat expression copies its value, and no struct in this build derives `Copy`"),
+                        match code {
+                            Code::UNSUPPORTED => format!(
+                                "a repeat expression over `{name}`: this build repeats a scalar rather than a struct, and `{name}` is `Copy` so rustc compiles the program"
+                            ),
+                            _ => format!("the trait bound `{name}: Copy` is not satisfied: a repeat expression copies its value"),
+                        },
                     );
                     return Err(());
                 }

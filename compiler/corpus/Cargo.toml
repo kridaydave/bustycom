@@ -141,6 +141,10 @@ name = "p39_iter_lazy"
 path = "src/bin/p39_iter_lazy.rs"
 
 [[bin]]
+name = "p40_derives"
+path = "src/bin/p40_derives.rs"
+
+[[bin]]
 name = "sync_atomic"
 path = "src/bin/sync_atomic.rs"
 
@@ -175,3 +179,7 @@ path = "src/bin/p39_dyn_error.rs"
 [[bin]]
 name = "p40_dyn_temp"
 path = "src/bin/p40_dyn_temp.rs"
+
+[[bin]]
+name = "p41_copy_generic"
+path = "src/bin/p41_copy_generic.rs"

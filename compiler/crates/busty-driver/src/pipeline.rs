@@ -234,7 +234,69 @@ pub mod core {
                 loop {}
             }
         }
+    }
 
+    // `core::cmp::Ordering`: the three answers a derived `Ord` gives. It is a
+    // nominal enum of its own — `Less`, `Equal`, `Greater`, in the order rustc
+    // declares them — so a `match` over one is a `match` over an ordinary enum.
+    pub mod cmp {
+        pub enum Ordering {
+            Less,
+            Equal,
+            Greater,
+        }
+    }
+
+    // `core::hash`: the sink a derived `Hash` mixes a value into. rustc's
+    // `Hasher` is a trait a program implements and its `hash` is generic over it;
+    // this build lowers no generic method parameter, so the sink is one concrete
+    // FNV-1a state and a derived `hash` names it. The promise the derive keeps —
+    // equal values hash equal, fields mixed in declaration order — is what this
+    // hasher computes.
+    pub mod hash {
+        pub struct Hasher {
+            state: u64,
+        }
+
+        impl Hasher {
+            pub fn new() -> Hasher {
+                Hasher { state: 14695981039346656037 }
+            }
+
+            pub fn finish(&self) -> u64 {
+                self.state
+            }
+
+            pub fn write_u64(&mut self, value: u64) {
+                let mut i: u64 = 0;
+                while i < 8 {
+                    let byte = (value >> (i * 8)) & 255;
+                    self.state = (self.state ^ byte).wrapping_mul(1099511628211);
+                    i = i + 1;
+                }
+            }
+
+            pub fn write_bool(&mut self, value: bool) {
+                if value {
+                    self.write_u64(1);
+                } else {
+                    self.write_u64(0);
+                }
+            }
+
+            pub fn write_str(&mut self, text: &str) {
+                let mut count: u64 = 0;
+                for byte in text.bytes() {
+                    self.state = (self.state ^ (byte as u64)).wrapping_mul(1099511628211);
+                    count = count + 1;
+                }
+                self.state = (self.state ^ count).wrapping_mul(1099511628211);
+            }
+        }
+
+        pub trait Hash {
+            fn hash(&self, state: &mut Hasher);
+        }
     }
 
     // `core::error::Error`: the trait an error type is, and the one a program
@@ -1144,17 +1206,23 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     // 27 objects for a `hello`, and an archive full of them for a library. So the
     // list starts with the crate's own bodies and grows as calls name the rest.
     let mut body_of: std::collections::HashMap<DefId, u32> = std::collections::HashMap::new();
+    let preludes = s.preludes();
     for body in bodies {
         let owner = s.store.bodies.get(body as usize).map(|row| row.owner).unwrap_or(0);
         body_of.insert(owner, body);
         if !resolution.params(owner).is_empty() {
             continue;
         }
-        // A prelude body is emitted only once a crate reaches it, and a `core::fmt`
-        // leaf is lowered by the compiler rather than checked and emitted from the
-        // prelude's placeholder body: it has no program of its own.
-        let from_prelude =
-            s.store.defs.get(owner as usize).map(|row| Some(row.file) == s.prelude_file).unwrap_or(false);
+        // A prelude body is emitted only once a crate reaches it — both halves of
+        // the prelude, the `std` surface and the `core` floor beside it — and a
+        // `core::fmt` leaf is lowered by the compiler rather than checked and
+        // emitted from the prelude's placeholder body: it has no program of its own.
+        let from_prelude = s
+            .store
+            .defs
+            .get(owner as usize)
+            .map(|row| preludes.contains(&row.file))
+            .unwrap_or(false);
         if from_prelude || resolution.builtins.methods.contains_key(&owner) {
             continue;
         }
@@ -1440,7 +1508,8 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         // The item's body is dropped here, not at the end of the crate.
         drop(mir);
     }
-    if wants_objects && bodies_without_objects(&s.store, &resolution, &items_with_objects, s.prelude_file, &scheduled) {
+    let preludes = s.preludes();
+    if wants_objects && bodies_without_objects(&s.store, &resolution, &items_with_objects, &preludes, &scheduled) {
         // Unreachable while every body is codegen'd; kept as a check so a body
         // that silently skipped codegen cannot pass as a finished crate.
         s.diags.error(Code::NOT_BUILT, Span::DUMMY, "a body was lowered and never emitted");
@@ -2029,7 +2098,7 @@ fn bodies_without_objects(
     store: &Store,
     res: &busty_resolve::Resolution,
     emitted: &[DefId],
-    prelude: Option<busty_span::FileId>,
+    preludes: &[busty_span::FileId],
     scheduled: &std::collections::HashSet<DefId>,
 ) -> bool {
     (0..store.counts().bodies as DefId).any(|body| {
@@ -2043,7 +2112,7 @@ fn bodies_without_objects(
                 // exempt — that is the case this check exists to catch. A `core::fmt`
                 // leaf is lowered by the compiler and has no body of its own.
                 let from_prelude =
-                    store.defs.get(row.owner as usize).map(|def| Some(def.file) == prelude).unwrap_or(false);
+                    store.defs.get(row.owner as usize).map(|def| preludes.contains(&def.file)).unwrap_or(false);
                 if from_prelude && !scheduled.contains(&row.owner) {
                     return false;
                 }
@@ -2216,12 +2285,32 @@ const DERIVE_DEPTH_BOUND: usize = 64;
 /// work before it was reached.
 const DERIVE_EXPANSION_LIMIT: usize = 4096;
 
-/// One queued expansion: the derives on one item, the item's tokens, and how many
-/// levels of expansion produced it.
+/// One queued expansion: the derives on one item, the item itself — its tokens for
+/// a proc macro and its shape for a builtin derive — and how many levels of
+/// expansion produced it.
 struct Pending {
     derives: Vec<Derive>,
-    input: String,
+    /// The item's tokens with its `#[derive]` attributes removed: what rustc hands
+    /// a derive macro. Absent for an enum, which no proc-macro derive handles here.
+    input: Option<String>,
+    shape: PendingShape,
     depth: usize,
+}
+
+/// The item a derive is written from. A builtin derive reads the shape the
+/// parser already read; a proc-macro derive reads the tokens.
+enum PendingShape {
+    Struct(Box<busty_syntax::StructTree>),
+    Enum(Box<busty_syntax::EnumTree>),
+}
+
+impl PendingShape {
+    fn view(&self) -> crate::derive::Shape<'_> {
+        match self {
+            PendingShape::Struct(structure) => crate::derive::Shape::Struct(structure),
+            PendingShape::Enum(enumeration) => crate::derive::Shape::Enum(enumeration),
+        }
+    }
 }
 
 /// Expand every `#[derive(…)]` in the item list, appending the items the derives
@@ -2233,96 +2322,151 @@ struct Pending {
 /// message (`BUSTY004`, naming the macro and its crate) instead of expanding
 /// unrolled.
 ///
+/// A name the compiler declares itself is a **builtin derive**: it is written from
+/// the item's own shape by [`crate::derive`] and appended as ordinary items, so
+/// nothing downstream sees the attribute at all. A name the registry does not know
+/// goes to the proc-macro path, and a name the registry refuses is refused here by
+/// that name and reason rather than called undeclared.
+///
 /// Returns whether the phase finished. A refusal — the bound, a derive that
 /// failed — is a diagnostic and a `false`: the caller stops the phase, so the run
 /// does not lower the items that were produced up to the moment of the refusal and
 /// bury the cause under the errors that follow from compiling them.
 fn expand_derives(items: &mut Vec<ItemTree>, inv: &Invocation, diags: &mut Diags) -> bool {
-    let carried = |item: &ItemTree| match &item.data {
-        ItemData::Struct(structure) if !structure.derives.is_empty() => {
-            Some((structure.derives.clone(), structure.input.clone()))
+    let carried = |item: &ItemTree| -> Option<Pending> {
+        match &item.data {
+            ItemData::Struct(structure) if !structure.derives.is_empty() => Some(Pending {
+                derives: structure.derives.clone(),
+                input: Some(structure.input.clone()),
+                shape: PendingShape::Struct(Box::new(structure.clone())),
+                depth: 0,
+            }),
+            ItemData::Enum(enumeration) if !enumeration.derives.is_empty() => Some(Pending {
+                derives: enumeration.derives.clone(),
+                input: None,
+                shape: PendingShape::Enum(Box::new(enumeration.clone())),
+                depth: 0,
+            }),
+            _ => None,
         }
-        _ => None,
     };
-    let mut worklist: std::collections::VecDeque<Pending> = items
-        .iter()
-        .filter_map(carried)
-        .map(|(derives, input)| Pending { derives, input, depth: 0 })
-        .collect();
+    let mut worklist: std::collections::VecDeque<Pending> = items.iter().filter_map(carried).collect();
     if worklist.is_empty() {
         return true;
     }
     let errors_before = diags.errors();
-    // A derive with no proc-macro crate linked is a missing dependency, not a
-    // macro that answered nothing: refused by name rather than dropped.
-    if !inv.externs.iter().any(|extern_crate| extern_crate.is_proc_macro()) {
-        for pending in &worklist {
-            for derive in &pending.derives {
-                diags.error(
-                    Code::UNSUPPORTED,
-                    derive.span,
-                    format!(
-                        "the derive `{}` is not declared by any proc-macro crate this compilation links (none is linked)",
-                        derive.path
-                    ),
-                );
+    let links_proc_macro = inv.externs.iter().any(|extern_crate| extern_crate.is_proc_macro());
+    let mut host: Option<crate::macros::ProcMacros> = None;
+    let cfg = busty_syntax::CfgSet::for_target(&inv.cfgs);
+    let mut expanded = 0usize;
+    while let Some(Pending { derives, input, shape, depth }) = worklist.pop_front() {
+        let mut made: Vec<ItemTree> = Vec::new();
+        let mut builtin: Vec<&Derive> = Vec::new();
+        for derive in &derives {
+            match crate::derive::registry(&derive.name) {
+                crate::derive::Registered::Builtin(_) => builtin.push(derive),
+                crate::derive::Registered::Foreign => {
+                    // A derive with no proc-macro crate linked is a missing
+                    // dependency, not a macro that answered nothing: refused by
+                    // name rather than dropped.
+                    if !links_proc_macro || input.is_none() {
+                        let reason = match links_proc_macro {
+                            false => "is not declared by any proc-macro crate this compilation links (none is linked)",
+                            true => "is not declared by any proc-macro crate this compilation links, and this build expands a proc-macro derive on a struct only",
+                        };
+                        diags.error(
+                            Code::UNSUPPORTED,
+                            derive.span,
+                            format!("the derive `{}` {reason}", derive.path),
+                        );
+                        continue;
+                    }
+                    if host.is_none() {
+                        match crate::macros::ProcMacros::open(inv, diags) {
+                            Some(opened) => host = Some(opened),
+                            None => return false,
+                        }
+                    }
+                    if depth >= DERIVE_DEPTH_BOUND || expanded == DERIVE_EXPANSION_LIMIT {
+                        let macros = host.as_mut().expect("the host was opened above");
+                        let why = match depth >= DERIVE_DEPTH_BOUND {
+                            true => format!(
+                                "produced an item that carries a derive {DERIVE_DEPTH_BOUND} levels deep: refusing rather than expanding without a bound"
+                            ),
+                            false => format!(
+                                "ran {DERIVE_EXPANSION_LIMIT} expansions in one crate and was still producing items that carry derives: refusing rather than expanding without a bound"
+                            ),
+                        };
+                        diags.error(
+                            Code::MACRO_FAILED,
+                            derive.span,
+                            format!("the derive `{}` from crate `{}` {why}", derive.path, deriver_crate(macros, derive)),
+                        );
+                        return false;
+                    }
+                    let macros = host.as_mut().expect("the host was opened above");
+                    expanded += 1;
+                    let tokens = input.as_deref().unwrap_or("");
+                    if let Some(mut written) = expand_one(macros, derive, tokens, &cfg, diags) {
+                        for item in &written {
+                            if let Some(inner) = carried(item) {
+                                worklist.push_back(Pending { depth: depth + 1, ..inner });
+                            }
+                        }
+                        made.append(&mut written);
+                    }
+                }
             }
         }
-        return false;
-    }
-    let Some(mut macros) = crate::macros::ProcMacros::open(inv, diags) else { return false };
-    let cfg = busty_syntax::CfgSet::new(&inv.cfg_lines());
-    let mut expanded = 0usize;
-    while let Some(Pending { derives, input, depth }) = worklist.pop_front() {
-        for derive in derives {
-            if depth >= DERIVE_DEPTH_BOUND {
-                diags.error(
-                    Code::MACRO_FAILED,
-                    derive.span,
-                    format!(
-                        "the derive `{}` from crate `{}` produced an item that carries a derive {DERIVE_DEPTH_BOUND} levels deep: refusing rather than expanding without a bound",
-                        derive.path,
-                        deriver_crate(&mut macros, &derive)
-                    ),
-                );
-                return false;
-            }
-            if expanded == DERIVE_EXPANSION_LIMIT {
-                diags.error(
-                    Code::MACRO_FAILED,
-                    derive.span,
-                    format!(
-                        "the derive `{}` from crate `{}` ran {DERIVE_EXPANSION_LIMIT} expansions in one crate and was still producing items that carry derives: refusing rather than expanding without a bound",
-                        derive.path,
-                        deriver_crate(&mut macros, &derive)
-                    ),
-                );
-                return false;
-            }
-            expanded += 1;
-            if let Some(mut made) = expand_one(&mut macros, &derive, &input, &cfg, diags) {
-                for item in &made {
-                    if let Some((derives, input)) = carried(item) {
-                        worklist.push_back(Pending { derives, input, depth: depth + 1 });
+        // The builtin derives on this item, all at once: a derive is written from
+        // the shape the item has, and the shapes rustc's derives refuse by a code
+        // (`E0204`, `E0277`) are refused with that code here.
+        if !builtin.is_empty() {
+            let span = builtin[0].span;
+            match crate::derive::expand(&shape.view(), &derives) {
+                Ok(source) => match busty_syntax::parse_items(&source, span, &cfg) {
+                    Ok(mut written) => {
+                        let origin = format!("`#[derive({})]`", builtin.iter().map(|derive| derive.name.as_str()).collect::<Vec<_>>().join(", "));
+                        for item in &mut written {
+                            item.origin = Some(origin.clone());
+                        }
+                        made.append(&mut written);
                     }
-                }
-                // A derive's items land in this module where the item that named the
-                // derive stood, so they take that item's place: a body a derive writes
-                // resolves in its module against the definitions that item could see,
-                // and not against a `macro_rules!` written below it.
-                let scope = items
-                    .iter()
-                    .filter(|item| item.span.lo <= derive.span.lo)
-                    .filter_map(|item| item.scope.clone().map(|scope| (item.span.lo, scope)))
-                    .max_by_key(|(lo, _)| *lo)
-                    .map(|(_, scope)| scope);
-                if let Some(scope) = scope {
-                    for item in &mut made {
-                        stamp_scope(item, &scope);
+                    Err(error) => {
+                        diags.error(
+                            Code::NOT_BUILT,
+                            span,
+                            format!("the impl a builtin derive wrote does not parse as items: {error}"),
+                        );
+                        return false;
                     }
+                },
+                Err((builtin, refusal)) => {
+                    // The diagnostic points at the *name the source wrote*, not at
+                    // the first derive in the list: `#[derive(Clone, Copy)]` that
+                    // fails on `Copy` must underline `Copy`.
+                    let at = derives.iter().find(|derive| derive.name == builtin.name()).map(|derive| derive.span).unwrap_or(span);
+                    diags.error(refusal.code, at, refusal.message);
                 }
-                items.extend(made);
             }
+        }
+        if !made.is_empty() {
+            // A derive's items land in this module where the item that named the
+            // derive stood, so they take that item's place: a body a derive writes
+            // resolves in its module against the definitions that item could see,
+            // and not against a `macro_rules!` written below it.
+            let scope = items
+                .iter()
+                .filter(|item| item.span.lo <= derives[0].span.lo)
+                .filter_map(|item| item.scope.clone().map(|scope| (item.span.lo, scope)))
+                .max_by_key(|(lo, _)| *lo)
+                .map(|(_, scope)| scope);
+            if let Some(scope) = scope {
+                for item in &mut made {
+                    stamp_scope(item, &scope);
+                }
+            }
+            items.extend(made);
         }
     }
     diags.errors() == errors_before
@@ -3655,8 +3799,9 @@ mod tests {
         // A `derive` written inside a `#[cfg_attr]` is a derive, not a dropped
         // attribute: with the feature off there is none, and with it on the derive
         // is read and reported as the derive it is (here: one no linked crate
-        // declares, which is a refusal that names it).
-        let derived = "#[cfg_attr(feature = \"dbg\", derive(Debug))]\npub struct S { pub v: u8 }\n";
+        // declares — `Debug` is the compiler's own, so the probe names a derive
+        // only a proc-macro crate could declare).
+        let derived = "#[cfg_attr(feature = \"dbg\", derive(Serialize))]\npub struct S { pub v: u8 }\n";
         let path = write_crate(derived);
         let inv = inv_for(&path, "--crate-type lib --emit=metadata");
         let mut s = session_with(&inv);
@@ -3664,7 +3809,7 @@ mod tests {
         let inv = inv_for(&path, "--crate-type lib --emit=metadata --cfg feature=\"dbg\"");
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Failure, "the derive is read when its predicate holds");
-        assert!(first_error(&s).message.contains("Debug"), "{:?}", s.diags.items());
+        assert!(first_error(&s).message.contains("Serialize"), "{:?}", s.diags.items());
     }
 
     /// The prelude's other macros: an `assert!` that passes, an `assert_eq!` that

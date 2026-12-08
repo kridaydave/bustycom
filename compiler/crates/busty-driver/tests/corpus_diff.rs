@@ -1,6 +1,6 @@
 //! The language core, against rustc: the differential corpus.
 //!
-//! `compiler/corpus/src/bin` holds fifty-six programs that exercise exactly the
+//! `compiler/corpus/src/bin` holds fifty-eight programs that exercise exactly the
 //! constructs this layer implements — parameters and return types, typed and
 //! inferred locals, integer and float arithmetic, comparison, calls (recursive,
 //! mutual and forward), `if`/`else`, `while`, `loop`, `break`/`continue`, early
@@ -99,7 +99,7 @@ fn every_corpus_program_prints_what_rustc_prints() {
     // An exact count, so a program cannot vanish unseen: the corpus grows with
     // the language, and growing it means editing this number as well, which is
     // the moment to notice one that went missing.
-    assert_eq!(names.len(), 56, "the corpus is fifty-six programs: {names:?}");
+    assert_eq!(names.len(), 58, "the corpus is fifty-eight programs: {names:?}");
 
     let work = scratch("diff");
     let busty_target = work.join("busty");
@@ -211,7 +211,7 @@ fn every_refusal_carries_its_code_and_names_what_it_met() {
     // construct the table no longer says it refuses. It falls only when a construct
     // moves to `src/bin` — `cast.rs` and `reference_type.rs` did, as the two
     // programs above them in that directory now show the surface they exercised.
-    assert_eq!(entries.len(), 177, "the refusal table has {} entries", entries.len());
+    assert_eq!(entries.len(), 188, "the refusal table has {} entries", entries.len());
 
     let out = scratch("refusals");
     let mut failures: Vec<String> = Vec::new();
@@ -307,7 +307,7 @@ fn every_rustc_code_in_the_table_is_the_code_rustc_gives() {
         .filter(|(_, code)| code.starts_with('E'))
         .collect();
     // Exact, like the other counts: a row added beside a row downgraded to a
-    assert_eq!(rows.len(), 89, "the table has {} rows carrying a rustc code", rows.len());
+    assert_eq!(rows.len(), 96, "the table has {} rows carrying a rustc code", rows.len());
 
     let out = scratch("rustc-codes");
     let mut failures: Vec<String> = Vec::new();
