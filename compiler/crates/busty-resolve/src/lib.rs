@@ -300,10 +300,14 @@ pub struct InstRow {
 
 pub struct Resolution {
     pub modules: ModuleTree,
-    /// The shipped `core`/`std` modules, by id: the crates this compiler *is*, as
+    /// The `core`/`std` modules this compiler ships, by id: the crates it *is*, as
     /// opposed to the crate it compiles. A crate's own `core` or `std` module
     /// shadows them, the way a crate's own `Vec` shadows the builtin.
     pub floor: Vec<ModuleId>,
+    /// The floor's roots by the name a path starts with. A root the crate itself
+    /// declared (the driver splices a `core` module beside the crate root) is the
+    /// one a path means, and the floor adds the modules it does not have.
+    pub floor_roots: Vec<(String, ModuleId)>,
     /// The crate's `fn main`, when it has one.
     pub main: Option<DefId>,
     /// Every function's signature, keyed by def — templates included, and every
@@ -369,17 +373,14 @@ impl Resolution {
     /// module of that name wins, which is why this is only consulted after a
     /// lookup in the crate has failed.
     pub fn floor_root(&self, name: &str) -> Option<ModuleId> {
-        self.floor.iter().copied().find(|id| self.modules.modules[*id as usize].name == name)
+        self.floor_roots.iter().find(|(root, _)| root == name).map(|(_, id)| *id)
     }
 
     /// Whether a module is one the compiler ships rather than one the crate
     /// declares: a name missing inside it is a surface this build has not built
     /// yet, not a typo in the crate.
     pub fn is_floor(&self, module: ModuleId) -> bool {
-        self.floor.iter().any(|root| {
-            *root == module
-                || self.modules.modules[*root as usize].children.iter().any(|child| child.module == module)
-        })
+        self.floor.contains(&module)
     }
 
     /// The module an item was declared in. An item this table does not know (a
@@ -1682,14 +1683,29 @@ const STD_FLOOR: &[&str] = &[
 /// items answers `use core::mem;` and refuses `core::mem::size_of` by name.
 fn register_floor(store: &mut Store, res: &mut Resolution) {
     for (root_name, children) in [("core", CORE_FLOOR), ("std", STD_FLOOR)] {
-        if res.module(CRATE_ROOT).children.iter().any(|child| res.modules.modules[child.module as usize].name == root_name) {
-            // The crate (or a splice beside it) declared this crate itself: its
-            // module is the one a path here means.
-            continue;
-        }
-        let root = push_floor_module(res, root_name);
+        // A crate's own module of that name (the driver splices one beside the crate
+        // root) is the one a path here means: the floor then only adds the modules
+        // it does not have, so a real `core::fmt` is never shadowed by an empty one.
+        let existing = res
+            .module(CRATE_ROOT)
+            .children
+            .iter()
+            .find(|child| res.modules.modules[child.module as usize].name == root_name)
+            .map(|child| child.module);
+        let root = match existing {
+            Some(root) => root,
+            None => {
+                let root = push_floor_module(res, root_name);
+                res.floor.push(root);
+                root
+            }
+        };
         for name in children {
+            if res.child(store, root, name).is_some() {
+                continue;
+            }
             let child = push_floor_module(res, name);
+            res.floor.push(child);
             res.modules.modules[root as usize].children.push(Child {
                 name: store.intern_str(name),
                 module: child,
@@ -1697,7 +1713,7 @@ fn register_floor(store: &mut Store, res: &mut Resolution) {
                 imported: false,
             });
         }
-        res.floor.push(root);
+        res.floor_roots.push((root_name.to_owned(), root));
     }
 }
 
@@ -2418,6 +2434,7 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
             imports: Vec::new(),
         }] },
         floor: Vec::new(),
+        floor_roots: Vec::new(),
         main: None,
         sigs: Vec::new(),
         adts: Vec::new(),
@@ -2484,8 +2501,12 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
     let mut pending: Vec<(DefId, PendingItem<'_>, ModuleId)> = Vec::new();
     let mut impls: Vec<(DefId, &ImplTree, Span)> = Vec::new();
     let mut def: DefId = 0;
-    register_floor(store, &mut res);
     register_items(store, &mut res, &root.items, CRATE_ROOT, &mut def, &mut pending, &mut impls, diags);
+    // After the items, because a `core` module the crate (or the driver's prelude)
+    // declared is the one a path means: the floor adds the modules it lacks rather
+    // than standing beside it. Before the imports, because a `use core::…` is what
+    // reads it.
+    register_floor(store, &mut res);
     // Should be for (def,module) in impls for the module of each impl too
     // 2. The imports, now that every module and item exists. A `use` is resolved
     //    against the tree and written into the importing module's own namespaces.
