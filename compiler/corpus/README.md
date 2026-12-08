@@ -261,13 +261,18 @@ because they are runtime behaviour this layer deliberately does not implement:
   convention held by review, not a gate; `p31_index_panic` and
   `conformance/corpus/arrays/{index,range}_panic.rs` compare what the rigs can
   compare.
-- **Panic messages carry no values.** A failed `assert_eq!` here writes
+- **A failed assert carries no operand values.** A failed `assert_eq!` here writes
   `assertion \`left == right\` failed` to stderr, where rustc writes the same line
-  and then the two operands under it (`left: 2`, `right: 3`). Formatting an
-  arbitrary operand into a panic is the formatter's job, and this build's panics
-  are static strings: `assert!(cond, "message")` takes a literal message and a
-  format with arguments is refused by name at expansion. `p33_assert` compares what
-  the rig can compare — stdout and the exit status 101.
+  and then the two operands under it (`left: 2`, `right: 3`). `assert!(cond,
+  "message")` takes a literal message, and a format with arguments is refused by
+  name at expansion. `panic!` is the one that does format: `panic!("bad {}", code)`
+  writes the formatted text through the same sink `println!` uses and then exits
+  101, so `conformance/corpus/fmt/panic_value.rs` passes. Two forms are refused by
+  name because the static message has no escapes and no arguments: a `panic!` or an
+  assert message carrying a brace (`panic!("{}")` is rustc's `E0308`, a lone `{` an
+  invalid format string, and `{{`/`}}` is a literal brace there that a static message
+  would print as two characters). `p33_assert` compares what the rig can compare —
+  stdout and the exit status 101.
 - **`debug_assert!` is always live.** `#[cfg(debug_assertions)]` holds in every
   build here, because the assert macros are expanded whether or not the invocation
   passed `-C debug-assertions=off`: the flag is parsed and does not change what is

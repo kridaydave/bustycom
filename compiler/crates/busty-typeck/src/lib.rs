@@ -7062,11 +7062,12 @@ impl<'a> Checker<'a> {
                 };
                 (out, TExprKind::Fmt { target, parts })
             }
-            // A panic is `()`: the branch that holds it has one type, which is what
-            // lets `if !cond { panic!(…) }` stand as a statement. The program does
-            // not continue past it, and nothing after it can be reached — the MIR
-            // says so with a block that ends there.
-            ExprKind::Panic { message } => (Ty::Unit, TExprKind::Panic { message: message.clone() }),
+            // A panic never returns, and it is typed the way rustc types it:
+            // `panic!("x")` is `!`, so `fn f() -> u8 { panic!("x") }` is a body
+            // whose tail never comes back. The formatted spelling lowers through
+            // the formatter and is `!` for the same reason; `()` here made the two
+            // spellings disagree about the same macro.
+            ExprKind::Panic { message } => (Ty::Never, TExprKind::Panic { message: message.clone() }),
             ExprKind::Macro { path, .. } => {
                 // Expansion owns macros: one that reached the checker is this
                 // compiler's own bug, not a construct.

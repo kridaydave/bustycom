@@ -336,13 +336,17 @@ pub use busty_store::Intrinsic;
 
 pub struct Resolution {
     pub modules: ModuleTree,
-    /// The `core`/`std` modules this compiler ships, by id: the crates it *is*, as
-    /// opposed to the crate it compiles. A crate's own `core` or `std` module
-    /// shadows them, the way a crate's own `Vec` shadows the builtin.
+    /// The `core`/`std` modules this compiler ships, by id: the roots the driver
+    /// splices beside the crate root and every module the floor adds to them — the
+    /// crates it *is*, as opposed to the crate it compiles.
+    ///
+    /// A spliced root carries items of its own, so this is not a list of empty
+    /// modules: `core::fmt` is real source. A name inside one of these modules that
+    /// is missing is a surface this build has not built yet.
     pub floor: Vec<ModuleId>,
-    /// The floor's roots by the name a path starts with. A root the crate itself
-    /// declared (the driver splices a `core` module beside the crate root) is the
-    /// one a path means, and the floor adds the modules it does not have.
+    /// The floor's roots by the first name a path may start with. The driver
+    /// splices `core` and `std`, so the root recorded here is the spliced module
+    /// and the floor adds only the children it does not have.
     pub floor_roots: Vec<(String, ModuleId)>,
     /// The items of the shipped `core::fmt` floor, for the formatting dispatch.
     pub builtins: Builtins,
@@ -1867,7 +1871,16 @@ fn register_floor(store: &mut Store, res: &mut Resolution) {
             .find(|child| res.modules.modules[child.module as usize].name == root_name)
             .map(|child| child.module);
         let root = match existing {
-            Some(root) => root,
+            // The driver splices `core` and `std` beside the crate root, so the
+            // root that is already there *is* the shipped one — a crate cannot
+            // declare one of its own, because that name is taken (rustc's
+            // `E0428`). It is a floor root for the same reason a created one is:
+            // a name inside it that this build has not built is a surface it
+            // still owes the crate, not a name the crate mistyped.
+            Some(root) => {
+                res.floor.push(root);
+                root
+            }
             None => {
                 let root = push_floor_module(res, CRATE_ROOT, root_name);
                 res.floor.push(root);
@@ -2237,7 +2250,7 @@ fn leaf_modules(
                     return Err(PathError {
                         code: Code::UNSUPPORTED,
                         message: format!(
-                            "a `std` path this build does not declare is not implemented in this build: `{}` (the prelude declares `std::io`, `std::fs`, `std::str`, `std::result` and `std::option`)",
+                            "a `std` path this build does not declare is not implemented in this build: `{}`",
                             written.join("::")
                         ),
                     });

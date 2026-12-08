@@ -4158,6 +4158,16 @@ const PRELUDE_MACROS: &[&str] = &[
 /// *what* failed and not the two values, a difference `compiler/corpus/README.md`
 /// names rather than one a reader discovers.
 #[cfg(feature = "syn-frontend")]
+/// Whether a message this build carries as static text holds a brace.
+///
+/// rustc reads a panic's or an assert's message as a *format string*: a `{}` there
+/// is a placeholder whose argument is missing (`E0308`) and a lone brace is an
+/// invalid format string. A static message has no escapes and no arguments, so the
+/// two cases are refused by name rather than printed as the braces themselves.
+fn brace_in_static_message(text: &str) -> bool {
+    text.contains('{') || text.contains('}')
+}
+
 fn builtin_prelude_macro(name: &str, tokens: &proc_macro2::TokenStream, span: Span, diags: &mut Diags) -> Option<ExprKind> {
     use syn::parse::Parser;
     let refuse = |diags: &mut Diags, message: String| {
@@ -4180,6 +4190,15 @@ fn builtin_prelude_macro(name: &str, tokens: &proc_macro2::TokenStream, span: Sp
             match parse_arguments() {
                 Ok(list) if list.is_empty() => Some(ExprKind::Panic { message: default.to_owned() }),
                 Ok(list) => match (list.len(), list.first()) {
+                    (1, Some(syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(text), .. })))
+                        if brace_in_static_message(&text.value()) =>
+                    {
+                        refuse(
+                            diags,
+                            format!("`{name}!` with a message that carries a brace: rustc reads the message as a format string, and this build's static message has no escapes"),
+                        );
+                        None
+                    }
                     (1, Some(syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(text), .. }))) => {
                         Some(ExprKind::Panic { message: text.value() })
                     }
@@ -4278,8 +4297,17 @@ fn builtin_prelude_macro(name: &str, tokens: &proc_macro2::TokenStream, span: Sp
             // build cannot honour — refused by name rather than dropped.
             let message = match written.next() {
                 None => failed_as.to_owned(),
-                Some(syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(text), .. })) if written.next().is_none() => {
+                Some(syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(text), .. }))
+                    if written.next().is_none() && !brace_in_static_message(&text.value()) =>
+                {
                     text.value()
+                }
+                Some(syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(text), .. })) => {
+                    refuse(
+                        diags,
+                        format!("`{name}!` with a message that carries a brace: rustc reads the message as a format string, and this build's static message has no escapes ({})", text.value()),
+                    );
+                    return None;
                 }
                 Some(_) => {
                     refuse(
