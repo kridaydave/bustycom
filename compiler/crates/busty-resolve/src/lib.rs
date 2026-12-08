@@ -1834,6 +1834,20 @@ fn resolve_leaf(
     }
     let mut written: Vec<String> = path.to_vec();
     written.push(last.clone());
+    // A name under `std` that this build does not declare: the library here is the
+    // prelude's own (`io`, `fs`, `str`, `result`, `option`), and rustc would
+    // resolve the rest from a sysroot this build reads nothing of. Refused by name
+    // rather than reported unresolved, which would claim rustc refuses a program
+    // it accepts.
+    if written.len() > 1 && written[0] == "std" {
+        return Err(PathError {
+            code: Code::UNSUPPORTED,
+            message: format!(
+                "a `std` path this build does not declare is not implemented in this build: `{}` (the prelude declares `std::io`, `std::fs`, `std::str`, `std::result` and `std::option`)",
+                written.join("::")
+            ),
+        });
+    }
     Err(PathError { code: Code::UNRESOLVED_IMPORT, message: format!("unresolved import `{}`", written.join("::")) })
 }
 
@@ -1892,6 +1906,21 @@ fn leaf_modules(
                 });
             }
             None => {
+                // A name under `std` that this build does not declare: the
+                // library's surface here is the prelude's own (`io`, `fs`, `str`,
+                // `result`, `option`), and rustc would resolve the rest from a
+                // sysroot this build reads nothing of. Refused by name rather than
+                // reported unresolved, which would claim rustc refuses a program it
+                // accepts.
+                if written.len() > 1 && written[0] == "std" {
+                    return Err(PathError {
+                        code: Code::UNSUPPORTED,
+                        message: format!(
+                            "a `std` path this build does not declare is not implemented in this build: `{}` (the prelude declares `std::io`, `std::fs`, `std::str`, `std::result` and `std::option`)",
+                            written.join("::")
+                        ),
+                    });
+                }
                 return Err(PathError {
                     code: Code::UNRESOLVED_IMPORT,
                     message: format!("unresolved import `{}`", written.join("::")),
