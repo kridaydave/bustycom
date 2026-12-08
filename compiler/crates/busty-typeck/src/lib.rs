@@ -5895,6 +5895,7 @@ fn finalize_body(
         lints,
         reported: Vec::new(),
         refused_instances: Vec::new(),
+        pending_instances: Vec::new(),
         span: Span::DUMMY,
     };
     for local in &mut body.locals {
@@ -5921,6 +5922,10 @@ struct Finalize<'a> {
     /// The instances already refused for their size, so one constructed value is
     /// one BUSTY002 rather than one per place its type is read.
     refused_instances: Vec<DefId>,
+    /// Instances found oversized while a binding's type was settled, which have no
+    /// span of their own: they are reported at the first expression that carries
+    /// one, so the refusal names a line.
+    pending_instances: Vec<DefId>,
     /// The expression being walked, which is the span a materialisation that
     /// cannot be built is reported at.
     span: Span,
@@ -5970,6 +5975,20 @@ impl Finalize<'_> {
     /// An applied type whose arguments are now settled becomes the instantiation
     /// it names: this is the step where `Pair<?0>` turns into the clone codegen has
     /// a layout for.
+    /// One `BUSTY002` for an instance too large to lay out, at the line the walk
+    /// has reached.
+    fn report_instance(&mut self, _def: DefId, elements: u64) {
+        refusal(
+            self.diags,
+            self.span,
+            &format!(
+                "a constructed instance holding {elements} elements in total (more than the {} this backend lays out)",
+                busty_store::MAX_ARRAY_LEN
+            ),
+        );
+        self.ok = false;
+    }
+
     fn resolve(&mut self, ty: Ty) -> Ty {
         match self.representative(ty) {
             // An array or a slice whose element the checker left open settles on
@@ -6013,18 +6032,19 @@ impl Finalize<'_> {
                         // 40000] }` writes no type, and `E::V([..], [..])` writes only
                         // its payloads.
                         let elements = laid_out_shape(self.res, Ty::Adt(clone));
-                        if elements > busty_store::MAX_ARRAY_LEN && !self.refused_instances.contains(&clone) {
-                            self.refused_instances.push(clone);
-                            refusal(
-                                self.diags,
-                                self.span,
-                                &format!(
-                                    "a constructed instance holding {elements} elements in total (more than the {} this backend lays out)",
-                                    busty_store::MAX_ARRAY_LEN
-                                ),
-                            );
-                            self.ok = false;
-                            return Ty::Adt(clone);
+                        if elements > busty_store::MAX_ARRAY_LEN {
+                            if self.span == Span::DUMMY {
+                                // A binding's type is settled before the body is
+                                // walked, so this visit has no line to name: the
+                                // refusal waits for the expression that has one.
+                                if !self.pending_instances.contains(&clone) {
+                                    self.pending_instances.push(clone);
+                                }
+                            } else if !self.refused_instances.contains(&clone) {
+                                self.refused_instances.push(clone);
+                                self.report_instance(clone, elements);
+                                return Ty::Adt(clone);
+                            }
                         }
                         Ty::Adt(clone)
                     }
@@ -6345,6 +6365,18 @@ impl Finalize<'_> {
     fn expr(&mut self, expr: &mut TExpr, negated_literal: bool) {
         self.span = expr.span;
         expr.ty = self.resolve(expr.ty);
+        if !self.pending_instances.is_empty() && self.span != Span::DUMMY {
+            let mut pending = std::mem::take(&mut self.pending_instances);
+            for def in pending.drain(..) {
+                if self.refused_instances.contains(&def) {
+                    continue;
+                }
+                self.refused_instances.push(def);
+                let elements = laid_out_shape(self.res, Ty::Adt(def));
+                self.report_instance(def, elements);
+                break;
+            }
+        }
         match &mut expr.kind {
             TExprKind::Int(value) => {
                 if negated_literal {
