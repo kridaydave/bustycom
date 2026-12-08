@@ -524,9 +524,11 @@ impl Builder<'_> {
                 // `x = new` drops what `x` held before it writes: the binding is
                 // the value's owner until the store, unless it was moved out.
                 let target = place.local;
-                if place.projections.is_empty() {
-                    self.drop_local(target);
-                }
+                // The value the place already holds is dropped before it is
+                // overwritten, whether the place is a whole local or a field of
+                // one: `p.first = x` releases the old `p.first`. A type with no
+                // glue lowers to nothing in codegen.
+                self.emit(Statement::Drop(place.clone()));
                 match place.projections.is_empty() {
                     // The local's own type, not the expression's: an assignment's
                     // value is a copy of what was stored.
@@ -897,9 +899,15 @@ impl Builder<'_> {
 
         for (arm, block) in arms.iter().zip(arm_blocks.iter().copied()) {
             self.switch_to(block);
+            // An arm's bindings are locals of the arm: a payload it binds and does
+            // not move out of is dropped where the arm ends, exactly as rustc has
+            // it (`Slot::Full(n) => …` drops `n`).
+            self.scopes.push(Scope { locals: Vec::new() });
+            let mut bound: Vec<Local> = Vec::new();
             match &arm.pattern {
                 TPat::Bind(local) => {
                     self.assign(Local(*local), Rvalue::Use(Operand::Copy(scrutinee_local)));
+                    bound.push(Local(*local));
                 }
                 TPat::Variant { bindings, .. } => {
                     for (index, local) in bindings {
@@ -907,13 +915,20 @@ impl Builder<'_> {
                         projections.push(Projection::Field(*index));
                         let place = Place { local: scrutinee_local, projections };
                         self.assign(Local(*local), Rvalue::Read(place));
+                        bound.push(Local(*local));
                     }
                 }
                 TPat::Wild | TPat::Int { .. } | TPat::Bool(_) => {}
             }
+            if let Some(scope) = self.scopes.last_mut() {
+                scope.locals.extend(bound);
+            }
             let value = self.lower_expr(&arm.body)?;
             if self.open {
                 self.assign(dest, Rvalue::Use(value));
+            }
+            self.drop_scope();
+            if self.open {
                 self.terminate(Terminator::Goto(join));
             }
         }

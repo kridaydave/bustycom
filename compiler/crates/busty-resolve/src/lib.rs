@@ -227,6 +227,11 @@ pub struct TraitDef {
     pub name: String,
     pub methods: Vec<TraitMethod>,
     pub consts: Vec<(String, Ty, Span)>,
+    /// Whether this is one of the language's own traits (`Drop`, `Deref`,
+    /// `DerefMut`) rather than one the crate declares. A user `trait Drop` shadows
+    /// the prelude's name and is not the lang item, exactly as rustc reads it, so
+    /// the glue lookup and the deref lookup need the difference.
+    pub prelude: bool,
 }
 
 /// One `impl` block's header: the type it is for (a template), the trait it
@@ -1534,7 +1539,7 @@ fn register_items<'a>(
                     // resolved, because a bound names it: its items are filled in
                     // once every type it names exists.
                     register_type_name(store, res, module, *def, &t.name, &Vis::Public, item.span, diags);
-                    res.traits.push(TraitDef { def: *def, name: t.name.clone(), methods: Vec::new(), consts: Vec::new() });
+                    res.traits.push(TraitDef { def: *def, name: t.name.clone(), methods: Vec::new(), consts: Vec::new(), prelude: false });
                     pending.push((*def, PendingItem::Trait(t), module));
                 }
             }
@@ -2344,6 +2349,27 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
         register_impl(store, &mut res, module, impl_def, tree, span, diags);
     }
 
+    // `DerefMut` promises `Deref` as a supertrait: an impl of the mutable
+    // dereference with no immutable one beside it is rustc's E0277. It is checked
+    // here, after every impl is registered, so the two may be written in either
+    // order.
+    for row in res.derefs.clone() {
+        if !row.mutable {
+            continue;
+        }
+        let head = res.head(row.self_ty);
+        if !res.derefs.iter().any(|other| !other.mutable && res.head(other.self_ty) == head) {
+            diags.error(
+                Code::TRAIT_NOT_IMPLEMENTED,
+                Span::DUMMY,
+                format!(
+                    "the trait bound `{}: Deref` is not satisfied: `DerefMut` requires `Deref`",
+                    res.ty_name(row.self_ty)
+                ),
+            );
+        }
+    }
+
     // Coherence, now that every impl exists. It cannot run inside `register_impl`:
     // whether the reading impl's bound can hold for the arguments it took is a fact
     // about the whole crate, and reading it as each impl arrived made the answer —
@@ -3128,14 +3154,17 @@ fn prelude_trait(store: &mut Store, res: &mut Resolution, path: &str) -> Option<
         Some((prefix, name)) => (Some(prefix), name),
         None => (None, path),
     };
+    // `Drop` is in the prelude, so a bare name reaches it; `Deref` and `DerefMut`
+    // are not, and a program that wrote one bare is rustc's E0405. Both live in
+    // `std::ops`/`core::ops` and nowhere above it.
     let qualifies = match prefix {
-        None => true,
-        Some(prefix) => matches!(prefix, "std" | "core" | "std::ops" | "core::ops"),
+        None => name == "Drop",
+        Some(prefix) => matches!(prefix, "std::ops" | "core::ops"),
     };
     if !qualifies || !matches!(name, "Drop" | "Deref" | "DerefMut") {
         return None;
     }
-    if let Some(trait_def) = res.lookup_trait(store, name) {
+    if let Some(trait_def) = res.traits.iter().find(|trait_def| trait_def.prelude && trait_def.name == name) {
         return Some(trait_def.def);
     }
     let method = match name {
@@ -3167,6 +3196,7 @@ fn prelude_trait(store: &mut Store, res: &mut Resolution, path: &str) -> Option<
             span: Span::DUMMY,
         }],
         consts: Vec::new(),
+        prelude: true,
     });
     res.generics.push((def, Vec::new()));
     Some(def)
@@ -3261,7 +3291,7 @@ fn register_trait(
             declared.methods = methods;
             declared.consts = consts;
         }
-        None => res.traits.push(TraitDef { def, name: tree.name.clone(), methods, consts }),
+        None => res.traits.push(TraitDef { def, name: tree.name.clone(), methods, consts, prelude: false }),
     }
 }
 
@@ -3367,7 +3397,10 @@ fn register_impl(
     // shape, refused by name rather than dropped.
     let mut target: Option<Ty> = None;
     if !tree.assoc_types.is_empty() {
-        let trait_name = trait_def.and_then(|def| res.trait_of(def)).map(|decl| decl.name.clone());
+        let trait_name = trait_def
+            .and_then(|def| res.trait_of(def))
+            .filter(|decl| decl.prelude)
+            .map(|decl| decl.name.clone());
         match trait_name.as_deref() {
             Some("Deref" | "DerefMut") => {
                 for assoc in &tree.assoc_types {
@@ -3544,7 +3577,13 @@ fn register_impl(
     // `drop` body glue calls. Both are keyed by the type's head, because a
     // generic impl's glue and its target are one row substituted at each use.
     if let Some(trait_def) = trait_def {
-        let trait_name = res.trait_of(trait_def).map(|decl| decl.name.clone());
+        // Only the language's own traits get glue or a dereference: a user
+        // `trait Drop` shadows the prelude's name and implements nothing that a
+        // scope end calls, which is rustc's reading too.
+        let trait_name = res
+            .trait_of(trait_def)
+            .filter(|decl| decl.prelude)
+            .map(|decl| decl.name.clone());
         match trait_name.as_deref() {
             Some(name @ ("Deref" | "DerefMut")) => {
                 let method_name = match name {
@@ -3587,10 +3626,17 @@ fn register_impl(
                     Ty::Adt(def) => def,
                     _ => impl_def,
                 };
+                // The method of *this* impl: two `Drop` impls in one crate are
+                // two bodies, and looking the name up alone would give every type
+                // the first one's glue.
                 if let Some(method) = res
                     .methods
                     .iter()
-                    .find(|method| method.trait_def == Some(trait_def) && method.name == "drop")
+                    .find(|method| {
+                        method.trait_def == Some(trait_def)
+                            && method.name == "drop"
+                            && res.head(method.self_ty) == res.head(self_ty)
+                    })
                     .map(|method| method.def)
                 {
                     res.drops.push((head, method));

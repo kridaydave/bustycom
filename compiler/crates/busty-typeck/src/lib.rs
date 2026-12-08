@@ -1344,6 +1344,14 @@ impl<'a> Checker<'a> {
                 decl.moved = true;
                 was
             }
+            // A box owns its allocation: moving the value out of it, or passing it
+            // by value, consumes the binding, and a second use is E0382.
+            Ty::Box(_) => {
+                let decl = &mut self.locals[local as usize];
+                let was = decl.moved;
+                decl.moved = true;
+                was
+            }
             // A closure that captured a value it cannot copy is consumed by a call,
             // for the same reason a struct is.
             Ty::Closure(id) if !self.is_copy_ty(Ty::Closure(id)) => {
@@ -3824,6 +3832,14 @@ impl<'a> Checker<'a> {
             );
             return Err(());
         }
+        // A zero-sized pointee has no storage to allocate: the written form is
+        // refused at registration, and the inferred one (`Box::new(Marker)`) here.
+        if let Ty::Adt(def) = pointee {
+            if self.res.layout(def).is_some_and(|layout| layout.is_zst()) {
+                refusal(self.diags, span, "a `Box` of a zero-sized type");
+                return Err(());
+            }
+        }
         let ty = self.store.intern_box(pointee);
         Ok(TExpr { ty, span, kind: TExprKind::BoxNew(Box::new(value)) })
     }
@@ -4198,6 +4214,9 @@ impl<'a> Checker<'a> {
         let scrutinee_place = match &scrutinee.kind {
             TExprKind::Local(local) => Some(*local),
             TExprKind::Read { place } => Some(place.local),
+            // `match *b`: the box is the place an arm that binds only a `Copy`
+            // payload leaves usable.
+            TExprKind::BoxTake { place } => Some(place.local),
             _ => None,
         };
         let mut moved_by_an_arm = false;
@@ -4279,6 +4298,15 @@ impl<'a> Checker<'a> {
         if !moved_by_an_arm {
             if let Some(local) = scrutinee_place {
                 self.locals[local as usize].moved = false;
+            }
+        }
+        // A `match *b` whose arms bind only `Copy` payloads copies out of the box,
+        // so the box keeps its value and must not be released: the scrutinee is a
+        // read, not the move a `let v = *b;` is.
+        let mut scrutinee = scrutinee;
+        if !moved_by_an_arm {
+            if let TExprKind::BoxTake { place } = &scrutinee.kind {
+                scrutinee.kind = TExprKind::Read { place: place.clone() };
             }
         }
         self.check_exhaustive(&covered, scrutinee_ty, span)?;

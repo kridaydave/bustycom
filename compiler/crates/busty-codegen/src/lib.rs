@@ -647,9 +647,12 @@ impl LlvmBackend {
         // One declaration per `Drop::drop` this crate has: its body is an ordinary
         // item's, and glue calls it as a function taking `&mut self`.
         for (_, method) in item.drops {
-            if *method == item.def {
+            // A method already declared — or defined here — must not be declared
+            // again: LLVM refuses a module that names one function twice.
+            if *method == item.def || declared.contains(method) {
                 continue;
             }
+            declared.push(*method);
             declares.push_str(&format!(
                 "declare void @{}(ptr noundef)\n",
                 item_symbol(item.prefix, *method)
@@ -713,11 +716,16 @@ impl LlvmBackend {
                     Statement::Drop(place) => {
                         // A value with no storage — a zero-sized struct — owns
                         // nothing: there is no address to drop and no glue to run.
-                        let ty = item.mir.locals.get(place.local.0 as usize).copied().unwrap_or(Ty::Unit);
-                        if item.llvm(ty) == "void" || !needs_glue(item, ty) {
+                        let root = item.mir.locals.get(place.local.0 as usize).copied().unwrap_or(Ty::Unit);
+                        if item.llvm(root) == "void" {
                             continue;
                         }
+                        // The type dropped is the place's, not its root local's: a
+                        // field assignment drops the field.
                         let (pointer, ty) = place_address(item, place, &mut temps, &mut ir)?;
+                        if !needs_glue(item, ty) {
+                            continue;
+                        }
                         emit_drop(item, ty, pointer, &mut temps, &mut ir)?;
                         continue;
                     }

@@ -128,13 +128,20 @@ because they are runtime behaviour this layer deliberately does not implement:
     expression is released when the binding that takes it ends.
   - **`Box<T>` of a generic parameter is refused** (`BUSTY002`): monomorphisation
     would have to substitute inside a pointee row, which this build does not do
-    yet. `Box<()>` is refused too — a value with no bytes has no allocation to
-    point at.
+    yet. A **zero-sized pointee** is refused the same way, whether it is written
+    (`Box<Marker>`, `Box<()>`) or inferred (`Box::new(Marker)`): a value with no
+    bytes has no allocation to point at.
+  - **A generic `Drop` impl is refused** (`BUSTY002`): glue is one body per type,
+    and a generic impl's would have to be substituted per instantiation.
   - **A method with a `&self`/`&mut self` receiver may return a reference.** Its
     elided return borrow is the receiver's, which is what makes
     `fn deref(&self) -> &Target` lowerable at all; every *other* reference return
     (a free function, or a method that takes `self` by value) is still refused by
     name, because this build checks no lifetimes.
+  - **`Deref` is spelled `impl std::ops::Deref for …`.** It is not in the
+    prelude, so a bare `impl Deref` is rustc's E0405 here too, and this build's
+    import rules refuse `use std::ops::Deref;` — the qualified path in the `impl`
+    header is the spelling that both compilers accept.
   - **A user `Deref`/`DerefMut` impl is reached by method calls, one level deep.**
     `w.method()` on a wrapper whose `Target` has `method` runs the wrapper's own
     `deref` first. Field access through a user `Deref` (`w.field`), `*w` on a
