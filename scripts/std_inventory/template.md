@@ -29,8 +29,9 @@ Read the columns against each other. **Formatting is the widest surface** — {{
 {{IOREAD}} references, {{IOROOT}} of them blueline's own. **`alloc types`** (`Vec`,
 `Box`, `String`, `Cow`) is the part every crate gets without naming it: {{ALLOCCRATES}} still name it
 explicitly. **`ffi`** is `std::ffi::OsStr`/`OsString` plus `core::ptr::addr_of*`, {{FFISITES}}
-references, and blueline itself names none of it. The `residual` row is {{RESIDUAL}} keys and is not
-surface: `miniz_oxide` has an internal module called `core`, so its `core::State` is not std's.
+references, and blueline itself names none of it. The `residual` row is {{RESIDUAL}} keys the prefix
+table does not classify, and they are not surface: `core::State` is `miniz_oxide`'s own module, and
+bare `core`/`std` are what a `use` glob leaves behind.
 
 ## 2. The most expensive items
 

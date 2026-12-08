@@ -21,7 +21,8 @@ GROUPS = {
                    "std::print", "std::println", "std::eprint", "std::eprintln", "std::format",
                    "core::write", "core::writeln", "core::print", "core::println",
                    "core::format", "alloc::format", "std::format_args", "core::format_args"),
-    "io/fs": ("std::io", "std::fs", "std::path", "std::net", "core::net", "std::read", "std::write"),
+    "io/fs": ("std::io", "core::io", "alloc::io", "std::fs", "std::path", "std::net", "core::net",
+              "std::read", "std::write"),
     "core traits": ("std::cmp", "core::cmp", "std::clone", "core::clone", "std::marker",
                     "core::marker", "std::convert", "core::convert", "std::default",
                     "core::default", "std::ops", "core::ops", "std::iter", "core::iter",
@@ -283,6 +284,7 @@ def summarise(counts, census, lock, unfiltered=None):
     root_only = sorted(set(root_items) - dep_items)
     flat["root_only"] = root_only
     ring = next((c for k, c in artifact.items() if k.rsplit("-", 1)[0] == "ring"), None)
+    rusqlite = next((c for k, c in artifact.items() if k.rsplit("-", 1)[0] == "rusqlite"), None)
     cctool = sorted(census.get("features", {}).get("c-toolchain", {}).get("crates", []))
     tail_sentence = (
         f"Levels {level_table[tail_start]['level']}-{len(level_table) - 1} add "
@@ -296,6 +298,7 @@ def summarise(counts, census, lock, unfiltered=None):
         "No dependency level holds a single crate: the tree is one flat layer of shared"
         " dependencies, so there is no tail to name.")
     flat["ring_lines"] = ring["lines"] if ring else 0
+    flat["rusqlite_lines"] = rusqlite["lines"] if rusqlite else 0
     flat["cctool"] = cctool
     flat["tail_sentence"] = tail_sentence
     prov = census.get("provenance", {})
@@ -389,7 +392,9 @@ def render(A, template):
         "{{ARTLINES}}": f"{t['artifact_lines']:,}", "{{ITEMS}}": t["items"],
         "{{SITES}}": f"{t['sites']:,}", "{{RCORE}}": f"{by_root.get('core', 0):,}",
         "{{RSTD}}": f"{by_root.get('std', 0):,}", "{{RALLOC}}": f"{by_root.get('alloc', 0):,}",
-        "{{HASSTD}}": hasstd, "{{NOSTD}}": t["crates"] - hasstd,
+        "{{HASSTD}}": hasstd,
+        "{{NOSTD}}": sum(1 for its in crate_items.values()
+                         if its and not any(i.startswith("std::") for i in its)),
         "{{ONE}}": sum(1 for v in items.values() if v["crates"] == 1),
         "{{TEN}}": sum(1 for v in items.values() if v["crates"] >= 10),
         "{{THIRTY}}": sum(1 for v in items.values() if v["crates"] >= 30),

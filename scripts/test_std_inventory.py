@@ -190,6 +190,26 @@ class Extractor(unittest.TestCase):
         self.assertNotIn("core::arch::aarch64::vreinterpretq", out["items"])
         self.assertNotIn("std::fs::write", out["items"])
 
+    def test_path_attribute_does_not_leak_to_the_next_mod(self):
+        # a plain mod after a routed one must read its own file, not the routed
+        # one's: the attribute stack ends at the first real token.
+        out, _ = self.scan({
+            "src/lib.rs": ('#[path = "elsewhere.rs"]\nmod routed;\nmod plain;\n'),
+            "src/elsewhere.rs": "pub fn a() { let _ = std::fs::File::open(\"x\"); }\n",
+            "src/plain.rs": "pub fn b() { let _ = std::fs::read(\"y\"); }\n",
+        })
+        self.assertEqual(out["files"], 3)
+        self.assertEqual(sorted(out["items"]), ["std::fs::File", "std::fs::read"])
+
+    def test_a_cfg_predicate_nests_calls(self):
+        # not(any(a, b)) must evaluate, not raise and fall back to keep
+        out, _ = self.scan({"src/lib.rs": (
+            '#[cfg(not(any(target_os = "windows", target_os = "macos")))]\n'
+            'mod keep { pub fn a() { let _ = std::fs::read("x"); } }\n'
+            '#[cfg(any(target_os = "windows", target_os = "macos"))]\n'
+            'mod drop { pub fn b() { let _ = std::fs::write("x", b""); } }\n')})
+        self.assertEqual(sorted(out["items"]), ["std::fs::read"])
+
     def test_nested_use_trees_expand(self):
         out, _ = self.scan({"src/lib.rs": "use core::fmt::{self, Debug, Formatter};\n"})
         self.assertEqual(sorted(out["imports"]),

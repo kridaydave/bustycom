@@ -498,7 +498,9 @@ def declared_mods(code, plain, raw, here):
                 routed = PATH_ATTR_RAW.match(raw, start)
                 break
             if CFG_ATTR_SHAPE.match(code, start):
-                attr = CFG_ATTR_RAW.match(raw, start)
+                # the span bounds the attribute; a greedy regex over the file would
+                # swallow the rest of it
+                attr = CFG_ATTR_RAW.match(raw, start, end + 1)
                 if not attr:
                     continue
                 parts = split_top(attr.group(1))
@@ -507,8 +509,7 @@ def declared_mods(code, plain, raw, here):
                 inner = re.match(r'\s*path\s*=\s*"([^"]+)"\s*$', parts[1])
                 if inner and (CFG is None or CFG.truth(parts[0]) is not False):
                     out.append(os.path.normpath(os.path.join(here, inner.group(1))))
-                    routed = None
-                    break
+                continue
         if routed:
             out.append(os.path.normpath(os.path.join(here, routed.group(1))))
             continue
