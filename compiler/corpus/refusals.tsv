@@ -6,7 +6,6 @@
 # purpose: a language surface that grew has to say so.
 #
 # file<TAB>code<TAB>phrase in the refusal
-for_loop.rs	BUSTY002	a `for` loop
 reference_type.rs	BUSTY002	a reference to `i64`
 cast.rs	BUSTY002	a cast (`as`)
 tuple.rs	BUSTY002	a tuple expression
@@ -99,3 +98,34 @@ ambiguous_bare_type.rs	E0283	type annotations needed
 impl_header_bound.rs	E0277	T: Show` is not satisfied
 ref_param_return.rs	BUSTY002	a function that returns a reference
 generic_method.rs	BUSTY002	a generic method
+array_of_array.rs	BUSTY002	an array of
+for_over_array_value.rs	BUSTY002	a `for` loop over `[{integer}; 3]`
+for_over_mut_slice.rs	BUSTY002	a `for` loop over a `&mut [T]`
+slice_not_borrowed.rs	BUSTY002	a slice that is not borrowed
+indexed_field_assign.rs	BUSTY002	an assignment to a field of an indexed value
+array_second_use.rs	E0382	moved value: `points`
+struct_binding_write.rs	E0594	cannot assign to `p.x`, which is behind a
+mut_borrow_immutable.rs	E0596	cannot borrow `a` as mutable, as it is not declared as mutable
+struct_repeat.rs	E0277	the trait bound `Point: Copy` is not satisfied
+write_through_shared_field.rs	E0594	which is behind a `&` reference
+mut_field_through_shared.rs	E0596	as it is behind a `&` reference
+array_too_long.rs	BUSTY002	an annotated array holding
+array_type_too_long.rs	BUSTY002	an array holding
+borrow_of_indexed_place.rs	BUSTY002	a borrow of an indexed place
+array_too_long_by_one.rs	BUSTY002	a repeat longer than
+array_literal_too_long.rs	BUSTY002	an array literal longer than
+array_field_too_long.rs	BUSTY002	an array holding
+array_annotation_too_long.rs	BUSTY002	an annotated array holding
+aggregate_too_long.rs	BUSTY002	a struct whose arrays hold
+enum_aggregate_too_long.rs	BUSTY002	an enum whose arrays hold
+array_of_aggregate_too_long.rs	BUSTY002	an array holding
+array_return_too_long.rs	BUSTY002	an array holding
+array_literal_of_aggregate_too_long.rs	BUSTY002	an array literal holding
+array_annotation_of_aggregate_too_long.rs	BUSTY002	an annotated array holding
+type_arg_too_long.rs	BUSTY002	an instance holding
+type_arg_annotation_too_long.rs	BUSTY002	an instance holding
+inferred_instance_too_long.rs	BUSTY002	a constructed instance holding
+enum_variant_too_long.rs	BUSTY002	a constructed instance holding
+instance_temporary_too_long.rs	BUSTY002	a constructed instance holding
+nested_instance_too_long.rs	BUSTY002	a constructed instance holding
+nested_instance_total_too_long.rs	BUSTY002	160000 elements in total

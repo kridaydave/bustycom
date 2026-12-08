@@ -2,7 +2,7 @@
 
 Two directories, one test:
 
-- `src/bin/` — twenty-nine programs this compiler must compile **and run like rustc**.
+- `src/bin/` — thirty-two programs this compiler must compile **and run like rustc**.
   One of them, `p28_modules`, is a directory: a crate root `main.rs` and the modules
   its `mod` declarations reach.
   `crates/busty-driver/tests/corpus_diff.rs` builds all of them twice through the
@@ -52,6 +52,9 @@ comparison. Neither is a discovery.
 | `p25_enum_loop` | a `match` inside a `loop` whose `break` arm leaves the binding moved only on the path that exits |
 | `p24_refs` | `&T`/`&mut T` in a signature, `&place` and `&mut place` borrows, a write through `&mut self` and through a `&mut` parameter |
 | `p28_modules` | `mod name;` as a file and as `name/mod.rs`, a nested `mod`, `pub use` re-exporting a function through another file, `use crate::…` into a nested module, `pub(crate)` and a private item, and paths that cross every one of those boundaries |
+| `p29_arrays` | `[T; N]` with its length, the literal and the repeat form, an index read and an index write, an array as a parameter and as a return type, an array of structs, `&arr` read as a slice |
+| `p30_slices` | `&[T]` and `&mut [T]` parameters, `&arr`/`&mut arr` coercing to a slice and `&mut [T]` narrowing to `&[T]`, `len()` on an array, a slice, a subslice and a borrow passed through a generic function, subslices `..b`, `a..`, `a..b`, `a..=b` and `..`, `for` over a range and over a slice with `break` and `continue` |
+| `p31_index_panic` | an index past the end at run time: the same stdout and the same exit status, 101, as rustc's binary (the message it writes to stderr is rustc's; the panic line around it is this build's, and no rig compares stderr) |
 
 ## What the two compilers do *not* agree on, and why the corpus avoids it
 
@@ -102,9 +105,111 @@ because they are runtime behaviour this layer deliberately does not implement:
   is refused by name (`BUSTY002`) rather than printed with a format that differs
   from Rust's `Display`. The float programs therefore read their values through
   comparisons.
-- **Panics and unwinding.** There is no panic runtime in this build, so
-  `panic!`, array indexing and `unwrap` do not exist here at all — they are
-  refusals, not runtime divergences.
+- **Panics and unwinding.** There is no unwinding runtime: `panic!` and `unwrap`
+  do not exist here at all and are refusals. Indexing does exist, and it checks
+  its bounds — but the failure path is a call to a small helper the module emits,
+  which writes rustc's words to stderr and exits 101 rather than unwinding:
+  `index out of bounds: the len is 3 but the index is 7`,
+  `range start index 5 out of range for slice of length 3`,
+  `range end index 9 out of range for slice of length 3` and
+  `slice index starts at 2 but ends at 1`, checked in that order, which is
+  rustc's. The message carries no `at src/main.rs:2:13` line: MIR here has no
+  spans, and inventing one would be worse than leaving it out. **No rig compares
+  stderr** — both compare stdout and the exit status — so the wording is a
+  convention held by review, not a gate; `p31_index_panic` and
+  `conformance/corpus/arrays/{index,range}_panic.rs` compare what the rigs can
+  compare.
+- **A constant index past the end.** rustc refuses `let a = [1, 2, 3]; a[5]` at
+  compile time, through the deny-by-default `unconditional_panic` lint — an error
+  with no code, which neither corpus format can express. This build instead emits
+  the run-time check for every index, constant or not, so that program builds and
+  panics when it runs. It is the one place an index's constant end moves a
+  refusal to a run time: a constant *subslice* end (`&a[0..5]`) is a run-time
+  panic in rustc too, so there the two agree.
+- **Arrays and slices: what is a type and what is not.** `[T; N]` and `&[T]` /
+  `&mut [T]` are types; a borrow of an array (`&arr`) *is* a `&[T]` here, so
+  `&[T; N]` is not a type of its own — a `let` annotation or a parameter of that
+  shape is refused (`BUSTY002`) where rustc accepts it, and nothing observable
+  differs for a program that only reads through the slice. An array's element is
+  a number, a `bool`, a struct or an enum; an array of arrays (`[[T; N]; M]`,
+  `refusals/array_of_array.rs`), an array of references, an array of a generic
+  parameter *in a signature* (a local's element has been substituted by then, so
+  `let a: [T; 1] = [v]` inside the body is accepted) and an array of a
+  *zero-sized* struct are refused by name, because
+  `Ty` carries an element without indirection and a `[N x void]` is not a type
+  anything lays out. An array's length must be an integer literal: `[T; LEN]`
+  naming a constant is refused rather than folded. It must also be at most
+  65535 elements (`refusals/array_too_long.rs`, `refusals/array_too_long_by_one.rs`
+  and the same bound through a type in `refusals/array_type_too_long.rs`): measured,
+  `llc` crashes in X86 instruction selection at 65536 elements and not at 65535, in
+  both element widths tried, so 65535 is the last length below the first failure
+  found — the boundary above it is not clean, since 65537 assembles. rustc accepts
+  all of them. That bound is one rule, checked wherever a length is written — a
+  literal (`refusals/array_literal_too_long.rs`), a repeat
+  (`refusals/array_too_long_by_one.rs`), an annotation
+  (`refusals/array_annotation_too_long.rs`) and a type in a signature or a field
+  (`refusals/array_type_too_long.rs`, `refusals/array_field_too_long.rs`) — and
+  measured again over a whole type, because `llc` builds one node per element of
+  the type it lays out: a struct's fields are summed
+  (`refusals/aggregate_too_long.rs`), so are an enum's variant payloads
+  (`refusals/enum_aggregate_too_long.rs`), and an array of an aggregate is its
+  length times what the element holds (`refusals/array_of_aggregate_too_long.rs`),
+  so two 40000-element fields are 80000 however separately they were written and
+  `[P; 2]` with a 40000-element field in `P` is refused too. The same measure
+  reaches the places a type is *composed* rather than written: a literal's
+  elements (`refusals/array_literal_of_aggregate_too_long.rs`, where the count of
+  elements is 2 and the type is 80000), an instance of a generic type
+  (`refusals/type_arg_too_long.rs`, where every length written is 2 or 40000 and
+  substitution makes the instance 80000, and
+  `refusals/type_arg_annotation_too_long.rs` for the same type written as a body
+  annotation), and a construction whose arguments inference settles
+  (`refusals/inferred_instance_too_long.rs` and
+  `refusals/enum_variant_too_long.rs`, where no type is written at all). A value
+  that is a temporary is refused where it was built
+  (`refusals/instance_temporary_too_long.rs`), and a value that nests two
+  instances is one diagnostic at the line that built it
+  (`refusals/nested_instance_too_long.rs`), because one over-long type is one
+  thing to fix and the reader is owed one place to start. What a
+  *literal* pays and the others do not is the front end's cost on a very long single
+  line, which is this build's and not the bound's: a 4096-element literal on one line
+  takes 2.8 s and laid out one element per line it takes 80 ms, so a generated table
+  belongs one element per line. Within the bound codegen's cost does not grow with
+  the length: the array is filled element by element into its stack slot, a repeat in
+  a loop. A `&[T]` is a field or a
+  return type only where a reference is (`E0106` for the field, because rustc
+  wants a lifetime there too), so a slice cannot outlive its array.
+- **`for` and `[v; N]` name what they refuse.** The loop's binding is `&T` for a
+  struct element, exactly as rustc's is, so `for p in &ps { p.x = 1 }` is the same
+  `E0594` here. A scalar element has no `&T` type in this build, so its binding is
+  a *copy* and it is immutable: `for x in &a { println!("{}", x) }` and
+  `total + x` read the same value rustc reads. Everywhere else the copy is a
+  silent acceptance — a shape rustc refuses that this build compiles — because
+  there is no `&i32` here to be the type of the binding: `if x == 2` is rustc's
+  `E0277`, `take(x)` passed to an `i32` parameter (`fn take(n: i32)`) and
+  `let y: i32 = x` are rustc's `E0308`, and an assignment to the binding is
+  refused by both under different codes (`E0384` here, `E0308` in rustc, because
+  rustc refuses a type mismatch and this build a write to an immutable binding).
+  None of them is a program whose *output* differs: they are programs one
+  compiler builds and the other does not. `for x in arr` over an array by value is refused here
+  (`refusals/for_over_array_value.rs`) as is a `for` over a `&mut [T]`
+  (`refusals/for_over_mut_slice.rs`). `[v; N]` needs `Copy` — rustc's `E0277` —
+  and no struct in this build derives it, so a struct repeat is refused with
+  rustc's code; a repeat of a scalar is the supported form.
+- **Indexing shapes this build does not carry.** A range used as a value
+  (`let r = 0..3;`), a `for` over a `RangeFrom` (`for i in n..`), an empty array
+  literal (`let e: [i32; 0] = [];`) and an index into a temporary
+  (`[1, 2, 3][0]`) are refused by name where rustc accepts them; an assignment to
+  a field of an indexed value (`ps[0].x = 5`) is refused the same way
+  (`refusals/indexed_field_assign.rs`), because a place here projects through
+  fields and arrays, not through both at once, and a *borrow* of an element
+  (`&ps[0]`, `&mut a[0]`) is refused the same way
+  (`refusals/borrow_of_indexed_place.rs`) where rustc reads the element through
+  the borrow: borrow the array and index through the slice instead. A non-`Copy`
+  struct read out of an
+  array (`let p = ps[0]`) is a *copy* here where rustc's `E0508` refuses to move
+  one out, and an index or a range bound that is not `usize` (for one, `a[k]` or `&s[0..k]` with
+  `k: i32`) reports `E0308` where rustc reports `E0277`, so a refusal row cannot
+  carry rustc's code for it.
 - **Optimisation and codegen shape.** Every item is one module assembled by a
   system `llc`, so `-C opt-level` reaches LLVM and nothing above it. Programs
   whose result depends on optimiser behaviour (uninitialised reads, pointer
