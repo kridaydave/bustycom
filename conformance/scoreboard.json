@@ -4,7 +4,7 @@
   "subject": {
     "corpus": "conformance/corpus",
     "cases": 240,
-    "sha256": "7e9ee26cdfca5af2ad4c1d07096731f3a6e6e181411938e37be19e0649251d1e"
+    "sha256": "652bb6d4bbbe7c5b662909c985929a0c36f99b508a2f973d9c2d415c8d94e67f"
   },
   "compilers": {
     "rustc": "rustc 1.96.1 (31fca3adb 2026-06-26)",
@@ -13,16 +13,16 @@
     "bustc_sha256": "6ac8bdced31760cb"
   },
   "host": "poopmachine",
-  "measured_at": "2026-12-08T06:38:13Z",
-  "run_s": 89.9,
+  "measured_at": "2026-12-08T06:44:31Z",
+  "run_s": 82.7,
   "totals": {
     "cases": 240,
     "passed": 223,
     "refused": 17,
     "failed": 0,
-    "passed_behaviour": 147,
+    "passed_behaviour": 148,
     "passed_diagnostic": 75,
-    "passed_promoted": 1
+    "passed_promoted": 0
   },
   "categories": [
     {
@@ -858,7 +858,7 @@
     {
       "case": "conformance/corpus/crate/inner_attr.rs",
       "category": "crate",
-      "kind": "refuse",
+      "kind": "pass",
       "verdict": "passed",
       "rustc": {
         "status": "ran",
@@ -873,8 +873,7 @@
         "stdout": "x\n",
         "stdout_sha256": "73cb3858a687a8494ca3323053016282f3dad39d42cf62ca4e79dda2aac7d9ac",
         "exit": 0
-      },
-      "promote": true
+      }
     },
     {
       "case": "conformance/corpus/crate/item_attr.rs",
@@ -4920,9 +4919,7 @@
       "conformance/corpus/crate/enum_variant_payload.rs",
       "conformance/corpus/slice/empty_println.rs"
     ],
-    "ok": false,
-    "reasons": [
-      "conformance/corpus/crate/inner_attr.rs now compiles and matches rustc: a refusal the compiler outgrew must be promoted to `pass` and `min_passed` raised in the same commit"
-    ]
+    "ok": true,
+    "reasons": []
   }
 }
