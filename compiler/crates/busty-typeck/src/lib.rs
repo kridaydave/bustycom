@@ -2375,19 +2375,6 @@ impl<'a> Checker<'a> {
         Ok((llvm, ty))
     }
 
-    /// Whether a comparison operand is a place a borrow can name as it stands: a
-    /// local, a constant, or a field path from one of them, and no `*` anywhere —
-    /// a dereference is a read the value path below already takes, and asking
-    /// `check_place` for one answers a refusal that has nothing to do with the
-    /// comparison.
-    fn plain_place(&self, expr: &ExprTree) -> bool {
-        match &expr.kind {
-            ExprKind::Field { base, .. } => self.plain_place(base),
-            ExprKind::Path { .. } => self.is_place(expr),
-            _ => false,
-        }
-    }
-
     /// Whether an expression names a place a reference or a write can start from.
     fn is_place(&self, expr: &ExprTree) -> bool {
         match &expr.kind {
@@ -3138,20 +3125,28 @@ impl<'a> Checker<'a> {
         right: &ExprTree,
         span: Span,
     ) -> Option<Result<(Ty, TExprKind), ()>> {
-        // A name or a field path, never a `*place`: a dereference of a primitive
-        // reference is a read the value path below already takes, and asking
-        // `check_place` for one answers a refusal that has nothing to do with the
-        // comparison.
-        if !self.plain_place(left) || !self.plain_place(right) {
+        if !self.is_place(left) || !self.is_place(right) {
             return None;
         }
+        // A place this layer can borrow is one the comparison uses; one it cannot —
+        // the dereference of a primitive reference, `*a` on an `&u8` — is a *read*
+        // of each side instead, which is the value path below. The probe is
+        // speculative, so a place refused here takes its diagnostic back with it
+        // rather than leaving a refusal about a dereference on a comparison.
+        let mark = self.diags.checkpoint();
         let (left_place, left_ty) = match self.check_place(left) {
             Ok(found) => found,
-            Err(()) => return Some(Err(())),
+            Err(()) => {
+                self.diags.rewind(mark);
+                return None;
+            }
         };
         let (right_place, right_ty) = match self.check_place(right) {
             Ok(found) => found,
-            Err(()) => return Some(Err(())),
+            Err(()) => {
+                self.diags.rewind(mark);
+                return None;
+            }
         };
         self.comparison_call(
             op,

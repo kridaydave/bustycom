@@ -1183,10 +1183,11 @@ on, and a field outside that set is refused at the derive by its name:
   through a bound on a *builtin* trait, and this build resolves methods through
   impls it can see rather than through bounds on undeclared traits. Every derive on
   `struct W<T>` is refused (`refusals/derive_generic_parameter.rs`).
-- **`Clone` of a `Vec`, an `Option`, a `Box` or an array field.** There is no
-  element-wise copy of a vector here, and no clone of the other three, so the
-  derive refuses the field rather than writing a shallow copy — which would be two
-  owners of one buffer.
+- **`Clone` of a `Vec`, an `Option`, a `Box` or an array of a type this build
+  cannot copy.** There is no element-wise copy of a vector here, and no clone of
+  the other three, so the derive refuses the field rather than writing a shallow
+  copy — which would be two owners of one buffer. An array of a scalar or of a
+  `Copy` type is cloned and is not refused.
 - **`PartialEq`/`PartialOrd`/`Ord` over a `String` or `Vec` field.** A `String`
   comparison is not an operator this build lowers, and neither is `==` on two
   vectors.
@@ -1197,10 +1198,10 @@ on, and a field outside that set is refused at the derive by its name:
 - **`Hash` over an `Option`, a `Box`, a `Vec`, an array or a reference that is not
   `&str`.** The hasher this build carries mixes integers, `char`, `bool`, `&str`,
   `String` and a type with its own `Hash` impl.
-- **`Default` over a reference, a pointer, a function pointer or an array field**,
-  and over an enum: the first three have no zero value here, and an enum's empty
-  variant is what `#[default]` says, which this build does not read (rustc refuses
-  that one too, with `E0665`).
+- **`Default` over a reference other than `&str`, a pointer, a function pointer or
+  an array field**, and over an enum: the first three have no zero value here (a
+  `&str`'s is `""`), and an enum's empty variant is what `#[default]` says, which
+  this build does not read (rustc refuses that one too, with `E0665`).
 - **`PartialOrd` over a float.** rustc's `partial_cmp` answers nothing for a `NaN`
   pair, and this build's `PartialOrd` — `lt`/`le`/`gt`/`ge`, with no
   `Option<Ordering>` to answer in — would answer `Equal`.
@@ -1236,8 +1237,8 @@ Three more differences are semantic rather than a refusal:
   writes the impl, and the `{:?}` of a value of it fails at code generation because
   a reference to a zero-sized type has no storage in this build — the same
   limitation a hand-written `impl Debug for Empty` meets (`p40_derives` carries no
-  unit *struct* for that reason; its unit-shaped type derives `Clone`, `Debug` and
-  `PartialEq` without being printed).
+  unit *struct* for that reason; its unit-shaped shape is `Token::End`, a variant
+  of an enum that prints by name rather than as a struct).
 
 The inter-derive obligations keep rustc's codes: `Copy` without `Clone` and `Eq`
 without `PartialEq` are `E0277`, a `Copy` over a field that is not `Copy` is

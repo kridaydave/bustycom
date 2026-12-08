@@ -62,9 +62,6 @@ impl Builtin {
 pub enum Registered {
     /// A derive this compiler writes from the type's shape.
     Builtin(Builtin),
-    /// A std derive whose semantics this build does not carry: refused by name,
-    /// with the reason, before any proc-macro lookup can call it undeclared.
-    Refused(&'static str),
     /// Not a builtin name: it names a derive a proc-macro crate may declare.
     Foreign,
 }
@@ -341,7 +338,21 @@ fn clone_impl(shape: &Shape) -> Result<String, Refusal> {
                 describe(&field.ty)
             )));
         }
+        // A field whose clone is a method call there is nothing to resolve: `Option`
+        // and `Box` are types the compiler owns and answers no `clone` through, and
+        // an array of a type this build cannot copy has no element-wise copy either.
+        // Refused by name where the derive is written, rather than written as an
+        // impl that fails to compile at the call site.
+        let unbuilt = |what: &str| {
+            Refusal::not_built(format!(
+                "a `#[derive(Clone)]` on a field of type {}: this build clones a `String`'s bytes and a scalar's value, and has no clone of {what} yet",
+                describe(&field.ty)
+            ))
+        };
         match &field.ty {
+            TySrc::App { name, .. } if name == "Option" => Err(unbuilt("an `Option`")),
+            TySrc::App { name, .. } if name == "Box" => Err(unbuilt("a `Box`")),
+            TySrc::Array { elem, .. } if !copied(elem) => Err(unbuilt("an array of a type it cannot copy")),
             TySrc::Unsupported(text) => Err(Refusal::not_built(format!("a `#[derive(Clone)]` on a field of type {text}"))),
             _ => Ok(format!("{place}.clone()")),
         }

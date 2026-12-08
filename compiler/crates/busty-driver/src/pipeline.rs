@@ -2365,9 +2365,6 @@ fn expand_derives(items: &mut Vec<ItemTree>, inv: &Invocation, diags: &mut Diags
         for derive in &derives {
             match crate::derive::registry(&derive.name) {
                 crate::derive::Registered::Builtin(_) => builtin.push(derive),
-                crate::derive::Registered::Refused(reason) => {
-                    diags.error(Code::UNSUPPORTED, derive.span, reason);
-                }
                 crate::derive::Registered::Foreign => {
                     // A derive with no proc-macro crate linked is a missing
                     // dependency, not a macro that answered nothing: refused by

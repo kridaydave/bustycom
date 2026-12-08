@@ -3764,31 +3764,43 @@ fn copy_impls_are_plain(res: &mut Resolution, diags: &mut Diags) {
             continue;
         }
         let Ty::Adt(def) = res.head(header.self_ty) else { continue };
-        res.copies.insert(def);
         let Some(adt) = res.adt(def) else { continue };
         let Some(layout) = res.layout(def) else { continue };
+        let mut refused = false;
         for (variant, laid) in layout.variants.iter().enumerate() {
             for (index, field_ty) in laid.fields.iter().enumerate() {
                 if copyable_field(res, *field_ty) {
                     continue;
                 }
                 let field = adt.field(variant as u32, index as u32);
-                let named = field.and_then(|field| field.name.clone());
-                let what = match named {
+                let what = match field.and_then(|field| field.name.clone()) {
                     Some(name) => format!("field `{name}`"),
                     None => format!("field `{index}`"),
                 };
+                let shown = match *field_ty {
+                    Ty::Param(_) | Ty::GenVar(_) => "a generic parameter".to_owned(),
+                    other => res.ty_name(other),
+                };
                 diags.error(
                     Code::COPY_NOT_IMPLEMENTED,
-                    header.span,
+                    field.map_or(header.span, |field| field.span),
                     format!(
-                        "the trait `Copy` cannot be implemented for this type: {what} of `{}` has type `{}`, which is not `Copy` (a `String`, a `Vec`, a `Box` and a `&mut` own what they point at)",
-                        adt.name,
-                        res.ty_name(*field_ty)
+                        "the trait `Copy` cannot be implemented for this type: {what} of `{}` has type `{shown}`, which is not `Copy` (a `String`, a `Vec`, a `Box`, a `&mut` and a generic parameter own what they point at)",
+                        adt.name
                     ),
                 );
+                refused = true;
                 break;
             }
+            if refused {
+                break;
+            }
+        }
+        // Only an impl whose every field checked out makes the type copyable: a
+        // refused one is a diagnostic the phase carries, not a marker a later pass
+        // may read.
+        if !refused {
+            res.copies.insert(def);
         }
     }
 }
@@ -3799,15 +3811,23 @@ fn copy_impls_are_plain(res: &mut Resolution, diags: &mut Diags) {
 fn copyable_field(res: &Resolution, ty: Ty) -> bool {
     match ty {
         Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Float(_) | Ty::Unit | Ty::Never | Ty::Str => true,
-        Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::Slice { .. } | Ty::RawPtr { .. } | Ty::FnPtr(_) | Ty::FnItem(_) => true,
-        Ty::Param(_) | Ty::ParamRef { .. } | Ty::GenVar(_) | Ty::GenRef { .. } | Ty::App(_) | Ty::AppRef { .. } => true,
+        // A shared borrow is a value with no owner; a mutable one is not `Copy` in
+        // rustc either, and two `&mut` to one place is the aliasing rule the marker
+        // exists to keep.
+        Ty::Ref { mutable: true, .. } | Ty::PrimRef { mutable: true, .. } | Ty::OptRef { mutable: true, .. } => false,
+        Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::OptRef { .. } => true,
+        Ty::Slice { .. } | Ty::RawPtr { .. } | Ty::FnPtr(_) | Ty::FnItem(_) => true,
+        // A parameter is `Copy` only where the impl's own bound says so, and this
+        // build reads no bound on a builtin trait: rustc answers E0204 for
+        // `impl<T> Copy for W<T>`, and so does this pass.
+        Ty::Param(_) | Ty::ParamRef { .. } | Ty::GenVar(_) | Ty::GenRef { .. } | Ty::App(_) | Ty::AppRef { .. } => false,
         Ty::IntVar(_) | Ty::FloatVar(_) => true,
         Ty::Adt(def) => res.implements_builtin(Ty::Adt(def), "Copy"),
         Ty::Array { elem, .. } | Ty::Option { elem } => match elem {
             ElemTy::Adt(def) => res.implements_builtin(Ty::Adt(def), "Copy"),
             _ => true,
         },
-        Ty::String | Ty::Vec { .. } | Ty::Box(_) | Ty::Closure(_) | Ty::Ptr(_) | Ty::OptRef { .. } => false,
+        Ty::String | Ty::Vec { .. } | Ty::Box(_) | Ty::Closure(_) | Ty::Ptr(_) => false,
     }
 }
 

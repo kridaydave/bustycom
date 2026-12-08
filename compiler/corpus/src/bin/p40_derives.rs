@@ -68,6 +68,7 @@ fn main() {
     // only in `minor`, so a derive that compared the wrong field would answer
     // wrongly here rather than equally.
     println!("{} {} {}", c > b, b < c, b < a);
+    println!("{} {}", b <= a, c >= b);
     println!("{} {}", Op::Tilde < Op::Caret, Op::Caret < Op::Exact);
     println!("{}", Token::Span(0, 1) < Token::Span(0, 2));
     println!("{}", Token::Word(9) < Token::Span(0, 0));
