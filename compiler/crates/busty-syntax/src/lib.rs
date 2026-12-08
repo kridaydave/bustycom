@@ -1460,16 +1460,20 @@ impl Frontend for SynFrontend {
                 // filtered here, before anything is lowered, so the tree holds only
                 // what the crate is built with.
                 let items = ast.items.iter().filter_map(|item| item_tree(item, &lines, file, &self.cfg)).collect();
-                // A doc comment is an inner attribute to `syn` (`#![doc = "…"]`)
-                // and decides nothing: `//!` at the top of a file is documentation,
-                // not a `#![no_std]`. Only the attributes that can change what the
-                // file means are carried, by name, for the driver to decide on.
-                let attrs = ast
-                    .attrs
-                    .iter()
-                    .filter(|attr| !attr.path().is_ident("doc"))
-                    .map(|attr| dotted(&attr.path()))
-                    .collect();
+                // The header goes through the same `cfg`/`cfg_attr` evaluation an
+                // item's attributes get, because a real crate's root uses it:
+                // semver opens with `#![cfg_attr(not(feature = "std"), no_std)]`,
+                // which is `no_std` when the feature is off and nothing when it is
+                // on. What survives is carried by name for the driver to judge; a
+                // `#![cfg(…)]` that is false leaves the crate empty, and rather
+                // than compile nothing silently it is carried as `cfg` and refused
+                // by name. A doc comment (`//!`) decides nothing and is dropped by
+                // the same pass.
+                let mut resolved = Vec::new();
+                let attrs: Vec<String> = match push_attrs(&ast.attrs, &self.cfg, &mut resolved) {
+                    Some(()) => resolved.into_iter().map(|attr| attr.path).collect(),
+                    None => vec!["cfg".to_owned()],
+                };
                 Some(ParsedFile { file, items, attrs })
             }
             Err(err) => {
