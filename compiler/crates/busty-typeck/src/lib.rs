@@ -145,6 +145,12 @@ pub enum TExprKind {
     /// `make().x`. The base is materialised into a temporary and the field read
     /// out of it.
     ReadField { base: Box<TExpr>, deref: bool, index: u32 },
+    /// `*expr` where the expression is a value rather than a place:
+    /// `*m.lock().unwrap()`. The base is materialised into a temporary, and
+    /// `via_field` says the value is one of the standard library's smart pointers
+    /// — one word holding the address of what it points at — so the read steps
+    /// through the pointer word first.
+    DerefRead { base: Box<TExpr>, via_field: bool },
     /// `&place` / `&mut place`.
     Borrow { place: TPlace, mutable: bool },
     /// `[a, b, c]`: every element, in source order.
@@ -371,7 +377,7 @@ fn shift_expr(expr: &mut TExpr) {
             shift_place(place);
             shift_expr(value);
         }
-        TExprKind::ReadField { base, .. } => shift_expr(base),
+        TExprKind::ReadField { base, .. } | TExprKind::DerefRead { base, .. } => shift_expr(base),
         TExprKind::Binary(_, left, right) => {
             shift_expr(left);
             shift_expr(right);
@@ -1143,6 +1149,16 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
+            // Two addresses are one type when their pointees are, whatever order
+            // the pool interned them in: a standard library primitive's return type
+            // is built from a settled argument on one path and from a variable on
+            // another, and both name the same address.
+            (Ty::Ptr(left), Ty::Ptr(right)) => {
+                let left = *self.store.pointees.get(left as usize)?;
+                let right = *self.store.pointees.get(right as usize)?;
+                let joined = self.unify(left, right)?;
+                Some(Ty::Ptr(self.store.intern_pointee(joined)))
+            }
             (Ty::GenVar(i), other) | (other, Ty::GenVar(i)) => match self.generic[i as usize].0 {
                 Some(bound) => self.unify(bound, other),
                 None => {
@@ -1571,7 +1587,7 @@ impl<'a> Checker<'a> {
             return Err(());
         }
         let Some(llvm) = self.layout_index(def, 0, index) else { return Err(()) };
-        let ty = self.res.subst_shape(adt.variants[0].fields[index as usize].ty, &args);
+        let ty = self.res.subst_shape(&mut *self.store, adt.variants[0].fields[index as usize].ty, &args);
         Ok((llvm, ty))
     }
 
@@ -1585,6 +1601,7 @@ impl<'a> Checker<'a> {
                 self.lookup_local(&segments[0]).is_some() || self.captured_name(&segments[0])
             }
             ExprKind::Field { base, .. } => self.is_place(base),
+            ExprKind::Unary(UnOp::Deref, inner) => self.is_place(inner),
             _ => false,
         }
     }
@@ -2357,15 +2374,15 @@ impl<'a> Checker<'a> {
         let inst: Vec<Ty> = params.iter().map(|_| self.fresh_generic(span)).collect();
         let mut shape = FnSig { params: Vec::with_capacity(sig.params.len()), ret: sig.ret };
         for param in &sig.params {
-            shape.params.push(self.res.subst_shape(*param, &inst));
+            shape.params.push(self.res.subst_shape(&mut *self.store, *param, &inst));
         }
-        shape.ret = self.res.subst_shape(sig.ret, &inst);
+        shape.ret = self.res.subst_shape(&mut *self.store, sig.ret, &inst);
         // A parameter whose type is a generic argument with a `Fn(..)` bound tells a
         // closure written as the argument what its own signature is: that is where
         // `apply(|x| x * 2, 3)` reads `x`'s type from.
         let mut hints: Vec<Option<FnSig>> = Vec::with_capacity(sig.params.len());
         for param in &sig.params {
-            let hint = match self.res.subst_shape(*param, &inst) {
+            let hint = match self.res.subst_shape(&mut *self.store, *param, &inst) {
                 // The generic argument is found by the position it has in `inst`,
                 // not by its own index: the open arguments are created in template
                 // order, and a closure written earlier in the same body has already
@@ -2376,8 +2393,8 @@ impl<'a> Checker<'a> {
                     .and_then(|index| params.get(index))
                     .and_then(|param| param.call.as_ref())
                     .map(|bound| FnSig {
-                        params: bound.sig.params.iter().map(|ty| self.res.subst_shape(*ty, &inst)).collect(),
-                        ret: self.res.subst_shape(bound.sig.ret, &inst),
+                        params: bound.sig.params.iter().map(|ty| self.res.subst_shape(&mut *self.store, *ty, &inst)).collect(),
+                        ret: self.res.subst_shape(&mut *self.store, bound.sig.ret, &inst),
                     }),
                 _ => None,
             };
@@ -2749,6 +2766,17 @@ impl<'a> Checker<'a> {
                 }
                 None => ty,
             },
+            // An address settles its pointee: `__ptr<?0>` is `__ptr<Config>` once
+            // the argument is known, and two addresses of the same type are one
+            // type — which is what keeps `OnceLock<Config>::get`'s return type and
+            // the value its body builds the same instantiation.
+            Ty::Ptr(pointee) => match self.store.pointees.get(pointee as usize).copied() {
+                Some(target) => {
+                    let settled = self.settled(target);
+                    Ty::Ptr(self.store.intern_pointee(settled))
+                }
+                None => ty,
+            },
             other => other,
         }
     }
@@ -2763,7 +2791,7 @@ impl<'a> Checker<'a> {
             return self.unify(ty, method.self_ty).is_some();
         }
         let vars: Vec<Ty> = method.impl_params.iter().map(|_| self.fresh_generic(span)).collect();
-        let expected = self.res.subst_shape(method.self_ty, &vars);
+        let expected = self.res.subst_shape(&mut *self.store, method.self_ty, &vars);
         if self.unify(ty, expected).is_none() {
             return false;
         }
@@ -2793,7 +2821,7 @@ impl<'a> Checker<'a> {
         if self.is_bare_template(self_ty) {
             return vars;
         }
-        let expected = self.res.subst_shape(method.self_ty, &vars);
+        let expected = self.res.subst_shape(&mut *self.store, method.self_ty, &vars);
         let _ = self.unify(self_ty, expected);
         vars
     }
@@ -2801,11 +2829,17 @@ impl<'a> Checker<'a> {
     /// A signature with its impl parameters substituted: the shape a call's
     /// arguments are checked against.
     fn shape_of_sig(&mut self, sig: &FnSig, inst: &[Ty]) -> FnSig {
+        // The arguments are settled first: an impl parameter bound during the
+        // lookup is a `GenVar` that already stands for a concrete type, and a shape
+        // built from the variable rather than from the type is a different
+        // instantiation from the one the callee's own body was checked at.
+        let inst: Vec<Ty> = inst.iter().map(|ty| self.settled(*ty)).collect();
+        let inst = inst.as_slice();
         let mut params = Vec::with_capacity(sig.params.len());
         for param in &sig.params {
-            params.push(self.res.subst_shape(*param, inst));
+            params.push(self.res.subst_shape(&mut *self.store, *param, inst));
         }
-        let ret = self.res.subst_shape(sig.ret, inst);
+        let ret = self.res.subst_shape(&mut *self.store, sig.ret, inst);
         FnSig { params, ret }
     }
 
@@ -2912,7 +2946,7 @@ impl<'a> Checker<'a> {
 
     fn variant_field_tys(&mut self, def: DefId, inst: &[Ty], variant: u32) -> Option<Vec<Ty>> {
         let fields: Vec<Ty> = self.res.adt(def)?.variants.get(variant as usize)?.fields.iter().map(|f| f.ty).collect();
-        Some(fields.into_iter().map(|ty| self.res.subst_shape(ty, inst)).collect())
+        Some(fields.into_iter().map(|ty| self.res.subst_shape(&mut *self.store, ty, inst)).collect())
     }
 
     /// A method call: resolve through the receiver's type, check the receiver
@@ -3162,7 +3196,7 @@ impl<'a> Checker<'a> {
     /// summed. `llc` builds one node per element of the whole type, so `[P; 2]`
     /// with a 40000-element field in `P` is 80000 and not 2.
     fn laid_out_elements(&mut self, ty: Ty) -> u64 {
-        laid_out_shape(self.res, ty)
+        laid_out_shape(self.res, &mut *self.store, ty)
     }
 
     /// The bound applied to a type the checker *built* rather than read: a
@@ -4133,6 +4167,68 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// The argument a standard library smart pointer is of, for a type that may
+    /// still be an open application inside a body: `Arc<Point>` answers with
+    /// `Point`, and every other type with `None`.
+    fn smart_pointer_argument(&self, ty: Ty) -> Option<Ty> {
+        let (template, args) = match ty {
+            Ty::App(app) => {
+                let (def, args) = self.res.apps.get(app as usize)?;
+                (*def, args.clone())
+            }
+            Ty::Adt(def) => match self.res.instance(def) {
+                Some(row) => (row.template, row.args.clone()),
+                None => (def, Vec::new()),
+            },
+            _ => return None,
+        };
+        let smart = self.res.builtin.arc == Some(template) || self.res.builtin.mutex_guard == Some(template);
+        match smart {
+            true => args.first().copied(),
+            false => None,
+        }
+    }
+
+    /// What a dereference reads, and whether it has to step through a smart
+    /// pointer's word first: a `&T` and a captured address are already the address
+    /// of the value, while `Arc<T>` and the guard a `Mutex` hands out are one word
+    /// holding it.
+    fn deref_target(&mut self, ty: Ty, span: Span) -> Result<(bool, Ty), ()> {
+        match self.representative(ty) {
+            Ty::Ref { def, .. } => Ok((false, Ty::Adt(def))),
+            Ty::AppRef { app, .. } => Ok((false, Ty::App(app))),
+            Ty::Ptr(pointee) => match self.store.pointees.get(pointee as usize).copied() {
+                Some(target) => Ok((false, target)),
+                None => {
+                    refusal(self.diags, span, "a dereference of an address this build has no type for");
+                    Err(())
+                }
+            },
+            Ty::Adt(_) | Ty::App(_) => match self.smart_pointer_argument(ty) {
+                Some(target) => Ok((true, target)),
+                None => {
+                    self.diags.error(
+                        Code::CANNOT_DEREF,
+                        span,
+                        format!(
+                            "type `{}` cannot be dereferenced: only a reference and the standard library's smart pointers have a target",
+                            self.res.ty_name(ty)
+                        ),
+                    );
+                    Err(())
+                }
+            },
+            other => {
+                self.diags.error(
+                    Code::CANNOT_DEREF,
+                    span,
+                    format!("type `{}` cannot be dereferenced", self.res.ty_name(other)),
+                );
+                Err(())
+            }
+        }
+    }
+
     fn check_place(&mut self, expr: &ExprTree) -> Result<(TPlace, Ty), ()> {
         match &expr.kind {
             ExprKind::Path { segments, .. } if segments.len() == 1 => {
@@ -4145,6 +4241,15 @@ impl<'a> Checker<'a> {
                     Some(access) => Ok((self.capture_place(access), ty)),
                     None => Ok((TPlace { local, projections: Vec::new() }, ty)),
                 }
+            }
+            ExprKind::Unary(UnOp::Deref, inner) => {
+                let (mut place, ty) = self.check_place(inner)?;
+                let (via_field, target) = self.deref_target(ty, expr.span)?;
+                if via_field {
+                    place.projections.push(TProjection::Field(0));
+                }
+                place.projections.push(TProjection::Deref);
+                Ok((place, target))
             }
             ExprKind::Field { base, field, field_span } => {
                 let (mut place, base_ty) = self.check_place(base)?;
@@ -4232,6 +4337,78 @@ impl<'a> Checker<'a> {
             projections.push(TProjection::Field(access.field));
             if access.by_ref {
                 projections.push(TProjection::Deref);
+            }
+        }
+        // `*g = value`: the dereferences the place was written with, walked the
+        // way the fields below are. A write through a shared reference is E0596;
+        // through a `MutexGuard` it is a write through `&mut`, which needs the
+        // binding to be `mut` exactly as `*g = …` does in rustc.
+        for _ in 0..place.derefs {
+            match self.representative(ty) {
+                Ty::Ref { def, mutable } => {
+                    writable = mutable;
+                    through_shared |= !mutable;
+                    projections.push(TProjection::Deref);
+                    ty = Ty::Adt(def);
+                }
+                Ty::AppRef { app, mutable } => {
+                    writable = mutable;
+                    through_shared |= !mutable;
+                    projections.push(TProjection::Deref);
+                    ty = Ty::App(app);
+                }
+                Ty::Ptr(pointee) => {
+                    match self.store.pointees.get(pointee as usize).copied() {
+                        Some(target) => {
+                            projections.push(TProjection::Deref);
+                            ty = target;
+                        }
+                        None => {
+                            refusal(self.diags, place.span, "a write through an address this build has no type for");
+                            return Err(());
+                        }
+                    }
+                }
+                Ty::App(_) => {
+                    match self.smart_pointer_argument(ty) {
+                        Some(target) => {
+                            projections.push(TProjection::Field(0));
+                            projections.push(TProjection::Deref);
+                            ty = target;
+                        }
+                        None => {
+                            refusal(self.diags, place.span, "a write through a value that is not a pointer");
+                            return Err(());
+                        }
+                    }
+                }
+                Ty::Adt(def) => {
+                    let (via_field, target) = match self.res.builtin_kind(def) {
+                        Some((busty_store::BuiltinKind::Arc, args)) => {
+                            through_shared = true;
+                            (true, args.first().copied())
+                        }
+                        Some((busty_store::BuiltinKind::MutexGuard, args)) => (true, args.first().copied()),
+                        _ => {
+                            refusal(self.diags, place.span, "a write through a value that is not a pointer");
+                            return Err(());
+                        }
+                    };
+                    let Some(target) = target else {
+                        refusal(self.diags, place.span, "a write through a smart pointer with no argument");
+                        return Err(());
+                    };
+                    if via_field {
+                        projections.push(TProjection::Field(0));
+                    }
+                    projections.push(TProjection::Deref);
+                    ty = target;
+                }
+                other => {
+                    let _ = other;
+                    refusal(self.diags, place.span, "a write through a value that is not a pointer");
+                    return Err(());
+                }
             }
         }
         for field in &place.fields {
@@ -5520,7 +5697,7 @@ impl<'a> Checker<'a> {
                 }
                 let mut variant_def = variant_def;
                 for field in &mut variant_def.fields {
-                    field.ty = self.res.subst_shape(field.ty, &inst);
+                    field.ty = self.res.subst_shape(&mut *self.store, field.ty, &inst);
                 }
                 // Every initialiser against the variant's own fields, in
                 // declaration order: a missing field is E0063, an unknown one
@@ -5587,6 +5764,20 @@ impl<'a> Checker<'a> {
                     AdtKind::Enum => Some(variant),
                 };
                 (self.res.app(def, inst.clone()), TExprKind::Struct { def, inst, variant: variant_kind, fields: checked })
+            }
+            ExprKind::Unary(UnOp::Deref, inner) => {
+                // A dereference is a projection on a place, exactly as a field is:
+                // `*g` reads through what `g` holds. When the base is not a place
+                // (`*m.lock().unwrap()`) its value goes into a temporary first, the
+                // same shape a field of a temporary takes.
+                if self.is_place(expr) {
+                    let (place, ty) = self.check_place(expr)?;
+                    (ty, TExprKind::Read { place })
+                } else {
+                    let base = self.check_expr(inner, None)?;
+                    let (via_field, ty) = self.deref_target(base.ty, span)?;
+                    (ty, TExprKind::DerefRead { base: Box::new(base), via_field })
+                }
             }
             ExprKind::Unary(op, inner) => {
                 let inner = self.check_expr(inner, None)?;
@@ -5905,7 +6096,7 @@ fn finalize_body(
             // the refusal names, and the count is the count of the type at that line
             // — the whole value, however many instances it nests.
             let ty = local.ty;
-            let elements = laid_out_shape(ctx.res, ty);
+            let elements = laid_out_shape(ctx.res, &mut *ctx.store, ty);
             ctx.pending_instances.clear();
             ctx.report_instance(local.span, elements);
         }
@@ -6021,6 +6212,16 @@ impl Finalize<'_> {
                 }
                 Ty::Int(IntTy::I32)
             }
+            // An address settles its pointee: a body may hold `__ptr<?0>` from one
+            // path and `__ptr<Config>` from another, and the two are one type once
+            // `?0` is known. Interning is what makes them one.
+            Ty::Ptr(pointee) => match self.store.pointees.get(pointee as usize).copied() {
+                Some(target) => {
+                    let settled = self.resolve(target);
+                    Ty::Ptr(self.store.intern_pointee(settled))
+                }
+                None => ty,
+            },
             Ty::App(id) => {
                 let Some((def, args)) = self.res.apps.get(id as usize).cloned() else { return ty };
                 let args: Vec<Ty> = args.into_iter().map(|arg| self.resolve(arg)).collect();
@@ -6041,7 +6242,7 @@ impl Finalize<'_> {
                         // constructed one is measured: `Pair { a: [0; 40000], b: [1;
                         // 40000] }` writes no type, and `E::V([..], [..])` writes only
                         // its payloads.
-                        if !self.reported_size && laid_out_shape(self.res, Ty::Adt(clone)) > busty_store::MAX_ARRAY_LEN
+                        if !self.reported_size && laid_out_shape(self.res, &mut *self.store, Ty::Adt(clone)) > busty_store::MAX_ARRAY_LEN
                             && !self.pending_instances.contains(&clone)
                         {
                             // The refusal needs the line that wrote the type, and a
@@ -6372,7 +6573,7 @@ impl Finalize<'_> {
         if !self.reported_size && self.span != Span::DUMMY {
             // A value the body builds or passes is refused here, with its own
             // count at its own line, when no binding already carried it.
-            let elements = laid_out_shape(self.res, expr.ty);
+            let elements = laid_out_shape(self.res, &mut *self.store, expr.ty);
             if elements > busty_store::MAX_ARRAY_LEN {
                 self.pending_instances.clear();
                 self.report_instance(self.span, elements);
@@ -6558,7 +6759,7 @@ impl Finalize<'_> {
                 self.expr(slice, false);
                 self.block(body);
             }
-            TExprKind::ReadField { base, .. } => self.expr(base, false),
+            TExprKind::ReadField { base, .. } | TExprKind::DerefRead { base, .. } => self.expr(base, false),
             TExprKind::Struct { def, inst, fields, .. } => {
                 if !inst.is_empty() {
                     let args: Vec<Ty> = inst.iter().map(|arg| self.resolve(*arg)).collect();
@@ -6702,6 +6903,9 @@ fn borrowed_pointee(ty: Ty) -> Option<DefId> {
 
 fn write_text(place: &busty_syntax::PlaceTree) -> String {
     let mut text = place.base.clone();
+    for _ in 0..place.derefs {
+        text.insert(0, '*');
+    }
     for field in &place.fields {
         text.push('.');
         text.push_str(&field.describe());
@@ -6753,9 +6957,9 @@ fn printf_format(format: &str, args: &[TExpr]) -> Option<String> {
 /// The elements a type lays out, for a pass holding `Resolution` but not a
 /// `Checker`: an array's length times what its element holds, an ADT's fields
 /// summed, and an instantiation measured through the fields its arguments give it.
-fn laid_out_shape(res: &mut Resolution, ty: Ty) -> u64 {
+fn laid_out_shape(res: &mut Resolution, store: &mut busty_store::Store, ty: Ty) -> u64 {
     match ty {
-        Ty::Array { elem, len } => len.saturating_mul(laid_out_shape(res, elem.ty()).max(1)),
+        Ty::Array { elem, len } => len.saturating_mul(laid_out_shape(res, store, elem.ty()).max(1)),
         Ty::App(id) => {
             let Some((def, args)) = res.apps.get(id as usize).cloned() else { return 0 };
             let fields: Vec<Ty> = res
@@ -6764,8 +6968,8 @@ fn laid_out_shape(res: &mut Resolution, ty: Ty) -> u64 {
                 .unwrap_or_default();
             let mut total = 0u64;
             for field in fields {
-                let ty = res.subst_shape(field, &args);
-                total = total.saturating_add(laid_out_shape(res, ty));
+                let ty = res.subst_shape(store, field, &args);
+                total = total.saturating_add(laid_out_shape(res, store, ty));
             }
             total
         }
@@ -6776,7 +6980,7 @@ fn laid_out_shape(res: &mut Resolution, ty: Ty) -> u64 {
                 .unwrap_or_default();
             let mut total = 0u64;
             for field in fields {
-                total = total.saturating_add(laid_out_shape(res, field));
+                total = total.saturating_add(laid_out_shape(res, store, field));
             }
             total
         }

@@ -225,12 +225,29 @@ fn json_string(text: &str) -> String {
 /// linker driver, exactly as rustc does when it is not given `-C linker-flavor`.
 pub trait Linker {
     fn link(&mut self, objects: &[Object], out: &Path, inv: &Invocation) -> Result<(), String>;
+    /// Put a library's objects into one archive: an `.rlib` is an `ar` archive of
+    /// the objects a crate emitted, beside the metadata `cargo` reads.
+    fn archive(&mut self, objects: &[Object], out: &Path) -> Result<(), String>;
 }
 
 /// The system C compiler, which is what rustc uses on this host too.
 pub struct CcLinker;
 
 impl Linker for CcLinker {
+    fn archive(&mut self, objects: &[Object], out: &Path) -> Result<(), String> {
+        let ar = std::env::var("AR").unwrap_or_else(|_| "ar".to_owned());
+        let mut cmd = std::process::Command::new(&ar);
+        cmd.arg("crs").arg(out);
+        for object in objects {
+            cmd.arg(&object.name);
+        }
+        match cmd.output() {
+            Ok(output) if output.status.success() => Ok(()),
+            Ok(output) => Err(format!("{} failed: {}", ar, String::from_utf8_lossy(&output.stderr))),
+            Err(e) => Err(format!("could not run {ar}: {e}")),
+        }
+    }
+
     fn link(&mut self, objects: &[Object], out: &Path, inv: &Invocation) -> Result<(), String> {
         let cc = inv.codegen.linker.clone().unwrap_or_else(|| "cc".to_owned());
         let mut cmd = std::process::Command::new(&cc);
@@ -290,8 +307,14 @@ pub struct Session {
     pub error_format_hint: ErrorFormat,
     /// The per-phase readings, written only when a run asked for them.
     pub stamps: PhaseStamps,
-    /// Bodies that went through the item pass.
+    /// Bodies of this crate that went through the item pass. The standard library
+    /// this build carries is spliced into the crate like any other item, and its
+    /// bodies are not the crate's own: a count of the crate's items is what the
+    /// budget rows are written in.
     pub items_checked: u32,
+    /// The file the prelude was parsed from, so a body can be told from the
+    /// standard library's own.
+    pub prelude_file: Option<busty_span::FileId>,
     /// Objects the backend produced.
     pub objects: u32,
     /// Every object file this run wrote, so a failed build can take them back:
@@ -331,6 +354,7 @@ impl Session {
             error_format_hint: ErrorFormat::Human,
             stamps: PhaseStamps::from_env(),
             items_checked: 0,
+            prelude_file: None,
             objects: 0,
             written: Vec::new(),
             bodies: Vec::new(),
@@ -517,6 +541,32 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         );
         return finish(s, inv, input_path.as_deref());
     }
+    // The standard library this build carries is source, and it is spliced in
+    // here, before module loading: it is a `mod std` item like any the crate could
+    // write, so every later phase — expansion, import resolution, the type
+    // checker, codegen — sees ordinary declarations at the paths a program writes.
+    // It is read from a file of its own so a diagnostic can point at it.
+    {
+        let text = crate::prelude::SOURCE;
+        let Some(file) = s.sources.add("<std prelude>".to_owned(), text.to_owned()) else {
+            s.diags.error(Code::UNSUPPORTED, Span::DUMMY, "more than 65,535 source files");
+            return finish(s, inv, input_path.as_deref());
+        };
+        match s.frontend.parse_file(file, text, &mut s.diags) {
+            Some(prelude) if !s.diags.has_errors() => {
+                s.prelude_file = Some(file);
+                // The prelude is one item; a change that makes it more is still
+                // spliced in order, ahead of the crate's own.
+                let mut items = prelude.items;
+                items.append(&mut parsed.items);
+                parsed.items = items;
+            }
+            _ => {
+                s.stamps.stamp(Phase::Parse, &s.store);
+                return finish(s, inv, input_path.as_deref());
+            }
+        }
+    }
     // The directory a root's `mod name;` is looked up in is the root file's own
     // directory, whatever the root is called: a crate root is not a module, so its
     // name says nothing about where its children live. A root read from stdin has
@@ -693,16 +743,42 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     // that asked for them and before the ones later call sites ask for, which is
     // the order the source reads and the order a reader fixes errors in.
     let mut work: std::collections::VecDeque<Job> = std::collections::VecDeque::new();
+    // A body is compiled when something reaches it. The standard library this build
+    // carries is spliced into every crate, so seeding the list with *every* body
+    // would compile and emit the whole prelude for a crate that names none of it —
+    // 27 objects for a `hello`, and an archive full of them for a library. So the
+    // list starts with the crate's own bodies and grows as calls name the rest.
+    let mut body_of: std::collections::HashMap<DefId, u32> = std::collections::HashMap::new();
     for body in bodies {
         let owner = s.store.bodies.get(body as usize).map(|row| row.owner).unwrap_or(0);
+        body_of.insert(owner, body);
         if !resolution.params(owner).is_empty() {
+            continue;
+        }
+        if s.store.defs.get(owner as usize).map(|row| Some(row.file) == s.prelude_file).unwrap_or(false) {
             continue;
         }
         work.push_back(Job { instance: owner, template: owner, body, args: Vec::new(), chain: Vec::new() });
     }
+    let mut scheduled: std::collections::HashSet<DefId> = work.iter().map(|job| job.instance).collect();
+    // The `std` primitives the backend emits itself, by def. The names come from
+    // the prelude, and an instantiation clones the row it was built from — so the
+    // clone carries the same name and is added here as it is created, which is
+    // what keeps a lookup by def the whole of the match.
+    let mut intrinsics: Vec<(u32, String)> = (0..s.store.defs.len() as u32)
+        .filter_map(|def| {
+            let name = s.store.defs.get(def as usize).and_then(|row| s.store.get_str(row.name))?;
+            match name.starts_with("__busty_") {
+                true => Some((def, name.to_owned())),
+                false => None,
+            }
+        })
+        .collect();
     let mut position = 0usize;
     while let Some(job) = work.pop_front() {
-        s.items_checked += 1;
+        if s.store.defs.get(job.instance as usize).map(|row| Some(row.file) != s.prelude_file).unwrap_or(true) {
+            s.items_checked += 1;
+        }
         // A non-generic body is taken out of the session and dropped when its
         // object exists. A *template* is cloned instead, because the next call site
         // checks it again: its AST is therefore resident for the whole compilation,
@@ -818,6 +894,31 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
             }
             closure_bodies.push((closure, closure_mir));
         }
+        // Every instantiation this body asked for is a def of its own, and one whose
+        // template is an intrinsic is the same primitive under a new name.
+        for row in &resolution.instances {
+            if intrinsics.iter().any(|(def, _)| *def == row.def) {
+                continue;
+            }
+            let Some(name) = intrinsics.iter().find(|(def, _)| *def == row.template).map(|(_, name)| name.clone()) else {
+                continue;
+            };
+            intrinsics.push((row.def, name));
+        }
+        // Everything this body calls is a body that has to exist too: a function
+        // item is compiled when it is called or when its address is taken, never
+        // because it was declared.
+        for callee in busty_mir::callees(&mir) {
+            if scheduled.contains(&callee) {
+                continue;
+            }
+            if !resolution.params(callee).is_empty() {
+                continue;
+            }
+            let Some(body) = body_of.get(&callee).copied() else { continue };
+            scheduled.insert(callee);
+            work.push_back(Job { instance: callee, template: callee, body, args: Vec::new(), chain: Vec::new() });
+        }
         let item_instances = busty_mono::instantiate(&mir, &mut instances, Span::DUMMY);
         if position == 0 {
             s.stamps.stamp(Phase::Mono, &s.store);
@@ -833,6 +934,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         // identifier, and a Rust identifier's meaning is not a linker's business.
         // An instantiation is a def of its own, so its symbol is its own too.
         let prefix = symbol_prefix(inv);
+        let builtin = resolution.builtin_adts();
         let symbol = match resolution.main == Some(job.instance) {
             true => "main".to_owned(),
             false => busty_codegen::item_symbol(&prefix, job.instance),
@@ -848,11 +950,15 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
             pointees: &s.store.pointees,
             fn_ptrs: &s.store.fn_ptrs,
             prefix: &prefix,
+            intrinsics: &intrinsics,
+            builtin: &builtin,
         };
         let owner = job.instance;
         match busty_codegen::codegen_item(s.backend.as_mut(), codegen_item, Span::DUMMY, &mut s.diags) {
             Some(object) => {
-                s.objects += 1;
+                if s.store.defs.get(owner as usize).map(|row| Some(row.file) != s.prelude_file).unwrap_or(true) {
+                    s.objects += 1;
+                }
                 let object = write_object(inv, &format!("{}{}", inv.crate_name, inv.codegen.extra_filename), owner, &object, &mut s.diags);
                 let _ = wrote_object(s, &object);
                 objects.push(object);
@@ -878,10 +984,14 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
                 pointees: &s.store.pointees,
                 fn_ptrs: &s.store.fn_ptrs,
                 prefix: &prefix,
+                intrinsics: &intrinsics,
+                builtin: &builtin,
             };
             match busty_codegen::codegen_item(s.backend.as_mut(), codegen_item, Span::DUMMY, &mut s.diags) {
                 Some(object) => {
-                    s.objects += 1;
+                    if s.store.defs.get(closure.owner as usize).map(|row| Some(row.file) != s.prelude_file).unwrap_or(true) {
+                        s.objects += 1;
+                    }
                     let object = write_object(
                         inv,
                         &format!("{}{}", inv.crate_name, inv.codegen.extra_filename),
@@ -902,7 +1012,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         // The item's body is dropped here, not at the end of the crate.
         drop(mir);
     }
-    if wants_objects && bodies_without_objects(&s.store, &resolution, &items_with_objects) {
+    if wants_objects && bodies_without_objects(&s.store, &resolution, &items_with_objects, s.prelude_file) {
         // Unreachable while every body is codegen'd; kept as a check so a body
         // that silently skipped codegen cannot pass as a finished crate.
         s.diags.error(Code::NOT_BUILT, Span::DUMMY, "a body was lowered and never emitted");
@@ -971,20 +1081,16 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
             // a reading, and an empty crate is the one path that reaches this.
             return finish(s, inv, input_path.as_deref());
         }
-        if !inv.crate_types.contains(&CrateType::Bin) {
-            s.diags.error(
-                Code::UNSUPPORTED,
-                Span::DUMMY,
-                format!(
-                    "archiving objects into a {} is not implemented in this build: it links a binary crate",
-                    crate_types(inv)
-                ),
-            );
-            return finish(s, inv, input_path.as_deref());
-        }
         let stem = format!("{}{}", inv.crate_name, inv.codegen.extra_filename);
         let out = inv.output.clone().unwrap_or_else(|| out_path(inv, &stem));
-        if let Err(message) = s.linker.link(&objects, &out, inv) {
+        // A library is archived and a binary is linked: rustc writes an `.rlib` for
+        // the first and an executable for the second, and the items this build
+        // emits are objects either way.
+        let result = match inv.crate_types.contains(&CrateType::Bin) {
+            true => s.linker.link(&objects, &out, inv),
+            false => s.linker.archive(&objects, &out),
+        };
+        if let Err(message) = result {
             s.diags.error(Code::UNSUPPORTED, Span::DUMMY, format!("linking failed: {message}"));
             return finish(s, inv, input_path.as_deref());
         }
@@ -1013,12 +1119,24 @@ fn symbol_prefix(inv: &Invocation) -> String {
     prefix
 }
 
-fn bodies_without_objects(store: &Store, res: &busty_resolve::Resolution, emitted: &[DefId]) -> bool {
+fn bodies_without_objects(
+    store: &Store,
+    res: &busty_resolve::Resolution,
+    emitted: &[DefId],
+    prelude: Option<busty_span::FileId>,
+) -> bool {
     (0..store.counts().bodies as DefId).any(|body| {
         store
             .bodies
             .get(body as usize)
-            .map(|row| res.params(row.owner).is_empty() && !emitted.contains(&row.owner))
+            .map(|row| {
+                // A standard library body nothing in this crate calls is not emitted,
+                // and that is the point: the check is about this crate's items.
+                if store.defs.get(row.owner as usize).map(|def| Some(def.file) == prelude).unwrap_or(false) {
+                    return false;
+                }
+                res.params(row.owner).is_empty() && !emitted.contains(&row.owner)
+            })
             .unwrap_or(false)
     })
 }
@@ -1803,6 +1921,12 @@ mod tests {
             self.objects = objects.len();
             Ok(())
         }
+
+        fn archive(&mut self, objects: &[Object], _out: &Path) -> Result<(), String> {
+            self.called += 1;
+            self.objects = objects.len();
+            Ok(())
+        }
     }
 
     /// An object per item with no LLVM in it: the unit tests are about the phase
@@ -1846,6 +1970,22 @@ mod tests {
             .iter()
             .find(|d| d.level == busty_diag::Level::Error)
             .unwrap_or_else(|| panic!("the session recorded no error: {:?}", s.diags.items()))
+    }
+
+    /// The rows a crate that declares nothing of its own still has: the standard
+    /// library this build splices into every crate. A test that counts this crate's
+    /// rows subtracts them, so a case added to the prelude does not move every
+    /// count in this module.
+    fn prelude_rows() -> (u32, u32, u32, u32) {
+        static ROWS: std::sync::OnceLock<(u32, u32, u32, u32)> = std::sync::OnceLock::new();
+        *ROWS.get_or_init(|| {
+            let path = write_crate("");
+            let inv = inv_for(&path, "--crate-type lib --emit=metadata");
+            let mut s = session_with(&inv);
+            let _ = compile(&inv, &mut s);
+            let counts = s.store.counts();
+            (counts.defs, counts.bodies, counts.impls, counts.hir)
+        })
     }
 
     fn session_with(inv: &Invocation) -> Session {
@@ -2029,11 +2169,26 @@ mod tests {
         assert_eq!(s.items_checked, 1);
         assert_eq!(s.objects, 1, "one item, one object");
         let counts = s.store.counts();
-        assert_eq!((counts.defs, counts.bodies, counts.hir), (1, 1, 2), "a def, a body and its item row + statement");
-        assert_eq!(s.store.get_str(s.store.body_nodes(0).unwrap()[0].def), Some("hello"));
+        let base = prelude_rows();
+        let hir_base = base.3;
+        assert_eq!(
+            (counts.defs - base.0, counts.bodies - base.1, counts.hir - hir_base),
+            (1, 1, 2),
+            "a def, a body and its item row + statement"
+        );
+        // The crate's first body, which is the one after the standard library's.
+        assert_eq!(s.store.get_str(s.store.body_nodes(base.1).unwrap()[0].def), Some("hello"));
         // The object is named for the crate's artifact stem, not for `main`: two
         // bins in one `--out-dir` share the symbol and must not share the file.
-        assert!(path.parent().unwrap().join("out").join("hello.0.o").exists(), "one object, named for its crate");
+        let objects: Vec<std::path::PathBuf> = std::fs::read_dir(path.parent().unwrap().join("out"))
+            .expect("the output directory")
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|entry| {
+                let name = entry.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                name.starts_with("hello.") && name.ends_with(".o")
+            })
+            .collect();
+        assert_eq!(objects.len(), 1, "one object, named for its crate: {objects:?}");
     }
 
     /// A crate's modules are files, and one compilation reads them: `mod shapes;`
@@ -2057,7 +2212,12 @@ mod tests {
         // `main`'s and the `use` item's — one def per item — with one body per
         // function.
         let counts = s.store.counts();
-        assert_eq!((counts.defs, counts.bodies), (4, 2), "a def per item, a body per function");
+        let base = prelude_rows();
+        assert_eq!(
+            (counts.defs - base.0, counts.bodies - base.1),
+            (4, 2),
+            "a def per item, a body per function"
+        );
         assert_eq!(s.objects, 2, "one object per function, both linked");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2140,7 +2300,7 @@ mod tests {
             let first = first_error(&s);
             assert_eq!(first.code, Some(Code::UNSUPPORTED), "{body}");
             assert!(first.message.contains(named), "{body}: {}", first.message);
-            assert_eq!(s.store.counts().bodies, 1, "{body}: the function is a body in the store");
+            assert_eq!(s.store.counts().bodies - prelude_rows().1, 1, "{body}: the function is a body in the store");
         }
     }
 
@@ -2293,8 +2453,9 @@ mod tests {
         let inv = inv_for(&path, "--emit=metadata");
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
-        assert_eq!(s.store.counts().defs, 2, "a def for the struct and one for main");
-        assert_eq!(s.store.counts().bodies, 1, "only the function has a body");
+        let base = prelude_rows();
+        assert_eq!(s.store.counts().defs - base.0, 2, "a def for the struct and one for main");
+        assert_eq!(s.store.counts().bodies - base.1, 1, "only the function has a body");
     }
 
     /// Every other struct shape is refused by name, so a promise about layout is
@@ -2374,9 +2535,10 @@ mod tests {
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
         let counts = s.store.counts();
-        assert_eq!(counts.defs, 6, "two types, one impl, two methods and `main`");
-        assert_eq!(counts.bodies, 3, "two methods and `main`");
-        assert_eq!(counts.impls, 1, "the impl row the coherence pass reads");
+        let base = prelude_rows();
+        assert_eq!(counts.defs - base.0, 6, "two types, one impl, two methods and `main`");
+        assert_eq!(counts.bodies - base.1, 3, "two methods and `main`");
+        assert_eq!(counts.impls - base.2, 1, "the impl row the coherence pass reads");
         assert_eq!(s.objects, 3, "one object per body");
     }
 
@@ -2402,7 +2564,7 @@ mod tests {
         let _ = compile(&inv, &mut s);
         let rows = s.memory_rows();
         assert!(rows.iter().any(|(name, bytes)| *name == "store" && *bytes > 0));
-        assert_eq!(s.store.counts().defs, 2);
+        assert_eq!(s.store.counts().defs - prelude_rows().0, 2);
     }
 
     /// A flag that asks for an artifact this build cannot write is refused, not

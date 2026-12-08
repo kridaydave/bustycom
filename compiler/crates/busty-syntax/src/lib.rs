@@ -708,6 +708,11 @@ pub enum ExprKind {
 pub struct PlaceTree {
     pub base: String,
     pub base_span: Span,
+    /// How many leading `*` the place was written with: `*g = 5` is the place a
+    /// binding holds a pointer to. A dereference written anywhere but the head of
+    /// the chain (`(*g).n`) is still refused, because the checker would have to
+    /// place a temporary to project out of it.
+    pub derefs: u32,
     pub fields: Vec<FieldName>,
     pub span: Span,
 }
@@ -741,6 +746,10 @@ pub enum PatTree {
 pub enum UnOp {
     Neg,
     Not,
+    /// `*place`: a read through a reference or through one of the standard
+    /// library's smart pointers. It is a projection, not an operation — the
+    /// checker turns it into a `Deref` step on a place.
+    Deref,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -797,6 +806,7 @@ impl UnOp {
         match self {
             UnOp::Neg => "-",
             UnOp::Not => "!",
+            UnOp::Deref => "*",
         }
     }
 }
@@ -2150,8 +2160,9 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             let unop = match unary.op {
                 syn::UnOp::Neg(_) => UnOp::Neg,
                 syn::UnOp::Not(_) => UnOp::Not,
+                syn::UnOp::Deref(_) => UnOp::Deref,
                 _ => {
-                    return ExprTree { span, kind: ExprKind::Unsupported("a dereference (`*`)".to_owned()) };
+                    return ExprTree { span, kind: ExprKind::Unsupported("a unary operator (`!`, `-`, `*`)".to_owned()) };
                 }
             };
             ExprKind::Unary(unop, Box::new(expr_tree(&unary.expr, lines, file)))
@@ -2377,6 +2388,7 @@ fn field_base_is_index(expr: &syn::Expr) -> bool {
 fn place_tree<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Option<PlaceTree> {
     use syn::spanned::Spanned;
     let mut fields = Vec::new();
+    let mut derefs = 0;
     let mut cursor = expr;
     loop {
         match cursor {
@@ -2389,9 +2401,14 @@ fn place_tree<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Optio
                 return Some(PlaceTree {
                     base: path.path.segments[0].ident.to_string(),
                     base_span: lines.span_of(path.span(), file),
+                    derefs,
                     fields,
                     span: lines.span_of(expr.span(), file),
                 });
+            }
+            syn::Expr::Unary(unary) if matches!(unary.op, syn::UnOp::Deref(_)) && fields.is_empty() => {
+                derefs += 1;
+                cursor = &unary.expr;
             }
             syn::Expr::Field(field) => {
                 fields.push(match &field.member {

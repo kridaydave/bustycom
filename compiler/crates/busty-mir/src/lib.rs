@@ -166,6 +166,44 @@ pub enum Terminator {
     Unreachable,
 }
 
+/// Every function this body calls or takes the address of, so a caller can be
+/// compiled before a callee that only it names. A generic definition is not here:
+/// its bodies exist per instantiation, and the instantiations are the checker's
+/// list, not this one.
+pub fn callees(mir: &MirBody) -> Vec<DefId> {
+    let mut out: Vec<DefId> = Vec::new();
+    let mut push = |def: DefId| {
+        if !out.contains(&def) {
+            out.push(def);
+        }
+    };
+    for block in &mir.blocks {
+        for statement in &block.statements {
+            let operands: Vec<&Operand> = match statement {
+                Statement::Assign(_, rvalue) => match rvalue {
+                    Rvalue::Call { callee, args } => {
+                        if let Callee::Func(def) = callee {
+                            push(*def);
+                        }
+                        args.iter().collect()
+                    }
+                    _ => Vec::new(),
+                },
+                Statement::Store { value, .. } | Statement::StoreIndex { value, .. } => vec![value],
+            };
+            for operand in operands {
+                if let Operand::FnAddr(def) = operand {
+                    push(*def);
+                }
+            }
+        }
+        if let Some(Terminator::Return(Some(Operand::FnAddr(def)))) = &block.terminator {
+            push(*def);
+        }
+    }
+    out
+}
+
 impl MirBody {
     /// The labels the backend prints for the body's blocks.
     pub fn block_count(&self) -> u32 {
@@ -520,6 +558,22 @@ impl Builder<'_> {
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Borrow(self.place(place)));
                 Ok(Operand::Copy(temp))
+            }
+            // `*value`: the base's value goes into a temporary and the read walks
+            // through it — the pointer word first when the value is a standard
+            // library smart pointer, which is one word holding an address.
+            TExprKind::DerefRead { base, via_field } => {
+                let value = self.lower_expr(base)?;
+                let temp = self.temp(base.ty);
+                self.assign(temp, Rvalue::Use(value));
+                let mut projections = Vec::new();
+                if *via_field {
+                    projections.push(Projection::Field(0));
+                }
+                projections.push(Projection::Deref);
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::Read(Place { local: temp, projections }));
+                Ok(Operand::Copy(dest))
             }
             TExprKind::ReadField { base, deref, index } => {
                 let value = self.lower_expr(base)?;

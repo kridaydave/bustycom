@@ -115,3 +115,19 @@ path = "src/bin/p30_slices.rs"
 [[bin]]
 name = "p31_index_panic"
 path = "src/bin/p31_index_panic.rs"
+
+[[bin]]
+name = "p32_atomic"
+path = "src/bin/p32_atomic.rs"
+
+[[bin]]
+name = "p33_arc"
+path = "src/bin/p33_arc.rs"
+
+[[bin]]
+name = "p34_mutex"
+path = "src/bin/p34_mutex.rs"
+
+[[bin]]
+name = "p35_oncelock"
+path = "src/bin/p35_oncelock.rs"
