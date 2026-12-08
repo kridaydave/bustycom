@@ -10,11 +10,11 @@
     "rustc": "rustc 1.96.1 (31fca3adb 2026-06-26)",
     "cargo": "cargo 1.96.1 (356927216 2026-06-26)",
     "bustyc": "rustc 1.99.0 (busty compiler 0.1.0)",
-    "bustyc_sha256": "5a858a804f1f0890"
+    "bustyc_sha256": "b7b00febf8466656"
   },
   "host": "poopmachine",
-  "measured_at": "2026-12-08T01:28:42Z",
-  "run_s": 105.2,
+  "measured_at": "2026-12-08T01:42:40Z",
+  "run_s": 120.2,
   "totals": {
     "cases": 184,
     "passed": 165,
@@ -3778,13 +3778,10 @@
   ],
   "notes": "stdout is compared byte for byte and rendered here with backslash escapes; `exit` is the program's exit code. `refused` means busty stopped with `BUSTY002` (the surface is not implemented) and emitted nothing, so nothing was claimed about its behaviour; for a `pass` case a refusal under any other code is `failed`, while an `error` case's whole demand is that the program be refused. `failed` is a bug in one of the two compilers or a stale case \u2014 `reason` says which, and `corpus-invalid` is a defect in this corpus rather than in busty.",
   "gate": {
-    "min_cases": 164,
-    "min_passed": 146,
+    "min_cases": 184,
+    "min_passed": 165,
     "failed_exempt": [],
-    "ok": false,
-    "reasons": [
-      "the corpus holds 184 cases and the floor is 164: raise `min_cases` to 184 in the same commit, or deleting the new case later is silent",
-      "165 cases pass and the floor is 146: raise `min_passed` to 165 in the same commit, so the floor rises with the compiler"
-    ]
+    "ok": true,
+    "reasons": []
   }
 }

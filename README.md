@@ -176,7 +176,7 @@ crashes on, or refuses under any other code — `BUSTY001` and a compiler error 
 asks for. Of 184 cases, 165 pass, 19 are refusals and 0 fail. The 165 passes are of two kinds: 93
 are programs that wrote the bytes rustc's binary wrote, and 72 are invalid programs both compilers
 refused with the same code — a refusal is never counted as a pass of a program that must run. The
-floor is 146 cases passing and 164 cases in the corpus; the corpus cannot shrink, and the floor
+floor is 165 cases passing and 184 cases in the corpus; the corpus cannot shrink, and the floor
 rises on the commit that implements more of the language.
 
 | category | cases | passed | refused | failed |
