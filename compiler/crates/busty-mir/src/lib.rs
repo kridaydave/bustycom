@@ -562,6 +562,12 @@ impl Builder<'_> {
                 projections.push(Projection::Field(*index));
                 let dest = self.temp(expr.ty);
                 self.assign(dest, Rvalue::Read(Place { local: temp, projections }));
+                // The base was a temporary: whatever it still owns (its other
+                // fields, or the allocation a box points at) is released here,
+                // at the end of the read's own temporary's life.
+                if owns_something(base.ty) {
+                    self.emit(Statement::Drop(Place { local: temp, projections: Vec::new() }));
+                }
                 Ok(Operand::Copy(dest))
             }
             TExprKind::FnItem(def) => Ok(Operand::FnAddr(*def)),

@@ -5166,14 +5166,31 @@ impl<'a> Checker<'a> {
                 } else {
                     // A field of a temporary: rustc allows `P { x: 1 }.x`, so the
                     // base's value is read once and the field out of that.
+                    let read_text = field_text(base, field);
                     let base = self.check_expr(base, None)?;
                     let base_ty = self.representative(base.ty);
                     let (base_ty, deref) = match base_ty {
                         Ty::Ref { def, .. } => (Ty::Adt(def), true),
                         Ty::AppRef { app, .. } => (Ty::App(app), true),
+                        Ty::Box(id) => match self.store.pointee_of(id) {
+                            Some(pointee) => (pointee, true),
+                            None => (Ty::Unit, false),
+                        },
                         other => (other, false),
                     };
                     let (index, ty) = self.field_of(base_ty, field, *field_span)?;
+                    // The base is a temporary, so the copy is the same partial
+                    // move the place case refuses: rustc's `W { n: N { .. } }.n`
+                    // is E0509 and a `Box` field here would be freed twice (once
+                    // by this read's copy, once by the base's glue).
+                    if self.owns_a_droppable(ty) {
+                        refusal(
+                            self.diags,
+                            span,
+                            &format!("moving a field out of a temporary (`{read_text}`)"),
+                        );
+                        return Err(());
+                    }
                     (ty, TExprKind::ReadField { base: Box::new(base), deref, index })
                 }
             }
@@ -5302,7 +5319,15 @@ impl<'a> Checker<'a> {
             }
             // `*b`: reading the value a box owns. The place walk does the type
             // work, and the read itself is a copy out of that place.
-            ExprKind::Unary(UnOp::Deref, _) => {
+            ExprKind::Unary(UnOp::Deref, inner) => {
+                // `*(make())` reads through a value that names no storage, which
+                // rustc lowers by materialising the temporary. The place walk
+                // would call it E0070 — rustc's code for a *write* to something
+                // that is not a place — so the shape is refused by name instead.
+                if !self.is_place(inner) {
+                    refusal(self.diags, span, "a dereference of a value that is not a place (`*make()`)");
+                    return Err(());
+                }
                 let (place, ty) = self.check_place(expr)?;
                 // A non-`Copy` value read out of a box moves: the allocation's
                 // owner is the new binding now, so the box is released without the
@@ -6342,6 +6367,8 @@ fn borrowed_pointee(ty: Ty) -> Option<DefId> {
 fn field_text(base: &ExprTree, field: &FieldName) -> String {
     let base_text = match &base.kind {
         ExprKind::Path { segments, .. } => segments.join("::"),
+        ExprKind::StructLit { path, .. } => path.join("::"),
+        ExprKind::Call { callee, .. } => format!("{}()", callee.join("::")),
         _ => "…".to_owned(),
     };
     format!("{base_text}.{}", field.describe())

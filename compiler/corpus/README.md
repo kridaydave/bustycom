@@ -112,7 +112,8 @@ because they are runtime behaviour this layer deliberately does not implement:
 - **Boxes and drop glue.** `Box<T>` is one `malloc`-sized allocation holding the
   value, freed with libc's `free`; `Box::new`, `*b`, `&*b`, `&mut *b`, `*b = v`,
   field reads and writes through the box, a value moved out of it, and a method
-  borrowed through it are all lowered. Drop glue runs for a body's locals and
+  borrowed through it are all lowered — including a field read off a `Box` that is
+  not a local place (`Box::new(P { x: 5 }).x`). Drop glue runs for a body's locals and
   parameters, for a value in statement position (`Box::new(x);`), and for the
   value an assignment overwrites; fields of a struct and the live variant of an
   enum are released after the type's own `Drop::drop`, exactly in rustc's order.
@@ -121,11 +122,12 @@ because they are runtime behaviour this layer deliberately does not implement:
     somewhere in its block is not dropped at the end of it, so a value moved on
     one branch and kept on the other leaks instead of dropping twice. That is the
     safe direction, and every case here moves a value on the path that takes it.
-  - **Temporaries inside an expression are not dropped.** A temporary's value is
-    dropped when it is a statement of its own; a temporary that lives only as an
-    intermediate (a `Box::new` passed straight into a call that keeps it) is the
-    callee's to free, and one that is created and dropped inside a larger
-    expression is released when the binding that takes it ends.
+  - **A temporary's base is released at the end of the statement that reads it.**
+    `H { k: 5, m: N { .. } }.k` copies the field out and then drops the rest of the
+    base, in rustc's position: before the next statement runs. A temporary that
+    lives only as an intermediate (`Box::new(x)` passed straight into a call that
+    keeps it) is the callee's to free, and a temporary that is the receiver of a
+    method call is the callee's to drop under the move rules of its receiver.
   - **`Box<T>` of a generic parameter is refused** (`BUSTY002`): monomorphisation
     would have to substitute inside a pointee row, which this build does not do
     yet. A **zero-sized pointee** is refused the same way, whether it is written
@@ -133,12 +135,21 @@ because they are runtime behaviour this layer deliberately does not implement:
     bytes has no allocation to point at.
   - **A generic `Drop` impl is refused** (`BUSTY002`): glue is one body per type,
     and a generic impl's would have to be substituted per instantiation.
-  - **Reading a field that owns something out of a struct is refused**
-    (`BUSTY002`, `Holder { b: Box<i64> }` then `let out = h.b;`). rustc moves the
-    field and leaves the parent partially moved; this build copies a field out of a
-    place and carries no per-field move state, so the parent's glue would release
-    the same allocation twice. A `Copy` field, and a field of a struct that owns
-    nothing, still copy as they always have.
+  - **Reading a field that owns something out of a struct or a temporary is
+    refused** (`BUSTY002`, `Holder { b: Box<i64> }` then `let out = h.b;`, and the
+    same read off a temporary, `Holder { b: Box::new(1) }.b`). rustc moves the
+    field and leaves the parent partially moved — its own E0509 when the parent
+    implements `Drop`; this build copies a field out of a place and carries no
+    per-field move state, so the parent's glue would release the same allocation
+    twice. One rule covers both bases. A `Copy` field, and a field of a struct that
+    owns nothing, still copy as they always have.
+  - **A dereference of a value that is not a place is refused** (`BUSTY002`,
+    `*make_box()`). rustc materialises the temporary and reads through it; here the
+    place walk would produce its E0070, the code for a *write* to something that is
+    not a place, and an `E####` on a valid program reads as an error rather than as
+    busty declining the surface. A box held in a local, a parameter, or a `Box`
+    that is itself a temporary base (`mkb().x`, `Box::new(P { .. }).x`) is read
+    through as before.
   - **A method with a `&self`/`&mut self` receiver may return a reference.** Its
     elided return borrow is the receiver's, which is what makes
     `fn deref(&self) -> &Target` lowerable at all; every *other* reference return
