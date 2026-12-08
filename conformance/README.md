@@ -8,7 +8,7 @@ running both executables.
 Adding a case is adding a file (or a directory) and nothing else: the floor is a
 minimum, so growing the corpus never edits `floor.json`, and two branches that each
 add a case touch no line in common. `scoreboard.json` and the block in `../README.md`
-are written by the scheduled writer (`.github/workflows/derived-write.yml`), which
+are written by the push job on master (the `derive` job of `.github/workflows/busty.yml`), which
 measures master, raises the rungs to what it measured and commits all three files
 together — a branch that regenerates them is the conflict this arrangement removes,
 and `scripts/check_derived.py` fails a branch that touches them.
@@ -210,10 +210,19 @@ entry whose case starts passing is stale and fails the gate.
 
 `--write` is the scheduled writer's: it runs the corpus, writes
 `scoreboard.json`, raises `floor.json`'s rungs to what it measured and re-renders the
-block, in one commit (`.github/workflows/derived-write.yml`). Without `--as-writer`
+block, in one commit (the `derive` job of `.github/workflows/busty.yml`). Without `--as-writer`
 it exits 2 before measuring anything and names the writer, because a branch that
 regenerates these files is exactly the copy of a number that two branches then
 conflict over. A branch adds its case and states no count.
+
+`--gate` on a branch does not read the files in its tree at all: it takes the floor
+and the scoreboard out of `origin/master` (`git show`, or `--master-ref` for another
+revision) and holds this head to what that record claims, row by row — a case master
+passes must still pass, a case master refuses must still be refused, no case may
+vanish, and the totals may not fall below master's rungs. So a branch is judged on
+master's guarantees however far behind master it is, and it never has to re-derive a
+number to go green. When master lands something new, the next rebase is a text merge
+of the branch's own lines; the artifacts are not in it.
 
 A case's build gets `CONFORMANCE_BUILD_TIMEOUT_S` seconds (default 180) and its run
 `CONFORMANCE_RUN_TIMEOUT_S` (default 20). A reference that times out is a host failure,

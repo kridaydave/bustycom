@@ -4,7 +4,7 @@
 `compiler/corpus/programs.tsv` is where a program's construct is written down — one
 row per program, `merge=union`, so two branches that each add a program append their
 own row and a merge keeps both. The table on the corpus page is that file rendered,
-and the scheduled writer (`.github/workflows/derived-write.yml`) is the only thing
+and the push job on master (the `derive` job of `.github/workflows/busty.yml`) is the only thing
 that renders it: a branch that adds a program writes the file and the row and leaves
 the page alone.
 
@@ -236,7 +236,7 @@ def stale(page_text, table):
     if published == rendered:
         return []
     return ["%s's `corpus:programs` region is the table as it stood at the last writer run, and "
-            "compiler/corpus/programs.tsv now states %d row(s): .github/workflows/derived-write.yml re-renders the "
+            "compiler/corpus/programs.tsv now states %d row(s): the `derive` job of .github/workflows/busty.yml re-renders the "
             "page on master, and a branch leaves it alone" % (label(PAGE, "compiler/corpus/README.md"), len(table))]
 
 
@@ -273,7 +273,7 @@ def main(argv=None):
     mode.add_argument("--mutate", action="store_true", help="check, then require every published number to be gated")
     mode.add_argument("--write", action="store_true", help="the writer: render the region")
     ap.add_argument("--as-writer", action="store_true",
-                    help="this process is the scheduled writer (.github/workflows/derived-write.yml); required "
+                    help="this process is the writer on master (the `derive` job of .github/workflows/busty.yml); required "
                          "for --write")
     ap.add_argument("--text", action="store_true", help="human output; JSON is the default")
     ap.add_argument("--json", action="store_true", help="one JSON object on stdout; the default")
@@ -285,7 +285,7 @@ def main(argv=None):
             page = f.read()
         if args.write:
             if not args.as_writer:
-                return report(False, ["`--write` is the scheduled writer's: `.github/workflows/derived-write.yml` "
+                return report(False, ["`--write` is the scheduled writer's: the `derive` job of `.github/workflows/busty.yml` "
                                       "renders this region from compiler/corpus/programs.tsv on master. A branch "
                                       "adds its row there and leaves the page alone"], args.text)
             rendered = page_with(page, render(table))

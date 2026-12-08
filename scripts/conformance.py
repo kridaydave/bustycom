@@ -41,15 +41,23 @@ published sentence cannot blur them. Neither is an empty corpus counted as a pas
   ./scripts/conformance.py --run              # run the corpus, JSON on stdout
   ./scripts/conformance.py --check            # page re-derives from the artifact (default)
   ./scripts/conformance.py --mutate           # ... and require every published number to be gated
-  ./scripts/conformance.py --gate             # run, then enforce conformance/floor.json
+  ./scripts/conformance.py --gate             # run, then hold master's floor and record
   ./scripts/conformance.py --text             # for humans; JSON is the default
 
 `--write` is the scheduled writer's and needs `--as-writer`: it runs the corpus,
 writes `conformance/scoreboard.json`, raises `conformance/floor.json`'s rungs to
 what it measured and re-renders the block, all in one commit
-(`.github/workflows/derived-write.yml`). A branch adds a case and states no count.
+(the `derive` job of `.github/workflows/busty.yml`). A branch adds a case and states no count.
 The two rungs are minima, so growing the corpus never edits the floor, and the
 slack a minimum allows is published by both the artifact and the block.
+
+`--gate` on a branch reads the floor and the scoreboard out of `origin/master`
+(`--master-ref` names the revision) rather than out of its own tree, and holds this
+head to what that record claims, row by row: a case master passes must still pass, a
+case master refuses must still be refused, no case may vanish, and the totals may not
+fall below master's rungs. A branch therefore never needs those files current — which
+is what makes a branch independent of the master it was forked from, and why a landing
+no longer invalidates every open branch.
 
 Exit 0 when the check (and the gate, with `--gate`) passes, 2 on any disagreement or
 an unmet floor, 4 when the committed scoreboard is missing or empty — so a caller can
@@ -1627,6 +1635,45 @@ def committed_pair_problems(committed, page_text, page_path=PAGE):
     return problems
 
 
+def regressions(artifact, reference, floor, floor_path=FLOOR, ref="origin/master"):
+    """What master's record claims and this head does not.
+
+    The merge gate of a branch, and the reason a branch no longer needs the artifacts
+    in its own tree: `reference` is master's committed scoreboard and `floor` is
+    master's floor, both read with `git show`, so a branch that is behind master is
+    judged on the same guarantees as one that is not. Row by row, because totals hide
+    a swap: a case master passes must still pass, a case master refuses must still be
+    refused, and a case master counts may not vanish — a branch that deletes a case is
+    shrinking the corpus, which is the floor's whole purpose.
+    """
+    problems = []
+    live = {row.get("case"): row for row in artifact.get("cases") or []}
+    for row in reference.get("cases") or []:
+        case = row.get("case")
+        recorded = row.get("verdict")
+        mine = live.get(case)
+        if mine is None:
+            problems.append("%s is in %s's scoreboard and not in this head's corpus: a case is removed by a "
+                            "decision recorded on master, never by a branch falling behind" % (case, ref))
+            continue
+        verdict = mine.get("verdict")
+        if recorded == "passed" and verdict != "passed":
+            problems.append("%s passes on %s and is %s here: %s"
+                            % (case, ref, verdict, mine.get("reason") or mine.get("detail") or "no detail"))
+        elif recorded == "refused" and verdict == "failed":
+            problems.append("%s is refused on %s and fails here: %s"
+                            % (case, ref, mine.get("reason") or mine.get("detail") or "no detail"))
+    totals = artifact.get("totals") or {}
+    for field in ("min_cases", "min_passed"):
+        if isinstance(floor.get(field), int) and totals.get(field.replace("min_", ""), 0) < floor[field]:
+            problems.append("%s holds `%s` = %d and this head counts %d: %s"
+                            % (_label(floor_path, "conformance/floor.json"), field, floor[field],
+                               totals.get(field.replace("min_", ""), 0),
+                               "the corpus shrank" if field == "min_cases" else "a case that passed on master no "
+                               "longer does"))
+    return problems
+
+
 def gate(artifact, committed, floor, floor_path=FLOOR, fresh=True, tight=False, page_text=None):
     """The live run against the floor, and — for the writer — against the record.
 
@@ -1808,7 +1855,28 @@ def load_json(path, what, missing=NoArtifact):
 
 def load_floor(path=FLOOR):
     what = _label(path, "conformance/floor.json")
-    floor = load_json(path, what, missing=NoSubject)
+    return floor_from(load_json(path, what, missing=NoSubject), what)
+
+
+def master_text(path, ref="origin/master"):
+    """One file as `origin/master` holds it, read out of git rather than the tree.
+
+    A branch's copies of the floor and the scoreboard are its base's, and this gate
+    does not want its base's — it wants master's, because the question a pull request
+    asks is "does this head hold every guarantee master's floor claims", and the
+    answer must not depend on whether the branch happens to be rebased.
+    """
+    result = subprocess.run(["git", "show", "%s:%s" % (ref, path)], cwd=ROOT, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise NoSubject("%s:%s cannot be read (%s): a branch's gate reads master's floor and scoreboard, so this "
+                        "clone needs `origin/master` fetched"
+                        % (ref, path, (result.stderr or "").strip().splitlines()[0] if result.stderr.strip()
+                           else "no such revision"))
+    return result.stdout
+
+
+def floor_from(floor, what):
+    """Validate a floor that has been parsed already, and return it."""
     for key in ("min_cases", "min_passed"):
         if type(floor.get(key)) is not int:
             raise NoSubject("%s declares no integer `%s`: a floor with no rung is not a floor" % (what, key))
@@ -1855,8 +1923,12 @@ def main(argv=None):
     ap.add_argument("--page", default=PAGE)
     ap.add_argument("--bustc", default=BUSTC)
     ap.add_argument("--as-writer", action="store_true",
-                    help="this process is the scheduled writer (.github/workflows/derived-write.yml): required for "
+                    help="this process is the writer on master (the `derive` job of .github/workflows/busty.yml): required for "
                          "--write, and the only mode that refuses slack between the floor and the run")
+    ap.add_argument("--master-ref", default="origin/master",
+                    help="with --gate on a branch: the revision whose floor and scoreboard this head is judged "
+                         "against (default: origin/master). The artifacts in a branch's own tree are its base's, "
+                         "and a measurement is master's to state")
     ap.add_argument("--text", action="store_true", help="human output; JSON is the default")
     ap.add_argument("--json", action="store_true", help="one JSON object on stdout; the default")
     args = ap.parse_args(argv)
@@ -1868,10 +1940,16 @@ def main(argv=None):
             # with nothing built.
             committed = None
             if args.gate:
-                committed = require_artifact(load_json(args.artifact, _label(args.artifact, "conformance/scoreboard.json")),
-                                             args.artifact)
+                if args.as_writer:
+                    committed = require_artifact(
+                        load_json(args.artifact, _label(args.artifact, "conformance/scoreboard.json")),
+                        args.artifact)
+                else:
+                    committed = require_artifact(
+                        json.loads(master_text(_label(args.artifact, "conformance/scoreboard.json"), args.master_ref)),
+                        _label(args.artifact, "conformance/scoreboard.json") + " on " + args.master_ref)
             if args.write and not args.as_writer:
-                return report(False, ["`--write` is the scheduled writer's: `.github/workflows/derived-write.yml` "
+                return report(False, ["`--write` is the scheduled writer's: the `derive` job of `.github/workflows/busty.yml` "
                                       "regenerates %s and the block it renders, raises the floor and commits both. A "
                                       "branch that runs this is a branch that changes a derived file, which is the "
                                       "conflict between any two branches that both grew the corpus. Add the case; "
@@ -1885,7 +1963,13 @@ def main(argv=None):
                 except (NoSubject, NoArtifact):
                     before = None
             artifact = measure(args.corpus, args.bustc)
-            floor = load_floor(args.floor)
+            # The floor a branch is held to is master's: a branch that re-states a
+            # rung has invented a bound it did not measure, and one that falls behind
+            # master's rises would otherwise be judged against an older, weaker bound.
+            floor = (load_floor(args.floor) if args.as_writer
+                     else floor_from(json.loads(master_text(_label(args.floor, "conformance/floor.json"),
+                                                            args.master_ref)),
+                                     _label(args.floor, "conformance/floor.json") + " on " + args.master_ref))
             changed = not same_measurement(artifact, before)
             if args.write:
                 # The writer leaves no slack: the rungs become what this run measured
@@ -1917,7 +2001,7 @@ def main(argv=None):
                 # A reviewer is told to open it before the code, and a verdict with no
                 # rows is a claim nothing in it can be checked against.
                 page_text = None
-                if not args.as_writer:
+                if args.as_writer:
                     try:
                         with open(args.page, encoding="utf-8") as f:
                             page_text = f.read()
@@ -1927,9 +2011,12 @@ def main(argv=None):
                 problems = gate(artifact, committed, floor, args.floor, fresh=args.as_writer,
                                 tight=args.as_writer, page_text=page_text)
                 if not args.as_writer:
-                    # Reported, not failed: freshness is the writer's invariant, and a
-                    # branch that changes a verdict is stale by definition until the
-                    # writer measures master.
+                    # A branch is judged on master's guarantees rather than on its
+                    # own copies of the artifacts: the record in its tree is its
+                    # base's, and requiring this head to re-derive it is what put a
+                    # measurement in every branch's diff and made any two branches
+                    # conflict. `stale` says how far master's record has to move.
+                    problems.extend(regressions(artifact, committed, floor, args.floor, args.master_ref))
                     artifact["stale"] = stale_records(artifact, committed)
                 artifact["ok"] = not problems
                 artifact["problems"] = problems

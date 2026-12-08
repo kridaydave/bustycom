@@ -1114,10 +1114,73 @@ class ArtifactTest(unittest.TestCase):
             json.dump(artifact, f)
             path = f.name
         try:
-            result = run("--gate", "--artifact", path, "--corpus", CORPUS)
+            # The writer's mode reads its own tree's artifact; a branch reads
+            # master's, because a branch that had to keep one current is the conflict
+            # this arrangement removes.
+            result = run("--gate", "--as-writer", "--artifact", path, "--corpus", CORPUS)
         finally:
             os.unlink(path)
         self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+
+
+class RegressionsTest(unittest.TestCase):
+    """What master's record claims, held at a branch's head.
+
+    A branch's gate reads the floor and the scoreboard out of `origin/master`, so it
+    does not need the artifacts in its own tree to be current — which is what made a
+    landing invalidate every open branch. What it must still hold is master's
+    guarantees, row by row.
+    """
+
+    def reference(self):
+        rows = [{"case": "a", "verdict": "passed"}, {"case": "b", "verdict": "refused"},
+                {"case": "c", "verdict": "failed"}]
+        return {"cases": rows, "totals": {"cases": 3, "passed": 1, "refused": 1, "failed": 1}}
+
+    def floor(self):
+        return {"min_cases": 2, "min_passed": 1}
+
+    def artifact(self, rows):
+        return {"cases": rows,
+                "totals": {"cases": len(rows),
+                           "passed": sum(1 for row in rows if row["verdict"] == "passed"),
+                           "refused": sum(1 for row in rows if row["verdict"] == "refused"),
+                           "failed": sum(1 for row in rows if row["verdict"] == "failed")}}
+
+    def test_a_head_that_holds_everything_master_holds_has_no_regression(self):
+        problems = conformance.regressions(self.artifact(self.reference()["cases"]), self.reference(),
+                                           self.floor())
+        self.assertEqual(problems, [])
+
+    def test_a_case_master_passes_and_the_branch_fails_is_a_regression(self):
+        rows = [{"case": "a", "verdict": "failed", "detail": "the binary exited 1"},
+                {"case": "b", "verdict": "refused"}, {"case": "c", "verdict": "failed"}]
+        problems = conformance.regressions(self.artifact(rows), self.reference(), self.floor())
+        self.assertTrue(any("a passes on origin/master and is failed here" in problem for problem in problems),
+                        problems)
+
+    def test_a_refusal_master_holds_that_became_a_failure_is_a_regression(self):
+        rows = [{"case": "a", "verdict": "passed"}, {"case": "b", "verdict": "failed", "detail": "built it"},
+                {"case": "c", "verdict": "failed"}]
+        problems = conformance.regressions(self.artifact(rows), self.reference(), self.floor())
+        self.assertTrue(any("b is refused on origin/master and fails here" in problem for problem in problems),
+                        problems)
+
+    def test_a_case_that_vanished_is_a_regression_and_a_shrunk_corpus_too(self):
+        rows = [{"case": "b", "verdict": "refused"}, {"case": "c", "verdict": "failed"}]
+        problems = conformance.regressions(self.artifact(rows), self.reference(), self.floor())
+        self.assertTrue(any("a is in origin/master's scoreboard and not in this head" in problem
+                            for problem in problems), problems)
+
+    def test_a_case_the_branch_adds_is_not_a_regression(self):
+        rows = self.reference()["cases"] + [{"case": "new", "verdict": "passed"}]
+        self.assertEqual(conformance.regressions(self.artifact(rows), self.reference(), self.floor()), [])
+
+    def test_a_run_below_master_floor_is_a_regression(self):
+        rows = [{"case": "b", "verdict": "refused"}, {"case": "c", "verdict": "failed"}]
+        problems = conformance.regressions(self.artifact(rows), self.reference(),
+                                           {"min_cases": 5, "min_passed": 4})
+        self.assertTrue(any("the corpus shrank" in problem for problem in problems), problems)
 
 
 class WiringTest(unittest.TestCase):

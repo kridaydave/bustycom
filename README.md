@@ -220,7 +220,7 @@ which a run writes and `--check` re-derives every figure above from, so no figur
 ## Where the numbers come from
 
 Every table on this page is rendered from a committed artifact by the scheduled
-writer (`.github/workflows/derived-write.yml`), which is the only process that writes
+writer (the `derive` job of `.github/workflows/busty.yml`), which is the only process that writes
 them: a branch changes the corpus and states no count. `docs/derived-artifacts.md` is
 the decision record — what is generated, who writes it, and the merge policy that
 keeps two concurrent branches from conflicting over a number neither of them changed.

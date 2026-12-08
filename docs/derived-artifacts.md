@@ -65,14 +65,36 @@ slack (`--as-writer` is the only mode that demands an exact count, because it is
 only mode able to make one true). The slack in between is not silent: it is in the
 artifact (`gate.slack`) and in the sentence the README publishes.
 
-**The scoreboard, its block and the rungs have one writer.**
-`.github/workflows/derived-write.yml` runs hourly: it builds `bustc`, runs the
-corpus, raises the floors, writes `conformance/scoreboard.json`, re-renders the
-README block, renders the corpus page's table, raises the corpus floors, and commits
-those five paths as `chore(derived):` — or does nothing when
-master is already what it measured. `--write` now refuses to run without
-`--as-writer`, so the habitual `./scripts/conformance.py --write` an agent used to
-reach for is a message naming the writer rather than a fifth copy of the numbers.
+**The scoreboard, its block and the rungs have one writer, and it is the push job.**
+The `derive` job of `.github/workflows/busty.yml` runs only on a push to master, only
+after `selftest` is green: it builds `bustc` (the build `selftest` just used), runs the
+corpus, raises both floors, writes `conformance/scoreboard.json`, re-renders the
+README block, renders the corpus page's table, and commits those five paths as
+`chore(derived):` — or does nothing when master is already what it measured. `--write`
+refuses to run without `--as-writer`, so the habitual `./scripts/conformance.py
+--write` an agent reaches for is a message naming the writer rather than a fifth copy
+of the numbers. The hourly `derived-write.yml` this replaces is gone: a master nobody
+has pushed to has no new measurement to make, and a second writer was one more thing
+measuring a tree that had moved.
+
+**A branch writes none of them, and its gate does not read them either.** Three files
+are master-only — `conformance/scoreboard.json`, `conformance/floor.json`,
+`compiler/corpus/floor.tsv` — and `scripts/check_derived.py` fails a branch that moves
+one, naming the rule. Its `--gate` reads `origin/master`'s floor and record with `git
+show` and holds the head to what they claim, row by row: a case master passes must
+still pass, a case master refuses must still be refused, no case may vanish, and the
+totals may not fall below master's rungs. That is what makes a branch independent of
+the master it forked from — a landing rewrites artifacts in no branch's diff, so a
+landing cannot conflict with them.
+
+Measured on the open queue before this rule, rendered-and-shared files per pull
+request's diff: five of seven open pull requests carried three to six each —
+`README.md`, `conformance/floor.json` and `conformance/scoreboard.json` in two of
+them, the corpus page and `compiler/corpus/Cargo.toml` in others — and two landings in
+one hour turned four of them `CONFLICTING`. Measured on the two simulated branches
+below, the same pair under the same merge: **eight files per branch and four
+conflicting files before, five files per branch — three new cases and two
+`merge=union` rows — and zero conflicts after.**
 
 **A table's rows left the page they are shown on.** The corpus page held its
 per-program rows in the middle of its prose, and `.gitattributes` cannot merge one
@@ -138,10 +160,14 @@ program (with its page row), and merges them in both orders. In `--legacy` each
 branch also writes the `[[bin]]` block the old layout demanded, which is the branch
 that conflicts.
 
-| | conflicts, a into b | conflicts, b into a |
-|---|---|---|
-| the layout before this change (`--legacy`) | 4 files: `Cargo.toml`, `programs.tsv`, `refusals.tsv`, `floor.json` | the same 4 |
-| this change | **0** | **0** |
+| | files in one branch's diff | conflicts, a into b | conflicts, b into a |
+|---|---|---|---|
+| the layout before this change (`--legacy`) | **8** | 4 files: `Cargo.toml`, `programs.tsv`, `refusals.tsv`, `floor.json` | the same 4 |
+| this change | **5** (three cases, two `merge=union` rows) | **0** | **0** |
+
+The file counts are the simulation's own measurement of each branch's diff, asserted
+by `harness/tests/test_derived.py` rather than quoted from here: eight files per
+branch before, five after, and none of the five master-only.
 
 `Cargo.toml`, `programs.tsv`, `refusals.tsv` and `floor.json` conflicted in the old
 layout and none of them does now, in either order, with no human resolution. The
