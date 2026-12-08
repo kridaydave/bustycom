@@ -1028,11 +1028,20 @@ impl Resolution {
         self.traits.iter().find(|decl| decl.builtin && decl.name == name).map(|decl| decl.def)
     }
 
-    /// Whether a value of `ty` is copied rather than moved: the `Copy` marker, by
-    /// head def.
+    /// Whether a value of `ty` is copied rather than moved: the `Copy` marker's
+    /// impl *for this instantiation*.
+    ///
+    /// `copies` answers by head — an impl exists at all — and the head is not
+    /// enough: `impl<T: Copy> Copy for W<T>` covers `W<u64>` and not
+    /// `W<String>`, and reading the template alone would copy a `String` twice.
+    /// The bound is what `implements` checks, so the second question is asked
+    /// there.
     pub fn is_copy(&self, ty: Ty) -> bool {
         match self.head(ty) {
-            Ty::Adt(def) => self.copies.contains(&def),
+            Ty::Adt(def) => match self.builtin_trait_def("Copy") {
+                Some(copy_marker) => self.copies.contains(&def) && self.implements(ty, copy_marker),
+                None => false,
+            },
             _ => true,
         }
     }
@@ -1402,6 +1411,39 @@ impl Resolution {
         None
     }
 
+    /// Whether an argument satisfies a template's bound. A scalar satisfies one of
+    /// the prelude's markers without an impl row of its own — `u64: Copy` is true
+    /// because the primitive is copyable, and nothing writes `impl Copy for u64` —
+    /// and everything else is asked of the impls.
+    fn bound_holds(&self, arg: Ty, bound: DefId) -> bool {
+        let marker = self.trait_of(bound).is_some_and(|decl| decl.builtin);
+        if marker && self.scalar(arg) {
+            return true;
+        }
+        self.implements(arg, bound)
+    }
+
+    /// Whether a value of this type is one of the primitives: a shape that
+    /// satisfies a marker without an impl of its own.
+    fn scalar(&self, ty: Ty) -> bool {
+        matches!(
+            self.head(ty),
+            Ty::Bool
+                | Ty::Char
+                | Ty::Int(_)
+                | Ty::Float(_)
+                // An unsettled number is a number: `Wrapper { inner: 41 }` has not
+                // chosen its integer type yet when its `Copy` is asked for.
+                | Ty::IntVar(_)
+                | Ty::FloatVar(_)
+                | Ty::Unit
+                | Ty::Never
+                | Ty::Str
+                | Ty::Ref { mutable: false, .. }
+                | Ty::PrimRef { mutable: false, .. }
+        )
+    }
+
     /// Whether `ty` implements `trait_def`, through some impl in this crate. The
     /// query is *matched* against each impl's self type, not compared by head: an
     /// impl for `Wrap<i64>` does not answer for `Wrap<bool>`. An impl's own
@@ -1420,7 +1462,7 @@ impl Resolution {
             }
             header.params.iter().enumerate().all(|(index, param)| {
                 let Some(arg) = binds.get(index).copied().flatten() else { return param.bounds.is_empty() };
-                param.bounds.iter().all(|bound| self.implements(arg, *bound))
+                param.bounds.iter().all(|bound| self.bound_holds(arg, *bound))
             })
         })
     }

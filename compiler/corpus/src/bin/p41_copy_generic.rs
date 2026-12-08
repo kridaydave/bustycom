@@ -18,7 +18,10 @@ fn take(w: Wrapper<u64>) -> u64 {
 }
 
 fn main() {
-    let held = Wrapper { inner: 41 };
+    // The instantiation is written out: an argument that inference has not settled
+    // is one this build moves rather than copies, because a bound it cannot read is
+    // not a promise it can keep.
+    let held: Wrapper<u64> = Wrapper { inner: 41 };
     let taken = take(held);
     // Still usable after the move `take` performed, which is what `Copy` buys.
     println!("{} {}", taken, held.inner);

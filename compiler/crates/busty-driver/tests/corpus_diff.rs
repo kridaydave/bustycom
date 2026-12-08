@@ -211,7 +211,7 @@ fn every_refusal_carries_its_code_and_names_what_it_met() {
     // construct the table no longer says it refuses. It falls only when a construct
     // moves to `src/bin` — `cast.rs` and `reference_type.rs` did, as the two
     // programs above them in that directory now show the surface they exercised.
-    assert_eq!(entries.len(), 187, "the refusal table has {} entries", entries.len());
+    assert_eq!(entries.len(), 188, "the refusal table has {} entries", entries.len());
 
     let out = scratch("refusals");
     let mut failures: Vec<String> = Vec::new();
@@ -307,7 +307,7 @@ fn every_rustc_code_in_the_table_is_the_code_rustc_gives() {
         .filter(|(_, code)| code.starts_with('E'))
         .collect();
     // Exact, like the other counts: a row added beside a row downgraded to a
-    assert_eq!(rows.len(), 95, "the table has {} rows carrying a rustc code", rows.len());
+    assert_eq!(rows.len(), 96, "the table has {} rows carrying a rustc code", rows.len());
 
     let out = scratch("rustc-codes");
     let mut failures: Vec<String> = Vec::new();

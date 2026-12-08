@@ -193,3 +193,4 @@ derive_clone_box_field.rs	BUSTY002	has no clone of a `Box` yet
 derive_clone_array_field.rs	BUSTY002	has no element-wise clone even when the element
 derive_copy_unbounded_parameter.rs	E0204	the trait `Copy` cannot be implemented for this type
 derive_copy_without_clone_impl.rs	E0277	the trait bound `Tag: Clone` is not satisfied
+copy_generic_bound_failed.rs	E0382	moved value: `w`

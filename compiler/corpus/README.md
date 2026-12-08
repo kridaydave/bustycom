@@ -1242,6 +1242,12 @@ Three more differences are semantic rather than a refusal:
   field this build has no order for (an `f64`, which rustc orders as `None` for
   `NaN`) is refused by name rather than answered `Equal`. `<`, `<=`, `>` and `>=`
   on the derived type call those four, which is what `p40_derives` reads.
+- **A `Copy` value whose type argument is not settled is moved.** `let w =
+  Wrapper { inner: 41 };` leaves the argument a checker variable, and copying a
+  value whose bound is not yet known is how two `&mut`s or two `String`s come to
+  share one buffer: the read is a move (`E0382` on the second use) until the
+  instantiation is written out or inferred before it (`p41_copy_generic` annotates
+  it). rustc copies here.
 - **A zero-sized struct cannot be formatted.** `#[derive(Debug)] struct Empty;`
   writes the impl, and the `{:?}` of a value of it fails at code generation because
   a reference to a zero-sized type has no storage in this build — the same
