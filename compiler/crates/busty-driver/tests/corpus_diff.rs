@@ -99,7 +99,7 @@ fn every_corpus_program_prints_what_rustc_prints() {
     // An exact count, so a program cannot vanish unseen: the corpus grows with
     // the language, and growing it means editing this number as well, which is
     // the moment to notice one that went missing.
-    assert_eq!(names.len(), 58, "the corpus is fifty-eight programs: {names:?}");
+    assert_eq!(names.len(), 59, "the corpus is fifty-nine programs: {names:?}");
 
     let work = scratch("diff");
     let busty_target = work.join("busty");
@@ -211,7 +211,7 @@ fn every_refusal_carries_its_code_and_names_what_it_met() {
     // construct the table no longer says it refuses. It falls only when a construct
     // moves to `src/bin` — `cast.rs` and `reference_type.rs` did, as the two
     // programs above them in that directory now show the surface they exercised.
-    assert_eq!(entries.len(), 188, "the refusal table has {} entries", entries.len());
+    assert_eq!(entries.len(), 189, "the refusal table has {} entries", entries.len());
 
     let out = scratch("refusals");
     let mut failures: Vec<String> = Vec::new();

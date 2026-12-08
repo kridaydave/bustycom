@@ -54,20 +54,43 @@ pub type LocalId = u32;
 /// The `std::process::Command` methods this build does not have. They are
 /// refused by name rather than as `E0599`, because rustc has every one of them
 /// and a build system reading "no such method" would be told something untrue:
-/// `spawn` starts a child this build cannot wait on, `status` needs a wait that is
-/// not there, and the stdin/stdout/stderr, `current_dir` and environment mutators
-/// are all wire-ups `output()` does not read.
-const UNIMPLEMENTED_COMMAND_METHODS: [&str; 10] = [
+/// `spawn` hands back a `Child` this build has no type for, `current_dir` and
+/// `envs`/`env_clear` are wire-ups the child's description does not carry. `stdin`,
+/// `stdout`, `stderr`, `status`, `env_remove` and `output` are the ones it does.
+const UNIMPLEMENTED_COMMAND_METHODS: [&str; 5] = [
     "spawn",
     "spawn_and_wait",
-    "status",
-    "stdin",
-    "stdout",
-    "stderr",
     "current_dir",
     "envs",
-    "env_remove",
     "env_clear",
+];
+
+/// The `std::path` and `std::ffi` methods a build script may reach for that this
+/// build does not have. Named here rather than left to `E0599`, which would tell
+/// the reader no such method exists on a type that has it in rustc's library: a
+/// call to one is `BUSTY002`, "not built yet", which is what a build system reads
+/// as a gap rather than a mistake.
+const UNIMPLEMENTED_TEXT_METHODS: [&str; 20] = [
+    "as_os_str",
+    "to_path_buf",
+    "components",
+    "iter",
+    "ancestors",
+    "file_stem",
+    "with_extension",
+    "set_extension",
+    "with_file_name",
+    "push",
+    "pop",
+    "starts_with",
+    "ends_with",
+    "canonicalize",
+    "symlink_metadata",
+    "read_dir",
+    "metadata",
+    "into_string",
+    "to_string_lossy",
+    "as_bytes",
 ];
 
 const UNIMPLEMENTED_VEC_METHODS: [&str; 20] = [
@@ -252,6 +275,12 @@ pub enum TExprKind {
     /// `s.as_str()` / `s.as_bytes()`: the buffer and its length, as the fat
     /// pointer a `&str` or a `&[u8]` is. Nothing is copied.
     StringView { base: TPlace, bytes: bool },
+    /// The same view of a text value that is not in a place of its own — an
+    /// `OsString` that came out of `Option::unwrap`, a `String` a `format!` built.
+    /// The value is materialised into a temporary and the view taken of that
+    /// temporary's field, which is what `field` names: nothing for a `String`,
+    /// its only member for the four `std::ffi`/`std::path` types.
+    StrViewOf { value: Box<TExpr>, field: Option<u32> },
     /// `a + b` where `a` is a `String`: the left side's buffer grown by the right
     /// side's bytes, and the left side as the result. `a` is moved, as rustc's
     /// `Add<&str> for String` takes it by value.
@@ -838,6 +867,7 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(value);
         }
         TExprKind::StringView { base, .. } => shift_place(base),
+        TExprKind::StrViewOf { value, .. } => shift_expr(value),
         TExprKind::StringAdd { value, bytes } => {
             shift_expr(value);
             shift_expr(bytes);
@@ -2097,6 +2127,27 @@ impl<'a> Checker<'a> {
                 {
                     return Ok(self.representative(expected));
                 }
+                // Where rustc writes `impl AsRef<OsStr>` or `impl AsRef<Path>`, this
+                // build writes a `&str`: an `OsString`, `OsStr`, `Path`, `PathBuf` or
+                // `String` in that position is a view of its own bytes, which `coerce`
+                // builds. And `&OsString` where a `&OsStr` is wanted — and `&PathBuf`
+                // where a `&Path` is — is rustc's `Deref`, the same pointer under
+                // another type. Both are accepted here and rewritten there, which is
+                // why the value keeps its own type: `coerce` can only build the view
+                // while the expression is still the text type it started as.
+                if self.representative(expected) == Ty::Str && self.is_text_ty(ty) {
+                    return Ok(self.representative(ty));
+                }
+                if let (Ty::Ref { def: want, mutable: false }, Ty::Ref { def: got, mutable: false }) =
+                    (self.representative(expected), self.representative(ty))
+                {
+                    let borrowed = self.store.prelude.is_some_and(|prelude| {
+                        (want == prelude.os_str && got == prelude.os_string) || (want == prelude.path && got == prelude.path_buf)
+                    });
+                    if borrowed {
+                        return Ok(self.representative(ty));
+                    }
+                }
                 let diverges = matches!(self.representative(ty), Ty::Never);
                 let open = matches!(
                     self.representative(expected),
@@ -3118,6 +3169,24 @@ impl<'a> Checker<'a> {
     ///
     /// `None` when either side is not a place; the operands below then check both
     /// as values and put them back the way they were.
+    /// A comparison borrows its operands (`PartialEq::eq(&self, &other)`), so a
+    /// place one side read as a value is put back the way it was: `x == 2` does
+    /// not move `x`, which is what rustc's `==` does. What the operand's own
+    /// subexpressions moved stands, because those are reads rustc makes too.
+    fn restore_read_operands(&mut self, operands: [&TExpr; 2], saved: Option<&[bool]>) {
+        let Some(saved) = saved else { return };
+        for operand in operands {
+            let local = match &operand.kind {
+                TExprKind::Read { place } | TExprKind::Borrow { place, .. } => place.local,
+                TExprKind::Local(local) => *local,
+                _ => continue,
+            };
+            if let Some(flag) = saved.get(local as usize) {
+                self.locals[local as usize].moved = *flag;
+            }
+        }
+    }
+
     fn place_comparison(
         &mut self,
         op: BinOp,
@@ -3197,21 +3266,7 @@ impl<'a> Checker<'a> {
         // the *place* it read is put back. What the operand's own subexpressions
         // moved stands: `x == wrap(t)` still moves `t`, exactly as rustc's does.
         if op.is_comparison() && self.comparable_by_impl(left_ty, right_ty) {
-            let mut read: Vec<LocalId> = Vec::new();
-            for operand in [&left, &right] {
-                match &operand.kind {
-                    TExprKind::Read { place } | TExprKind::Borrow { place, .. } => read.push(place.local),
-                    TExprKind::Local(local) => read.push(*local),
-                    _ => {}
-                }
-            }
-            if let Some(saved) = saved_moves {
-                for local in read {
-                    if let Some(flag) = saved.get(local as usize) {
-                        self.locals[local as usize].moved = *flag;
-                    }
-                }
-            }
+            self.restore_read_operands([&left, &right], saved_moves.as_deref());
             return self
                 .comparison_call(op, ComparisonOperand::Value(left, left_ty), ComparisonOperand::Value(right, right_ty), span)
                 .expect("a comparable pair");
@@ -3222,6 +3277,30 @@ impl<'a> Checker<'a> {
         // A comparison involving a `String` is rustc's `PartialEq<str>`, which this
         // build has no impl for: refused by name, because `E0277` would tell the
         // reader rustc refuses a program it compiles.
+        // `a == b` with an `OsString`, an `OsStr`, a `Path` or a `PathBuf` on either
+        // side: rustc compares through `PartialEq` impls this build does not
+        // declare (`impl PartialEq<&str> for OsString` and the rest), and the answer
+        // is the two texts compared byte for byte. `rustc_bootstrap == "1"` in a
+        // build script is this comparison.
+        if op.is_comparison() && (self.is_text_ty(left_ty) || self.is_text_ty(right_ty)) {
+            self.restore_read_operands([&left, &right], saved_moves.as_deref());
+            let shown_left = self.shown(left_ty);
+            match (self.text_view(span, left), self.text_view(span, right)) {
+                (Some(left), Some(right)) => return Ok((Ty::Bool, TExprKind::Binary(op, Box::new(left), Box::new(right)))),
+                _ => {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!(
+                            "a comparison between `{}` and `{}` (one of them is not text)",
+                            shown_left,
+                            self.shown(right_ty)
+                        ),
+                    );
+                    return Err(());
+                }
+            }
+        }
         if op.is_comparison() && (left_ty == Ty::String || right_ty == Ty::String) {
             refusal(
                 self.diags,
@@ -4065,6 +4144,30 @@ impl<'a> Checker<'a> {
     /// is the reborrow every method taking `&self` needs and which can never change
     /// what the program means.
     fn coerce(&mut self, span: Span, expected: Ty, found: TExpr) -> Result<TExpr, ()> {
+        // Where rustc writes `impl AsRef<OsStr>` or `impl AsRef<Path>`, this build
+        // writes a `&str`: an `OsString`, an `OsStr`, a `Path`, a `PathBuf` or a
+        // `String`, by value or behind a reference, passes where a `&str` is wanted
+        // and becomes a view of its own bytes. That is what lets `Path::new(&out_dir)`
+        // and `Command::new(os_string)` be the calls rustc compiles.
+        if self.representative(expected) == Ty::Str {
+            if let Some(view) = self.text_view(span, found.clone()) {
+                return Ok(view);
+            }
+        }
+        // `&OsString` where a `&OsStr` is wanted, and `&PathBuf` where a `&Path`
+        // is: rustc's `Deref` impls, which this build does not declare. All four
+        // text types have one layout — a single `String` — so the borrow is the
+        // same pointer and only its type changes.
+        if let (Ty::Ref { def: want, mutable: false }, Ty::Ref { def: got, mutable: false }) =
+            (self.representative(expected), self.representative(found.ty))
+        {
+            let borrowed = self.store.prelude.is_some_and(|prelude| {
+                (want == prelude.os_str && got == prelude.os_string) || (want == prelude.path && got == prelude.path_buf)
+            });
+            if borrowed {
+                return Ok(TExpr { ty: expected, ..found });
+            }
+        }
         match (self.representative(expected), self.representative(found.ty)) {
             (Ty::Ref { def: want, mutable: false }, Ty::Ref { def: got, mutable: true }) if want == got => {
                 Ok(TExpr { ty: Ty::Ref { def: got, mutable: false }, ..found })
@@ -4182,6 +4285,71 @@ impl<'a> Checker<'a> {
         }
         let _ = def;
         Ok(TExpr { ty: expected, kind: TExprKind::MakeDyn { value: Box::new(found), trait_def, vtable: NO_VTABLE }, span })
+    }
+
+    /// Whether `def` is one of the four text types `std::ffi` and `std::path`
+    /// declare: `OsString`, `OsStr`, `Path`, `PathBuf`.
+    fn is_text_def(&self, def: DefId) -> bool {
+        self.store.prelude.is_some_and(|prelude| {
+            def == prelude.os_string || def == prelude.os_str || def == prelude.path || def == prelude.path_buf
+        })
+    }
+
+    fn is_text_ty(&self, ty: Ty) -> bool {
+        match self.representative(ty) {
+            Ty::Adt(def) => self.is_text_def(def),
+            Ty::Ref { def, .. } => self.is_text_def(def),
+            _ => false,
+        }
+    }
+
+    /// A `&str` view of a value of one of the text types — or of a `String`, or of
+    /// a `&str` itself, which is already one. `None` is a type that has no text to
+    /// show, and the caller's own refusal is what reports it.
+    fn text_view(&mut self, span: Span, found: TExpr) -> Option<TExpr> {
+        // A value in a place is read, not moved: rustc's `PartialEq::eq` borrows
+        // its right-hand side, and a comparison that moved a binding would make the
+        // next use of it a use-after-move. Only a value with no place of its own —
+        // `env::var_os(..).unwrap()`, a `format!` — is materialised.
+        let place_of = |found: &TExpr| -> Option<TPlace> {
+            match &found.kind {
+                TExprKind::Local(local) => Some(TPlace { local: *local, projections: Vec::new() }),
+                TExprKind::Read { place } => Some(place.clone()),
+                _ => None,
+            }
+        };
+        match self.representative(found.ty) {
+            Ty::Str => Some(found),
+            Ty::String => match place_of(&found) {
+                Some(place) => Some(TExpr { ty: Ty::Str, span, kind: TExprKind::StringView { base: place, bytes: false } }),
+                None => Some(TExpr {
+                    ty: Ty::Str,
+                    span,
+                    kind: TExprKind::StrViewOf { value: Box::new(found), field: None },
+                }),
+            },
+            Ty::Adt(def) if self.is_text_def(def) => match place_of(&found) {
+                Some(mut place) => {
+                    place.projections.push(TProjection::Field(0));
+                    Some(TExpr { ty: Ty::Str, span, kind: TExprKind::StringView { base: place, bytes: false } })
+                }
+                None => Some(TExpr {
+                    ty: Ty::Str,
+                    span,
+                    kind: TExprKind::StrViewOf { value: Box::new(found), field: Some(0) },
+                }),
+            },
+            Ty::Ref { def, mutable: false } if self.is_text_def(def) => {
+                let mut place = match found.kind {
+                    TExprKind::Borrow { place, .. } => place,
+                    TExprKind::Local(local) => TPlace { local, projections: vec![TProjection::Deref] },
+                    _ => return None,
+                };
+                place.projections.push(TProjection::Field(0));
+                Some(TExpr { ty: Ty::Str, span, kind: TExprKind::StringView { base: place, bytes: false } })
+            }
+            _ => None,
+        }
     }
 
     /// The variant index of `name` in `def`, if `def` is an enum with that variant.
@@ -4964,6 +5132,12 @@ impl<'a> Checker<'a> {
                     }
                     _ => {}
                 }
+            }
+            // A `Path`/`PathBuf`/`OsStr`/`OsString` method this build does not have,
+            // named as such rather than as a missing method.
+            _ if UNIMPLEMENTED_TEXT_METHODS.contains(&name) && self.is_text_ty(base_ty) => {
+                refusal(self.diags, span, &format!("a `std::path`/`std::ffi` method this build does not implement (`{name}`)"));
+                return Err(());
             }
             // A `Command` method this build does not have, named as such.
             _ if UNIMPLEMENTED_COMMAND_METHODS.contains(&name)
@@ -11409,6 +11583,7 @@ impl Finalize<'_> {
                 self.expr(bytes, false);
             }
             TExprKind::StringView { .. } => {}
+            TExprKind::StrViewOf { value, .. } => self.expr(value, false),
             TExprKind::ForChars { string, body, .. } => {
                 self.expr(string, false);
                 self.block(body);

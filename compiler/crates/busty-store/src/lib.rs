@@ -291,6 +291,29 @@ pub enum Intrinsic {
     ExitStatusCode,
     /// `ExitStatus::success(&self) -> bool`: whether `code` is `Some(0)`.
     ExitStatusSuccess,
+    /// `Path::exists(&self) -> bool`: whether `stat` finds anything there.
+    PathExists,
+    /// `Path::is_dir(&self) -> bool`: `stat`'s `S_IFDIR` bit.
+    PathIsDir,
+    /// `Path::is_file(&self) -> bool`: `stat`'s `S_IFREG` bit.
+    PathIsFile,
+    /// `Command::stdin(Stdio) -> &mut Command`: one stream's redirection, recorded
+    /// in the child's description as the mode `Stdio` names. The three are one
+    /// intrinsic each because the stream is the *method*, and a callee here is an
+    /// intrinsic id with no name attached.
+    CommandStdin,
+    CommandStdout,
+    CommandStderr,
+    /// `Command::status(&mut self) -> Result<ExitStatus, Error>`: `fork`, redirect
+    /// each stream as the description says, `execvp`, and `waitpid` — without
+    /// reading a stream, which is what tells it apart from `output`.
+    CommandStatus,
+    /// `Command::env_remove(&mut self, key) -> &mut Command`: a variable the child
+    /// must not inherit.
+    CommandEnvRemove,
+    /// `process::exit(code)`: flush this process's own streams and end it with
+    /// the caller's status, which is not a panic's.
+    ProcessExit,
 }
 
 impl Intrinsic {
@@ -377,6 +400,15 @@ impl Intrinsic {
             53 => Intrinsic::CommandOutput,
             54 => Intrinsic::ExitStatusCode,
             55 => Intrinsic::ExitStatusSuccess,
+            56 => Intrinsic::PathExists,
+            57 => Intrinsic::PathIsDir,
+            58 => Intrinsic::PathIsFile,
+            59 => Intrinsic::CommandStdin,
+            60 => Intrinsic::CommandStdout,
+            61 => Intrinsic::CommandStderr,
+            62 => Intrinsic::CommandStatus,
+            63 => Intrinsic::CommandEnvRemove,
+            64 => Intrinsic::ProcessExit,
             _ => return None,
         })
     }
@@ -426,6 +458,14 @@ pub struct Prelude {
     pub command: DefId,
     pub output: DefId,
     pub exit_status: DefId,
+    /// `std::process::Stdio`: where a child's stream goes.
+    pub stdio: DefId,
+    /// `std::ffi::{OsString, OsStr}` and `std::path::{Path, PathBuf}`: the four
+    /// text-carrying types a build script's arguments are written in.
+    pub os_string: DefId,
+    pub os_str: DefId,
+    pub path: DefId,
+    pub path_buf: DefId,
     /// The variant indices of `Ok` and `Err` in `Result` and of `Some` in
     /// `Option`: the tags a `?`, a `for` loop and a fallible call branch on.
     pub ok: u32,
