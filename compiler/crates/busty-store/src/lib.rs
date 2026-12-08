@@ -218,6 +218,11 @@ pub enum Intrinsic {
     /// `env::var(name) -> &str`: one `getenv`, read as text. Appended so no
     /// existing id moves.
     EnvVar,
+    /// `Formatter`-internal: take the sink's buffer out as this build's `String`.
+    /// `format!` answers one, so the sink's three words become a `String` and the
+    /// sink's own block goes back to the allocator. Appended for the same reason
+    /// as `EnvVar`: an id that moves is an id whose meaning moved.
+    TakeString,
     /// `env::var_os(name) -> Option<&str>`: `getenv` with "not set" told apart
     /// from "set to nothing". rustc's answer holds an `OsString`; this build has
     /// no `OsString`, so the bytes are borrowed as text — the same divergence
@@ -292,17 +297,18 @@ impl Intrinsic {
             29 => Intrinsic::WriteStringDebug,
             30 => Intrinsic::Exit,
             31 => Intrinsic::EnvVar,
-            32 => Intrinsic::EnvVarOs,
-            33 => Intrinsic::SplitNext,
-            34 => Intrinsic::StrEq,
-            35 => Intrinsic::StrParseInt,
-            36 => Intrinsic::CommandNew,
-            37 => Intrinsic::CommandArg,
-            38 => Intrinsic::CommandArgs,
-            39 => Intrinsic::CommandEnv,
-            40 => Intrinsic::CommandOutput,
-            41 => Intrinsic::ExitStatusCode,
-            42 => Intrinsic::ExitStatusSuccess,
+            32 => Intrinsic::TakeString,
+            33 => Intrinsic::EnvVarOs,
+            34 => Intrinsic::SplitNext,
+            35 => Intrinsic::StrEq,
+            36 => Intrinsic::StrParseInt,
+            37 => Intrinsic::CommandNew,
+            38 => Intrinsic::CommandArg,
+            39 => Intrinsic::CommandArgs,
+            40 => Intrinsic::CommandEnv,
+            41 => Intrinsic::CommandOutput,
+            42 => Intrinsic::ExitStatusCode,
+            43 => Intrinsic::ExitStatusSuccess,
             _ => return None,
         })
     }
@@ -315,6 +321,7 @@ impl Intrinsic {
             "append" => Intrinsic::Append,
             "flush" => Intrinsic::Flush,
             "write_str" => Intrinsic::WriteStr,
+            "take_string" => Intrinsic::TakeString,
             "write_int" => Intrinsic::WriteInt,
             "write_uint" => Intrinsic::WriteUint,
             "write_bool" => Intrinsic::WriteBool,
@@ -638,6 +645,12 @@ pub enum Ty {
     /// value that gave it up is dead from there (rustc's `Box` rule and `Vec`'s
     /// are the same rule).
     Vec { elem: ElemTy },
+    /// `String`: a heap buffer of UTF-8 bytes, its live length and its capacity —
+    /// the three words a `Vec<u8>` is, in the same order, over the same allocator.
+    /// It is not a `Vec<u8>`: `push` takes a `char` and `push_str` a `&str`, the
+    /// view it hands out is `&str` rather than `&[u8]`, and `+` appends in place.
+    /// Like a vector it owns its buffer, so a whole-value read moves it.
+    String,
     /// `Option<T>`, which is what `Vec::pop` returns. A tag and a payload; `None`
     /// is the tag alone and writes nothing into the payload. It is built by `pop`
     /// and read by `is_some`/`is_none`, and it is not a user type here yet: a
@@ -721,6 +734,7 @@ impl Ty {
             Ty::Slice { elem, mutable: true } => format!("&mut [{}]", elem.name()),
             Ty::Str => "&str".to_owned(),
             Ty::Vec { elem } => format!("Vec<{}>", elem.name()),
+            Ty::String => "String".to_owned(),
             Ty::Option { elem } => format!("Option<{}>", elem.name()),
             Ty::Param(_) => "{type parameter}".to_owned(),
             Ty::App(_) => "{struct}".to_owned(),

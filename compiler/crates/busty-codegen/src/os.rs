@@ -30,6 +30,7 @@ pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
         // called through a libc symbol.
         Intrinsic::Open
         | Intrinsic::Take
+        | Intrinsic::TakeString
         | Intrinsic::Append
         | Intrinsic::Flush
         | Intrinsic::WriteStr
@@ -111,6 +112,7 @@ pub fn emit(
         // the kernel's own surface.
         Intrinsic::Open
         | Intrinsic::Take
+        | Intrinsic::TakeString
         | Intrinsic::Append
         | Intrinsic::Flush
         | Intrinsic::WriteStr
