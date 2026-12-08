@@ -1,0 +1,6 @@
+# A two-crate workspace whose library is the only half that touches a `HashMap`:
+# the runtime's link cannot follow the program's own use of a map, and this is the
+# shape that proved it (see `crates/busty-driver/tests/hashmap_cross_crate.rs`).
+[workspace]
+members = ["tally", "app"]
+resolver = "2"

@@ -2,7 +2,7 @@
 
 Two directories, one test:
 
-- `src/bin/` — forty-seven programs this compiler must compile **and run like rustc**.
+- `src/bin/` — forty-eight programs this compiler must compile **and run like rustc**.
   Two of them, `p28_modules` and `p36_use_consts`, are directories: a crate root
   `main.rs` and the modules its `mod` declarations reach.
   `crates/busty-driver/tests/corpus_diff.rs` builds all of them twice through the
@@ -60,6 +60,7 @@ comparison. Neither is a discovery.
 | `p32_vec` | `Vec` through `Vec::new` and `Vec::with_capacity`, `push` with `std`'s growth, `len` and `capacity`, an index read and write, `&v` and `&v[a..b]` as slices, `for` over a vector by reference and by value, `pop` with the `Option` tag it answers, `clear`, a vector of structs, a vector in a struct field, and a vector passed in and returned |
 | `p32_io_fs` | the file surface: `create_dir_all`, `File::create` and `fs::write` making two files, `Read::read` reading them back and `str::from_utf8` printing their text (with the `Utf8Error` arm of its `Result` taken), `Metadata::{len,is_file,is_dir}`, `Seek::{seek}` with `SeekFrom::{Start,End,Current}`, `?` propagating an `io::Error` out of four `Result` bodies and `Ok(())` as one of their returns, `read_dir` counted through a `for` loop over a `Result` per turn, `remove_file`, and `io::Error::{kind}` reporting `ErrorKind::NotFound` for a path that is not there |
 | `p34_consts` | module-level `const` and `static` items of array, tuple-struct and `char` types, read by index and through a field; a constant folded from another constant; a `char` compared with a literal in both its true and its false branch |
+| `p38_hashmap` | `HashMap`: `new` from the annotation, `insert` replacing an existing key, `get`/`get_mut` through the `Option` their lookups answer, `contains_key`, `remove` with the value it took out, `len`, `entry().or_insert()` writing through the reference it returns, iteration over `&map` and over `map.iter()`, a map in a struct field, a map passed to a function, and 200 integer keys with a third of them removed — every printed number independent of the table's order |
 | `p35_prelude` | `Option` named as a return type, `Some`/`None` built at the expected type, `unwrap_or` on both tags, `is_some`/`is_none`, `impl From<u32>` and `From::from` called through the type, and `&str` as an annotated type whose `len()` is read |
 | `p36_use_consts` | a `const` and a `static` imported from another module as one name, through a group, under an alias and by a `pub use` re-export through a third file; a constant whose initialiser reads one it imported; the same values read through `tables::LEAF`, `crate::tables::…` and `crate::reader::…` |
 | `p33_fmt` | `core::fmt`: `Display` and `Debug` on a user type, dispatched by `{}` and `{:?}`, written through `write!` and `Formatter::write_str`, ending in the nominal `fmt::Result::Ok(())`, plus `{{`/`}}` literal braces, `format!` into a `String` (raw through `{}`, quoted through `{:?}`), the `\0`/`\u{..}` escapes `{:?}` puts on a `str`'s control bytes, and `eprintln!` off stdout |
@@ -75,6 +76,34 @@ The comparison is only honest if the divergences are named. These are real
 differences between this compiler and rustc that the corpus does not exercise,
 because they are runtime behaviour this layer deliberately does not implement:
 
+- **`HashMap`'s order, and what a key may be.** The table is open addressing
+  with a runtime behind it (`compiler/crates/busty-driver/src/hashmap_runtime.c`),
+  so its iteration order is the slot order of a linear probe and **not rustc's**
+  — rustc seeds its hasher per process, which means two of its own runs do not
+  agree with each other either. No corpus case depends on the order: `p38_hashmap`
+  sums and counts what it walks. The hash is FNV-1a over the key's bytes as this
+  build lays them out — the value's own width for a scalar, the string's content
+  for a `&str` — and equality is `memcmp` at that same width or a length and
+  `memcmp`. A *value* is an element type — a number, a `bool`, a `char`, a struct
+  or an enum — because every lookup answers it as `&V` or as an `Option<V>`; a
+  `&str` value is refused for the same reason a `&str` slice element is. A key this
+  build cannot hash that way is refused *at the instantiation* by name
+  (`refusals/hashmap_struct_key.rs`, which carries `BUSTY002`: rustc accepts the
+  map and refuses the first `insert` with `E0599`, so this is a missing feature and
+  not a construct both compilers refuse): integers, `bool`, `char` and `&str` are
+  the keys, and a struct, a float or a `String` key is refused with `BUSTY002`
+  rather than a table that hashes bytes this rule does not describe. rustc accepts a
+  `String` or a float key outright, and refuses a struct key without a `Hash` impl
+  only at the first `insert` (`E0599`), so all three are missing features here,
+  named rather than hidden. `iter()` answers
+  a borrow of the map — there is no `Iter` type here — and a `for` loop over a
+  map binds the key as `&K` (`&str` for a `&str` key, not rustc's `&&str`) and the
+  value as `&V`. `get_mut`, `or_insert` and `Value`-style mutation hold a raw
+  address into the table, so a `remove` between the lookup and the write is a
+  dangling write where rustc's borrow checker would have refused the program. A
+  `&str` key is stored as the pointer and length it is, so the bytes it points at
+  must outlive the map — rustc's own rule for `HashMap<&str, _>`, unchecked here
+  because there is no borrow checker to check it.
 - **Integer overflow.** rustc's debug build panics on an overflowing `+`, with a
   message on stderr and exit 101. This build's arithmetic wraps, exactly as
   rustc's release build does, and the driver says so in a warning on every build

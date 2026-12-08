@@ -920,9 +920,11 @@ pub enum ExprKind {
     /// read where it means something, by a `for` loop or an index.
     Range { start: Option<Box<ExprTree>>, end: Option<Box<ExprTree>>, inclusive: bool },
     /// `for pattern in iter { body }`. The pattern is a binding `i`/`mut i`, or
-    /// `_` for an element the body ignores.
+    /// `_` for an element the body ignores — or, over a `HashMap`, the pair
+    /// `(k, v)` both bindings of which are simple names.
     For {
         binding: Option<(String, Span, bool)>,
+        second: Option<(String, Span, bool)>,
         iter: Box<ExprTree>,
         body: BodyTree,
     },
@@ -2990,13 +2992,42 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                     kind: ExprKind::Unsupported(format!("a labelled loop (`{written}: for … in …`)")),
                 };
             }
-            let binding = match &*for_loop.pat {
-                syn::Pat::Ident(ident) if ident.subpat.is_none() => Some((
-                    ident.ident.to_string(),
-                    lines.span_of(ident.ident.span(), file),
-                    ident.mutability.is_some(),
-                )),
-                syn::Pat::Wild(_) => None,
+            // `for (k, v) in &map`: a pair of plain names. Every other pattern is
+            // refused by name, and the pair is refused where the iterable is not a
+            // map.
+            let pair = |pat: &syn::Pat| -> Option<(String, Span, bool)> {
+                match pat {
+                    syn::Pat::Ident(ident) if ident.subpat.is_none() => Some((
+                        ident.ident.to_string(),
+                        lines.span_of(ident.ident.span(), file),
+                        ident.mutability.is_some(),
+                    )),
+                    _ => None,
+                }
+            };
+            let (binding, second) = match &*for_loop.pat {
+                syn::Pat::Ident(ident) if ident.subpat.is_none() => (
+                    Some((
+                        ident.ident.to_string(),
+                        lines.span_of(ident.ident.span(), file),
+                        ident.mutability.is_some(),
+                    )),
+                    None,
+                ),
+                syn::Pat::Tuple(tuple) if tuple.elems.len() == 2 => {
+                    match (pair(&tuple.elems[0]), pair(&tuple.elems[1])) {
+                        (Some(key), Some(value)) => (Some(key), Some(value)),
+                        _ => {
+                            return ExprTree {
+                                span,
+                                kind: ExprKind::Unsupported(
+                                    "a `for` loop over a pair whose elements are not both bindings".to_owned(),
+                                ),
+                            }
+                        }
+                    }
+                }
+                syn::Pat::Wild(_) => (None, None),
                 other => {
                     return ExprTree {
                         span,
@@ -3009,6 +3040,7 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             };
             ExprKind::For {
                 binding,
+                second,
                 iter: Box::new(expr_tree(&for_loop.expr, lines, file)),
                 body: block_tree(&for_loop.body, lines, file),
             }
@@ -3761,8 +3793,9 @@ impl BuiltinExpansion {
                 end: end.as_ref().map(|bound| Box::new(self.expr(bound, diags, failed, depth))),
                 inclusive: *inclusive,
             }),
-            ExprKind::For { binding, iter, body } => keep(ExprKind::For {
+            ExprKind::For { binding, second, iter, body } => keep(ExprKind::For {
                 binding: binding.clone(),
+                second: second.clone(),
                 iter: Box::new(self.expr(iter, diags, failed, depth)),
                 body: self.block(body, diags, failed, depth),
             }),
@@ -5101,7 +5134,10 @@ mod tests {
             // so the tree carries the operator rather than a named refusal.
             ("fn main() { let x = *p; }", "Unary(Deref"),
             ("fn main() { let p = 1; let y = &raw const p; }", "a raw borrow (`&raw"),
-            ("fn main() { for (a, b) in 0..1 {} }", "a `for` loop whose pattern is not a binding"),
+            // `for (k, v) in …` parses now: a two-name pair is what a `HashMap`
+            // iterates, and the checker refuses it over an iterable that is not a
+            // map. Three names are still carried by name.
+            ("fn main() { for (a, b, c) in 0..1 {} }", "a `for` loop whose pattern is not a binding"),
             ("fn main() { let x = -1i8; }", ""),
             ("fn main() { let f = async { 1 }; }", "an `async` block"),
             ("fn main() { let x = (1, 2); }", "a tuple expression"),
@@ -5113,6 +5149,20 @@ mod tests {
             assert!(text.contains(named) || named.is_empty(), "{src}: {text}");
         }
     }
+    #[test]
+    fn a_pair_binding_in_a_for_loop_is_two_names() {
+        // `for (k, v) in &map` is the one pattern beyond a single name this build
+        // parses: a `HashMap` iterates a key and a value, and the checker is where
+        // the iterable is held to being one.
+        let parsed = parsed("fn main() { for (k, v) in &m {} }");
+        let f = fn_of(&parsed);
+        let text = format!("{:?}", f.body);
+        assert!(text.contains("binding: Some"), "{text}");
+        assert!(text.contains("second: Some"), "{text}");
+        assert!(text.contains("\"k\""), "{text}");
+        assert!(text.contains("\"v\""), "{text}");
+    }
+
     #[test]
     fn a_definition_with_no_invocation_is_a_row_and_nothing_else() {
         let (items, diags) = expand_all("macro_rules! unused { () => { } }\nfn main() { }\n");

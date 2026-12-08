@@ -1100,6 +1100,87 @@ impl Builder<'_> {
                 self.assign(bytes, Rvalue::Use(value));
                 Ok(Operand::Copy(bytes))
             }
+            TExprKind::MapNew { .. } => {
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::MapNew), args: Vec::new() });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::MapInsert { map, map_ty, key, value } => {
+                let block = self.map_block(map, *map_ty);
+                let key = self.lower_expr(key)?;
+                let value = self.lower_expr(value)?;
+                let temp = self.temp(expr.ty);
+                self.assign(
+                    temp,
+                    Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::MapInsert), args: vec![block, key, value] },
+                );
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::MapGet { map, map_ty, key, mutable } => {
+                let block = self.map_block(map, *map_ty);
+                let key = self.lower_expr(key)?;
+                let callee = match mutable {
+                    true => Intrinsic::MapGetMut,
+                    false => Intrinsic::MapGet,
+                };
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Call { callee: Callee::Intrinsic(callee), args: vec![block, key] });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::MapContains { map, map_ty, key } => {
+                let block = self.map_block(map, *map_ty);
+                let key = self.lower_expr(key)?;
+                let temp = self.temp(expr.ty);
+                self.assign(
+                    temp,
+                    Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::MapContains), args: vec![block, key] },
+                );
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::MapRemove { map, map_ty, key } => {
+                let block = self.map_block(map, *map_ty);
+                let key = self.lower_expr(key)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::MapRemove), args: vec![block, key] });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::MapLen(inner) => {
+                let block = self.map_block_expr(inner)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::MapLen), args: vec![block] });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::MapIter { map, map_ty } => {
+                let block = self.map_block(map, *map_ty);
+                Ok(block)
+            }
+            TExprKind::MapEntryNew { map, map_ty, key, .. } => {
+                // An entry is a value the program holds between the two calls: the
+                // block and the key it was asked about. The slot is the runtime's to
+                // find again, which is why `or_insert` re-probes instead of trusting
+                // an index that a growth in between would have moved.
+                let block = self.map_block(map, *map_ty);
+                let key = self.lower_expr(key)?;
+                let temp = self.temp(expr.ty);
+                self.assign(
+                    temp,
+                    Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::MapEntry), args: vec![block, key] },
+                );
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::MapOrInsert { entry, value } => {
+                let entry = self.lower_expr(entry)?;
+                let value = self.lower_expr(value)?;
+                let temp = self.temp(expr.ty);
+                self.assign(
+                    temp,
+                    Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::MapOrInsert), args: vec![entry, value] },
+                );
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::ForMap { key_var, value_var, map, body } => {
+                self.lower_for_map(*key_var, *value_var, map, body)
+            }
             TExprKind::Len(receiver) => {
                 let place = match &receiver.kind {
                     TExprKind::Local(local) => Place { local: Local(*local), projections: Vec::new() },
@@ -2079,6 +2160,90 @@ impl Builder<'_> {
     /// owns the buffer and the body may hand each element out; when the loop ends —
     /// at the last element or at a `break` — the buffer goes back to the
     /// allocator, with no element glue, because every element has moved out.
+    /// A map's block, read out of the place that holds the map: the struct's one
+    /// word is the runtime's address for the table.
+    fn map_block(&mut self, place: &TPlace, ty: Ty) -> Operand {
+        let temp = self.temp(ty);
+        self.assign(temp, Rvalue::Read(self.place(place)));
+        Operand::Copy(temp)
+    }
+
+    /// The same for the expression form a method's receiver takes.
+    fn map_block_expr(&mut self, expr: &TExpr) -> Result<Operand, ()> {
+        match &expr.kind {
+            TExprKind::MapIter { map, map_ty } => Ok(self.map_block(map, *map_ty)),
+            TExprKind::Read { place } => {
+                let ty = self.mir.locals.get(place.local as usize).copied().unwrap_or(Ty::Unit);
+                Ok(self.map_block(place, ty))
+            }
+            _ => {
+                let value = self.lower_expr(expr)?;
+                Ok(value)
+            }
+        }
+    }
+
+    /// `for (k, v) in &map`: one turn per full slot. The runtime answers the first
+    /// full slot at or after an index and `usize::MAX` when there is none, so the
+    /// loop is a walk over the table's own order — which is not rustc's order, and
+    /// is why nothing may depend on it.
+    fn lower_for_map(&mut self, key_var: u32, value_var: u32, map: &TExpr, body: &TBlock) -> Result<Operand, ()> {
+        let block = self.map_block_expr(map)?;
+        let usize_ty = Ty::Int(IntTy::Usize);
+        let index = self.temp(usize_ty);
+        self.assign(index, Rvalue::Use(Operand::Int(0, usize_ty)));
+        let head = self.new_block();
+        let body_bb = self.new_block();
+        let step = self.new_block();
+        let exit = self.new_block();
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(head);
+        let slot = self.temp(usize_ty);
+        self.assign(
+            slot,
+            Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::MapNext), args: vec![block.clone(), Operand::Copy(index)] },
+        );
+        let more = self.temp(Ty::Bool);
+        self.assign(
+            more,
+            // The runtime answers `(size_t)-1` when the walk is over, which is
+            // `-1` in the i64 an index is here.
+            Rvalue::Binary(BinOp::Ne, Operand::Copy(slot), Operand::Int(-1, usize_ty)),
+        );
+        self.terminate(Terminator::Switch { cond: Operand::Copy(more), then_bb: body_bb, else_bb: exit });
+        self.switch_to(body_bb);
+        let key_ty = self.mir.locals.get(key_var as usize).copied().unwrap_or(Ty::Unit);
+        let value_ty = self.mir.locals.get(value_var as usize).copied().unwrap_or(Ty::Unit);
+        let key = self.temp(key_ty);
+        self.assign(
+            key,
+            Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::MapKeyAt), args: vec![block.clone(), Operand::Copy(slot)] },
+        );
+        self.assign(Local(key_var), Rvalue::Use(Operand::Copy(key)));
+        let stored = self.temp(value_ty);
+        self.assign(
+            stored,
+            Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::MapValAt), args: vec![block, Operand::Copy(slot)] },
+        );
+        self.assign(Local(value_var), Rvalue::Use(Operand::Copy(stored)));
+        self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() });
+        self.lower_block(body, None)?;
+        self.loops.pop();
+        if self.open {
+            self.terminate(Terminator::Goto(step));
+        }
+        self.switch_to(step);
+        // The next turn starts past the slot this one read, so a table with one
+        // entry cannot answer it ten times.
+        self.assign(
+            index,
+            Rvalue::Binary(BinOp::Add, Operand::Copy(slot), Operand::Int(1, usize_ty)),
+        );
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(exit);
+        Ok(Operand::Unit)
+    }
+
     fn lower_for_vec(&mut self, var: busty_typeck::LocalId, vec: &TExpr, body: &TBlock) -> Result<Operand, ()> {
         let value = self.lower_expr(vec)?;
         let vec_local = self.temp(vec.ty);

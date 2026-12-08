@@ -279,7 +279,9 @@ a `Vec`; `unwrap_or`, `is_some` and `is_none` on an `Option` and on the
 `Option<&T>` a `get` returns; `wrapping_add`, `wrapping_sub`, `wrapping_mul`,
 `wrapping_shl`, `wrapping_shr`, `wrapping_neg`, `checked_add`, `checked_sub`,
 `checked_mul`, `checked_div`, `trailing_zeros` and `leading_zeros` on an integer,
-beside the `&`, `|`, `^`, `<<` and `>>` operators. A method outside the list is
+beside the `&`, `|`, `^`, `<<` and `>>` operators; and, on a `HashMap`, `insert`,
+`get`, `get_mut`, `contains_key`, `remove`, `len`, `entry().or_insert()` and
+`iter()`, with `HashMap::new()` taking its two types from the annotation. A method outside the list is
 rustc's `E0599`, which is what a missing built-in should look like.
 
 Three limits are worth stating because a reader will meet them. An `Option<&T>` has
@@ -298,6 +300,58 @@ is its own.
 The rule behind that table is one line: **where the compiler is weaker than rustc
 it must refuse, because a false rejection breaks a build and a false acceptance
 corrupts one.** Every row above is a refusal; none is a silent pass.
+
+### `std::collections::HashMap`: a runtime, and what its bounds are here
+
+The map is the first standard container whose algorithm is not written in the
+subset this compiler reads. `Arc`, `Mutex` and `OnceLock` are source in
+`busty-driver/src/prelude.rs` because their leaves are one instruction each; a
+hash table's leaves are a probe sequence, a growth and a rehash, and the subset
+cannot express them, because `Vec<T>` and `Option<&T>` both refuse a *parameter*
+(`Vec<Param>` is "a vector of `{type parameter}`") and a map's storage is exactly
+`Vec<(K, V)>`-shaped. So `std::collections::HashMap` is two things:
+
+- **A declared type.** `HashMap<K, V>` and `Entry<K, V>` are ordinary prelude
+  structs holding one private word (and, for the entry, the key), so the type has a
+  layout the backend emits, a `Drop`-shaped glue that frees the block, and a name a
+  diagnostic can print. Nothing else about them is source: every method a program
+  calls is the compiler's, like a `Vec`'s, because every answer one gives is an
+  `Option<&V>` or a `&mut V` and no declared method could name those for a key and
+  a value that are still parameters.
+- **A runtime.** `compiler/crates/busty-driver/src/hashmap_runtime.c` is open
+  addressing with linear probing, a byte of state per slot, a load factor of three
+  quarters counting tombstones, and FNV-1a over the key's bytes — the value's own
+  width for a scalar, the string's content for a `&str`. The driver compiles it
+  with a C compiler named by `$CC` (default `cc`; its words are the program and its
+  arguments, so `CC="ccache cc"` works — no shell quoting, so a compiler path with
+  spaces is not one it honours), and links it into **every** binary
+  — not only one that names a map, because a library crate that uses one archives
+  calls the final link cannot see through an archive's symbol table. So every
+  binary link pays one `$CC -c -O2 -fPIC` of this file; the PR body carries the
+  device measurement of that compile, which this page does not re-derive, and a
+  library link is an `ar` and pays nothing. That is a toolchain requirement beside
+  the linker, not the linker itself: `-C linker` names the driver the final link is
+  handed to, and a host with no C compiler beside it refuses every binary with
+  `BUSTY002` naming the compiler it could not run. A build that links this
+  compiler's objects itself — `--emit=obj`, or an rlib carried somewhere else —
+  has to link `hashmap_runtime.c` beside them: the runtime's definitions are not in
+  any object this compiler emits. The algorithm is unit-tested
+  on its own (`cc -DBUSTY_MAP_TEST hashmap_runtime.c`, run as a gate by
+  `crates/busty-driver/tests/hashmap_runtime.rs`): a thousand inserts, an
+  overwrite returning the value it replaced, five hundred removals with tombstone
+  reuse, re-inserts, an order-independent iteration sum, `probe`/`put_at`, and
+  `&str` keys matched by content.
+
+What the map's key may be is the compiler's `K: Hash + Eq` obligation, answered
+here rather than left to a trait it cannot call: an integer, a `bool`, a `char` or
+a `&str` is hashed by the rule above, and any other key is refused **at the
+instantiation**, naming the key — because hashing a struct's bytes would hash its
+padding, which is a wrong table rather than a missing feature. A *value* is an
+element type — a number, a `bool`, a `char`, a struct or an enum — because every
+lookup answers it as `&V` or as an `Option<V>`; a `&str` value is refused for the
+same reason a `&str` slice element is. The divergence is
+in `compiler/corpus/README.md`, with the iteration order (the probe's slot order,
+never rustc's) and the `&str`-key binding (`&str`, not `&&str`).
 
 ## 5. MIR, borrow checking, and monomorphisation
 

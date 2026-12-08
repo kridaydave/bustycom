@@ -145,7 +145,7 @@ vec_write_in_borrowed_loop.rs	E0502	cannot borrow `v` as mutable because it is a
 vec_capture_write.rs	BUSTY002	a vector reached through a closure's environment
 vec_annotation_not_a_vector.rs	E0308	mismatched types
 vec_zero_sized_element.rs	BUSTY002	a vector of the zero-sized type
-vec_element_owns_a_buffer.rs	BUSTY002	a vector of a type that holds a vector
+vec_element_owns_a_buffer.rs	BUSTY002	a vector of a type that owns a buffer
 vec_unimplemented_method.rs	BUSTY002	a `Vec` method this build does not implement
 attribute_no_mangle.rs	BUSTY002	#[no_mangle]
 attribute_repr_packed.rs	BUSTY002	#[repr(packed)]
@@ -157,3 +157,11 @@ const_type_mismatch.rs	E0308	mismatched types
 deref_of_int.rs	E0614	cannot be dereferenced
 use_private_const.rs	E0603	constant `ASCII_START` is private
 use_private_static.rs	E0603	static `CHUNK` is private
+hashmap_untyped_new.rs	E0282	type annotations needed
+hashmap_insert_immutable.rs	E0596	cannot borrow `m` as mutable
+hashmap_wrong_key.rs	E0308	mismatched types
+hashmap_array_move.rs	BUSTY002	reading an element that owns something out of an array
+hashmap_frozen_walk.rs	E0502	cannot borrow `m` as mutable
+hashmap_struct_key.rs	BUSTY002	keyed by `Point`
+hashmap_in_vec.rs	BUSTY002	a vector of a type that owns a buffer
+hashmap_owned_value.rs	BUSTY002	a value that owns a buffer
