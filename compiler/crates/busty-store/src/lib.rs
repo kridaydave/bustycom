@@ -218,6 +218,38 @@ pub enum Intrinsic {
     /// `env::var(name) -> &str`: one `getenv`, read as text. Appended so no
     /// existing id moves.
     EnvVar,
+    /// `env::var_os(name) -> Option<&str>`: `getenv` with "not set" told apart
+    /// from "set to nothing". rustc's answer holds an `OsString`; this build has
+    /// no `OsString`, so the bytes are borrowed as text — the same divergence
+    /// `env::var` already carries.
+    EnvVarOs,
+    /// `Split::next(&mut self) -> Option<&str>`: the segment up to the next
+    /// separator, advancing the iterator past it.
+    SplitNext,
+    /// `a == b` on two `&str`s, byte for byte: what an `Option<&str>`'s `==`
+    /// compares its payloads with.
+    StrEq,
+    /// `s.parse::<u32>()` and the rest of the integer widths: the decimal
+    /// digits, or a `ParseIntError` when a byte is not one or the value does
+    /// not fit the width.
+    StrParseInt,
+    /// `Command::new(program) -> Command`: the child's argument list, allocated.
+    CommandNew,
+    /// `Command::arg(&mut self, arg) -> &mut Command`: one more word.
+    CommandArg,
+    /// `Command::args(&mut self, args) -> &mut Command`: a slice of words.
+    CommandArgs,
+    /// `Command::env(&mut self, key, value) -> &mut Command`: one more pair.
+    CommandEnv,
+    /// `Command::output(&mut self) -> Result<Output, Error>`: two pipes, a
+    /// `fork`, an `execvp` in the child, and both streams read to the end
+    /// before the child is reaped.
+    CommandOutput,
+    /// `ExitStatus::code(&self) -> Option<i32>`: the code a child exited with,
+    /// or nothing at all when a signal ended it.
+    ExitStatusCode,
+    /// `ExitStatus::success(&self) -> bool`: whether `code` is `Some(0)`.
+    ExitStatusSuccess,
 }
 
 impl Intrinsic {
@@ -260,6 +292,17 @@ impl Intrinsic {
             29 => Intrinsic::WriteStringDebug,
             30 => Intrinsic::Exit,
             31 => Intrinsic::EnvVar,
+            32 => Intrinsic::EnvVarOs,
+            33 => Intrinsic::SplitNext,
+            34 => Intrinsic::StrEq,
+            35 => Intrinsic::StrParseInt,
+            36 => Intrinsic::CommandNew,
+            37 => Intrinsic::CommandArg,
+            38 => Intrinsic::CommandArgs,
+            39 => Intrinsic::CommandEnv,
+            40 => Intrinsic::CommandOutput,
+            41 => Intrinsic::ExitStatusCode,
+            42 => Intrinsic::ExitStatusSuccess,
             _ => return None,
         })
     }
@@ -299,6 +342,15 @@ pub struct Prelude {
     pub error_kind: DefId,
     pub seek_from: DefId,
     pub utf8_error: DefId,
+    /// `std::str::Split`: what `split(char)` answers, and the type `next` is
+    /// found on.
+    pub split: DefId,
+    /// `std::str::ParseIntError`: the `Err` arm of an integer `parse`.
+    pub parse_error: DefId,
+    /// `std::process::{Command, Output, ExitStatus}`.
+    pub command: DefId,
+    pub output: DefId,
+    pub exit_status: DefId,
     /// The variant indices of `Ok` and `Err` in `Result` and of `Some` in
     /// `Option`: the tags a `?`, a `for` loop and a fallible call branch on.
     pub ok: u32,
@@ -463,6 +515,11 @@ pub enum ElemTy {
     /// A struct or an enum of this crate. A zero-sized element cannot be held by
     /// an array here: its layout has no byte to point at.
     Adt(DefId),
+    /// `&str`: the pointer and length a string is. It is an element so that
+    /// `Option<&str>` — what `Split::next` answers, and `env::var_os` — has a
+    /// payload type to hold, and so that `["-c", "exit 3"]` is an array a
+    /// `Command::args` can be handed.
+    Str,
     /// An element the checker has not settled yet: `[0; 4]`'s element is whatever
     /// the first write into it makes it, exactly as rustc infers it. Only the type
     /// checker ever holds one; finalization resolves every one of them before a
@@ -480,6 +537,7 @@ impl ElemTy {
             Ty::Int(int) => Some(ElemTy::Int(int)),
             Ty::Float(float) => Some(ElemTy::Float(float)),
             Ty::Adt(def) => Some(ElemTy::Adt(def)),
+            Ty::Str => Some(ElemTy::Str),
             Ty::IntVar(index) => Some(ElemTy::IntVar(index)),
             Ty::FloatVar(index) => Some(ElemTy::FloatVar(index)),
             _ => None,
@@ -493,6 +551,7 @@ impl ElemTy {
             ElemTy::Int(int) => Ty::Int(int),
             ElemTy::Float(float) => Ty::Float(float),
             ElemTy::Adt(def) => Ty::Adt(def),
+            ElemTy::Str => Ty::Str,
             ElemTy::IntVar(index) => Ty::IntVar(index),
             ElemTy::FloatVar(index) => Ty::FloatVar(index),
         }

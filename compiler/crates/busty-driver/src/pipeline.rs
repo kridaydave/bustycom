@@ -1753,6 +1753,7 @@ fn ty_to_meta(ty: Ty, adt_name: &impl Fn(DefId) -> Option<String>) -> Option<bus
             ElemTy::Int(int) => Some(MetaTy::Primitive(int.name().to_owned())),
             ElemTy::Float(float) => Some(MetaTy::Primitive(float.name().to_owned())),
             ElemTy::Adt(def) => adt_name(def).map(MetaTy::Adt),
+            ElemTy::Str => Some(MetaTy::Str),
             ElemTy::IntVar(_) | ElemTy::FloatVar(_) => None,
         }
     };

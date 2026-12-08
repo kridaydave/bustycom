@@ -184,6 +184,10 @@ pub enum Rvalue {
     OptionUnwrapOr { option: Operand, default: Operand },
     /// `o.is_some()` / `o.is_none()`: the tag of an `Option`, or its negation.
     OptionTag { value: Operand, negated: bool },
+    /// The payload of an `Option` whose tag is set: the second member of
+    /// `{ i1, T }`. A `?` and an `Option`'s `==` both read it, and both have
+    /// already branched on the tag when they do.
+    OptionPayload(Operand),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -275,6 +279,7 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         Rvalue::SliceRange { start, end, .. } => vec![start, end],
         Rvalue::VecWithCapacity { cap, .. } => vec![cap],
         Rvalue::OptionTag { value, .. } => vec![value],
+        Rvalue::OptionPayload(value) => vec![value],
         Rvalue::OptionSome(operand) => vec![operand],
         Rvalue::OptionUnwrapOr { option, default } => vec![option, default],
         Rvalue::Read(_)
@@ -1194,6 +1199,50 @@ impl Builder<'_> {
                 self.assign(dest, Rvalue::OptionUnwrapOr { option, default });
                 Ok(Operand::Copy(dest))
             }
+            TExprKind::StrSplit { value, sep } => {
+                let text = self.lower_expr(value)?;
+                let separator = self.lower_expr(sep)?;
+                let text = self.materialise(text, value.ty);
+                let separator = self.materialise(separator, sep.ty);
+                let dest = self.temp(expr.ty);
+                let at = Operand::Int(0, Ty::Int(IntTy::Usize));
+                self.assign(
+                    dest,
+                    Rvalue::Aggregate { variant: None, fields: vec![Operand::Copy(text), at, Operand::Copy(separator)] },
+                );
+                Ok(Operand::Copy(dest))
+            }
+            TExprKind::StrParse { value } => {
+                let Some(prelude) = self.store.prelude else { return Err(()) };
+                let text = self.lower_expr(value)?;
+                let Some((template, args)) = self.res.decompose(expr.ty) else { return Err(()) };
+                let Some((payload, error)) = (template == prelude.result && args.len() == 2).then(|| (args[0], args[1])) else {
+                    return Err(());
+                };
+                let Ty::Int(int) = payload else { return Err(()) };
+                // The bounds the digits are checked against, at this type's own
+                // width: the largest value it holds over ten, and the digit that
+                // value may still end in. `u64::MAX` has no room for the whole
+                // limit, which is why the check is in two parts.
+                let (biggest, smallest) = match int.signed() {
+                    true => ((1i128 << (int.bits() - 1)) - 1, 1i128 << (int.bits() - 1)),
+                    false => ((1i128 << int.bits()) - 1, 0),
+                };
+                let word = |value: i128| Operand::Int(value, Ty::Int(IntTy::I64));
+                let args = vec![
+                    text,
+                    word(i128::from(int.signed())),
+                    word(biggest / 10),
+                    word(biggest % 10),
+                    word(smallest / 10),
+                    word(smallest % 10),
+                ];
+                self.lower_parse(expr.ty, payload, error, prelude, args)
+            }
+            TExprKind::TryOption { operand } => self.lower_try_option(expr, operand),
+            TExprKind::Ok { value } => self.lower_result_ok(expr, value),
+            TExprKind::OptionUnwrap { value } => self.lower_option_unwrap(expr, value),
+            TExprKind::OptionEq { left, right, negated } => self.lower_option_eq(expr, left, right, *negated),
             TExprKind::FnItem(def) => Ok(Operand::FnAddr(*def)),
             // A closure value is two words: its shim's address and the environment.
             // The environment is a local of its own — an ordinary struct the ADT
@@ -1581,6 +1630,207 @@ impl Builder<'_> {
     /// `operand?`. The operand is a `Result`; its tag decides whether the value is
     /// the `Ok` payload or the `Err` payload, and the `Err` one is returned from
     /// this body — the point of the operator.
+    /// `o.unwrap()`: the payload, or the panic rustc ends the program with. The
+    /// payload is read only on the path that proved the tag is set.
+    fn lower_option_unwrap(&mut self, expr: &TExpr, value: &TExpr) -> Result<Operand, ()> {
+        let held = self.lower_expr(value)?;
+        let local = self.materialise(held, value.ty);
+        let set = self.temp(Ty::Bool);
+        self.assign(set, Rvalue::OptionTag { value: Operand::Copy(local), negated: false });
+        let dest = self.temp(expr.ty);
+        let (some_bb, none_bb, join) = (self.new_block(), self.new_block(), self.new_block());
+        self.terminate(Terminator::Switch { cond: Operand::Copy(set), then_bb: some_bb, else_bb: none_bb });
+
+        self.switch_to(some_bb);
+        self.assign(dest, Rvalue::OptionPayload(Operand::Copy(local)));
+        self.terminate(Terminator::Goto(join));
+
+        self.switch_to(none_bb);
+        let index = self.mir.literals.len() as u32;
+        self.mir.literals.push("called `Option::unwrap()` on a `None` value".to_owned());
+        let gone = self.temp(Ty::Unit);
+        self.assign(gone, Rvalue::Call { callee: Callee::Panic(index), args: Vec::new() });
+        self.terminate(Terminator::Unreachable);
+
+        self.switch_to(join);
+        Ok(Operand::Copy(dest))
+    }
+
+    /// `r.ok()`: the `Ok` payload as an `Option`, and `None` for the error. The
+    /// payload moves out of one enum and into the other, which is two aggregates
+    /// and a branch.
+    fn lower_result_ok(&mut self, expr: &TExpr, value: &TExpr) -> Result<Operand, ()> {
+        let Some(prelude) = self.store.prelude else { return Err(()) };
+        let held = self.lower_expr(value)?;
+        let local = self.materialise(held, value.ty);
+        let place = Place { local, projections: Vec::new() };
+        let slot = self.payload_slot(value.ty, prelude.ok)?;
+        let tag = self.temp(Ty::Int(IntTy::I32));
+        self.assign(tag, Rvalue::Discriminant(place.clone()));
+        let accepted = self.temp(Ty::Bool);
+        self.assign(accepted, Rvalue::Binary(BinOp::Eq, Operand::Copy(tag), Operand::Int(prelude.ok as i128, Ty::Int(IntTy::I32))));
+        let dest = self.temp(expr.ty);
+        let (some_bb, none_bb, join) = (self.new_block(), self.new_block(), self.new_block());
+        self.terminate(Terminator::Switch { cond: Operand::Copy(accepted), then_bb: some_bb, else_bb: none_bb });
+
+        self.switch_to(some_bb);
+        let Ty::Option { elem } = expr.ty else { return Err(()) };
+        let payload = self.temp(elem.ty());
+        self.assign(payload, Rvalue::Read(Place { local, projections: vec![Projection::Field(slot)] }));
+        self.assign(dest, Rvalue::OptionSome(Operand::Copy(payload)));
+        self.terminate(Terminator::Goto(join));
+
+        self.switch_to(none_bb);
+        let Ty::Option { elem } = expr.ty else { return Err(()) };
+        self.assign(dest, Rvalue::OptionNone { elem });
+        self.terminate(Terminator::Goto(join));
+
+        self.switch_to(join);
+        Ok(Operand::Copy(dest))
+    }
+
+    /// `s.parse()`: the digits, or the `ParseIntError`. The answer's sign is part
+    /// of the value, so success cannot be read off the result word the way the
+    /// kernel calls' `-1` is: the backend writes a flag of its own through a
+    /// pointer the body passes in, and this branches on that.
+    fn lower_parse(
+        &mut self,
+        declared: Ty,
+        payload: Ty,
+        error_ty: Ty,
+        prelude: Prelude,
+        args: Vec<Operand>,
+    ) -> Result<Operand, ()> {
+        let flag = self.temp(Ty::Bool);
+        let borrowed = self.temp(Ty::PrimRef { elem: ElemTy::Bool, mutable: true });
+        self.assign(borrowed, Rvalue::Borrow(Place { local: flag, projections: Vec::new() }));
+        let mut args = args;
+        args.push(Operand::Copy(borrowed));
+        let raw = self.temp(Ty::Int(IntTy::I64));
+        self.assign(raw, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::StrParseInt), args });
+        let accepted = self.temp(Ty::Bool);
+        self.assign(accepted, Rvalue::Use(Operand::Copy(flag)));
+
+        let dest = self.temp(declared);
+        let (ok_bb, err_bb, join) = (self.new_block(), self.new_block(), self.new_block());
+        self.terminate(Terminator::Switch { cond: Operand::Copy(accepted), then_bb: ok_bb, else_bb: err_bb });
+
+        self.switch_to(ok_bb);
+        let value = self.temp(payload);
+        self.assign(value, Rvalue::Cast { value: Operand::Copy(raw), to: payload });
+        self.assign(dest, Rvalue::Aggregate { variant: Some(prelude.ok), fields: vec![Operand::Copy(value)] });
+        self.terminate(Terminator::Goto(join));
+
+        self.switch_to(err_bb);
+        let error = self.temp(error_ty);
+        self.assign(error, Rvalue::Aggregate { variant: None, fields: vec![Operand::Int(1, Ty::Int(IntTy::U8))] });
+        self.assign(dest, Rvalue::Aggregate { variant: Some(prelude.err), fields: vec![Operand::Copy(error)] });
+        self.terminate(Terminator::Goto(join));
+
+        self.switch_to(join);
+        Ok(Operand::Copy(dest))
+    }
+
+    /// `o?` where `o` is an `Option`: its payload, or the `None` this body
+    /// returns. There is no `FromResidual` here, so the residual's payload is
+    /// always nothing and the body's own `Option` payload is irrelevant.
+    fn lower_try_option(&mut self, expr: &TExpr, operand: &TExpr) -> Result<Operand, ()> {
+        let value = self.lower_expr(operand)?;
+        let local = self.materialise(value, operand.ty);
+        let held = Operand::Copy(local);
+        let set = self.temp(Ty::Bool);
+        self.assign(set, Rvalue::OptionTag { value: held.clone(), negated: false });
+        let some_bb = self.new_block();
+        let none_bb = self.new_block();
+        let join = self.new_block();
+        self.terminate(Terminator::Switch { cond: Operand::Copy(set), then_bb: some_bb, else_bb: none_bb });
+
+        self.switch_to(some_bb);
+        let dest = self.temp(expr.ty);
+        self.assign(dest, Rvalue::OptionPayload(held));
+        self.terminate(Terminator::Goto(join));
+
+        // A `None` ends the body with a `None` of its own: the payload this one
+        // would have carried is never written.
+        self.switch_to(none_bb);
+        let Ty::Option { elem } = self.mir.ret else { return Err(()) };
+        let stopped = self.temp(self.mir.ret);
+        self.assign(stopped, Rvalue::OptionNone { elem });
+        self.terminate(Terminator::Return(Some(Operand::Copy(stopped))));
+
+        self.switch_to(join);
+        Ok(Operand::Copy(dest))
+    }
+
+    /// `a == b` on two `Option`s: the tags agree, and when they are set so do the
+    /// payloads. Four blocks, because an unset tag has no payload to compare and
+    /// reading one would be reading a value the option never wrote.
+    fn lower_option_eq(&mut self, expr: &TExpr, left: &TExpr, right: &TExpr, negated: bool) -> Result<Operand, ()> {
+        let Some(prelude) = self.store.prelude else { return Err(()) };
+        let Ty::Option { elem } = left.ty else { return Err(()) };
+        let left_value = self.lower_expr(left)?;
+        let right_value = self.lower_expr(right)?;
+        let left_local = self.materialise(left_value, left.ty);
+        let right_local = self.materialise(right_value, right.ty);
+        let left_tag = self.temp(Ty::Bool);
+        self.assign(left_tag, Rvalue::OptionTag { value: Operand::Copy(left_local), negated: false });
+        let right_tag = self.temp(Ty::Bool);
+        self.assign(right_tag, Rvalue::OptionTag { value: Operand::Copy(right_local), negated: false });
+        let agree = self.temp(Ty::Bool);
+        self.assign(agree, Rvalue::Binary(BinOp::Eq, Operand::Copy(left_tag), Operand::Copy(right_tag)));
+
+        let dest = self.temp(Ty::Bool);
+        let tags_bb = self.new_block();
+        let differ_bb = self.new_block();
+        let payload_bb = self.new_block();
+        let empty_bb = self.new_block();
+        let join = self.new_block();
+        self.terminate(Terminator::Switch { cond: Operand::Copy(agree), then_bb: tags_bb, else_bb: differ_bb });
+
+        self.switch_to(differ_bb);
+        self.assign(dest, Rvalue::Use(Operand::Bool(false)));
+        self.terminate(Terminator::Goto(join));
+
+        // Same tag: `Some` compares its payloads and `None` is equal to itself.
+        self.switch_to(tags_bb);
+        self.terminate(Terminator::Switch { cond: Operand::Copy(left_tag), then_bb: payload_bb, else_bb: empty_bb });
+
+        self.switch_to(empty_bb);
+        self.assign(dest, Rvalue::Use(Operand::Bool(true)));
+        self.terminate(Terminator::Goto(join));
+
+        self.switch_to(payload_bb);
+        let payload_ty = elem.ty();
+        let left_payload = self.temp(payload_ty);
+        self.assign(left_payload, Rvalue::OptionPayload(Operand::Copy(left_local)));
+        let right_payload = self.temp(payload_ty);
+        self.assign(right_payload, Rvalue::OptionPayload(Operand::Copy(right_local)));
+        let equal = self.temp(Ty::Bool);
+        match elem {
+            // A `&str` compares byte for byte, which is one kernel-free loop in
+            // the backend and not an instruction this MIR has.
+            ElemTy::Str => self.assign(
+                equal,
+                Rvalue::Call {
+                    callee: Callee::Intrinsic(Intrinsic::StrEq),
+                    args: vec![Operand::Copy(left_payload), Operand::Copy(right_payload)],
+                },
+            ),
+            _ => self.assign(equal, Rvalue::Binary(BinOp::Eq, Operand::Copy(left_payload), Operand::Copy(right_payload))),
+        }
+        self.assign(dest, Rvalue::Use(Operand::Copy(equal)));
+        self.terminate(Terminator::Goto(join));
+
+        self.switch_to(join);
+        let _ = prelude;
+        if !negated {
+            return Ok(Operand::Copy(dest));
+        }
+        let inverted = self.temp(Ty::Bool);
+        self.assign(inverted, Rvalue::Unary(UnOp::Not, Operand::Copy(dest)));
+        Ok(Operand::Copy(inverted))
+    }
+
     fn lower_try(&mut self, expr: &TExpr, operand: &TExpr, ok: u32, err: u32) -> Result<Operand, ()> {
         let value = self.lower_expr(operand)?;
         let local = self.materialise(value, operand.ty);
@@ -1794,6 +2044,13 @@ impl Builder<'_> {
                 args.push(self.borrow_local(metadata, prelude.metadata, true));
                 filled = Some(metadata);
             }
+            // `output()` fills the `Output` in place: its three fields are written
+            // by the backend, not gathered from one returned word.
+            Intrinsic::CommandOutput => {
+                let output = self.temp(payload);
+                args.push(self.borrow_local(output, prelude.output, true));
+                filled = Some(output);
+            }
             Intrinsic::FileSeek => {
                 let Some(from) = args.pop() else { return Err(()) };
                 let (offset, whence) = self.lower_seek_from(from)?;
@@ -1847,6 +2104,14 @@ impl Builder<'_> {
                 self.assign(value, Rvalue::MakeStr(checked_bytes.ok_or(())?));
                 Operand::Copy(value)
             }
+            // The digits are read at a `u64`'s width and narrowed here: the
+            // payload is the `u32`, `u8` or `i16` the source's expectation named.
+            Intrinsic::StrParseInt => {
+                let value = self.temp(payload);
+                self.assign(value, Rvalue::Cast { value: Operand::Copy(raw), to: payload });
+                Operand::Copy(value)
+            }
+            Intrinsic::CommandOutput => Operand::Copy(filled.ok_or(())?),
             _ => Operand::Copy(raw),
         };
         let fields = match matches!(intrinsic, Intrinsic::FsCreateDirAll | Intrinsic::FsRemoveFile | Intrinsic::FsWrite) {
@@ -1868,6 +2133,9 @@ impl Builder<'_> {
                 );
                 (error_ty, vec![Operand::Copy(valid)])
             }
+            // A `parse` failure carries no `errno`: the kind byte says only that
+            // the digits were not a number of this width.
+            Intrinsic::StrParseInt => (error_ty, vec![Operand::Int(1, Ty::Int(IntTy::U8))]),
             _ => {
                 let kind = self.temp(Ty::Int(IntTy::U8));
                 self.assign(
@@ -2027,6 +2295,22 @@ impl Builder<'_> {
                     );
                     Some((Operand::Copy(yes), block))
                 }
+                TPat::OptionSome(_) => {
+                    let yes = self.temp(Ty::Bool);
+                    self.assign(
+                        yes,
+                        Rvalue::OptionTag { value: Operand::Copy(scrutinee_local), negated: false },
+                    );
+                    Some((Operand::Copy(yes), block))
+                }
+                TPat::OptionNone => {
+                    let yes = self.temp(Ty::Bool);
+                    self.assign(
+                        yes,
+                        Rvalue::OptionTag { value: Operand::Copy(scrutinee_local), negated: true },
+                    );
+                    Some((Operand::Copy(yes), block))
+                }
                 TPat::Int { value, .. } => {
                     let yes = self.temp(Ty::Bool);
                     self.assign(
@@ -2084,7 +2368,14 @@ impl Builder<'_> {
                         bound.push(Local(*local));
                     }
                 }
-                TPat::Wild | TPat::Int { .. } | TPat::Bool(_) => {}
+                TPat::OptionSome(local) => {
+                    self.assign(Local(*local), Rvalue::OptionPayload(Operand::Copy(scrutinee_local)));
+                    if owns_something(self.mir.locals.get(*local as usize).copied().unwrap_or(Ty::Unit)) {
+                        self.set_flag(Local(*local), true);
+                    }
+                    bound.push(Local(*local));
+                }
+                TPat::Wild | TPat::OptionNone | TPat::Int { .. } | TPat::Bool(_) => {}
             }
             if let Some(scope) = self.scopes.last_mut() {
                 scope.locals.extend(bound);
@@ -2177,7 +2468,9 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                                 Callee::Println(_) | Callee::Panic(_) | Callee::Func(_) | Callee::Intrinsic(_) => {}
                             }
                         }
-                        Rvalue::OptionSome(operand) => read.extend(operand_local(operand)),
+                        Rvalue::OptionSome(operand) | Rvalue::OptionPayload(operand) => {
+                            read.extend(operand_local(operand))
+                        }
                         Rvalue::OptionNone { .. } => {}
                         Rvalue::OptionUnwrapOr { option, default } => {
                             read.extend(operand_local(option));

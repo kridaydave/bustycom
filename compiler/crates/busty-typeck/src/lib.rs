@@ -49,6 +49,13 @@ pub type LocalId = u32;
 /// `E0599`, "no method named … for `Vec<T>`", which would be a false statement
 /// about `std`'s own type. An item absent from this list still gets `E0599`, which
 /// is what a misspelling deserves.
+/// The `std::process::Command` methods this build does not have. They are
+/// refused by name rather than as `E0599`, because rustc has every one of them
+/// and a build system reading "no such method" would be told something untrue:
+/// `spawn` starts a child this build cannot wait on, and stdin is a pipe it does
+/// not write.
+const UNIMPLEMENTED_COMMAND_METHODS: [&str; 6] = ["spawn", "spawn_and_wait", "status", "stdin", "stdout", "stderr"];
+
 const UNIMPLEMENTED_VEC_METHODS: [&str; 24] = [
     "is_empty",
     "iter",
@@ -273,6 +280,28 @@ pub enum TExprKind {
     OptionUnwrapOr { option: Box<TExpr>, default: Box<TExpr> },
     /// `o.is_some()` / `o.is_none()`: the tag of the `Option` a `pop` returned.
     OptionTag { value: Box<TExpr>, negated: bool },
+    /// `s.split(c)`: the iterator whose `next` answers the segments between
+    /// occurrences of `c`. The separator is a `char`, encoded as UTF-8 by the
+    /// backend, so a multi-byte separator splits where rustc splits.
+    StrSplit { value: Box<TExpr>, sep: Box<TExpr> },
+    /// `s.parse()`: the decimal digits as the integer the expectation names,
+    /// or the `ParseIntError` that says they are not one. The width is the one
+    /// the expression's own type names, once the expectation has settled it.
+    StrParse { value: Box<TExpr> },
+    /// `r.ok()` on this build's `Result`: the payload as an `Option`, and
+    /// `None` for the error. It is its own shape because the payload moves from
+    /// one enum into another, which no single instruction here does.
+    Ok { value: Box<TExpr> },
+    /// `o.unwrap()` on this build's `Option`: the payload, or the panic a `None`
+    /// ends the process with.
+    OptionUnwrap { value: Box<TExpr> },
+    /// `o?` where `o` is an `Option`: its payload, or the `None` this body
+    /// returns. rustc reaches this through `FromResidual`; here it is the one
+    /// shape, and the residual never carries a payload in either.
+    TryOption { operand: Box<TExpr> },
+    /// `a == b` / `a != b` on two `Option`s of the same payload type: the tags
+    /// agree and, when they are set, so do the payloads.
+    OptionEq { left: Box<TExpr>, right: Box<TExpr>, negated: bool },
     /// `for var in vec { body }`, by value: each element moves into the binding and
     /// the buffer goes back to the allocator when the loop ends.
     ForVec { var: LocalId, vec: Box<TExpr>, body: TBlock },
@@ -437,6 +466,11 @@ pub enum TPat {
     Int { value: i128, span: Span },
     /// An enum variant, with the projection each bound field was read from.
     Variant { variant: u32, bindings: Vec<(u32, LocalId)> },
+    /// `Some(x)` on an `Option`, which is a tag beside a payload rather than a
+    /// variant of an `Adt`: the tag is an `i1` and the payload is member one.
+    OptionSome(LocalId),
+    /// `None`.
+    OptionNone,
 }
 
 /// Lay out a closure's environment: one field per capture, holding either the value
@@ -706,6 +740,18 @@ fn shift_expr(expr: &mut TExpr) {
         TExprKind::Capacity(inner) | TExprKind::VecPop(inner) => shift_expr(inner),
         TExprKind::VecClear(base) => shift_place(base),
         TExprKind::OptionTag { value, .. } => shift_expr(value),
+        TExprKind::StrSplit { value, sep } => {
+            shift_expr(value);
+            shift_expr(sep);
+        }
+        TExprKind::StrParse { value, .. }
+        | TExprKind::TryOption { operand: value }
+        | TExprKind::Ok { value }
+        | TExprKind::OptionUnwrap { value } => shift_expr(value),
+        TExprKind::OptionEq { left, right, .. } => {
+            shift_expr(left);
+            shift_expr(right);
+        }
         TExprKind::ForVec { var, vec, body } => {
             shift_local(var);
             shift_expr(vec);
@@ -737,7 +783,8 @@ fn shift_pat(pattern: &mut TPat) {
                 shift_local(local);
             }
         }
-        TPat::Wild | TPat::Bool(_) | TPat::Int { .. } => {}
+        TPat::OptionSome(local) => shift_local(local),
+        TPat::Wild | TPat::OptionNone | TPat::Bool(_) | TPat::Int { .. } => {}
     }
 }
 
@@ -944,6 +991,13 @@ pub fn build_coherence(store: &Store, res: &Resolution, _diags: &mut Diags) -> C
         index.insert(i as u64, i as DefId, impl_row.trait_ty, span);
     }
     index
+}
+
+/// Whether an `Option` payload of this element type has `==`. A number, a
+/// `bool`, a `char` and a `&str` do; a struct or an `Option` of one does not,
+/// and is refused by name rather than compared wrongly.
+fn comparable_elem(elem: ElemTy) -> bool {
+    matches!(elem, ElemTy::Bool | ElemTy::Char | ElemTy::Int(_) | ElemTy::Str)
 }
 
 fn refusal(diags: &mut Diags, span: Span, what: &str) {
@@ -1633,6 +1687,13 @@ impl<'a> Checker<'a> {
             (Ty::OptRef { elem: a, mutable: m }, Ty::OptRef { elem: b, mutable: n }) if m == n => {
                 self.unify_elem(a, b).map(|elem| Ty::OptRef { elem, mutable: m })
             }
+            // `Option<T>` against `Option<u32>` settles `T`: that is what makes
+            // `fn f() -> Option<u32> { …parse().ok() }` type, where the payload was
+            // an open literal until the body's return type met it.
+            (Ty::Option { elem: a }, Ty::Option { elem: b }) => {
+                self.unify_elem(a, b).map(|elem| Ty::Option { elem })
+            }
+            (Ty::Vec { elem: a }, Ty::Vec { elem: b }) => self.unify_elem(a, b).map(|elem| Ty::Vec { elem }),
             (Ty::RawPtr { elem: a, mutable: m }, Ty::RawPtr { elem: b, mutable: n }) if m == n => {
                 self.unify_elem(a, b).map(|elem| Ty::RawPtr { elem, mutable: m })
             }
@@ -2590,8 +2651,13 @@ impl<'a> Checker<'a> {
         span: Span,
     ) -> Result<(Ty, TExpr, TExpr), ()> {
         let left = self.check_expr(left, None)?;
-        let right = self.check_expr(right, None)?;
         let left_ty = self.representative(left.ty);
+        // An `Option` on the left names the right-hand side's payload: `next() !=
+        // Some("rustc 1")` has nothing else to take the `Some`'s type from.
+        let right = match left_ty {
+            Ty::Option { .. } => self.check_expr(right, Some(left_ty))?,
+            _ => self.check_expr(right, None)?,
+        };
         let right_ty = self.representative(right.ty);
         // The operator decides what the two sides must agree on. An open literal
         // variable takes the other side's type, which is how `let x: i64 = 1; x + 1`
@@ -2643,6 +2709,14 @@ impl<'a> Checker<'a> {
                 );
                 self.diags.error(Code::TYPE_MISMATCH, span, message);
                 return Err(());
+            }
+            // Two `Option`s of the same payload type compare by tag and then by
+            // payload: rustc's `PartialEq` for `Option<T>` derives exactly that,
+            // and the corpus pins it against rustc's own answer.
+            (BinOp::Eq | BinOp::Ne, Ty::Option { elem }, Ty::Option { elem: other })
+                if elem == other && comparable_elem(elem) =>
+            {
+                Ty::Option { elem }
             }
             _ => match self.unify(left.ty, right.ty) {
                 // `bool` is `PartialOrd` and `PartialEq`, so `true < false` and
@@ -3822,6 +3896,71 @@ impl<'a> Checker<'a> {
                     _ => {}
                 }
             }
+            // A `Command` method this build does not have, named as such.
+            _ if UNIMPLEMENTED_COMMAND_METHODS.contains(&name)
+                && self
+                    .store
+                    .prelude
+                    .is_some_and(|prelude| matches!(self.res.decompose(base_ty), Some((template, _)) if template == prelude.command)) =>
+            {
+                refusal(self.diags, span, &format!("a `Command` method this build does not implement (`{name}`)"));
+                return Err(());
+            }
+            // `Result::ok`, which is the one `Result` method whose answer is an
+            // `Option` of the payload. It cannot be declared in the prelude's
+            // source: `Option<T>` with `T` a parameter has no payload type here,
+            // and a body generic in `T` would be checked with one.
+            _ if name == "ok" && args.is_empty() => {
+                let Some(prelude) = self.store.prelude else { return Err(()) };
+                let Some((template, params)) = self.res.decompose(base_ty) else { return Err(()) };
+                if template == prelude.result && params.len() == 2 {
+                    let Some(elem) = ElemTy::of(params[0]) else {
+                        refusal(self.diags, span, "`ok` on a `Result` whose payload has no `Option` here");
+                        return Err(());
+                    };
+                    return Ok(TExpr {
+                        ty: Ty::Option { elem },
+                        span,
+                        kind: TExprKind::Ok { value: Box::new(receiver_expr) },
+                    });
+                }
+            }
+            // A string's own methods: the two a build script reads a version out
+            // of. `str` is a primitive here and no impl declares these, so they
+            // are resolved beside `len()` and a `Vec`'s methods.
+            Ty::Str => {
+                if let ("split", 1) = (name, args.len()) {
+                    let Some(prelude) = self.store.prelude else { return Err(()) };
+                    let sep = self.check_expr(&args[0], Some(Ty::Char))?;
+                    let sep = self.coerce(span, Ty::Char, sep)?;
+                    // The walk compares one byte at a time, so the separator has
+                    // to be one byte: a wider `char` would need the scan to compare
+                    // a sequence and this build would answer the wrong segments.
+                    // A literal below 0x80 is the whole surface, and the corpus
+                    // README names the bound.
+                    if !matches!(sep.kind, TExprKind::Char(value) if value < 0x80) {
+                        refusal(self.diags, span, "a `split` separator that is not an ASCII character literal");
+                        return Err(());
+                    }
+                    return Ok(TExpr {
+                        ty: Ty::Adt(prelude.split),
+                        span,
+                        kind: TExprKind::StrSplit { value: Box::new(receiver_expr), sep: Box::new(sep) },
+                    });
+                }
+                if let ("parse", 0) = (name, args.len()) {
+                    let Some(prelude) = self.store.prelude else { return Err(()) };
+                    // The width is what the expectation asks for: `…parse().ok()`
+                    // returned as an `Option<u32>` is a `u32`. Nothing here names a
+                    // width, and nothing but an integer can be one, so the open
+                    // variable falls back to `i32` exactly as an unsuffixed literal
+                    // does — rustc's E0282 where the program never settles it.
+                    let payload = self.fresh_var(false);
+                    let error = Ty::Adt(prelude.parse_error);
+                    let result = self.res.app(prelude.result, vec![payload, error]);
+                    return Ok(TExpr { ty: result, span, kind: TExprKind::StrParse { value: Box::new(receiver_expr) } });
+                }
+            }
             // `char::is_ascii`: a Unicode scalar value below 0x80 is ASCII.
             Ty::Char if name == "is_ascii" && args.is_empty() => {
                 let limit = TExpr { ty: Ty::Int(busty_store::IntTy::U32), span, kind: TExprKind::Int(0x7f) };
@@ -3837,6 +3976,13 @@ impl<'a> Checker<'a> {
                         ty: Ty::Bool,
                         span,
                         kind: TExprKind::OptionTag { value: Box::new(receiver_expr), negated: name == "is_none" },
+                    });
+                }
+                if let ("unwrap", 0) = (name, args.len()) {
+                    return Ok(TExpr {
+                        ty: elem.ty(),
+                        span,
+                        kind: TExprKind::OptionUnwrap { value: Box::new(receiver_expr) },
                     });
                 }
                 if let ("unwrap_or", 1) = (name, args.len()) {
@@ -4557,6 +4703,22 @@ impl<'a> Checker<'a> {
             refusal(self.diags, span, "the `?` operator in a crate compiled without the prelude");
             return Err(());
         };
+        // An `Option` of this build's own — the payload of a `Split::next`, a
+        // `Result::ok()` or an `ExitStatus::code` — is not an `Adt`, so it is
+        // answered before the `Result` machinery asks for one.
+        if let Ty::Option { elem } = ty {
+            let ret = self.representative(self.ret);
+            if !matches!(ret, Ty::Option { .. }) {
+                self.diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    span,
+                    "the `?` operator can only be used in a function that returns `Option` (or another type that implements `FromResidual`)",
+                );
+                return Err(());
+            }
+            let payload = self.expect(span, elem.ty(), None)?;
+            return Ok(TExpr { ty: payload, span, kind: TExprKind::TryOption { operand: Box::new(operand) } });
+        }
         let Some((template, args)) = self.res.decompose(ty) else {
             not_a_result(self.diags);
             return Err(());
@@ -4569,6 +4731,7 @@ impl<'a> Checker<'a> {
             refusal(self.diags, span, "the `?` operator on an `Option`");
             return Err(());
         }
+
         if template != prelude.result || args.len() != 2 {
             not_a_result(self.diags);
             return Err(());
@@ -6464,6 +6627,8 @@ impl<'a> Checker<'a> {
             TPat::Bind(local) => !self.is_copy(*local),
             TPat::Bool(_) | TPat::Int { .. } => false,
             TPat::Variant { bindings, .. } => bindings.iter().any(|(_, local)| !self.is_copy(*local)),
+            TPat::OptionSome(local) => !self.is_copy(*local),
+            TPat::OptionNone => false,
         }
     }
 
@@ -6487,6 +6652,8 @@ impl<'a> Checker<'a> {
         match pattern {
             TPat::Wild | TPat::Bind(_) => covered.push(Cover::All),
             TPat::Variant { variant, .. } => covered.push(Cover::Variant(*variant)),
+            TPat::OptionSome(_) => covered.push(Cover::Variant(0)),
+            TPat::OptionNone => covered.push(Cover::Variant(1)),
             TPat::Bool(value) => covered.push(Cover::Bool(*value)),
             // An integer literal on an integer scrutinee covers one value, and
             // this build cannot enumerate an integer's range: the `_` arm is what
@@ -6515,6 +6682,12 @@ impl<'a> Checker<'a> {
                 Err(())
             }
             PatTree::Binding { name, mutable, span } => {
+                // `None` against this build's `Option` names its empty tag: the
+                // parser reads a bare path as a binding, and rustc's answer is a
+                // pattern rather than a shadowing binding.
+                if name == "None" && matches!(self.representative(scrutinee_ty), Ty::Option { .. }) && !*mutable {
+                    return Ok(TPat::OptionNone);
+                }
                 // A binding named the same as a variant of the matched type covers
                 // every value and swallows the arms after it, which is a program
                 // that reads as a match and does not match: rustc refuses it with
@@ -6628,6 +6801,83 @@ impl<'a> Checker<'a> {
             },
             PatTree::Variant { path, path_span, args, parens } => {
                 let name = path.last().cloned().unwrap_or_default();
+                // `Some(x)` and `None` against this build's own `Option`: a tag
+                // and a payload, not an `Adt`, so the variant machinery below does
+                // not describe them.
+                if let Ty::Option { elem } = scrutinee_ty {
+                    let qualified = path.len() > 1;
+                    let wants_some = name == "Some" && *parens;
+                    let wants_none = name == "None" && !*parens;
+                    if !(wants_some || wants_none) {
+                        self.diags.error(
+                            Code::TYPE_MISMATCH,
+                            *path_span,
+                            format!(
+                                "mismatched types: expected `{}`, found a variant pattern",
+                                self.shown(scrutinee_ty)
+                            ),
+                        );
+                        return Err(());
+                    }
+                    let _ = qualified;
+                    if wants_some {
+                        if args.len() != 1 {
+                            self.diags.error(
+                                Code::PATTERN_FIELD_COUNT,
+                                *path_span,
+                                "this pattern has 1 field, but the corresponding tuple variant has 1 field".to_owned(),
+                            );
+                            return Err(());
+                        }
+                        let payload = elem.ty();
+                        let mut projections = Vec::new();
+                        if deref {
+                            projections.push(TProjection::Deref);
+                        }
+                        projections.push(TProjection::Field(1));
+                        let place = TPlace { local: scrutinee_local, projections };
+                        let local = match &args[0] {
+                            PatTree::Wild => {
+                                // `Some(_)` binds nothing, and rustc has no local
+                                // for a `_`: a nameless one holds the payload so the
+                                // arm's shape stays uniform.
+                                self.locals.push(LocalDecl {
+                                    name: String::new(),
+                                    ty: payload,
+                                    mutable: false,
+                                    param: false,
+                                    span: *path_span,
+                                    scope: *self.scopes.last().unwrap_or(&0),
+                                    moved: false,
+                                });
+                                (self.locals.len() - 1) as LocalId
+                            }
+                            PatTree::Binding { name, mutable, span } => {
+                                self.locals.push(LocalDecl {
+                                    name: name.clone(),
+                                    ty: payload,
+                                    mutable: *mutable,
+                                    param: false,
+                                    span: *span,
+                                    scope: *self.scopes.last().unwrap_or(&0),
+                                    moved: false,
+                                });
+                                (self.locals.len() - 1) as LocalId
+                            }
+                            other => {
+                                let (what, span) = match other {
+                                    PatTree::Unsupported { what, span } => (what.clone(), *span),
+                                    _ => ("a nested pattern".to_owned(), *path_span),
+                                };
+                                refusal(self.diags, span, &what);
+                                return Err(());
+                            }
+                        };
+                        let _ = place;
+                        return Ok(TPat::OptionSome(local));
+                    }
+                    return Ok(TPat::OptionNone);
+                }
                 let decomposed = self.decompose(scrutinee_ty);
                 let Some((def, inst)) = decomposed else {
                     // A variant path against a value that is not an enum: rustc
@@ -6899,6 +7149,23 @@ impl<'a> Checker<'a> {
                 // An enum with no variants at all is uninhabited: every match over
                 // it is exhaustive, and the loop above proves it.
                 Ok(())
+            }
+            // An `Option` is two tags and has no `adt` row to enumerate.
+            Ty::Option { .. } => {
+                let some = covered.iter().any(|cover| matches!(cover, Cover::Variant(0)));
+                let none = covered.iter().any(|cover| matches!(cover, Cover::Variant(1)));
+                match some && none {
+                    true => Ok(()),
+                    false => {
+                        let missing = if some { "None" } else { "Some(_)" };
+                        self.diags.error(
+                            Code::NON_EXHAUSTIVE_MATCH,
+                            span,
+                            format!("non-exhaustive patterns: `{missing}` not covered"),
+                        );
+                        Err(())
+                    }
+                }
             }
             Ty::Bool => {
                 let yes = covered.iter().any(|cover| matches!(cover, Cover::Bool(true)));
@@ -7998,7 +8265,16 @@ impl<'a> Checker<'a> {
             }
             ExprKind::Binary(op, left, right) => {
                 let (ty, left, right) = self.check_binary(*op, left, right, span)?;
-                (ty, TExprKind::Binary(*op, Box::new(left), Box::new(right)))
+                // An `Option` comparison is not one instruction: two tags and,
+                // when both are set, two payloads. It is its own shape for that
+                // reason, the way `?` and a `for` loop are.
+                if matches!(self.representative(left.ty), Ty::Option { .. }) && matches!(op, BinOp::Eq | BinOp::Ne)
+                {
+                    let negated = *op == BinOp::Ne;
+                    (ty, TExprKind::OptionEq { left: Box::new(left), right: Box::new(right), negated })
+                } else {
+                    (ty, TExprKind::Binary(*op, Box::new(left), Box::new(right)))
+                }
             }
             ExprKind::Assign { place, value } => {
                 let (place, place_ty) = self.check_place_target(place)?;
@@ -9151,6 +9427,18 @@ impl Finalize<'_> {
             TExprKind::VecPush { value, .. } => self.expr(value, false),
             TExprKind::Capacity(value) | TExprKind::VecPop(value) => self.expr(value, false),
             TExprKind::OptionTag { value, .. } => self.expr(value, false),
+            TExprKind::StrSplit { value, sep } => {
+                self.expr(value, false);
+                self.expr(sep, false);
+            }
+            TExprKind::StrParse { value, .. }
+            | TExprKind::TryOption { operand: value }
+            | TExprKind::Ok { value }
+            | TExprKind::OptionUnwrap { value } => self.expr(value, false),
+            TExprKind::OptionEq { left, right, .. } => {
+                self.expr(left, false);
+                self.expr(right, false);
+            }
             TExprKind::VecClear(_) | TExprKind::Char(_) | TExprKind::Str(_) | TExprKind::None { .. } => {}
             TExprKind::Some(value) => self.expr(value, false),
             TExprKind::OptionUnwrapOr { option, default } => {
