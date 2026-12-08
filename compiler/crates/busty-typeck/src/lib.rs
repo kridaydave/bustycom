@@ -44,6 +44,38 @@ pub use busty_store::BodyId;
 
 pub type LocalId = u32;
 
+/// The `Vec` methods `std` has and this build does not. Each is refused by name
+/// under `BUSTY002` — a surface not implemented yet — rather than answered with
+/// `E0599`, "no method named … for `Vec<T>`", which would be a false statement
+/// about `std`'s own type. An item absent from this list still gets `E0599`, which
+/// is what a misspelling deserves.
+const UNIMPLEMENTED_VEC_METHODS: [&str; 24] = [
+    "is_empty",
+    "iter",
+    "iter_mut",
+    "into_iter",
+    "insert",
+    "remove",
+    "retain",
+    "resize",
+    "truncate",
+    "extend",
+    "drain",
+    "split_off",
+    "first",
+    "last",
+    "get",
+    "get_mut",
+    "as_slice",
+    "as_mut_slice",
+    "sort",
+    "sort_by",
+    "reverse",
+    "swap",
+    "contains",
+    "dedup",
+];
+
 /// What a body's check produced, and what MIR construction consumes. It is
 /// dropped as soon as the body's MIR exists.
 pub struct CheckedBody {
@@ -763,6 +795,11 @@ struct Checker<'a> {
     /// that with E0502, and this build has no borrow checker to reach the same
     /// answer any other way.
     frozen: Vec<TPlace>,
+    /// The locals a live `for` loop borrows *part* of. A method call on one of
+    /// them takes `&mut` of the whole value — the call does not say which field it
+    /// writes — so it is refused where a direct write to a sibling field is not,
+    /// which is the granularity rustc's borrow checker reaches too.
+    frozen_roots: Vec<LocalId>,
     /// Set when this body is a closure's. Its captures are places inside the
     /// environment, and a name that is not a local of this body is one of them.
     closure: Option<ClosureBody>,
@@ -950,6 +987,7 @@ pub fn check_body(
         next_scope: 1,
         loops: Vec::new(),
         frozen: Vec::new(),
+        frozen_roots: Vec::new(),
         closure: None,
         inner_closures: Vec::new(),
         suppressed: false,
@@ -1444,8 +1482,9 @@ impl<'a> Checker<'a> {
             // moves the wrapper exactly as a plain struct's method does. An array
             // of a struct moves with it — `[P; N]` is not `Copy`, and rustc's
             // E0382 for a second use of it is the rule `is_copy` already states.
-            // A vector owns its buffer, so a whole-value read of one moves it.
-            Ty::Adt(_) | Ty::App(_) | Ty::Vec { .. } | Ty::Array { elem: ElemTy::Adt(_), .. } => {
+            // A vector owns its buffer, so a whole-value read of one moves it, and
+            // so does the `Option` holding a bindable payload.
+            Ty::Adt(_) | Ty::App(_) | Ty::Vec { .. } | Ty::Option { elem: ElemTy::Adt(_) } | Ty::Array { elem: ElemTy::Adt(_), .. } => {
                 let decl = &mut self.locals[local as usize];
                 let was = decl.moved;
                 decl.moved = true;
@@ -1907,6 +1946,15 @@ impl<'a> Checker<'a> {
                     // for it, the shape is refused by name.
                     if matches!(inner, Ty::Adt(def) if self.res.layout(def).is_some_and(|layout| layout.is_zst())) {
                         refusal(self.diags, span, "a vector of the zero-sized type");
+                        return None;
+                    }
+                    // An element that owns a buffer needs its own glue to give it
+                    // back — on `clear`, on `pop`, and when the vector is freed —
+                    // and this build has no drop glue. Accepting the shape would
+                    // leak one buffer per element, so it is refused by name until
+                    // the element glue is real.
+                    if matches!(inner, Ty::Adt(def) if self.adt_owns_a_buffer(def)) {
+                        refusal(self.diags, span, "a vector of a type that holds a vector (its elements would need drop glue this build does not have)");
                         return None;
                     }
                     return match ElemTy::of(inner) {
@@ -3120,6 +3168,14 @@ impl<'a> Checker<'a> {
                         let value = through(&place, receiver_expr.ty);
                         return Ok(TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Len(Box::new(value)) });
                     }
+                    // A method `std`'s vector has and this build does not is a
+                    // surface it has not implemented, which is `BUSTY002` — a
+                    // refusal a build system reads as "not built yet" — rather than
+                    // `E0599`, which would tell the reader no such method exists.
+                    name if UNIMPLEMENTED_VEC_METHODS.contains(&name) => {
+                        refusal(self.diags, span, &format!("a `Vec` method this build does not implement (`{name}`)"));
+                        return Err(());
+                    }
                     "capacity" => {
                         let value = through(&place, receiver_expr.ty);
                         return Ok(TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Capacity(Box::new(value)) });
@@ -3203,6 +3259,22 @@ impl<'a> Checker<'a> {
             );
             return Err(());
         };
+        // A `&mut self` method takes the whole value, so a call on the owner of a
+        // field a live loop is reading is the same borrow conflict a direct write
+        // to that field is: rustc's E0502.
+        if matches!(kind, busty_syntax::ReceiverKind::MutRef) {
+            if let TExprKind::Local(local) | TExprKind::Read { place: TPlace { local, .. } } = &receiver_expr.kind {
+                if self.frozen_roots.contains(local) {
+                    let name = self.locals[*local as usize].name.clone();
+                    self.diags.error(
+                        Code::BORROW_CONFLICT,
+                        span,
+                        format!("cannot borrow `{name}` as mutable because it is also borrowed as immutable"),
+                    );
+                    return Err(());
+                }
+            }
+        }
         let shape = self.shape_of_sig(&method.sig, &inst);
         // The receiver is the callee's first parameter in the ABI, but a method
         // call's argument list never names it: this is the signature the written
@@ -3349,6 +3421,29 @@ impl<'a> Checker<'a> {
     /// an ADT: an array's length times whatever its element holds, an ADT's fields
     /// summed. `llc` builds one node per element of the whole type, so `[P; 2]`
     /// with a 40000-element field in `P` is 80000 and not 2.
+    /// Whether a struct or an enum holds a vector anywhere inside it: through a
+    /// field directly, or through a field of a struct that does.
+    fn adt_owns_a_buffer(&self, def: DefId) -> bool {
+        self.adt_owns_a_buffer_at(def, 0)
+    }
+
+    fn adt_owns_a_buffer_at(&self, def: DefId, depth: usize) -> bool {
+        // A type that contains itself is refused at registration, so the walk only
+        // has to survive a deep chain rather than a cycle.
+        if depth > 16 {
+            return false;
+        }
+        let Some(layout) = self.res.layout(def) else { return false };
+        for member in layout.members() {
+            match member {
+                Ty::Vec { .. } | Ty::Option { .. } => return true,
+                Ty::Adt(inner) if self.adt_owns_a_buffer_at(inner, depth + 1) => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
     fn laid_out_elements(&mut self, ty: Ty) -> u64 {
         laid_out_shape(self.res, ty)
     }
@@ -3619,6 +3714,7 @@ impl<'a> Checker<'a> {
             _ => None,
         };
         if let Some(place) = frozen.clone() {
+            self.frozen_roots.push(place.local);
             self.frozen.push(place);
         }
         // The moves the loop's own iterator made are not back-edge moves: what the
@@ -3629,6 +3725,7 @@ impl<'a> Checker<'a> {
         let checked = self.check_block(body, Some(Ty::Unit), span);
         if frozen.is_some() {
             self.frozen.pop();
+            self.frozen_roots.pop();
         }
         let exits = self.loops.pop().and_then(|info| info.break_flags);
         self.scopes.pop();
@@ -4090,6 +4187,7 @@ impl<'a> Checker<'a> {
             next_scope: 1,
             loops: Vec::new(),
             frozen: Vec::new(),
+            frozen_roots: Vec::new(),
             suppressed: false,
             no_move: false,
             created_closures: Vec::new(),

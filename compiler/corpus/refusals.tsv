@@ -146,3 +146,5 @@ vec_write_in_borrowed_loop.rs	E0502	cannot borrow `v` as mutable because it is a
 vec_capture_write.rs	BUSTY002	a vector reached through a closure's environment
 vec_annotation_not_a_vector.rs	E0308	mismatched types
 vec_zero_sized_element.rs	BUSTY002	a vector of the zero-sized type
+vec_element_owns_a_buffer.rs	BUSTY002	a vector of a type that holds a vector
+vec_unimplemented_method.rs	BUSTY002	a `Vec` method this build does not implement

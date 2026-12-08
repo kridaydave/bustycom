@@ -445,19 +445,25 @@ because they are runtime behaviour this layer deliberately does not implement:
   freed, because drops are collected from locals whose own type is a vector and not
   from the fields inside them. Neither is observable on stdout, so the corpus pins
   the lengths and capacities and the compiler's own tests pin the `free`.
-  The elements' drop glue is the identity here, and truthfully so: nothing this
-  compiler accepts has a destructor yet (no `Box`, no `Drop`, no `String`), so the
-  step that will run a vector's element glue is the first statement of the free and
-  is where the box thread's glue lands.
+  The elements' drop glue is the identity here: this build has no `Box`, no `Drop`
+  and no `String`, so the step that will run a vector's element glue is the first
+  statement of the free, and it is where the box thread's glue lands. A vector *is*
+  a destructor now, which is why an element that holds one — `struct Inner { v:
+  Vec<i64> }`, and a vector of `Inner` — is refused by name
+  (`refusals/vec_element_owns_a_buffer.rs`): giving such an element back on `clear`,
+  on `pop` or when the vector is freed would need its glue, and an element accepted
+  without it leaks one buffer each.
   A **reference to a vector** is not a type here: `fn add(v: &mut Vec<i64>)` is
   refused under `BUSTY002` even though `&v`, `&mut v` and `for x in &v` are
   expressions. `&v` makes a slice, and a slice does not know it points into a
   vector's buffer, so a write to the vector after the borrow has moved that buffer:
   inside a `for` over `&v` the compiler refuses it under rustc's `E0502`
   (`refusals/vec_write_in_borrowed_loop.rs`), including through a field
-  (`for x in &t.items { t.items.push(..) }`), and across a `let` binding it does not
-  — this build has no borrow checker to say how long the slice lives, which is the
-  same silent acceptance the array corpus already has one level down.
+  (`for x in &t.items { t.items.push(..) }`) and through a `&mut self` method called
+  on the owner (`for x in &h.items { h.add(x) }`, `conformance/corpus/vec/borrowed_loop_method.rs`),
+  and across a `let` binding it does not — this build has no borrow checker to say
+  how long the slice lives, which is the same silent acceptance the array corpus
+  already has one level down.
   A `Vec` reached through a closure capture is read through the environment, so
   `|| v.len()` answers the vector's own length (`conformance/corpus/vec/capture_read.rs`);
   a method that would *write* it is refused by name
