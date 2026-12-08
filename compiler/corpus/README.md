@@ -94,7 +94,10 @@ because they are runtime behaviour this layer deliberately does not implement:
   map binds the key as `&K` (`&str` for a `&str` key, not rustc's `&&str`) and the
   value as `&V`. `get_mut`, `or_insert` and `Value`-style mutation hold a raw
   address into the table, so a `remove` between the lookup and the write is a
-  dangling write where rustc's borrow checker would have refused the program.
+  dangling write where rustc's borrow checker would have refused the program. A
+  `&str` key is stored as the pointer and length it is, so the bytes it points at
+  must outlive the map — rustc's own rule for `HashMap<&str, _>`, unchecked here
+  because there is no borrow checker to check it.
 - **Integer overflow.** rustc's debug build panics on an overflowing `+`, with a
   message on stderr and exit 101. This build's arithmetic wraps, exactly as
   rustc's release build does, and the driver says so in a warning on every build
