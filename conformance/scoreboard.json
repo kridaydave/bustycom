@@ -4,17 +4,17 @@
   "subject": {
     "corpus": "conformance/corpus",
     "cases": 152,
-    "sha256": "d20a66e6e7810740b8af5267895364ef1c4670dae79c17ed0b192c9d5ceb6e6e"
+    "sha256": "48b17695e16b1e605cc3db084f3861df5fdcbb7a5b85ad279fb2d2b01d403314"
   },
   "compilers": {
     "rustc": "rustc 1.96.1 (31fca3adb 2026-06-26)",
     "cargo": "cargo 1.96.1 (356927216 2026-06-26)",
     "bustyc": "rustc 1.99.0 (busty compiler 0.1.0)",
-    "bustyc_sha256": "1aabe8036e675c14"
+    "bustyc_sha256": "07e2eb37856b9b37"
   },
   "host": "poopmachine",
-  "measured_at": "2026-12-08T00:11:03Z",
-  "run_s": 42.2,
+  "measured_at": "2026-12-08T00:20:11Z",
+  "run_s": 47.5,
   "totals": {
     "cases": 152,
     "passed": 135,
@@ -288,7 +288,8 @@
         "stdout_sha256": null,
         "exit": null
       },
-      "refusal": "BUSTY002"
+      "refusal": "BUSTY002",
+      "refusal_message": "a qualified variant path is not implemented in this build"
     },
     {
       "case": "conformance/corpus/crate/field_super_at_root.rs",
@@ -2873,15 +2874,15 @@
       "rustc": {
         "status": "ran",
         "code": null,
-        "stdout": "5 100 6 4\n",
-        "stdout_sha256": "7e56c8272b5d3f29c820b1561901f441ca75a301b2d24563cde740ae310d1f29",
+        "stdout": "5 100 6 4 9\n",
+        "stdout_sha256": "003e49f4e350c05d3a281198eccd4d35f135e093caf8960b36b155c540aafe37",
         "exit": 0
       },
       "busty": {
         "status": "ran",
         "code": null,
-        "stdout": "5 100 6 4\n",
-        "stdout_sha256": "7e56c8272b5d3f29c820b1561901f441ca75a301b2d24563cde740ae310d1f29",
+        "stdout": "5 100 6 4 9\n",
+        "stdout_sha256": "003e49f4e350c05d3a281198eccd4d35f135e093caf8960b36b155c540aafe37",
         "exit": 0
       }
     },
@@ -3004,7 +3005,8 @@
         "stdout_sha256": null,
         "exit": null
       },
-      "refusal": "BUSTY002"
+      "refusal": "BUSTY002",
+      "refusal_message": "`println!` needs a string literal as its format argument in this build, so a call whose first argument is not one is not expanded"
     },
     {
       "case": "conformance/corpus/slice/escape.rs",

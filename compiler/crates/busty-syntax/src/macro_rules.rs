@@ -903,9 +903,14 @@ fn opens_a_struct_literal(items: &[Transcriber], at: usize) -> bool {
                 if matches!(
                     word.to_string().as_str(),
                     "if" | "while" | "match" | "for" | "in" | "else" | "loop" | "fn" | "unsafe" | "impl" | "trait"
-                        | "const" | "static" | "return" | "yield" | "break"
+                        | "const" | "static"
                 ) {
                     return false;
+                }
+                // `return P { x }` is a literal in an operand: the keyword opens an
+                // operand, not a block, so the path between it and the brace decides.
+                if matches!(word.to_string().as_str(), "return" | "yield" | "break" | "continue") {
+                    return saw_path;
                 }
                 saw_path = true;
             }
@@ -916,9 +921,9 @@ fn opens_a_struct_literal(items: &[Transcriber], at: usize) -> bool {
                     return saw_path;
                 }
                 match p.as_char() {
-                    // A closure's body is a block, whatever stands in front of it.
-                    '|' => return false,
-                    '=' | ',' | ';' => return saw_path,
+                    // A closure's body opens here, so a path in front of the bar is
+                    // the literal's and a bar with nothing in front of it is not.
+                    '|' | '=' | ',' | ';' => return saw_path,
                     _ => {}
                 }
             }
@@ -944,7 +949,11 @@ fn binding_in_repetition(items: &[Transcriber], in_repeat: bool) -> Option<Strin
                     name_at += 1;
                 }
                 if let Some(Transcriber::Token(TokenTree::Ident(name))) = items.get(name_at) {
-                    return Some(name.to_string());
+                    // `let _ = …` discards, so nothing would be reused across the
+                    // iterations and nothing needs a fresh name.
+                    if name != "_" {
+                        return Some(name.to_string());
+                    }
                 }
             }
             Transcriber::Group { items: inside, .. } => {
@@ -1221,6 +1230,20 @@ mod tests {
     }
 
     #[test]
+    fn a_shorthand_after_a_keyword_still_reads_as_a_field_list() {
+        // `return P { n }` is a literal in an operand, not a block the keyword opens,
+        // and the discriminant of a `match` in front of the brace is a path too.
+        assert_eq!(
+            expand("macro_rules! m { () => {{ let n = 9; return P { n }.n; }} }", "").unwrap(),
+            "{ let n__macro0_1 = 9 ; return P { n : n__macro0_1 } . n ; }"
+        );
+        assert_eq!(
+            expand("macro_rules! m { () => {{ let n = 1; if n > 0 { n } else { 0 } }} }", "").unwrap(),
+            "{ let n__macro0_1 = 1 ; if n__macro0_1 > 0 { n__macro0_1 } else { 0 } }"
+        );
+    }
+
+    #[test]
     fn a_binding_inside_a_repetition_is_refused_by_name() {
         let call: TokenStream = "1, 2".parse().expect("a call");
         let binds = definition("macro_rules! m { ($($v:expr),*) => { $( let x = $v; )* x } }");
@@ -1228,8 +1251,11 @@ mod tests {
             Err(Failure::Unsupported(message)) => assert!(message.contains("`x`"), "{message}"),
             other => panic!("{other:?}"),
         }
-        // A repetition that binds nothing is untouched.
-        assert!(definition("macro_rules! m { ($($v:expr),*) => { $( $v )* } }").expand(call, 0).is_ok());
+        // A repetition that binds nothing is untouched, and a discard binds nothing.
+        assert!(definition("macro_rules! m { ($($v:expr),*) => { $( $v )* } }").expand(call.clone(), 0).is_ok());
+        assert!(definition("macro_rules! m { ($($v:expr),*) => { $( let _ = $v; )* 0 } }")
+            .expand(call, 0)
+            .is_ok());
     }
 
     #[test]

@@ -541,7 +541,7 @@ pub trait Frontend {
     fn parse_file(&self, file: FileId, src: &str, diags: &mut Diags) -> Option<ParsedFile>;
 }
 pub trait Expand {
-    fn expand_file(&mut self, parsed: &ParsedFile, diags: &mut Diags) -> Vec<ItemTree>;
+    fn expand_file(&mut self, items: &mut Vec<ItemTree>, diags: &mut Diags);
 }
 
 // busty-store: the only crate-wide structure, and the only one that grows.

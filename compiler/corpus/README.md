@@ -111,11 +111,13 @@ because they are runtime behaviour this layer deliberately does not implement:
     (`x` becomes `x__macro<serial>_<n>`), which keeps the two apart for the
     resolver that follows: `hygiene.rs`, `shadow.rs`, `members.rs`, `receivers.rs`,
     `rebinding.rs` and `shorthand.rs` are the programs that need it, and all print
-    what rustc prints. Four positions are exemptions, and they are positional
+    what rustc prints. Three positions are exemptions, and they are positional
     rather than guessed from the name: a word after `.` is a field or a method, a
-    word after `::` is a path segment, a word that opens a brace group's field list
-    is a struct-literal label, and a field shorthand (`P { x }`) keeps its label
-    while the value it fills is renamed (`P { x: x__macro… }`). Every *use* of a
+    word after `::` is a path segment, and a word that opens a brace group's field
+    list is a struct-literal label. A field shorthand (`P { x }`) is both a label
+    and a use, so it keeps its label and has its value renamed
+    (`P { x: x__macro… }`); telling that brace from a block is the one place this
+    reads position and not grammar. Every *use* of a
     binding moves with it — a receiver (`x.go()`), a field read (`x.n`), a value
     filling a field (`P { n: x }`) — and a `let` that rebinds a name it already
     bound reads the earlier binding in its initialiser. The cost of the scheme is
@@ -128,6 +130,17 @@ because they are runtime behaviour this layer deliberately does not implement:
     per iteration from one template, so the binding would have to be fresh in each
     of them, and binding it once reads the wrong value without saying so. The corpus
     exercises every half.
+  - **A brace-delimited call in a block's tail is spliced as statements.** `five!()`
+    and `five![]` are expressions wherever they stand, but `fn f() -> i32 { five! { } }`
+    is read as a statement whose expansion is spliced, so the block has no value —
+    `E0308` rather than rustc's answer. Written as `five!()` it is the tail
+    expression rustc sees. Everything else about a brace-delimited call — item
+    position, statement position, several statements in one arm — behaves as rustc's.
+  - **A definition this build cannot read is refused when it is called, not when it
+    is written.** `macro_rules! bad { ($x:expr) => }` is accepted here and rustc
+    refuses it at the definition, so a program with a broken definition that is
+    never called compiles here; and a `{ … }` matcher, which rustc accepts, is
+    refused only when a call needs it.
   - **Five fragment specifiers are refused by name** (`BUSTY002`, never matched as
     something else): `item`, `stmt`, `block`, `meta` and `vis`. So is `$crate`,
     which this build has no crate-relative path for.

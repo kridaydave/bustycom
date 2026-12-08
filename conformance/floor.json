@@ -7,12 +7,14 @@
     {
       "case": "conformance/corpus/crate/enum_variant_payload.rs",
       "code": "BUSTY002",
+      "phrase": "a qualified variant path is not implemented in this build",
       "reason": "a qualified variant path is not implemented in this build"
     },
     {
       "case": "conformance/corpus/slice/empty_println.rs",
       "code": "BUSTY002",
-      "reason": "`println!` needs a string literal as its format argument in this build"
+      "phrase": "`println!` needs a string literal as its format argument",
+      "reason": "an argument-less `println!` has no string literal for it to read"
     }
   ]
 }

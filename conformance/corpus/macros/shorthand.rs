@@ -1,11 +1,11 @@
 // kind = "pass"
-// stdout = "5 100 6 4\n"
+// stdout = "5 100 6 4 9\n"
 // exit = 0
 //
 // a struct-literal shorthand whose name the transcriber binds: the field is
 // still `n`, and the value it fills is the transcriber's own binding. The same
-// shorthand in a match arm's body and after a block statement must be read the
-// same way, and a bare brace that is a block must not be read as a field list.
+// shorthand in a match arm's body, after a block statement and after a `return`
+// must be read the same way, and a bare brace that is a block must not be.
 // ---
 struct P { n: i64 }
 macro_rules! short {
@@ -17,7 +17,11 @@ macro_rules! arm {
 macro_rules! after_loop {
     () => {{ let n = 4; loop { break; } P { n }.n }};
 }
+macro_rules! gave {
+    () => {{ let n = 9; return P { n }.n; }};
+}
+fn took() -> i64 { gave!() }
 fn main() {
     let n = 100;
-    println!("{} {} {} {}", short!(), n, arm!(1), after_loop!());
+    println!("{} {} {} {} {}", short!(), n, arm!(1), after_loop!(), took());
 }

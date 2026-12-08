@@ -629,7 +629,8 @@ def build(crate_dir, name, rustc=None, timeout=None):
     if executable:
         return {"status": "built", "code": None, "executable": executable, "detail": ""}
     if codes:
-        return {"status": "refused", "code": codes[0], "executable": None, "detail": ""}
+        return {"status": "refused", "code": codes[0], "executable": None, "detail": "",
+                "message": first_line or ""}
     # No code is not a refusal: a build system classifies on `code.code`, and an
     # uncoded failure (a panic, a missing linker) is one it cannot read.
     return {
@@ -768,7 +769,7 @@ def classify(kind, expect_code, expect_stdout, expect_exit, rustc_obs, busty_obs
                                   "detail": "busty refused a program it must compile with %r; only %r means "
                                             "the surface is not implemented, so this is a compiler defect"
                                             % (code, SURFACE_CODE)}
-            return "refused", {"code": code}
+            return "refused", {"code": code, "message": busty_obs.get("message") or ""}
         return "failed", {"reason": busty_obs["status"], "detail": busty_obs.get("detail", "")}
 
     if kind == "refuse":
@@ -836,6 +837,8 @@ def run_case(case, work, bustyc):
         row["promote"] = True
     if extra.get("code"):
         row["refusal"] = extra["code"]
+    if extra.get("message"):
+        row["refusal_message"] = extra["message"]
     return row
 
 
@@ -931,24 +934,28 @@ def gate_of(floor, totals, rows=(), floor_path=FLOOR):
     allowed = {}
     for entry in floor.get("refused_exempt") or []:
         if isinstance(entry, dict):
-            allowed[entry["case"]] = (entry.get("code"), entry.get("reason"))
+            allowed[entry["case"]] = (entry.get("code"), entry.get("phrase"), entry.get("reason"))
         else:
-            allowed[entry] = (None, None)
-    born_dead = {row["case"]: row.get("refusal") or "no code"
+            allowed[entry] = (None, None, None)
+    born_dead = {row["case"]: (row.get("refusal") or "no code", row.get("refusal_message") or "")
                  for row in rows if row.get("kind") == "pass" and row.get("verdict") == "refused"}
     for case in sorted(born_dead):
+        code_seen, message = born_dead[case]
         if case not in allowed:
             reasons.append("%s declares `pass` and this build refuses it (%s): a case written against a surface "
                            "that does not exist yet can never fail, so name it in `refused_exempt` with the "
-                           "surface it waits on or make it a `refuse` case" % (case, born_dead[case]))
+                           "surface it waits on or make it a `refuse` case" % (case, code_seen))
             continue
-        code, why = allowed[case]
-        if not why or not code:
-            reasons.append("%s is refused-exempted without both a code and a surface, so the exemption covers "
-                           "every refusal of it: name the surface it waits on" % case)
-        elif code != born_dead[case]:
+        code, phrase, why = allowed[case]
+        if not why or not code or not phrase:
+            reasons.append("%s is refused-exempted without a code, a phrase and a surface, so the exemption "
+                           "covers every refusal of it: name what it waits on" % case)
+        elif code != code_seen:
             reasons.append("%s refuses as %r and its exemption covers only %r: a different refusal of the same "
-                           "case is a different defect" % (case, born_dead[case], code))
+                           "case is a different defect" % (case, code_seen, code))
+        elif phrase not in message:
+            reasons.append("%s refuses with %r and its exemption names %r: the case is failing for something "
+                           "other than the surface the exemption covers" % (case, message, phrase))
     for case in sorted(set(allowed) - set(born_dead)):
         reasons.append("the refusal exemption for %s is stale: it is no longer a `pass` case this build refuses, "
                        "so remove the entry and raise `min_passed`" % case)
@@ -1628,9 +1635,10 @@ def load_floor(path=FLOOR):
     for entry in floor.get("refused_exempt") or []:
         if not isinstance(entry, dict) or not isinstance(entry.get("case"), str) or not entry["case"] \
                 or not isinstance(entry.get("code"), str) or not entry["code"] \
+                or not isinstance(entry.get("phrase"), str) or not entry["phrase"] \
                 or not isinstance(entry.get("reason"), str) or not entry["reason"]:
-            raise NoSubject("%s refuses-exempts %r: every exemption must name its case, the code it refuses "
-                            "with and the surface it waits on" % (what, entry))
+            raise NoSubject("%s refuses-exempts %r: every exemption must name its case, the code and the phrase "
+                            "it refuses with, and the surface it waits on" % (what, entry))
         if entry["case"] in seen:
             raise NoSubject("%s exempts %s twice: the second entry would win silently" % (what, entry["case"]))
         seen.add(entry["case"])

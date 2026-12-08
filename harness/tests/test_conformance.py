@@ -1463,6 +1463,61 @@ class FloorTest(unittest.TestCase):
         self.assertFalse(gate["ok"])
         self.assertTrue(any("stale" in reason for reason in gate["reasons"]))
 
+    def refused_floor(self, entries):
+        floor = self.floor()
+        floor["refused_exempt"] = entries
+        return floor
+
+    def refused_pass(self, case, code="BUSTY002", message="a float argument is not implemented"):
+        return {"case": case, "kind": "pass", "verdict": "refused", "refusal": code,
+                "refusal_message": message}
+
+    def test_a_pass_case_this_build_refuses_fails_the_floor(self):
+        """A `pass` case that lands in the refused tally can never fail, so the gate names it."""
+        gate = conformance.gate_of(self.floor(), self.totals(), [self.refused_pass("c")])
+        self.assertFalse(gate["ok"])
+        self.assertTrue(any("can never fail" in reason for reason in gate["reasons"]))
+
+    def test_a_refused_case_exempted_with_its_code_and_phrase_is_met(self):
+        gate = conformance.gate_of(self.refused_floor([{"case": "c", "code": "BUSTY002",
+                                                        "phrase": "a float argument", "reason": "floats"}]),
+                                   self.totals(), [self.refused_pass("c")])
+        self.assertTrue(gate["ok"], gate["reasons"])
+
+    def test_a_refusal_exemption_with_another_code_fails_the_floor(self):
+        gate = conformance.gate_of(self.refused_floor([{"case": "c", "code": "BUSTY004",
+                                                        "phrase": "a float argument", "reason": "floats"}]),
+                                   self.totals(), [self.refused_pass("c")])
+        self.assertFalse(gate["ok"])
+        self.assertTrue(any("different defect" in reason for reason in gate["reasons"]))
+
+    def test_a_refusal_exemption_whose_phrase_is_not_in_the_message_fails_the_floor(self):
+        gate = conformance.gate_of(self.refused_floor([{"case": "c", "code": "BUSTY002",
+                                                        "phrase": "a closure call", "reason": "floats"}]),
+                                   self.totals(), [self.refused_pass("c")])
+        self.assertFalse(gate["ok"])
+        self.assertTrue(any("something other than the surface" in reason for reason in gate["reasons"]))
+
+    def test_a_stale_refusal_exemption_fails_the_floor(self):
+        gate = conformance.gate_of(self.refused_floor([{"case": "c", "code": "BUSTY002",
+                                                        "phrase": "a float argument", "reason": "floats"}]),
+                                   self.totals(passed=11, refused=20, failed=0), [])
+        self.assertFalse(gate["ok"])
+        self.assertTrue(any("stale" in reason for reason in gate["reasons"]))
+
+    def test_a_refusal_exemption_without_a_phrase_is_refused(self):
+        """Without a phrase the exemption covers every `BUSTY002` of that case."""
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump({"min_cases": 31, "min_passed": 10,
+                       "refused_exempt": [{"case": "c", "code": "BUSTY002", "reason": "floats"}]}, f)
+            path = f.name
+        try:
+            with self.assertRaises(conformance.NoSubject) as caught:
+                conformance.load_floor(path)
+            self.assertIn("phrase", str(caught.exception))
+        finally:
+            os.unlink(path)
+
     def test_an_exemption_with_no_reason_is_refused(self):
         """Without a reason an exemption covers every failure of the file, a miscompile included."""
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
