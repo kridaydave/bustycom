@@ -298,6 +298,24 @@ pub struct InstRow {
     pub args: Vec<Ty>,
 }
 
+/// The items of the shipped `core::fmt` floor, found once after registration.
+/// Type checking reads it to dispatch a `{}`/`{:?}` to the right impl or the right
+/// intrinsic, and to tell a `fmt::Result` from every other `Result`.
+#[derive(Clone, Debug, Default)]
+pub struct Builtins {
+    pub fmt: Option<ModuleId>,
+    pub formatter: Option<DefId>,
+    pub string: Option<DefId>,
+    pub result: Option<DefId>,
+    pub error: Option<DefId>,
+    pub display: Option<DefId>,
+    pub debug: Option<DefId>,
+    /// The prelude methods the compiler lowers, by def.
+    pub methods: HashMap<DefId, Intrinsic>,
+}
+
+pub use busty_store::Intrinsic;
+
 pub struct Resolution {
     pub modules: ModuleTree,
     /// The `core`/`std` modules this compiler ships, by id: the crates it *is*, as
@@ -308,6 +326,8 @@ pub struct Resolution {
     /// declared (the driver splices a `core` module beside the crate root) is the
     /// one a path means, and the floor adds the modules it does not have.
     pub floor_roots: Vec<(String, ModuleId)>,
+    /// The items of the shipped `core::fmt` floor, for the formatting dispatch.
+    pub builtins: Builtins,
     /// The crate's `fn main`, when it has one.
     pub main: Option<DefId>,
     /// Every function's signature, keyed by def — templates included, and every
@@ -376,6 +396,22 @@ impl Resolution {
         self.floor_roots.iter().find(|(root, _)| root == name).map(|(_, id)| *id)
     }
 
+    /// Whether `module` already imports a name `name`.
+    ///
+    /// A spliced library root can provide a module by re-export rather than by
+    /// declaring it — `std` re-exports `core::fmt` — so the floor asks this before
+    /// adding a module of its own there: two definitions of one name in a module is
+    /// rustc's `E0255`, and a floor module must never shadow the real one.
+    fn imports_name(&self, module: ModuleId, name: &str) -> bool {
+        self.module(module).imports.iter().any(|import| {
+            let leaf = &import.leaf;
+            if leaf.glob {
+                return false;
+            }
+            leaf.alias.as_deref().or_else(|| leaf.segments.last().map(String::as_str)) == Some(name)
+        })
+    }
+
     /// Whether a module is one the compiler ships rather than one the crate
     /// declares: a name missing inside it is a surface this build has not built
     /// yet, not a typo in the crate.
@@ -441,6 +477,16 @@ impl Resolution {
     /// imports one.
     pub fn lookup_type(&self, store: &Store, module: ModuleId, name: &str) -> Option<DefId> {
         self.binding(store, module, name, Namespace::Type).map(|entry| entry.def)
+    }
+
+    /// The module a submodule name names, from `module`.
+    pub fn child_module(&self, store: &Store, module: ModuleId, name: &str) -> Option<ModuleId> {
+        self.child(store, module, name).map(|child| child.module)
+    }
+
+    /// The crate root's module id.
+    pub fn root(&self) -> ModuleId {
+        0
     }
 
     /// The module a bare name names in `module`, if the module declares or
@@ -1062,6 +1108,30 @@ impl Resolution {
     /// `args` substituted, and `None` for a free function.
     pub fn self_ty_of_method(&self, method_def: DefId) -> Option<Ty> {
         self.methods.iter().find(|method| method.def == method_def).map(|method| method.self_ty)
+    }
+
+    /// The impl method `<ty as trait_def>::name`, with the impl's instantiation
+    /// arguments: what a `{}`/`{:?}` of a user type calls. `None` when no impl of
+    /// the trait matches the type.
+    pub fn impl_method(&self, ty: Ty, trait_def: DefId, name: &str) -> Option<(DefId, Vec<Ty>)> {
+        let ty = ty_matched(self, ty);
+        for header in &self.impls {
+            if header.trait_def != Some(trait_def) {
+                continue;
+            }
+            let mut binds: Vec<Option<Ty>> = vec![None; header.params.len()];
+            if !self.match_template(header.self_ty, ty, &mut binds) {
+                continue;
+            }
+            let Some(method) = self.methods.iter().find(|method| {
+                method.trait_def == Some(trait_def) && method.name == name && method.self_ty == header.self_ty
+            }) else {
+                continue;
+            };
+            let inst: Vec<Ty> = binds.into_iter().map(|bind| bind.unwrap_or(Ty::Unit)).collect();
+            return Some((method.def, inst));
+        }
+        None
     }
 
     /// Whether `ty` implements `trait_def`, through some impl in this crate. The
@@ -1709,7 +1779,7 @@ fn register_floor(store: &mut Store, res: &mut Resolution) {
             }
         };
         for name in children {
-            if res.child(store, root, name).is_some() {
+            if res.child(store, root, name).is_some() || res.imports_name(root, name) {
                 continue;
             }
             let child = push_floor_module(res, root, name);
@@ -1977,6 +2047,19 @@ fn resolve_leaf(
             ),
         });
     }
+    // A name under `std` that this build does not declare at all: the library here
+    // is the prelude's own plus the floor's modules, and rustc would resolve the
+    // rest from a sysroot this build reads nothing of. Refused by name rather than
+    // reported unresolved, which would claim rustc refuses a program it accepts.
+    if written.len() > 1 && written[0] == "std" {
+        return Err(PathError {
+            code: Code::UNSUPPORTED,
+            message: format!(
+                "a `std` path this build does not declare is not implemented in this build: `{}`",
+                written.join("::")
+            ),
+        });
+    }
     Err(PathError { code: Code::UNRESOLVED_IMPORT, message: format!("unresolved import `{}`", written.join("::")) })
 }
 
@@ -2048,6 +2131,21 @@ fn leaf_modules(
                 })
             }
             None => {
+                // A name under `std` that this build does not declare: the
+                // library's surface here is the prelude's own (`io`, `fs`, `str`,
+                // `result`, `option`), and rustc would resolve the rest from a
+                // sysroot this build reads nothing of. Refused by name rather than
+                // reported unresolved, which would claim rustc refuses a program it
+                // accepts.
+                if written.len() > 1 && written[0] == "std" {
+                    return Err(PathError {
+                        code: Code::UNSUPPORTED,
+                        message: format!(
+                            "a `std` path this build does not declare is not implemented in this build: `{}` (the prelude declares `std::io`, `std::fs`, `std::str`, `std::result` and `std::option`)",
+                            written.join("::")
+                        ),
+                    });
+                }
                 return Err(PathError {
                     code: Code::UNRESOLVED_IMPORT,
                     message: format!("unresolved import `{}`", written.join("::")),
@@ -2188,9 +2286,14 @@ fn bind_item(
             // every one of them, as rustc does.
             let mut namespaces: Vec<Namespace> = Vec::new();
             match kind_of(store, def) {
-                def_kind::STRUCT | def_kind::ENUM => namespaces.push(Namespace::Type),
+                def_kind::STRUCT | def_kind::ENUM | def_kind::TRAIT => namespaces.push(Namespace::Type),
                 def_kind::FN | def_kind::METHOD => namespaces.push(Namespace::Value),
                 _ => {}
+            }
+            // A `trait` is a type-namespace name like a struct: `use core::fmt::Display;`
+            // binds it, and rustc lets a trait be imported and re-exported.
+            if res.traits.iter().any(|decl| decl.def == def) {
+                namespaces.push(Namespace::Type);
             }
             if res.unit_structs.contains(&def) {
                 namespaces.push(Namespace::Value);
@@ -2460,6 +2563,7 @@ struct Scope<'a> {
 /// not a store row.
 pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diags: &mut Diags) -> Resolution {
     let mut res = Resolution {
+        builtins: Builtins::default(),
         modules: ModuleTree { modules: vec![Module {
             def: None,
             parent: None,
@@ -2665,7 +2769,35 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
     //    once every field type and every signature exists, rather than emitted as a
     //    `void` member LLVM would reject.
     zero_sized_uses_are_plain(store, &res, diags);
+    res.builtins = find_builtins(store, &res);
     res
+}
+
+/// Find the shipped `core::fmt` floor in the registered tree. Absent when the
+/// prelude was not spliced (a test that builds a tree by hand), and every caller
+/// treats that as "no formatting surface" rather than panicking.
+fn find_builtins(store: &Store, res: &Resolution) -> Builtins {
+    let mut builtins = Builtins::default();
+    let Some(core) = res.child_module(store, res.root(), "core") else { return builtins };
+    let Some(fmt) = res.child_module(store, core, "fmt") else { return builtins };
+    builtins.fmt = Some(fmt);
+    builtins.formatter = res.lookup_type(store, fmt, "Formatter");
+    builtins.string = res.lookup_type(store, fmt, "String");
+    builtins.error = res.lookup_type(store, fmt, "Error");
+    builtins.display = res.lookup_type(store, fmt, "Display");
+    builtins.debug = res.lookup_type(store, fmt, "Debug");
+    builtins.result = res.lookup_type(store, fmt, "Result");
+    if let Some(formatter) = builtins.formatter {
+        for method in &res.methods {
+            if method.self_def != formatter {
+                continue;
+            }
+            if let Some(intrinsic) = Intrinsic::of(&method.name) {
+                builtins.methods.insert(method.def, intrinsic);
+            }
+        }
+    }
+    builtins
 }
 
 /// One item's shape before its field types are resolved.
@@ -2898,6 +3030,14 @@ fn ty_of(
                 None
             }
         },
+        TySrc::Named(name) if name == "str" => {
+            diags.error(
+                Code::TRAIT_NOT_IMPLEMENTED,
+                span,
+                format!("the size for values of type `str` cannot be known at compilation time: {what} needs `&str`"),
+            );
+            None
+        }
         TySrc::Named(name) => {
             if let Some(index) = scope.params.iter().position(|param| &param.name == name) {
                 return Some(Ty::Param(index as u32));
@@ -3039,6 +3179,16 @@ fn ty_of(
                     None
                 }
             }
+        }
+        // `&str` is a value of two words — a pointer and a length — and not a
+        // reference to a sized pointee, so it is its own type. A `&mut str` is
+        // refused: nothing here can write one.
+        TySrc::Ref { mutable: false, of } if matches!(of.as_ref(), TySrc::Named(name) if name == "str") => {
+            Some(Ty::Str)
+        }
+        TySrc::Ref { mutable: true, of } if matches!(of.as_ref(), TySrc::Named(name) if name == "str") => {
+            refusal(diags, span, "a `&mut str`");
+            None
         }
         TySrc::Ref { mutable, of } => match ty_of(store, res, module, of, scope, what, span, diags) {
             Some(Ty::Adt(def)) => Some(Ty::Ref { def, mutable: *mutable }),
@@ -3370,8 +3520,11 @@ fn layout_from_adt(adt: &AdtDef) -> AdtLayout {
     let mut first = u32::from(layout.has_tag);
     for variant in &adt.variants {
         let fields: Vec<Ty> = variant.fields.iter().map(|field| field.ty).collect();
-        first += fields.len() as u32;
-        layout.variants.push(VariantLayout { first: first - fields.len() as u32, fields });
+        // A `()` field is carried in the type and occupies no LLVM slot, so the
+        // next variant's payload starts where the non-unit fields of this one end.
+        let width = fields.iter().filter(|ty| **ty != Ty::Unit).count() as u32;
+        layout.variants.push(VariantLayout { first, fields });
+        first += width;
     }
     layout
 }

@@ -57,6 +57,8 @@ comparison. Neither is a discovery.
 | `p30_slices` | `&[T]` and `&mut [T]` parameters, `&arr`/`&mut arr` coercing to a slice and `&mut [T]` narrowing to `&[T]`, `len()` on an array, a slice, a subslice and a borrow passed through a generic function, subslices `..b`, `a..`, `a..b`, `a..=b` and `..`, `for` over a range and over a slice with `break` and `continue` |
 | `p31_index_panic` | an index past the end at run time: the same stdout and the same exit status, 101, as rustc's binary (the message it writes to stderr is rustc's; the panic line around it is this build's, and no rig compares stderr) |
 | `p32_vec` | `Vec` through `Vec::new` and `Vec::with_capacity`, `push` with `std`'s growth, `len` and `capacity`, an index read and write, `&v` and `&v[a..b]` as slices, `for` over a vector by reference and by value, `pop` with the `Option` tag it answers, `clear`, a vector of structs, a vector in a struct field, and a vector passed in and returned |
+| `p32_io_fs` | the file surface: `create_dir_all`, `File::create` and `fs::write` making two files, `Read::read` reading them back and `str::from_utf8` printing their text (with the `Utf8Error` arm of its `Result` taken), `Metadata::{len,is_file,is_dir}`, `Seek::{seek}` with `SeekFrom::{Start,End,Current}`, `?` propagating an `io::Error` out of four `Result` bodies and `Ok(())` as one of their returns, `read_dir` counted through a `for` loop over a `Result` per turn, `remove_file`, and `io::Error::{kind}` reporting `ErrorKind::NotFound` for a path that is not there |
+| `p33_fmt` | `core::fmt`: `Display` and `Debug` on a user type, dispatched by `{}` and `{:?}`, written through `write!` and `Formatter::write_str`, ending in the nominal `fmt::Result::Ok(())`, plus `{{`/`}}` literal braces, `format!` into a `String` (raw through `{}`, quoted through `{:?}`), the `\0`/`\u{..}` escapes `{:?}` puts on a `str`'s control bytes, and `eprintln!` off stdout |
 | `p33_assert` | the prelude's other macros: `assert!`, `assert_eq!`, `assert_ne!`, `debug_assert!`, `debug_assert_eq!`, `debug_assert_ne!`, `assert!(cond, "message")` and `matches!`, every passing check as a print, an index read checked and asserted on in one function, and a failing `assert_eq!` at the end that ends the program with rustc's status 101 after those lines have been written |
 
 ## What the two compilers do *not* agree on, and why the corpus avoids it
@@ -234,11 +236,19 @@ because they are runtime behaviour this layer deliberately does not implement:
 - **Float printing.** `println!` formats integers and `bool`s; a float argument
   is refused by name (`BUSTY002`) rather than printed with a format that differs
   from Rust's `Display`. The float programs therefore read their values through
-  comparisons.
-- **Panics and unwinding.** There is no unwinding runtime: `panic!` and `unwrap`
-  do not exist here at all and are refusals. Indexing does exist, and it checks
-  its bounds — but the failure path is a call to a small helper the module emits,
-  which writes rustc's words to stderr and exits 101 rather than unwinding:
+  comparisons. A `&str` is written through the same `Formatter` leaves as a
+  `&[u8]` slice — a pointer and a length — so a string that is a window on
+  somebody else's buffer (what `str::from_utf8` returns) prints exactly its bytes
+  and cannot run to a terminator it does not have.
+- **Panics and unwinding.** There is no unwinding runtime. `panic!` exists as a
+  formatting macro — it writes its message to stderr and exits 101, which is the
+  status rustc's panic leaves behind, but the bytes on stderr are this build's
+  (`bad 3`) and not rustc's `thread 'main' panicked at …` frame, so no rig
+  compares them; `unwrap` does not exist and is a refusal. Indexing does exist,
+  and it checks its bounds — but the failure path is a call to a small helper the
+  module emits, which writes rustc's words to stderr and exits 101 rather than
+  unwinding:
+
   `index out of bounds: the len is 3 but the index is 7`,
   `range start index 5 out of range for slice of length 3`,
   `range end index 9 out of range for slice of length 3` and
@@ -263,6 +273,26 @@ because they are runtime behaviour this layer deliberately does not implement:
   that would fire in a debug build fires here in a release one as well. The panic
   status is the same (101) and the message is the same; what differs is that a
   release build of this compiler can fail where rustc's cannot.
+- **`core::fmt`: what a formatter is, and what a `&str` is.** `Display`, `Debug`,
+  `Formatter`, `Error` and a nominal `Result` ship as a `core::fmt` module the
+  compiler parses beside the crate root (`CORE_PRELUDE` in `busty-driver`), so
+  `use core::fmt::…` and a `std::fmt` re-export resolve; the leaves that touch a
+  buffer — the sink, the integer and bool conversions, the escaped-byte writer —
+  are intrinsics the compiler lowers, and everything above them is source. Three
+  divergences follow, none of them observable in the corpus. A `&str` is the byte
+  slice `&[u8]`: this build has no `str` of its own, and `Formatter::write_str`
+  takes `&[u8]`, so a parameter or annotation of `&str` is the one spelling a
+  program cannot write. `write!` and `writeln!` yield `()` rather than
+  `fmt::Result`, because a write into memory or a file descriptor cannot fail
+  here; a `fmt` method still returns `fmt::Result`, and a body ends with
+  `fmt::Result::Ok(())` rather than a tail `write!`. The `fmt::Result` this
+  build declares is its own nominal enum, `Ok(()) | Err(Error)`, not the generic
+  `core::result::Result`: a `std::io::Result` is a differently-declared type with
+  a different `DefId`, and `conformance/corpus/fmt/result_nominal.rs` pins that a
+  same-shaped user type is `E0308` rather than accepted. Only `{}` and `{:?}` are
+  format specs here; every other flag (width, fill, precision, `{:x}`) is refused
+  by name (`BUSTY002`, `conformance/corpus/fmt/hex_refused.rs`) rather than
+  printed in the default form, and a float argument is still refused.
 - **A constant index past the end.** rustc refuses `let a = [1, 2, 3]; a[5]` at
   compile time, through the deny-by-default `unconditional_panic` lint — an error
   with no code, which neither corpus format can express. This build instead emits
@@ -425,29 +455,111 @@ because they are runtime behaviour this layer deliberately does not implement:
   warnings naming what they decided that this build does not, and `#[cfg]`/
   `#[cfg_attr]` are *evaluated* against the target's cfgs (`unix`,
   `target_pointer_width = "64"`, …) plus every `--cfg` the invocation passes (so
-  cargo's `feature = "…"` gates select the same items rustc selects). A non-doc
-  inner attribute of a crate root is judged the same way per attribute, and an
-  inner attribute in a module file is accepted and reported. `use core::…` and
-  `use std::…` resolve against the modules the compiler ships (`core::fmt`,
-  `core::mem`, `std::io`, … — the floor is a table in `busty-resolve`): a module in
-  that table resolves, and an item inside it is refused under `BUSTY002` until the
-  phase that implements it registers it. A path *through* a crate in expression or
-  type position (`std::process::exit(0)`, `fn f(x: std::string::String)`) resolves
-  the same way. A *`use`* whose item the floor does not have is refused by its full
-  path under `BUSTY002`; a path *through* a crate in expression or type position
-  (`std::process::exit(0)`, `fn f(x: std::string::String)`) still fails as a name
-  the module does not have (`E0425`/`E0412`), which is less informative than the
-  `use` refusal and than rustc's own answer. What is still a divergence is the
-  *item* surface: this build compiles one crate and reads no dependency's metadata,
-  so a path whose item the floor does not have is refused where rustc resolves the
-  sysroot crate. A `mod` nested more than 64 levels deep is
+  cargo's `feature = "…"` gates select the same items rustc selects). An attribute
+  on a `mod` or on a `use` is judged the same way and says out loud that it decided
+  nothing here. `use core::…` and `use std::…` resolve against the modules the
+  compiler ships (`core::fmt`, `core::mem`, `std::io`, … — the floor is a table in
+  `busty-resolve`, composed with the `core`/`std` sources the driver splices beside
+  the crate root): a module in that table resolves, and an item inside it is refused
+  under `BUSTY002` until the phase that implements it registers it. An import from a
+  crate this build does not ship is refused by name (`use serde::Serialize;`), and a
+  global path is an unresolved import (`use ::std::fmt;` is `E0432`, because a
+  global path names a crate this build does not read). A path *through* one of those
+  modules in expression or type position — `std::process::exit(0)` — finds the module
+  and then fails as a name it does not have (`E0425`), which is less informative than
+  the `use` refusal and than rustc's own answer; that is the divergence the metadata
+  reader closes. One acceptance is a divergence the other way: a crate that declares
+  its own `core` or `std` module is refused (`E0428`), where rustc allows it, because
+  the library is spliced beside the crate root and that name is taken. A `mod` nested
+  more than 64 levels deep is
   refused under `BUSTY002` where rustc builds it: the crate root is level 0, every
   file a `mod` loads adds a level, and every inline `mod` adds one too. It is a depth
   and not a count: seventy modules beside the root build, a chain of 65 files builds
   and a 66th file in the chain is refused, and a chain wrapped in one inline `mod`
   per file builds at 33 files and is refused at 34.
+
+  A header attribute that decides nothing is accepted, and the build says so out
+  loud on stderr rather than dropping it: `#![allow(…)` and its lint-level
+  siblings (this build has no lint levels), `#![doc(…)` (documentation), and
+  `#![feature(…)` (no gating). `#![no_std]` is the one that diverges in the
+  permissive direction: this build's prelude is present in every crate — `Vec`,
+  `String` and `println!` are builtins here, not `std` items — so there is nothing
+  for it to remove and a `no_std` program that reaches for one of them compiles
+  here where rustc answers `E0433`. It is accepted and warned about for that
+  reason, not honoured.
   `crates/busty-driver/tests/module_depth.rs` builds each of those four facts, so the
   bound cannot move silently.
+- **The file surface, and where it stops.** `std` is not read from a sysroot here:
+  a synthesised `pub mod std` is spliced in front of the crate root's items
+  (`crates/busty-driver/src/prelude.rs`), written in the Rust this front end
+  reads, so `use std::fs::File` and `std::fs::read_dir(...)` resolve as ordinary
+  paths and the types are ordinary ADTs over the generic machinery `p28_generics`
+  pins. The routines that need the kernel are declared with stub bodies and
+  carry an intrinsic id the backend lowers to `open`/`read`/`write`/`lseek`/
+  `stat`/`mkdir`/`unlink`/`opendir`/`readdir`. What that surface *is*:
+  `fs::{metadata, create_dir_all, remove_file, write, read_dir}`, `File::{open,
+  create}`, `Read::read`, `Write::write`, `Seek::seek` with
+  `SeekFrom::{Start, End, Current}`, `Metadata::{len, is_file, is_dir}`,
+  `DirEntry::file_name`, `io::{Error, ErrorKind, Utf8Error}`, `str::from_utf8`,
+  `Result`/`Option` as real enums, and `?` on a `Result<T, io::Error>`.
+  What it is **not**, each absent rather than approximated:
+  - **`fs::read` and `read_to_string`.** Neither is declared, and neither is
+    `String`: the first would answer a `Vec<u8>` this build can now make, the
+    second a `String` it cannot. A file is read into a `[u8; N]` through
+    `File::read` and printed through `str::from_utf8`.
+  - **`Path` and `PathBuf`.** Nothing carries a path but a `&str`, so
+    `DirEntry::path` does not exist and `file_name` returns `&str` where rustc
+    returns an `OsString`. `fs::*` take `&str` rather than `impl AsRef<Path>`.
+  - **`From` on the error type.** `?` requires the body's own error type to be
+    the operand's, and a conversion is `E0277` rather than a call to `From`.
+  - **The prelude's bare names.** `Ok`, `Err`, `Some` and `None` are not bound by
+    a prelude here, so a program writes `Result::Ok(x)` — valid under rustc too.
+  - **`Drop for File`.** A `File` is a descriptor and closing one is the
+    process's exit; nothing closes it early, and a `read_dir` handle is never
+    closed at all.
+  - **The `Iterator` trait.** A `ReadDir` is walked by a `for` loop, which is
+    lowered directly to one entry per turn; `.next()` on it does not exist, so
+    the loop binds `Result<DirEntry, io::Error>` and `?` is how a program gets
+    the entry out. `.` and `..` are skipped, which is `read_dir`'s own contract.
+  - **`str::from_utf8`'s validation is structural.** A lead byte decides how many
+    continuation bytes follow it and a lone continuation fails, so every
+    well-formed UTF-8 string is accepted; overlong forms and surrogate halves are
+    accepted too, which rustc refuses. `valid_up_to` is the offset of the first
+    byte of the sequence that failed, which is also where a string cut off
+    mid-sequence reports: the lead byte that wanted more bytes than it got.
+  - **`Error` carries a kind and nothing else.** `io::Error::kind` maps `errno`
+    (`ENOENT`, `EACCES`, `EEXIST`, `EISDIR`, `ENOTDIR`, `EINVAL`, anything else
+    is `Other`); there is no message, no `source`, and no `Display`, so an
+    `io::Error` cannot be printed.
+  - **`ErrorKind` is an ordinary enum.** rustc's is `#[non_exhaustive]`, so a
+    `match` over it needs a `_` arm there and does not here. A program that
+    writes the `_` arm anyway builds under both.
+  - **`&str` has no methods of its own.** `len`, `is_empty`, `starts_with` and
+    `to_string` are not implemented, so `.len()` on a `&str` is `E0599` where
+    rustc has it; `str::from_utf8` and a `&str` value's own printing are what
+    this build offers. There is also no `PartialEq` for `&str`, so two `&str`s
+    cannot be compared with `==`.
+  - **`fs::write` takes `&[u8]`.** rustc's parameter is `impl AsRef<[u8]>`, so a
+    `&str` literal writes without a cast there and needs `as_bytes()` here.
+  - **Paths are truncated at 4095 bytes, not refused.** A path argument is
+    copied into a `PATH_MAX` buffer under a clamped length, so a longer one is
+    cut to fit and the kernel answers `ENOENT` for the shortened name; rustc
+    refuses the same call only when the path is long enough for its own
+    `PATH_MAX` check to fire, and truncates nothing.
+  - **`println!` of a directory entry's order and name.** The listing's *order*
+    is the filesystem's, so `p32_io_fs` prints how many entries it found rather
+    than their names: a comparison of two runs that print an unordered list
+    would be comparing the directory's hashing, not the compiler. The name
+    itself is also unprintable across the two: `file_name` returns a `&str`
+    here and an `OsString` in rustc, which has no `Display`, so no single
+    program both compilers build can print one. `DirEntry::file_name` is
+    therefore declared and exercised by no case in this corpus — a gap held by
+    review, not by the rig.
+  - **One fixed scratch path.** `p32_io_fs` uses `/tmp/busty-io-fs-corpus` and
+    clears it at the start, so the two binaries the rig runs must not overlap in
+    time (they do not: it runs them one after the other). Two of these rigs
+    running at once on one host would share that directory.
+
 - **Vectors are built in, and bounded.** `Vec<T>` is a type of this compiler's own,
   beside the array and the slice, and not a row of `std` read from metadata: its
   three words are laid out here (`{ ptr, i64, i64 }`), its methods are the

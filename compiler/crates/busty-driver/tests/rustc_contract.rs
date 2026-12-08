@@ -129,8 +129,11 @@ fn hello_compiles_through_cargo_with_rustc_pointing_at_bustc_and_runs() {
     // profile (`deps/` here, `build/<pkg>/<hash>/out/` on a runner with
     // CARGO_INCREMENTAL=0), so the search is for the object rather than a path.
     // Named for the crate's artifact stem, not for the symbol: every bin crate's
-    // entry point is `main`, and two bins in one `--out-dir` would collide.
-    let objects = objects_named(&dir.join("target"), &|name: &str| name.starts_with("hello") && name.ends_with(".0.o"));
+    // entry point is `main`, and two bins in one `--out-dir` would collide. Cargo
+    // adds its own hash and this build adds the item's def, and that number moves
+    // with the prelude's declarations, so the name is matched by its shape.
+    let objects =
+        objects_named(&dir.join("target"), &|name: &str| name.starts_with("hello-") && name.ends_with(".o"));
     assert_eq!(objects.len(), 1, "one object per item, under cargo's target: {objects:?}");
 
     // The stamps: every phase once, in the documented order, each a reading.
