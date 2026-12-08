@@ -238,7 +238,7 @@ acceptance:
 | let-chains, `gen` blocks and other edition-2024 surface not yet lowered | an item is not lowered | `BUSTY002` on the item |
 | lints (`-A/-W/-D/-F`) and `--cap-lints` | no lint is emitted, and `--cap-lints allow` is honoured trivially | accepted and ignored; a lint this compiler lacks cannot fire |
 
-### 4.1 What `unsafe` is here, exactly
+### What `unsafe` is here, exactly
 
 **An `unsafe` block is a scope the checker stops policing. It is not a new
 lowering.** The body of `unsafe { … }` is checked, lowered and emitted exactly as
@@ -270,7 +270,7 @@ so it is rustc's `E0599` on a method that does not exist and `E0369` on the
 operators — a diagnostic, not a silent no-op, and not the `BUSTY002` this document
 would give a construct the compiler knows it lacks.
 
-### 4.2 The method surface a real crate calls
+### The method surface a real crate calls
 
 Built-in methods exist on the prelude types rather than through traits, because
 the traits (`Index`, `Iterator`, `Add`, `Clone`) are not in this build yet. The
