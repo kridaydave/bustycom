@@ -197,3 +197,6 @@ copy_generic_bound_failed.rs	E0382	moved value: `w`
 path_unimplemented_method.rs	BUSTY002	a `std::path`/`std::ffi` method this build does not implement
 dyn_self_in_applied.rs	E0277	the size for values of type `Self` cannot be known
 array_len_generic_param.rs	BUSTY002	a generic parameter may not be used in a const operation
+glob_ambiguous_name.rs	E0659	`pick` is ambiguous
+glob_of_a_struct.rs	E0432	names a struct or a trait, not a module
+glob_ambiguous_module.rs	E0659	`deep` is ambiguous

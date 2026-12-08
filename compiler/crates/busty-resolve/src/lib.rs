@@ -105,6 +105,46 @@ pub struct Module {
     /// The `use` leaves written here, kept until every name in the crate exists
     /// and then resolved into the three lists above.
     imports: Vec<Import>,
+    /// The `use path::*` declarations written here. A glob names a set rather
+    /// than a name, so it is not resolved into the lists above ad hoc: the
+    /// sources are recorded and the names they bring are written once every
+    /// explicit binding in the crate exists, which is what makes an explicit
+    /// `use` and a local item shadow a glob.
+    globs: Vec<Glob>,
+}
+
+/// One `use path::*` in a module.
+#[derive(Clone)]
+pub struct Glob {
+    pub source: GlobSource,
+    /// The visibility the glob itself was written with: a name it brings is at
+    /// most this visible *and* at most as visible as the item it names.
+    pub vis: Vis,
+    pub span: Span,
+}
+
+/// What a glob names: a module whose public items it brings in, or an enum
+/// whose variants it brings in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GlobSource {
+    Module(ModuleId),
+    Enum(DefId),
+}
+
+/// One name a glob brings into scope.
+#[derive(Clone, Debug)]
+pub struct GlobEntry {
+    pub name: String,
+    /// The submodule of that name, when the source has one.
+    pub module: Option<ModuleId>,
+    /// The items of that name, in the type and value namespaces: `struct x` and
+    /// `fn x` are two declarations one glob brings together.
+    pub defs: Vec<DefId>,
+    /// The enum and variant index, when the source is an enum.
+    pub variant: Option<(DefId, u32)>,
+    /// How visible the name is in the source module, before the glob's own
+    /// visibility narrows it.
+    pub vis: Vis,
 }
 
 /// One module of the crate, in the order the tree was walked.
@@ -553,6 +593,13 @@ pub struct Resolution {
     /// The standard library items this build implements itself, by the path the
     /// prelude declares them at.
     pub builtin: Builtins,
+    /// Names two glob imports brought into one module with different targets.
+    /// rustc's `E0659` is reported where such a name is *used*, never at either
+    /// import: a crate may write both globs and use neither name.
+    ambiguous: Vec<(ModuleId, String, Namespace)>,
+    /// The enum variants a glob brought into a module, by the name it brought
+    /// them under: `use a::E::*;` makes a bare `V` a value of `a::E`.
+    glob_variants: Vec<(ModuleId, String, DefId, u32)>,
 }
 
 impl Resolution {
@@ -673,11 +720,22 @@ impl Resolution {
     }
 
     fn child(&self, store: &Store, module: ModuleId, name: &str) -> Option<&Child> {
+        // A module two globs both brought in resolves to neither: rustc's E0659
+        // is reported where the name is used, and the caller that wants to say
+        // so asks [`ambiguous_name`](Resolution::ambiguous_name) first.
+        if self.ambiguous_name(module, name, Namespace::Type) {
+            return None;
+        }
         self.module(module).children.iter().find(|child| store.get_str(child.name) == Some(name))
     }
 
     /// A name declared in or imported into `module`, in one namespace.
     fn binding(&self, store: &Store, module: ModuleId, name: &str, ns: Namespace) -> Option<&Name> {
+        // One name two globs disagree about is bound to nothing: it is an error
+        // only where a body uses it.
+        if self.ambiguous_name(module, name, ns) {
+            return None;
+        }
         let scope = self.module(module);
         Self::find(if ns == Namespace::Type { &scope.types } else { &scope.values }, store, name)
     }
@@ -713,6 +771,21 @@ impl Resolution {
     /// imports one.
     pub fn lookup_module(&self, store: &Store, module: ModuleId, name: &str) -> Option<ModuleId> {
         self.child(store, module, name).map(|child| child.module)
+    }
+
+    /// Whether `name` in `module` is one two globs landed on with different
+    /// targets. It is not bound at all, and rustc's `E0659` is reported where a
+    /// body uses it rather than where either glob was written.
+    pub fn ambiguous_name(&self, module: ModuleId, name: &str, ns: Namespace) -> bool {
+        self.ambiguous.iter().any(|(at, seen, namespace)| *at == module && *namespace == ns && seen == name)
+    }
+
+    /// The enum and variant index a glob brought into `module` under `name`.
+    pub fn glob_variant(&self, module: ModuleId, name: &str) -> Option<(DefId, u32)> {
+        self.glob_variants
+            .iter()
+            .find(|(at, seen, _, _)| *at == module && seen == name)
+            .map(|(_, _, def, index)| (*def, *index))
     }
 
     /// One function's signature, or `None` for a def that is not a function.
@@ -862,6 +935,9 @@ impl Resolution {
             }
             _ => {}
         }
+        if consumed == 0 && self.ambiguous_name(module, &segments[0], Namespace::Type) {
+            return Err(PathError { code: Code::AMBIGUOUS_GLOB, message: format!("`{}` is ambiguous", segments[0]) });
+        }
         if consumed == 0 && self.child(store, module, &segments[0]).is_none() {
             // A first segment that names no module here may name a crate this
             // compiler ships: `core` and `std` are resolved from the floor rather
@@ -888,6 +964,9 @@ impl Resolution {
         for segment in segments {
             if let Some(error) = Self::keyword_in_step(segment) {
                 return Err(error);
+            }
+            if self.ambiguous_name(module, segment, Namespace::Type) {
+                return Err(PathError { code: Code::AMBIGUOUS_GLOB, message: format!("`{segment}` is ambiguous") });
             }
             let Some(child) = self.child(store, module, segment) else {
                 return Err(PathError {
@@ -950,6 +1029,9 @@ impl Resolution {
             });
         };
         let module = self.walk_modules(store, start, prefix, from)?;
+        if self.ambiguous_name(module, last, ns) {
+            return Err(PathError { code: Code::AMBIGUOUS_GLOB, message: format!("`{last}` is ambiguous") });
+        }
         let Some(entry) = self.binding(store, module, last, ns) else {
             // A missing type is `E0425`, the same code as a missing value: rustc
             // reports both from one resolution error (probed on 1.96 for a field
@@ -2761,6 +2843,7 @@ fn register_module(
         types: Vec::new(),
         children: Vec::new(),
         imports: Vec::new(),
+        globs: Vec::new(),
     });
     res.modules.modules[parent as usize].children.push(Child {
         name: name_id,
@@ -2863,6 +2946,7 @@ fn push_floor_module(res: &mut Resolution, parent: ModuleId, name: &str) -> Modu
         types: Vec::new(),
         children: Vec::new(),
         imports: Vec::new(),
+        globs: Vec::new(),
     });
     id
 }
@@ -3147,79 +3231,426 @@ fn resolve_imports(store: &mut Store, res: &mut Resolution, diags: &mut Diags) {
         })
         .collect();
     let mut pending: Vec<(ModuleId, Vis, UseLeaf)> = Vec::with_capacity(written.len());
+    let mut globs: Vec<(ModuleId, Vis, UseLeaf)> = Vec::new();
     for (module, vis, leaf) in written {
-        if leaf.glob {
-            refusal(diags, leaf.span, "a glob import (`use path::*`)");
-            continue;
-        }
         if let Vis::In(path) = &vis {
             refusal(diags, leaf.span, &format!("`pub(in {path})` (this build has `pub`, `pub(crate)` and `pub(super)`)"));
             continue;
         }
-        pending.push((module, vis, leaf));
+        match leaf.glob {
+            // A glob names a set, not a name: its source is resolved with the
+            // explicit imports (it may be a module a `pub use` re-exported) and
+            // the names it brings are written once every explicit binding exists.
+            true => globs.push((module, vis, leaf)),
+            false => pending.push((module, vis, leaf)),
+        }
     }
     // A `use` may name a name another `use` binds — `pub use crate::shapes::Point;`
     // in one module and `use crate::shapes::Point;` in another, in either order — so
     // the pass runs to a fixpoint: a full round that binds nothing leaves only
-    // imports that cannot resolve, and those are the errors.
-    while !pending.is_empty() {
+    // imports that cannot resolve, and those are the errors. A glob takes part in
+    // the same fixpoint from both ends: its source may be a re-export, and a module
+    // it brings in may be the first segment of another `use`'s path.
+    let mut ledger = GlobLedger::default();
+    loop {
+        let mut progress = 0usize;
         let mut deferred: Vec<(ModuleId, Vis, UseLeaf)> = Vec::new();
-        let mut bound = 0usize;
-        for (module, vis, leaf) in pending {
+        for (module, vis, leaf) in std::mem::take(&mut pending) {
             match resolve_leaf(res, store, module, &vis, &leaf) {
                 Ok((target, name)) => {
                     bind(store, res, module, &name, target, &vis, leaf.span, diags);
-                    bound += 1;
+                    progress += 1;
                 }
                 Err(_) => deferred.push((module, vis, leaf)),
             }
         }
-        if bound == 0 {
-            for (module, vis, leaf) in deferred {
-                if let Err(error) = resolve_leaf(res, store, module, &vis, &leaf) {
-                    // `std::…` names the module this build compiles into the crate,
-                    // not a sysroot crate, so a name it does not hold is a surface
-                    // this build does not carry rather than a mistake in the
-                    // program: `use std::fmt;` is refused by name here, where rustc
-                    // finds `fmt` in the real standard library. A path that starts at
-                    // `::` is still rustc's E0432 — it names a crate, and there is
-                    // none to read.
-                    let ours = !leaf.leading_colon && leaf.segments.first().is_some_and(|first| first == "std");
-                    // Which of the two failures it is changes what a reader does
-                    // next: when the module exists, the name inside it is what this
-                    // build does not carry (`AtomicUszie`), and when it does not, the
-                    // path is asking for a sysroot module. Saying the first with the
-                    // second's sentence sent a typo's reader to a surface the
-                    // program never asked for.
-                    let module = match leaf.segments.len() {
-                        0 | 1 => None,
-                        n => leaf_modules(res, store, module, &leaf.segments[..n - 1], leaf.leading_colon).ok(),
-                    };
-                    if ours && error.code == Code::UNRESOLVED_IMPORT {
-                        let what = match module {
-                            Some(_) => format!(
-                                "the compiler's own `std` holds no `{}` in `{}` (this build carries the atomics, `Arc`, `Mutex`, `OnceLock`, `Option` and `Result`, and reads no sysroot)",
-                                leaf.segments.last().cloned().unwrap_or_default(),
-                                leaf.segments[..leaf.segments.len() - 1].join("::")
-                            ),
-                            None => format!(
-                                "an import from the compiler's own `std` (`{}`: this build carries the atomics, `Arc`, `Mutex`, `OnceLock`, `Option` and `Result`, and reads no sysroot)",
-                                leaf.segments.join("::")
-                            ),
-                        };
-                        refusal(diags, leaf.span, &what);
-                        continue;
-                    }
-                    diags.error(error.code, leaf.span, error.message);
-                }
-            }
-            return;
-        }
         pending = deferred;
+        let mut deferred_globs: Vec<(ModuleId, Vis, UseLeaf)> = Vec::new();
+        for (module, vis, leaf) in std::mem::take(&mut globs) {
+            match resolve_glob_source(res, store, module, &leaf) {
+                Ok(source) => {
+                    res.modules.modules[module as usize].globs.push(Glob { source, vis, span: leaf.span });
+                    progress += 1;
+                }
+                Err(_) => deferred_globs.push((module, vis, leaf)),
+            }
+        }
+        globs = deferred_globs;
+        if expand_globs(store, res, &mut ledger) {
+            progress += 1;
+        }
+        if progress == 0 {
+            break;
+        }
+    }
+    for (module, vis, leaf) in pending {
+        if let Err(error) = resolve_leaf(res, store, module, &vis, &leaf) {
+            report_import_error(res, store, diags, module, &leaf, error);
+        }
+    }
+    for (module, _vis, leaf) in globs {
+        if let Err(error) = resolve_glob_source(res, store, module, &leaf) {
+            report_import_error(res, store, diags, module, &leaf, error);
+        }
     }
 }
 
-fn resolve_leaf(
+/// Print why one `use` could not resolve, in rustc's code and this build's words.
+fn report_import_error(
+    res: &Resolution,
+    store: &Store,
+    diags: &mut Diags,
+    module: ModuleId,
+    leaf: &UseLeaf,
+    error: PathError,
+) {
+    // `std::…` names the module this build compiles into the crate, not a sysroot
+    // crate, so a name it does not hold is a surface this build does not carry
+    // rather than a mistake in the program: `use std::fmt;` is refused by name
+    // here, where rustc finds `fmt` in the real standard library. A path that
+    // starts at `::` is still rustc's E0432 — it names a crate, and there is none
+    // to read.
+    let ours = !leaf.leading_colon && leaf.segments.first().is_some_and(|first| first == "std");
+    // Which of the two failures it is changes what a reader does next: when the
+    // module exists, the name inside it is what this build does not carry
+    // (`AtomicUszie`), and when it does not, the path is asking for a sysroot
+    // module. Saying the first with the second's sentence sent a typo's reader to
+    // a surface the program never asked for.
+    let at = match leaf.segments.len() {
+        0 | 1 => None,
+        n => leaf_modules(res, store, module, &leaf.segments[..n - 1], leaf.leading_colon).ok(),
+    };
+    if ours && error.code == Code::UNRESOLVED_IMPORT {
+        let what = match at {
+            Some(_) => format!(
+                "the compiler's own `std` holds no `{}` in `{}` (this build carries the atomics, `Arc`, `Mutex`, `OnceLock`, `Option` and `Result`, and reads no sysroot)",
+                leaf.segments.last().cloned().unwrap_or_default(),
+                leaf.segments[..leaf.segments.len() - 1].join("::")
+            ),
+            None => format!(
+                "an import from the compiler's own `std` (`{}`: this build carries the atomics, `Arc`, `Mutex`, `OnceLock`, `Option` and `Result`, and reads no sysroot)",
+                leaf.segments.join("::")
+            ),
+        };
+        refusal(diags, leaf.span, &what);
+        return;
+    }
+    diags.error(error.code, leaf.span, error.message);
+}
+
+/// What one glob has already brought into one module, and the names two of them
+/// landed on with different targets.
+///
+/// The ledger outlives a round of [`expand_globs`] because expansion is a fixpoint:
+/// a name a glob brought in last round is the same binding this round, and a second
+/// glob landing on it with a different target is the ambiguity rather than a
+/// duplicate binding.
+#[derive(Default)]
+struct GlobLedger {
+    bound: Vec<((ModuleId, String, Namespace), GlobTarget)>,
+    ambiguous: Vec<(ModuleId, String, Namespace)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GlobTarget {
+    Module(ModuleId),
+    Def(DefId),
+    Variant(DefId, u32),
+}
+
+/// Resolve what a `use path::*` names: the module whose public names it brings
+/// in, or the enum whose variants it brings in.
+pub fn glob_source(res: &Resolution, store: &Store, from: ModuleId, leaf: &UseLeaf) -> Result<GlobSource, PathError> {
+    resolve_glob_source(res, store, from, leaf)
+}
+
+fn resolve_glob_source(
+    res: &Resolution,
+    store: &Store,
+    from: ModuleId,
+    leaf: &UseLeaf,
+) -> Result<GlobSource, PathError> {
+    let segments = &leaf.segments;
+    let Some((last, path)) = segments.split_last() else {
+        return Err(PathError { code: Code::UNRESOLVED_IMPORT, message: "unresolved import".to_owned() });
+    };
+    if !path.is_empty() {
+        if let Ok(module) = leaf_modules(res, store, from, path, leaf.leading_colon) {
+            // A module of that name wins over a type of the same name, exactly as
+            // `use a::b::c;` reads them.
+            if res.child(store, module, last).is_none() {
+                if let Some(def) = res.lookup_type(store, module, last) {
+                    if !res.visible(&entry_vis(res, store, module, last, def), module, from) {
+                        return Err(PathError { code: Code::PRIVATE_ITEM, message: format!("enum `{last}` is private") });
+                    }
+                    if res.enum_variants.iter().any(|(seen, _)| *seen == def) {
+                        return Ok(GlobSource::Enum(def));
+                    }
+                    return Err(PathError {
+                        code: Code::UNRESOLVED_IMPORT,
+                        message: format!(
+                            "unresolved import: `{}` names a struct or a trait, not a module or an enum",
+                            segments.join("::")
+                        ),
+                    });
+                }
+                if res.lookup_value(store, module, last).is_some() {
+                    return Err(PathError {
+                        code: Code::UNRESOLVED_IMPORT,
+                        message: format!("unresolved import: `{}` names a value, not a module", segments.join("::")),
+                    });
+                }
+            }
+        }
+    }
+    let module = leaf_modules(res, store, from, segments, leaf.leading_colon)?;
+    Ok(GlobSource::Module(module))
+}
+
+/// How visible the name `name` in `module` is, read from the binding the path
+/// reached.
+fn entry_vis(res: &Resolution, store: &Store, module: ModuleId, name: &str, def: DefId) -> Vis {
+    if let Some(entry) = res.binding(store, module, name, Namespace::Type) {
+        if entry.def == def {
+            return entry.vis.clone();
+        }
+    }
+    if let Some(entry) = res.binding(store, module, name, Namespace::Value) {
+        if entry.def == def {
+            return entry.vis.clone();
+        }
+    }
+    Vis::Private
+}
+
+/// Every name one glob brings in, filtered to what a reader in `from` can see.
+///
+/// Public because a `use` inside a function body brings the same names into a
+/// block's scope, and the checker asks the same question without a module to
+/// write them into.
+pub fn glob_entries(res: &Resolution, store: &Store, source: GlobSource, from: ModuleId) -> Vec<GlobEntry> {
+    let mut out: Vec<GlobEntry> = Vec::new();
+    let mut merge = |name: &str, module: Option<ModuleId>, def: Option<DefId>, variant: Option<(DefId, u32)>, vis: &Vis| {
+        match out.iter_mut().find(|entry| entry.name == name) {
+            Some(entry) => {
+                if let Some(module) = module {
+                    entry.module = Some(module);
+                }
+                if let Some(def) = def {
+                    if !entry.defs.contains(&def) {
+                        entry.defs.push(def);
+                    }
+                }
+                if variant.is_some() {
+                    entry.variant = variant;
+                }
+                entry.vis = narrow_vis(&entry.vis, vis);
+            }
+            None => out.push(GlobEntry {
+                name: name.to_owned(),
+                module,
+                defs: def.into_iter().collect(),
+                variant,
+                vis: vis.clone(),
+            }),
+        }
+    };
+    match source {
+        GlobSource::Module(source) => {
+            let scope = res.module(source);
+            for child in &scope.children {
+                if !res.visible(&child.vis, source, from) {
+                    continue;
+                }
+                let Some(name) = store.get_str(child.name) else { continue };
+                merge(name, Some(child.module), None, None, &child.vis);
+            }
+            for entry in &scope.types {
+                if !res.visible(&entry.vis, source, from) {
+                    continue;
+                }
+                let Some(name) = store.get_str(entry.name) else { continue };
+                merge(name, None, Some(entry.def), None, &entry.vis);
+            }
+            for entry in &scope.values {
+                if !res.visible(&entry.vis, source, from) {
+                    continue;
+                }
+                let Some(name) = store.get_str(entry.name) else { continue };
+                merge(name, None, Some(entry.def), None, &entry.vis);
+            }
+        }
+        GlobSource::Enum(def) => {
+            // The variants are read from the shape registration recorded: a glob
+            // resolves before the ADT table is built.
+            let Some((_, variants)) = res.enum_variants.iter().find(|(seen, _)| *seen == def) else { return out };
+            let name = store.defs.get(def as usize).and_then(|row| store.get_str(row.name)).unwrap_or_default();
+            let vis = entry_vis(res, store, res.module_of(def), name, def);
+            for (index, variant) in variants.iter().enumerate() {
+                merge(variant, None, None, Some((def, index as u32)), &vis);
+            }
+        }
+    }
+    out
+}
+
+/// The narrower of two visibilities: a re-export may not reach wider than the
+/// item it names, nor wider than the `use` that re-exported it.
+fn narrow_vis(one: &Vis, other: &Vis) -> Vis {
+    let rank = |vis: &Vis| match vis {
+        Vis::Public => 0,
+        Vis::Crate => 1,
+        Vis::Super => 2,
+        Vis::In(_) | Vis::Private | Vis::SelfOnly => 3,
+    };
+    if rank(one) >= rank(other) {
+        one.clone()
+    } else {
+        other.clone()
+    }
+}
+
+/// The namespaces an item occupies, which is what a glob binds when it brings one
+/// in: a `struct` is a type (and a unit struct a value too), a `fn` a value, an
+/// `enum` and a `trait` a type.
+fn namespaces_of(res: &Resolution, store: &Store, def: DefId) -> Vec<Namespace> {
+    let mut out: Vec<Namespace> = Vec::new();
+    match kind_of(store, def) {
+        def_kind::STRUCT | def_kind::ENUM | def_kind::TRAIT => out.push(Namespace::Type),
+        def_kind::FN | def_kind::METHOD | def_kind::CONST => out.push(Namespace::Value),
+        _ => {}
+    }
+    if res.traits.iter().any(|decl| decl.def == def) && !out.contains(&Namespace::Type) {
+        out.push(Namespace::Type);
+    }
+    if res.unit_structs.contains(&def) && !out.contains(&Namespace::Value) {
+        out.push(Namespace::Value);
+    }
+    out
+}
+
+/// Write every recorded glob's names into the modules that wrote them. Returns
+/// whether any name was added, which is what makes the caller's fixpoint turn.
+fn expand_globs(store: &mut Store, res: &mut Resolution, ledger: &mut GlobLedger) -> bool {
+    let all: Vec<(ModuleId, Glob)> = res
+        .modules
+        .modules
+        .iter()
+        .enumerate()
+        .flat_map(|(id, module)| module.globs.iter().cloned().map(move |glob| (id as ModuleId, glob)))
+        .collect();
+    let mut changed = false;
+    for (module, glob) in all {
+        let entries = glob_entries(res, store, glob.source, module);
+        for entry in &entries {
+            changed |= place_glob(store, res, ledger, module, entry, &glob);
+        }
+    }
+    for key in &ledger.ambiguous {
+        if !res.ambiguous.contains(key) {
+            res.ambiguous.push(key.clone());
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Bind one name one glob brought in, if nothing already holds it. Returns whether
+/// anything changed.
+///
+/// The order the names arrived in decides nothing: an explicit `use`, a `mod` or an
+/// item declared in the module all win over any glob, and a second glob naming one
+/// of the names with a different target is rustc's ambiguity rather than a
+/// redeclaration.
+fn place_glob(
+    store: &mut Store,
+    res: &mut Resolution,
+    ledger: &mut GlobLedger,
+    module: ModuleId,
+    entry: &GlobEntry,
+    glob: &Glob,
+) -> bool {
+    let mut changed = false;
+    let vis = narrow_vis(&glob.vis, &entry.vis);
+    let name = entry.name.as_str();
+    if let Some(child) = entry.module {
+        changed |= place_glob_name(store, res, ledger, module, name, Namespace::Type, GlobTarget::Module(child), &vis);
+    }
+    if let Some((def, index)) = entry.variant {
+        changed |= place_glob_name(store, res, ledger, module, name, Namespace::Value, GlobTarget::Variant(def, index), &vis);
+    }
+    for def in &entry.defs {
+        for ns in namespaces_of(res, store, *def) {
+            changed |= place_glob_name(store, res, ledger, module, name, ns, GlobTarget::Def(*def), &vis);
+        }
+    }
+    changed
+}
+
+fn place_glob_name(
+    store: &mut Store,
+    res: &mut Resolution,
+    ledger: &mut GlobLedger,
+    module: ModuleId,
+    name: &str,
+    ns: Namespace,
+    target: GlobTarget,
+    vis: &Vis,
+) -> bool {
+    let key = (module, name.to_owned(), ns);
+    // A name an earlier glob bound is that glob's, not the module's: a second glob
+    // landing on it with a different target is rustc's ambiguity.
+    if let Some((_, seen)) = ledger.bound.iter().find(|(seen, _)| *seen == key) {
+        let seen = *seen;
+        if seen == target {
+            return false;
+        }
+        // Already ambiguous: nothing changes, and saying it did would keep the
+        // fixpoint turning forever.
+        if ledger.ambiguous.contains(&key) {
+            return false;
+        }
+        ledger.ambiguous.push(key);
+        return true;
+    }
+    // A module lives in the type namespace, so a name of that namespace already
+    // held by either a submodule or a type shadows the glob's.
+    let held = match target {
+        GlobTarget::Module(_) => res.child(store, module, name).is_some() || res.binding(store, module, name, ns).is_some(),
+        _ if ns == Namespace::Type => res.child(store, module, name).is_some() || res.binding(store, module, name, ns).is_some(),
+        _ => res.binding(store, module, name, ns).is_some(),
+    };
+    if held {
+        return false;
+    }
+    ledger.bound.push((key, target));
+    let name_id = store.intern_str(name);
+    match target {
+        GlobTarget::Module(child) => res.modules.modules[module as usize].children.push(Child {
+            name: name_id,
+            module: child,
+            vis: vis.clone(),
+            imported: true,
+        }),
+        GlobTarget::Def(def) => {
+            let entry = Name { name: name_id, def, vis: vis.clone(), imported: true };
+            if ns == Namespace::Type {
+                res.modules.modules[module as usize].types.push(entry);
+            } else {
+                res.modules.modules[module as usize].values.push(entry);
+            }
+        }
+        GlobTarget::Variant(def, index) => res.glob_variants.push((module, name.to_owned(), def, index)),
+    }
+    true
+}
+
+/// Resolve one `use` leaf to the module and items it names.
+///
+/// Public because a `use` written inside a block is resolved where the block
+/// opens: its names belong to that block's scope, and the checker asks the same
+/// questions of the same resolver.
+pub fn resolve_leaf(
     res: &Resolution,
     store: &Store,
     from: ModuleId,
@@ -3963,6 +4394,7 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
             types: Vec::new(),
             children: Vec::new(),
             imports: Vec::new(),
+            globs: Vec::new(),
         }] },
         floor: Vec::new(),
         floor_roots: Vec::new(),
@@ -3997,6 +4429,8 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
         infinite: None,
         builtin: Builtins::default(),
         extern_symbols: Vec::new(),
+        ambiguous: Vec::new(),
+        glob_variants: Vec::new(),
     };
     // Lowering creates one def per item, in item order, before this pass runs. The
     // two lists are walked together so a signature is always attached to the def

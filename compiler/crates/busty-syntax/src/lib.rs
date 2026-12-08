@@ -969,6 +969,10 @@ pub enum StmtForm {
     /// every value without an `else` is rustc's `E0005` rather than this layer's
     /// refusal.
     LetPat { pattern: PatTree, init: ExprTree, otherwise: Option<ExprTree> },
+    /// A `use` written inside a block, flattened to one leaf per path it brings
+    /// in. Its names belong to the block, not to the module: rustc hoists them to
+    /// the whole block, and they go out of scope with it.
+    Use(Vec<UseLeaf>),
     /// An expression in statement position.
     Expr(ExprTree),
     /// A statement this front end will not lower yet, named so the refusal says
@@ -2833,6 +2837,13 @@ fn stmt_tree<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> StmtTree 
                 },
             }
         }
+        // A `use` is the one nested item a body may write: its names belong to the
+        // block's scope and nowhere else. Every other item declared in a block is
+        // still refused by name.
+        syn::Stmt::Item(syn::Item::Use(u)) if u.attrs.is_empty() => StmtTree {
+            span,
+            form: StmtForm::Use(use_tree(u, Attrs::default(), lines, file).leaves),
+        },
         syn::Stmt::Item(_) => StmtTree { span, form: StmtForm::Unsupported("a nested item".to_owned()) },
         syn::Stmt::Expr(expr, _) => StmtTree { span, form: StmtForm::Expr(expr_tree(expr, lines, file)) },
         syn::Stmt::Macro(m) => StmtTree {
@@ -4443,6 +4454,11 @@ impl BuiltinExpansion {
                 }
                 StmtForm::Expr(expr) => {
                     stmts.push(StmtTree { span: stmt.span, form: StmtForm::Expr(self.expr(expr, diags, failed, depth)) })
+                }
+                // A block's `use` names no expression: it arrives whole and is
+                // resolved where the block's scope is built.
+                StmtForm::Use(leaves) => {
+                    stmts.push(StmtTree { span: stmt.span, form: StmtForm::Use(leaves.clone()) })
                 }
                 StmtForm::Unsupported(what) => {
                     stmts.push(StmtTree { span: stmt.span, form: StmtForm::Unsupported(what.clone()) })

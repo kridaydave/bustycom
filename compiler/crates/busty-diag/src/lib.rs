@@ -380,6 +380,10 @@ impl Code {
     /// from [`Code::DUPLICATE_IMPORT`]: rustc reports the import-versus-item
     /// collision under its own code.
     pub const IMPORT_CONFLICT: Code = Code("E0255");
+    /// Two glob imports bringing one name into scope with different targets, used
+    /// where the name is: rustc's "`x` is ambiguous", reported at the use rather
+    /// than at either import.
+    pub const AMBIGUOUS_GLOB: Code = Code("E0659");
     /// A `mod name;` with no `name.rs` or `name/mod.rs` beside the file that
     /// declared it.
     pub const FILE_NOT_FOUND_FOR_MODULE: Code = Code("E0583");
