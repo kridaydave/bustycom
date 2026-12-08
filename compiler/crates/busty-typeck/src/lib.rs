@@ -587,8 +587,10 @@ pub enum TPat {
     /// A literal pattern. The span is carried so a scrutinee that was still an
     /// inference variable at check time can be range-checked once it resolves.
     Int { value: i128, span: Span },
-    /// An enum variant, with the projection each bound field was read from.
-    Variant { variant: u32, bindings: Vec<(u32, LocalId)> },
+    /// An enum variant or a struct, with the projection each bound field was read
+    /// from. `tagged` is whether the shape has more than one variant to tell
+    /// apart: a struct and a one-variant enum need no tag test.
+    Variant { variant: u32, bindings: Vec<(u32, LocalId)>, tagged: bool },
     /// `[a, b, ..]`: a length test, and the elements it binds by their index from
     /// the start of the slice.
     Slice { test: SliceTest, bindings: Vec<(u64, LocalId)> },
@@ -621,6 +623,9 @@ pub fn pattern_always(pattern: &TPat) -> bool {
         // slice there is, whatever its length.
         TPat::Slice { test: SliceTest::Always, .. } => true,
         TPat::Slice { test: SliceTest::AtLeast(0), .. } => true,
+        // A struct's fields are bindings or wilds — a nested pattern is refused —
+        // and the shape has one variant, so it matches every value of its type.
+        TPat::Variant { tagged: false, .. } => true,
         _ => false,
     }
 }
@@ -8831,6 +8836,7 @@ impl<'a> Checker<'a> {
     fn note_cover(&self, covered: &mut Vec<Cover>, pattern: &TPat) {
         match pattern {
             TPat::Wild | TPat::Bind(_) => covered.push(Cover::All),
+            TPat::Variant { tagged: false, .. } => covered.push(Cover::All),
             TPat::Variant { variant, .. } => covered.push(Cover::Variant(*variant)),
             TPat::OptionSome(_) => covered.push(Cover::Variant(0)),
             TPat::OptionNone => covered.push(Cover::Variant(1)),
@@ -9255,6 +9261,7 @@ impl<'a> Checker<'a> {
                     return Err(());
                 }
                 let layout = self.res.layout(def).ok_or(())?.clone();
+                let tagged = self.res.adt(def).is_none_or(|adt| adt.variants.len() > 1);
                 let mut bindings = Vec::new();
                 for (index, (arg, ty)) in args.iter().zip(field_tys).enumerate() {
                     let slot = layout.llvm_index(variant, index as u32).ok_or(())?;
@@ -9298,7 +9305,130 @@ impl<'a> Checker<'a> {
                         }
                     }
                 }
-                Ok(TPat::Variant { variant, bindings })
+                Ok(TPat::Variant { variant, bindings, tagged })
+            }
+            // `P { x, y: only, .. }`: the named fields of a struct, or of an
+            // enum's struct variant. A field the pattern leaves out is left alone
+            // only when the pattern ends with `..`, which is rustc's E0027.
+            PatTree::Struct { path, path_span, fields, rest } => {
+                let name = path.last().cloned().unwrap_or_default();
+                let qualifier = &path[..path.len().saturating_sub(1)];
+                let Some((def, variant)) = self.struct_pattern_path(path, qualifier, &name, *path_span) else {
+                    return Err(());
+                };
+                let Some((scrutinee_def, inst)) = self.decompose(scrutinee_ty) else {
+                    self.diags.error(
+                        Code::TYPE_MISMATCH,
+                        *path_span,
+                        format!(
+                            "mismatched types: expected `{}`, found a struct pattern",
+                            self.shown(scrutinee_ty)
+                        ),
+                    );
+                    return Err(());
+                };
+                if scrutinee_def != def {
+                    self.diags.error(
+                        Code::TYPE_MISMATCH,
+                        *path_span,
+                        format!(
+                            "mismatched types: expected `{}`, found `{}`",
+                            self.res.adt_name(scrutinee_def).unwrap_or("this type"),
+                            self.res.adt_name(def).unwrap_or("that type")
+                        ),
+                    );
+                    return Err(());
+                }
+                let declared = self.adt(def).and_then(|adt| adt.variants.get(variant as usize).cloned());
+                let Some(declared) = declared else {
+                    refusal(self.diags, *path_span, "a struct pattern against a shape this build does not lay out");
+                    return Err(());
+                };
+                // A unit struct takes `P {}` and nothing else: it has named
+                // fields to destructure, of which there are none.
+                let unit = !declared.named && !declared.tuple && declared.fields.is_empty();
+                if !declared.named && !unit {
+                    self.diags.error(
+                        Code::STRUCT_VARIANT,
+                        *path_span,
+                        format!(
+                            "expected struct pattern, found tuple struct `{}`",
+                            self.res.adt_name(def).unwrap_or("this type")
+                        ),
+                    );
+                    return Err(());
+                }
+                let Some(field_tys) = self.variant_field_tys(def, &inst, variant) else { return Err(()) };
+                let layout = self.res.layout(def).ok_or(())?.clone();
+                let mut bindings = Vec::with_capacity(fields.len());
+                let mut seen = vec![false; declared.fields.len()];
+                for (written, subpattern) in fields {
+                    let found =
+                        declared.fields.iter().position(|field| field.name.as_deref() == Some(written.as_str()));
+                    let Some(index) = found else {
+                        self.diags.error(
+                            Code::PATTERN_UNKNOWN_FIELD,
+                            *path_span,
+                            format!(
+                                "struct `{}` does not have a field named `{written}`",
+                                self.res.adt_name(def).unwrap_or("this type")
+                            ),
+                        );
+                        return Err(());
+                    };
+                    if seen[index] {
+                        self.diags.error(
+                            Code::PATTERN_DUPLICATE_FIELD,
+                            *path_span,
+                            format!("field `{written}` bound multiple times in this pattern"),
+                        );
+                        return Err(());
+                    }
+                    seen[index] = true;
+                    let ty = field_tys[index];
+                    let slot = layout.llvm_index(variant, index as u32).ok_or(())?;
+                    match subpattern {
+                        PatTree::Wild => {}
+                        PatTree::Binding { name, mutable, span } => {
+                            if deref && !self.is_scalar(ty) {
+                                refusal(self.diags, *span, "a payload bound through a reference");
+                                return Err(());
+                            }
+                            self.locals.push(LocalDecl {
+                                name: name.clone(),
+                                ty,
+                                mutable: *mutable,
+                                param: false,
+                                span: *span,
+                                scope: *self.scopes.last().unwrap_or(&0),
+                                moved: false,
+                            });
+                            let local = (self.locals.len() - 1) as LocalId;
+                            bindings.push((slot, local));
+                        }
+                        other => {
+                            let (what, span) = match other {
+                                PatTree::Unsupported { what, span } => (what.clone(), *span),
+                                _ => ("a nested pattern".to_owned(), *path_span),
+                            };
+                            refusal(self.diags, span, &what);
+                            return Err(());
+                        }
+                    }
+                }
+                if !*rest {
+                    if let Some(missing) = seen.iter().position(|seen| !seen) {
+                        let written = declared.fields[missing].name.clone().unwrap_or_default();
+                        self.diags.error(
+                            Code::PATTERN_MISSING_FIELD,
+                            *path_span,
+                            format!("pattern does not mention field `{written}`"),
+                        );
+                        return Err(());
+                    }
+                }
+                let tagged = self.res.adt(def).is_none_or(|adt| adt.variants.len() > 1);
+                Ok(TPat::Variant { variant, bindings, tagged })
             }
             // `[a, b, ..]`: the length is the test, and each element is read out
             // of the slice at its own index. A rest binding (`rest @ ..`) is a
@@ -9429,6 +9559,49 @@ impl<'a> Checker<'a> {
             seen.push(decl.name.clone());
         }
         Ok(())
+    }
+
+    /// The definition and variant a struct pattern's path names: a struct is its
+    /// own single variant, and an enum's struct variant is named through its enum.
+    fn struct_pattern_path(
+        &mut self,
+        path: &[String],
+        qualifier: &[String],
+        name: &str,
+        span: Span,
+    ) -> Option<(DefId, u32)> {
+        if let Some(def) = self.try_type_path(path, span) {
+            match self.res.adt(def) {
+                Some(adt) if adt.kind == AdtKind::Struct => return Some((def, 0)),
+                Some(adt) if adt.kind == AdtKind::Enum => {
+                    return match self.variant_of(def, name) {
+                        Some(variant) => Some((def, variant)),
+                        None => {
+                            self.diags.error(
+                                Code::STRUCT_NOT_FOUND,
+                                span,
+                                format!("cannot find variant `{name}` in {}", self.res.type_kind_name(Ty::Adt(def))),
+                            );
+                            None
+                        }
+                    };
+                }
+                _ => {}
+            }
+        }
+        if !qualifier.is_empty() {
+            if let Some(def) = self.try_type_path(qualifier, span) {
+                if let Some(variant) = self.variant_of(def, name) {
+                    return Some((def, variant));
+                }
+            }
+        }
+        self.diags.error(
+            Code::STRUCT_NOT_FOUND,
+            span,
+            format!("cannot find struct, variant or union type `{}` in this scope", path.join("::")),
+        );
+        None
     }
 
     fn check_exhaustive(&mut self, covered: &[Cover], scrutinee_ty: Ty, span: Span) -> Result<(), ()> {

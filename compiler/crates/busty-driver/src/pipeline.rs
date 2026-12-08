@@ -3565,18 +3565,15 @@ mod tests {
     #[test]
     fn an_unsupported_construct_stops_at_typeck_with_a_coded_refusal() {
         for (body, named) in [
-            // `match`, structs, methods, plain closures and the bitwise operators
-            // are constructs this layer implements now, so the refused cases move
-            // one step up: a closure that captures a capture, and a pattern that
-            // is not a binding or a slice.
+            // `match`, structs, methods, plain closures, struct patterns and the
+            // bitwise operators are constructs this layer implements now, so the
+            // refused cases move one step up: a closure that captures a capture,
+            // and a tuple pattern, which needs a tuple type this build has none of.
             (
                 "fn main() { let n = 1; let outer = |x: i32| { let inner = |y: i32| y + n; x + inner(1) }; }",
                 "a closure that captures",
             ),
-            (
-                "struct P { a: i32, b: i32 }\nfn main() { let p = P { a: 1, b: 2 }; let P { a, b } = p; }",
-                "a struct pattern",
-            ),
+            ("fn main() { let t = 1; let (a, b) = t; }", "a tuple pattern"),
         ] {
             let path = write_crate(body);
             let inv = inv_for(&path, "--emit=metadata");

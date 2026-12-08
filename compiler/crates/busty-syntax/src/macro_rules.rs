@@ -1129,18 +1129,38 @@ fn ambiguous_shorthand(items: &[Transcriber], scope: &[(String, String)]) -> Opt
     None
 }
 
+/// Whether the item at `at` is the lone `=` of a `let` statement: not the first
+/// half of `=>` or `==` (Joint), and not the second character of `!=`, `<=`, `>=`
+/// or `+=`, whose first character is Joint.
+fn is_lone_equals(items: &[Transcriber], at: usize) -> bool {
+    let Some(Transcriber::Token(TokenTree::Punct(equal))) = items.get(at) else { return false };
+    if equal.as_char() != '=' || equal.spacing() != Spacing::Alone {
+        return false;
+    }
+    !matches!(
+        at.checked_sub(1).and_then(|back| items.get(back)),
+        Some(Transcriber::Token(TokenTree::Punct(p))) if p.spacing() == Spacing::Joint
+    )
+}
+
 /// The name a `let` inside a repetition binds, if there is one.
 fn binding_in_repetition(items: &[Transcriber], in_repeat: bool) -> Option<String> {
     let mut at = 0usize;
     while at < items.len() {
         match &items[at] {
             Transcriber::Token(TokenTree::Ident(word)) if in_repeat && word == "let" => {
-                let mut name_at = at + 1;
-                while matches!(items.get(name_at), Some(Transcriber::Token(TokenTree::Ident(w))) if w == "mut" || w == "ref")
-                {
-                    name_at += 1;
+                let end = (at..items.len())
+                    .find(|index| matches!(items.get(*index), Some(Transcriber::Token(TokenTree::Punct(p))) if p.as_char() == ';'))
+                    .unwrap_or(items.len());
+                let equal = (at + 1..end).find(|index| is_lone_equals(items, *index)).unwrap_or(end);
+                // A destructuring pattern binds every name in it, and each of them
+                // would need its own binding per iteration.
+                let mut names = Vec::new();
+                pattern_names(&items[at + 1..equal], &mut names);
+                if let Some(name) = names.into_iter().next() {
+                    return Some(name);
                 }
-                if let Some(Transcriber::Token(TokenTree::Ident(name))) = items.get(name_at) {
+                if let Some(Transcriber::Token(TokenTree::Ident(name))) = items.get(at + 1) {
                     // `let _ = …` discards, so nothing would be reused across the
                     // iterations and nothing needs a fresh name.
                     if name != "_" {
@@ -1176,6 +1196,111 @@ impl Renamer {
         proc_macro2::Ident::new(&fresh, written.span())
     }
 
+    /// Rename every name a `let` pattern binds, and nothing else.
+    ///
+    /// This runs on tokens, before the metavariables are substituted, so a name a
+    /// `$( … )` bound is the caller's and keeps its spelling while a name the
+    /// transcriber writes itself gets a fresh one. `field_position` says the next
+    /// identifier stands where a struct pattern's field name goes, where it names
+    /// a field instead of binding one — and an identifier that is both (`P { x }`)
+    /// is spelled out as `x: x__macro…` so the field keeps its name and the
+    /// binding takes the fresh one.
+    fn rename_bindings(
+        &mut self,
+        items: &[Transcriber],
+        field_list: bool,
+        out: &mut Vec<Transcriber>,
+        binds: &mut Vec<(String, String)>,
+    ) {
+        let mut at = 0usize;
+        let mut field_position = field_list;
+        while at < items.len() {
+            match &items[at] {
+                Transcriber::Token(TokenTree::Ident(word)) => {
+                    let written = word.to_string();
+                    if matches!(
+                        written.as_str(),
+                        "mut" | "ref" | "_" | "self" | "true" | "false" | "crate" | "super" | "Self"
+                    ) {
+                        out.push(items[at].clone());
+                        at += 1;
+                        continue;
+                    }
+                    let next = items.get(at + 1);
+                    // `::` is a path's separator and its first colon is Joint.
+                    let followed_by_path = matches!(
+                        next,
+                        Some(Transcriber::Token(TokenTree::Punct(p))) if p.as_char() == ':' && p.spacing() == Spacing::Joint
+                    );
+                    // `Some(x)` and `P { x }` name a variant or a struct: an
+                    // identifier in front of a group is a path, never a binding.
+                    let followed_by_group = matches!(
+                        next,
+                        Some(Transcriber::Group { delim: Delimiter::Parenthesis | Delimiter::Brace, .. })
+                    );
+                    let after_separator = matches!(
+                        at.checked_sub(1).and_then(|back| items.get(back)),
+                        Some(Transcriber::Token(TokenTree::Punct(p))) if p.as_char() == ':'
+                    ) && matches!(
+                        at.checked_sub(2).and_then(|back| items.get(back)),
+                        Some(Transcriber::Token(TokenTree::Punct(p))) if p.as_char() == ':'
+                    );
+                    if followed_by_path || followed_by_group || after_separator {
+                        out.push(items[at].clone());
+                        at += 1;
+                        continue;
+                    }
+                    let followed_by_colon = matches!(
+                        next,
+                        Some(Transcriber::Token(TokenTree::Punct(p))) if p.as_char() == ':' && p.spacing() == Spacing::Alone
+                    );
+                    if field_position && followed_by_colon {
+                        // A field's name; the pattern that binds it follows.
+                        out.push(items[at].clone());
+                        field_position = false;
+                        at += 1;
+                        continue;
+                    }
+                    if !field_list && followed_by_colon {
+                        // A type annotation follows the whole pattern: `let x: Ty =
+                        // …` binds `x` and names a type after it, so the binding is
+                        // renamed and the annotation is carried as written.
+                        let fresh = self.name(word);
+                        binds.push((written, fresh.to_string()));
+                        out.push(Transcriber::Token(TokenTree::Ident(fresh)));
+                        out.extend(items[at + 1..].iter().cloned());
+                        return;
+                    }
+                    let fresh = self.name(word);
+                    binds.push((written, fresh.to_string()));
+                    if field_position {
+                        out.push(items[at].clone());
+                        out.push(Transcriber::Token(TokenTree::Punct(proc_macro2::Punct::new(':', Spacing::Alone))));
+                    }
+                    out.push(Transcriber::Token(TokenTree::Ident(fresh)));
+                    field_position = false;
+                    at += 1;
+                }
+                Transcriber::Group { delim, items: inside } => {
+                    let mut rewritten = Vec::with_capacity(inside.len());
+                    self.rename_bindings(inside, *delim == Delimiter::Brace, &mut rewritten, binds);
+                    out.push(Transcriber::Group { delim: *delim, items: rewritten });
+                    field_position = false;
+                    at += 1;
+                }
+                Transcriber::Token(TokenTree::Punct(punct)) if field_list && punct.as_char() == ',' => {
+                    out.push(items[at].clone());
+                    field_position = true;
+                    at += 1;
+                }
+                other => {
+                    out.push(other.clone());
+                    at += 1;
+                }
+            }
+        }
+    }
+
     /// Rewrite a transcriber, renaming every name it binds and every use of one,
     /// scope by scope: a brace group is a scope, and a repetition is transparent
     /// because it splices into the scope around it.
@@ -1203,61 +1328,38 @@ impl Renamer {
                     let end = (at..items.len())
                         .find(|index| matches!(items.get(*index), Some(Transcriber::Token(TokenTree::Punct(p))) if p.as_char() == ';'))
                         .unwrap_or(items.len());
-                    let mut name_at = at + 1;
-                    while matches!(items.get(name_at), Some(Transcriber::Token(TokenTree::Ident(word))) if word == "mut" || word == "ref")
-                    {
-                        name_at += 1;
-                    }
-                    // `let [x, y] = …`, `let Some(v) = …`, `let (a, b) = …`: a
-                    // pattern a transcriber writes binds names this pass cannot
-                    // rename — renaming them means rewriting the pattern *and*
-                    // every use of it — and leaving them unrenamed lets the
-                    // expansion capture a binding of the same name at the call
-                    // site, which is a different program. Refused by name, as the
-                    // module doc says.
-                    let binds_a_pattern = matches!(items.get(name_at), Some(Transcriber::Group { .. }))
-                        || matches!(
-                            items.get(name_at + 1),
-                            Some(Transcriber::Group { delim: Delimiter::Parenthesis | Delimiter::Brace, .. })
-                        );
-                    if binds_a_pattern {
-                        self.refused.get_or_insert_with(|| {
-                            "a `let` whose binding is a pattern, written in a macro expansion's transcriber, is not \
-                             implemented in this build: the names it binds cannot be renamed here, so the expansion \
-                             could capture a binding at the call site"
-                                .to_owned()
-                        });
+                    // The binding is whatever sits between `let` and the lone `=`
+                    // that opens the initialiser: one name, or a pattern —
+                    // `let [a, b] = …`, `let Some(v) = … else { … }`, `let P { x,
+                    // y: only } = …`. Every name the pattern binds is a def-site
+                    // name, so every one of them is renamed here and every use of
+                    // one after the statement is rewritten to the fresh name; a
+                    // name from a metavariable is the caller's and is left alone.
+                    let Some(equal) = (at + 1..end).find(|index| is_lone_equals(items, *index)) else {
                         out.push(items[at].clone());
                         at += 1;
                         continue;
-                    }
-                    // `_` binds no name, so there is nothing to rename: rewriting it
+                    };
+                    let mut pattern = Vec::new();
+                    let mut binds = Vec::new();
+                    self.rename_bindings(&items[at + 1..equal], false, &mut pattern, &mut binds);
+                    // `_` binds no name, so nothing is renamed for it: rewriting it
                     // into a named binding would turn a discard into a move, move a
                     // temporary's drop to the end of the block, and capture every
                     // later bare `_` in the scope.
-                    if matches!(items.get(name_at), Some(Transcriber::Token(TokenTree::Ident(name))) if name == "_") {
-                        out.push(items[at].clone());
-                        at += 1;
-                        continue;
+                    // A `let … else` block is part of the initialiser's tokens here,
+                    // and it reads the names that were in scope before this
+                    // statement — never the pattern's, which are not bound until it
+                    // succeeds.
+                    let rest = self.rewrite(&items[equal..end], scope, literal_body);
+                    out.push(items[at].clone());
+                    out.extend(pattern);
+                    out.extend(rest);
+                    if end < items.len() {
+                        out.push(items[end].clone());
                     }
-                    match items.get(name_at) {
-                        Some(Transcriber::Token(TokenTree::Ident(name))) => {
-                            let fresh = self.name(name);
-                            let rest = self.rewrite(&items[name_at + 1..end], scope, literal_body);
-                            out.extend(items[at..name_at].iter().cloned());
-                            scope.push((name.to_string(), fresh.to_string()));
-                            out.push(Transcriber::Token(TokenTree::Ident(fresh)));
-                            out.extend(rest);
-                            if end < items.len() {
-                                out.push(items[end].clone());
-                            }
-                            at = end + 1;
-                        }
-                        _ => {
-                            out.push(items[at].clone());
-                            at += 1;
-                        }
-                    }
+                    scope.extend(binds);
+                    at = end + 1;
                 }
                 // A closure's parameters are bindings a transcriber writes: `|x| …`
                 // shadows the caller's `x` exactly as a `let` does, and rustc's
@@ -1646,28 +1748,39 @@ mod tests {
     }
 
     #[test]
-    fn a_let_that_binds_a_pattern_in_a_transcriber_is_refused_by_name() {
-        // Renaming a pattern's names means rewriting the pattern and every use of
-        // it, and leaving them alone lets the expansion capture a binding of the
-        // same name at the call site — a different program.
-        for (source, tokens) in [
-            ("macro_rules! m { () => {{ let [x, y] = [1, 2]; }} }", ""),
-            ("macro_rules! m { ($e:expr) => {{ let Some(v) = $e; }} }", "1"),
-            ("macro_rules! m { () => {{ let (a, b) = p; }} }", ""),
-        ] {
-            let tokens: TokenStream = tokens.parse().expect("tokens");
-            match definition(source).expand(tokens, 0, &mut Vec::new()) {
-                Err(Failure::Unsupported(message)) => {
-                    assert!(message.contains("pattern"), "{source}: {message}");
-                }
-                other => panic!("{source}: {other:?}"),
-            }
-        }
-        // A `let` of one name is still renamed, which is the shape the refusal is
-        // carved out beside.
+    fn a_let_pattern_in_a_transcriber_binds_def_site_names() {
+        // Every name the pattern binds is the macro's own: it is renamed per
+        // expansion, so the caller's `a`, `b`, `v` and `x` are different names.
         assert_eq!(
-            expand("macro_rules! m { () => {{ let x = 1; x }} }", "").unwrap(),
-            "{ let x__macro0_1 = 1 ; x__macro0_1 }"
+            expand("macro_rules! m { ($v:expr) => {{ let [a, b] = $v; a + b }} }", "[1, 2]").unwrap(),
+            "{ let [a__macro0_1 , b__macro0_2] = [1 , 2] ; a__macro0_1 + b__macro0_2 }"
+        );
+        assert_eq!(
+            expand("macro_rules! m { ($e:expr) => {{ let Some(v) = $e else { return 0; }; v }} }", "o").unwrap(),
+            "{ let Some (v__macro0_1) = o else { return 0 ; } ; v__macro0_1 }"
+        );
+        // A struct pattern renames the bindings, spells a shorthand out, and leaves
+        // the path and the field names as written.
+        assert_eq!(
+            expand("macro_rules! m { ($p:expr) => {{ let P { x, y: only } = $p; x + only }} }", "q").unwrap(),
+            "{ let P { x : x__macro0_1 , y : only__macro0_2 } = q ; x__macro0_1 + only__macro0_2 }"
+        );
+        // `P { x }` is a field and a binding at once.
+        assert_eq!(
+            expand("macro_rules! m { ($p:expr) => {{ let P { x } = $p; x }} }", "q").unwrap(),
+            "{ let P { x : x__macro0_1 } = q ; x__macro0_1 }"
+        );
+        // A type annotation after the pattern does not stop the binding being
+        // renamed.
+        assert_eq!(
+            expand("macro_rules! m { ($e:expr) => {{ let x: i64 = $e; x }} }", "3").unwrap(),
+            "{ let x__macro0_1 : i64 = 3 ; x__macro0_1 }"
+        );
+        // A name the caller passes as a metavariable is the caller's: it is
+        // spliced as written.
+        assert_eq!(
+            expand("macro_rules! m { ($p:pat, $v:expr) => {{ let $p = $v; }} }", "q, 1").unwrap(),
+            "{ let q = 1 ; }"
         );
     }
 
