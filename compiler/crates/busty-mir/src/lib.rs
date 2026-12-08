@@ -41,6 +41,35 @@ pub struct MirBody {
     pub params: u32,
     pub blocks: Vec<BasicBlock>,
     pub literals: Vec<String>,
+    /// What a panic unwinding through this frame releases, in the order it
+    /// releases them: every *binding* whose value owns something, newest first,
+    /// which is rustc's drop order. `flag` is the drop flag that says whether the
+    /// value is still there — a value moved out on the path that panicked is not —
+    /// and a vector carries none because it has no flag: not every way a vector's
+    /// buffer changes owner empties the words it came from, which is why the
+    /// paragraph below is the vector's liveness test.
+    ///
+    /// A temporary is never here, and that is what the range this is built over
+    /// decides: the checker's locals are bindings and parameters, and a lowering
+    /// temporary is appended after them. A temporary's value is released where it
+    /// is consumed, so a panic between its creation and its consumption leaks it —
+    /// which `compiler/corpus/README.md` names, because the alternative is a
+    /// release through a slot nothing has written.
+    ///
+    /// A vector is here only while the checker's own move record says the binding
+    /// still owns its buffer. `for x in v` and `v = w` hand the three words to
+    /// another owner by copying them and leaving this binding's copy stale, and the
+    /// frame's return trusts that record instead of freeing the binding again; a
+    /// free of the stale copy on the way out is a double free
+    /// (`conformance/corpus/vec/drop_unwind_after_for.rs`).
+    pub unwind: Vec<UnwindEntry>,
+}
+
+/// One local a panic releases, and the flag that says it is still live.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnwindEntry {
+    pub local: Local,
+    pub flag: Option<Local>,
 }
 
 #[derive(Default)]
@@ -213,8 +242,11 @@ pub enum Callee {
     /// body's string table holds at the index.
     Println(u32),
     /// A panic: libc's `fputs` of the message this body's string table holds at
-    /// the index, to stderr, then `exit(101)`. Nothing unwinds, so the block that
-    /// holds it ends there.
+    /// the index, to stderr, then `busty_unwind`, which runs the `Drop` glue of
+    /// every live local in every frame above this one and ends the process with
+    /// rustc's panic status. The message is written before the glue runs, so the
+    /// output order is rustc's. Nothing here returns, so the block that holds the
+    /// call ends there.
     Panic(u32),
     /// An ordinary call to another item of this crate.
     Func(DefId),
@@ -254,8 +286,10 @@ pub struct Local(pub u32);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum UnwindAction {
-    /// A call that cannot unwind in this build: libc's `printf` does not, and a
-    /// call to another item of this crate has no unwinding path.
+    /// A call with no cleanup of its own: libc's `printf` does not unwind, and a
+    /// call to another item of this crate needs none. That a panic anywhere unwinds
+    /// is not this field's business — the records a frame pushes are what a panic
+    /// walks, and the panic itself is a terminator's own block.
     #[default]
     Unreachable,
 }
@@ -379,6 +413,7 @@ impl Footprint for MirBody {
             + self.blocks.iter().map(|b| busty_span::vec_capacity_bytes(&b.statements)).sum::<u64>()
             + self.literals.iter().map(|l| l.len() as u64).sum::<u64>()
             + busty_span::vec_capacity_bytes(&self.locals)
+            + busty_span::vec_capacity_bytes(&self.unwind)
     }
 }
 
@@ -404,6 +439,7 @@ pub fn build(store: &Store, res: &Resolution, checked: &CheckedBody, body: BodyI
             params: checked.params.len() as u32,
             blocks: vec![BasicBlock::default()],
             literals: Vec::new(),
+            unwind: Vec::new(),
         },
         current: 0,
         open: true,
@@ -443,6 +479,26 @@ pub fn build(store: &Store, res: &Resolution, checked: &CheckedBody, body: BodyI
         }
     }
     let mut mir = builder.mir;
+    // What a panic unwinding through this frame releases: every binding that owns
+    // something, newest first, with the flag that says it still holds it. A
+    // temporary is not here — it carries no flag, because its value is released
+    // where it is consumed rather than at the end of the statement.
+    mir.unwind = (0..checked.locals.len())
+        .rev()
+        .filter_map(|index| {
+            let local = Local(index as u32);
+            match builder.flags.get(index).copied().flatten() {
+                Some(flag) => Some(UnwindEntry { local, flag: Some(flag) }),
+                // A vector's release needs no flag, but it does need the move
+                // record: a binding that gave its buffer away holds a copy of words
+                // that are somebody else's, and freeing them is a double free.
+                None if matches!(mir.locals[index], Ty::Vec { .. }) && !checked.locals[index].moved => {
+                    Some(UnwindEntry { local, flag: None })
+                }
+                None => None,
+            }
+        })
+        .collect();
     for (index, block) in mir.blocks.iter_mut().enumerate() {
         if block.terminator.is_none() {
             diags.error(
@@ -798,9 +854,12 @@ impl Builder<'_> {
         let join_bb = self.new_block();
         self.terminate(Terminator::Switch { cond: Operand::Copy(flag), then_bb: drop_bb, else_bb: join_bb });
         self.switch_to(drop_bb);
-        self.emit(Statement::Drop(place));
-        // The value is gone now: a later drop on the same path must not run again.
+        // The flag is cleared before the glue runs, not after it: the value is
+        // gone from the binding from the moment its `Drop::drop` is entered, so a
+        // panic inside that glue unwinds past a flag that already says so instead
+        // of releasing the same value a second time.
         self.assign(flag, Rvalue::Use(Operand::Bool(false)));
+        self.emit(Statement::Drop(place));
         self.terminate(Terminator::Goto(join_bb));
         self.switch_to(join_bb);
     }
@@ -971,42 +1030,51 @@ impl Builder<'_> {
                 Ok(Operand::Copy(temp))
             }
             TExprKind::Assign { place, value } => {
+                // The place's type is the value's: the checker refuses an
+                // assignment whose two sides differ.
+                let value_ty = value.ty;
                 let value = self.lower_expr(value)?;
                 let place = self.place(place);
                 // `x = new` drops what `x` held before it writes: the binding is
                 // the value's owner until the store, unless it was moved out.
                 let target = place.local;
-                // The value the place already holds is dropped before it is
-                // overwritten, whether the place is a whole local or a field of
-                // one: `p.first = x` releases the old `p.first`. A type with no
-                // glue lowers to nothing in codegen. A binding that was moved out
-                // of holds nothing: its new owner drops it, and freeing it here
-                // as well is a double free (`let q = *b; b = Box::new(..);`).
-                let place_has_no_projections = place.projections.is_empty();
+                let whole_binding = place.projections.is_empty();
                 let target_owns = self
                     .mir
                     .locals
                     .get(target.0 as usize)
                     .copied()
                     .is_some_and(owns_something);
-                match place_has_no_projections && target_owns {
-                    true => {
-                        let flag = self.flag_of(target);
-                        self.drop_if_held(place.clone(), flag);
-                    }
-                    // A field write releases the field's old value; a field is not
-                    // a binding and carries no flag.
-                    false => self.emit(Statement::Drop(place.clone())),
-                }
-                match place.projections.is_empty() {
-                    // The local's own type, not the expression's: an assignment's
-                    // value is a copy of what was stored.
-                    true => self.assign(target, Rvalue::Use(value)),
-                    false => self.emit(Statement::Store { place, value }),
-                }
-                // A store puts a value back into a binding that was moved out of.
-                if place_has_no_projections && target_owns {
+                if whole_binding && target_owns {
+                    // A binding that was moved out of holds nothing: its new owner
+                    // drops it, and freeing it here as well is a double free
+                    // (`let q = *b; b = Box::new(..);`).
+                    let flag = self.flag_of(target);
+                    self.drop_if_held(place.clone(), flag);
+                    self.assign(target, Rvalue::Use(value));
+                    // A store puts a value back into a binding that was moved out
+                    // of.
                     self.set_flag(target, true);
+                    return Ok(Operand::Unit);
+                }
+                if whole_binding {
+                    self.assign(target, Rvalue::Use(value));
+                    return Ok(Operand::Unit);
+                }
+                // A field write releases the field's old value. A field is not a
+                // binding and carries no flag, so the old value is read out into
+                // one: the new value is stored before the old one's glue runs, and
+                // a `Drop::drop` that panics here leaves the field holding what the
+                // assignment wrote. Dropping in place instead would let the
+                // enclosing value's glue release the old value a second time as the
+                // panic unwinds, which is a drop of memory that is already gone.
+                if owns_something(value_ty) {
+                    let old = self.temp(value_ty);
+                    self.assign(old, Rvalue::Read(place.clone()));
+                    self.emit(Statement::Store { place, value });
+                    self.emit(Statement::Drop(Place { local: old, projections: Vec::new() }));
+                } else {
+                    self.emit(Statement::Store { place, value });
                 }
                 Ok(Operand::Unit)
             }
@@ -1104,6 +1172,87 @@ impl Builder<'_> {
                 let bytes = self.temp(Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false });
                 self.assign(bytes, Rvalue::Use(value));
                 Ok(Operand::Copy(bytes))
+            }
+            TExprKind::MapNew { .. } => {
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::MapNew), args: Vec::new() });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::MapInsert { map, map_ty, key, value } => {
+                let block = self.map_block(map, *map_ty);
+                let key = self.lower_expr(key)?;
+                let value = self.lower_expr(value)?;
+                let temp = self.temp(expr.ty);
+                self.assign(
+                    temp,
+                    Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::MapInsert), args: vec![block, key, value] },
+                );
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::MapGet { map, map_ty, key, mutable } => {
+                let block = self.map_block(map, *map_ty);
+                let key = self.lower_expr(key)?;
+                let callee = match mutable {
+                    true => Intrinsic::MapGetMut,
+                    false => Intrinsic::MapGet,
+                };
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Call { callee: Callee::Intrinsic(callee), args: vec![block, key] });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::MapContains { map, map_ty, key } => {
+                let block = self.map_block(map, *map_ty);
+                let key = self.lower_expr(key)?;
+                let temp = self.temp(expr.ty);
+                self.assign(
+                    temp,
+                    Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::MapContains), args: vec![block, key] },
+                );
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::MapRemove { map, map_ty, key } => {
+                let block = self.map_block(map, *map_ty);
+                let key = self.lower_expr(key)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::MapRemove), args: vec![block, key] });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::MapLen(inner) => {
+                let block = self.map_block_expr(inner)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::MapLen), args: vec![block] });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::MapIter { map, map_ty } => {
+                let block = self.map_block(map, *map_ty);
+                Ok(block)
+            }
+            TExprKind::MapEntryNew { map, map_ty, key, .. } => {
+                // An entry is a value the program holds between the two calls: the
+                // block and the key it was asked about. The slot is the runtime's to
+                // find again, which is why `or_insert` re-probes instead of trusting
+                // an index that a growth in between would have moved.
+                let block = self.map_block(map, *map_ty);
+                let key = self.lower_expr(key)?;
+                let temp = self.temp(expr.ty);
+                self.assign(
+                    temp,
+                    Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::MapEntry), args: vec![block, key] },
+                );
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::MapOrInsert { entry, value } => {
+                let entry = self.lower_expr(entry)?;
+                let value = self.lower_expr(value)?;
+                let temp = self.temp(expr.ty);
+                self.assign(
+                    temp,
+                    Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::MapOrInsert), args: vec![entry, value] },
+                );
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::ForMap { key_var, value_var, map, body } => {
+                self.lower_for_map(*key_var, *value_var, map, body)
             }
             TExprKind::Len(receiver) => {
                 let place = match &receiver.kind {
@@ -2347,6 +2496,90 @@ impl Builder<'_> {
     /// owns the buffer and the body may hand each element out; when the loop ends —
     /// at the last element or at a `break` — the buffer goes back to the
     /// allocator, with no element glue, because every element has moved out.
+    /// A map's block, read out of the place that holds the map: the struct's one
+    /// word is the runtime's address for the table.
+    fn map_block(&mut self, place: &TPlace, ty: Ty) -> Operand {
+        let temp = self.temp(ty);
+        self.assign(temp, Rvalue::Read(self.place(place)));
+        Operand::Copy(temp)
+    }
+
+    /// The same for the expression form a method's receiver takes.
+    fn map_block_expr(&mut self, expr: &TExpr) -> Result<Operand, ()> {
+        match &expr.kind {
+            TExprKind::MapIter { map, map_ty } => Ok(self.map_block(map, *map_ty)),
+            TExprKind::Read { place } => {
+                let ty = self.mir.locals.get(place.local as usize).copied().unwrap_or(Ty::Unit);
+                Ok(self.map_block(place, ty))
+            }
+            _ => {
+                let value = self.lower_expr(expr)?;
+                Ok(value)
+            }
+        }
+    }
+
+    /// `for (k, v) in &map`: one turn per full slot. The runtime answers the first
+    /// full slot at or after an index and `usize::MAX` when there is none, so the
+    /// loop is a walk over the table's own order — which is not rustc's order, and
+    /// is why nothing may depend on it.
+    fn lower_for_map(&mut self, key_var: u32, value_var: u32, map: &TExpr, body: &TBlock) -> Result<Operand, ()> {
+        let block = self.map_block_expr(map)?;
+        let usize_ty = Ty::Int(IntTy::Usize);
+        let index = self.temp(usize_ty);
+        self.assign(index, Rvalue::Use(Operand::Int(0, usize_ty)));
+        let head = self.new_block();
+        let body_bb = self.new_block();
+        let step = self.new_block();
+        let exit = self.new_block();
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(head);
+        let slot = self.temp(usize_ty);
+        self.assign(
+            slot,
+            Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::MapNext), args: vec![block.clone(), Operand::Copy(index)] },
+        );
+        let more = self.temp(Ty::Bool);
+        self.assign(
+            more,
+            // The runtime answers `(size_t)-1` when the walk is over, which is
+            // `-1` in the i64 an index is here.
+            Rvalue::Binary(BinOp::Ne, Operand::Copy(slot), Operand::Int(-1, usize_ty)),
+        );
+        self.terminate(Terminator::Switch { cond: Operand::Copy(more), then_bb: body_bb, else_bb: exit });
+        self.switch_to(body_bb);
+        let key_ty = self.mir.locals.get(key_var as usize).copied().unwrap_or(Ty::Unit);
+        let value_ty = self.mir.locals.get(value_var as usize).copied().unwrap_or(Ty::Unit);
+        let key = self.temp(key_ty);
+        self.assign(
+            key,
+            Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::MapKeyAt), args: vec![block.clone(), Operand::Copy(slot)] },
+        );
+        self.assign(Local(key_var), Rvalue::Use(Operand::Copy(key)));
+        let stored = self.temp(value_ty);
+        self.assign(
+            stored,
+            Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::MapValAt), args: vec![block, Operand::Copy(slot)] },
+        );
+        self.assign(Local(value_var), Rvalue::Use(Operand::Copy(stored)));
+        self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() });
+        self.lower_block(body, None)?;
+        self.loops.pop();
+        if self.open {
+            self.terminate(Terminator::Goto(step));
+        }
+        self.switch_to(step);
+        // The next turn starts past the slot this one read, so a table with one
+        // entry cannot answer it ten times.
+        self.assign(
+            index,
+            Rvalue::Binary(BinOp::Add, Operand::Copy(slot), Operand::Int(1, usize_ty)),
+        );
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(exit);
+        Ok(Operand::Unit)
+    }
+
     fn lower_for_vec(&mut self, var: busty_typeck::LocalId, vec: &TExpr, body: &TBlock) -> Result<Operand, ()> {
         let value = self.lower_expr(vec)?;
         let vec_local = self.temp(vec.ty);

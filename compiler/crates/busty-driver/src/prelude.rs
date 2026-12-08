@@ -375,7 +375,8 @@ pub mod std {
         }
 
         // The three a caller reads a `Result` with, and the same `unwrap` rule an
-        // `Option`'s has: an `Err` ends the process rather than unwinding.
+        // `Option`'s has: an `Err` unwinds the frames above it and ends the process
+        // with no message of its own.
         impl<T, E> Result<T, E> {
             pub fn is_ok(&self) -> bool {
                 match self {
@@ -412,7 +413,7 @@ pub mod std {
         }
 
         // The three a `std` caller reads an `Option` with. `unwrap` on a `None`
-        // ends the process with rustc's exit status rather than unwinding.
+        // unwinds and ends the process with rustc's exit status, without a message.
         impl<T> Option<T> {
             pub fn is_some(&self) -> bool {
                 match self {
@@ -438,6 +439,27 @@ pub mod std {
 
         fn __busty_panic<T>() -> T {
             loop {}
+        }
+    }
+
+    pub mod collections {
+        // The table is a runtime's (`hashmap_runtime.c`, beside this file): the
+        // type owns one block, and every method a program calls is the compiler's
+        // — `HashMap::new`, `insert`, `get`, `entry` — so no body here is reached.
+        // The fields exist so the type has a layout the backend can emit and the
+        // glue has an address to hand the runtime when the binding dies.
+        pub struct HashMap<K, V> {
+            p: __ptr<u8>,
+        }
+
+        // `entry(k)`'s answer: the block, and the key it was asked about —
+        // `or_insert` re-probes with that key rather than trusting a slot index,
+        // because a growth between the two calls would have moved it. The key sits
+        // at offset 8 (LP64: a pointer, then the key at its own alignment), which
+        // is where `busty-codegen`'s `hashmap` reads it.
+        pub struct Entry<K, V> {
+            map: __ptr<u8>,
+            key: K,
         }
     }
 

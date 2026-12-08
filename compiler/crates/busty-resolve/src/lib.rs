@@ -366,6 +366,9 @@ pub struct Builtins {
     pub mutex: Option<DefId>,
     pub mutex_guard: Option<DefId>,
     pub once_lock: Option<DefId>,
+    /// `std::collections::HashMap` and its `Entry`.
+    pub hashmap: Option<DefId>,
+    pub map_entry: Option<DefId>,
     /// `std::result::Result`, `std::option::Option`, `std::sync::PoisonError`.
     pub std_result: Option<DefId>,
     pub option: Option<DefId>,
@@ -374,7 +377,7 @@ pub struct Builtins {
 
 impl Builtins {
     /// The template defs, paired with what each one is.
-    pub fn templates(&self) -> [(Option<DefId>, BuiltinKind); 8] {
+    pub fn templates(&self) -> [(Option<DefId>, BuiltinKind); 10] {
         [
             (self.ordering, BuiltinKind::Ordering),
             (self.arc, BuiltinKind::Arc),
@@ -384,6 +387,8 @@ impl Builtins {
             (self.std_result, BuiltinKind::Result),
             (self.option, BuiltinKind::Option),
             (self.poison_error, BuiltinKind::PoisonError),
+            (self.hashmap, BuiltinKind::HashMap),
+            (self.map_entry, BuiltinKind::MapEntry),
         ]
     }
 }
@@ -3049,9 +3054,10 @@ fn classify(attr: &busty_syntax::Attr, shape: Shape) -> Verdict {
         // Test metadata. `#[test]` and `#[ignore]` are honoured: the `--test`
         // build finds the functions they mark and runs the ones not ignored, and
         // an ordinary build keeps the function as rustc does. `#[should_panic]`
-        // is not: this build has no unwinding, so a test that must panic fails.
+        // is not: a panic runs the frames' glue and ends the process, and there is
+        // no `catch_unwind` for a harness to hold one.
         "test" | "ignore" => Verdict::Honoured,
-        "should_panic" => Verdict::Ignored("this build has no unwinding, so a test that must panic fails"),
+        "should_panic" => Verdict::Ignored("a panic ends the process and there is no `catch_unwind` to hold it"),
         "bench" => Verdict::Ignored("this build runs no benchmarks"),
         // A crate-export annotation: one crate is compiled, and nothing outside it
         // reads the attribute.
@@ -3507,6 +3513,8 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     let std_result = lookup(res, &["std", "result", "Result"]);
     let option = lookup(res, &["std", "option", "Option"]);
     let poison_error = lookup(res, &["std", "sync", "PoisonError"]);
+    let hashmap = lookup(res, &["std", "collections", "HashMap"]);
+    let map_entry = lookup(res, &["std", "collections", "Entry"]);
     res.builtins.ordering = ordering;
     res.builtins.arc = arc;
     res.builtins.mutex = mutex;
@@ -3515,6 +3523,8 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     res.builtins.std_result = std_result;
     res.builtins.option = option;
     res.builtins.poison_error = poison_error;
+    res.builtins.hashmap = hashmap;
+    res.builtins.map_entry = map_entry;
 }
 
 /// One item's shape before its field types are resolved.

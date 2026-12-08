@@ -22,6 +22,12 @@ pub enum BuiltinKind {
     PoisonError,
     Result,
     Option,
+    /// `std::collections::HashMap`: a table a runtime owns, reached through the
+    /// compiler's own methods rather than through a declared surface.
+    HashMap,
+    /// `std::collections::HashMap`'s `Entry`: one probe's answer, held by a
+    /// program between `entry` and `or_insert`.
+    MapEntry,
 }
 
 /// One standard library type, template or instantiation. An instance carries the
@@ -223,6 +229,36 @@ pub enum Intrinsic {
     /// sink's own block goes back to the allocator. Appended for the same reason
     /// as `EnvVar`: an id that moves is an id whose meaning moved.
     TakeString,
+    // The `HashMap` runtime's own entry points, appended for the same reason. The
+    // table is C (`busty-driver/src/hashmap_runtime.c`) and these are its calls:
+    // what a map slot's width is comes from the instantiation's key and value
+    // types, which the backend reads off the operands.
+    /// `HashMap::new()`: one block, sized for the map's key and value.
+    MapNew,
+    /// `m.insert(k, v)`: the option over the value it replaced.
+    MapInsert,
+    /// `m.get(k)`: the `Option<&V>` of the value the key holds.
+    MapGet,
+    /// `m.get_mut(k)`: the same, mutable.
+    MapGetMut,
+    /// `m.contains_key(k)`.
+    MapContains,
+    /// `m.remove(k)`: the option over the value it took out.
+    MapRemove,
+    /// `m.len()`.
+    MapLen,
+    /// `m.entry(k)`: the `Entry<K, V>` value — the block and the key — that
+    /// `or_insert` writes through.
+    MapEntry,
+    /// `e.or_insert(v)`: the address of the value the entry holds, inserted first
+    /// when the key was absent.
+    MapOrInsert,
+    /// The next full slot at or after an index, or `usize::MAX`.
+    MapNext,
+    /// The key's address in a slot.
+    MapKeyAt,
+    /// The value's address in a slot.
+    MapValAt,
     /// `env::var_os(name) -> Option<&str>`: `getenv` with "not set" told apart
     /// from "set to nothing". rustc's answer holds an `OsString`; this build has
     /// no `OsString`, so the bytes are borrowed as text — the same divergence
@@ -263,6 +299,26 @@ impl Intrinsic {
         self as u8
     }
 
+    /// Whether this is one of the `HashMap` runtime's entry points, which is what
+    /// the link step reads to decide whether a program needs that runtime.
+    pub fn is_map(self) -> bool {
+        matches!(
+            self,
+            Intrinsic::MapNew
+                | Intrinsic::MapInsert
+                | Intrinsic::MapGet
+                | Intrinsic::MapGetMut
+                | Intrinsic::MapContains
+                | Intrinsic::MapRemove
+                | Intrinsic::MapLen
+                | Intrinsic::MapEntry
+                | Intrinsic::MapOrInsert
+                | Intrinsic::MapNext
+                | Intrinsic::MapKeyAt
+                | Intrinsic::MapValAt
+        )
+    }
+
     pub fn from_code(code: u8) -> Option<Intrinsic> {
         Some(match code {
             0 => Intrinsic::FsMetadata,
@@ -298,17 +354,29 @@ impl Intrinsic {
             30 => Intrinsic::Exit,
             31 => Intrinsic::EnvVar,
             32 => Intrinsic::TakeString,
-            33 => Intrinsic::EnvVarOs,
-            34 => Intrinsic::SplitNext,
-            35 => Intrinsic::StrEq,
-            36 => Intrinsic::StrParseInt,
-            37 => Intrinsic::CommandNew,
-            38 => Intrinsic::CommandArg,
-            39 => Intrinsic::CommandArgs,
-            40 => Intrinsic::CommandEnv,
-            41 => Intrinsic::CommandOutput,
-            42 => Intrinsic::ExitStatusCode,
-            43 => Intrinsic::ExitStatusSuccess,
+            33 => Intrinsic::MapNew,
+            34 => Intrinsic::MapInsert,
+            35 => Intrinsic::MapGet,
+            36 => Intrinsic::MapGetMut,
+            37 => Intrinsic::MapContains,
+            38 => Intrinsic::MapRemove,
+            39 => Intrinsic::MapLen,
+            40 => Intrinsic::MapEntry,
+            41 => Intrinsic::MapOrInsert,
+            42 => Intrinsic::MapNext,
+            43 => Intrinsic::MapKeyAt,
+            44 => Intrinsic::MapValAt,
+            45 => Intrinsic::EnvVarOs,
+            46 => Intrinsic::SplitNext,
+            47 => Intrinsic::StrEq,
+            48 => Intrinsic::StrParseInt,
+            49 => Intrinsic::CommandNew,
+            50 => Intrinsic::CommandArg,
+            51 => Intrinsic::CommandArgs,
+            52 => Intrinsic::CommandEnv,
+            53 => Intrinsic::CommandOutput,
+            54 => Intrinsic::ExitStatusCode,
+            55 => Intrinsic::ExitStatusSuccess,
             _ => return None,
         })
     }
