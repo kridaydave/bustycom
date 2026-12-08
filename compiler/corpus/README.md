@@ -1323,16 +1323,20 @@ in `refusals.tsv` that a real rustc build re-checks.
 
 ## Adding a case
 
-Add a `pNN_name.rs` with a `fn main`, its `[[bin]]` entry **at the end** of
-`Cargo.toml`, its row in `programs.tsv`, and — if it prints — nothing else: the test
-finds it by name. The end of the file matters: `Cargo.toml` merges by `union`, which
-is correct only when both branches append, and a block inserted between two others
-merges cleanly into TOML no cargo can read (`compiler_corpus.py --check` parses it and
-says so). No count
+Add a `pNN_name.rs` with a `fn main` and its row in `programs.tsv`, and — if it
+prints — nothing else: the test finds it by name. There is no `[[bin]]` entry to add.
+`Cargo.toml` used to carry one per program, and that table was the one seam in the
+corpus a merge could break without a conflict: it merged by `union`, both branches
+wrote the same `[[bin]]` header, the identical header merged once and both
+`name =` keys landed under it — two programs in one block, one binary silently gone,
+and a manifest that still parsed. Two pull requests lost their green to it. Cargo
+discovers `src/bin/<name>.rs` as `<name>` (and `src/bin/<name>/main.rs` as `<name>`)
+on its own, so the table was deleted rather than merged, and
+`scripts/compiler_corpus.py --check` fails if one comes back. No count
 moves (`compiler/corpus/floor.tsv` states minima and the writer raises them) and the
 table above is not yours to edit: the writer re-renders it from `programs.tsv` on
 master, and for up to an hour it is one row behind its file. A crate with modules adds a
-directory `pNN_name/` whose root is `main.rs` (the `[[bin]]` path points at it) and
+directory `pNN_name/` whose root is `main.rs` and
 whose other `.rs` files are the modules it declares; a module file beside
 `src/bin/pNN_name/main.rs` is `src/bin/pNN_name/<module>.rs`, and one declared by
 that module is `src/bin/pNN_name/<module>/<child>.rs`. A refusal case needs a file

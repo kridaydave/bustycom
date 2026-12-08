@@ -40,6 +40,7 @@ CORPUS = os.path.join(ROOT, "compiler", "corpus")
 TABLE = os.path.join(CORPUS, "programs.tsv")
 PAGE = os.path.join(CORPUS, "README.md")
 BIN = os.path.join(CORPUS, "src", "bin")
+MANIFEST = os.path.join(CORPUS, "Cargo.toml")
 
 BEGIN = "<!-- corpus:programs (rendered from compiler/corpus/programs.tsv by scripts/compiler_corpus.py) -->"
 END = "<!-- /corpus:programs -->"
@@ -119,7 +120,69 @@ def block_of(page):
     return start + len(BEGIN), end
 
 
-def check(page_text=None, table=None, tight=True):
+def manifest_problems(path=None):
+    """A `[[bin]]` table in the corpus manifest, and the shape a union merge leaves.
+
+    The manifest carried one block per program and `.gitattributes` merged it by
+    `union`. Union merges at line granularity, and both branches adding a program add
+    the *same* `[[bin]]` header: the identical header merges once and both `name =`
+    keys land under it, so two programs become one block with one binary and the file
+    still parses. Two pull requests lost their green to it (#107 twice, #109 once).
+
+    The table is redundant — cargo discovers `src/bin/<name>.rs` and
+    `src/bin/<name>/main.rs` as binaries on its own, and `cargo metadata` lists the
+    same 53 targets the directory holds — so it was deleted rather than merged, and
+    this is the gate that keeps it deleted. It runs in a branch's mode too: the shape
+    it rejects is not staleness, it is a lost output.
+    """
+    path = MANIFEST if path is None else path
+    problems = []
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except OSError as e:
+        raise NoSubject("%s cannot be read: %s" % (label(path, "compiler/corpus/Cargo.toml"), e))
+    tables = 0
+    header_line = None
+    names = []
+
+    def flush():
+        if header_line is None:
+            return
+        if len(names) > 1:
+            problems.append("%s has one `[[bin]]` header at line %d and %d `name =` keys under it: that is two "
+                            "programs in one block, so the second binary is not built. It is the shape a "
+                            "`merge=union` of two branches' `[[bin]]` blocks leaves — the identical header "
+                            "merges once and both keys land under it. Delete the block: cargo discovers every "
+                            "program under `src/bin` by itself"
+                            % (label(path, "compiler/corpus/Cargo.toml"), header_line, len(names)))
+
+    for number, line in enumerate(text.splitlines(), 1):
+        stripped = line.strip()
+        if stripped.startswith("["):
+            flush()
+            header_line, names = (number, []) if stripped == "[[bin]]" else (None, [])
+            if stripped == "[[bin]]":
+                tables += 1
+            continue
+        if header_line is not None and re.match(r"name[ \t]*=", stripped):
+            names.append(number)
+    flush()
+    if tables and not problems:
+        problems.append("%s carries %d `[[bin]]` table(s) and needs none: cargo discovers every program under "
+                        "`src/bin`, and while the table exists a merge of two branches' blocks loses a binary. "
+                        "Adding a program is adding a file"
+                        % (label(path, "compiler/corpus/Cargo.toml"), tables))
+    if tomllib is not None:
+        try:
+            tomllib.loads(text)
+        except tomllib.TOMLDecodeError as e:
+            if not problems:
+                problems.append("%s does not parse (%s)" % (label(path, "compiler/corpus/Cargo.toml"), e))
+    return problems
+
+
+def check(page_text=None, table=None, tight=True, manifest=None):
     """Every property the page's table claims, against the table and the directory.
 
     `tight` is the writer's mode: the page's region has to be *this* table rendered,
@@ -148,19 +211,7 @@ def check(page_text=None, table=None, tight=True):
         problems.append("%s states rows for %s, which %s does not hold"
                         % (label(TABLE, "compiler/corpus/programs.tsv"), ", ".join(missing),
                            label(BIN, "compiler/corpus/src/bin")))
-    manifest = os.path.join(CORPUS, "Cargo.toml")
-    if tomllib is not None:
-        try:
-            with open(manifest, "rb") as f:
-                document = tomllib.load(f)
-            document.get("bin")
-        except OSError as e:
-            raise NoSubject("%s cannot be read: %s" % (label(manifest, "compiler/corpus/Cargo.toml"), e))
-        except tomllib.TOMLDecodeError as e:
-            problems.append("%s does not parse (%s). Its `[[bin]]` blocks are `merge=union`, and union is "
-                            "correct only when each side appends at the end of the file: a block inserted "
-                            "between two others merges cleanly into TOML no cargo can read"
-                            % (label(manifest, "compiler/corpus/Cargo.toml"), e))
+    problems.extend(manifest_problems(manifest))
     if page_text is None:
         try:
             with open(PAGE, encoding="utf-8") as f:

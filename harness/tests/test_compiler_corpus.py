@@ -4,7 +4,10 @@
 table is that file rendered, by the scheduled writer. These tests hold the two
 together: the bijection between rows and `src/bin`, a row stated twice (the shape a
 union merge leaves when both sides edited one line), a region that no longer matches
-its table, and the mutation check that every number in the rendered block is gated.
+its table, the mutation check that every number in the rendered block is gated, and
+the corpus manifest, which must carry no `[[bin]]` table at all — the shape a union
+merge of two branches' blocks leaves is two `name =` keys under one header, and it
+silently loses a binary.
 """
 
 import importlib.util
@@ -71,6 +74,84 @@ class TableTest(unittest.TestCase):
             code = corpus.main(["--write", "--text"])
         self.assertEqual(code, 2)
         self.assertIn("scheduled writer", out.getvalue())
+
+class ManifestTest(unittest.TestCase):
+    """`compiler/corpus/Cargo.toml` carries no `[[bin]]` table, and cannot get one back.
+
+    It held a block per program and merged by `union`. Union merges lines, so two
+    branches that each add a program wrote the same `[[bin]]` header, the header
+    merged once, and both `name =` keys landed under it: one block, two programs, one
+    binary never built, and a manifest that still parsed — #107 twice, #109 once.
+    """
+
+    def manifest(self, body):
+        import tempfile
+        directory = tempfile.mkdtemp()
+        path = os.path.join(directory, "Cargo.toml")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(body)
+        return path
+
+    def head(self):
+        with open(os.path.join(corpus.CORPUS, "Cargo.toml"), encoding="utf-8") as f:
+            return f.read()
+
+    def test_the_real_manifest_carries_no_bin_table(self):
+        self.assertEqual(corpus.manifest_problems(), [])
+
+    def test_two_names_under_one_header_fails(self):
+        """The exact shape the merge leaves, and the message has to name it."""
+        path = self.manifest(self.head() + '[[bin]]\nname = "p41_copy_generic"\n'
+                             'path = "src/bin/p41_copy_generic.rs"\nname = "p41_fmt_drop"\n'
+                             'path = "src/bin/p41_fmt_drop.rs"\n')
+        problems = corpus.manifest_problems(path)
+        self.assertTrue(any("one `[[bin]]` header" in problem and "2 `name =` keys" in problem
+                            for problem in problems), problems)
+
+    def test_a_union_merge_really_leaves_two_names_under_one_header(self):
+        """The fixture is not invented: this is git's own union merge of two bins.
+
+        `merge-file --union` is the driver `.gitattributes` named, and the shape it
+        produces from two branches that each append a block is one `[[bin]]` header
+        with both `name =` keys under it — a lost binary and no conflict.
+        """
+        import shutil
+        import subprocess
+        if shutil.which("git") is None:
+            self.skipTest("git is not on PATH")
+        import tempfile
+        directory = tempfile.mkdtemp()
+        base = os.path.join(directory, "base.toml")
+        ours = os.path.join(directory, "ours.toml")
+        theirs = os.path.join(directory, "theirs.toml")
+        merged = os.path.join(directory, "merged.toml")
+        with open(base, "w", encoding="utf-8") as f:
+            f.write('[package]\nname = "corpus"\n\n')
+        for path, name in ((ours, "p41_copy_generic"), (theirs, "p41_fmt_drop")):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write('[package]\nname = "corpus"\n\n'
+                        '[[bin]]\nname = "%s"\npath = "src/bin/%s.rs"\n' % (name, name))
+        with open(merged, "w", encoding="utf-8") as f:
+            f.write(open(ours, encoding="utf-8").read())
+        result = subprocess.run(["git", "merge-file", "--union", merged, base, theirs],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        with open(merged, encoding="utf-8") as f:
+            text = f.read()
+        self.assertEqual(text.count("[[bin]]"), 1, text)
+        self.assertEqual(text.count('name = "p41_'), 2, text)
+        problems = corpus.manifest_problems(merged)
+        self.assertTrue(any("one `[[bin]]` header" in problem for problem in problems), problems)
+
+    def test_a_well_formed_bin_table_fails_too(self):
+        """One name, one path, and still a finding: the table is the seam, not its shape."""
+        path = self.manifest(self.head() + '[[bin]]\nname = "p99_x"\npath = "src/bin/p99_x.rs"\n')
+        problems = corpus.manifest_problems(path)
+        self.assertTrue(any("needs none" in problem for problem in problems), problems)
+
+    def test_a_manifest_that_does_not_parse_fails(self):
+        problems = corpus.manifest_problems(self.manifest(self.head() + "[package\n"))
+        self.assertTrue(any("does not parse" in problem for problem in problems), problems)
 
 
 if __name__ == "__main__":

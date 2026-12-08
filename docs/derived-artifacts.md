@@ -87,13 +87,29 @@ says so in `stale` rather than failing: a branch that was made to re-render the 
 is a branch rendering the worst file of the census, which is what this arrangement
 removes.
 
-**The one-line-per-item records merge by union.** `compiler/corpus/refusals.tsv`, the
-program table and the corpus manifest are marked `merge=union` in
-`.gitattributes`: two branches that each append a row produce a merge with both rows,
-which is the correct answer and needs nobody. Correctness is not left to the merge —
-the corpus test asserts the bijection between the table's rows and the files in
-`refusals/`, and between the page's table and `src/bin`, so a union that duplicated
-or dropped a row fails the test rather than the review.
+**The one-line-per-item records merge by union.** `compiler/corpus/refusals.tsv` and
+`compiler/corpus/programs.tsv` are marked `merge=union` in `.gitattributes`: two
+branches that each append a row produce a merge with both rows, which is the correct
+answer and needs nobody. Correctness is not left to the merge — the corpus test
+asserts the bijection between the table's rows and the files in `refusals/`, and
+between the page's table and `src/bin`, so a union that duplicated or dropped a row
+fails the test rather than the review.
+
+**A grouped table cannot use union, and the corpus manifest was the proof.** The
+manifest held one `[[bin]]` block per program and merged by union. Union merges at
+line granularity, and both branches adding a program add the *same* `[[bin]]`
+header: the identical header merges once and both `name =` keys land under it, so two
+programs became one block, one binary was never built, and the manifest still parsed
+— a merge with no conflict and no marker. #107 lost its green to it twice and #109
+once, by hand-resolving a rebase. The table was redundant, since cargo discovers
+`src/bin/<name>.rs` and `src/bin/<name>/main.rs` as binaries by itself and
+`cargo metadata` reports exactly the 53 targets the directory holds, so it was
+deleted rather than merged: a branch that adds a program does not touch the manifest
+at all, and `scripts/compiler_corpus.py --check` fails on a `[[bin]]` table, on one
+header carrying two `name =` keys, and on a manifest that does not parse. The
+diagnosis is general — union is right only where every line is an independent record
+— and it is the third time in this change that a rule had to be narrowed to the
+files it is true of.
 
 **Whole-file artifacts take the newer side.** `conformance/scoreboard.json`, the two
 phase-stamp files, the inventory and the macro-host cost artifact are
@@ -118,7 +134,9 @@ only beside one of those, because a setext heading underline is exactly seven `=
 
 `scripts/check_derived.py --simulate` builds two branches from the tree under test,
 each adding one conformance case, one refusal (with its table row), one corpus
-program (with its page row and its `[[bin]]` block), and merges them in both orders:
+program (with its page row), and merges them in both orders. In `--legacy` each
+branch also writes the `[[bin]]` block the old layout demanded, which is the branch
+that conflicts.
 
 | | conflicts, a into b | conflicts, b into a |
 |---|---|---|

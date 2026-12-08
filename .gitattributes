@@ -5,16 +5,25 @@
 # --simulate is that claim as a test, run in both orders):
 #
 # 1. One record per line — `compiler/corpus/refusals.tsv` (one row per refusal
-#    file), `compiler/corpus/programs.tsv` (one row per program) and the `[[bin]]`
-#    blocks of `compiler/corpus/Cargo.toml`. Note what is NOT here: the corpus page
-#    itself, which holds prose. `merge=union` cannot tell a table row from a
-#    sentence, so a page merging by union would keep both branches' versions of an
-#    edited sentence and nothing would catch it. The rows moved to `programs.tsv`
-#    and the page's table is rendered from it by `scripts/compiler_corpus.py`.
-#    Two branches each append a line, so the lines are independent and `union` is
-#    the correct resolution: both apps survive. A duplicated or dropped row is not
-#    a merge question but a correctness one, and the corpus test asserts the
-#    bijection between rows and files that catches exactly that.
+#    file) and `compiler/corpus/programs.tsv` (one row per program). Note what is NOT
+#    here: the corpus page, which holds prose. `merge=union` cannot tell a table row
+#    from a sentence, so a page merging by union would keep both branches' versions
+#    of an edited sentence and nothing would catch it. The rows moved to
+#    `programs.tsv` and the page's table is rendered from it by
+#    `scripts/compiler_corpus.py`. Two branches each append a line, so the lines are
+#    independent and `union` is the correct resolution: both rows survive. A
+#    duplicated or dropped row is not a merge question but a correctness one, and
+#    the corpus test asserts the bijection between rows and files that catches it.
+#
+#    A *grouped* table is not a record file, and `compiler/corpus/Cargo.toml` was
+#    the proof: it held one `[[bin]]` block per program and merged by union, so two
+#    branches adding a program each wrote the same `[[bin]]` header, the identical
+#    header merged once, and both `name =` keys landed under it — two programs, one
+#    block, one binary silently gone, and a manifest that still parsed. Union merges
+#    lines, so a resolution that has to keep a group together cannot use it. The
+#    table was redundant (cargo discovers `src/bin/<name>.rs` and
+#    `src/bin/<name>/main.rs` itself) and is deleted; `compiler_corpus.py --check`
+#    fails if it comes back, which is why this file no longer names it.
 #
 # 2. Whole-file generated artifacts — `conformance/scoreboard.json`, the phase
 #    stamps, the budget and inventory blocks. Merging two regenerations is never
@@ -26,10 +35,10 @@
 #
 # 3. Everything else merges as text. A pull request edits (1) freely — appending a
 #    row is exactly what a branch does — and never edits (2): the scheduled writer
-#    owns those, which is why they do not conflict.
+#    owns those, which is why they do not conflict. `compiler/corpus/Cargo.toml` is
+#    in this group now: a branch that adds a program does not touch it at all.
 compiler/corpus/refusals.tsv merge=union
 compiler/corpus/programs.tsv merge=union
-compiler/corpus/Cargo.toml merge=union
 
 conformance/scoreboard.json merge=busty-generated
 compiler/slice/phase-stamps.json merge=busty-generated

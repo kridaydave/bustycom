@@ -17,9 +17,9 @@ One rule, over everything generated, with no exemption list:
 
 So a branch that adds a case changes no generated file at all — the floor is a
 minimum, the scoreboard and its block are written by one writer on master, and the
-files that exist to be appended to (the refusal table, the corpus page's table, the
-corpus manifest) are `merge=union` in `.gitattributes`, where two branches that
-each append a row merge with both rows. A branch that changes a *renderer* may
+files that exist to be appended to (the refusal table, the corpus page's table) are
+`merge=union` in `.gitattributes`, where two branches that each append a row merge
+with both rows. A branch that changes a *renderer* may
 carry that renderer's output with it, because the output is what the renderer now
 produces; nothing else may.
 
@@ -531,8 +531,6 @@ def _branch_files(clone, name, seed, legacy):
     # add a program append their own row at the same place and both survive. The page
     # is prose and merges as text, so the branch does not touch it at all.
     write("compiler/corpus/programs.tsv", "sim_%s\tthe %s program the simulation adds\n" % (name, seed), "a")
-    write("compiler/corpus/Cargo.toml", '[[bin]]\nname = "sim_%s"\npath = "src/bin/sim_%s.rs"\n' % (name, name),
-          "a")
     if legacy:
         # The repository as it was laid out before this change: no merge attributes,
         # and a branch that grew the corpus moved the floor's rungs itself. Two
@@ -549,6 +547,8 @@ def _branch_files(clone, name, seed, legacy):
         with open(floor, "w", encoding="utf-8") as f:
             json.dump(document, f, indent=2)
             f.write("\n")
+        write("compiler/corpus/Cargo.toml", '[[bin]]\nname = "sim_%s"\npath = "src/bin/sim_%s.rs"\n' % (name, name),
+              "a")
         test = os.path.join(clone, "compiler", "crates", "busty-driver", "tests", "corpus_diff.rs")
         with open(test, encoding="utf-8") as f:
             text = f.read()
