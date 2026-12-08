@@ -65,15 +65,7 @@ pub mod std {
 
         impl Error {
             pub fn kind(&self) -> ErrorKind {
-                match self.code {
-                    0 => ErrorKind::NotFound,
-                    1 => ErrorKind::PermissionDenied,
-                    2 => ErrorKind::AlreadyExists,
-                    3 => ErrorKind::IsADirectory,
-                    4 => ErrorKind::NotADirectory,
-                    5 => ErrorKind::InvalidInput,
-                    _ => ErrorKind::Other,
-                }
+                loop {}
             }
         }
 
@@ -89,7 +81,7 @@ pub mod std {
 
         impl Utf8Error {
             pub fn valid_up_to(&self) -> usize {
-                self.valid_up_to
+                loop {}
             }
         }
 
@@ -223,18 +215,18 @@ pub fn splice(
     frontend: &dyn Frontend,
     diags: &mut Diags,
     items: &mut Vec<ItemTree>,
-) -> bool {
+) -> Option<busty_span::FileId> {
     let Some(file) = sources.add(FILE_NAME, SOURCE) else {
         diags.error(busty_diag::Code::UNSUPPORTED, busty_span::Span::DUMMY, "more than 65,535 source files");
-        return false;
+        return None;
     };
     let ParsedFile { items: mut declared, .. } = match frontend.parse_file(file, SOURCE, diags) {
         Some(parsed) => parsed,
-        None => return false,
+        None => return None,
     };
     declared.append(items);
     *items = declared;
-    true
+    Some(file)
 }
 
 /// Record what each prelude routine is, now that registration has given every one
@@ -323,6 +315,8 @@ pub fn classify(store: &mut busty_store::Store, res: &busty_resolve::Resolution,
         (metadata, "is_file", Intrinsic::MetadataIsFile),
         (metadata, "is_dir", Intrinsic::MetadataIsDir),
         (dir_entry, "file_name", Intrinsic::DirEntryFileName),
+        (error, "kind", Intrinsic::ErrorKindOf),
+        (utf8_error, "valid_up_to", Intrinsic::Utf8ValidUpTo),
     ];
     let mut intrinsics: Vec<(busty_store::DefId, u8)> = vec![
         (fs_metadata, Intrinsic::FsMetadata.code()),

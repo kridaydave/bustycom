@@ -288,8 +288,13 @@ pub struct Session {
     pub frontend: Box<dyn Frontend>,
     pub expansion: Box<dyn Expand>,
     pub error_format_hint: ErrorFormat,
-    /// The per-phase readings, written only when a run asked for them.
+    /// The per-phase readings, written only when a run asked for it.
     pub stamps: PhaseStamps,
+    /// The synthesised prelude's file, once it is spliced in. Its items are
+    /// declarations this layer registers and resolves — they are not the program's
+    /// items, so no body of theirs goes through the item pass and none is an
+    /// object. A crate with no items emits no object at all.
+    pub prelude_file: Option<busty_span::FileId>,
     /// Bodies that went through the item pass.
     pub items_checked: u32,
     /// Objects the backend produced.
@@ -330,6 +335,7 @@ impl Session {
             expansion: Box::new(busty_syntax::BuiltinExpansion::default()),
             error_format_hint: ErrorFormat::Human,
             stamps: PhaseStamps::from_env(),
+            prelude_file: None,
             items_checked: 0,
             objects: 0,
             written: Vec::new(),
@@ -534,9 +540,12 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     // other path. It goes in front of the crate root's items, because a program
     // that named a `mod std` of its own would otherwise shadow it.
     let Session { sources, frontend, diags, .. } = s;
-    if !crate::prelude::splice(sources, &**frontend, diags, &mut parsed.items) {
-        s.stamps.stamp(Phase::Parse, &s.store);
-        return finish(s, inv, input_path.as_deref());
+    match crate::prelude::splice(sources, &**frontend, diags, &mut parsed.items) {
+        Some(file) => s.prelude_file = Some(file),
+        None => {
+            s.stamps.stamp(Phase::Parse, &s.store);
+            return finish(s, inv, input_path.as_deref());
+        }
     }
     s.stamps.stamp(Phase::Parse, &s.store);
 
@@ -1290,6 +1299,11 @@ fn refuse_item(item: &ItemTree) -> Option<(Span, String)> {
 /// The order is registration's: a module's own row, then its items. Registration
 /// pairs a signature with the def this walk wrote, so the two must agree.
 fn lower(s: &mut Session, items: &[ItemTree]) {
+    // The prelude is declarations: registration reads its signatures, layouts and
+    // methods, and nothing there has a body this layer would check. A body row for
+    // one would be an object for a function no program calls.
+    let prelude = s.prelude_file;
+    let declared = |item: &ItemTree| prelude.is_some_and(|file| item.span.file == file);
     for item in items {
         match &item.data {
             ItemData::Fn(f) => {
@@ -1308,7 +1322,7 @@ fn lower(s: &mut Session, items: &[ItemTree]) {
                     .iter()
                     .map(|param| ParamName { name: param.name.clone(), mutable: param.mutable, span: param.span })
                     .collect();
-                lower_body(s, def, Some(f.body.clone()), params);
+                lower_body(s, def, declared(item).then_some(None).unwrap_or(Some(f.body.clone())), params);
             }
             ItemData::Trait(tree) => {
                 // A trait declares names and promises bodies it has none of: the
@@ -1364,7 +1378,8 @@ fn lower(s: &mut Session, items: &[ItemTree]) {
                         mutable: param.mutable,
                         span: param.span,
                     }));
-                    lower_body(s, method_def, Some(method.body.clone()), params);
+                    let body = declared(item).then_some(None).unwrap_or(Some(method.body.clone()));
+                    lower_body(s, method_def, body, params);
                 }
             }
             ItemData::Struct(structure) => {
@@ -1889,6 +1904,23 @@ mod tests {
         parse_args(argv).expect("the invocation parses")
     }
 
+    /// The rows a program of its own wrote.
+    ///
+    /// The standard library's declarations are spliced into the crate root before
+    /// lowering, so the store holds them beside the program's items. They are the
+    /// compiler's, not the program's: the budget rows are the program's own, and a
+    /// count that included them would grow with the library rather than with the
+    /// code being compiled. Which file is the prelude's is the session's own
+    /// answer, never a guess about a file name.
+    fn crate_rows(s: &Session) -> (u32, u32, u32) {
+        let prelude = s.prelude_file.expect("the prelude is spliced into every crate");
+        let owner_of = |def: DefId| s.store.defs.get(def as usize).map(|row| row.file);
+        let defs = s.store.defs.iter().filter(|row| row.file != prelude).count() as u32;
+        let hir = s.store.hir.iter().filter(|row| row.span.file != prelude).count() as u32;
+        let bodies = s.store.bodies.iter().filter(|body| owner_of(body.owner) != Some(prelude)).count() as u32;
+        (defs, bodies, hir)
+    }
+
     /// The order is the deliverable: an empty crate runs every phase in the
     /// documented sequence and produces a (zero-object) link.
     #[test]
@@ -2042,12 +2074,19 @@ mod tests {
         assert_eq!(s.trace, PHASE_ORDER.to_vec());
         assert_eq!(s.items_checked, 1);
         assert_eq!(s.objects, 1, "one item, one object");
-        let counts = s.store.counts();
-        assert_eq!((counts.defs, counts.bodies, counts.hir), (1, 1, 2), "a def, a body and its item row + statement");
+        assert_eq!(crate_rows(&s), (1, 1, 2), "a def, a body and its item row + statement");
         assert_eq!(s.store.get_str(s.store.body_nodes(0).unwrap()[0].def), Some("hello"));
         // The object is named for the crate's artifact stem, not for `main`: two
-        // bins in one `--out-dir` share the symbol and must not share the file.
-        assert!(path.parent().unwrap().join("out").join("hello.0.o").exists(), "one object, named for its crate");
+        // bins in one `--out-dir` share the symbol and must not share the file. Its
+        // number is the item's def, which is the prelude's declarations plus this
+        // crate's own, so the name is read rather than guessed.
+        let out = path.parent().unwrap().join("out");
+        let objects: Vec<String> = std::fs::read_dir(&out)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(objects.len(), 1, "one item, one object: {objects:?}");
+        assert!(objects[0].starts_with("hello.") && objects[0].ends_with(".o"), "named for its crate: {objects:?}");
     }
 
     /// A crate's modules are files, and one compilation reads them: `mod shapes;`
@@ -2070,8 +2109,8 @@ mod tests {
         // The two files' items are one crate: the module's def, its function's,
         // `main`'s and the `use` item's — one def per item — with one body per
         // function.
-        let counts = s.store.counts();
-        assert_eq!((counts.defs, counts.bodies), (4, 2), "a def per item, a body per function");
+        let (defs, bodies, _) = crate_rows(&s);
+        assert_eq!((defs, bodies), (4, 2), "a def per item, a body per function");
         assert_eq!(s.objects, 2, "one object per function, both linked");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2307,8 +2346,9 @@ mod tests {
         let inv = inv_for(&path, "--emit=metadata");
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
-        assert_eq!(s.store.counts().defs, 2, "a def for the struct and one for main");
-        assert_eq!(s.store.counts().bodies, 1, "only the function has a body");
+        let (defs, bodies, _) = crate_rows(&s);
+        assert_eq!(defs, 2, "a def for the struct and one for main");
+        assert_eq!(bodies, 1, "only the function has a body");
     }
 
     /// Every other struct shape is refused by name, so a promise about layout is
@@ -2387,10 +2427,12 @@ mod tests {
         let inv = inv_for(&path, "--emit=link");
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
-        let counts = s.store.counts();
-        assert_eq!(counts.defs, 6, "two types, one impl, two methods and `main`");
-        assert_eq!(counts.bodies, 3, "two methods and `main`");
-        assert_eq!(counts.impls, 1, "the impl row the coherence pass reads");
+        let (defs, bodies, _) = crate_rows(&s);
+        assert_eq!(defs, 6, "two types, one impl, two methods and `main`");
+        assert_eq!(bodies, 3, "two methods and `main`");
+        let prelude = s.prelude_file.expect("the prelude is spliced");
+        let impls = s.store.impls.iter().filter(|row| row.file != prelude).count();
+        assert_eq!(impls, 1, "the impl row the coherence pass reads");
         assert_eq!(s.objects, 3, "one object per body");
     }
 
@@ -2416,7 +2458,7 @@ mod tests {
         let _ = compile(&inv, &mut s);
         let rows = s.memory_rows();
         assert!(rows.iter().any(|(name, bytes)| *name == "store" && *bytes > 0));
-        assert_eq!(s.store.counts().defs, 2);
+        assert_eq!(crate_rows(&s).0, 2, "two structs, and no body");
     }
 
     /// A flag that asks for an artifact this build cannot write is refused, not

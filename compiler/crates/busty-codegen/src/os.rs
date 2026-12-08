@@ -40,6 +40,7 @@ pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
         Intrinsic::ReadDirNext => &["readdir", "llvm.memcpy", "strlen", "__errno_location"],
         Intrinsic::StrFromUtf8 => &[],
         Intrinsic::OsErrorKind => &["__errno_location"],
+        Intrinsic::ErrorKindOf | Intrinsic::Utf8ValidUpTo => &[],
     }
 }
 
@@ -422,6 +423,31 @@ pub fn emit(
             let narrowed = temps.next();
             ir.push_str(&format!("  %{narrowed} = trunc i32 {kind} to i8\n"));
             ir.push_str(&format!("  store i8 %{narrowed}, ptr %l{}\n", dest.0));
+            Ok(())
+        }
+        Intrinsic::Utf8ValidUpTo => {
+            let problem = pointer_arg(item, args, 0, temps, ir)?;
+            let ty = operand_ty(item, &args[0]).ok_or("a UTF-8 error with no type")?;
+            let slot = field_pointer(item, ty, 0, &problem, temps, ir)?;
+            let valid = temps.next();
+            ir.push_str(&format!("  %{valid} = load i64, ptr {slot}\n"));
+            store_raw(item, dest, dest_ty, &valid, ir);
+            Ok(())
+        }
+        Intrinsic::ErrorKindOf => {
+            // `Error` carries the kind's own code, and `ErrorKind`'s variants are
+            // declared in that order, so the kind is the code as the enum's tag.
+            let error = pointer_arg(item, args, 0, temps, ir)?;
+            let ty = operand_ty(item, &args[0]).ok_or("an error value with no type")?;
+            let slot = field_pointer(item, ty, 0, &error, temps, ir)?;
+            let code = temps.next();
+            ir.push_str(&format!("  %{code} = load i8, ptr {slot}\n"));
+            let tag = temps.next();
+            ir.push_str(&format!("  %{tag} = zext i8 %{code} to i32\n"));
+            let enum_ty = item.llvm(dest_ty);
+            let made = temps.next();
+            ir.push_str(&format!("  %{made} = insertvalue {enum_ty} undef, i32 %{tag}, 0\n"));
+            ir.push_str(&format!("  store {enum_ty} %{made}, ptr %l{}\n", dest.0));
             Ok(())
         }
         Intrinsic::StrFromUtf8 => {

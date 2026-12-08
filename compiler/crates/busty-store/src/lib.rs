@@ -148,6 +148,10 @@ pub enum Intrinsic {
     /// The kind of the last failed kernel call, from `errno`: the code an
     /// `io::Error` carries.
     OsErrorKind,
+    /// `io::Error::kind(&self) -> ErrorKind`: the kind code as the enum's tag.
+    ErrorKindOf,
+    /// `io::Utf8Error::valid_up_to(&self) -> usize`: its one field.
+    Utf8ValidUpTo,
 }
 
 impl Intrinsic {
@@ -175,6 +179,8 @@ impl Intrinsic {
             14 => Intrinsic::ReadDirNext,
             15 => Intrinsic::StrFromUtf8,
             16 => Intrinsic::OsErrorKind,
+            17 => Intrinsic::ErrorKindOf,
+            18 => Intrinsic::Utf8ValidUpTo,
             _ => return None,
         })
     }
