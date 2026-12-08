@@ -105,11 +105,14 @@ jobs:
               except (OSError, ValueError):
                   return default
 
+          # A missing report reverts: the step that writes it runs before this one and
+          # stops the job if it fails, so an absent report is a file this job cannot
+          # account for, and committing it would publish a number nothing vouches for.
           groups = [
               (["conformance/scoreboard.json", "conformance/floor.json", "README.md"],
-               said("write.json", "changed", True)),
+               said("write.json", "changed", False) is True),
               (["compiler/corpus/README.md"], said("corpus.json", "written") is not None),
-              (["compiler/corpus/floor.tsv"], said("floors.json", "raised", True)),
+              (["compiler/corpus/floor.tsv"], said("floors.json", "raised", False) is True),
           ]
           for paths, moved in groups:
               if not moved:

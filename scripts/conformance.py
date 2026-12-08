@@ -1366,8 +1366,58 @@ def block_of(page_text, page_path=PAGE):
     return start + len(BEGIN), end
 
 
-def check(page_text, artifact, corpus=CORPUS, floor=None, page_path=PAGE, floor_path=FLOOR):
-    """Every property the published block claims, against the artifact and the disk."""
+def freshness(artifact, corpus=CORPUS):
+    """Where the committed record and the corpus on disk disagree.
+
+    Freshness, not truth: a branch that adds a case makes every one of these true
+    until the writer measures master, and that is the point of the writer. They are
+    compared here so one function produces them, and `check` calls it in the writer's
+    mode (`tight`) only.
+    """
+    problems = []
+    names = [row.get("case") for row in artifact.get("cases") or []]
+    try:
+        cases, digest = load_corpus(corpus)
+    except CaseError as e:
+        raise NoSubject(str(e))
+    if not cases:
+        raise NoSubject("the corpus on disk holds no case")
+    on_disk = {case["path"] for case in cases}
+    in_artifact = set(names)
+    for missing in sorted(on_disk - in_artifact):
+        problems.append("the corpus holds %s and the artifact has no row for it: re-run `--write`" % missing)
+    for extra in sorted(in_artifact - on_disk):
+        problems.append("the artifact has a row for %s, which the corpus does not hold: re-run `--write`" % extra)
+    published = artifact.get("subject") or {}
+    if published.get("corpus") != _label(corpus, "conformance/corpus"):
+        problems.append("the artifact names its corpus %r and this check read %r"
+                        % (published.get("corpus"), _label(corpus, "conformance/corpus")))
+    if published.get("sha256") != digest:
+        problems.append("the corpus on disk is sha256 %s and the artifact describes %s: a case was added, "
+                        "edited or removed without `--write`" % (digest[:16], str(published.get("sha256"))[:16]))
+    if published.get("cases") != len(cases):
+        problems.append("the corpus on disk holds %d cases and the artifact describes %s"
+                        % (len(cases), published.get("cases")))
+    by_case = {case["path"]: case for case in cases}
+    for row in artifact.get("cases") or []:
+        case = by_case.get(row.get("case"))
+        if case is not None and row.get("kind") != case["kind"]:
+            problems.append("%s reads `%s` and its case file declares `%s`"
+                            % (row.get("case"), row.get("kind"), case["kind"]))
+    return problems
+
+
+def check(page_text, artifact, corpus=CORPUS, floor=None, page_path=PAGE, floor_path=FLOOR, tight=True):
+    """Every property the published block claims, against the artifact and the disk.
+
+    `tight` is the writer's mode, as in `compiler_corpus.py`: the committed record has
+    to be *this* corpus, because the writer is about to make it so. On a branch the
+    record is a measurement of master, at most an hour old, so the corpus-versus-record
+    comparisons come back as `stale` rather than as failures — otherwise a branch that
+    adds a case has no state that is green, which is the whole class this change
+    exists to remove. Everything about the artifact itself is checked in both modes:
+    its totals must be its own rows, and the block must be what it renders.
+    """
     problems = []
     require_artifact(artifact)
     floor = floor if floor is not None else load_floor()
@@ -1394,44 +1444,12 @@ def check(page_text, artifact, corpus=CORPUS, floor=None, page_path=PAGE, floor_
     if artifact.get("categories") != derived_categories:
         problems.append("the artifact's category table does not re-derive from its rows")
     # The corpus on disk must be the corpus the scoreboard describes, or a case
-    # could be deleted and the published fraction would survive it.
-    try:
-        cases, digest = load_corpus(corpus)
-    except CaseError as e:
-        raise NoSubject(str(e))
-    if not cases:
-        raise NoSubject("the corpus on disk holds no case")
+    # could be deleted and the published fraction would survive it. In the writer's
+    # mode that is a failure; on a branch it is staleness, and `main` reports it.
     if artifact.get("notes") != NOTES:
         problems.append("the artifact's `notes` is not the sentence this script publishes: re-run `--write`")
-    # The artifact's rows must be this corpus's cases, both ways: a row the disk
-    # does not hold is a phantom that totals and categories happily re-derive from,
-    # and a case the artifact has no row for is a case nothing published.
-    on_disk = {case["path"] for case in cases}
-    in_artifact = set(names)
-    for missing in sorted(on_disk - in_artifact):
-        problems.append("the corpus holds %s and the artifact has no row for it: re-run `--write`" % missing)
-    for extra in sorted(in_artifact - on_disk):
-        problems.append("the artifact has a row for %s, which the corpus does not hold: re-run `--write`" % extra)
-    published = artifact.get("subject") or {}
-    if published.get("corpus") != _label(corpus, "conformance/corpus"):
-        problems.append("the artifact names its corpus %r and this check read %r"
-                        % (published.get("corpus"), _label(corpus, "conformance/corpus")))
-    if published.get("sha256") != digest:
-        problems.append("the corpus on disk is sha256 %s and the artifact describes %s: a case was added, "
-                        "edited or removed without `--write`" % (digest[:16], str(published.get("sha256"))[:16]))
-    if published.get("cases") != len(cases):
-        problems.append("the corpus on disk holds %d cases and the artifact describes %s"
-                        % (len(cases), published.get("cases")))
-    # The row's `kind` is the case file's demand, so a re-render that flips it is a
-    # block claiming a program runs when the case asks it to be refused. `--gate`
-    # measures this, and `--check` reads it off the disk: neither trusts the artifact
-    # about what a case is.
-    by_case = {case["path"]: case for case in cases}
-    for row in artifact.get("cases") or []:
-        case = by_case.get(row.get("case"))
-        if case is not None and row.get("kind") != case["kind"]:
-            problems.append("%s reads `%s` and its case file declares `%s`"
-                            % (row.get("case"), row.get("kind"), case["kind"]))
+    if tight:
+        problems.extend(freshness(artifact, corpus))
     if page_text.count(BEGIN) != 1 or page_text.count(END) != 1:
         problems.append("%s carries %d conformance blocks and %d ends: the block is re-derived once, and a "
                         "second copy is a stale copy that nothing checks"
@@ -1871,7 +1889,6 @@ def main(argv=None):
                         return report(False, problems, artifact, text=args.text)
                     floor = raised
                     changed = True
-                artifact["changed"] = changed
             artifact["gate"] = gate_of(floor, artifact["totals"], artifact["cases"], args.floor,
                                        tight=args.write and args.as_writer)
             if args.write:
@@ -1940,7 +1957,7 @@ def main(argv=None):
                 page = f.read()
         except OSError as e:
             return report(False, ["%s: %s" % (args.page, e)], text=args.text)
-        problems = check(page, artifact, args.corpus, floor, args.page, args.floor)
+        problems = check(page, artifact, args.corpus, floor, args.page, args.floor, tight=args.as_writer)
         if problems:
             return report(False, problems, artifact, text=args.text)
         if args.mutate:

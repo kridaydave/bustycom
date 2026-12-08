@@ -68,7 +68,8 @@ artifact (`gate.slack`) and in the sentence the README publishes.
 **The scoreboard, its block and the rungs have one writer.**
 `.github/workflows/derived-write.yml` runs hourly: it builds `bustc`, runs the
 corpus, raises the floors, writes `conformance/scoreboard.json`, re-renders the
-README block, and commits all four paths as `chore(derived):` — or does nothing when
+README block, renders the corpus page's table, raises the corpus floors, and commits
+those five paths as `chore(derived):` — or does nothing when
 master is already what it measured. `--write` now refuses to run without
 `--as-writer`, so the habitual `./scripts/conformance.py --write` an agent used to
 reach for is a message naming the writer rather than a fifth copy of the numbers.
@@ -106,9 +107,10 @@ writer is what makes the result true again. Register it in a
 clone with `scripts/install_merge_drivers.sh` — `busty.yml` runs it before the gate,
 so CI has the same git configuration a person does.
 
-**A merge marker in a tracked file fails the build.** Master carried one for eleven
-minutes at `compiler/corpus/README.md:75` — a hand-resolved rebase left `>>>>>>>` in
-the middle of a table, where it reads as a row and no test looked. The same gate now
+**A merge marker in a tracked file fails the build.** Master carried one at
+`compiler/corpus/README.md:75` from #100 until this change removed it — a hand-resolved
+rebase left `>>>>>>>` in the middle of a table, where it reads as a row and no test
+looked. The same gate now
 fails on `<<<<<<<` and `>>>>>>>` anywhere in a tracked file, and on a bare `=======`
 only beside one of those, because a setext heading underline is exactly seven `=`.
 
@@ -120,10 +122,10 @@ program (with its page row and its `[[bin]]` block), and merges them in both ord
 
 | | conflicts, a into b | conflicts, b into a |
 |---|---|---|
-| the layout before this change (`--legacy`) | 4 files | 4 files |
+| the layout before this change (`--legacy`) | 4 files: `Cargo.toml`, `programs.tsv`, `refusals.tsv`, `floor.json` | the same 4 |
 | this change | **0** | **0** |
 
-`Cargo.toml`, the corpus page, `refusals.tsv` and `floor.json` conflicted in the old
+`Cargo.toml`, `programs.tsv`, `refusals.tsv` and `floor.json` conflicted in the old
 layout and none of them does now, in either order, with no human resolution. The
 simulation also asserts that both cases survive the merge and that the page and
 `src/bin` still agree, and the CI job runs it in both layouts — a simulation that

@@ -24,8 +24,9 @@
 #    in .github/workflows/busty.yml); without it installed git reports a normal
 #    conflict, and scripts/check_derived.py fails the branch before that matters.
 #
-# 3. Everything else merges as text, and a pull request may not touch (1) or (2)
-#    at all: the scheduled writer owns them, which is why they do not conflict.
+# 3. Everything else merges as text. A pull request edits (1) freely — appending a
+#    row is exactly what a branch does — and never edits (2): the scheduled writer
+#    owns those, which is why they do not conflict.
 compiler/corpus/refusals.tsv merge=union
 compiler/corpus/programs.tsv merge=union
 compiler/corpus/Cargo.toml merge=union

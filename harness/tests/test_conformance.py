@@ -1298,6 +1298,30 @@ class WriteRefusalTest(unittest.TestCase):
             written = json.loads(out.getvalue())
             self.assertIn("changed", written, "the workflow reads `changed` out of this object")
             self.assertFalse(written["changed"], "an identical measurement is not a change")
+            self.assertNotIn("changed", json.load(open(artifact_path)),
+                             "`changed` is a property of the run, not of the record")
+
+        # The other direction: one case's stdout moved, so the artifact is a change.
+        with tempfile.TemporaryDirectory() as tmp:
+            page = os.path.join(tmp, "README.md")
+            shutil.copy(PAGE, page)
+            artifact_path = os.path.join(tmp, "scoreboard.json")
+            shutil.copy(ARTIFACT, artifact_path)
+            moved = json.load(open(ARTIFACT))
+            moved["cases"][0]["busty"]["stdout"] = "something else\n"
+            moved["cases"][0]["busty"]["stdout_sha256"] = hashlib.sha256(b"something else\n").hexdigest()
+            real = conformance.measure
+            conformance.measure = lambda corpus, bustc: json.loads(json.dumps(moved))
+            try:
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    conformance.main(["--write", "--as-writer", "--json", "--corpus", CORPUS,
+                                      "--artifact", artifact_path, "--page", page,
+                                      "--floor", os.path.join(ROOT, "conformance", "floor.json")])
+            finally:
+                conformance.measure = real
+            self.assertTrue(json.loads(out.getvalue())["changed"],
+                            "a case that moved is a change the writer has to commit")
 
     def test_write_without_the_writer_assertion_refuses_before_measuring(self):
         """One writer, and it says so: a branch that regenerates the artifact is the conflict."""
