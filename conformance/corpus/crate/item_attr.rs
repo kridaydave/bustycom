@@ -1,10 +1,10 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = "x\n"
 // exit = 0
-//
-// `#[cfg]` decides whether an item exists at all; dropping an attribute this
-// front end does not understand would be a wrong program, not a missing feature.
 // ---
+// `#[allow(dead_code)]` on an item decides a lint level and nothing about what
+// the item means, so this build accepts it, says so in a warning, and compiles
+// the program. `#[cfg]` on an item is a decision of its own: it is evaluated, and
+// a predicate that does not hold means the item does not exist.
 #[allow(dead_code)]
 fn main() { println!("x"); }
