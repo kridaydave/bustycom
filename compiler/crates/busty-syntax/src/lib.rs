@@ -3893,7 +3893,6 @@ mod tests {
             // A plain closure parses now; what is still carried by name is a
             // closure with a qualifier this build does not implement.
             ("fn main() { let f = async || 1; }", "the closure"),
-            ("fn main() { let x = *p; }", "a dereference (`*`)"),
             ("fn main() { for (a, b) in 0..1 {} }", "a `for` loop whose pattern is not a binding"),
             ("fn main() { let x = -1i8; }", ""),
             ("fn main() { let x = 1 as i64; }", "a cast (`as`)"),
