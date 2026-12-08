@@ -72,6 +72,9 @@ pub struct CodegenItem<'a> {
     /// The prefix every symbol of this crate carries, which is what an address
     /// taken here is spelled with.
     pub prefix: &'a str,
+    /// Every type's `Drop::drop` method, keyed by the ADT def: the body drop glue
+    /// calls before it releases a value's fields.
+    pub drops: &'a [(DefId, DefId)],
 }
 
 impl<'a> CodegenItem<'a> {
@@ -92,7 +95,7 @@ impl<'a> CodegenItem<'a> {
             Ty::Ref { .. } => "ptr".to_owned(),
             // A function pointer and a function item are one word; a captured
             // address is too.
-            Ty::FnPtr(_) | Ty::FnItem(_) | Ty::Ptr(_) => "ptr".to_owned(),
+            Ty::FnPtr(_) | Ty::FnItem(_) | Ty::Ptr(_) | Ty::Box(_) => "ptr".to_owned(),
             // A closure value is its shim's address beside its environment's: two
             // words, whether or not there is an environment to point at.
             Ty::Closure(_) => "{ ptr, ptr }".to_owned(),
@@ -137,8 +140,9 @@ impl<'a> CodegenItem<'a> {
 
     fn collect_adts(&self, ty: Ty, order: &mut Vec<DefId>) {
         // A captured address's pointee is named by the module too: it is a struct
-        // the environment field points at.
-        if let Ty::Ptr(pointee) = ty {
+        // the environment field points at. So is a box's: every field read
+        // through it is a `getelementptr` into a type this module declares.
+        if let Ty::Ptr(pointee) | Ty::Box(pointee) = ty {
             if let Some(target) = self.pointees.get(pointee as usize).copied() {
                 self.collect_adts(target, order);
             }
@@ -524,7 +528,7 @@ impl LlvmBackend {
             for statement in &block.statements {
                 let rvalue = match statement {
                     Statement::Assign(_, rvalue) => rvalue,
-                    Statement::Store { .. } => continue,
+                    Statement::Store { .. } | Statement::Drop(_) => continue,
                 };
                 let Rvalue::Call { callee, .. } = rvalue else { continue };
                 match callee {
@@ -570,9 +574,10 @@ impl LlvmBackend {
                         }
                         continue;
                     }
+                    Statement::Drop(_) => continue,
                 };
                 let operands: Vec<&Operand> = match rvalue {
-                    Rvalue::Use(operand) | Rvalue::ClosureFnPtr(operand) | Rvalue::Unary(_, operand) => vec![operand],
+                    Rvalue::Use(operand) | Rvalue::ClosureFnPtr(operand) | Rvalue::Unary(_, operand) | Rvalue::Heap(operand) => vec![operand],
                     Rvalue::Binary(_, left, right) => vec![left, right],
                     // An address can also be a call's argument, which is how a
                     // function item is passed to a `fn(..)` parameter.
@@ -623,6 +628,32 @@ impl LlvmBackend {
         }
         if needs_printf {
             declares.push_str("declare i32 @printf(ptr noundef, ...)\n");
+        }
+        // Allocation is libc's: a box is one `malloc`, and a drop is one `free`.
+        let needs_heap = item.mir.blocks.iter().any(|block| {
+            block.statements.iter().any(|statement| match statement {
+                Statement::Drop(place) => {
+                    let ty = item.mir.locals.get(place.local.0 as usize).copied();
+                    ty.is_some_and(|ty| needs_glue(item, ty))
+                }
+                Statement::Assign(_, Rvalue::Heap(_)) => true,
+                _ => false,
+            })
+        });
+        if needs_heap {
+            declares.push_str("declare noalias ptr @malloc(i64 noundef) nounwind allocsize(0)\n");
+            declares.push_str("declare void @free(ptr nocapture noundef) nounwind\n");
+        }
+        // One declaration per `Drop::drop` this crate has: its body is an ordinary
+        // item's, and glue calls it as a function taking `&mut self`.
+        for (_, method) in item.drops {
+            if *method == item.def {
+                continue;
+            }
+            declares.push_str(&format!(
+                "declare void @{}(ptr noundef)\n",
+                item_symbol(item.prefix, *method)
+            ));
         }
         ir.push_str(&declares);
         if !declares.is_empty() {
@@ -675,6 +706,13 @@ impl LlvmBackend {
                         if item.llvm(ty) != "void" {
                             ir.push_str(&format!("  store {} {written}, ptr {pointer}\n", item.llvm(ty)));
                         }
+                        continue;
+                    }
+                    // The value's glue, read from the place's address: a box frees
+                    // its allocation, and owned fields are released through it.
+                    Statement::Drop(place) => {
+                        let (pointer, ty) = place_address(item, place, &mut temps, &mut ir)?;
+                        emit_drop(item, ty, pointer, &mut temps, &mut ir)?;
                         continue;
                     }
                 };
@@ -774,6 +812,19 @@ impl LlvmBackend {
                         };
                         ir.push_str(&format!("  store ptr {word}, ptr %l{}\n", dest.0));
                     }
+                    // `Box::new(value)`: one allocation for the value, and the
+                    // address is what the box holds.
+                    Rvalue::Heap(operand) => {
+                        let (value, ty) = value_of(item, operand, &mut temps, &mut ir)?;
+                        let size = match item.llvm(ty).as_str() {
+                            "void" => return Err("a box of a value with no storage".to_owned()),
+                            other => format!("ptrtoint (ptr getelementptr ({other}, ptr null, i32 1) to i64)"),
+                        };
+                        let allocation = temps.next();
+                        ir.push_str(&format!("  %{allocation} = call ptr @malloc(i64 {size})\n"));
+                        ir.push_str(&format!("  store {} {value}, ptr %{allocation}\n", item.llvm(ty)));
+                        ir.push_str(&format!("  store ptr %{allocation}, ptr %l{}\n", dest.0));
+                    }
                     Rvalue::Discriminant(place) => {
                         let (pointer, ty) = place_address(item, place, &mut temps, &mut ir)?;
                         let Ty::Adt(def) = ty else {
@@ -824,6 +875,11 @@ impl LlvmBackend {
                                 "  %{temp} = xor {} {value}, -1\n",
                                 item.llvm(ty)
                             )),
+                            // The checker lowers a dereference to a place read, so
+                            // no `*` reaches this instruction.
+                            (UnOp::Deref, _) => {
+                                return Err("a dereference was lowered as an arithmetic instruction".to_owned())
+                            }
                         }
                         if item.llvm(dest_ty) != "void" {
                             ir.push_str(&format!("  store {} %{temp}, ptr %l{}\n", item.llvm(dest_ty), dest.0));
@@ -1008,6 +1064,133 @@ impl TempCounter {
         self.next += 1;
         name
     }
+
+    /// A block label: `d{n}`, apart from the MIR blocks' own `b{n}`.
+    fn label(&mut self) -> String {
+        let name = format!("d{}", self.next);
+        self.next += 1;
+        name
+    }
+}
+
+/// The `Drop::drop` method a value of this type runs, if the type implements it.
+fn drop_method(item: &CodegenItem<'_>, def: DefId) -> Option<DefId> {
+    item.drops.iter().find(|(id, _)| *id == def).map(|(_, method)| *method)
+}
+
+/// Whether a value of this type owns anything a drop has to release: a box, or a
+/// struct or enum with a `Drop` impl or a field that has one.
+fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
+    match ty {
+        Ty::Box(_) => true,
+        Ty::Adt(def) => {
+            if drop_method(item, def).is_some() {
+                return true;
+            }
+            match item.layout(def) {
+                Some(layout) => layout
+                    .variants
+                    .iter()
+                    .any(|variant| variant.fields.iter().any(|field| needs_glue(item, *field))),
+                None => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Run a value's drop glue, given a pointer to it. A type with no glue emits
+/// nothing, so a `Drop` statement is always safe to lower.
+fn emit_drop(
+    item: &CodegenItem<'_>,
+    ty: Ty,
+    pointer: String,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    match ty {
+        Ty::Box(id) => {
+            let Some(pointee) = item.pointees.get(id as usize).copied() else {
+                return Err(format!("a box of pointee {id}, which is not declared"));
+            };
+            let loaded = temps.next();
+            ir.push_str(&format!("  %{loaded} = load ptr, ptr {pointer}\n"));
+            if needs_glue(item, pointee) {
+                emit_drop(item, pointee, format!("%{loaded}"), temps, ir)?;
+            }
+            ir.push_str(&format!("  call void @free(ptr %{loaded})\n"));
+        }
+        Ty::Adt(def) => {
+            let Some(layout) = item.layout(def).cloned() else {
+                return Err(format!("no layout for def {def}"));
+            };
+            if let Some(method) = drop_method(item, def) {
+                // `Drop::drop(&mut self)`: the value's own address is the receiver.
+                ir.push_str(&format!(
+                    "  call void @{}(ptr noundef {pointer})\n",
+                    item_symbol(item.prefix, method)
+                ));
+            }
+            if layout.is_zst() {
+                return Ok(());
+            }
+            if !layout.has_tag {
+                for (field, field_ty) in layout.variants.first().map(|variant| variant.fields.clone()).unwrap_or_default().iter().enumerate() {
+                    if !needs_glue(item, *field_ty) {
+                        continue;
+                    }
+                    let address = temps.next();
+                    ir.push_str(&format!(
+                        "  %{address} = getelementptr inbounds {}, ptr {pointer}, i32 0, i32 {field}\n",
+                        item.llvm(ty)
+                    ));
+                    emit_drop(item, *field_ty, format!("%{address}"), temps, ir)?;
+                }
+                return Ok(());
+            }
+            // An enum: only the live variant's payload is dropped, so the tag
+            // decides which fields run.
+            let arm_glues: Vec<bool> = layout
+                .variants
+                .iter()
+                .map(|variant| variant.fields.iter().any(|field| needs_glue(item, *field)))
+                .collect();
+            if !arm_glues.iter().any(|arm| *arm) {
+                return Ok(());
+            }
+            let tag = temps.next();
+            ir.push_str(&format!("  %{tag} = load i32, ptr {pointer}\n"));
+            let end = temps.label();
+            let labels: Vec<String> = (0..layout.variants.len()).map(|_| temps.label()).collect();
+            let arms: Vec<String> = labels
+                .iter()
+                .enumerate()
+                .map(|(index, label)| format!("i32 {index}, label %{label}"))
+                .collect();
+            ir.push_str(&format!("  switch i32 %{tag}, label %{end} [ {} ]\n", arms.join(" ")));
+            for (index, variant) in layout.variants.iter().enumerate() {
+                ir.push_str(&format!("{label}:\n", label = labels[index]));
+                for (field, field_ty) in variant.fields.iter().enumerate() {
+                    if !needs_glue(item, *field_ty) {
+                        continue;
+                    }
+                    let Some(slot) = layout.llvm_index(index as u32, field as u32) else {
+                        return Err(format!("no slot for field {field} of variant {index}"));
+                    };
+                    let address = temps.next();
+                    ir.push_str(&format!(
+                        "  %{address} = getelementptr inbounds {}, ptr {pointer}, i32 0, i32 {slot}\n",
+                        item.llvm(ty)
+                    ));
+                    emit_drop(item, *field_ty, format!("%{address}"), temps, ir)?;
+                }
+                ir.push_str(&format!("  br label %{end}\n"));
+            }
+            ir.push_str(&format!("{end}:\n"));
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// The address of a place, and the type living there: a local's own address, then
@@ -1031,6 +1214,18 @@ fn place_address(
     for projection in &place.projections {
         match projection {
             Projection::Deref => {
+                // A box: the local holds the allocation's address, and the value
+                // lives there.
+                if let Ty::Box(id) = ty {
+                    let Some(pointee) = item.pointees.get(id as usize).copied() else {
+                        return Err(format!("a box of pointee {id}, which is not declared"));
+                    };
+                    let temp = temps.next();
+                    ir.push_str(&format!("  %{temp} = load ptr, ptr {pointer}\n"));
+                    pointer = format!("%{temp}");
+                    ty = pointee;
+                    continue;
+                }
                 // A captured place is reached through an address the type checker
                 // interned; a `&T` is reached through its own row.
                 if let Ty::Ptr(pointee) = ty {
@@ -1347,7 +1542,7 @@ mod tests {
     fn one_item_is_one_module_with_its_literal_and_its_call() {
         let backend = backend();
         let mir = hello_mir();
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &[], layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_" };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &[], layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_", drops: &[] };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("@.str.0 = private unnamed_addr constant [7 x i8] c\"hello\\0A\\00\""), "{text}");
         assert!(text.contains("declare i32 @printf(ptr noundef, ...)"), "{text}");
@@ -1366,7 +1561,7 @@ mod tests {
         mir.literals.clear();
         mir.blocks[0].statements.clear();
         mir.blocks[0].terminator = Some(Terminator::Return(Some(Operand::Copy(Local(1)))));
-        let item = CodegenItem { def: 3, symbol: "busty_3", mir: &mir, instances: &[], sigs: &[], layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_" };
+        let item = CodegenItem { def: 3, symbol: "busty_3", mir: &mir, instances: &[], sigs: &[], layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_", drops: &[] };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("define i64 @busty_3(i32 noundef %p0, i64 noundef %p1)"), "{text}");
         assert!(text.contains("%l0 = alloca i32"), "{text}");
@@ -1387,7 +1582,7 @@ mod tests {
         ));
         mir.blocks[0].terminator = Some(Terminator::Return(None));
         let sigs = vec![(7u32, FnSig { params: vec![Ty::Int(IntTy::I32)], ret: Ty::Int(IntTy::I32) })];
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &sigs, layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_" };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &sigs, layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_", drops: &[] };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("declare i32 @hello_7(i32 noundef)"), "{text}");
         assert!(text.contains("call i32 @hello_7(i32 2)"), "{text}");
@@ -1415,7 +1610,7 @@ mod tests {
         mir.literals.clear();
         mir.blocks[0].statements.clear();
         mir.blocks[0].terminator = Some(Terminator::Return(None));
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &[], layouts: &layouts, closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_" };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &[], layouts: &layouts, closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_", drops: &[] };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("%adt0 = type { i32, i32, i1 }"), "{text}");
         assert!(text.contains("%l0 = alloca %adt0"), "{text}");

@@ -2,7 +2,7 @@
 
 Two directories, one test:
 
-- `src/bin/` — twenty-nine programs this compiler must compile **and run like rustc**.
+- `src/bin/` — thirty programs this compiler must compile **and run like rustc**.
   One of them, `p28_modules`, is a directory: a crate root `main.rs` and the modules
   its `mod` declarations reach.
   `crates/busty-driver/tests/corpus_diff.rs` builds all of them twice through the
@@ -52,6 +52,7 @@ comparison. Neither is a discovery.
 | `p25_enum_loop` | a `match` inside a `loop` whose `break` arm leaves the binding moved only on the path that exits |
 | `p24_refs` | `&T`/`&mut T` in a signature, `&place` and `&mut place` borrows, a write through `&mut self` and through a `&mut` parameter |
 | `p28_modules` | `mod name;` as a file and as `name/mod.rs`, a nested `mod`, `pub use` re-exporting a function through another file, `use crate::…` into a nested module, `pub(crate)` and a private item, and paths that cross every one of those boundaries |
+| `p29_box_drop` | `Box::new` of a struct, a field read and a method borrowed through the box, a value moved out of it, and a `Drop` impl whose glue runs at the end of a scope, on an early `return` and at the end of a body |
 
 ## What the two compilers do *not* agree on, and why the corpus avoids it
 
@@ -104,7 +105,40 @@ because they are runtime behaviour this layer deliberately does not implement:
   comparisons.
 - **Panics and unwinding.** There is no panic runtime in this build, so
   `panic!`, array indexing and `unwrap` do not exist here at all — they are
-  refusals, not runtime divergences.
+  refusals, not runtime divergences. Nothing can unwind, so **drop glue never runs
+  on a panic**: rustc would run it while unwinding and this build has no unwinding
+  path to run it on. There is no case here whose observable behaviour depends on
+  it, because a program that panics is not a program this front end accepts.
+- **Boxes and drop glue.** `Box<T>` is one `malloc`-sized allocation holding the
+  value, freed with libc's `free`; `Box::new`, `*b`, `&*b`, `&mut *b`, `*b = v`,
+  field reads and writes through the box, a value moved out of it, and a method
+  borrowed through it are all lowered. Drop glue runs for a body's locals and
+  parameters, for a value in statement position (`Box::new(x);`), and for the
+  value an assignment overwrites; fields of a struct and the live variant of an
+  enum are released after the type's own `Drop::drop`, exactly in rustc's order.
+  What is narrower than rustc, and why the corpus keeps to these shapes:
+  - **Moves are not tracked per path.** A local whose whole value was used
+    somewhere in its block is not dropped at the end of it, so a value moved on
+    one branch and kept on the other leaks instead of dropping twice. That is the
+    safe direction, and every case here moves a value on the path that takes it.
+  - **Temporaries inside an expression are not dropped.** A temporary's value is
+    dropped when it is a statement of its own; a temporary that lives only as an
+    intermediate (a `Box::new` passed straight into a call that keeps it) is the
+    callee's to free, and one that is created and dropped inside a larger
+    expression is released when the binding that takes it ends.
+  - **`Box<T>` of a generic parameter is refused** (`BUSTY002`): monomorphisation
+    would have to substitute inside a pointee row, which this build does not do
+    yet. `Box<()>` is refused too — a value with no bytes has no allocation to
+    point at.
+  - **A user `Deref`/`DerefMut` impl is reached by method calls, one level deep.**
+    `w.method()` on a wrapper whose `Target` has `method` runs the wrapper's own
+    `deref` first. Field access through a user `Deref` (`w.field`), `*w` on a
+    wrapper, and a second dereference level are *not* lowered: they are reported
+    as a missing field or a type that cannot be dereferenced rather than guessed.
+    `Box`'s own dereference is the language's and is not a `Deref` impl.
+  - **A by-value receiver through a box is refused** by name: moving the value on
+    the heap into a `self` parameter is a dereference-and-move this build has no
+    lowering for, and `Box`'s `Deref` cannot be called explicitly to fake one.
 - **Optimisation and codegen shape.** Every item is one module assembled by a
   system `llc`, so `-C opt-level` reaches LLVM and nothing above it. Programs
   whose result depends on optimiser behaviour (uninitialised reads, pointer

@@ -219,6 +219,9 @@ impl Code {
     pub const DUPLICATE_FIELD: Code = Code("E0062");
     /// A field access on a type that has no such field.
     pub const NO_FIELD: Code = Code("E0609");
+    /// `*value` where the value's type has no dereference: rustc's "type cannot
+    /// be dereferenced".
+    pub const CANNOT_DEREF: Code = Code("E0614");
     /// A method call naming a method the self type does not have.
     pub const NO_METHOD: Code = Code("E0599");
     /// A `match` whose patterns do not cover every value.
