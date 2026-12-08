@@ -2961,6 +2961,7 @@ mod tests {
             pointees: &[],
             fn_ptrs: &[],
             prefix: "busty_",
+            drops: &[],
         }
     }
 
