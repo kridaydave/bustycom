@@ -128,27 +128,33 @@ jobs:
         # twice tonight (run 48120434068, 411M → 36M), while a file this job wrote
         # and the gate unpacks is one this run made and nothing else touches.
         # `-C` plus a bare basename keeps the archive free of absolute paths.
-        if: runner.environment == 'self-hosted'
+        #
+        # The archive lives in `RUNNER_TEMP` and travels as an artifact, not as a
+        # path under the worker's `_work`: two jobs of one run land on whichever
+        # runner is free, so a handoff that is a filesystem path is a handoff to a
+        # coin flip. Four runs died in `Unpack this run's build` tonight for exactly
+        # that (latest #105, run 48137011970: `build` wrote it under `/runner3`,
+        # `selftest` ran on `runner1`). An artifact is named for the run and the
+        # attempt, so a re-run cannot pick up its predecessor's binaries.
         shell: bash
         run: |
-          tar -cf "$BUSTY_BUILD_TAR" -C "$(dirname "$BUSTY_TARGET_ROOT")" "$(basename "$BUSTY_TARGET_ROOT")"
-          echo "handoff: $(du -h "$BUSTY_BUILD_TAR" | cut -f1), $(tar -tf "$BUSTY_BUILD_TAR" | wc -l) entries"
-          tar -tf "$BUSTY_BUILD_TAR" | grep -qx "$(basename "$BUSTY_TARGET_ROOT")/debug/bustc" \
+          target="${BUSTY_TARGET_ROOT:-$PWD/compiler/target}"
+          handoff="$RUNNER_TEMP/busty-build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.tar"
+          tar -cf "$handoff" -C "$(dirname "$target")" "$(basename "$target")"
+          echo "handoff: $(du -h "$handoff" | cut -f1), $(tar -tf "$handoff" | wc -l) entries"
+          tar -tf "$handoff" | grep -qx "$(basename "$target")/debug/bustc" \
             || { echo '::error::the handoff carries no bustc'; exit 2; }
+          echo "BUSTY_BUILD_TAR=$handoff" >> "$GITHUB_ENV"
 
       - name: Keep the build for the gate that runs it
-        # Not on a self-hosted worker: there the gate unpacks this run's tar from
-        # the box's own disk, so a cache round-trip would move the same bytes over
-        # the network to reach one machine. On a hosted runner the two jobs are
-        # different machines and this is the handoff.
-        if: runner.environment != 'self-hosted'
-        uses: actions/cache/save@v4
+        # Named for the run and the attempt, and scoped to this run: the gate can
+        # only ever download the binaries this run built.
+        uses: actions/upload-artifact@v4
         with:
-          path: compiler/target
-          # Scoped to this run: the restore below names this exact key, so the
-          # gate can only ever run the binaries this run built. A snapshot from
-          # another commit is not addressable from here.
-          key: compiler-target-${{ github.run_id }}-${{ github.run_attempt }}
+          name: busty-build-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.BUSTY_BUILD_TAR }}
+          if-no-files-found: error
+          retention-days: 3
 
       - name: Remove this job's scratch
         # Two workers share one 237 GB disk, so a job that walks away from its
@@ -248,27 +254,30 @@ jobs:
           cache-targets: ${{ runner.environment == 'self-hosted' && 'false' || 'true' }}
 
       - name: Take this run's build
-        # A hosted runner gets it through the cache; a self-hosted worker unpacks
-        # the tar `build` wrote into this run's own target root. Unpacking rather
-        # than reusing a directory left behind is deliberate: the tar is one file
-        # this run named, and the directory `build` left in shared scratch lost its
-        # workspace crates twice tonight (411M → 36M between the two jobs while the
-        # registry deps survived), so nothing survives the gap but a file.
-        if: runner.environment != 'self-hosted'
-        uses: actions/cache/restore@v4
+        # The artifact this run's `build` job uploaded, whichever runner either job
+        # landed on — the handoff is a file named for the run and the attempt, not a
+        # path under one worker's `_work`.
+        uses: actions/download-artifact@v4
         with:
-          path: compiler/target
-          key: compiler-target-${{ github.run_id }}-${{ github.run_attempt }}
+          name: busty-build-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/busty-build
 
       - name: Unpack this run's build
-        if: runner.environment == 'self-hosted'
+        # Unpacking rather than reusing a directory left behind is deliberate: the
+        # archive is one file this run named, and a directory left in shared scratch
+        # lost its workspace crates twice tonight (411M → 36M between the two jobs
+        # while the registry deps survived), so nothing survives the gap but a file.
         shell: bash
         run: |
-          du -h "$BUSTY_BUILD_TAR"
-          rm -rf "$BUSTY_TARGET_ROOT"
-          tar -xf "$BUSTY_BUILD_TAR" -C "$(dirname "$BUSTY_TARGET_ROOT")"
-          echo "unpacked $(tar -tf "$BUSTY_BUILD_TAR" | wc -l) entries into $BUSTY_TARGET_ROOT"
-          du -sh "$BUSTY_TARGET_ROOT"
+          handoff="$(ls "$RUNNER_TEMP"/busty-build/*.tar)"
+          target="${BUSTY_TARGET_ROOT:-$PWD/compiler/target}"
+          du -h "$handoff"
+          rm -rf "$target"
+          mkdir -p "$(dirname "$target")"
+          tar -xf "$handoff" -C "$(dirname "$target")"
+          echo "unpacked $(tar -tf "$handoff" | wc -l) entries into $target"
+          du -sh "$target"
+          echo "BUSTY_BUILD_TAR=$handoff" >> "$GITHUB_ENV"
 
       - name: Make the build newer than the checkout
         # cargo compares mtimes and a fresh checkout writes every source now, so
@@ -475,10 +484,29 @@ jobs:
           ir-assembler: true
 
       - name: Take this run's build
-        uses: actions/cache/restore@v4
+        # The artifact this run's `build` job uploaded: the writer runs hosted, where
+        # that is the only handoff, and naming it for the run and the attempt keeps a
+        # re-run from picking up its predecessor's binaries.
+        uses: actions/download-artifact@v4
         with:
-          path: compiler/target
-          key: compiler-target-${{ github.run_id }}-${{ github.run_attempt }}
+          name: busty-build-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/busty-build
+
+      - name: Unpack this run's build
+        run: |
+          handoff="$(ls "$RUNNER_TEMP"/busty-build/*.tar)"
+          rm -rf compiler/target
+          mkdir -p compiler
+          tar -xf "$handoff" -C compiler
+          # A self-hosted build names the archive's member after that run's target
+          # tree, a hosted one calls it `target`; either way the gate wants it at
+          # `compiler/target`, and the `bustc` test below is what makes that true.
+          if [ ! -x compiler/target/debug/bustc ]; then
+            member="$(tar -tf "$handoff" | head -1 | cut -d/ -f1)"
+            rm -rf compiler/target
+            mv "compiler/$member" compiler/target
+          fi
+          echo "unpacked $(tar -tf "$handoff" | wc -l) entries into compiler/target"
 
       - name: Make the build newer than the checkout
         run: |
