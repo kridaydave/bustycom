@@ -64,6 +64,7 @@ comparison. Neither is a discovery.
 | `p35_prelude` | `Option` named as a return type, `Some`/`None` built at the expected type, `unwrap_or` on both tags, `is_some`/`is_none`, `impl From<u32>` and `From::from` called through the type, and `&str` as an annotated type whose `len()` is read |
 | `p36_use_consts` | a `const` and a `static` imported from another module as one name, through a group, under an alias and by a `pub use` re-export through a third file; a constant whose initialiser reads one it imported; the same values read through `tables::LEAF`, `crate::tables::…` and `crate::reader::…` |
 | `p38_iterators` | an iterator chain over a slice, an array and a vector: `iter` and `into_iter`, the adapters `map`, `filter`, `take`, `skip` and `rev`, the consumers `collect` into a `Vec<i64>`, `count`, `sum`, `for_each`, `last` and an iterator bound to a name that `next` advances twice and then exhausts, a `for` loop over a chain, and `skip` then `take` as one window |
+| `p40_derives` | the builtin derives written from a type's own shape: `Clone`, `Copy`, `Debug`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Default` and `Hash` on named, tuple and unit-shaped structs and on a `match`-like enum — `Debug`'s shape per struct kind and per variant, `==` as field conjunction, `Ord`'s declaration order (two values that differ only in the *second* field), a `Copy` value used after being passed by value, a clone that copies a `String`'s bytes, and `Default`'s zero for a number, a `bool`, a `String`, a `Vec` and an `Option` |
 | `p39_iter_lazy` | where an adapter pulls from: `take` asks the sequence for one item at a time and stops asking, so a `map`/`filter` written above it runs exactly as often as rustc's does — twice for `take(2)`, never for `take(0)` — while `skip` pulls and discards, so a `map` above it runs for the skipped items too; every closure counts its own calls and the counts are printed beside the items they produced |
 | `p33_fmt` | `core::fmt`: `Display` and `Debug` on a user type, dispatched by `{}` and `{:?}`, written through `write!` and `Formatter::write_str`, ending in the nominal `fmt::Result::Ok(())`, plus `{{`/`}}` literal braces, `format!` into a `String` (raw through `{}`, quoted through `{:?}`), the `\0`/`\u{..}` escapes `{:?}` puts on a `str`'s control bytes, and `eprintln!` off stdout |
 | `p33_assert` | the prelude's other macros: `assert!`, `assert_eq!`, `assert_ne!`, `debug_assert!`, `debug_assert_eq!`, `debug_assert_ne!`, `assert!(cond, "message")` and `matches!`, every passing check as a print, an index read checked and asserted on in one function, and a failing `assert_eq!` at the end that ends the program with rustc's status 101 after those lines have been written |
@@ -1163,6 +1164,64 @@ because they are runtime behaviour this layer deliberately does not implement:
     published as a type the dependent would guess at.
   - **Only `&dyn Trait` and `Box<dyn Trait>` are nameable.** `dyn Trait` by value
     has no size and is refused with rustc's E0277 (`refusals/dyn_by_value.rs`).
+
+## The builtin derives, and what they do not say
+
+`#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default, Hash)]` is
+expanded by the compiler itself (`crates/busty-driver/src/derive.rs`): each name
+writes an ordinary `impl` from the type's own fields and variants, which is then
+parsed, registered, checked and lowered like an item the crate wrote. That is what
+`p40_derives` compares against rustc field by field, and `tests/derive_hash.rs`
+holds the one property a number cannot: two values `Eq` calls equal hash equal.
+
+Four shapes rustc derives and this build refuses **by name** (`BUSTY002`), because
+the impl it would have to write does not compile here — a refusal, not a wrong
+answer:
+
+- **A generic parameter.** `impl<T: Clone> Clone for W<T>` needs a method call
+  through a bound on a *builtin* trait, and this build resolves methods through
+  impls it can see rather than through bounds on undeclared traits. `Clone`,
+  `Copy`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Debug`, `Default` and `Hash` on
+  `struct W<T>` are refused (`refusals/derive_generic_parameter.rs`); the same
+  derive on a type whose fields are concrete types is written.
+- **A `Vec` field in `Clone`.** There is no element-wise copy of a vector here, so
+  a `#[derive(Clone)]` over a `Vec` field is refused rather than written as a
+  shallow copy — which would be two owners of one buffer.
+- **A `String` or `Vec` field in `PartialEq`, `PartialOrd` or `Ord`.** A `String`
+  comparison is not an operator this build lowers, and `==` on two vectors is not
+  one either; the derive names the field and refuses.
+- **A non-scalar payload in an enum.** A payload read through `&self` is bound by
+  copying it, which is right for a number, a `bool`, a `char`, a reference and a
+  raw pointer, and wrong for a `String`, a `Vec` or a struct. The enum derives
+  refuse those variants by name.
+
+Three more differences are semantic rather than a refusal:
+
+- **`Hash` is derived against a concrete hasher.** rustc's `Hash::hash` is generic
+  over a `Hasher` a program implements, and this build lowers no generic method
+  parameter: `core::hash::Hasher` in the floor is one FNV-1a state and a derived
+  `hash` names it. So a hash *value* is not rustc's (rustc's is seeded per
+  process), which is why `p40_derives` derives `Hash` for coverage and
+  `tests/derive_hash.rs` checks the property instead: equal values hash equal,
+  every field is mixed, and the order is the declaration order.
+- **`PartialOrd` is `lt`/`le`/`gt`/`ge`, not `partial_cmp`.** rustc's
+  `partial_cmp` answers `Option<Ordering>`, and an `Option` payload here is a
+  scalar, a reference or a `bool` — not an `Ordering`. A derived `PartialOrd`
+  therefore writes the four comparisons, and a `#[derive(PartialOrd)]` with a
+  field this build has no order for (an `f64`, which rustc orders as `None` for
+  `NaN`) is refused by name rather than answered `Equal`. `<`, `<=`, `>` and `>=`
+  on the derived type call those four, which is what `p40_derives` reads.
+- **A zero-sized struct cannot be formatted.** `#[derive(Debug)] struct Empty;`
+  writes the impl, and the `{:?}` of a value of it fails at code generation because
+  a reference to a zero-sized type has no storage in this build — the same
+  limitation a hand-written `impl Debug for Empty` meets (`p40_derives` carries no
+  unit *struct* for that reason; its unit-shaped type derives `Clone`, `Debug` and
+  `PartialEq` without being printed).
+
+The inter-derive obligations keep rustc's codes: `Copy` without `Clone` and `Eq`
+without `PartialEq` are `E0277`, a `Copy` over a field that is not `Copy` is
+`E0204`, and a float field under `Eq` is `E0277` naming the float — each one a row
+in `refusals.tsv` that a real rustc build re-checks.
 
 ## Adding a case
 

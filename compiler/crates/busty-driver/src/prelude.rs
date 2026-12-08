@@ -37,6 +37,8 @@ pub mod std {
     // The `core::fmt` floor is its own synthesised source; a program reaches it
     // through `std::fmt` exactly as it reaches rustc's.
     pub use crate::core::fmt;
+    pub use crate::core::cmp;
+    pub use crate::core::hash;
 
     // The error trait, reachable where rustc puts it.
     pub mod error {

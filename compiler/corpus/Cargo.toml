@@ -141,6 +141,10 @@ name = "p39_iter_lazy"
 path = "src/bin/p39_iter_lazy.rs"
 
 [[bin]]
+name = "p40_derives"
+path = "src/bin/p40_derives.rs"
+
+[[bin]]
 name = "sync_atomic"
 path = "src/bin/sync_atomic.rs"
 

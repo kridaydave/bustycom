@@ -601,7 +601,9 @@ pub struct EnumTree {
     /// `pub`, `pub(crate)`, `pub(super)` or none: resolution enforces it at every
     /// access site outside this module.
     pub visibility: Vis,
-    pub derives: usize,
+    /// Every `#[derive(…)]` on the item, in source order. An enum's derive list is
+    /// written from the variants the same way a struct's is from its fields.
+    pub derives: Vec<Derive>,
 }
 
 /// One associated constant: `const K: i64 = 5;`. A trait declares one without a
@@ -2109,7 +2111,7 @@ fn enum_tree<S: SpanSource>(
         where_clause: e.generics.where_clause.is_some(),
         attrs,
         visibility: vis_of(&e.vis),
-        derives: derives.len(),
+        derives,
     }
 }
 

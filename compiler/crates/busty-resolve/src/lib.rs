@@ -999,6 +999,16 @@ impl Resolution {
         self.trait_of(def).map(|declared| declared.name.clone()).unwrap_or_else(|| "{trait}".to_owned())
     }
 
+    /// Whether `ty` implements one of the prelude's traits by name — `Copy`,
+    /// `Clone`, `PartialEq` — which is what a `#[derive(…)]` writes and what a
+    /// value's copy, comparison and clone are keyed by.
+    pub fn implements_builtin(&self, ty: Ty, name: &str) -> bool {
+        match self.traits.iter().find(|decl| decl.name == name && decl.methods.is_empty() || decl.name == name) {
+            Some(decl) => self.implements(ty, decl.def),
+            None => false,
+        }
+    }
+
     pub fn trait_of(&self, def: DefId) -> Option<&TraitDef> {
         self.traits.iter().find(|trait_def| trait_def.def == def)
     }
@@ -1910,7 +1920,20 @@ impl Footprint for Resolution {
 pub fn builtin_trait(name: &str) -> bool {
     matches!(
         name,
-        "From" | "Into" | "TryFrom" | "TryInto" | "Default" | "Clone" | "Copy" | "PartialEq" | "Eq" | "Display" | "Debug"
+        "From"
+            | "Into"
+            | "TryFrom"
+            | "TryInto"
+            | "Default"
+            | "Clone"
+            | "Copy"
+            | "PartialEq"
+            | "Eq"
+            | "PartialOrd"
+            | "Ord"
+            | "Hash"
+            | "Display"
+            | "Debug"
     )
 }
 
@@ -1920,7 +1943,8 @@ pub fn builtin_trait_module(qualifier: &str) -> bool {
     matches!(
         qualifier,
         "core" | "std" | "core::fmt" | "std::fmt" | "core::convert" | "std::convert" | "core::default"
-            | "std::default" | "core::clone" | "std::clone" | "core::cmp" | "std::cmp"
+            | "std::default" | "core::clone" | "std::clone" | "core::cmp" | "std::cmp" | "core::hash"
+            | "std::hash" | "std::marker" | "core::marker"
     )
 }
 
@@ -1935,6 +1959,13 @@ pub fn builtin_trait_required(name: &str) -> &'static [&'static str] {
         "Default" => &["default"],
         "Clone" => &["clone"],
         "PartialEq" => &["eq"],
+        // `Ord` is one method. `PartialOrd` is four here and not rustc's
+        // `partial_cmp`: this build has no `Option<Ordering>` to answer in (an
+        // `Option` payload is a scalar, a reference or a `bool`), so the derived
+        // impl writes the four comparisons that do not need one.
+        "Ord" => &["cmp"],
+        "PartialOrd" => &["lt", "le", "gt", "ge"],
+        "Hash" => &["hash"],
         "Eq" | "Copy" => &[],
         "Display" | "Debug" => &["fmt"],
         _ => &[],
@@ -2045,12 +2076,11 @@ fn register_items<'a>(
                 }
             }
             (ItemData::Enum(e), def_kind::ENUM) => {
-                // A derive is expanded for a struct and not for an enum, so the
-                // enum's own derive list is refused as the derive it is: calling it
-                // "an attribute" would send a reader looking for the wrong thing.
-                if e.derives > 0 {
-                    refusal(diags, item.span, "a `#[derive(…)]` on an `enum` (only a struct's derives are expanded)");
-                } else if judge_attrs(&e.attrs, Shape::Enum, item.span, &e.name, diags)
+                // The derive list was expanded before this phase ran: a name the
+                // compiler declares was written into an `impl` from the enum's own
+                // variants, and a name it does not went to the proc-macro path and
+                // was refused there if it could not be answered.
+                if judge_attrs(&e.attrs, Shape::Enum, item.span, &e.name, diags)
                     && structure_is_plain(&e.generics, e.where_clause, item.span, diags)
                 {
                     register_type_name(store, res, module, *def, &e.name, &e.visibility, item.span, diags);
