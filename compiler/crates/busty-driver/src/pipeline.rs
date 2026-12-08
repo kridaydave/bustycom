@@ -38,7 +38,7 @@ use busty_mono::InstanceIndex;
 use busty_span::{Footprint, SourceMap, Span};
 use busty_store::{def_kind, def_sig, hir_kind, BodyData, Counts, DefId, DefRow, HirNode, Store};
 use busty_syntax::{BodyTree, Derive, Expand, ExprKind, Frontend, ItemData, ItemTree, StmtForm};
-use busty_typeck::{build_coherence, check_body, ParamName};
+use busty_typeck::{build_coherence, check_body, check_item_const, ParamName};
 
 use crate::cli::{CrateType, Invocation, Print};
 use crate::Status;
@@ -765,6 +765,19 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     );
     s.stamps.stamp(Phase::Coherence, &s.store);
 
+    // 6b. Every module-level constant, read or not: rustc checks each item, and a
+    //     constant whose value is not a constant expression or is of the wrong
+    //     type is an error in a crate that never uses it. A constant a body reads
+    //     is checked again there, which is the same check at the same type.
+    let mut refused_consts: Vec<DefId> = Vec::new();
+    for def in 0..s.store.counts().defs {
+        if s.store.defs.get(def as usize).map(|row| row.kind) == Some(busty_store::def_kind::CONST) {
+            if !check_item_const(&mut s.store, &mut resolution, def, &mut s.diags) {
+                refused_consts.push(def);
+            }
+        }
+    }
+
     // 7. The per-item pass: check → MIR → borrowck → mono → codegen → drop.
     let mut objects: Vec<Object> = Vec::new();
     let mut instances = InstanceIndex::default();
@@ -864,6 +877,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
             self_ty,
             &mut s.diags,
             inv.lints,
+            &refused_consts,
         );
         let Some(mut checked) = checked else {
             return finish(s, inv, input_path.as_deref());

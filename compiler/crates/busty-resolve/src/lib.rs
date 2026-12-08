@@ -794,7 +794,8 @@ impl Resolution {
         // nameable, plain or through `core::fmt::`-style path, and an `impl` of it
         // carries its methods like any other impl.
         let last = name.rsplit("::").next().unwrap_or(name);
-        if builtin_trait(last) {
+        let qualifier = name.strip_suffix(last).map(|head| head.trim_end_matches("::")).unwrap_or("");
+        if builtin_trait(last) && (qualifier.is_empty() || builtin_trait_module(qualifier)) {
             return self.traits.iter().find(|trait_def| {
                 trait_def.name == last && store.get_str(store.defs[trait_def.def as usize].name) == Some(last)
             });
@@ -1479,6 +1480,33 @@ pub fn builtin_trait(name: &str) -> bool {
         name,
         "From" | "Into" | "TryFrom" | "TryInto" | "Default" | "Clone" | "Copy" | "PartialEq" | "Eq" | "Display" | "Debug"
     )
+}
+
+/// The modules a prelude trait is reachable through: naming one anywhere else
+/// (`std::nonexistent::From`) is a path that does not exist.
+pub fn builtin_trait_module(qualifier: &str) -> bool {
+    matches!(
+        qualifier,
+        "core" | "std" | "core::fmt" | "std::fmt" | "core::convert" | "std::convert" | "core::default"
+            | "std::default" | "core::clone" | "std::clone" | "core::cmp" | "std::cmp"
+    )
+}
+
+/// The methods a builtin trait requires of an impl. An `impl` missing one is
+/// rustc's E0046, which is what keeps `impl From<u8> for S {}` from compiling.
+pub fn builtin_trait_required(name: &str) -> &'static [&'static str] {
+    match name {
+        "From" => &["from"],
+        "Into" => &["into"],
+        "TryFrom" => &["try_from"],
+        "TryInto" => &["try_into"],
+        "Default" => &["default"],
+        "Clone" => &["clone"],
+        "PartialEq" => &["eq"],
+        "Eq" | "Copy" => &[],
+        "Display" | "Debug" => &["fmt"],
+        _ => &[],
+    }
 }
 
 /// The macros expansion implements. A path that is not here is refused with
@@ -3589,6 +3617,32 @@ fn register_impl(
         },
         None => None,
     };
+
+    // A builtin trait's methods are not declared in this crate, so the impl is
+    // checked against the names the trait is known to require: `impl From<u8> for
+    // S {}` is rustc's E0046, not an empty impl of a method-less trait.
+    if let Some(trait_def) = trait_def {
+        if let Some(name) = res.trait_of(trait_def).map(|trait_def| trait_def.name.clone()) {
+            if builtin_trait(&name) && res.trait_of(trait_def).is_some_and(|t| t.methods.is_empty()) {
+                let missing: Vec<&str> = builtin_trait_required(&name)
+                    .iter()
+                    .copied()
+                    .filter(|method| !tree.methods.iter().any(|f| f.name == *method))
+                    .collect();
+                if !missing.is_empty() {
+                    diags.error(
+                        Code::MISSING_TRAIT_ITEM,
+                        tree.self_ty_span,
+                        format!(
+                            "not all trait items implemented, missing: {}",
+                            missing.iter().map(|name| format!("`{name}`")).collect::<Vec<_>>().join(", ")
+                        ),
+                    );
+                    return;
+                }
+            }
+        }
+    }
 
     // The self type: `Pair<T>` for a generic impl, `Pair<i32>` or `i64` for a
     // concrete one. An inherent impl is only for a struct or an enum this crate

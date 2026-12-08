@@ -386,9 +386,9 @@ impl ElemTy {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Ty {
     Bool,
-    /// `char`: one Unicode scalar value. It is a `u32` in its layout and its
-    /// arithmetic is refused — only comparison and a cast to an integer are
-    /// operations a `char` has here.
+    /// `char`: one Unicode scalar value. Its layout is a `u32` and it is never
+    /// negative; equality and ordering are the operations it has here, and
+    /// arithmetic and a cast to an integer are refused by name.
     Char,
     Int(IntTy),
     Float(FloatTy),

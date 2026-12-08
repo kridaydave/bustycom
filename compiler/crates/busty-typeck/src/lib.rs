@@ -906,6 +906,31 @@ struct Checker<'a> {
     /// The constants whose initialiser was already refused, so a read of one does
     /// not report the same error a second time.
     failed_consts: Vec<DefId>,
+    /// While set, the expression being checked is a constant's initialiser: it
+    /// runs at compile time, so no binding of the body that reads the constant is
+    /// in its scope.
+    in_const: bool,
+    /// The constants a body names by a qualified path (`tables::TABLE`), with the
+    /// local that holds each value: a qualified constant is a place too, so
+    /// `tables::TABLE[i]` indexes it.
+    qualified_consts: Vec<(Vec<String>, LocalId)>,
+}
+
+/// Check one module-level constant's initialiser on its own. rustc checks every
+/// item whether or not anything reads it, so a constant whose value is not a
+/// constant expression, or is of the wrong type, is an error even in a crate that
+/// never uses it.
+pub fn check_item_const(
+    store: &mut Store,
+    res: &mut Resolution,
+    def: DefId,
+    diags: &mut Diags,
+) -> bool {
+    let Some(item) = res.value_item(def) else { return true };
+    let (name, module, ty, span) = (item.name.clone(), item.module, item.ty, item.span);
+    let mut checker = Checker::new(store, res, diags, module, def, name.clone(), ty, Vec::new(), None);
+    checker.preset_const(&name, 0, span);
+    !checker.diags.has_errors()
 }
 
 /// What a closure body's checker needs that an ordinary body's does not: the
@@ -973,6 +998,7 @@ pub fn check_body(
     self_ty: Option<Ty>,
     diags: &mut Diags,
     lints: busty_diag::Lints,
+    refused_consts: &[DefId],
 ) -> Option<CheckedBody> {
     let row = store.bodies.get(body as usize)?.clone();
     let def = store.defs.get(row.owner as usize)?.clone();
@@ -1054,51 +1080,30 @@ pub fn check_body(
     }
 
     let module = res.module_of(row.owner);
-    let mut checker = Checker {
-        store: &mut *store,
-        res: &mut *res,
-        diags: &mut *diags,
-        module,
-        owner_name,
-        ret: sig.ret,
-        subst: subst.to_vec(),
-        self_ty,
-        owner: row.owner,
-        param_owner: row.owner,
-        written_params: Vec::new(),
-        generic: Vec::new(),
-        vars: Vec::new(),
-        locals: Vec::new(),
-        // The function body's own scope, open for the whole function: parameters
-        // are declared in it.
-        scopes: vec![0],
-        next_scope: 1,
-        loops: Vec::new(),
-        frozen: Vec::new(),
-        frozen_roots: Vec::new(),
-        closure: None,
-        inner_closures: Vec::new(),
-        suppressed: false,
-        no_move: false,
-        created_closures: Vec::new(),
-        expanding_consts: Vec::new(),
-        const_locals: Vec::new(),
-        preset: Vec::new(),
-        const_cycle: false,
-        failed_consts: Vec::new(),
-    };
+    let mut checker = Checker::new(store, res, diags, module, row.owner, owner_name, sig.ret, subst.to_vec(), self_ty);
+    // A constant the item pass refused is already reported: reading it here is
+    // the same error, so it stays silent.
+    checker.failed_consts.extend_from_slice(refused_consts);
     let params = checker.declare_params(&sig, params);
     // A module-level constant is a value with a place: its initialiser is checked
     // once, in the constant's own module, into a local this body reads. The locals
     // are declared in the body's own scope and their initialisers run before its
     // first statement, in dependency order.
-    let body_scope = checker.next_scope;
+    // The constants' locals go in the body's outer scope, which is already open,
+    // so one constant's initialiser can read another's place.
+    let body_scope = 0;
     let mut named = Vec::new();
     collect_path_names(ast, &mut named);
     named.sort();
     named.dedup();
     for name in named {
-        checker.preset_const(&name, body_scope, item_span);
+        match name.split_once("::") {
+            Some(_) => {
+                let segments: Vec<String> = name.split("::").map(str::to_owned).collect();
+                checker.preset_qualified_const(&segments, body_scope, item_span);
+            }
+            None => checker.preset_const(&name, body_scope, item_span),
+        }
     }
     let block = match checker.check_block(ast, Some(sig.ret), item_span) {
         Ok(block) => block,
@@ -1218,6 +1223,55 @@ enum Lookup {
 }
 
 impl<'a> Checker<'a> {
+    /// A checker for one item's code, with no locals yet: a function's body
+    /// declares its parameters next, a constant's initialiser declares none.
+    fn new(
+        store: &'a mut Store,
+        res: &'a mut Resolution,
+        diags: &'a mut Diags,
+        module: ModuleId,
+        owner: DefId,
+        owner_name: String,
+        ret: Ty,
+        subst: Vec<Ty>,
+        self_ty: Option<Ty>,
+    ) -> Self {
+        Checker {
+            store,
+            res,
+            diags,
+            module,
+            owner_name,
+            ret,
+            subst,
+            self_ty,
+            owner,
+            param_owner: owner,
+            written_params: Vec::new(),
+            generic: Vec::new(),
+            vars: Vec::new(),
+            locals: Vec::new(),
+            // The item's own scope, open for the whole of it.
+            scopes: vec![0],
+            next_scope: 1,
+            loops: Vec::new(),
+            frozen: Vec::new(),
+            frozen_roots: Vec::new(),
+            closure: None,
+            inner_closures: Vec::new(),
+            suppressed: false,
+            no_move: false,
+            created_closures: Vec::new(),
+            expanding_consts: Vec::new(),
+            const_locals: Vec::new(),
+            preset: Vec::new(),
+            const_cycle: false,
+            failed_consts: Vec::new(),
+            in_const: false,
+            qualified_consts: Vec::new(),
+        }
+    }
+
     /// The item a bare value name names in this body's module.
     fn lookup_value(&self, name: &str) -> Option<DefId> {
         self.res.lookup_value(self.store, self.module, name)
@@ -1571,7 +1625,14 @@ impl<'a> Checker<'a> {
             .iter()
             .enumerate()
             .rev()
-            .find(|(_, local)| local.name == name && self.scopes.contains(&local.scope))
+            .find(|(index, local)| {
+                local.name == name
+                    && self.scopes.contains(&local.scope)
+                    // A constant's initialiser runs at compile time: the body's
+                    // own bindings are not in its scope, but the constants
+                    // materialised for the body are.
+                    && (!self.in_const || self.const_locals.iter().any(|(_, constant)| *constant as usize == *index))
+            })
             .map(|(index, _)| index as LocalId)
     }
 
@@ -1774,6 +1835,9 @@ impl<'a> Checker<'a> {
             ExprKind::Path { segments, .. } if segments.len() == 1 => {
                 self.lookup_local(&segments[0]).is_some() || self.captured_name(&segments[0])
             }
+            // `tables::TABLE` names a constant materialised into this body, which
+            // is a local of it.
+            ExprKind::Path { segments, .. } => self.qualified_consts.iter().any(|(seen, _)| seen == segments),
             ExprKind::Field { base, .. } => self.is_place(base),
             _ => false,
         }
@@ -1782,6 +1846,9 @@ impl<'a> Checker<'a> {
     /// Whether the enclosing body declares this name, which is what makes it a
     /// capture inside a closure.
     fn captured_name(&self, name: &str) -> bool {
+        if self.in_const {
+            return false;
+        }
         self.closure
             .as_ref()
             .is_some_and(|closure| closure.outer.iter().any(|local| local.name == name))
@@ -4399,6 +4466,8 @@ impl<'a> Checker<'a> {
             preset: Vec::new(),
             const_cycle: false,
             failed_consts: Vec::new(),
+            in_const: false,
+            qualified_consts: Vec::new(),
             closure: Some(ClosureBody {
                 id,
                 env,
@@ -4693,11 +4762,24 @@ impl<'a> Checker<'a> {
             return Err(());
         }
         let Some(Ty::Option { elem }) = expected.map(|ty| self.representative(ty)) else {
-            self.diags.error(
-                Code::TYPE_ANNOTATION_NEEDED,
-                span,
-                "type annotations needed: `Some(…)` takes its payload's type from the place it is used",
-            );
+            match expected.map(|ty| self.representative(ty)) {
+                // An expectation that is not an option is a mismatch, which is
+                // rustc's E0308 rather than a missing annotation.
+                Some(found) => {
+                    self.diags.error(
+                        Code::TYPE_MISMATCH,
+                        span,
+                        format!("mismatched types: expected `{}`, found `Option<_>`", self.shown(found)),
+                    );
+                }
+                None => {
+                    self.diags.error(
+                        Code::TYPE_ANNOTATION_NEEDED,
+                        span,
+                        "type annotations needed: `Some(…)` takes its payload's type from the place it is used",
+                    );
+                }
+            }
             return Err(());
         };
         let value = self.check_expr(&args[0], Some(elem.ty()))?;
@@ -4725,9 +4807,21 @@ impl<'a> Checker<'a> {
         if self.lookup_local(name).is_some() {
             return;
         }
-        let Some(item) = self.lookup_value(name).and_then(|def| self.res.value_item(def)) else { return };
-        let (def, module, ty, value, item_span) = (item.def, item.module, item.ty, item.value.clone(), item.span);
+        let Some(def) = self.lookup_value(name) else { return };
+        self.materialize_const(def, name, scope);
+    }
+
+    /// Materialise one constant by the def the name resolved to. `name` is what
+    /// the diagnostic calls it, and what the local is called.
+    fn materialize_const(&mut self, def: DefId, name: &str, scope: usize) {
+        let Some(item) = self.res.value_item(def) else { return };
+        let (module, ty, value, item_span) = (item.module, item.ty, item.value.clone(), item.span);
         if self.const_locals.iter().any(|(seen, _)| *seen == def) {
+            return;
+        }
+        // Already refused, at the item pass or earlier in this body: the error is
+        // reported once.
+        if self.failed_consts.contains(&def) {
             return;
         }
         if self.expanding_consts.contains(&def) {
@@ -4749,10 +4843,12 @@ impl<'a> Checker<'a> {
         inner.dedup();
         let outer_module = std::mem::replace(&mut self.module, module);
         for dependency in &inner {
-            self.preset_const(dependency, scope, span);
+            self.preset_const(dependency, scope, item_span);
         }
         let outer_self = self.self_ty.take();
+        let outer_in_const = std::mem::replace(&mut self.in_const, true);
         let checked = self.check_expr(&value, Some(ty));
+        self.in_const = outer_in_const;
         self.self_ty = outer_self;
         self.module = outer_module;
         self.expanding_consts.pop();
@@ -4786,6 +4882,27 @@ impl<'a> Checker<'a> {
         self.preset.push(TStmt::Let { local, init: checked });
     }
 
+    /// Materialise a constant the body names by a qualified path
+    /// (`tables::TABLE`), so the path is a place as well as a value.
+    fn preset_qualified_const(&mut self, segments: &[String], scope: usize, span: Span) {
+        if self.qualified_consts.iter().any(|(seen, _)| seen == segments) {
+            return;
+        }
+        let Ok(def) = self.res.item_path(self.store, self.module, segments, false, Namespace::Value, span) else {
+            return;
+        };
+        if self.res.value_item(def).is_none() {
+            return;
+        }
+        // The local is named by the path's own last segment: nothing in the source
+        // can collide with it, since a bare name resolves to a local of the body.
+        let name = segments.join("::");
+        self.materialize_const(def, &name, scope);
+        if let Some((_, local)) = self.const_locals.iter().find(|(seen, _)| *seen == def) {
+            self.qualified_consts.push((segments.to_vec(), *local));
+        }
+    }
+
     /// One module-level constant's value, at a read site. The initialiser is
     /// checked in the constant's own module, at the type it declared, so a value
     /// the initialiser builds — a generic tuple struct included — is checked here
@@ -4806,7 +4923,9 @@ impl<'a> Checker<'a> {
         self.expanding_consts.push(def);
         let outer_module = std::mem::replace(&mut self.module, module);
         let outer_self = self.self_ty.take();
+        let outer_in_const = std::mem::replace(&mut self.in_const, true);
         let checked = self.check_expr(value, Some(ty));
+        self.in_const = outer_in_const;
         self.module = outer_module;
         self.self_ty = outer_self;
         self.expanding_consts.pop();
@@ -4816,6 +4935,12 @@ impl<'a> Checker<'a> {
     }
 
     fn check_place(&mut self, expr: &ExprTree) -> Result<(TPlace, Ty), ()> {
+        if let ExprKind::Path { segments, .. } = &expr.kind {
+            if let Some((_, local)) = self.qualified_consts.iter().find(|(seen, _)| seen == segments) {
+                let ty = self.locals[*local as usize].ty;
+                return Ok((TPlace { local: *local, projections: Vec::new() }, ty));
+            }
+        }
         match &expr.kind {
             ExprKind::Path { segments, .. } if segments.len() == 1 => {
                 let local = self.local_of(&segments[0], expr.span)?;
@@ -5897,6 +6022,17 @@ impl<'a> Checker<'a> {
                     return self.check_none(expected, span);
                 }
                 if segments.len() > 1 {
+                    // `tables::TABLE`: another module's constant, materialised for
+                    // this body like a bare one.
+                    if let Some(local) =
+                        self.qualified_consts.iter().find(|(seen, _)| seen == segments).map(|(_, local)| *local)
+                    {
+                        return Ok(TExpr {
+                            ty: self.locals[local as usize].ty,
+                            span,
+                            kind: TExprKind::Local(local),
+                        });
+                    }
                     // `u64::MAX` / `i8::MIN`: a primitive's own bounds, which no
                     // item declares and every crate writes.
                     if let (2, Some(int), "MAX" | "MIN") =
@@ -7690,6 +7826,9 @@ fn not_constant(expr: &TExpr) -> Option<&'static str> {
         TExprKind::Binary(_, left, right) => not_constant(left).or_else(|| not_constant(right)),
         TExprKind::Array(elements) => elements.iter().find_map(not_constant),
         TExprKind::Repeat { value, .. } => not_constant(value),
+        // An index into a constant's array is a constant expression, and the
+        // bound is checked when the value is built.
+        TExprKind::Index { index, .. } => not_constant(index),
         TExprKind::Struct { fields, .. } => fields.iter().find_map(not_constant),
         TExprKind::Call { .. } => Some("a call"),
         TExprKind::CallValue { .. } => Some("a call"),
@@ -7743,6 +7882,9 @@ impl Names for ExprTree {
     fn collect(&self, out: &mut Vec<String>) {
         match &self.kind {
             ExprKind::Path { segments, .. } if segments.len() == 1 => out.push(segments[0].clone()),
+            // A qualified path may name another module's constant; the join keeps
+            // it apart from the bare names.
+            ExprKind::Path { segments, .. } => out.push(segments.join("::")),
             ExprKind::Path { .. }
             | ExprKind::Int { .. }
             | ExprKind::Float { .. }

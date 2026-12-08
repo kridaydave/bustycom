@@ -27,6 +27,13 @@ fn main() {
     println!("{}", CELL.0[1]);
     if BRACE == '{' {
         println!("{}", 9);
+    } else {
+        println!("{}", 0);
+    }
+    if BRACE == '}' {
+        println!("{}", 0);
+    } else {
+        println!("{}", 8);
     }
     let mut total = 0;
     for i in 0..4 {

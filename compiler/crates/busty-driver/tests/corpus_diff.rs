@@ -99,7 +99,7 @@ fn every_corpus_program_prints_what_rustc_prints() {
     // An exact count, so a program cannot vanish unseen: the corpus grows with
     // the language, and growing it means editing this number as well, which is
     // the moment to notice one that went missing.
-    assert_eq!(names.len(), 36, "the corpus is thirty-six programs: {names:?}");
+    assert_eq!(names.len(), 37, "the corpus is thirty-seven programs: {names:?}");
 
     let work = scratch("diff");
     let busty_target = work.join("busty");

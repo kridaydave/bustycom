@@ -3796,7 +3796,7 @@ mod tests {
             f.ret,
             TySrc::App {
                 name: "Wrap".to_owned(),
-                args: vec![TySrc::Ref { mutable: false, of: Box::new(TySrc::Named("str".to_owned())) }],
+                args: vec![TySrc::Ref { mutable: false, of: Box::new(TySrc::Str) }],
             }
         );
     }

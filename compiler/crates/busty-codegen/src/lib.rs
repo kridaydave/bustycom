@@ -1252,7 +1252,12 @@ impl LlvmBackend {
                     Rvalue::OptionUnwrapOr { option, default } => {
                         let (value, ty) = value_of(item, option, &mut temps, &mut ir)?;
                         let (fallback, _) = value_of(item, default, &mut temps, &mut ir)?;
-                        let payload_ty = item.llvm(ty).clone();
+                        // The payload's type is the element, not the option: the
+                        // slot is `{ i1, T }`'s second field.
+                        let Ty::Option { elem } = ty else {
+                            return Err(format!("`unwrap_or` on a `{}`", ty.name()));
+                        };
+                        let payload_ty = item.llvm(elem.ty());
                         // The payload slot of an `{ i1, T }` is field 1.
                         let tag = temps.next();
                         ir.push_str(&format!("  %{tag} = extractvalue {} {value}, 0\n", item.llvm(ty)));
