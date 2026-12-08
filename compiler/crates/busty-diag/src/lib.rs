@@ -282,6 +282,14 @@ impl Code {
     /// A trait bound a call site does not satisfy. rustc's code, and the one a
     /// bound is checked under at the instantiation that needs it.
     pub const TRAIT_NOT_IMPLEMENTED: Code = Code("E0277");
+    /// A trait that cannot become a trait object: rustc's E0038, "the trait
+    /// `X` cannot be made into an object". This build's table holds methods and
+    /// nothing else, so every rule it enforces is rustc's own or narrower.
+    pub const OBJECT_UNSAFE: Code = Code("E0038");
+    /// A move of a value whose size is not known: calling a by-value method
+    /// through a trait object, where rustc's E0161 is "cannot move a value of
+    /// type `dyn X`: the size ... cannot be statically determined".
+    pub const DYNAMIC_SIZE_MOVE: Code = Code("E0161");
     /// An assignment to a place that is not mutable: a field of a frozen binding,
     /// or a write through a shared reference.
     pub const ASSIGN_TO_FROZEN: Code = Code("E0594");

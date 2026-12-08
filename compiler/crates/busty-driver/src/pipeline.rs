@@ -236,6 +236,18 @@ pub mod core {
         }
 
     }
+
+    // `core::error::Error`: the trait an error type is, and the one a program
+    // names when it returns `Box<dyn Error>`. Its `description` is rustc's own
+    // pre-1.42 method — the superseded spelling of `source` — kept because it is
+    // the trait's one method that is not a supertrait's, which is what lets a
+    // `dyn Error` demonstrate dispatch through both its own vtable slots and a
+    // flattened supertrait's.
+    pub mod error {
+        pub trait Error: Debug + Display {
+            fn description(&self) -> &str;
+        }
+    }
 }
 
 "#;
@@ -1357,6 +1369,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
             closures: &s.store.closures,
             pointees: &s.store.pointees,
             fn_ptrs: &s.store.fn_ptrs,
+            vtables: &s.store.vtables,
             prefix: &prefix,
             intrinsics: &intrinsics,
             builtin: &builtin,
@@ -1394,6 +1407,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
                 closures: &s.store.closures,
                 pointees: &s.store.pointees,
                 fn_ptrs: &s.store.fn_ptrs,
+                vtables: &s.store.vtables,
                 prefix: &prefix,
                 intrinsics: &intrinsics,
                 builtin: &builtin,

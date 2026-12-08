@@ -644,6 +644,10 @@ pub struct TraitTree {
     pub generics: GenericsTree,
     pub methods: Vec<TraitMethodTree>,
     pub consts: Vec<ConstTree>,
+    /// The supertraits the declaration lists after `:` (`trait Error: Display`).
+    /// A trait object's vtable carries a supertrait's methods beside its own, so
+    /// the list is what says which ones and in what order.
+    pub bounds: Vec<BoundTree>,
     /// Associated types and macro items, counted and refused by name rather than
     /// dropped: a dropped one makes a use of it an unresolved name.
     pub other_items: usize,
@@ -737,6 +741,10 @@ pub enum TySrc {
     /// `fn(i64, bool) -> i64`: a function pointer's type. The signature is what a
     /// call through one is checked against.
     Fn { params: Vec<TySrc>, ret: Box<TySrc> },
+    /// `dyn Trait`: a trait object. Unsized on its own, so it only appears as the
+    /// pointee of a `&`, a `&mut` or a `Box`. `path` is the trait's name as
+    /// written, which resolution walks like any other path.
+    Dyn(Vec<String>),
     Unsupported(String),
 }
 
@@ -767,6 +775,7 @@ impl TySrc {
             TySrc::Slice { mutable: true, of } => format!("the type `&mut [{}]`", of.describe()),
             TySrc::Ptr { mutable: false, of } => format!("the type `*const {}`", of.describe()),
             TySrc::Ptr { mutable: true, of } => format!("the type `*mut {}`", of.describe()),
+            TySrc::Dyn(path) => format!("the type `dyn {}`", path.join("::")),
             TySrc::Unsupported(text) => text.clone(),
         }
     }
@@ -2221,6 +2230,16 @@ fn trait_tree<S: SpanSource>(
         name: item.ident.to_string(),
         name_span: lines.span_of(item.ident.span(), file),
         generics: generics_tree(&item.generics, lines, file),
+        bounds: item
+            .supertraits
+            .iter()
+            .map(|bound| match bound {
+                syn::TypeParamBound::Trait(bound) => BoundTree::Trait(
+                    bound.path.segments.iter().map(|segment| segment.ident.to_string()).collect::<Vec<_>>().join("::"),
+                ),
+                other => BoundTree::Unsupported(quote::quote!(#other).to_string()),
+            })
+            .collect(),
         methods,
         consts,
         other_items,
@@ -2385,6 +2404,21 @@ fn ty_src(ty: &syn::Type) -> TySrc {
             };
             TySrc::Fn { params, ret }
         }
+        // `dyn Trait`: one trait and nothing else. An object naming two bounds
+        // (`dyn Trait + Send`) is a promise about thread safety this build has no
+        // trait to check, so it is carried whole and refused by name rather than
+        // accepted as a table for the first bound.
+        syn::Type::TraitObject(object) => match object.bounds.first() {
+            Some(syn::TypeParamBound::Trait(bound))
+                if object.bounds.len() == 1
+                    && matches!(bound.modifier, syn::TraitBoundModifier::None)
+                    && bound.lifetimes.is_none()
+                    && bound.path.segments.iter().all(|segment| matches!(segment.arguments, syn::PathArguments::None)) =>
+            {
+                TySrc::Dyn(path_segments(&bound.path))
+            }
+            _ => TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
+        },
         _ => TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
     }
 }

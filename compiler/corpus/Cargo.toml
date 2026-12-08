@@ -163,3 +163,15 @@ path = "src/bin/mem_ops.rs"
 [[bin]]
 name = "cfg_macro"
 path = "src/bin/cfg_macro.rs"
+
+[[bin]]
+name = "p38_dyn"
+path = "src/bin/p38_dyn.rs"
+
+[[bin]]
+name = "p39_dyn_error"
+path = "src/bin/p39_dyn_error.rs"
+
+[[bin]]
+name = "p40_dyn_temp"
+path = "src/bin/p40_dyn_temp.rs"

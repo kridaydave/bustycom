@@ -38,6 +38,11 @@ pub mod std {
     // through `std::fmt` exactly as it reaches rustc's.
     pub use crate::core::fmt;
 
+    // The error trait, reachable where rustc puts it.
+    pub mod error {
+        pub use crate::core::error::Error;
+    }
+
     pub mod mem {
         /// `drop` releases the value the way a scope's end would: this build emits
         /// that glue where the call is, so the moved argument is not released twice.

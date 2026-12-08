@@ -72,9 +72,11 @@ comparison. Neither is a discovery.
 | `sync_mutex` | `Mutex<T>`: `lock` handing out a guard, the guard read and written through, and one guard at a time across blocks |
 | `sync_oncelock` | `OnceLock<T>`: `get` before the write, `set` writing once and refusing the second write, and `get_or_init` leaving an already-written cell alone |
 | `p38_build_script` | the surface a published crate's build script is written in: `Command::new(..).arg(..).output()` over a real child, `Output::{status, stdout, stderr}`, `ExitStatus::{code, success}`, `str::from_utf8` on the child's bytes, `str::split(char)` with `next()`, `str::parse` at the width the expectation names, `?` on an `Option`, `Option<&str>` compared with `Some(..)`, and a `Command` built a statement at a time |
->>>>>>> 3c31d556c (Answer the review round: one layout table, a drop that drops, and no invented instantiations)
 | `mem_ops` | `core::mem`: `size_of` on a scalar, a `char`, a struct, an array, a `Vec`, a `String`, an enum with a payload and an `Option`; `align_of` on a scalar and an array; `size_of_val` on a borrow; `swap` on two scalars and on two structs; `replace` on a scalar and a struct; `take` on a scalar; `forget` on a `Box`; `drop` on a value with its own `Drop` impl; and `MaybeUninit` through `uninit`, `write` and `assume_init`. Every number is compared with rustc's, so the program is a claim that this build's layout and rustc's agree on these shapes |
 | `cfg_macro` | `cfg!(…)` folded at compile time: the target's pointer width and OS, `unix` and `windows`, `all`/`any`/`not`, a key written without a value, the same predicate deciding an item's `#[cfg]` and an `if` at run time, and `debug_assertions` |
+| `p38_dyn` | trait objects: `&dyn Trait` and `&mut dyn Trait` parameters, `Box<dyn Trait>` owning its value, two concrete types behind one object, a supertrait's method dispatched through the same table, a write through `&mut dyn` reaching the local behind it, and a `Drop` impl on one concrete type running from the table's slot 0 — the drop site names no type at all |
+| `p39_dyn_error` | `Box<dyn Error>` as a return type: `Result<i64, Box<dyn Error>>` built by a function and read by a caller that cannot name the error, `Error`'s two supertraits flattened into one table so `description()`, `{}` and `{:?}` all dispatch through it, and an object in a struct field released by the struct's glue |
+| `p40_dyn_temp` | an object a call builds and a dispatch consumes with no binding (`make(2).show()`): the table's slot 0 releases it right after the call, so its destructor prints before the value the dispatch answered; a receiver that is a binding is borrowed twice and released once at the scope's end, and a `&dyn` argument releases nothing |
 
 ## What the two compilers do *not* agree on, and why the corpus avoids it
 
@@ -347,9 +349,12 @@ because they are runtime behaviour this layer deliberately does not implement:
   field reads and writes through the box, a value moved out of it, and a method
   borrowed through it are all lowered — including a field read off a `Box` that is
   not a local place (`Box::new(P { x: 5 }).x`). Drop glue runs for a body's locals and
-  parameters, for a value in statement position (`Box::new(x);`), and for the
-  value an assignment overwrites; fields of a struct and the live variant of an
-  enum are released after the type's own `Drop::drop`, exactly in rustc's order.
+  parameters, for a value in statement position (`Box::new(x);`), for a temporary
+  that a `dyn` dispatch or a format argument owns (below), and for the value an
+  assignment overwrites; fields of a struct and the live variant of an enum are
+  released after the type's own `Drop::drop`, exactly in rustc's order. A panic
+  is not an exception to that: the frames above it release what they own on the way
+  out, a `Box<dyn Trait>` among them through slot 0 of its own table.
   What is narrower than rustc, and why the corpus keeps to these shapes:
   - **Moves are tracked by a drop flag per binding.** Every binding whose type has
     glue carries a runtime `bool` — true while it holds a value, cleared where the
@@ -370,7 +375,9 @@ because they are runtime behaviour this layer deliberately does not implement:
     receiver of a method call is released by the call: a receiver that was not a
     place (`N { .. }.get()`, `Box::new(N { .. }).get()`) is dropped where the call
     happens — once, and including the allocation behind a `Box` receiver — which is
-    earlier in the statement than rustc's. Neither this nor the base position above
+    earlier in the statement than rustc's. The same site releases an object a call
+    built and a `format` argument consumed (`println!("{}", make())`), so its
+    destructor runs before the line is written rather than after it. Neither this nor the base position above
     is pinned by a corpus case: a case has to match rustc's bytes, and a divergent
     order cannot. The divergence is this paragraph, and the shape is checked by
     hand against rustc.
@@ -584,7 +591,10 @@ because they are runtime behaviour this layer deliberately does not implement:
   it, and a second use is rustc's `E0382` (`refusals/use_after_move.rs`): including
   a borrowed method receiver (`p.get()` after `p` moved), a write into a moved
   value, and a value moved again on the next turn of a loop, which rustc reports as
-  a move "in a previous iteration". A reassignment puts a value back, a move in a
+  a move "in a previous iteration". A `Box<dyn Trait>` is the same rule — it owns
+  its allocation, so moving it consumes the binding and a later borrow of it,
+  `b.show()` after `let c = b;`, is `E0382` too
+  (`refusals/dyn_use_after_move.rs`). A reassignment puts a value back, a move in a
   branch that cannot complete does not reach the join, a move in both arms of
   one `if` is not a second use, a `break` carries its moves out of the loop it
   exits (`loop { let x = a; break; } println!("{}", a.n);` is `E0382`), and a
@@ -1077,6 +1087,82 @@ because they are runtime behaviour this layer deliberately does not implement:
   is refused by name (`BUSTY002`) with the spelling that works — the type on the
   binding — because the argument list sits on a *type* in the middle of the path,
   and this build settles type arguments for the function at its end.
+- **Trait objects are a fat pointer this backend defines, not rustc's.** A `dyn`
+  value is two words — the value's address and its table's — which is the same
+  shape rustc gives one, but the *table* is this compiler's own and is not rustc's
+  ABI, so the two compilers' objects are not interchangeable and nothing outside
+  this backend reads one. Its layout, in vtable order:
+
+  | slot | holds |
+  | --- | --- |
+  | 0 | the concrete type's drop glue, then `free` of the allocation — one function per (concrete type, trait) pair |
+  | 1..=n | one entry per flattened method: the trait's own in declaration order, then each supertrait's depth first, in the order the declaration wrote the bounds |
+
+  Slot 0 is what makes a `Box<dyn Trait>` droppable where the concrete type is not
+  known: the value carries its table, so the drop site loads slot 0 and calls it.
+  An object a call returns and a dispatch consumes with no binding in between
+  (`make(2).show()`, `println!("{}", make(2))`) is released through that slot right
+  after the call; a `&dyn` or `&mut dyn` receiver is a borrow and is never
+  released.
+  A table is a private constant in the module that builds the object, and the
+  dropper it names is `internal` to that module, so two modules building the same
+  object each emit a copy and the linker sees no conflict. `Ty::Dyn` carries
+  `(trait, mutable, owned)`: `&dyn`, `&mut dyn` and `Box<dyn>` are one shape that
+  differs in who releases it, exactly as `&T` and `Box<T>` do.
+
+  What is narrower than rustc, and why:
+  - **A `dyn` object is one trait.** `dyn Trait + Send` is refused by name
+    (`refusals/dyn_two_bounds.rs`): this build has no `Send` or `Sync` trait, and
+    accepting the bound as a no-op would claim a thread-safety property nothing
+    here checks. rustc accepts the shape.
+  - **Only a struct or an enum this crate declares has a table.** The coercion
+    refuses any other concrete type by name — "a `&i64` as a trait object (only a
+    struct or an enum this crate declares has a vtable here)" — because
+    `emit_drop` and the table's entries are keyed by an ADT def. A program rarely
+    reaches that message for a primitive, and the refusal it meets instead is
+    earlier: the `impl` that would have to exist stops at the method's `&self`
+    receiver, which this build has only for a struct or an enum
+    (`impl Show for i64 { fn show(&self) -> i64 { *self } }` is refused as "a
+    `&self`/`&mut self` receiver on `i64`"). rustc accepts the shape.
+  - **`Box<dyn Trait>` of a generic parameter is writable, and `Box<T>` of one is
+    not.** `fn f<T: Show>(x: T) -> Box<dyn Show> { Box::new(x) }` compiles, runs and
+    dispatches per instantiation: the object's pair is built at each instantiation
+    of `f`, and no pointee row has to be substituted. Plain `Box<T>` is the shape
+    that is refused (`BUSTY002`, above), because monomorphisation would have to
+    substitute inside a pointee row. rustc also requires `T: 'static` for the
+    `dyn` return (E0310, the object's implicit lifetime bound); this build has no
+    lifetimes and refuses a `'static` bound by name, so the same function is
+    written without it here.
+  - **A by-value `self` receiver in an object is legal here and not callable.**
+    rustc admits the object and refuses the call with E0161; so does this build,
+    at the same code (`refusals/dyn_self_by_value_call.rs`). The trait's other
+    methods dispatch normally — the entry the call would have used stays in the
+    table, naming an impl whose ABI this build cannot reach.
+  - **Object safety is enforced with rustc's rules and reported under E0038**:
+    an associated function in the trait
+    (`refusals/dyn_not_object_safe.rs`), a method naming `Self` anywhere outside
+    its receiver — in the return type (`refusals/dyn_self_return.rs`) or in a
+    parameter, `fn same(&self, other: &Self)`
+    (`refusals/dyn_self_param.rs`) — an associated constant. It is checked where an
+    object is *built*, not only where its type is written: a `trait`'s rows are
+    registered after the signatures that name it, so a signature alone can be read
+    while the trait is still empty, and the check that matters is the coercion's.
+    `&dyn` and `Box<dyn>` go through that one check, so a trait that names `Self`
+    in a parameter is refused at either spelling.
+  - **A value that is not an object at all is rustc's E0308.** Only a `&T`, a
+    `&mut T` or a `Box<T>` of a type with an `impl` in scope unsizes to an object;
+    any other value in a `dyn` position — `let bad: &dyn Shape = 5;` — is a type
+    error, reported as `mismatched types` (`refusals/dyn_wrong_type.rs`) rather
+    than handed to the backend, which has no table to build for it.
+  - **A trait object is not an array element, a slice element, a `Vec` element or
+    an `Option` payload**: `ElemTy` has no `dyn`, so each is refused by name. rustc
+    accepts `Vec<Box<dyn Trait>>`, which would need the element to own a release.
+  - **A `dyn` type cannot cross a crate boundary in metadata.** `ty_to_meta` has
+    no spelling for one, so a library's public function taking or returning a
+    trait object is left out of its metadata image with a warning rather than
+    published as a type the dependent would guess at.
+  - **Only `&dyn Trait` and `Box<dyn Trait>` are nameable.** `dyn Trait` by value
+    has no size and is refused with rustc's E0277 (`refusals/dyn_by_value.rs`).
 
 ## Adding a case
 

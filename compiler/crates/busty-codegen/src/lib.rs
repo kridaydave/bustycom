@@ -71,8 +71,14 @@ pub struct CodegenItem<'a> {
     pub closures: &'a [busty_store::ClosureRow],
     /// The pointee of every captured address, by [`busty_store::Ty::Ptr`]'s index.
     pub pointees: &'a [Ty],
-    /// Every `fn(..) -> ..` signature, by [`busty_store::Ty::FnPtr`]'s index.
+    /// Every `fn(..) -> ..` signature, by [`busty_store::Ty::FnPtr`]'s index. A
+    /// dispatch through a vtable names its own signature this way too: the table
+    /// holds addresses, and the type each one is called at is not written in it.
     pub fn_ptrs: &'a [busty_store::FnSig],
+    /// Every vtable the crate's bodies build, by the row a `MakeDyn` names. Only
+    /// the rows this module's body builds are emitted here; a module that drops an
+    /// object loads slot 0 out of the value's own second word.
+    pub vtables: &'a [busty_store::VTableRow],
     /// The prefix every symbol of this crate carries, which is what an address
     /// taken here is spelled with.
     pub prefix: &'a str,
@@ -163,6 +169,9 @@ impl<'a> CodegenItem<'a> {
             // A closure value is its shim's address beside its environment's: two
             // words, whether or not there is an environment to point at.
             Ty::Closure(_) => "{ ptr, ptr }".to_owned(),
+            // A trait object is the value's address beside its vtable's — the same
+            // pair a slice is, with a table where the length would sit.
+            Ty::Dyn { .. } => "{ ptr, ptr }".to_owned(),
             Ty::Adt(def) => match self.layout(def) {
                 Some(layout) if layout.is_zst() => "void".to_owned(),
                 _ => format!("%adt{def}"),
@@ -188,6 +197,20 @@ impl<'a> CodegenItem<'a> {
         self.collect_adts(self.mir.ret, &mut order);
         for ty in &self.mir.locals {
             self.collect_adts(*ty, &mut order);
+        }
+        // A vtable's entries are declared in this module, and each declaration
+        // names its own parameter and return types: a table for a type whose
+        // method returns a `fmt::Result` names that enum here and nowhere else.
+        for row in used_vtables(self) {
+            let Some(table) = self.vtables.get(row as usize) else { continue };
+            self.collect_adts(Ty::Adt(table.concrete), &mut order);
+            for method in &table.methods {
+                let Some(sig) = self.sigs.iter().find(|(id, _)| id == method).map(|(_, sig)| sig) else { continue };
+                for ty in &sig.params {
+                    self.collect_adts(*ty, &mut order);
+                }
+                self.collect_adts(sig.ret, &mut order);
+            }
         }
         // A callee's declaration names its own parameter and return types, and a
         // generic instantiation is a type this module may only meet there: a
@@ -339,6 +362,24 @@ pub fn item_symbol(prefix: &str, def: DefId) -> String {
 /// crosses to another type with a call.
 pub fn glue_symbol(prefix: &str, def: DefId) -> String {
     format!("{prefix}.glue_{def}")
+}
+
+/// Where one vtable's constant sits in a module, by its row. Private, like the
+/// glue beside it: two modules that build the same object each emit their own copy
+/// of the same table, and neither is visible to the linker's one-definition rule.
+pub fn vtable_symbol(prefix: &str, row: u32) -> String {
+    format!("{prefix}.vtable_{row}")
+}
+
+/// How far into a table the first method sits: slot 0 is the dropper, so a method
+/// the resolver numbers from zero is one higher in the table. It is written once
+/// here because the table's layout, the dispatch and the drop path all read it.
+pub const VTABLE_METHOD_OFFSET: u64 = 1;
+
+/// The dropper a vtable's slot 0 names: it runs the concrete type's glue and then
+/// releases the allocation the object owns.
+pub fn vtable_drop_symbol(prefix: &str, row: u32) -> String {
+    format!("{prefix}.vtdrop_{row}")
 }
 
 /// The linker symbol for a def, preferring the dependency's own spelling for a
@@ -672,6 +713,9 @@ impl LlvmBackend {
         // entry points are declared together: a module that calls one of them
         // names the family. The sync prelude's primitives reach the same family, so
         // an allocation there sets the same flag.
+        // The tables this body builds, read once: the declaration loop below needs
+        // them and so does the glue list and the allocator's declarations.
+        let vtables = used_vtables(item);
         let mut needs_allocator = false;
         // `unwrap` on an `Err`/`None` is the prelude's `__busty_panic`, which ends
         // the process through the walker rather than through `exit`.
@@ -764,8 +808,29 @@ impl LlvmBackend {
                     Callee::Func(_) => {}
                     // A call through a pointer needs no declaration: the pointer is
                     // a value, and the signature is written at the call.
-                    Callee::Ptr(_) | Callee::Closure(_) => {}
+                    Callee::Ptr(_) | Callee::Closure(_) | Callee::Vtable { .. } => {}
                 }
+            }
+        }
+        // A table holds the address of every method it lists, so each needs a
+        // declaration carrying its real signature.
+        for row in &vtables {
+            let Some(table) = item.vtables.get(*row as usize) else { continue };
+            for method in &table.methods {
+                if *method == item.def || declared.contains(method) {
+                    continue;
+                }
+                let Some(sig) = item.sigs.iter().find(|(id, _)| id == method).map(|(_, sig)| sig) else {
+                    return Err(format!("a vtable entry naming def {method}, which has no registered signature"));
+                };
+                declared.push(*method);
+                let params: Vec<String> = sig.params.iter().map(|ty| format!("{} noundef", item.llvm(*ty))).collect();
+                declares.push_str(&format!(
+                    "declare {} @{}({})\n",
+                    item.llvm(sig.ret),
+                    symbol_of_with(item.prefix, item.externs, *method),
+                    params.join(", ")
+                ));
             }
         }
         // Every function this module takes an address of: a function item used as a
@@ -793,7 +858,11 @@ impl LlvmBackend {
                     | Statement::FreeBox(_) => continue,
                 };
                 let operands: Vec<&Operand> = match rvalue {
-                    Rvalue::Use(operand) | Rvalue::ClosureFnPtr(operand) | Rvalue::Unary(_, operand) | Rvalue::Heap(operand) => vec![operand],
+                    Rvalue::Use(operand)
+                    | Rvalue::ClosureFnPtr(operand)
+                    | Rvalue::Unary(_, operand)
+                    | Rvalue::Heap(operand)
+                    | Rvalue::MakeDyn { value: operand, .. } => vec![operand],
                     Rvalue::Binary(_, left, right) => vec![left, right],
                     // An address can also be a call's argument, which is how a
                     // function item is passed to a `fn(..)` parameter.
@@ -801,7 +870,11 @@ impl LlvmBackend {
                         let mut all: Vec<&Operand> = args.iter().collect();
                         match callee {
                             Callee::Ptr(operand) | Callee::Closure(operand) => all.push(operand),
-                            Callee::Println(_) | Callee::Panic(_) | Callee::Func(_) | Callee::Intrinsic(_) => {}
+                            Callee::Println(_)
+                            | Callee::Panic(_)
+                            | Callee::Func(_)
+                            | Callee::Intrinsic(_)
+                            | Callee::Vtable { .. } => {}
                         }
                         all
                     }
@@ -993,6 +1066,15 @@ impl LlvmBackend {
                     defs.push(def);
                 }
             }
+            // A vtable's dropper runs the concrete type's glue, so the type a table
+            // in this module is built for needs its glue here whether or not the
+            // body names it: an object built and passed away is dropped elsewhere.
+            for row in &vtables {
+                let Some(table) = item.vtables.get(*row as usize) else { continue };
+                if !defs.contains(&table.concrete) && needs_glue(item, Ty::Adt(table.concrete)) {
+                    defs.push(table.concrete);
+                }
+            }
             defs
         };
         // Allocation is libc's: a box is one `malloc`, and a drop is one `free`.
@@ -1000,7 +1082,9 @@ impl LlvmBackend {
         // a borrow-only accessor over a box-owning struct still emits that type's
         // glue — so the declaration follows the glue as well as the body.
         let glue_frees = glue_defs.iter().any(|def| adt_frees(item, *def, &mut Vec::new()));
-        let needs_heap = glue_frees || item.mir.blocks.iter().any(|block| {
+        // A table's dropper ends in `free`, so a module that builds one needs the
+        // allocator's declarations even when its own body never allocates.
+        let needs_heap = glue_frees || !vtables.is_empty() || item.mir.blocks.iter().any(|block| {
             block.statements.iter().any(|statement| match statement {
                 Statement::Drop(place) => {
                     let ty = item.mir.locals.get(place.local.0 as usize).copied();
@@ -1102,6 +1186,70 @@ impl LlvmBackend {
             ir.push_str(&body);
             ir.push_str("  ret void\n}\n\n");
         }
+        // One table per trait object this body builds. Slot 0 is the dropper for the
+        // concrete type — the only code that knows how big the allocation is — and
+        // slots 1..=n are the flattened trait methods, in the order the resolver
+        // numbered. The table is private to this module, so two modules that build
+        // the same object emit two copies and the linker never sees a conflict; the
+        // functions it names are not, because a method's body belongs to its own
+        // item's object.
+        for row in used_vtables(item) {
+            let Some(table) = item.vtables.get(row as usize) else {
+                return Err(format!("a trait object naming vtable {row}, which is not declared"));
+            };
+            let mut entries = vec![format!("ptr @{}", vtable_drop_symbol(item.prefix, row))];
+            for method in &table.methods {
+                entries.push(format!("ptr @{}", symbol_of_with(item.prefix, item.externs, *method)));
+            }
+            ir.push_str(&format!(
+                "define internal void @{}(ptr noundef %p) {{\n",
+                vtable_drop_symbol(item.prefix, row)
+            ));
+            let mut drop_temps = TempCounter { next: 0, scratch: Vec::new() };
+            let mut body = String::new();
+            // A type whose fields own nothing has no glue function to call; the
+            // allocation is still the object's to release.
+            if needs_glue(item, Ty::Adt(table.concrete)) {
+                emit_drop(item, Ty::Adt(table.concrete), "%p".to_owned(), &mut drop_temps, &mut body)?;
+            }
+            body.push_str("  call void @free(ptr %p)\n");
+            ir.push_str("entry:\n");
+            let slots = drop_temps.take_scratch();
+            ir.push_str(&slots);
+            ir.push_str(&body);
+            ir.push_str("  ret void\n}\n\n");
+            ir.push_str(&format!(
+                "@{} = private constant [{} x ptr] [{}]\n\n",
+                vtable_symbol(item.prefix, row),
+                entries.len(),
+                entries.join(", ")
+            ));
+        }
+        // The runtime checks an index and a subslice need: which panic functions
+        // this module's bodies can reach, and their definitions. They are internal
+        // to the module because every item is its own module here, and a program
+        // that never indexes emits none of them.
+        let mut panics: Vec<&'static str> = Vec::new();
+        for block in &item.mir.blocks {
+            for statement in &block.statements {
+                match statement {
+                    Statement::Assign(_, Rvalue::Index { .. })
+                    | Statement::Assign(_, Rvalue::ElementRef { .. })
+                    | Statement::StoreIndex { .. } => panics.push("index"),
+                    Statement::Assign(_, Rvalue::SliceRange { .. }) => {
+                        panics.push("start");
+                        panics.push("end");
+                        panics.push("order");
+                    }
+                    Statement::Assign(_, Rvalue::VecWithCapacity { .. }) | Statement::Push { .. } => {
+                        panics.push("capacity");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        panics.sort_unstable();
+        panics.dedup();
         if !panics.is_empty() || needs_panic_message {
             // `exit` itself is declared once above, as a libc call this body makes
             // or by the formatter's runtime — the walker's only use of it.
@@ -1442,6 +1590,18 @@ impl LlvmBackend {
                         ir.push_str(&format!("  %{allocation} = call ptr @malloc(i64 {size})\n"));
                         ir.push_str(&format!("  store {} {value}, ptr %{allocation}\n", item.llvm(ty)));
                         ir.push_str(&format!("  store ptr %{allocation}, ptr %l{}\n", dest.0));
+                    }
+                    // `value as dyn Trait`: the value's one word beside the
+                    // address of its table. Nothing is allocated and nothing moves;
+                    // only the second word is new.
+                    Rvalue::MakeDyn { value, vtable } => {
+                        let (word, _) = value_of(item, value, &mut temps, &mut ir)?;
+                        let pair = temps.next();
+                        ir.push_str(&format!("  %{pair} = insertvalue {{ ptr, ptr }} poison, ptr {word}, 0\n"));
+                        let table = vtable_symbol(item.prefix, *vtable);
+                        let filled = temps.next();
+                        ir.push_str(&format!("  %{filled} = insertvalue {{ ptr, ptr }} %{pair}, ptr @{table}, 1\n"));
+                        ir.push_str(&format!("  store {{ ptr, ptr }} %{filled}, ptr %l{}\n", dest.0));
                     }
                     Rvalue::Discriminant(place) => {
                         let (pointer, ty) = place_address(item, place, &mut temps, &mut ir)?;
@@ -2050,6 +2210,51 @@ impl LlvmBackend {
                             // the instantiation's key and value types.
                             Callee::Intrinsic(intrinsic) if hashmap::is_map(*intrinsic) => {
                                 hashmap::emit(item, *intrinsic, args, *dest, dest_ty, &mut temps, &mut ir)?;
+                            }
+                            // A dispatch through a trait object. The receiver's own
+                            // two words are the first argument: the value's address
+                            // is what the method takes for `&self`, and its table is
+                            // where the slot is read from.
+                            Callee::Vtable { slot, sig } => {
+                                let Some(first) = args.first() else {
+                                    return Err("a dispatch with no receiver".to_owned());
+                                };
+                                let sig = item
+                                    .fn_ptrs
+                                    .get(*sig as usize)
+                                    .cloned()
+                                    .ok_or_else(|| format!("a dispatch at signature {sig}, which is not declared"))?;
+                                let (pair, _) = value_of(item, first, &mut temps, &mut ir)?;
+                                let data = temps.next();
+                                ir.push_str(&format!("  %{data} = extractvalue {{ ptr, ptr }} {pair}, 0\n"));
+                                let table = temps.next();
+                                ir.push_str(&format!("  %{table} = extractvalue {{ ptr, ptr }} {pair}, 1\n"));
+                                // Slot 0 is the dropper, so the checker's
+                                // zero-based method number is one past it — the
+                                // offset that turns a method list into a table.
+                                let entry = temps.next();
+                                ir.push_str(&format!(
+                                    "  %{entry} = getelementptr ptr, ptr %{table}, i64 {}\n",
+                                    u64::from(*slot) + VTABLE_METHOD_OFFSET
+                                ));
+                                let method = temps.next();
+                                ir.push_str(&format!("  %{method} = load ptr, ptr %{entry}\n"));
+                                let mut all = vec![format!("ptr noundef %{data}")];
+                                for (position, arg) in args.iter().skip(1).enumerate() {
+                                    let (value, _) = value_of(item, arg, &mut temps, &mut ir)?;
+                                    let param_ty = sig.params.get(position).copied().unwrap_or(Ty::Unit);
+                                    all.push(format!("{} {value}", item.llvm(param_ty)));
+                                }
+                                let ret = item.llvm(sig.ret);
+                                if ret == "void" {
+                                    ir.push_str(&format!("  call void %{method}({})\n", all.join(", ")));
+                                } else {
+                                    let temp = temps.next();
+                                    ir.push_str(&format!("  %{temp} = call {ret} %{method}({})\n", all.join(", ")));
+                                    if item.llvm(dest_ty) != "void" {
+                                        ir.push_str(&format!("  store {} %{temp}, ptr %l{}\n", item.llvm(dest_ty), dest.0));
+                                    }
+                                }
                             }
                             Callee::Ptr(operand) => {
                                 let (pointer, _) = value_of(item, operand, &mut temps, &mut ir)?;
@@ -2838,6 +3043,10 @@ fn drop_method(item: &CodegenItem<'_>, def: DefId) -> Option<DefId> {
 fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
     match ty {
         Ty::Box(_) => true,
+        // An object that owns its value is released through the vtable's own drop
+        // slot: the site does not know the concrete type, so the question "is there
+        // anything to do" is answered by the table and not here.
+        Ty::Dyn { owned: true, .. } => true,
         // An array releases every element that owns something.
         Ty::Array { elem, len } => len > 0 && needs_glue(item, elem.ty()),
         Ty::Adt(def) => {
@@ -2867,6 +3076,25 @@ fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
 /// is a box.
 fn frees_heap_directly(ty: Ty) -> bool {
     matches!(ty, Ty::Box(_))
+}
+
+/// The vtable rows this module's body builds, in the order it builds them and
+/// without repeats.
+fn used_vtables(item: &CodegenItem<'_>) -> Vec<u32> {
+    let mut rows = Vec::new();
+    for block in &item.mir.blocks {
+        for statement in &block.statements {
+            match statement {
+                Statement::Assign(_, Rvalue::MakeDyn { vtable, .. }) => {
+                    if !rows.contains(vtable) {
+                        rows.push(*vtable);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    rows
 }
 
 /// Whether a type's glue can release an allocation: it holds a box, or a field
@@ -2925,6 +3153,23 @@ fn emit_drop(
                 emit_drop(item, elem.ty(), format!("%{address}"), temps, ir)?;
             }
         }
+        // A trait object that owns its value: slot 0 of the table the value carries
+        // is the dropper for the concrete type, and it is the only thing at this
+        // site that knows how big the allocation is.
+        Ty::Dyn { owned: true, .. } => {
+            let pair = temps.next();
+            ir.push_str(&format!("  %{pair} = load {{ ptr, ptr }}, ptr {pointer}\n"));
+            let data = temps.next();
+            ir.push_str(&format!("  %{data} = extractvalue {{ ptr, ptr }} %{pair}, 0\n"));
+            let table = temps.next();
+            ir.push_str(&format!("  %{table} = extractvalue {{ ptr, ptr }} %{pair}, 1\n"));
+            let entry = temps.next();
+            ir.push_str(&format!("  %{entry} = getelementptr ptr, ptr %{table}, i64 0\n"));
+            let dropper = temps.next();
+            ir.push_str(&format!("  %{dropper} = load ptr, ptr %{entry}\n"));
+            ir.push_str(&format!("  call void %{dropper}(ptr noundef %{data})\n"));
+        }
+        Ty::Dyn { owned: false, .. } => {}
         // A struct or an enum: its glue is a function of its own, so a type that
         // contains a box of itself is a call and not a loop.
         Ty::Adt(def) => {
@@ -4854,6 +5099,7 @@ mod tests {
             closures: &[],
             pointees: &[],
             fn_ptrs: &[],
+            vtables: &[],
             prefix: "busty_",
             intrinsics: &[],
             builtin: &[],
@@ -4948,7 +5194,7 @@ mod tests {
     fn one_item_is_one_module_with_its_literal_and_its_call() {
         let backend = backend();
         let mir = hello_mir();
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &[], layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_", intrinsics: &[], builtin: &[], drops: &[], externs: &[], instance_args: &[] };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &[], layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], prefix: "busty_", intrinsics: &[], builtin: &[], drops: &[], externs: &[], instance_args: &[] };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("@.str.0 = private unnamed_addr constant [7 x i8] c\"hello\\0A\\00\""), "{text}");
         assert!(text.contains("declare i32 @printf(ptr noundef, ...)"), "{text}");
@@ -4967,7 +5213,7 @@ mod tests {
         mir.literals.clear();
         mir.blocks[0].statements.clear();
         mir.blocks[0].terminator = Some(Terminator::Return(Some(Operand::Copy(Local(1)))));
-        let item = CodegenItem { def: 3, symbol: "busty_3", mir: &mir, instances: &[], sigs: &[], layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_", intrinsics: &[], builtin: &[], drops: &[], externs: &[], instance_args: &[] };
+        let item = CodegenItem { def: 3, symbol: "busty_3", mir: &mir, instances: &[], sigs: &[], layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], prefix: "busty_", intrinsics: &[], builtin: &[], drops: &[], externs: &[], instance_args: &[] };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("define i64 @busty_3(i32 noundef %p0, i64 noundef %p1)"), "{text}");
         assert!(text.contains("%l0 = alloca i32"), "{text}");
@@ -4988,7 +5234,7 @@ mod tests {
         ));
         mir.blocks[0].terminator = Some(Terminator::Return(None));
         let sigs = vec![(7u32, FnSig { params: vec![Ty::Int(IntTy::I32)], ret: Ty::Int(IntTy::I32) })];
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &sigs, layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_", intrinsics: &[], builtin: &[], drops: &[], externs: &[], instance_args: &[] };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &sigs, layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], prefix: "busty_", intrinsics: &[], builtin: &[], drops: &[], externs: &[], instance_args: &[] };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("declare i32 @hello_7(i32 noundef)"), "{text}");
         assert!(text.contains("call i32 @hello_7(i32 2)"), "{text}");
@@ -5016,10 +5262,79 @@ mod tests {
         mir.literals.clear();
         mir.blocks[0].statements.clear();
         mir.blocks[0].terminator = Some(Terminator::Return(None));
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &[], layouts: &layouts, closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_", intrinsics: &[], builtin: &[], drops: &[], externs: &[], instance_args: &[] };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &[], layouts: &layouts, closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], prefix: "busty_", intrinsics: &[], builtin: &[], drops: &[], externs: &[], instance_args: &[] };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("%adt0 = type { i32, i32, i1 }"), "{text}");
         assert!(text.contains("%l0 = alloca %adt0"), "{text}");
+    }
+
+    /// A trait object's two words, and the table they point at. The slot a
+    /// dispatch reads is the checker's zero-based method number plus one, because
+    /// slot 0 is the dropper — the fact this test exists for: reading slot 0 for
+    /// the first method calls the concrete type's `free` instead of its method.
+    #[test]
+    fn a_dispatch_reads_a_slot_past_the_dropper_and_a_build_names_its_table() {
+        let backend = backend();
+        let mut mir = hello_mir();
+        mir.locals = vec![Ty::Dyn { def: 5, mutable: false, owned: true }, Ty::Int(IntTy::I64)];
+        mir.literals.clear();
+        mir.blocks[0].statements.clear();
+        mir.blocks[0].statements.push(Statement::Assign(
+            Local(0),
+            Rvalue::MakeDyn { value: Operand::Int(7, Ty::Int(IntTy::I64)), vtable: 0 },
+        ));
+        mir.blocks[0].statements.push(Statement::Assign(
+            Local(1),
+            Rvalue::Call {
+                callee: Callee::Vtable { slot: 0, sig: 0 },
+                args: vec![Operand::Copy(Local(0))],
+            },
+        ));
+        let sigs = vec![
+            (42, FnSig { params: Vec::new(), ret: Ty::Int(IntTy::I64) }),
+            (43, FnSig { params: Vec::new(), ret: Ty::Int(IntTy::I64) }),
+        ];
+        let fn_ptrs = vec![FnSig { params: Vec::new(), ret: Ty::Int(IntTy::I64) }];
+        let vtables = vec![busty_store::VTableRow { trait_def: 5, concrete: 9, methods: vec![42, 43] }];
+        use busty_store::VariantLayout;
+        let layouts = vec![(9, AdtLayout { has_tag: false, variants: vec![VariantLayout { first: 0, fields: vec![Ty::Int(IntTy::I64)] }] })];
+        let drops = vec![(9, 44)];
+        let item = CodegenItem {
+            def: 0,
+            symbol: "main",
+            mir: &mir,
+            instances: &[],
+            sigs: &sigs,
+            layouts: &layouts,
+            closures: &[],
+            pointees: &[],
+            fn_ptrs: &fn_ptrs,
+            vtables: &vtables,
+            prefix: "busty_",
+            intrinsics: &[],
+            builtin: &[],
+            drops: &drops,
+            externs: &[],
+            instance_args: &[],
+        };
+        let text = backend.module_text(&item).expect("a module");
+        assert!(text.contains("%l0 = alloca { ptr, ptr }"), "a trait object is two words: {text}");
+        assert!(
+            text.contains("%t1 = insertvalue { ptr, ptr } %t0, ptr @busty_.vtable_0, 1"),
+            "the object is built from the value and the address of a table: {text}"
+        );
+        assert!(
+            text.contains("@busty_.vtable_0 = private constant [3 x ptr] [ptr @busty_.vtdrop_0, ptr @busty__42, ptr @busty__43]"),
+            "the table holds the dropper and then the methods, in the resolver's order: {text}"
+        );
+        assert!(
+            text.contains("getelementptr ptr, ptr %t4, i64 1"),
+            "the first method is slot 1, past the dropper: {text}"
+        );
+        assert!(
+            !text.contains("getelementptr ptr, ptr %t4, i64 0"),
+            "no dispatch reads slot 0, which is the dropper: {text}"
+        );
     }
 
     #[test]
