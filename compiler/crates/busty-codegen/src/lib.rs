@@ -908,24 +908,6 @@ impl LlvmBackend {
             // because a duplicate declaration is a module `llc` refuses.
             declares.push_str("declare i32 @fputs(ptr noundef, ptr noundef)\n");
         }
-        // What a panic unwinding through this frame releases, and the record the
-        // walker finds it by. A local whose type has no glue has nothing to
-        // release, and a zero-sized one has no storage to point at.
-        let unwind: Vec<(Local, Option<Local>)> = item
-            .mir
-            .unwind
-            .iter()
-            .filter(|entry| {
-                let ty = item.mir.locals[entry.local.0 as usize];
-                item.llvm(ty) != "void"
-                    && match entry.flag {
-                        Some(_) => needs_glue(item, ty),
-                        None => matches!(ty, Ty::Vec { .. }),
-                    }
-            })
-            .map(|entry| (entry.local, entry.flag))
-            .collect();
-        let unwind_frees = unwind.iter().any(|(_, flag)| flag.is_none());
         // The runtime checks an index and a subslice need: which panic functions
         // this module's bodies can reach, and their definitions. They are internal
         // to the module because every item is its own module here, and a program
@@ -951,6 +933,32 @@ impl LlvmBackend {
         }
         panics.sort_unstable();
         panics.dedup();
+        // What a panic unwinding through this frame releases, and the record the
+        // walker finds it by. A local whose type has no glue has nothing to
+        // release, and a zero-sized one has no storage to point at.
+        let unwind: Vec<(Local, Option<Local>)> = item
+            .mir
+            .unwind
+            .iter()
+            .filter(|entry| {
+                let ty = item.mir.locals[entry.local.0 as usize];
+                item.llvm(ty) != "void"
+                    && match entry.flag {
+                        Some(_) => needs_glue(item, ty),
+                        None => matches!(ty, Ty::Vec { .. }),
+                    }
+            })
+            .map(|entry| (entry.local, entry.flag))
+            .collect();
+        // A release the cleanup runs itself — a vector's `free`, or a box's, which
+        // the cleanup calls directly rather than through a type's glue — needs the
+        // allocator family declared even when the body never allocates or frees
+        // anything: `fn take(b: Box<T>) { panic!("…") }` diverges before its own
+        // drop, and the only `free` in that module is the unwind's.
+        let unwind_frees = unwind.iter().any(|(local, flag)| {
+            let ty = item.mir.locals[local.0 as usize];
+            flag.is_none() || frees_heap_directly(ty)
+        });
         // A panic runs the frame records before it ends the process, so a module
         // that can panic, or that keeps a local a panic would release, carries the
         // walker: the head of the record chain, the guard that stops a second
@@ -1027,6 +1035,9 @@ impl LlvmBackend {
         needed_libc.dedup();
         // The panic helpers below need the same `exit`, and it may already be in the
         // module either as a libc call this body makes or as the formatter's.
+        // `exit` is one of the symbols this module always names — the walker ends
+        // the process with it — and whether it is declared here or by the
+        // formatter's runtime decides which of the two writes it.
         let declares_exit = needed_libc.contains(&"exit") || used_intrinsics.contains(&Intrinsic::Exit);
         for name in needed_libc {
             // The `core::fmt` runtime declares `write`, `snprintf`, `exit` and
@@ -1068,13 +1079,9 @@ impl LlvmBackend {
             ir.push_str("  ret void\n}\n\n");
         }
         if !panics.is_empty() || needs_panic_message {
+            // `exit` itself is declared once above, as a libc call this body makes
+            // or by the formatter's runtime — the walker's only use of it.
             ir.push_str("@stderr = external global ptr\n");
-            // A duplicate declaration is a module `llc` rejects, and `exit` is
-            // declared once above: as a libc call this body makes, or by the
-            // formatter's runtime.
-            if !declares_exit {
-                ir.push_str("declare void @exit(i32)\n");
-            }
         }
         if !panics.is_empty() {
             ir.push_str("declare i32 @fprintf(ptr, ...)\n");
@@ -2700,6 +2707,14 @@ fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
     }
 }
 
+/// Whether `emit_drop` calls `free` for this type itself rather than through
+/// another type's glue. A box is the only one: an array or a struct reaches its
+/// elements' glue through a call, and this language refuses an array whose element
+/// is a box.
+fn frees_heap_directly(ty: Ty) -> bool {
+    matches!(ty, Ty::Box(_))
+}
+
 /// Whether a type's glue can release an allocation: it holds a box, or a field
 /// whose own glue can. Visited types end the walk, so a cyclic layout is a fact
 /// rather than a loop.
@@ -2888,9 +2903,11 @@ fn emit_unwind_cleanup(
                 ir.push_str(&format!("  br label %{next}\n"));
             }
             None => {
-                // A vector's words are emptied where it is moved out of and where
-                // it is freed, so its release needs no flag: an empty vector's
-                // buffer is null, and `free` of null releases nothing.
+                // A vector has no drop flag, so its release is unconditional here.
+                // What keeps that safe is upstream: the plan holds a vector binding
+                // only while the checker's move record says it still owns its
+                // buffer. `free` of a null buffer releases nothing, which is what
+                // an emptied vector's words are.
                 let data_slot = temps.next();
                 ir.push_str(&format!(
                     "  %{data_slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr %{address}, i32 0, i32 0\n"

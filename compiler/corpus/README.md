@@ -262,7 +262,7 @@ because they are runtime behaviour this layer deliberately does not implement:
   frame's, its own cleanup, and the address of each droppable local and of its drop
   flag — into one `linkonce_odr` chain head, and `busty_unwind` walks it. What a
   frame releases is exactly what its own return would, without the one case a
-  return cannot have: a destructor that panics. Six consequences are worth naming,
+  return cannot have: a destructor that panics. Seven consequences are worth naming,
   and the first four have corpus cases:
   - **A destructor that panics while the stack is already unwinding aborts**, as
     rustc's does: the walk stops, `abort` runs, and the process dies of `SIGABRT`

@@ -45,9 +45,9 @@ pub struct MirBody {
     /// releases them: every *binding* whose value owns something, newest first,
     /// which is rustc's drop order. `flag` is the drop flag that says whether the
     /// value is still there — a value moved out on the path that panicked is not —
-    /// and a vector carries none because it has no flag: its words are emptied
-    /// where it is moved out of and where it is freed, so a free of it is always
-    /// safe.
+    /// and a vector carries none because it has no flag: not every way a vector's
+    /// buffer changes owner empties the words it came from, which is why the
+    /// paragraph below is the vector's liveness test.
     ///
     /// A temporary is never here, and that is what the range this is built over
     /// decides: the checker's locals are bindings and parameters, and a lowering

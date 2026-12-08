@@ -285,9 +285,12 @@ impl Default for CfgSet {
 /// `#[cfg]` must agree about the same build, and a key in one and not the other
 /// silently drops items a probe said were there.
 ///
-/// `panic = "abort"` is what this build is: a panic writes its message and calls
-/// `exit(101)`, and nothing unwinds. `debug_assertions` is set for the same kind
-/// of reason — the assert macros here are always expanded, so a crate gated on
+/// `panic = "unwind"` is what this build is: a panic runs the `Drop` glue of the
+/// frames above it and then ends the process. There is no `catch_unwind` to hand
+/// one to, so it is not the standard library's unwind either, but a crate gated on
+/// `#[cfg(panic = "abort")]` — which asks whether destructors run — gets the
+/// truthful answer. `debug_assertions` is set for the same kind of reason — the
+/// assert macros here are always expanded, so a crate gated on
 /// `#[cfg(debug_assertions)]` and this build agree about which checks happen.
 pub fn host_cfg_lines() -> Vec<String> {
     const ARCH: &str = if cfg!(target_arch = "x86_64") {
@@ -323,7 +326,7 @@ pub fn host_cfg_lines() -> Vec<String> {
         "target_pointer_width=\"64\"".to_owned(),
         "target_endian=\"little\"".to_owned(),
         "debug_assertions".to_owned(),
-        "panic=\"abort\"".to_owned(),
+        "panic=\"unwind\"".to_owned(),
         "unix".to_owned(),
     ];
     // The baseline x86-64 feature set rustc reports, and the atomic widths it
