@@ -190,6 +190,14 @@ impl Code {
     /// A call of something that is not a function: a local shadowing a function
     /// name is a value in call position, which rustc refuses.
     pub const NOT_CALLABLE: Code = Code("E0618");
+
+    /// A closure whose call trait is weaker than the bound asks for: rustc's own
+    /// code for it, distinct from the general `E0277`.
+    pub const CLOSURE_KIND_MISMATCH: Code = Code("E0525");
+
+    /// A call through a closure value with the wrong number of arguments. A named
+    /// function's arity error is `E0061`; a closure's is this one.
+    pub const CLOSURE_WRONG_ARG_COUNT: Code = Code("E0057");
     /// An arithmetic operator whose two sides agree on a type it has no meaning
     /// for (`true + 1`). rustc's operator-trait code, separate from `E0308`,
     /// where the two sides do not agree on a type at all.

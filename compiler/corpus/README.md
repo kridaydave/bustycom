@@ -148,7 +148,12 @@ because they are runtime behaviour this layer deliberately does not implement:
   literal (`refusals/array_literal_too_long.rs`), a repeat
   (`refusals/array_too_long_by_one.rs`), an annotation
   (`refusals/array_annotation_too_long.rs`) and a type in a signature or a field
-  (`refusals/array_type_too_long.rs`, `refusals/array_field_too_long.rs`). What a
+  (`refusals/array_type_too_long.rs`, `refusals/array_field_too_long.rs`) — and
+  measured again over a whole type, because `llc` builds one node per element of
+  the type it lays out: a struct's fields are summed
+  (`refusals/aggregate_too_long.rs`) and so are an enum's variant payloads
+  (`refusals/enum_aggregate_too_long.rs`), so two 40000-element fields are 80000
+  however separately they were written. What a
   *literal* pays and the others do not is the front end's cost on a very long single
   line, which is this build's and not the bound's: a 4096-element literal on one line
   takes 2.8 s and laid out one element per line it takes 80 ms, so a generated table

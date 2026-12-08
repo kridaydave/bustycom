@@ -273,6 +273,10 @@ pub struct Derive {
 pub enum BoundTree {
     /// A trait this crate declares, by the name written.
     Trait(String),
+    /// One of the three call traits with its parenthesised signature:
+    /// `F: Fn(i64) -> i64`. `name` is `Fn`, `FnMut` or `FnOnce` as written; a
+    /// bound on any other trait's parenthesised form is [`BoundTree::Unsupported`].
+    Call { name: String, params: Vec<TySrc>, ret: TySrc },
     /// A bound this compiler does not implement — a lifetime, a `?Sized`
     /// relaxation, a higher-ranked bound — carried so the refusal names it.
     Unsupported(String),
@@ -454,6 +458,9 @@ pub enum TySrc {
     Array { elem: Box<TySrc>, len: u64 },
     /// `&[T]` / `&mut [T]`: a slice, which is a reference by another name.
     Slice { mutable: bool, of: Box<TySrc> },
+    /// `fn(i64, bool) -> i64`: a function pointer's type. The signature is what a
+    /// call through one is checked against.
+    Fn { params: Vec<TySrc>, ret: Box<TySrc> },
     Unsupported(String),
 }
 
@@ -472,6 +479,10 @@ impl TySrc {
                 format!("the type `{name}<{}>`", args.join(", "))
             }
             TySrc::Ref { mutable: false, of } => format!("the type `&{}`", of.describe()),
+            TySrc::Fn { params, ret } => {
+                let params: Vec<String> = params.iter().map(|param| param.describe()).collect();
+                format!("the type `fn({}) -> {}`", params.join(", "), ret.describe())
+            }
             TySrc::Ref { mutable: true, of } => format!("the type `&mut {}`", of.describe()),
             TySrc::Array { elem, len } => format!("the type `[{}; {len}]`", elem.describe()),
             TySrc::Slice { mutable: false, of } => format!("the type `&[{}]`", of.describe()),
@@ -531,6 +542,18 @@ pub struct FnTree {
 }
 
 /// A block: its statements, and the tail expression that is its value.
+/// One closure parameter: its name, and the type it was annotated with. rustc
+/// infers a closure's parameter types from its call sites; this build takes them
+/// from the annotation or from the expected `Fn(..)` signature, and refuses a
+/// parameter neither supplies (E0282) instead of guessing one.
+#[derive(Clone, Debug)]
+pub struct ClosureParamTree {
+    pub name: String,
+    pub mutable: bool,
+    pub ty: Option<TySrc>,
+    pub span: Span,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct BodyTree {
     pub stmts: Vec<StmtTree>,
@@ -605,6 +628,9 @@ pub enum ExprKind {
     },
     /// `receiver.name(args…)`.
     MethodCall { receiver: Box<ExprTree>, name: String, name_span: Span, args: Vec<ExprTree> },
+    /// `|x: i64| x + 1`, `move || n`. `by_move` is the `move` keyword: the
+    /// captures are then moved into the environment instead of borrowed for it.
+    Closure { params: Vec<ClosureParamTree>, body: Box<ExprTree>, by_move: bool, ret: Option<TySrc> },
     /// `match scrutinee { pattern => body, … }`.
     Match { scrutinee: Box<ExprTree>, arms: Vec<ArmTree> },
     /// `cond { then } else { … }`. An `else if` is an `If` in the `otherwise`
@@ -1313,9 +1339,27 @@ fn generics_tree<S: SpanSource>(generics: &syn::Generics, lines: &S, file: FileI
                     .bounds
                     .iter()
                     .map(|bound| match bound {
-                        syn::TypeParamBound::Trait(trait_bound) => BoundTree::Trait(
-                            trait_bound.path.segments.iter().map(|seg| seg.ident.to_string()).collect::<Vec<_>>().join("::"),
-                        ),
+                        syn::TypeParamBound::Trait(trait_bound) => {
+                            let name = trait_bound.path.segments.iter().map(|seg| seg.ident.to_string()).collect::<Vec<_>>().join("::");
+                            // The parenthesised form is how the call traits are
+                            // written: `Fn(A) -> B` is a bound with a signature, not
+                            // a bound naming a type. Any other trait written that way
+                            // is a shape this build does not have.
+                            match trait_bound.path.segments.last().map(|segment| &segment.arguments) {
+                                Some(syn::PathArguments::Parenthesized(arguments)) => {
+                                    let params = arguments.inputs.iter().map(ty_src).collect();
+                                    let ret = match &arguments.output {
+                                        syn::ReturnType::Default => TySrc::Unit,
+                                        syn::ReturnType::Type(_, ty) => ty_src(ty),
+                                    };
+                                    match name.as_str() {
+                                        "Fn" | "FnMut" | "FnOnce" => BoundTree::Call { name, params, ret },
+                                        _ => BoundTree::Unsupported(format!("the bound `{}`", quote::quote!(#trait_bound))),
+                                    }
+                                }
+                                _ => BoundTree::Trait(name),
+                            }
+                        }
                         syn::TypeParamBound::Lifetime(lifetime) => {
                             BoundTree::Unsupported(format!("the lifetime bound `{}`", quote::quote!(#lifetime)))
                         }
@@ -1569,6 +1613,16 @@ fn ty_src(ty: &syn::Type) -> TySrc {
             },
             _ => TySrc::Unsupported(format!("the type `{}` (an array length that is not an integer literal)", quote::quote!(#ty))),
         },
+        // `fn(A, B) -> C`. An `unsafe`, `extern "…"` or variadic function pointer is
+        // a different ABI or a different contract, so it is refused by name.
+        syn::Type::BareFn(function) if function.unsafety.is_none() && function.abi.is_none() && function.variadic.is_none() => {
+            let params = function.inputs.iter().map(|input| ty_src(&input.ty)).collect();
+            let ret = match &function.output {
+                syn::ReturnType::Default => Box::new(TySrc::Unit),
+                syn::ReturnType::Type(_, ty) => Box::new(ty_src(ty)),
+            };
+            TySrc::Fn { params, ret }
+        }
         _ => TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
     }
 }
@@ -1961,6 +2015,56 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                 name: call.method.to_string(),
                 name_span: lines.span_of(call.method.span(), file),
                 args: call.args.iter().map(|arg| expr_tree(arg, lines, file)).collect(),
+            }
+        }
+        syn::Expr::Closure(closure) => {
+            // A closure qualifier this build does not carry changes what the
+            // closure is: an `async` body returns a future and a static one has a
+            // lifetime rule, so each is refused rather than dropped.
+            if closure.asyncness.is_some()
+                || closure.movability.is_some()
+                || closure.constness.is_some()
+                || closure.lifetimes.is_some()
+            {
+                return ExprTree {
+                    span,
+                    kind: ExprKind::Unsupported(format!("the closure `{}`", quote::quote!(#closure))),
+                };
+            }
+            let mut params = Vec::with_capacity(closure.inputs.len());
+            for input in &closure.inputs {
+                let (pat, ty) = match input {
+                    syn::Pat::Type(annotated) => (annotated.pat.as_ref(), Some(ty_src(&annotated.ty))),
+                    other => (other, None),
+                };
+                let syn::Pat::Ident(binding) = pat else {
+                    return ExprTree {
+                        span,
+                        kind: ExprKind::Unsupported(format!("the closure parameter `{}`", quote::quote!(#pat))),
+                    };
+                };
+                if binding.subpat.is_some() {
+                    return ExprTree {
+                        span,
+                        kind: ExprKind::Unsupported(format!("the closure parameter `{}`", quote::quote!(#pat))),
+                    };
+                }
+                params.push(ClosureParamTree {
+                    name: binding.ident.to_string(),
+                    mutable: binding.mutability.is_some(),
+                    ty,
+                    span: lines.span_of(binding.ident.span(), file),
+                });
+            }
+            let ret = match &closure.output {
+                syn::ReturnType::Default => None,
+                syn::ReturnType::Type(_, ty) => Some(ty_src(ty)),
+            };
+            ExprKind::Closure {
+                params,
+                body: Box::new(expr_tree(&closure.body, lines, file)),
+                by_move: closure.capture.is_some(),
+                ret,
             }
         }
         syn::Expr::Match(found) => {
@@ -2507,6 +2611,12 @@ fn expand_expr(expr: &ExprTree, diags: &mut Diags, failed: &mut bool) -> ExprTre
         ExprKind::While { cond, body } => keep(ExprKind::While {
             cond: Box::new(expand_expr(cond, diags, failed)),
             body: expand_block(body, diags, failed),
+        }),
+        ExprKind::Closure { params, body, by_move, ret } => keep(ExprKind::Closure {
+            params: params.clone(),
+            body: Box::new(expand_expr(body, diags, failed)),
+            by_move: *by_move,
+            ret: ret.clone(),
         }),
         ExprKind::Loop { body } => keep(ExprKind::Loop { body: expand_block(body, diags, failed) }),
         ExprKind::Block(body) => keep(ExprKind::Block(expand_block(body, diags, failed))),
@@ -3091,7 +3201,9 @@ mod tests {
     #[test]
     fn an_expression_this_compiler_lacks_is_carried_by_name() {
         for (src, named) in [
-            ("fn main() { let f = |x: i32| x; }", "a closure"),
+            // A plain closure parses now; what is still carried by name is a
+            // closure with a qualifier this build does not implement.
+            ("fn main() { let f = async || 1; }", "the closure"),
             ("fn main() { let x = *p; }", "a dereference (`*`)"),
             ("fn main() { for (a, b) in 0..1 {} }", "a `for` loop whose pattern is not a binding"),
             ("fn main() { let x = -1i8; }", ""),

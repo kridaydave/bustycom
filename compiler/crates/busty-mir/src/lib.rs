@@ -90,6 +90,14 @@ pub enum Rvalue {
     /// `fields` are the payload in declaration order; codegen places each field
     /// with the layout, and writes the tag for an enum.
     Aggregate { variant: Option<u32>, fields: Vec<Operand> },
+    /// Build a closure value out of its shim's address and the environment the
+    /// creating body filled. `env` is `None` for a closure that captured nothing:
+    /// there is no environment to point at, which is what lets that closure be a
+    /// plain function pointer.
+    Closure { id: u32, env: Option<Local> },
+    /// The address a closure value carries, as a function pointer: the first of its
+    /// two words.
+    ClosureFnPtr(Operand),
     /// The `i32` tag of an enum value.
     Discriminant(Place),
     /// `[a, b, c]`: the elements, in order.
@@ -110,13 +118,18 @@ pub enum Rvalue {
     Len(Place),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Callee {
     /// A `println!`, lowered to a call to libc's `printf` with the format this
     /// body's string table holds at the index.
     Println(u32),
     /// An ordinary call to another item of this crate.
     Func(DefId),
+    /// A call through a function pointer the operand holds.
+    Ptr(Operand),
+    /// A call through a closure value: the operand is the pair of words, and the
+    /// closure's row names the signature and the shim the call reaches.
+    Closure(Operand),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -127,6 +140,8 @@ pub enum Operand {
     Bool(bool),
     /// The unit value: only ever a call's discarded result.
     Unit,
+    /// The address of a function item, `@symbol` at emission time.
+    FnAddr(DefId),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
@@ -181,6 +196,7 @@ pub fn build(store: &Store, checked: &CheckedBody, body: BodyId, diags: &mut Dia
         return None;
     }
     let mut builder = Builder {
+        store,
         mir: MirBody {
             owner: checked.owner,
             ret: checked.sig.ret,
@@ -234,14 +250,15 @@ struct LoopTarget {
     exit: Bb,
 }
 
-struct Builder {
+struct Builder<'a> {
+    store: &'a Store,
     mir: MirBody,
     current: Bb,
     open: bool,
     loops: Vec<LoopTarget>,
 }
 
-impl Builder {
+impl Builder<'_> {
     fn new_block(&mut self) -> Bb {
         self.mir.blocks.push(BasicBlock::default());
         (self.mir.blocks.len() - 1) as Bb
@@ -516,6 +533,72 @@ impl Builder {
                 let dest = self.temp(expr.ty);
                 self.assign(dest, Rvalue::Read(Place { local: temp, projections }));
                 Ok(Operand::Copy(dest))
+            }
+            TExprKind::FnItem(def) => Ok(Operand::FnAddr(*def)),
+            // A closure value is two words: its shim's address and the environment.
+            // The environment is a local of its own — an ordinary struct the ADT
+            // layout already describes — so each capture is a store into a field and
+            // a borrowed capture stores the address of the place it names.
+            TExprKind::Closure { id, captures } => {
+                let (env, captured) = match self.store.closures.get(*id as usize) {
+                    Some(row) => (row.env, row.captures.clone()),
+                    None => return Err(()),
+                };
+                let env_local = match captures.is_empty() {
+                    true => None,
+                    false => {
+                        let local = self.temp(Ty::Adt(env));
+                        for (index, init) in captures.iter().enumerate() {
+                            let Some(capture) = captured.get(index).copied() else { return Err(()) };
+                            let field = Projection::Field(index as u32);
+                            let place = Place { local, projections: vec![field] };
+                            if init.by_ref {
+                                let Some(pointee) = self.store.pointees.iter().position(|ty| *ty == capture.ty) else {
+                                    return Err(());
+                                };
+                                let address = self.temp(Ty::Ptr(pointee as u32));
+                                self.assign(address, Rvalue::Borrow(Place { local: Local(init.local), projections: Vec::new() }));
+                                self.emit(Statement::Store { place, value: Operand::Copy(address) });
+                            } else {
+                                let value = self.temp(capture.ty);
+                                self.assign(value, Rvalue::Use(Operand::Copy(Local(init.local))));
+                                self.emit(Statement::Store { place, value: Operand::Copy(value) });
+                            }
+                        }
+                        Some(local)
+                    }
+                };
+                let value = self.temp(expr.ty);
+                self.assign(value, Rvalue::Closure { id: *id, env: env_local });
+                Ok(Operand::Copy(value))
+            }
+            // A function item is already an address; a non-capturing closure is the
+            // first word of its pair.
+            TExprKind::CoerceFnPtr(inner) => match inner.ty {
+                Ty::FnItem(def) => Ok(Operand::FnAddr(def)),
+                _ => {
+                    let value = self.lower_expr(inner)?;
+                    let temp = self.temp(expr.ty);
+                    self.assign(temp, Rvalue::ClosureFnPtr(value));
+                    Ok(Operand::Copy(temp))
+                }
+            },
+            TExprKind::CallValue { callee, args } => {
+                let callee_ty = callee.ty;
+                let mut operands = Vec::with_capacity(args.len());
+                for arg in args {
+                    operands.push(self.lower_expr(arg)?);
+                }
+                let value = self.lower_expr(callee)?;
+                let callee = match callee_ty {
+                    Ty::FnItem(def) => Callee::Func(def),
+                    Ty::FnPtr(_) => Callee::Ptr(value),
+                    Ty::Closure(_) => Callee::Closure(value),
+                    _ => return Err(()),
+                };
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Call { callee, args: operands });
+                Ok(Operand::Copy(temp))
             }
             TExprKind::Struct { variant, fields, .. } => {
                 let mut operands = Vec::with_capacity(fields.len());
@@ -937,7 +1020,14 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                             read.extend(operand_local(left));
                             read.extend(operand_local(right));
                         }
-                        Rvalue::Call { args, .. } => read.extend(args.iter().filter_map(operand_local)),
+                        Rvalue::Call { callee, args } => {
+                            read.extend(args.iter().filter_map(operand_local));
+                            match callee {
+                                Callee::Ptr(operand) | Callee::Closure(operand) => read.extend(operand_local(operand)),
+                                Callee::Println(_) | Callee::Func(_) => {}
+                            }
+                        }
+                        Rvalue::Closure { env, .. } => read.extend(env),
                         Rvalue::Read(place) | Rvalue::Borrow(place) | Rvalue::Discriminant(place) | Rvalue::Len(place) => {
                             read.push(place.local)
                         }
@@ -956,6 +1046,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                         Rvalue::Aggregate { fields, .. } => {
                             read.extend(fields.iter().filter_map(operand_local))
                         }
+                        Rvalue::ClosureFnPtr(operand) => read.extend(operand_local(operand)),
                     }
                 }
                 Statement::Store { place, value } => {
@@ -989,7 +1080,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
 fn operand_local(operand: &Operand) -> Option<Local> {
     match operand {
         Operand::Copy(local) => Some(*local),
-        Operand::Int(..) | Operand::Float(..) | Operand::Bool(_) | Operand::Unit => None,
+        Operand::Int(..) | Operand::Float(..) | Operand::Bool(_) | Operand::Unit | Operand::FnAddr(_) => None,
     }
 }
 

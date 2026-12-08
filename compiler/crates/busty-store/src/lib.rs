@@ -368,6 +368,23 @@ pub enum Ty {
     /// unifies with any type, and a body finalised with one still open is rustc's
     /// E0282 rather than a fallback.
     GenVar(u32),
+    /// A closure value, by its row in [`Store::closures`]. Every closure
+    /// expression has its own row, so two closures with the same signature are
+    /// two types — which is what makes `F: Fn(i64) -> i64` one instantiation per
+    /// closure rather than a `dyn` dispatch. It is two pointers at runtime: the
+    /// shim's address and the environment's.
+    Closure(u32),
+    /// A reference to a type this build has no name for: the captured places a
+    /// closure's environment holds, and nothing a source can spell. It indexes
+    /// [`Store::pointees`]; a `Deref` through it is the type it points at.
+    Ptr(u32),
+    /// `fn(A, B) -> C`. A function pointer is one machine word, and the signature
+    /// is what a call through one is checked against.
+    FnPtr(u32),
+    /// A named function used as a value. rustc gives each one its own zero-sized
+    /// type and coerces it to a pointer; here it is the function's address, so no
+    /// coercion has to move anything.
+    FnItem(DefId),
 }
 
 impl Ty {
@@ -398,6 +415,10 @@ impl Ty {
             Ty::ParamRef { mutable: true, .. } => "&mut {type parameter}".to_owned(),
             Ty::AppRef { mutable: false, .. } => "&{struct}".to_owned(),
             Ty::AppRef { mutable: true, .. } => "&mut {struct}".to_owned(),
+            Ty::Closure(_) => "{closure}".to_owned(),
+            Ty::Ptr(_) => "&{temporary}".to_owned(),
+            Ty::FnPtr(_) => "{function pointer}".to_owned(),
+            Ty::FnItem(_) => "{function}".to_owned(),
         }
     }
 
@@ -421,6 +442,68 @@ impl Ty {
 pub struct FnSig {
     pub params: Vec<Ty>,
     pub ret: Ty,
+}
+
+/// Which of the three call traits a closure implements. It is inferred from what
+/// the body does to the captures: reading them is `Fn`, writing one is `FnMut`,
+/// moving one out is `FnOnce`. rustc's lattice is the same, and a bound is
+/// satisfied when the closure's own kind is at least as strong.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CallKind {
+    Fn,
+    FnMut,
+    FnOnce,
+}
+
+impl CallKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            CallKind::Fn => "Fn",
+            CallKind::FnMut => "FnMut",
+            CallKind::FnOnce => "FnOnce",
+        }
+    }
+
+    /// Whether a closure of this kind satisfies a bound naming `bound`.
+    pub fn satisfies(self, bound: CallKind) -> bool {
+        match bound {
+            CallKind::Fn => self == CallKind::Fn,
+            CallKind::FnMut => matches!(self, CallKind::Fn | CallKind::FnMut),
+            CallKind::FnOnce => true,
+        }
+    }
+}
+
+/// One value a closure captured: its type, and whether the environment holds the
+/// value itself or the address of the place it came from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Capture {
+    pub ty: Ty,
+    pub by_ref: bool,
+    /// Whether a `&mut` capture was needed, which is what makes the closure
+    /// `FnMut` rather than `Fn`.
+    pub mutable: bool,
+}
+
+/// One closure expression: the function its body was lowered into, the signature
+/// a call to it is checked against, and the environment its captures form.
+///
+/// The environment is a real ADT — its fields are the captures — so a capture is
+/// an ordinary place projection and codegen lays it out like any struct. The
+/// closure *value* is the pair `{ shim, environment }`, which is why a closure is
+/// not an [`crate::AdtDef`]: no source can name it.
+#[derive(Clone, Debug)]
+pub struct ClosureRow {
+    /// The function the closure's body lives in: the first parameter is the
+    /// environment, and only when there is one.
+    pub shim: DefId,
+    /// The environment's def, zero while the body is still being checked.
+    pub env: DefId,
+    pub sig: FnSig,
+    pub kind: CallKind,
+    pub captures: Vec<Capture>,
+    /// The source name for diagnostics (`closure@1:9`), never a symbol.
+    pub name: String,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -638,6 +721,13 @@ pub struct Store {
     pub bodies: Vec<BodyData>,
     pub types: Vec<TyData>,
     pub impls: Vec<ImplRow>,
+    /// Every closure expression, by [`Ty::Closure`]'s index.
+    pub closures: Vec<ClosureRow>,
+    /// The pointee of every [`Ty::Ptr`]: the captured places an environment holds
+    /// and the environments themselves.
+    pub pointees: Vec<Ty>,
+    /// Every `fn(..) -> ..` signature, by [`Ty::FnPtr`]'s index.
+    pub fn_ptrs: Vec<FnSig>,
     strings: StringInterner,
 }
 
@@ -660,6 +750,9 @@ impl Store {
         self.hir.truncate(hir);
         self.bodies.truncate(bodies);
         self.defs.truncate(defs);
+        // `closures`, `pointees`, `fn_ptrs` and the resolver's rows are *not*
+        // truncated: a closure's mark would otherwise leave them naming defs that
+        // are gone.
     }
 
     pub fn add_file(&mut self, name: impl Into<String>, len: u32) -> Option<FileId> {
@@ -717,6 +810,34 @@ impl Store {
         }
         self.types.push(ty);
         (self.types.len() - 1) as TyId
+    }
+
+    /// The index of a pointee for [`Ty::Ptr`], interned so two addresses of the
+    /// same type are the same type.
+    pub fn intern_pointee(&mut self, ty: Ty) -> u32 {
+        match self.pointees.iter().position(|row| *row == ty) {
+            Some(index) => index as u32,
+            None => {
+                self.pointees.push(ty);
+                (self.pointees.len() - 1) as u32
+            }
+        }
+    }
+
+    /// The index of a `fn(..) -> ..` signature for [`Ty::FnPtr`].
+    pub fn intern_fn_ptr(&mut self, sig: FnSig) -> u32 {
+        match self.fn_ptrs.iter().position(|row| *row == sig) {
+            Some(index) => index as u32,
+            None => {
+                self.fn_ptrs.push(sig);
+                (self.fn_ptrs.len() - 1) as u32
+            }
+        }
+    }
+
+    pub fn add_closure(&mut self, row: ClosureRow) -> u32 {
+        self.closures.push(row);
+        (self.closures.len() - 1) as u32
     }
 
     pub fn counts(&self) -> Counts {
@@ -777,6 +898,19 @@ impl Footprint for Store {
             + busty_span::vec_capacity_bytes(&self.bodies)
             + busty_span::vec_capacity_bytes(&self.types)
             + busty_span::vec_capacity_bytes(&self.impls)
+            + busty_span::vec_capacity_bytes(&self.closures)
+            + self
+                .closures
+                .iter()
+                .map(|row| {
+                    row.name.capacity() as u64
+                        + busty_span::vec_capacity_bytes(&row.captures)
+                        + busty_span::vec_capacity_bytes(&row.sig.params)
+                })
+                .sum::<u64>()
+            + busty_span::vec_capacity_bytes(&self.pointees)
+            + busty_span::vec_capacity_bytes(&self.fn_ptrs)
+            + self.fn_ptrs.iter().map(|sig| busty_span::vec_capacity_bytes(&sig.params)).sum::<u64>()
             + self.strings.bytes.capacity() as u64
             + busty_span::vec_capacity_bytes(&self.strings.table)
     }
