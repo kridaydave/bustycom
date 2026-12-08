@@ -301,12 +301,40 @@ def _bytes(n):
         n /= 1024
 
 
+def _ladder(wanted, all_names):
+    """Which rungs a run was asked for, and whether that is the whole ladder.
+
+    `wanted` is what the caller typed or None for "every tier"; `requested` is
+    that set in the fixture's order, because the ladder is climbed in that order
+    and a caller's order is not a measurement. A duplicate or a reordering of the
+    full set is the full ladder, and naming no tier at all is bad input rather
+    than a run that measured nothing: a gate that passes on an empty plan is the
+    one failure this record exists to prevent.
+    """
+    whole = list(all_names)
+    if wanted is None:
+        return {"requested": whole, "of": whole, "partial": False}
+    taken = set(wanted)
+    requested = [n for n in whole if n in taken]
+    if not requested:
+        raise ValueError("--tiers named no rung of %s: %r" % (", ".join(whole), wanted))
+    return {"requested": requested, "of": whole, "partial": taken != set(whole)}
+
+
 def _summary(payload) -> str:
     """Markdown for the workflow's job summary: peaks, bytes, and the slope."""
     lines = ["### memory tiers", ""]
     if payload.get("floor_kb"):
         lines += [f"floor {_mb(payload['floor_kb'])} (`rustc --version`, exact `ru_maxrss`)"
                   f" · ceiling {payload.get('ceiling_mb')} MB", ""]
+    ladder = payload.get("ladder") or {}
+    if ladder.get("partial"):
+        # A fraction prints its denominator: two rows below are not the ladder.
+        lines += [f"**a sample of the ladder: {len(ladder['requested'])} of "
+                  f"{len(ladder['of'])} rungs ({', '.join(ladder['requested'])})** — the "
+                  f"rows below are those rungs only; the rest of the ladder was not "
+                  f"measured here. The published numbers come from a full ladder on "
+                  f"master.", ""]
     lines.append("| Tier | Lines | rlib peak RSS | rlib peak PSS | GAP | rlib bytes | rmeta bytes |")
     lines.append("|---|---:|---:|---:|---:|---:|---:|")
     for tier in payload.get("tiers") or []:
@@ -448,13 +476,18 @@ def main(argv=None):
     try:
         defs = fixture.definitions(ROOT)
         ceiling_mb = args.ceiling_mb or float(defs.get("ceiling_mb") or 5500)
-        names = [t["name"] for t in defs["tiers"]]
-        if args.tiers:
+        all_names = [t["name"] for t in defs["tiers"]]
+        wanted = None
+        if args.tiers is not None:
             wanted = [t.strip() for t in args.tiers.split(",") if t.strip()]
-            names = [n for n in names if n in wanted]
-            missing = [n for n in wanted if n not in names]
+            missing = [n for n in wanted if n not in all_names]
             if missing:
                 raise SystemExit(f"busty: no such tier: {', '.join(missing)}")
+        try:
+            ladder = _ladder(wanted, all_names)
+        except ValueError as exc:
+            raise SystemExit(str(exc))
+        names = ladder["requested"]
         by_tier = {t["name"]: int(t["lines"]) for t in defs["tiers"]}
         cases = plan_cases()
     except SystemExit as exc:
@@ -652,9 +685,12 @@ def main(argv=None):
 
     slopes = {variant: gate.slope(pts, floor_kb=floor_kb)
               for variant, pts in sorted(points.items())}
+    # Which ladder this is, not only what it found: a run asked for two rungs
+    # measured a sample of the ladder, and every reader of `tiers` needs the
+    # denominator to say so.
     payload = {"ok": not failures, "floor_kb": floor_kb, "declined": declined,
                "not_attempted": not_attempted, "tiers": tiers, "slope": slopes,
-               "failed": failures}
+               "failed": failures, "ladder": ladder}
     finish(payload, 3 if budget_out else (0 if payload["ok"] else 2))
 
 

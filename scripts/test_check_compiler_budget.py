@@ -20,6 +20,7 @@ artifact a row needs is missing or empty):
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -31,6 +32,7 @@ ROOT = os.path.dirname(HERE)
 CHECKER = os.path.join(HERE, "check_compiler_budget.py")
 DOC = os.path.join(ROOT, "docs", "busty-compiler-architecture.md")
 WORKFLOW = os.path.join(ROOT, ".github", "workflows", "busty.yml")
+LANES = os.path.join(ROOT, "scripts", "gate_lanes.sh")
 
 
 def run_checker(*args, doc=DOC, cwd=ROOT):
@@ -94,28 +96,33 @@ class BudgetCheck(unittest.TestCase):
         self.assertIn("error", json.loads(result.stdout))
 
     def test_the_gate_runs_in_the_job_every_merge_waits_on(self):
+        # Two hops, both checked, and neither may have anything appended to it.
+        # The merge bar's job runs one script; that script's harness lane is the
+        # command list. The first version of this test matched a substring and
+        # passed a job whose `--json` the checker rejected; appending ` --write`
+        # passed the second and rewrote the page instead of checking it — so the
+        # commands are compared whole, at the hop they now live at.
         with open(WORKFLOW) as f:
             workflow = f.read()
-        # The step's own `run:` lines, whole, rather than a substring of them: the
-        # first version of this test matched `--mutate` and passed a job whose
-        # `--json` the checker rejected, and appending ` --write` to the line
-        # passed the second version while the gate rewrote the page instead of
-        # checking it.
-        self.assertIn("check_compiler_budget.py", workflow)
-        block = workflow.split("check_compiler_budget.py", 1)[0]
-        start = block.rindex("\n      - name:") + 1
-        step = workflow[start:]
-        step = step[:step.index("\n      - name:", 1)]
-        run_at = step.index("run: |")
-        body = step[run_at + len("run: |"):]
-        commands = [line.strip() for line in body.splitlines() if line.strip() and not line.strip().startswith("#")]
+        job = re.search(r"\n  selftest:\n(.*?)(?=\n  [a-z][a-z0-9-]*:\n)", workflow, re.S)
+        self.assertIsNotNone(job, "no `selftest` job in the workflow")
+        self.assertIn("./scripts/gate_lanes.sh", job.group(1),
+                      "the job every merge waits on must run the lanes script")
+        with open(LANES) as f:
+            lanes = f.read()
+        body = lanes.split("harness() {", 1)[1].split("\n}", 1)[0]
+        commands = [line.strip().rstrip("&").strip() for line in body.splitlines()
+                    if line.strip() and not line.strip().startswith("#")]
         self.assertEqual(
-            commands,
-            ["./scripts/check_compiler_budget.py --mutate --json",
-             "python3 scripts/test_check_compiler_budget.py -v"],
-            "the gate step must be exactly the checked commands, nothing appended")
-        # And under `selftest`, the job the crew's merge bar names.
-        self.assertIn("check_compiler_budget.py", workflow.split("selftest:", 1)[1].split("memory:", 1)[0])
+            [c for c in commands if c],
+            ["./busty selftest --json",
+             "python3 scripts/check_compat_claims.py --mutate --text",
+             "python3 scripts/test_check_compat_claims.py -v",
+             "./scripts/check_compiler_budget.py --mutate --json",
+             "python3 scripts/test_check_compiler_budget.py -v",
+             "./scripts/check_1m_baseline.py --mutate --json",
+             "python3 scripts/test_check_1m_baseline.py -v"],
+            "the harness lane must be exactly the checked commands, nothing appended")
 
 
 if __name__ == "__main__":

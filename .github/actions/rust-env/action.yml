@@ -1,0 +1,130 @@
+name: Rust environment
+description: >
+  Python, the rustc this repository pins, and the caches a job reads. The pin comes
+  from `compiler/rust-toolchain.toml`, not from a literal here; a job that runs the
+  toolchain through the composite can only see a cache its own tree produced.
+
+inputs:
+  workspaces:
+    description: >
+      `manifest -> target` pairs for `Swatinem/rust-cache`, comma separated. Each
+      workspace's `target/` is cached against that workspace's own lockfile.
+    default: "."
+  shared-key:
+    description: >
+      A cache scope shared by jobs that build the same tree. Two jobs given one key
+      build one workspace between them instead of each from cold.
+    default: busty
+  cache-targets:
+    description: >
+      `false` for a job whose wall time is the thing measured: a warm `target/`
+      changes the build a measurement arm sees, a warm registry only removes a
+      download. Peak-RSS and byte-count jobs may keep it on.
+    default: "true"
+  ir-assembler:
+    description: >
+      Install `clang`, the IR assembler the backend hands each module to. The
+      compiler workspace's tests, the conformance corpus and the slice's
+      end-to-end test fail rather than skip without it, so the jobs that run any
+      of them ask for it instead of each installing it inline.
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    # A hosted image starts with no Python; the self-hosted worker on Kriday's box
+    # starts with the distribution's, which `setup-python` has no build of (it
+    # looks for a tarball of '3.12' for Arch and finds none). So install only on a
+    # hosted runner, and require *a* `python3` either way rather than assuming.
+    - uses: actions/setup-python@v5
+      if: runner.environment == 'github-hosted'
+      with:
+        python-version: '3.12'
+
+    - name: Require a python3
+      shell: bash
+      run: |
+        command -v python3 >/dev/null || { echo '::error::no python3 on this runner'; exit 2; }
+        python3 --version
+
+    - name: Read the rustc release the tree pins
+      id: pin
+      shell: bash
+      run: |
+        channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' compiler/rust-toolchain.toml)
+        if [ -z "$channel" ]; then
+          echo '::error::compiler/rust-toolchain.toml names no channel'
+          exit 2
+        fi
+        echo "channel=$channel" >> "$GITHUB_OUTPUT"
+        echo "pinned rustc: $channel"
+
+    # The cached path is all of `~/.rustup/toolchains` and the key names the pin,
+    # so an entry can only be restored for the pin it was saved against. `stable`
+    # is inside that path too; what keeps it current is the order — this restore
+    # runs before `dtolnay/rust-toolchain@stable`, which syncs the channel — not
+    # the scope of the path.
+    # Hosted only. The cache is 383 MB, and on a self-hosted worker it took 3.9
+    # minutes of the job to restore (run 48098603541, `build` job, 15:51:19 to
+    # 15:55:13) to save a 1.5 s `rustup toolchain install`, because `~/.rustup`
+    # already persists on the box. A cache that costs more than the work it saves
+    # is not a cache; on a hosted image the install is a download and the same
+    # cache pays for itself.
+    - name: Restore the pinned toolchain
+      id: toolchain-cache
+      if: runner.environment == 'github-hosted'
+      uses: actions/cache@v4
+      with:
+        path: ~/.rustup/toolchains
+        key: rustup-${{ runner.os }}-${{ steps.pin.outputs.channel }}-${{ hashFiles('compiler/rust-toolchain.toml') }}
+
+    - uses: dtolnay/rust-toolchain@stable
+
+    - name: Install the IR assembler
+      # `clang` is present on a machine that develops this repository and absent
+      # from a fresh hosted image; installing it only where it is missing keeps a
+      # self-hosted worker that has no passwordless `sudo` working, and fails
+      # loudly where there is genuinely no assembler.
+      if: inputs.ir-assembler == 'true'
+      shell: bash
+      run: |
+        if command -v clang >/dev/null 2>&1; then
+          echo "clang already installed"
+        else
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang
+        fi
+        clang --version | head -1
+
+    - name: Install the pinned release if the cache did not carry it
+      shell: bash
+      run: |
+        if rustup toolchain list | grep -q "^${{ steps.pin.outputs.channel }}-"; then
+          echo "from cache: ${{ steps.pin.outputs.channel }}"
+        else
+          rustup toolchain install "${{ steps.pin.outputs.channel }}" --profile minimal
+        fi
+        rustup toolchain list
+
+    - uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: ${{ inputs.shared-key }}
+        workspaces: ${{ inputs.workspaces }}
+        cache-targets: ${{ inputs.cache-targets }}
+        # `cache-bin: true` (the default) restores `~/.cargo/bin` from whichever
+        # image saved it, and on a self-hosted worker that overwrote the box's
+        # `rustup` with a snapshot of a hosted image's bin: the `cargo -> rustup`
+        # shims there were left pointing at nothing, so `rustc -vV` failed inside
+        # `dtolnay/rust-toolchain` and all three lanes began with "cargo: command
+        # not found" (run 48102224278). rust-cache's own README names this on
+        # long-lived runners. The bin directory is rustup's, not a build artifact:
+        # it has no business in a cache.
+        cache-bin: false
+
+    - name: Prove the next steps can build
+      # A missing `cargo` three lanes into a gate is a bad way to learn this.
+      shell: bash
+      run: |
+        cargo --version
+        rustc --version
+        rustc +"${{ steps.pin.outputs.channel }}" --version
