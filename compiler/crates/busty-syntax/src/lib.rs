@@ -828,13 +828,20 @@ impl TySrc {
 /// The path is kept as written, not folded here: its value lives in an impl
 /// registration reads, and a length whose value that impl does not settle is
 /// refused by name rather than guessed.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Debug)]
 pub enum ArrayLen {
     Lit(u64),
     /// `[T; Self::N]`, `[T; Prim::N]`, `[T; P::N]` and `[T; <T as Trait>::N]`. The
     /// optional trait path is the qualified spelling's; the rest search the
     /// bounds in scope, exactly as the same path in an expression does.
     Assoc { self_ty: Box<TySrc>, trait_path: Option<Vec<String>>, name: String },
+    /// Any other constant expression: `[T; N]` for a module-level `const`,
+    /// `[u8; 2 + 1]`, `[u8; BITS / 8]`, `[u8; size_of::<u64>()]`. The expression
+    /// is carried as source shapes and folded where a `const` item's value lives —
+    /// registration, which reads the constants — because a length that names one
+    /// has no value at parse time. It is built with no spans: a length's refusal
+    /// points at the type or field that wrote it, never inside the expression.
+    Expr(Box<ExprTree>),
 }
 
 impl ArrayLen {
@@ -849,7 +856,48 @@ impl ArrayLen {
                     None => format!("{base}::{name}"),
                 }
             }
+            ArrayLen::Expr(expr) => len_expr_spelling(expr),
         }
+    }
+}
+
+/// Two lengths are one length when they are written the same way: an expression's
+/// nodes carry floats (which are no `Eq`), so the comparison is on the spelling a
+/// refusal would print rather than on the tree.
+impl PartialEq for ArrayLen {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (ArrayLen::Lit(left), ArrayLen::Lit(right)) => left == right,
+            (ArrayLen::Assoc { .. }, ArrayLen::Assoc { .. }) | (ArrayLen::Expr(_), ArrayLen::Expr(_)) => {
+                self.describe() == other.describe()
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ArrayLen {}
+
+/// A carried length expression as source would write it, for a refusal that
+/// quotes what it could not fold.
+fn len_expr_spelling(expr: &ExprTree) -> String {
+    match &expr.kind {
+        ExprKind::Int { value, suffix } => match suffix {
+            Some(int) => format!("{}{}", value, int.name()),
+            None => value.to_string(),
+        },
+        ExprKind::Bool(value) => value.to_string(),
+        ExprKind::Path { segments, .. } => segments.join("::"),
+        ExprKind::Unary(op, inner) => format!("{}{}", op.symbol(), len_expr_spelling(inner)),
+        ExprKind::Binary(op, left, right) => {
+            format!("{} {} {}", len_expr_spelling(left), op.symbol(), len_expr_spelling(right))
+        }
+        ExprKind::Cast { value, ty } => format!("{} as {}", len_expr_spelling(value), ty.spelling()),
+        ExprKind::Call { callee, type_args, .. } => {
+            let args: Vec<String> = type_args.iter().map(TySrc::spelling).collect();
+            format!("{}::<{}>()", callee.join("::"), args.join(", "))
+        }
+        other => format!("{other:?}"),
     }
 }
 
@@ -2538,11 +2586,93 @@ fn array_len_path(path: &syn::ExprPath) -> Option<ArrayLen> {
         return None;
     }
     let head = head.ident.to_string();
+    // `crate::MAX`, `self::LIMIT` and `super::SIZE` name a module-level constant,
+    // not an associated one: the head is a module path, and registration folds
+    // those from the expression shapes instead of searching impls for them.
+    if matches!(head.as_str(), "crate" | "self" | "super") {
+        return None;
+    }
     let self_ty = match head.as_str() {
         "Self" => TySrc::Named("Self".to_owned()),
         _ => named_ty(&head),
     };
     Some(ArrayLen::Assoc { self_ty: Box::new(self_ty), trait_path: None, name: name.ident.to_string() })
+}
+
+/// A constant expression an array length may be folded from: integer literals and
+/// `bool`s, paths (to a module-level `const`, a `use`-introduced constant, or an
+/// associated one written through its type), the integer and comparison operators,
+/// `!`/unary `-`, `as` casts, and `size_of::<T>()`/`align_of::<T>()`. Anything else
+/// — a call to a function, a block, a range, a method call — is `None`, and the
+/// length is refused by naming the type rather than folded on a guess.
+#[cfg(feature = "syn-frontend")]
+fn len_expr(expr: &syn::Expr) -> Option<ExprTree> {
+    let span = Span::DUMMY;
+    let kind = match expr {
+        syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(int), .. }) => {
+            let (value, suffix) = int_suffix_and_value(int)?;
+            ExprKind::Int { value, suffix }
+        }
+        syn::Expr::Paren(paren) => return len_expr(&paren.expr),
+        syn::Expr::Group(group) => return len_expr(&group.expr),
+        syn::Expr::Path(path) if path.qself.is_none() && path.path.leading_colon.is_none() => {
+            let segments: Vec<String> = path.path.segments.iter().map(|segment| segment.ident.to_string()).collect();
+            if path.path.segments.iter().any(|segment| !matches!(segment.arguments, syn::PathArguments::None)) {
+                return None;
+            }
+            ExprKind::Path { segments, span }
+        }
+        syn::Expr::Unary(unary) => {
+            let op = match unary.op {
+                syn::UnOp::Neg(_) => UnOp::Neg,
+                syn::UnOp::Not(_) => UnOp::Not,
+                _ => return None,
+            };
+            ExprKind::Unary(op, Box::new(len_expr(&unary.expr)?))
+        }
+        syn::Expr::Binary(binary) => {
+            let op = binop(binary.op.clone())?;
+            ExprKind::Binary(op, Box::new(len_expr(&binary.left)?), Box::new(len_expr(&binary.right)?))
+        }
+        syn::Expr::Cast(cast) => ExprKind::Cast { value: Box::new(len_expr(&cast.expr)?), ty: ty_src(&cast.ty) },
+        syn::Expr::Call(call) => {
+            if !call.args.is_empty() {
+                return None;
+            }
+            let syn::Expr::Path(callee) = call.func.as_ref() else { return None };
+            if callee.qself.is_some() || callee.path.leading_colon.is_some() {
+                return None;
+            }
+            let mut segments: Vec<String> = callee.path.segments.iter().map(|segment| segment.ident.to_string()).collect();
+            // The turbofish is written on the last segment: `size_of::<[u8; 4]>()`.
+            let type_args = match &callee.path.segments.iter().last()?.arguments {
+                syn::PathArguments::AngleBracketed(arguments) => {
+                    let mut args = Vec::with_capacity(arguments.args.len());
+                    for argument in &arguments.args {
+                        match argument {
+                            syn::GenericArgument::Type(ty) => args.push(ty_src(ty)),
+                            _ => return None,
+                        }
+                    }
+                    args
+                }
+                _ => return None,
+            };
+            // The name is the last segment; the type argument rode on it.
+            if let Some(last) = segments.last_mut() {
+                *last = callee.path.segments.iter().last()?.ident.to_string();
+            }
+            if !matches!(segments.last().map(String::as_str), Some("size_of" | "align_of")) {
+                return None;
+            }
+            if type_args.len() != 1 {
+                return None;
+            }
+            ExprKind::Call { callee: segments, callee_span: span, type_args, args: Vec::new() }
+        }
+        _ => return None,
+    };
+    Some(ExprTree { span, kind })
 }
 
 #[cfg(feature = "syn-frontend")]
@@ -2638,10 +2768,13 @@ fn ty_src(ty: &syn::Type) -> TySrc {
             mutable: pointer.mutability.is_some(),
             of: Box::new(ty_src(&pointer.elem)),
         },
-        // `[T; N]`. The length is an integer literal or the path of an associated
-        // constant (`Self::N`, `Prim::N`, `P::N`, `<T as Trait>::N`); a length
-        // that is anything else (`[T; 2 + 1]`, `[T; LEN]` the module constant) is
-        // a const evaluation this build refuses by name rather than guesses.
+        // `[T; N]`. The length is an integer literal, the path of an associated
+        // constant (`Self::N`, `Prim::N`, `P::N`, `<T as Trait>::N`), or a
+        // constant expression over module-level `const`s — integer arithmetic,
+        // `as` casts and `size_of::<T>()` — which registration folds against the
+        // constants it has read. A length that is neither (`[T; f()]`, a block, a
+        // range) is a const evaluation this build refuses by name rather than
+        // guesses.
         syn::Type::Array(array) => {
             let len = match &array.len {
                 syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(int), .. }) => {
@@ -2652,19 +2785,25 @@ fn ty_src(ty: &syn::Type) -> TySrc {
                 }
                 syn::Expr::Path(path) => match array_len_path(path) {
                     Some(len) => len,
+                    None => match len_expr(&array.len) {
+                        Some(expr) => ArrayLen::Expr(Box::new(expr)),
+                        None => {
+                            return TySrc::Unsupported(format!(
+                                "the type `{}` (an array length that is not an integer literal, an associated constant or a constant expression)",
+                                quote::quote!(#ty)
+                            ));
+                        }
+                    },
+                },
+                other => match len_expr(other) {
+                    Some(expr) => ArrayLen::Expr(Box::new(expr)),
                     None => {
                         return TySrc::Unsupported(format!(
-                            "the type `{}` (an array length that is not an integer literal or an associated constant)",
+                            "the type `{}` (an array length that is not an integer literal, an associated constant or a constant expression)",
                             quote::quote!(#ty)
                         ));
                     }
                 },
-                _ => {
-                    return TySrc::Unsupported(format!(
-                        "the type `{}` (an array length that is not an integer literal or an associated constant)",
-                        quote::quote!(#ty)
-                    ));
-                }
             };
             TySrc::Array { elem: Box::new(ty_src(&array.elem)), len }
         }
@@ -5502,13 +5641,22 @@ mod tests {
             other => panic!("a struct, got {other:?}"),
         };
         assert_eq!(struct_ty, TySrc::Array { elem: Box::new(TySrc::Int(IntTy::U8)), len: ArrayLen::Lit(4) });
-        // A length that is not an integer literal is still carried by name.
+        // A length that is a constant expression is carried for registration, which
+        // folds it against the constants it has read: `[u8; LEN]` names one.
         let two = parsed("fn f() -> [u8; LEN] { }\n");
         let g = fn_of(&two);
+        match &g.ret {
+            TySrc::Array { len: ArrayLen::Expr(expr), .. } => assert_eq!(len_expr_spelling(expr), "LEN", "{:?}", g.ret),
+            other => panic!("a carried length, got {other:?}"),
+        }
+        // A length that is neither is still carried by name: a call is not a
+        // constant this build evaluates.
+        let three = parsed("fn f() -> [u8; count()] { }\n");
+        let h = fn_of(&three);
         assert!(
-            matches!(&g.ret, TySrc::Unsupported(text) if text.contains("an array length that is not an integer literal")),
+            matches!(&h.ret, TySrc::Unsupported(text) if text.contains("an array length that is not an integer literal")),
             "{:?}",
-            g.ret
+            h.ret
         );
     }
 

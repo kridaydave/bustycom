@@ -4682,6 +4682,7 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
     //     associated constant (`[MaybeUninit<u8>; i128::MAX_STR_LEN]`) is the shape
     //     `itoa` writes. Now that every constant exists, each resolves or reports
     //     the defect that stopped it.
+    let mut waiting: Vec<(DefId, &PendingItem, ModuleId)> = Vec::new();
     for (def, item, module) in deferred {
         let params = res.params(def).to_vec();
         let scope = Scope::plain(&params, None);
@@ -4696,11 +4697,9 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
                     diags.push(diagnostic.clone());
                 }
             }
-            None => diags.error(
-                Code::NOT_BUILT,
-                Span::DUMMY,
-                format!("the fields of def {def} could not be resolved: a type they name is not available"),
-            ),
+            // A field sized by a module-level `const` waits for that constant's
+            // row, which registration reads below; this one is retried after it.
+            None => waiting.push((def, item, module)),
         }
     }
 
@@ -4728,6 +4727,32 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
                 is_static: c.is_static,
                 span,
             });
+        }
+    }
+
+    // 7c. The fields that waited for a module-level `const`: `tail: [u8; TAIL_BYTES]`
+    //     is the shape `semver` writes, and the constant it names is a value this
+    //     pass folds. Now that every constant exists, each resolves or reports the
+    //     defect that stopped it.
+    for (def, item, module) in waiting {
+        let params = res.params(def).to_vec();
+        let scope = Scope::plain(&params, None);
+        let mut scratch = Diags::new();
+        res.building.push(def);
+        let resolved = resolve_adt(store, &mut res, module, item, &scope, &mut scratch);
+        res.building.pop();
+        match resolved {
+            Some(adt_def) => res.adts.push((def, adt_def)),
+            None if scratch.has_errors() => {
+                for diagnostic in scratch.items() {
+                    diags.push(diagnostic.clone());
+                }
+            }
+            None => diags.error(
+                Code::NOT_BUILT,
+                Span::DUMMY,
+                format!("the fields of def {def} could not be resolved: a type they name is not available"),
+            ),
         }
     }
 
@@ -5546,7 +5571,53 @@ fn array_len(
     use busty_syntax::ArrayLen;
     let (self_src, trait_path, name) = match len {
         ArrayLen::Lit(value) => return Some(*value),
-        ArrayLen::Assoc { self_ty, trait_path, name } => (self_ty.as_ref(), trait_path.as_deref(), name),
+        // A constant expression folds against the constants this crate declared;
+        // a value it cannot fold is refused here, with the reason, so the refusal
+        // names the length rather than the expression's innermost node.
+        ArrayLen::Expr(expr) => {
+            return match array_len_value(store, res, module, expr) {
+                LenFold::Value(value) => Some(value),
+                // No diagnostic: the field is retried once the constants are read.
+                LenFold::Waiting => None,
+                LenFold::Refused(reason) => {
+                    refusal(
+                        diags,
+                        span,
+                        &format!("an array length that is not an integer this build folds (`{}`; {reason})", len.describe()),
+                    );
+                    None
+                }
+            };
+        }
+        ArrayLen::Assoc { self_ty, trait_path, name } => {
+            // `limits::MAX` with `limits` a module names a module-level constant,
+            // not an associated one: the head is looked up as a module first,
+            // because a type of that name would have to be a type this build
+            // resolves, and a length that named one would be `Prim::N` or `Self::N`.
+            if trait_path.is_none() {
+                if let TySrc::Named(head) = self_ty.as_ref() {
+                    if head != "Self" && res.lookup_module(store, module, head).is_some() {
+                        let segments = vec![head.clone(), name.clone()];
+                        return match array_len_segments(store, res, module, &segments) {
+                            LenFold::Value(value) => Some(value),
+                            LenFold::Waiting => None,
+                            LenFold::Refused(reason) => {
+                                refusal(
+                                    diags,
+                                    span,
+                                    &format!(
+                                        "an array length that is not an integer this build folds (`{}`; {reason})",
+                                        len.describe()
+                                    ),
+                                );
+                                None
+                            }
+                        };
+                    }
+                }
+            }
+            (self_ty.as_ref(), trait_path.as_deref(), name)
+        }
     };
     let self_ty = match self_src {
         TySrc::Named(head) if head == "Self" => match scope.self_ty {
@@ -5643,6 +5714,324 @@ fn array_len(
             None
         }
     }
+}
+
+/// A value a length expression folded to: an integer, or the `bool` a comparison
+/// produced, which `(PTR_BYTES < 8) as usize` turns into 0 or 1.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LenVal {
+    Int(i128),
+    Bool(bool),
+}
+
+/// What a constant expression folds to, as a length asks for it.
+#[derive(Clone, Debug)]
+pub enum LenFold {
+    Value(u64),
+    /// A `const` this pass has not registered yet: module-level constants are read
+    /// after the impls (a constant's declared type may be sized by an associated
+    /// one), so a field sized by one waits for that pass rather than being refused.
+    Waiting,
+    /// Not foldable, with the reason a refusal quotes.
+    Refused(String),
+}
+
+/// The number a length path names, from its segments: the reading an array length
+/// needs when the path's head is a *module* (`limits::MAX`, `crate::limits::MAX`)
+/// rather than a type, which is what the associated-constant spelling assumes.
+pub fn array_len_segments(
+    store: &mut Store,
+    res: &mut Resolution,
+    module: ModuleId,
+    segments: &[String],
+) -> LenFold {
+    match len_path_value(store, res, module, segments, &mut Vec::new()) {
+        Ok(LenVal::Int(value)) if value >= 0 => LenFold::Value(value as u64),
+        Ok(LenVal::Int(_)) => LenFold::Refused("a negative length".to_owned()),
+        Ok(LenVal::Bool(_)) => LenFold::Refused("a `bool`, where a length is a `usize`".to_owned()),
+        Err(LenMiss::Waiting) => LenFold::Waiting,
+        Err(LenMiss::Refused(reason)) => LenFold::Refused(reason),
+    }
+}
+
+/// A scalar a constant's initialiser folds to when a read site asks for the value
+/// rather than a length: `const PTR_BYTES: usize = mem::size_of::<u64>();` is a
+/// call the checker would otherwise refuse to run at the top of every body.
+#[derive(Clone, Debug)]
+pub enum ScalarFold {
+    Int(i128),
+    Bool(bool),
+    /// A constant registration has not read yet.
+    Waiting,
+    Refused(String),
+}
+
+/// The value a constant expression names, for a read site that wants a scalar.
+pub fn const_scalar_value(
+    store: &mut Store,
+    res: &mut Resolution,
+    module: ModuleId,
+    expr: &busty_syntax::ExprTree,
+) -> ScalarFold {
+    match len_value(store, res, module, expr, &mut Vec::new()) {
+        Ok(LenVal::Int(value)) => ScalarFold::Int(value),
+        Ok(LenVal::Bool(value)) => ScalarFold::Bool(value),
+        Err(LenMiss::Waiting) => ScalarFold::Waiting,
+        Err(LenMiss::Refused(reason)) => ScalarFold::Refused(reason),
+    }
+}
+
+/// Why a fold stopped short.
+enum LenMiss {
+    Waiting,
+    Refused(String),
+}
+
+impl From<String> for LenMiss {
+    fn from(reason: String) -> Self {
+        LenMiss::Refused(reason)
+    }
+}
+
+/// The number an array length written as a constant expression folds to.
+///
+/// The expression is folded against the constants registration has read: a path
+/// is a module-level `const` (its own initialiser folded, in the module that
+/// declared it, with a cycle guard) and integer arithmetic, comparisons, `!`,
+/// unary `-`, `as` casts and `size_of::<T>()`/`align_of::<T>()` over those values.
+/// A refusal carries why the length is not an integer — a call, a `static`, a
+/// division by zero, a value that does not fit — and each caller quotes it in a
+/// refusal that names the length.
+pub fn array_len_value(
+    store: &mut Store,
+    res: &mut Resolution,
+    module: ModuleId,
+    expr: &busty_syntax::ExprTree,
+) -> LenFold {
+    let folded = match len_value(store, res, module, expr, &mut Vec::new()) {
+        Ok(value) => value,
+        Err(LenMiss::Waiting) => return LenFold::Waiting,
+        Err(LenMiss::Refused(reason)) => return LenFold::Refused(reason),
+    };
+    match folded {
+        LenVal::Int(value) if value < 0 => LenFold::Refused("a negative length".to_owned()),
+        LenVal::Int(value) => match u64::try_from(value) {
+            Ok(value) => LenFold::Value(value),
+            Err(_) => LenFold::Refused("a value that does not fit a `usize`".to_owned()),
+        },
+        LenVal::Bool(_) => LenFold::Refused("a `bool`, where a length is a `usize`".to_owned()),
+    }
+}
+
+fn len_value(
+    store: &mut Store,
+    res: &mut Resolution,
+    module: ModuleId,
+    expr: &busty_syntax::ExprTree,
+    seen: &mut Vec<DefId>,
+) -> Result<LenVal, LenMiss> {
+    use busty_syntax::{BinOp, ExprKind as Ek, UnOp};
+    match &expr.kind {
+        Ek::Int { value, .. } => Ok(LenVal::Int(*value)),
+        Ek::Bool(value) => Ok(LenVal::Bool(*value)),
+        Ek::Path { segments, .. } => len_path_value(store, res, module, segments, seen),
+        Ek::Unary(UnOp::Neg, inner) => match len_value(store, res, module, inner, seen)? {
+            LenVal::Int(value) => value.checked_neg().map(LenVal::Int).ok_or(LenMiss::Refused("its value overflows an `i128`".to_owned())),
+            LenVal::Bool(_) => Err(LenMiss::Refused("this build does not negate a `bool` in a constant".to_owned())),
+        },
+        Ek::Unary(UnOp::Not, inner) => match len_value(store, res, module, inner, seen)? {
+            LenVal::Int(value) => Ok(LenVal::Int(!value)),
+            LenVal::Bool(value) => Ok(LenVal::Bool(!value)),
+        },
+        Ek::Unary(_, _) => Err(LenMiss::Refused("a dereference in a constant expression".to_owned())),
+        Ek::Binary(op, left, right) => {
+            let left = len_value(store, res, module, left, seen)?;
+            let right = len_value(store, res, module, right, seen)?;
+            len_binary(*op, left, right)
+        }
+        Ek::Cast { value, ty } => {
+            let value = len_value(store, res, module, value, seen)?;
+            len_cast(value, ty)
+        }
+        Ek::Call { callee, type_args, args, .. } => {
+            if !args.is_empty() {
+                return Err(LenMiss::Refused(format!("the call `{}` takes an argument", callee.join("::"))));
+            }
+            len_intrinsic(store, res, module, callee, type_args, expr.span)
+        }
+        other => Err(LenMiss::Refused(format!("`{other:?}` is not a constant this build folds"))),
+    }
+}
+
+/// One operator over two folded values. Every arithmetic arm is checked, so a
+/// length that would wrap is refused rather than folded to a number the source
+/// never wrote.
+fn len_binary(op: busty_syntax::BinOp, left: LenVal, right: LenVal) -> Result<LenVal, LenMiss> {
+    use busty_syntax::BinOp;
+    let overflow = || LenMiss::Refused("its value overflows an `i128`".to_owned());
+    match (op, left, right) {
+        (BinOp::Add, LenVal::Int(a), LenVal::Int(b)) => a.checked_add(b).map(LenVal::Int).ok_or_else(overflow),
+        (BinOp::Sub, LenVal::Int(a), LenVal::Int(b)) => a.checked_sub(b).map(LenVal::Int).ok_or_else(overflow),
+        (BinOp::Mul, LenVal::Int(a), LenVal::Int(b)) => a.checked_mul(b).map(LenVal::Int).ok_or_else(overflow),
+        (BinOp::Div, LenVal::Int(a), LenVal::Int(b)) => a.checked_div(b).map(LenVal::Int).ok_or(LenMiss::Refused("a division by zero".to_owned())),
+        (BinOp::Rem, LenVal::Int(a), LenVal::Int(b)) => a.checked_rem(b).map(LenVal::Int).ok_or(LenMiss::Refused("a remainder by zero".to_owned())),
+        (BinOp::BitAnd, LenVal::Int(a), LenVal::Int(b)) => Ok(LenVal::Int(a & b)),
+        (BinOp::BitOr, LenVal::Int(a), LenVal::Int(b)) => Ok(LenVal::Int(a | b)),
+        (BinOp::BitXor, LenVal::Int(a), LenVal::Int(b)) => Ok(LenVal::Int(a ^ b)),
+        (BinOp::Shl, LenVal::Int(a), LenVal::Int(b)) => match u32::try_from(b) {
+            Ok(shift) if shift < 128 => Ok(LenVal::Int(a << shift)),
+            _ => Err(LenMiss::Refused(format!("a shift by `{b}` bits"))),
+        },
+        (BinOp::Shr, LenVal::Int(a), LenVal::Int(b)) => match u32::try_from(b) {
+            Ok(shift) if shift < 128 => Ok(LenVal::Int(a >> shift)),
+            _ => Err(LenMiss::Refused(format!("a shift by `{b}` bits"))),
+        },
+        (BinOp::Eq, a, b) => Ok(LenVal::Bool(a == b)),
+        (BinOp::Ne, a, b) => Ok(LenVal::Bool(a != b)),
+        (BinOp::Lt, LenVal::Int(a), LenVal::Int(b)) => Ok(LenVal::Bool(a < b)),
+        (BinOp::Le, LenVal::Int(a), LenVal::Int(b)) => Ok(LenVal::Bool(a <= b)),
+        (BinOp::Gt, LenVal::Int(a), LenVal::Int(b)) => Ok(LenVal::Bool(a > b)),
+        (BinOp::Ge, LenVal::Int(a), LenVal::Int(b)) => Ok(LenVal::Bool(a >= b)),
+        (BinOp::And, LenVal::Bool(a), LenVal::Bool(b)) => Ok(LenVal::Bool(a && b)),
+        (BinOp::Or, LenVal::Bool(a), LenVal::Bool(b)) => Ok(LenVal::Bool(a || b)),
+        (op, _, _) => Err(LenMiss::Refused(format!("the operator `{}` over these values", op.symbol()))),
+    }
+}
+
+/// One `as` cast over a folded value: a `bool` is 0 or 1, and an integer keeps the
+/// low bits of the type it is cast to, sign-extended when that type is signed —
+/// which is what `as` means, so a cast to a narrow type can change the answer.
+fn len_cast(value: LenVal, ty: &TySrc) -> Result<LenVal, LenMiss> {
+    let int = match ty {
+        TySrc::Int(int) => *int,
+        TySrc::Bool => {
+            return match value {
+                LenVal::Bool(value) => Ok(LenVal::Bool(value)),
+                LenVal::Int(value) => Err(LenMiss::Refused(format!("`{value} as bool`"))),
+            };
+        }
+        TySrc::Named(name) => match IntTy::from_name(name) {
+            Some(int) => int,
+            None => return Err(LenMiss::Refused(format!("a cast to `{name}`, which is not an integer type here"))),
+        },
+        other => return Err(LenMiss::Refused(format!("a cast to `{}`", other.spelling()))),
+    };
+    let bits = int.bits();
+    let value = match value {
+        LenVal::Bool(value) => i128::from(value),
+        LenVal::Int(value) => value,
+    };
+    let bits_mask: u128 = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
+    let raw = (value as u128) & bits_mask;
+    let folded = if int.signed() && bits < 128 && (raw >> (bits - 1)) & 1 == 1 {
+        (raw | !bits_mask) as i128
+    } else {
+        raw as i128
+    };
+    Ok(LenVal::Int(folded))
+}
+
+/// `size_of::<T>()` and `align_of::<T>()`, which are the two calls a crate writes
+/// to size a buffer: the value is the layout this build lays `T` out with, so the
+/// length and the array it sizes cannot disagree.
+fn len_intrinsic(
+    store: &mut Store,
+    res: &mut Resolution,
+    module: ModuleId,
+    callee: &[String],
+    type_args: &[TySrc],
+    span: Span,
+) -> Result<LenVal, LenMiss> {
+    // `size_of` is `core::mem::size_of`, reached through `use core::mem;`, through
+    // `use core::mem::size_of;`, or by its full path. A call to a function the
+    // crate declares under that name is not it.
+    let folds = match callee {
+        [only] => matches!(only.as_str(), "size_of" | "align_of"),
+        [head, name] => head == "mem" && matches!(name.as_str(), "size_of" | "align_of"),
+        [root, head, name] => matches!(root.as_str(), "core" | "std") && head == "mem" && matches!(name.as_str(), "size_of" | "align_of"),
+        _ => false,
+    };
+    if !folds {
+        return Err(LenMiss::Refused(format!("the call `{}`", callee.join("::"))));
+    }
+    let name = callee.last().map(String::as_str).unwrap_or("");
+    let Some(ty_src) = type_args.first() else {
+        return Err(LenMiss::Refused(format!("`{name}` with no type argument")));
+    };
+    let mut scratch = Diags::new();
+    let scope = Scope::plain(&[], None);
+    let Some(ty) = ty_of(store, res, module, ty_src, &scope, "a `size_of` in an array length", span, &mut scratch) else {
+        return Err(LenMiss::Refused(format!("the size of `{}`, a type this build does not lay out here", ty_src.spelling())));
+    };
+    let folded = match name {
+        "align_of" => busty_store::align_of(ty, &res.layouts, &store.tuples),
+        _ => busty_store::size_of(ty, &res.layouts, &store.tuples),
+    };
+    Ok(LenVal::Int(folded as i128))
+}
+
+/// A path in a length expression: a module-level `const` (`TAIL_BYTES`,
+/// `self::LIMIT`, `crate::limits::MAX`, or a name a `use` brought in), folded from
+/// its own initialiser in the module that declared it.
+fn len_path_value(
+    store: &mut Store,
+    res: &mut Resolution,
+    module: ModuleId,
+    segments: &[String],
+    seen: &mut Vec<DefId>,
+) -> Result<LenVal, LenMiss> {
+    let written = segments.join("::");
+    let Some((name, _)) = segments.split_last() else { return Err(LenMiss::Refused("an empty path".to_owned())) };
+    let mut at = module;
+    if segments.len() > 1 {
+        at = match segments[0].as_str() {
+            "crate" => res.root(),
+            "self" => module,
+            "super" => res.module(module).parent.unwrap_or(module),
+            other => match res.lookup_module(store, module, other) {
+                Some(child) => child,
+                None if segments.len() == 2 => {
+                    return Err(LenMiss::Refused(format!(
+                        "`{written}` is an associated constant, and this build folds one only where the whole length is that path"
+                    )));
+                }
+                None => return Err(LenMiss::Refused(format!("`{other}` is not a module in scope"))),
+            },
+        };
+        for step in &segments[1..segments.len() - 1] {
+            match res.lookup_module(store, at, step) {
+                Some(child) => at = child,
+                None => return Err(LenMiss::Refused(format!("`{step}` is not a module in scope"))),
+            }
+        }
+    }
+    let Some(def) = res.lookup_value(store, at, name) else {
+        return Err(LenMiss::Refused(format!("`{written}` is not a constant in scope")));
+    };
+    let Some(item) = res.value_item(def).cloned() else {
+        // The name is bound, so the item exists; a module-level `const` gets its
+        // value row in the pass after the impls, and a field that names one waits
+        // for it. Anything else under that name is not a constant at all.
+        let kind = store.defs.get(def as usize).map(|row| row.kind).unwrap_or(def_kind::OTHER);
+        return if kind == def_kind::CONST {
+            Err(LenMiss::Waiting)
+        } else {
+            Err(LenMiss::Refused(format!("`{written}` is not a constant")))
+        };
+    };
+    if item.is_static {
+        return Err(LenMiss::Refused(format!("`{written}` is a `static`, not a constant")));
+    }
+    if seen.contains(&def) {
+        return Err(LenMiss::Refused(format!("`{written}` is a constant whose value depends on itself")));
+    }
+    seen.push(def);
+    let folded = len_value(store, res, item.module, &item.value, seen);
+    seen.pop();
+    folded.map_err(|miss| match miss {
+        LenMiss::Waiting => LenMiss::Waiting,
+        LenMiss::Refused(reason) => LenMiss::Refused(format!("`{written}` is initialised with {reason}")),
+    })
 }
 
 fn ty_of(
