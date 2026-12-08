@@ -53,6 +53,14 @@ def load_module():
 
 conformance = load_module()
 
+# The writer's own mode, and only the job that owns the writer sets this: the `derive`
+# job of `.github/workflows/busty.yml` writes these artifacts and then runs these
+# tests against the pair it just wrote. On a branch they are skipped, because what they
+# assert is that a corpus and an artifact describing it are made true together — and a
+# branch is not allowed to make that true: its corpus is ahead of master's record by
+# every case it adds, which is the whole point of #112.
+WRITER = os.environ.get("BUSTY_WRITER") == "1"
+
 
 def run(*args):
     return subprocess.run([sys.executable, SCRIPT, "--json", *args], capture_output=True, text=True)
@@ -1339,6 +1347,7 @@ class WriteRefusalTest(unittest.TestCase):
             with open(artifact_path) as f:
                 self.assertEqual(f.read(), "committed\n")
 
+    @unittest.skipUnless(WRITER, "the writer's mode: BUSTY_WRITER is set by the derive job")
     def test_write_reports_whether_there_was_anything_to_commit(self):
         """The writer's `changed` has to reach the JSON the workflow reads, not just the artifact."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -1438,6 +1447,30 @@ class WriteTest(unittest.TestCase):
         with open(self.artifact_path) as f:
             self.assertEqual(f.read(), "committed\n")
 
+    def test_a_branch_corpus_ahead_of_the_artifact_cannot_be_persisted(self):
+        """The branch-mode outcome, and the reason the writer's tests are the writer's.
+
+        A branch that adds a case holds a corpus master's artifact has no row for, and
+        `persist` is the writer's: it refuses, and neither file moves. So a branch
+        cannot quietly publish a measurement of a corpus nobody measured — which is
+        the conflict #112 exists to remove, asserted from the side a branch sees.
+        """
+        corpus = os.path.join(self.dir, "corpus")
+        shutil.copytree(CORPUS, corpus)
+        with open(os.path.join(corpus, "slice", "branch_only.rs"), "w", encoding="utf-8") as f:
+            f.write('// kind = "pass"\n// stdout = "branch\\n"\n// exit = 0\n// ---\nfn main() {}\n')
+        with open(self.artifact_path, "w") as f:
+            f.write("committed\n")
+        before = open(self.page, encoding="utf-8").read()
+        problems = conformance.persist(self.artifact, self.page, self.artifact_path, corpus,
+                                       conformance.load_floor())
+        self.assertTrue(problems, "a corpus master has not measured was persisted")
+        self.assertTrue(any("has no row for" in problem for problem in problems), problems)
+        with open(self.artifact_path) as f:
+            self.assertEqual(f.read(), "committed\n")
+        self.assertEqual(open(self.page, encoding="utf-8").read(), before)
+
+    @unittest.skipUnless(WRITER, "the writer's mode: BUSTY_WRITER is set by the derive job")
     def test_a_page_that_cannot_be_written_leaves_the_artifact_alone(self):
         """Both files move into place together, or neither does."""
         if os.geteuid() == 0:
@@ -1459,6 +1492,7 @@ class WriteTest(unittest.TestCase):
         with open(self.artifact_path) as f:
             self.assertEqual(f.read(), "committed\n")
 
+    @unittest.skipUnless(WRITER, "the writer's mode: BUSTY_WRITER is set by the derive job")
     def test_an_artifact_that_cannot_be_replaced_puts_the_page_back(self):
         """Two renames cannot be atomic, so the second one failing restores the first."""
         with open(self.artifact_path, "w") as f:
@@ -1489,6 +1523,7 @@ class WriteTest(unittest.TestCase):
         self.assertTrue(problems)
         self.assertIn("cannot be read", problems[0])
 
+    @unittest.skipUnless(WRITER, "the writer's mode: BUSTY_WRITER is set by the derive job")
     def test_a_page_that_rederives_is_written_with_the_artifact(self):
         problems = conformance.persist(self.artifact, self.page, self.artifact_path, CORPUS,
                                        conformance.load_floor())
