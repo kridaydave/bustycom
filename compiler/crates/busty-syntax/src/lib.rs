@@ -1724,6 +1724,14 @@ fn fn_tree_of_sig<S: SpanSource>(
     use syn::spanned::Spanned;
     let mut receiver = None;
     let mut params = Vec::new();
+    // `impl Trait` in parameter position is an anonymous type parameter with the
+    // written bounds (`fn f(g: impl FnOnce() -> i64)` is
+    // `fn f<T: FnOnce() -> i64>(g: T)`), so each one becomes a generic parameter
+    // appended after the written list and its position is replaced by that
+    // parameter's name. It is lowered here rather than carried as a type kind
+    // because nothing downstream then has to know the difference: registration,
+    // the call-site instantiation and the body all see one more parameter.
+    let mut anonymous: Vec<GenericParamTree> = Vec::new();
     for arg in &sig.inputs {
         match arg {
             syn::FnArg::Receiver(found) => {
@@ -1736,9 +1744,24 @@ fn fn_tree_of_sig<S: SpanSource>(
                 // `&mut self` on a receiver this build cannot write through is
                 // still parsed: the kind says which, and the checker decides.
             }
-            syn::FnArg::Typed(typed) => params.push(param_tree(typed, lines, file)),
+            syn::FnArg::Typed(typed) => {
+                let mut tree = param_tree(typed, lines, file);
+                if let syn::Type::ImplTrait(written) = typed.ty.as_ref() {
+                    let name = anonymous_param_name(anonymous.len());
+                    let bounds = written.bounds.iter().map(bound_tree).collect();
+                    anonymous.push(GenericParamTree {
+                        name: name.clone(),
+                        span: lines.span_of(written.span(), file),
+                        bounds,
+                    });
+                    tree.ty = TySrc::Named(name);
+                }
+                params.push(tree);
+            }
         }
     }
+    let mut generics = generics_tree(&sig.generics, lines, file);
+    generics.params.extend(anonymous);
     FnTree {
         name: sig.ident.to_string(),
         name_span: lines.span_of(sig.ident.span(), file),
@@ -1749,7 +1772,7 @@ fn fn_tree_of_sig<S: SpanSource>(
             syn::ReturnType::Default => TySrc::Unit,
             syn::ReturnType::Type(_, ty) => ty_src(ty),
         },
-        generics: generics_tree(&sig.generics, lines, file),
+        generics,
         where_clause: sig.generics.where_clause.is_some(),
         attrs,
         unsafety: sig.unsafety.is_some(),
@@ -1759,6 +1782,14 @@ fn fn_tree_of_sig<S: SpanSource>(
         variadic: sig.variadic.is_some(),
         body: block_tree(block, lines, file),
     }
+}
+
+/// The name an `impl Trait` parameter's anonymous type parameter carries. It is
+/// internal — every diagnostic names a parameter as "a type parameter" — and an
+/// identifier cannot collide with it, because `impl Trait` is not one.
+#[cfg(feature = "syn-frontend")]
+fn anonymous_param_name(index: usize) -> String {
+    format!("impl Trait#{index}")
 }
 
 #[cfg(feature = "syn-frontend")]

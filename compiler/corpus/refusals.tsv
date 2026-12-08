@@ -204,3 +204,4 @@ tuple_clone_owned.rs	BUSTY002	a `clone` of a tuple whose elements own something
 tuple_pattern.rs	BUSTY002	a tuple pattern
 tuple_field_name.rs	E0609	no field `x` on type
 wide_literal_overflow.rs	BUSTY003	literal out of range for `i128`
+impl_trait_return.rs	BUSTY002	the return type of `make` is the type
