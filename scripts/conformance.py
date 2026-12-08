@@ -1421,6 +1421,14 @@ def check(page_text, artifact, corpus=CORPUS, floor=None, page_path=PAGE, floor_
     problems = []
     require_artifact(artifact)
     floor = floor if floor is not None else load_floor()
+    # `--corpus` is the caller's argument in both modes. Staleness is the writer's
+    # business, so a branch is not held to the record — but a path that names nothing
+    # is bad input wherever it is passed, and a mode that skipped the load would answer
+    # `--check --corpus /nowhere` with exit 0 and the committed totals.
+    try:
+        load_corpus(corpus)
+    except CaseError as e:
+        raise NoSubject(str(e))
     totals = artifact.get("totals") or {}
     if totals.get("cases") != sum(1 for _ in artifact.get("cases") or []):
         problems.append("the artifact's totals say %s cases and it carries %d rows"
