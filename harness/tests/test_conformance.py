@@ -590,7 +590,7 @@ class GateTest(unittest.TestCase):
     compilers = {"rustc": "rustc 1.96.1 (test)", "bustc": "rustc 1.99.0 (busty compiler 0.1.0)"}
 
     def artifact(self, rows):
-        artifact = {"subject": {"sha256": "abc", "cases": len(rows)},
+        artifact = {"subject": {"corpus": "conformance/corpus", "sha256": "abc", "cases": len(rows)},
                     "totals": conformance.derive_totals(rows),
                     "categories": conformance.derive_categories(rows), "cases": rows,
                     "compilers": dict(self.compilers)}
@@ -617,6 +617,44 @@ class GateTest(unittest.TestCase):
         joined = "\n".join(problems)
         for fragment in fragments:
             self.assertIn(fragment, joined, problems)
+
+    def test_the_branch_mode_does_not_compare_the_run_to_the_record(self):
+        """The mode CI uses on a pull request: a branch that changes one verdict is not stale.
+
+        Asking a branch for the writer's row-by-row agreement is what put `--write`
+        in every branch's diff, and what made any two branches that changed a case
+        conflict.
+        """
+        live = self.artifact([self.row("a"), self.row("b")])
+        committed = self.artifact([self.row("a", verdict="refused"), self.row("b")])
+        # The floor and the committed scoreboard are written in one commit, so they
+        # agree with each other; only the live run differs, which is the branch.
+        floor = self.floor(committed)
+        self.assertTrue(conformance.gate(live, committed, floor, fresh=True),
+                        "the writer's mode has to fail this")
+        self.assertEqual(conformance.gate(live, committed, floor, fresh=False), [])
+
+    def test_the_branch_mode_still_fails_a_record_that_does_not_render(self):
+        """A fabricated scoreboard has to be rendered into the block as well."""
+        live = self.artifact([self.row("a")])
+        committed = self.artifact([self.row("a")])
+        page = conformance.page_with(open(PAGE, encoding="utf-8").read(), conformance.render(committed))
+        self.assertEqual(conformance.gate(live, committed, self.floor(live), fresh=False, page_text=page), [])
+        # A second artifact whose totals the block publishes differently: the page
+        # shows one case and this one holds two.
+        other = self.artifact([self.row("a"), self.row("b")])
+        problems = conformance.gate(live, other, self.floor(other), fresh=False, page_text=page)
+        self.assertTrue(any("does not render" in problem for problem in problems), problems)
+
+    def test_the_branch_mode_fails_totals_that_are_not_the_rows(self):
+        """The pair's own arithmetic, which no branch may make untrue."""
+        live = self.artifact([self.row("a")])
+        committed = self.artifact([self.row("a")])
+        committed["totals"] = dict(committed["totals"], cases=999, passed=999)
+        page = conformance.page_with(open(PAGE, encoding="utf-8").read(),
+                                     conformance.render(self.artifact([self.row("a")])))
+        problems = conformance.gate(live, committed, self.floor(committed), fresh=False, page_text=page)
+        self.assert_fails_with(problems, "the committed scoreboard's totals say 999 cases")
 
     def test_a_matching_run_passes(self):
         live = self.artifact([self.row("a"), self.row("b")])

@@ -58,7 +58,7 @@ ROOT = os.path.dirname(HERE)
 # is where the decision is written down — and `--check` fails when an entry stops
 # existing, so the list cannot rot into guarding nothing.
 DERIVED_FILES = {
-    "conformance/scoreboard.json": ("scripts/conformance.py", "conformance/floor.json"),
+    "conformance/scoreboard.json": ("scripts/conformance.py", None),
     "compiler/slice/phase-stamps.json": ("scripts/compiler_slice.py", None),
     "compiler/slice/phase-stamps-core.json": ("scripts/compiler_slice.py", None),
     "experiments/compat-inventory/results/inventory.json": ("scripts/compat_inventory.py", None),
@@ -81,11 +81,6 @@ CORPUS = "compiler/corpus"
 REGION = re.compile(r"<!--\s*(/)?([a-z0-9-]+:[a-z0-9-]+)\b([^>]*)-->")
 RENDERED_BY = re.compile(r"\bby\s+([\w./-]+\.(?:py|rs|sh|mjs|js))\b")
 RENDERED_FROM = re.compile(r"\brendered from\s+([\w./*-]+\.(?:json|tsv|md))\b")
-
-# A commit the writer makes: its whole point is to change these files, so this check
-# does not speak for it.
-WRITER_SUBJECT = re.compile(r"^chore\(derived\):")
-
 
 class NoBase(Exception):
     """The base revision this check needs is not in this clone."""
@@ -266,19 +261,23 @@ def change_set(base, cwd=None):
     return out
 
 
-def check(base=None, cwd=None):
-    """The gate: what this branch changed that it may not."""
+def check(base=None, cwd=None, writer=False):
+    """The gate: what this branch changed that it may not.
+
+    `writer` is the writer itself, which is the only caller allowed to say so — the
+    workflow that owns these files, on master. It is not inferred from a commit
+    title: a branch writes its own titles, so a title is a branch exempting itself,
+    which is the shape this gate exists to refuse.
+    """
     root = cwd or ROOT
+    if writer:
+        return []
     resolved = base_of(base, cwd=root)
     # Judged from where this branch diverged, not from where the base has got to: a
     # branch that is behind master holds none of master's newer lines, and a plain
     # two-dot diff from master's tip would read every one of them as this branch
     # deleting them — including the ones a generated file gained.
     resolved = git("merge-base", resolved, "HEAD", cwd=root, check=False).stdout.strip() or resolved
-    subjects = [line for line in git("log", "--format=%s", "%s..HEAD" % resolved, cwd=root,
-                                     check=False).stdout.splitlines() if line.strip()]
-    if subjects and all(WRITER_SUBJECT.match(line) for line in subjects):
-        return []
     problems = judged(change_set(resolved, cwd=root))
     # A marker a merge left behind is the same class arriving by hand: it is not
     # code, it is a resolution nobody finished, and it reads as prose in a table.
@@ -354,8 +353,10 @@ def raise_corpus_floors(root=ROOT):
 
 # --- the conflict markers ---------------------------------------------------
 
-MARKERS = {"open": re.compile(r"^<{7}(?: |$)"), "close": re.compile(r"^>{7}(?: |$)")}
-SEPARATOR = re.compile(r"^={7}$")
+# Indented markers are still markers (a conflict inside an indented block keeps the
+# indentation), and so is one with nothing after the run of characters.
+MARKERS = {"open": re.compile(r"^[ \t]*<{7}(?:[ \t]|$)"), "close": re.compile(r"^[ \t]*>{7}(?:[ \t]|$)")}
+SEPARATOR = re.compile(r"^[ \t]*={7}[ \t]*$")
 
 
 def marker_findings(root=ROOT, paths=None):
@@ -606,7 +607,7 @@ def mutate():
         ("the scoreboard carried with its renderer", False,
          {"conformance/scoreboard.json": {"base_text": "{}", "head_text": '{"a": 1}'},
           "scripts/conformance.py": {"base_text": "x", "head_text": "y"}}),
-        ("the scoreboard carried with its input", False,
+        ("the scoreboard carried with an unrelated committed file", True,
          {"conformance/scoreboard.json": {"base_text": "{}", "head_text": '{"a": 1}'},
           "conformance/floor.json": {"base_text": "{}", "head_text": "{}"}}),
         ("a floor raised by a branch", True,
@@ -654,6 +655,9 @@ def main(argv=None):
     what.add_argument("--raise-floors", action="store_true",
                       help="the writer: raise compiler/corpus/floor.tsv to what the corpus holds")
     ap.add_argument("--legacy", action="store_true", help="with --simulate: add what a branch had to write before")
+    ap.add_argument("--writer", action="store_true",
+                    help="this caller is the writer on master (.github/workflows/derived-write.yml); never inferred "
+                         "from a commit title, which a branch writes for itself")
     ap.add_argument("--base", help="the revision to judge against (default: origin/master)")
     ap.add_argument("--repo", default=ROOT, help="the repository to simulate in")
     ap.add_argument("--text", action="store_true", help="human output; JSON is the default")
@@ -692,7 +696,7 @@ def main(argv=None):
                         for row in findings]
             return report(not problems, problems, args.text, {"markers": findings})
         base = base_of(args.base)
-        problems = check(args.base)
+        problems = check(args.base, writer=args.writer)
         return report(not problems, problems, args.text, {"base": base})
     except NoBase as e:
         if args.text:

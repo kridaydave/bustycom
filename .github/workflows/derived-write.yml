@@ -63,7 +63,15 @@ jobs:
         # `--as-writer` is the only thing that may pass `--write`. It raises both rungs
         # to what it measured and is then held to leaving no slack, so a red exit here
         # is a regression on master rather than a stale file.
-        run: ./scripts/conformance.py --write --as-writer --text | tee write.json
+        #
+        # No pipe, and `pipefail` if there ever is one: `--write` persists the artifact
+        # *before* it decides its exit code, so a step whose status is `tee`'s would
+        # commit a run that failed the floor. The record goes to a file by redirection,
+        # which cannot swallow the exit status.
+        run: |
+          set -o pipefail
+          ./scripts/conformance.py --write --as-writer --json > write.json
+          test -s write.json
       - name: Keep the record
         if: always()
         uses: actions/upload-artifact@v4
@@ -91,6 +99,18 @@ jobs:
         if: always()
         run: |
           set -euo pipefail
-          if [ -f write.json ]; then
-            python3 -c "import json;d=json.load(open('write.json'));t=d['totals'];g=d['gate'];print('### derived-write');print('- %s cases, %s passed, %s refused, %s failed'%(t['cases'],t['passed'],t['refused'],t['failed']));print('- floor %s passed of %s cases, slack %s'%(g['min_passed'],g['min_cases'],g['slack']));print('- ok: %s'%g['ok']);[print('  - '+r) for r in g['reasons']]" >> "$GITHUB_STEP_SUMMARY"
+          if [ -s write.json ]; then
+            python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY" || true
+          import json
+          document = json.load(open("write.json"))
+          totals, gate = document.get("totals") or {}, document.get("gate") or {}
+          print("### derived-write")
+          print("- %s cases, %s passed, %s refused, %s failed"
+                % (totals.get("cases"), totals.get("passed"), totals.get("refused"), totals.get("failed")))
+          print("- floor %s passed of %s cases, slack %s"
+                % (gate.get("min_passed"), gate.get("min_cases"), gate.get("slack")))
+          print("- ok: %s" % gate.get("ok"))
+          for reason in gate.get("reasons") or []:
+              print("  - %s" % reason)
+          PY
           fi

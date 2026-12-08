@@ -1532,7 +1532,41 @@ def stale_records(artifact, committed):
     return problems
 
 
-def gate(artifact, committed, floor, floor_path=FLOOR, fresh=True, tight=False):
+def committed_pair_problems(committed, page_text, page_path=PAGE):
+    """The published pair on its own: the committed scoreboard against its block.
+
+    This is the one comparison a branch *can* be held to without a corpus run. The
+    writer's `fresh` mode asks whether the committed scoreboard is this run, which a
+    branch that changes one verdict always fails; this asks only whether the block
+    the README publishes is the block the committed artifact renders, and whether
+    that artifact's own totals are its own rows. Neither depends on the branch's
+    corpus, so neither turns a case into a conflict — and a fabricated scoreboard has
+    to be rendered into the block as well, which is a change to the renderer.
+    """
+    problems = []
+    block_start, block_end = block_of(page_text, page_path)
+    published = page_text[block_start:block_end].strip()
+    rendered = render(committed).strip()
+    if published != rendered:
+        problems.append("%s publishes a conformance block that %s does not render: the two are written in one "
+                        "commit by the writer" % (_label(page_path, "README.md"),
+                                                  _label(ARTIFACT, "conformance/scoreboard.json")))
+    rows = committed.get("cases") or []
+    derived = derive_totals(rows)
+    for field in ("cases", "passed", "refused", "failed", "passed_behaviour", "passed_diagnostic",
+                  "passed_promoted"):
+        if (committed.get("totals") or {}).get(field) != derived[field]:
+            problems.append("the committed scoreboard's totals say %s %s and its %d rows say %d"
+                            % ((committed.get("totals") or {}).get(field), field, len(rows), derived[field]))
+    if committed.get("categories") != derive_categories(rows):
+        problems.append("the committed scoreboard's category table is not the one its %d rows derive" % len(rows))
+    if (committed.get("subject") or {}).get("cases") != len(rows):
+        problems.append("the committed scoreboard's subject is %s cases and it carries %d rows"
+                        % ((committed.get("subject") or {}).get("cases"), len(rows)))
+    return problems
+
+
+def gate(artifact, committed, floor, floor_path=FLOOR, fresh=True, tight=False, page_text=None):
     """The live run against the floor, and — for the writer — against the record.
 
     Two modes, because they ask two questions and only one of them can be asked on a
@@ -1551,6 +1585,10 @@ def gate(artifact, committed, floor, floor_path=FLOOR, fresh=True, tight=False):
     and the job that owns these files rewrites master within the hour.
     """
     problems = list(stale_records(artifact, committed)) if fresh else []
+    if not fresh and page_text is not None:
+        # Not the run against the record — that is the writer's — but the record
+        # against what it publishes, which no branch may make untrue.
+        problems.extend(committed_pair_problems(committed, page_text))
     # The floor and the scoreboard are written in one commit by one writer, so a
     # scoreboard recording a different floor is a floor edited on its own — the shape
     # a hand-lowered rung takes when the corpus was not shrunk to match.
@@ -1804,8 +1842,16 @@ def main(argv=None):
                 # rows, the subject digest and the compiler block, not only the verdict.
                 # A reviewer is told to open it before the code, and a verdict with no
                 # rows is a claim nothing in it can be checked against.
+                page_text = None
+                if not args.as_writer:
+                    try:
+                        with open(args.page, encoding="utf-8") as f:
+                            page_text = f.read()
+                    except OSError as e:
+                        problems = ["%s: %s" % (_label(args.page, "README.md"), e)]
+                        return report(False, problems, artifact, text=args.text)
                 problems = gate(artifact, committed, floor, args.floor, fresh=args.as_writer,
-                                tight=args.as_writer)
+                                tight=args.as_writer, page_text=page_text)
                 if not args.as_writer:
                     # Reported, not failed: freshness is the writer's invariant, and a
                     # branch that changes a verdict is stale by definition until the

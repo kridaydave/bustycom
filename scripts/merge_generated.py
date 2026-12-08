@@ -25,20 +25,37 @@ import sys
 STAMPS = ("measured_at", "generated_at", "at", "written_at")
 
 
+def stamps(document):
+    """Every timestamp claim in a document, at any depth.
+
+    Not only the top level: the inventory keeps its own under `provenance`, and a
+    driver that could not see it would keep whichever side it was handed rather than
+    the newer one.
+    """
+    found = []
+    stack = [document]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key in STAMPS and isinstance(value, str) and value:
+                    found.append(value)
+                elif isinstance(value, (dict, list)):
+                    stack.append(value)
+        elif isinstance(node, list):
+            stack.extend(item for item in node if isinstance(item, (dict, list)))
+    return found
+
+
 def stamp(path):
-    """The file's own timestamp claim, or None if it has none or is not JSON."""
+    """The file's latest timestamp claim, or None if it has none or is not JSON."""
     try:
         with open(path, encoding="utf-8") as f:
             document = json.load(f)
     except (OSError, ValueError):
         return None
-    if not isinstance(document, dict):
-        return None
-    for key in STAMPS:
-        value = document.get(key)
-        if isinstance(value, str) and value:
-            return value
-    return None
+    found = stamps(document)
+    return max(found) if found else None
 
 
 def main(argv):

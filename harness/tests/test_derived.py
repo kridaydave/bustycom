@@ -160,19 +160,46 @@ class GateEndToEndTest(unittest.TestCase):
         self.commit("re-render")
         self.assertEqual(check_derived.check(base="HEAD~1", cwd=self.dir), [])
 
-    def test_a_branch_behind_the_base_does_not_read_as_a_deletion(self):
-        """The diff is from where the branch diverged, not from the base's tip."""
-        self.edit("conformance/scoreboard.json", '{"host": "the branch"}\n')
-        self.commit("branch change")
-        sibling = os.path.join(self.dir, "conformance", "scoreboard.json")
-        with open(sibling, "w") as f:
-            f.write('{"host": "the base moved on"}\n')
-        self.commit("base moves on")
-        # The branch is now one commit behind its own base and the only file it
-        # touched is the artifact; a two-dot diff from HEAD would call the base's line
-        # a deletion, and the finding has to name the edit rather than a removal.
-        problems = check_derived.check(base="HEAD~1", cwd=self.dir)
-        self.assertTrue(all("conformance/scoreboard.json" in problem for problem in problems), problems)
+    def test_a_branch_behind_the_base_does_not_read_as_a_base_change(self):
+        """The diff is from where the branch diverged, not from the base's tip.
+
+        The fixture forks on purpose: the branch edits prose outside a rendered
+        region while the base edits prose inside it, so a two-dot diff from the base
+        reads the base's own edit as this branch deleting the region. Only a diff
+        from the merge base is quiet, which is what makes this case discriminating.
+        """
+        import subprocess
+        region = "<!-- sim:block (rendered from a.json by scripts/render.py) -->\nrendered\n<!-- /sim:block -->\n"
+        self.edit("page.md", "intro\n" + region + "tail\n")
+        self.commit("the page, with a region")
+        forked = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.dir, capture_output=True,
+                                text=True).stdout.strip()
+        # The base moves on inside the region.
+        self.edit("page.md", "intro\n" + region.replace("rendered", "rendered again") + "tail\n")
+        self.edit("scripts/render.py", "# renders it\n")
+        self.commit("the base re-renders")
+        # The branch edits prose well outside it, from the fork point.
+        subprocess.run(["git", "checkout", "-q", "-B", "side", forked], cwd=self.dir, check=True)
+        self.edit("page.md", "intro, rewritten\n" + region + "tail\n")
+        self.commit("the branch edits the prose")
+        problems = check_derived.check(base="master", cwd=self.dir)
+        self.assertEqual(problems, [], "a branch that never touched the region was blamed for it")
+
+    def test_a_region_edit_in_the_branch_is_still_found(self):
+        """The other half: the same fixture, edited inside the region, must fail."""
+        import subprocess
+        region = "<!-- sim:block (rendered from a.json by scripts/render.py) -->\nrendered\n<!-- /sim:block -->\n"
+        self.edit("page.md", "intro\n" + region + "tail\n")
+        self.commit("the page, with a region")
+        forked = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.dir, capture_output=True,
+                                text=True).stdout.strip()
+        self.edit("page.md", "intro\n" + region.replace("rendered", "edited by hand") + "tail\n")
+        self.commit("edit the region")
+        subprocess.run(["git", "checkout", "-q", "-B", "side", forked], cwd=self.dir, check=True)
+        self.edit("page.md", "intro\n" + region.replace("rendered", "edited by hand") + "tail\n")
+        self.commit("the same edit, on the branch")
+        problems = check_derived.check(base="master", cwd=self.dir)
+        self.assertTrue(any("sim:block" in problem for problem in problems), problems)
 
 
 class MarkerTest(unittest.TestCase):

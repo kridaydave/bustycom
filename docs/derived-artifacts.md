@@ -1,23 +1,30 @@
 # Derived artifacts: one writer, and what a branch may not touch
 
-Six threads land compiler features in parallel on this repository, and in one
-eight-hour window (2026-12-08, 04:09–13:25 UTC) they merged twenty pull requests
-that overlapped in **64 pairs**. **47 of those 64 pairs (73%) touched at least one
-file neither branch was really editing**: the number a run produces, not the code
-that produces it. Nineteen landings' worth of timeline shows **12 rebase events
-across 8 landings** — `#88` rebuilt three times, `#93` and `#99` twice each — and a
-squash-merged history records the rebase, not the conflict that forced it.
+Six threads land compiler features in parallel on this repository. Over the twenty
+merges from 2026-12-08 04:55:27Z to 13:25:49Z — eight and a half hours, PRs 85, 83,
+84, 86, 82, 90, 88, 89, 81, 92, 91, 87, 93, 94, 96, 95, 99, 98, 102, 100 — those
+landings had overlapping open windows in **64 pairs**, and **50 of those 64 (78%)**
+touched at least one file that is a *generated copy* of something the tree already
+holds rather than the code being changed.
 
-The files, out of the last twenty merges:
+Method, because the history cannot answer this directly: every landing is a squash
+merge, so `git log --merges` has one merge in its whole life and the conflict itself
+is not recorded. The figures are reconstructed from PR metadata — each PR's
+`createdAt`/`mergedAt` (a pair overlaps when one opened before the other merged) and
+its file list — and the rebases from the `head_ref_force_pushed` events on each PR's
+timeline. There were **16 rebase events across 9 landings**: `#100` four times, `#88`
+three, `#93` and `#99` twice each, and `#81`, `#82`, `#86`, `#95`, `#96` once. A
+rebase is the trace a conflict leaves; the conflict itself is not in the log.
 
-| file | landings out of 20 | why every one of them wrote it |
-|---|---:|---|
-| `compiler/corpus/README.md` | 16 | a row in the program table, and the word "fifty" in the prose |
-| `compiler/crates/busty-driver/tests/corpus_diff.rs` | 13 | three exact counts (51, 165, 80) |
-| `README.md` | 13 | the conformance block, rendered from the scoreboard |
-| `compiler/corpus/refusals.tsv` | 12 | a row appended at end of file |
-| `conformance/scoreboard.json` | 11 | the artifact `--write` regenerates |
-| `conformance/floor.json` | 10 | `min_cases` and `min_passed`, exact in both directions |
+| file | landings out of 20 | overlapping pairs that share it | why every one of them wrote it |
+|---|---:|---:|---|
+| `compiler/corpus/README.md` | 17 | 50 | a row in the program table, and the word "fifty" in the prose |
+| `compiler/crates/busty-driver/tests/corpus_diff.rs` | 14 | 35 | three exact counts (51, 165, 80) |
+| `README.md` | 14 | 39 | the conformance block, rendered from the scoreboard |
+| `compiler/corpus/refusals.tsv` | 13 | 26 | a row appended at end of file |
+| `conformance/scoreboard.json` | 12 | 22 | the artifact `--write` regenerates |
+| `conformance/floor.json` | 11 | 19 | `min_cases` and `min_passed`, exact in both directions |
+| `compiler/slice/phase-stamps{,-core}.json` | 4 each | 6 each | re-measured by any branch that changes the slice |
 
 None of these is a code change. Each is a *copy* of something the tree already holds
 — a count, a table row, a rendering — and a copy that every branch writes is a line
@@ -33,7 +40,10 @@ can recompute were in the diff, where a merge cannot recompute them.**
 rendered region's marker names its renderer (`<!-- name:key (rendered from A by B)
 -->`), and a whole-file artifact is listed with its producer. There is no exemption
 list — one rule over every marked block in the repository, plus the artifacts a
-writer on master owns.
+writer on master owns. The one caller that is not a branch is the writer itself, and
+it says so with `--writer` rather than by titling its commit `chore(derived):`: a
+branch writes its own commit titles, so a title-matching exemption would be a branch
+exempting itself.
 
 So a branch that adds a corpus case now writes: the case file, and nothing else.
 
@@ -68,9 +78,12 @@ or dropped a row fails the test rather than the review.
 **Whole-file artifacts take the newer side.** `conformance/scoreboard.json`, the two
 phase-stamp files, the inventory and the macro-host cost artifact are
 `merge=busty-generated`, a shipped driver (`scripts/merge_generated.py`) that keeps
-the side with the later `measured_at` instead of writing conflict markers. A merge of
-two regenerations is never meaningful; the driver is what makes that merge stop
-asking a person, and the writer is what makes the result true again. Register it in a
+the side with the later timestamp instead of writing conflict markers. The stamp is
+read at any depth — the inventory keeps its own under `provenance` — and a file with
+no stamp at all has no order, so the driver keeps the side it was merging into and
+says so on stderr; the next measurement replaces it. A merge of two regenerations is
+never meaningful; the driver is what makes that merge stop asking a person, and the
+writer is what makes the result true again. Register it in a
 clone with `scripts/install_merge_drivers.sh` — `busty.yml` runs it before the gate,
 so CI has the same git configuration a person does.
 
