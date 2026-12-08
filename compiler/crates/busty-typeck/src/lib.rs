@@ -1254,15 +1254,24 @@ impl<'a> Checker<'a> {
     fn expect(&mut self, span: Span, ty: Ty, expected: Option<Ty>) -> Result<Ty, ()> {
         match expected {
             None => Ok(self.representative(ty)),
-            Some(expected) => match self.unify(ty, expected) {
-                // A diverging expression keeps its own type: `!` agrees with
-                // everything, and answering the expected type instead is what made a
-                // closure whose tail cannot complete look like a value of the return
-                // slot, leaving that slot open (`let a = || loop {};`).
-                Some(_) if matches!(self.representative(ty), Ty::Never) => Ok(Ty::Never),
-                Some(ty) => Ok(self.representative(ty)),
-                None => self.mismatch(span, expected, ty),
-            },
+            Some(expected) => {
+                // A diverging expression keeps `!` where the position has no type of
+                // its own yet — an open slot, which is what a closure that declared
+                // no return type holds — so that slot settles on `!` instead of
+                // staying open (`let a = || loop {};`). Where the position *does*
+                // ask for a type, that type is the expression's answer: an annotated
+                // `let` and a struct field store what they declared, not `!`.
+                let diverges = matches!(self.representative(ty), Ty::Never);
+                let open = matches!(
+                    self.representative(expected),
+                    Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_)
+                );
+                match self.unify(ty, expected) {
+                    Some(_) if diverges && open => Ok(Ty::Never),
+                    Some(ty) => Ok(self.representative(ty)),
+                    None => self.mismatch(span, expected, ty),
+                }
+            }
         }
     }
 
