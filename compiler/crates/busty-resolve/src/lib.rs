@@ -212,6 +212,29 @@ pub struct Method {
     pub sig: FnSig,
 }
 
+/// One associated type a `trait` declares: `type Buffer;` with the bounds every
+/// binding of it must satisfy.
+#[derive(Clone, Debug)]
+pub struct AssocTyDecl {
+    pub name: String,
+    /// The traits a binding must implement, by def.
+    pub bounds: Vec<DefId>,
+    /// Whether the declaration wrote `: 'static`. Nothing is checked for it: a
+    /// binding this build can name holds no borrowed reference, so the bound holds.
+    pub static_bound: bool,
+    pub span: Span,
+}
+
+/// One projection: a type written as `Self::Buffer` or `T::Item`. The row is the
+/// self type and the name; the type it stands for is read from the `impl` that
+/// supplies the binding, at the point the self type is concrete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProjRow {
+    pub self_ty: Ty,
+    pub trait_def: DefId,
+    pub name: StrId,
+}
+
 /// One method a `trait` declares. Its own signature is a template with `Self` as
 /// [`Ty::Param`] 0 and is read for arity, receiver kind and diagnostics; the body
 /// a call runs is the impl's own method, whose signature is concrete.
@@ -231,9 +254,14 @@ pub struct TraitDef {
     pub name: String,
     pub methods: Vec<TraitMethod>,
     pub consts: Vec<(String, Ty, Span)>,
-    /// The traits this one requires (`trait Error: Display`), resolved in the
-    /// order the declaration wrote them. A trait object's vtable flattens them,
-    /// so this is what says which methods a `dyn` value has beyond its own.
+    /// The associated types the declaration promises, in the order written. An
+    /// impl owes a binding for each; a use of one is a projection.
+    pub assoc_types: Vec<AssocTyDecl>,
+    /// The traits written after the colon, resolved in the order the declaration
+    /// wrote them. An impl of this trait exists only where the type implements each
+    /// of them, a bound on this trait implies them (which is how `T: Encode`
+    /// reaches `Sealed`'s associated type), and a trait object's vtable flattens
+    /// them, so this is what says which methods a `dyn` value has beyond its own.
     pub supertraits: Vec<DefId>,
     /// Whether this is one of the language's own traits (`Drop`, `Deref`,
     /// `DerefMut`) rather than one the crate declares. A user `trait Drop` shadows
@@ -257,6 +285,9 @@ pub struct ImplHeader {
     pub trait_def: Option<DefId>,
     pub self_ty: Ty,
     pub span: Span,
+    /// The associated type bindings the block declares, with the types it gave
+    /// them; a projection reads one of these through the self type's match.
+    pub assoc: Vec<(String, Ty)>,
 }
 
 /// One `impl Deref for T` (or `DerefMut`): what `T` dereferences to and the
@@ -441,6 +472,10 @@ pub struct Resolution {
     pub methods: Vec<Method>,
     pub traits: Vec<TraitDef>,
     pub impls: Vec<ImplHeader>,
+    /// Every projection the crate wrote, by index: the self type and the name it
+    /// selects. [`Ty::Assoc`] holds the index, and a projection reaches a concrete
+    /// type only when its self type does.
+    pub projections: Vec<ProjRow>,
     /// The types a `Copy` impl covers, by head def: what `move_out` and `is_copy_ty`
     /// ask on every read, answered in one lookup rather than a scan of every impl
     /// in the crate.
@@ -1046,6 +1081,26 @@ impl Resolution {
         }
     }
 
+    /// The trait a bound or an `impl` header names, resolved from the module the
+    /// item was written in: a bare name, a module-qualified path (`private::Sealed`,
+    /// which is how a sealed trait is spelled), or one of the prelude's own. The
+    /// path walk is what makes a private module's trait nameable from inside it and
+    /// unnameable outside, which is the whole of what sealing a trait means here.
+    pub fn trait_path(&self, store: &Store, from: ModuleId, path: &str) -> Option<DefId> {
+        if !path.contains("::") {
+            if let Some(found) = self.lookup_trait(store, path) {
+                return Some(found.def);
+            }
+        }
+        let segments: Vec<String> = path.split("::").map(|part| part.to_owned()).collect();
+        if let Ok(def) = self.item_path(store, from, &segments, false, Namespace::Type, Span::DUMMY) {
+            if self.trait_of(def).is_some() {
+                return Some(def);
+            }
+        }
+        self.lookup_trait(store, path).map(|found| found.def)
+    }
+
     pub fn trait_of(&self, def: DefId) -> Option<&TraitDef> {
         self.traits.iter().find(|trait_def| trait_def.def == def)
     }
@@ -1148,6 +1203,9 @@ impl Resolution {
             // A closure, a function pointer, a function item and a captured
             // address are concrete types: they hold no parameter and no variable.
             Ty::Closure(_) | Ty::FnPtr(_) | Ty::FnItem(_) | Ty::Ptr(_) => true,
+            // A projection is never a settled type: it stands for a binding an
+            // `impl` supplies, and it reaches one only where the self type does.
+            Ty::Assoc(_) | Ty::AssocRef { .. } => false,
             _ => false,
         }
     }
@@ -1170,6 +1228,29 @@ impl Resolution {
     /// `Pair<T>`'s fields read as `Pair<i32>`'s fields while the arguments may
     /// still be open. This is the type a body is checked in.
     pub fn subst_shape(&mut self, store: &mut Store, ty: Ty, args: &[Ty]) -> Ty {
+        // A projection is resolved before the empty-argument return: its self type
+        // may already be concrete, and then there is nothing left to substitute.
+        match ty {
+            Ty::Assoc(id) => {
+                let Some(row) = self.projection_row(id) else { return ty };
+                let self_ty = self.subst_shape(store, row.self_ty, args);
+                return self.normalise_assoc(store, row, self_ty).unwrap_or(ty);
+            }
+            Ty::AssocRef { assoc, mutable } => {
+                let Some(row) = self.projection_row(assoc) else { return ty };
+                let self_ty = self.subst_shape(store, row.self_ty, args);
+                let Some(resolved) = self.normalise_assoc(store, row, self_ty) else { return ty };
+                return match resolved {
+                    Ty::Adt(def) => Ty::Ref { def, mutable },
+                    Ty::App(app) => Ty::AppRef { app, mutable },
+                    Ty::Assoc(id) => Ty::AssocRef { assoc: id, mutable },
+                    Ty::Param(index) => Ty::ParamRef { index, mutable },
+                    Ty::GenVar(var) => Ty::GenRef { var, mutable },
+                    other => other,
+                };
+            }
+            _ => {}
+        }
         if args.is_empty() {
             return ty;
         }
@@ -1444,6 +1525,154 @@ impl Resolution {
         )
     }
 
+    /// The self types an `impl` of `trait_def` binds `name` to `binding` for: what
+    /// a projection over an argument not yet settled is read backwards through, so
+    /// `&mut T::Buffer` meeting `&mut Count` can tell that `T` is `u8`. An impl with
+    /// parameters of its own is left out, because its self type is not one type.
+    pub fn assoc_sources(&self, trait_def: DefId, name: &str, binding: Ty) -> Vec<Ty> {
+        let mut out: Vec<Ty> = Vec::new();
+        for header in &self.impls {
+            if header.trait_def != Some(trait_def) || !header.params.is_empty() {
+                continue;
+            }
+            let Some((_, bound)) = header.assoc.iter().find(|(declared, _)| declared == name) else { continue };
+            if *bound == binding && !out.contains(&header.self_ty) {
+                out.push(header.self_ty);
+            }
+        }
+        out
+    }
+
+    /// The type an associated type names for a self type that is already resolved:
+    /// the binding the impl gives it when the self type is concrete, and a
+    /// projection over it when not.
+    pub fn assoc_of(
+        &mut self,
+        store: &mut Store,
+        self_ty: Ty,
+        trait_def: DefId,
+        name: &str,
+        span: Span,
+        what: &str,
+        diags: &mut Diags,
+    ) -> Option<Ty> {
+        if self.is_closed(self_ty) {
+            if let Some(ty) = self.assoc_unique(store, self_ty, trait_def, name) {
+                return Some(ty);
+            }
+            diags.error(
+                Code::TRAIT_NOT_IMPLEMENTED,
+                span,
+                format!(
+                    "the trait bound `{}: {}` is not satisfied: the associated type `{name}` has no binding without it: {what}",
+                    self.ty_name(self_ty),
+                    self.trait_name(store, trait_def)
+                ),
+            );
+            return None;
+        }
+        Some(self.projection(store, self_ty, trait_def, name))
+    }
+
+    /// Intern a projection: two writes of the same `Self::Buffer` are one row.
+    pub fn projection(&mut self, store: &mut Store, self_ty: Ty, trait_def: DefId, name: &str) -> Ty {
+        let name = store.intern_str(name);
+        if let Some(position) = self
+            .projections
+            .iter()
+            .position(|row| row.self_ty == self_ty && row.trait_def == trait_def && row.name == name)
+        {
+            return Ty::Assoc(position as u32);
+        }
+        self.projections.push(ProjRow { self_ty, trait_def, name });
+        Ty::Assoc((self.projections.len() - 1) as u32)
+    }
+
+    /// The row a `Ty::Assoc` indexes.
+    pub fn projection_row(&self, id: u32) -> Option<ProjRow> {
+        self.projections.get(id as usize).copied()
+    }
+
+    /// The trait that declares an associated type of this name, walking the
+    /// supertraits of `trait_def`: `T: Encode` reaches `Sealed`'s `Buffer` through
+    /// `Encode: Sealed`, and the binding is read from `Sealed`'s impl because that
+    /// is the trait whose block declares it.
+    pub fn assoc_declaring(&self, trait_def: DefId, name: &str) -> Option<DefId> {
+        let mut stack = vec![trait_def];
+        let mut seen: Vec<DefId> = Vec::new();
+        while let Some(def) = stack.pop() {
+            if seen.contains(&def) || seen.len() > 32 {
+                continue;
+            }
+            seen.push(def);
+            let Some(decl) = self.trait_of(def) else { continue };
+            if decl.assoc_types.iter().any(|assoc| assoc.name == name) {
+                return Some(def);
+            }
+            stack.extend(decl.supertraits.iter().copied());
+        }
+        None
+    }
+
+    /// Whether a trait declares an associated type of this name, its own or one of
+    /// its supertraits'. A name it does not declare is rustc's `E0220`.
+    pub fn declares_assoc(&self, trait_def: DefId, name: &str) -> bool {
+        self.assoc_declaring(trait_def, name).is_some()
+    }
+
+    /// The types the crate's impls bind to `name` when the self type is `self_ty`,
+    /// one per matching impl, with the impl's own parameters substituted by what
+    /// the match bound them to. An impl whose parameter bounds do not hold for
+    /// those arguments does not answer.
+    pub fn assoc_bindings(&mut self, store: &mut Store, self_ty: Ty, trait_def: Option<DefId>, name: &str) -> Vec<Ty> {
+        let headers: Vec<(Ty, Vec<GenericParam>, Vec<(String, Ty)>)> = self
+            .impls
+            .iter()
+            .filter(|header| trait_def.is_none_or(|wanted| header.trait_def == Some(wanted)))
+            .map(|header| (header.self_ty, header.params.clone(), header.assoc.clone()))
+            .collect();
+        let mut out: Vec<Ty> = Vec::new();
+        for (template, params, assoc) in headers {
+            let Some((_, binding)) = assoc.iter().find(|(declared, _)| declared == name) else { continue };
+            let mut binds: Vec<Option<Ty>> = vec![None; params.len()];
+            if !self.match_template(template, self_ty, &mut binds) {
+                continue;
+            }
+            let args: Vec<Ty> = binds.into_iter().map(|slot| slot.unwrap_or(Ty::Unit)).collect();
+            if !self.bounds_hold(&params, &args) {
+                continue;
+            }
+            if let Some(ty) = self.subst_ty(store, *binding, &args) {
+                if !out.contains(&ty) {
+                    out.push(ty);
+                }
+            }
+        }
+        out
+    }
+
+    /// The one type a projection over this self type selects. `None` means no impl
+    /// answers — a projection a caller cannot name a type for — and two different
+    /// answers is the caller's ambiguity, not this function's.
+    pub fn assoc_unique(&mut self, store: &mut Store, self_ty: Ty, trait_def: DefId, name: &str) -> Option<Ty> {
+        let mut found = self.assoc_bindings(store, self_ty, Some(trait_def), name);
+        match found.len() {
+            1 => found.pop(),
+            _ => None,
+        }
+    }
+
+    /// Resolve one projection as far as this crate can: with a concrete self type
+    /// it is the binding its `impl` gave, and with an open one it stays a
+    /// projection over the substituted self type.
+    fn normalise_assoc(&mut self, store: &mut Store, row: ProjRow, self_ty: Ty) -> Option<Ty> {
+        let name = store.get_str(row.name).unwrap_or_default().to_owned();
+        match self.assoc_unique(store, self_ty, row.trait_def, &name) {
+            Some(ty) => Some(ty),
+            None => Some(self.projection(store, self_ty, row.trait_def, &name)),
+        }
+    }
+
     /// Whether `ty` implements `trait_def`, through some impl in this crate. The
     /// query is *matched* against each impl's self type, not compared by head: an
     /// impl for `Wrap<i64>` does not answer for `Wrap<bool>`. An impl's own
@@ -1689,6 +1918,29 @@ impl Resolution {
     /// argument, and an instantiated type's arguments are substituted and the
     /// type re-instantiated, which is what turns `Pair<T>` into `Pair<i32>`.
     pub fn subst_ty(&mut self, store: &mut Store, ty: Ty, args: &[Ty]) -> Option<Ty> {
+        // As in `subst_shape`: a projection is normalised first, because its self
+        // type may be concrete with nothing left to substitute.
+        match ty {
+            Ty::Assoc(id) => {
+                let row = self.projection_row(id)?;
+                let self_ty = self.subst_shape(store, row.self_ty, args);
+                return self.normalise_assoc(store, row, self_ty);
+            }
+            Ty::AssocRef { assoc, mutable } => {
+                let row = self.projection_row(assoc)?;
+                let self_ty = self.subst_shape(store, row.self_ty, args);
+                return match self.normalise_assoc(store, row, self_ty)? {
+                    Ty::Adt(def) => Some(Ty::Ref { def, mutable }),
+                    Ty::App(app) => Some(Ty::AppRef { app, mutable }),
+                    Ty::Assoc(id) => Some(Ty::AssocRef { assoc: id, mutable }),
+                    Ty::Param(index) => Some(Ty::ParamRef { index, mutable }),
+                    // A binding that is not a reference's pointee makes this
+                    // instantiation impossible rather than silently wrong.
+                    _ => None,
+                };
+            }
+            _ => {}
+        }
         if args.is_empty() {
             return Some(ty);
         }
@@ -2173,7 +2425,7 @@ fn register_items<'a>(
                 } else if t.generics.where_clause {
                     refusal(diags, item.span, "a `where` clause");
                 } else if t.other_items > 0 {
-                    refusal(diags, item.span, "an associated type or a macro item inside a `trait`");
+                    refusal(diags, item.span, "a macro item inside a `trait`");
                 } else {
                     // The declaration is walked before any generic parameter is
                     // resolved, because a bound names it: its items are filled in
@@ -2184,6 +2436,7 @@ fn register_items<'a>(
                         name: t.name.clone(),
                         methods: Vec::new(),
                         consts: Vec::new(),
+                        assoc_types: Vec::new(),
                         supertraits: Vec::new(),
                         prelude: false,
                         builtin: false,
@@ -3481,6 +3734,20 @@ fn judge_attrs(attrs: &busty_syntax::Attrs, shape: Shape, span: Span, name: &str
 struct Scope<'a> {
     params: &'a [GenericParam],
     self_ty: Option<Ty>,
+    /// The trait a `Self` belongs to, inside a trait declaration: `Self::Buffer`
+    /// there is that trait's associated type, and it names no impl yet.
+    self_trait: Option<DefId>,
+    /// The associated type bindings an `impl` block declares, so `Self::Buffer` in
+    /// the block's own signatures is the type the block gave rather than a
+    /// projection that would have to name an impl this one is.
+    bindings: &'a [(String, Ty)],
+}
+
+impl<'a> Scope<'a> {
+    /// A scope with no trait and no impl bindings: a function's own parameters.
+    fn plain(params: &'a [GenericParam], self_ty: Option<Ty>) -> Scope<'a> {
+        Scope { params, self_ty, self_trait: None, bindings: &[] }
+    }
 }
 
 /// Pass 1: register every item lowering wrote into the store, and build each
@@ -3512,6 +3779,7 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
         methods: Vec::new(),
         traits: Vec::new(),
         impls: Vec::new(),
+        projections: Vec::new(),
         copies: std::collections::HashSet::new(),
         derefs: Vec::new(),
         drops: Vec::new(),
@@ -3627,7 +3895,7 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
         let mut resolved_any = false;
         for (def, item, module) in remaining {
             let params = res.params(def).to_vec();
-            let scope = Scope { params: &params, self_ty: None };
+            let scope = Scope::plain(&params, None);
             let mut scratch = Diags::new();
             // A field that instantiates the type being declared is a type that
             // contains itself with no indirection: the instantiation has to be
@@ -3666,18 +3934,33 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
     }
     compute_layouts(&mut res.adts, &mut res.layouts, diags);
 
-    // 4. Signatures, now that `Ty` can name a struct or an enum.
+    // 4. Traits, before any signature: a bound names a trait, and a signature
+    //    under that bound may name one of the trait's associated types
+    //    (`&mut T::Buffer`). A declaration's own methods are resolved here too,
+    //    with `Self` as the trait's `Self`.
+    let traits: Vec<(DefId, &TraitTree, ModuleId)> = pending
+        .iter()
+        .filter_map(|(def, item, module)| match item {
+            PendingItem::Trait(t) => Some((*def, *t, *module)),
+            _ => None,
+        })
+        .collect();
+    for (def, tree, module) in &traits {
+        register_trait(store, &mut res, *module, *def, tree, diags);
+    }
+
+    // 5. Signatures, now that `Ty` can name a struct or an enum.
     for (def, item, module) in &pending {
         let PendingItem::Fn(f) = item else { continue };
         let span = store.defs.get(*def as usize).map(|row| Span::new(row.file, row.span_lo, 0)).unwrap_or(Span::DUMMY);
         let params = res.params(*def).to_vec();
-        let scope = Scope { params: &params, self_ty: None };
+        let scope = Scope::plain(&params, None);
         if let Some(sig) = signature_of(store, &mut res, *module, f, None, &scope, span, diags) {
             res.sigs.push((*def, sig));
         }
     }
 
-    // 4b. Module-level constants: their declared type, which every read site is
+    // 5b. Module-level constants: their declared type, which every read site is
     //     checked against. The initialiser is kept for the checker to expand
     //     where the value is used, so a constant that builds a generic tuple
     //     struct needs no instantiation here.
@@ -3688,7 +3971,7 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
         }
         let Some(value) = c.value.clone() else { continue };
         let span = store.defs.get(*def as usize).map(|row| Span::new(row.file, row.span_lo, 0)).unwrap_or(Span::DUMMY);
-        let scope = Scope { params: &[], self_ty: None };
+        let scope = Scope::plain(&[], None);
         let what = format!("the type of `{}`", c.name);
         if let Some(ty) = ty_of(store, &mut res, *module, &c.ty, &scope, &what, span, diags) {
             res.values.push(ValueItem {
@@ -3703,19 +3986,7 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
         }
     }
 
-    // 5. Traits: the promises a bound and an impl are checked against.
-    let traits: Vec<(DefId, &TraitTree, ModuleId)> = pending
-        .iter()
-        .filter_map(|(def, item, module)| match item {
-            PendingItem::Trait(t) => Some((*def, *t, *module)),
-            _ => None,
-        })
-        .collect();
-    for (def, tree, module) in &traits {
-        register_trait(store, &mut res, *module, *def, tree, diags);
-    }
-
-    // 5b. A trait the crate does not declare but the prelude provides (`From`,
+    // 6b. A trait the crate does not declare but the prelude provides (`From`,
     //     `Display`) gets a row of its own, so an impl of it names a trait and
     //     the impl's methods are reachable through it.
     let mut external: Vec<(String, busty_span::FileId)> = Vec::new();
@@ -3741,13 +4012,14 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
             name: name.clone(),
             methods: Vec::new(),
             consts: Vec::new(),
+            assoc_types: Vec::new(),
             supertraits: Vec::new(),
             prelude: false,
             builtin: true,
         });
     }
 
-    // 6. The impls: each one's self type, the defs lowering wrote for its methods,
+    // 7. The impls: each one's self type, the defs lowering wrote for its methods,
     //    and the signature a call through the type is checked against.
     for (impl_def, tree, span) in impls {
         let module = res.module_of(impl_def);
@@ -3780,6 +4052,30 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
     // may be a struct whose `Copy` impl is declared further down the file. A
     // derived `impl Copy` is the same impl and meets the same check.
     copy_impls_are_plain(&mut res, diags);
+
+
+    // A supertrait is an obligation on every impl, and it is checked here rather
+    // than where the impl is read because the two may be written in either order:
+    // `impl Encode for u8` above `impl Sealed for u8` is rustc's ordinary layout,
+    // and only after every impl exists is the question answerable.
+    for header in res.impls.clone() {
+        let Some(trait_def) = header.trait_def else { continue };
+        let Some(decl) = res.trait_of(trait_def).cloned() else { continue };
+        for supertrait in &decl.supertraits {
+            if !res.implements(header.self_ty, *supertrait) {
+                diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    header.span,
+                    format!(
+                        "the trait bound `{}: {}` is not satisfied: `{}` requires it",
+                        res.ty_name(header.self_ty),
+                        res.trait_name(store, *supertrait),
+                        decl.name
+                    ),
+                );
+            }
+        }
+    }
 
     // Coherence, now that every impl exists. It cannot run inside `register_impl`:
     // whether the reading impl's bound can hold for the arguments it took is a fact
@@ -3917,6 +4213,7 @@ enum FieldCopy {
 fn copyable_field(res: &Resolution, def: DefId, ty: Ty, args: &[Ty], params: &[GenericParam]) -> FieldCopy {
     match ty {
         Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Float(_) | Ty::Unit | Ty::Never | Ty::Str => FieldCopy::Copy,
+        Ty::Assoc(_) | Ty::AssocRef { .. } => FieldCopy::NotCopy,
         // A shared borrow is a value with no owner; a mutable one is not `Copy` in
         // rustc either, and two `&mut` to one place is the aliasing rule the marker
         // exists to keep.
@@ -4060,6 +4357,18 @@ fn structure_is_plain(
 
 /// One generic parameter list, with each bound resolved to the trait it names. A
 /// bound on a trait this crate does not declare is rustc's E0405.
+/// A trait bound this build accepts and does not check: `Copy`, `Send`, `Sync`,
+/// `Sized` and `Unpin` are markers rustc's own compiler decides from a type's
+/// shape, and this build has no `Copy` trait to implement. The bound is honoured
+/// as "no restriction" rather than refused, because refusing it refuses every
+/// generic item a published crate writes — and what it promises is enforced where
+/// it can be: a body that copies a value which owns something is refused by the
+/// move rules at the instantiation, which is the one place the promise is testable
+/// here. `compiler/corpus/README.md` names the divergence.
+fn marker_bound(name: &str) -> bool {
+    matches!(name.rsplit("::").next().unwrap_or(name), "Copy" | "Send" | "Sync" | "Sized" | "Unpin")
+}
+
 fn generic_params(
     store: &mut Store,
     res: &mut Resolution,
@@ -4086,8 +4395,9 @@ fn generic_params(
         let mut call = None;
         for bound in &param.bounds {
             match bound {
-                BoundTree::Trait(name) => match res.lookup_trait(store, name) {
-                    Some(trait_def) => bounds.push(trait_def.def),
+                BoundTree::Trait(name) => match res.trait_path(store, module, name) {
+                    Some(def) => bounds.push(def),
+                    None if marker_bound(name) => {}
                     None => {
                         // The parameter is still registered, with the bounds that
                         // resolved: losing it would turn one mistake into a second
@@ -4109,7 +4419,7 @@ fn generic_params(
                         "FnMut" => CallKind::FnMut,
                         _ => CallKind::FnOnce,
                     };
-                    let scope = Scope { params: &all, self_ty: None };
+                    let scope = Scope::plain(&all, None);
                     let mut sig = FnSig { params: Vec::with_capacity(inputs.len()), ret: Ty::Unit };
                     let mut resolved = true;
                     for input in inputs {
@@ -4125,6 +4435,15 @@ fn generic_params(
                     if resolved {
                         call = Some(CallBound { kind, sig });
                     }
+                }
+                // `T: 'static` is a promise about what an instantiation may
+                // borrow, and this build tracks no lifetimes: a parameter can be
+                // instantiated with a reference, so the bound cannot be checked and
+                // is refused by name. On an associated type it is accepted, because
+                // no binding this build accepts holds a borrow.
+                BoundTree::Static => {
+                    refusal(diags, param.span, "the lifetime bound `'static` on a type parameter");
+                    return None;
                 }
                 BoundTree::Unsupported(text) => {
                     refusal(diags, param.span, text);
@@ -4229,6 +4548,119 @@ fn field_vis(vis: &Vis) -> FieldVis {
 /// that no item declares is rustc's E0425, and a name that is a generic parameter
 /// of the enclosing item is that parameter.
 #[allow(clippy::too_many_arguments)]
+/// Whether the first segment of a two-segment path puts the path in associated
+/// type position: `Self`, or a type parameter of the item being resolved.
+fn is_assoc_base(base: &str, scope: &Scope<'_>) -> bool {
+    base == "Self" || scope.params.iter().any(|param| param.name == base)
+}
+
+/// The type a `Self::Buffer` or `T::Item` path names.
+///
+/// Inside an `impl` the block's own binding is the answer, so the signature reads
+/// the type the block gave. Inside a trait declaration it is a projection over
+/// `Self`, which no impl has answered yet. Under a bounded parameter it is a
+/// projection over the parameter, and ant instantiation is what normalises it.
+fn assoc_type_of(
+    store: &mut Store,
+    res: &mut Resolution,
+    segments: &[String],
+    scope: &Scope<'_>,
+    what: &str,
+    span: Span,
+    diags: &mut Diags,
+) -> Option<Ty> {
+    let (base, name) = (&segments[0], &segments[1]);
+    if base == "Self" {
+        if let Some((_, ty)) = scope.bindings.iter().find(|(declared, _)| declared == name) {
+            return Some(*ty);
+        }
+        let Some(self_ty) = scope.self_ty else {
+            diags.error(Code::SELF_OUTSIDE_IMPL, span, format!("can't use `Self` outside of an impl or trait: {what}"));
+            return None;
+        };
+        // In an `impl`, the binding may belong to another block of the same type:
+        // `impl Encode for u8` binds nothing, and its `Self::Buffer` is the one
+        // `impl Sealed for u8` gave. The impl that answers is the answer, and two
+        // that answer differently are rustc's `E0223`.
+        if scope.self_trait.is_none() && res.is_closed(self_ty) {
+            let mut found = res.assoc_bindings(store, self_ty, None, name);
+            match found.len() {
+                1 => return found.pop(),
+                0 => {
+                    // The block that binds it is written below this one, or there
+                    // is none. Refused by name rather than left as a projection no
+                    // instantiation can settle: this build resolves an impl's
+                    // associated types where the block is read.
+                    refusal(
+                        diags,
+                        span,
+                        &format!("an associated type `{name}` of `Self`, whose binding `impl` this build has not read yet: {what}"),
+                    );
+                    return None;
+                }
+                _ => {
+                    diags.error(
+                        Code::ASSOC_TYPE_AMBIGUOUS,
+                        span,
+                        format!("ambiguous associated type `{name}` for `Self`: more than one trait binds it"),
+                    );
+                    return None;
+                }
+            }
+        }
+        let Some(trait_def) = scope.self_trait else {
+            diags.error(
+                Code::ASSOC_TYPE_NOT_FOUND,
+                span,
+                format!("associated type `{name}` not found for `Self`: {what}"),
+            );
+            return None;
+        };
+        let Some(declaring) = res.assoc_declaring(trait_def, name) else {
+            diags.error(
+                Code::ASSOC_TYPE_NOT_FOUND,
+                span,
+                format!("associated type `{name}` not found for the trait `{}`: {what}", res.trait_name(store, trait_def)),
+            );
+            return None;
+        };
+        return Some(res.projection(store, self_ty, declaring, name));
+    }
+    let Some(index) = scope.params.iter().position(|param| &param.name == base) else {
+        diags.error(Code::TYPE_NOT_FOUND, span, format!("cannot find type `{base}` in this scope: {what}"));
+        return None;
+    };
+    let mut declaring: Vec<DefId> = Vec::new();
+    for bound in &scope.params[index].bounds {
+        if let Some(def) = res.assoc_declaring(*bound, name) {
+            if !declaring.contains(&def) {
+                declaring.push(def);
+            }
+        }
+    }
+    match declaring.as_slice() {
+        [] => {
+            diags.error(
+                Code::ASSOC_TYPE_NOT_FOUND,
+                span,
+                format!("associated type `{name}` not found for `{base}`: {what}"),
+            );
+            None
+        }
+        [trait_def] => Some(res.projection(store, Ty::Param(index as u32), *trait_def, name)),
+        _ => {
+            let mut names: Vec<String> = declaring.iter().map(|def| res.trait_name(store, *def)).collect();
+            names.sort();
+            diags.error(
+                Code::ASSOC_TYPE_AMBIGUOUS,
+                span,
+                format!("ambiguous associated type `{name}` for `{base}`: declared by {}", names.join(", ")),
+            );
+            None
+        }
+    }
+}
+
 fn ty_of(
     store: &mut Store,
     res: &mut Resolution,
@@ -4332,8 +4764,35 @@ fn ty_of(
                 }
             }
         }
+        // `<T as Trait>::Item`: the trait is written, so it is not searched for.
+        TySrc::Qualified { self_ty: inner, trait_path, name } => {
+            let Some(base) = ty_of(store, res, module, inner, scope, what, span, diags) else { return None };
+            let Some(trait_def) = res.trait_path(store, module, &trait_path.join("::")) else {
+                diags.error(
+                    Code::TRAIT_NOT_FOUND,
+                    span,
+                    format!("cannot find trait `{}` in this scope", trait_path.join("::")),
+                );
+                return None;
+            };
+            let Some(declaring) = res.assoc_declaring(trait_def, name) else {
+                diags.error(
+                    Code::ASSOC_TYPE_NOT_FOUND,
+                    span,
+                    format!("associated type `{name}` not found in trait `{}`: {what}", trait_path.join("::")),
+                );
+                return None;
+            };
+            return res.assoc_of(store, base, declaring, name, span, what, diags);
+        }
         // `shapes::Point`: the module tree decides, in the type namespace only.
         TySrc::Path(segments) => {
+            // `Self::Buffer` and `T::Item` before the module tree sees them: a
+            // two-segment path whose first segment is `Self` or a parameter of the
+            // enclosing item is an associated type, never a module and a name.
+            if segments.len() == 2 && is_assoc_base(&segments[0], scope) {
+                return assoc_type_of(store, res, segments, scope, what, span, diags);
+            }
             if let Some(index) = segments
                 .last()
                 .and_then(|last| scope.params.iter().position(|param| &param.name == last))
@@ -4575,6 +5034,9 @@ fn ty_of(
         TySrc::Ref { mutable, of } => match ty_of(store, res, module, of, scope, what, span, diags) {
             Some(Ty::Adt(def)) => Some(Ty::Ref { def, mutable: *mutable }),
             Some(Ty::Param(index)) => Some(Ty::ParamRef { index, mutable: *mutable }),
+            // `&mut Self::Buffer`: the reference its binding names is what the
+            // instantiation makes of it, so the projection is carried, not refused.
+            Some(Ty::Assoc(assoc)) => Some(Ty::AssocRef { assoc, mutable: *mutable }),
             // `&u8`, `&bool`, `&i64`: a pointer the pointee's own layout sizes. It
             // is the type a slice's `get` hands back and the one `unwrap_or`'s
             // default argument has.
@@ -5174,6 +5636,9 @@ fn prelude_trait(store: &mut Store, res: &mut Resolution, path: &str) -> Option<
             span: Span::DUMMY,
         }],
         consts: Vec::new(),
+        // `Deref`/`DerefMut` name `Target`, and that one binding is read into
+        // [`DerefImpl`] rather than into this list, so no projection selects it.
+        assoc_types: Vec::new(),
         supertraits: Vec::new(),
         prelude: true,
         builtin: false,
@@ -5191,7 +5656,96 @@ fn register_trait(
     diags: &mut Diags,
 ) {
     let self_ty = Ty::Param(0);
-    let scope = Scope { params: &[], self_ty: Some(self_ty) };
+    // `Self` in a declaration is the trait's own `Self`, so `Self::Buffer` in a
+    // method's signature is this trait's associated type. The bindings are empty:
+    // a declaration gives none.
+    let mut assoc_types = Vec::with_capacity(tree.assoc_types.len());
+    let mut seen_assoc: Vec<&str> = Vec::new();
+    for assoc in &tree.assoc_types {
+        if let Some(text) = &assoc.unsupported {
+            refusal(diags, assoc.span, text);
+            return;
+        }
+        if seen_assoc.contains(&assoc.name.as_str()) {
+            diags.error(
+                Code::DUPLICATE_DEFINITION,
+                assoc.name_span,
+                format!("the name `{}` is defined multiple times", assoc.name),
+            );
+            return;
+        }
+        seen_assoc.push(&assoc.name);
+        let mut bounds = Vec::new();
+        let mut static_bound = false;
+        for bound in &assoc.bounds {
+            match bound {
+                BoundTree::Static => static_bound = true,
+                BoundTree::Trait(name) => match res.trait_path(store, module, name) {
+                    Some(def) => bounds.push(def),
+                    None if marker_bound(name) => {}
+                    None => {
+                        diags.error(
+                            Code::TRAIT_NOT_FOUND,
+                            assoc.span,
+                            format!("cannot find trait `{name}` in this scope"),
+                        );
+                        return;
+                    }
+                },
+                BoundTree::Call { .. } => {
+                    refusal(diags, assoc.span, "a call-trait bound on an associated type");
+                    return;
+                }
+                BoundTree::Unsupported(text) => {
+                    refusal(diags, assoc.span, text);
+                    return;
+                }
+            }
+        }
+        assoc_types.push(AssocTyDecl { name: assoc.name.clone(), bounds, static_bound, span: assoc.name_span });
+    }
+    let mut supertraits = Vec::with_capacity(tree.supertraits.len());
+    for bound in &tree.supertraits {
+        match bound {
+            BoundTree::Trait(name) => match res.trait_path(store, module, name) {
+                Some(def) => supertraits.push(def),
+                None if marker_bound(name) => {}
+                None => {
+                    diags.error(Code::TRAIT_NOT_FOUND, tree.name_span, format!("cannot find trait `{name}` in this scope"));
+                    return;
+                }
+            },
+            BoundTree::Static | BoundTree::Call { .. } => {
+                refusal(diags, tree.name_span, "a supertrait that is not a trait this build declares");
+                return;
+            }
+            BoundTree::Unsupported(text) => {
+                refusal(diags, tree.name_span, text);
+                return;
+            }
+        }
+    }
+    // The declarations go into the trait's row before any method is resolved: a
+    // method's signature may name one (`&mut Self::Buffer`), and a name the row
+    // does not carry yet would be rustc's E0220 on the declaration's own method.
+    match res.traits.iter_mut().find(|declared| declared.def == def) {
+        Some(declared) => {
+            declared.assoc_types = assoc_types;
+            declared.supertraits = supertraits;
+        }
+        None => res.traits.push(TraitDef {
+            def,
+            name: tree.name.clone(),
+            methods: Vec::new(),
+            consts: Vec::new(),
+            assoc_types,
+            supertraits,
+            prelude: false,
+            builtin: false,
+        }),
+    }
+
+    let scope = Scope { params: &[], self_ty: Some(self_ty), self_trait: Some(def), bindings: &[] };
     let mut methods = Vec::with_capacity(tree.methods.len());
     let mut seen: Vec<String> = Vec::new();
     for method in &tree.methods {
@@ -5266,41 +5820,20 @@ fn register_trait(
         };
         consts.push((constant.name.clone(), ty, constant.span));
     }
-    // The supertraits, in the order the declaration wrote them: a trait object's
-    // vtable flattens them, and the order is what makes two builds of the same
-    // table agree on which slot each method sits in.
-    let mut supertraits = Vec::with_capacity(tree.bounds.len());
-    for bound in &tree.bounds {
-        match bound {
-            BoundTree::Trait(name) => match res.lookup_trait(store, name) {
-                Some(declared) => supertraits.push(declared.def),
-                None => {
-                    diags.error(
-                        Code::TRAIT_NOT_FOUND,
-                        tree.name_span,
-                        format!("cannot find trait `{name}` in this scope"),
-                    );
-                    return;
-                }
-            },
-            BoundTree::Call { .. } | BoundTree::Unsupported(_) => {
-                refusal(diags, tree.name_span, "a supertrait that is not a trait this build declares");
-                return;
-            }
-        }
-    }
+    // The row was written before the methods were resolved, assoc types and
+    // supertraits and all (a signature may name one); here it takes the bodies.
     match res.traits.iter_mut().find(|declared| declared.def == def) {
         Some(declared) => {
             declared.methods = methods;
             declared.consts = consts;
-            declared.supertraits = supertraits;
         }
         None => res.traits.push(TraitDef {
             def,
             name: tree.name.clone(),
             methods,
             consts,
-            supertraits,
+            assoc_types: Vec::new(),
+            supertraits: Vec::new(),
             prelude: false,
             builtin: false,
         }),
@@ -5330,10 +5863,10 @@ fn register_impl(
         return;
     }
     if tree.other_items > 0 {
-        // An associated type or a macro item in an `impl` is a different item
-        // shape, and this build has neither: dropping it would make a use of it a
-        // missing name and leave it silently gone.
-        refusal(diags, span, "an associated `type` or a macro item inside an `impl` block");
+        // A macro item in an `impl` is a different item shape, and this build has
+        // no macro that writes items here: dropping the invocation would leave the
+        // methods it meant to write silently gone.
+        refusal(diags, span, "a macro item inside an `impl` block");
         return;
     }
     let params = match generic_params(store, res, module, &tree.generics, diags) {
@@ -5348,7 +5881,9 @@ fn register_impl(
             // `Deref` is not in the prelude, so a program implementing it writes
             // `impl std::ops::Deref for …`. That path names the same trait this
             // language declares itself, and the last segment is what decides.
-            None => match prelude_trait(store, res, path) {
+            // `impl private::Sealed for u8`: a module-qualified path, which is how
+            // a sealed trait is implemented.
+            None => match res.trait_path(store, module, path).or_else(|| prelude_trait(store, res, path)) {
                 Some(def) => Some(def),
                 None => {
                     diags.error(Code::TRAIT_NOT_FOUND, tree.self_ty_span, format!("cannot find trait `{path}` in this scope"));
@@ -5388,7 +5923,7 @@ fn register_impl(
     // The self type: `Pair<T>` for a generic impl, `Pair<i32>` or `i64` for a
     // concrete one. An inherent impl is only for a struct or an enum this crate
     // declares — a primitive has no fields to project.
-    let scope = Scope { params: &params, self_ty: None };
+    let scope = Scope::plain(&params, None);
     let self_ty = match ty_of(
         store,
         res,
@@ -5418,6 +5953,92 @@ fn register_impl(
     }
 
 
+    // `type Buffer = Count;`: the associated types the block binds. A trait this
+    // crate declares says which names exist and what each one promises; an impl
+    // owes a binding for each of them and binds nothing else. The bindings are
+    // read before any method's signature, because `&mut Self::Buffer` in one of
+    // them is the type bound here rather than a projection.
+    let mut bindings: Vec<(String, Ty)> = Vec::new();
+    if let Some(trait_decl) = trait_def.and_then(|def| res.trait_of(def)).cloned() {
+        // The language's own traits (`Deref`'s `Target`, `Drop`) are read into
+        // their glue below, not into this list.
+        if !trait_decl.prelude {
+            for assoc in &tree.assoc_types {
+                let Some(declared) = trait_decl.assoc_types.iter().find(|declared| declared.name == assoc.name) else {
+                    diags.error(
+                        Code::ASSOC_TYPE_NOT_MEMBER,
+                        assoc.span,
+                        format!("associated type `{}` not found in trait `{}`", assoc.name, trait_decl.name),
+                    );
+                    return;
+                };
+                let scope = Scope { params: &params, self_ty: Some(self_ty), self_trait: None, bindings: &bindings };
+                let Some(ty) = ty_of(
+                    store,
+                    res,
+                    module,
+                    &assoc.ty,
+                    &scope,
+                    &format!("the type `{}` binds", assoc.name),
+                    assoc.span,
+                    diags,
+                ) else {
+                    return;
+                };
+                // A binding that borrows would make a `: 'static` promise on the
+                // declaration untrue, and rustc asks for a lifetime parameter to
+                // write one. Refused by name so the promise this build checks
+                // stays one it can keep.
+                if matches!(
+                    ty,
+                    Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::Slice { .. } | Ty::Str | Ty::AssocRef { .. }
+                ) {
+                    refusal(diags, assoc.span, &format!("a reference as an associated type binding (`type {} = …`)", assoc.name));
+                    return;
+                }
+                for bound in &declared.bounds {
+                    if !res.implements(ty, *bound) {
+                        diags.error(
+                            Code::TRAIT_NOT_IMPLEMENTED,
+                            assoc.span,
+                            format!(
+                                "the trait bound `{}: {}` is not satisfied: the bound `{}` names sets it",
+                                res.ty_name(ty),
+                                res.trait_name(store, *bound),
+                                assoc.name
+                            ),
+                        );
+                        return;
+                    }
+                }
+                bindings.push((assoc.name.clone(), ty));
+            }
+            for declared in &trait_decl.assoc_types {
+                if !bindings.iter().any(|(name, _)| name == &declared.name) {
+                    diags.error(
+                        Code::MISSING_TRAIT_ITEM,
+                        tree.self_ty_span,
+                        format!(
+                            "not all trait items implemented, missing: `{}` of trait `{}`",
+                            declared.name, trait_decl.name
+                        ),
+                    );
+                    return;
+                }
+            }
+        }
+    } else if !tree.assoc_types.is_empty() && trait_def.is_some() {
+        // An impl of a trait this build materialised itself (`From`, `Display`):
+        // none of them declares an associated type.
+        let name = res.trait_name(store, trait_def.unwrap_or(0));
+        diags.error(
+            Code::ASSOC_TYPE_NOT_MEMBER,
+            tree.assoc_types[0].span,
+            format!("associated type `{}` not found in trait `{name}`", tree.assoc_types[0].name),
+        );
+        return;
+    }
+
     // The method defs lowering wrote, in the order it wrote them, so a signature
     // and a body cannot be paired with the wrong method.
     let mut method_defs: Vec<(String, DefId)> = store
@@ -5429,9 +6050,9 @@ fn register_impl(
         .collect();
     method_defs.reverse();
 
-    // `type Target = …;`: the one associated type binding this build reads, and
-    // only on `Deref`/`DerefMut`. On any other trait a binding is a different item
-    // shape, refused by name rather than dropped.
+    // `type Target = …;` on `Deref`/`DerefMut`: the language's own associated
+    // type, read into the dereference row rather than into a user binding. Every
+    // other trait's bindings were read above.
     let mut target: Option<Ty> = None;
     if !tree.assoc_types.is_empty() {
         let trait_name = trait_def
@@ -5445,7 +6066,7 @@ fn register_impl(
                         refusal(diags, assoc.span, &format!("the associated type `{}`", assoc.name));
                         return;
                     }
-                    let scope = Scope { params: &params, self_ty: Some(self_ty) };
+                    let scope = Scope::plain(&params, Some(self_ty));
                     let Some(ty) = ty_of(
                         store,
                         res,
@@ -5461,10 +6082,20 @@ fn register_impl(
                     target = Some(ty);
                 }
             }
-            _ => {
-                refusal(diags, tree.assoc_types[0].span, "an associated type on a trait whose items this build does not read");
+            // `Drop` is the other prelude trait this build implements, and it
+            // declares no associated type: a binding here is rustc's `E0437`. A
+            // user trait's bindings were registered above and a trait this build
+            // materialised itself (`From`, `Display`) declares none either, which
+            // the branch above has already refused.
+            Some(other) => {
+                diags.error(
+                    Code::ASSOC_TYPE_NOT_MEMBER,
+                    tree.assoc_types[0].span,
+                    format!("associated type `{}` not found in trait `{other}`", tree.assoc_types[0].name),
+                );
                 return;
             }
+            None => {}
         }
     }
 
@@ -5548,7 +6179,7 @@ fn register_impl(
         // The method's parameter space is the impl's, so `Self` in its signature
         // and body is the impl's type.
         let method_params = res.params(impl_def).to_vec();
-        let method_scope = Scope { params: &method_params, self_ty: Some(self_ty) };
+        let method_scope = Scope { params: &method_params, self_ty: Some(self_ty), self_trait: None, bindings: &bindings };
         let Some(sig) = signature_of(store, res, module, f, receiver_ty, &method_scope, span, diags) else { continue };
         res.generics.push((def, params.clone()));
         res.sigs.push((def, sig.clone()));
@@ -5683,7 +6314,7 @@ fn register_impl(
         }
     }
 
-    res.impls.push(ImplHeader { def: impl_def, params, trait_def, self_ty, span });
+    res.impls.push(ImplHeader { def: impl_def, params, trait_def, self_ty, span, assoc: bindings });
 }
 
 /// Walk the instantiation an `impl` header names, checking every bound the
@@ -5785,7 +6416,7 @@ fn register_const(
         );
         return;
     }
-    let scope = Scope { params, self_ty: Some(self_ty) };
+    let scope = Scope::plain(params, Some(self_ty));
     let Some(ty) = ty_of(store, res, module, &constant.ty, &scope, &format!("the type of `{}`", constant.name), constant.span, diags)
     else {
         return;

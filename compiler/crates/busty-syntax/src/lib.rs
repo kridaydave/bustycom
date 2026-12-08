@@ -521,12 +521,19 @@ pub struct Derive {
 pub enum BoundTree {
     /// A trait this crate declares, by the name written.
     Trait(String),
+    /// `'static`. On an associated type the resolver checks it against the binding
+    /// rather than accepting it: a binding can name a reference (`type Buffer =
+    /// &'static i64`, refused by name) or a struct that holds one, because a
+    /// reference field without a lifetime parameter is accepted here where rustc
+    /// says `E0106`. On a type parameter the bound is refused by name.
+    Static,
     /// One of the three call traits with its parenthesised signature:
     /// `F: Fn(i64) -> i64`. `name` is `Fn`, `FnMut` or `FnOnce` as written; a
     /// bound on any other trait's parenthesised form is [`BoundTree::Unsupported`].
     Call { name: String, params: Vec<TySrc>, ret: TySrc },
-    /// A bound this compiler does not implement — a lifetime, a `?Sized`
-    /// relaxation, a higher-ranked bound — carried so the refusal names it.
+    /// A bound this compiler does not implement — a lifetime other than
+    /// `'static`, a `?Sized` relaxation, a higher-ranked bound — carried so the
+    /// refusal names it.
     Unsupported(String),
 }
 
@@ -637,21 +644,37 @@ pub struct TraitMethodTree {
     pub has_default: bool,
 }
 
-/// A `trait` declaration: the methods and constants it promises, and its own
-/// generic parameters (`Self` aside).
+/// One associated type a `trait` declares: `type Buffer;`, optionally with
+/// bounds.
+#[derive(Clone, Debug)]
+pub struct AssocTyDeclTree {
+    pub name: String,
+    pub name_span: Span,
+    /// The bounds the declaration puts on every binding: `type A: Show;`. A
+    /// lifetime bound is carried like any other and judged by the resolver, which
+    /// is where `'static` is known to hold for every type this build writes.
+    pub bounds: Vec<BoundTree>,
+    /// A declaration this build does not read — a generic one (`type A<T>;`, a
+    /// GAT) or one with a default (`type A = u8;`) — named rather than dropped.
+    pub unsupported: Option<String>,
+    pub span: Span,
+}
+
+/// A `trait` declaration: the methods, constants and associated types it
+/// promises, and its own generic parameters (`Self` aside).
 #[derive(Clone, Debug)]
 pub struct TraitTree {
     pub name: String,
     pub name_span: Span,
     pub generics: GenericsTree,
+    /// The traits written after the colon: `trait Encode: private::Sealed`. An
+    /// impl of this trait exists only where the type implements each of them.
+    pub supertraits: Vec<BoundTree>,
     pub methods: Vec<TraitMethodTree>,
     pub consts: Vec<ConstTree>,
-    /// The supertraits the declaration lists after `:` (`trait Error: Display`).
-    /// A trait object's vtable carries a supertrait's methods beside its own, so
-    /// the list is what says which ones and in what order.
-    pub bounds: Vec<BoundTree>,
-    /// Associated types and macro items, counted and refused by name rather than
-    /// dropped: a dropped one makes a use of it an unresolved name.
+    pub assoc_types: Vec<AssocTyDeclTree>,
+    /// Macro items, counted and refused by name rather than dropped: a dropped
+    /// one makes a use of it an unresolved name.
     pub other_items: usize,
     pub attrs: Attrs,
 }
@@ -675,9 +698,9 @@ pub struct ReceiverTree {
 pub struct ImplTree {
     pub self_ty: TySrc,
     pub self_ty_span: Span,
-    /// `const`, `type` and macro items inside the block. Neither `const` nor
-    /// `type` exists at item level here, so they are counted and refused rather
-    /// than dropped: a dropped `const K` makes `P::K` an unresolved name.
+    /// Macro items inside the block. A `const` is carried as one, and a `type`
+    /// as [`ImplTree::assoc_types`]; a macro item is counted and refused rather
+    /// than dropped, because a dropped one makes a use of it an unresolved name.
     pub other_items: usize,
     /// The trait an `impl Trait for T` names. A trait this build does not
     /// declare is refused by name before any body runs.
@@ -743,6 +766,11 @@ pub enum TySrc {
     /// `fn(i64, bool) -> i64`: a function pointer's type. The signature is what a
     /// call through one is checked against.
     Fn { params: Vec<TySrc>, ret: Box<TySrc> },
+    /// `<T as Trait>::Item`: an associated type named through the trait that
+    /// declares it, which is how a crate disambiguates one and how `itoa` writes
+    /// the buffer it reads through. The type is resolved like `T::Item`, with the
+    /// trait fixed by the path rather than searched for among the bounds.
+    Qualified { self_ty: Box<TySrc>, trait_path: Vec<String>, name: String },
     /// `dyn Trait`: a trait object. Unsized on its own, so it only appears as the
     /// pointee of a `&`, a `&mut` or a `Box`. `path` is the trait's name as
     /// written, which resolution walks like any other path.
@@ -772,6 +800,9 @@ impl TySrc {
                 format!("the type `fn({}) -> {}`", params.join(", "), ret.describe())
             }
             TySrc::Ref { mutable: true, of } => format!("the type `&mut {}`", of.describe()),
+            TySrc::Qualified { self_ty, trait_path, name } => {
+                format!("the type `<{} as {}>::{name}`", self_ty.describe(), trait_path.join("::"))
+            }
             TySrc::Array { elem, len } => format!("the type `[{}; {len}]`", elem.describe()),
             TySrc::Slice { mutable: false, of } => format!("the type `&[{}]`", of.describe()),
             TySrc::Slice { mutable: true, of } => format!("the type `&mut [{}]`", of.describe()),
@@ -1986,6 +2017,39 @@ fn item_tree_spans<S: SpanSource>(item: &syn::Item, spans: &S, file: FileId, cfg
     })
 }
 
+/// One bound as source wrote it. The parenthesised form is how the call traits
+/// are written: `Fn(A) -> B` is a bound with a signature, not a bound naming a
+/// type, and any other trait written that way is a shape this build does not
+/// have. A lifetime bound is carried for the refusal everywhere but `'static`,
+/// which every type a binding here can name satisfies.
+#[cfg(feature = "syn-frontend")]
+fn bound_tree(bound: &syn::TypeParamBound) -> BoundTree {
+    match bound {
+        syn::TypeParamBound::Trait(trait_bound) => {
+            let name = trait_bound.path.segments.iter().map(|seg| seg.ident.to_string()).collect::<Vec<_>>().join("::");
+            match trait_bound.path.segments.last().map(|segment| &segment.arguments) {
+                Some(syn::PathArguments::Parenthesized(arguments)) => {
+                    let params = arguments.inputs.iter().map(ty_src).collect();
+                    let ret = match &arguments.output {
+                        syn::ReturnType::Default => TySrc::Unit,
+                        syn::ReturnType::Type(_, ty) => ty_src(ty),
+                    };
+                    match name.as_str() {
+                        "Fn" | "FnMut" | "FnOnce" => BoundTree::Call { name, params, ret },
+                        _ => BoundTree::Unsupported(format!("the bound `{}`", quote::quote!(#trait_bound))),
+                    }
+                }
+                _ => BoundTree::Trait(name),
+            }
+        }
+        syn::TypeParamBound::Lifetime(lifetime) if lifetime.ident == "static" => BoundTree::Static,
+        syn::TypeParamBound::Lifetime(lifetime) => {
+            BoundTree::Unsupported(format!("the lifetime bound `{}`", quote::quote!(#lifetime)))
+        }
+        other => BoundTree::Unsupported(quote::quote!(#other).to_string()),
+    }
+}
+
 /// One generic parameter list, mapped. A lifetime parameter, a const-generic
 /// parameter or a bound this build does not resolve is carried as a name for the
 /// refusal rather than dropped: a dropped parameter is a type variable every
@@ -1997,37 +2061,7 @@ fn generics_tree<S: SpanSource>(generics: &syn::Generics, lines: &S, file: FileI
     for param in &generics.params {
         match param {
             syn::GenericParam::Type(ty) => {
-                let bounds = ty
-                    .bounds
-                    .iter()
-                    .map(|bound| match bound {
-                        syn::TypeParamBound::Trait(trait_bound) => {
-                            let name = trait_bound.path.segments.iter().map(|seg| seg.ident.to_string()).collect::<Vec<_>>().join("::");
-                            // The parenthesised form is how the call traits are
-                            // written: `Fn(A) -> B` is a bound with a signature, not
-                            // a bound naming a type. Any other trait written that way
-                            // is a shape this build does not have.
-                            match trait_bound.path.segments.last().map(|segment| &segment.arguments) {
-                                Some(syn::PathArguments::Parenthesized(arguments)) => {
-                                    let params = arguments.inputs.iter().map(ty_src).collect();
-                                    let ret = match &arguments.output {
-                                        syn::ReturnType::Default => TySrc::Unit,
-                                        syn::ReturnType::Type(_, ty) => ty_src(ty),
-                                    };
-                                    match name.as_str() {
-                                        "Fn" | "FnMut" | "FnOnce" => BoundTree::Call { name, params, ret },
-                                        _ => BoundTree::Unsupported(format!("the bound `{}`", quote::quote!(#trait_bound))),
-                                    }
-                                }
-                                _ => BoundTree::Trait(name),
-                            }
-                        }
-                        syn::TypeParamBound::Lifetime(lifetime) => {
-                            BoundTree::Unsupported(format!("the lifetime bound `{}`", quote::quote!(#lifetime)))
-                        }
-                        other => BoundTree::Unsupported(quote::quote!(#other).to_string()),
-                    })
-                    .collect();
+                let bounds = ty.bounds.iter().map(bound_tree).collect();
                 params.push(GenericParamTree {
                     name: ty.ident.to_string(),
                     span: lines.span_of(ty.ident.span(), file),
@@ -2176,6 +2210,7 @@ fn trait_tree<S: SpanSource>(
     use syn::spanned::Spanned;
     let mut methods = Vec::new();
     let mut consts = Vec::new();
+    let mut assoc_types = Vec::new();
     let mut other_items = 0usize;
     for member in &item.items {
         match member {
@@ -2207,8 +2242,34 @@ fn trait_tree<S: SpanSource>(
                     visibility: Vis::Private,
                 });
             }
-            // An associated type or a macro in a trait: counted so the refusal
-            // names it, never dropped.
+            // An associated type: `type Buffer;` with optional bounds. The two
+            // shapes this build does not read — a generic one (`type A<T>;`, a GAT)
+            // and one carrying a default — are carried with the text that names
+            // them, so the refusal says which it met rather than "an associated
+            // type".
+            syn::TraitItem::Type(item) => {
+                if attrs_of(&item.attrs, cfg).is_none() {
+                    continue;
+                }
+                let unsupported = match (&item.generics, &item.default) {
+                    (generics, _) if !generics.params.is_empty() || generics.where_clause.is_some() => {
+                        Some(format!("the generic associated type `type {}<…>`", item.ident))
+                    }
+                    (_, Some((_, ty))) => {
+                        Some(format!("a default on an associated type (`type {} = {}` in a `trait`)", item.ident, quote::quote!(#ty)))
+                    }
+                    _ => None,
+                };
+                assoc_types.push(AssocTyDeclTree {
+                    name: item.ident.to_string(),
+                    name_span: lines.span_of(item.ident.span(), file),
+                    bounds: item.bounds.iter().map(bound_tree).collect(),
+                    unsupported,
+                    span: lines.span_of(item.span(), file),
+                });
+            }
+            // A macro item in a trait: counted so the refusal names it, never
+            // dropped.
             _ => other_items += 1,
         }
     }
@@ -2216,18 +2277,10 @@ fn trait_tree<S: SpanSource>(
         name: item.ident.to_string(),
         name_span: lines.span_of(item.ident.span(), file),
         generics: generics_tree(&item.generics, lines, file),
-        bounds: item
-            .supertraits
-            .iter()
-            .map(|bound| match bound {
-                syn::TypeParamBound::Trait(bound) => BoundTree::Trait(
-                    bound.path.segments.iter().map(|segment| segment.ident.to_string()).collect::<Vec<_>>().join("::"),
-                ),
-                other => BoundTree::Unsupported(quote::quote!(#other).to_string()),
-            })
-            .collect(),
+        supertraits: item.supertraits.iter().map(bound_tree).collect(),
         methods,
         consts,
+        assoc_types,
         other_items,
         attrs,
     }
@@ -2289,6 +2342,24 @@ fn impl_tree<S: SpanSource>(
 #[cfg(feature = "syn-frontend")]
 fn ty_src(ty: &syn::Type) -> TySrc {
     match ty {
+        // `<T as Trait>::Item`: a qualified path naming an associated type.
+        syn::Type::Path(path) if path.qself.is_some() => {
+            let qself = path.qself.as_ref().expect("a qualified path");
+            let segments = &path.path.segments;
+            // `position` is the index of the segment naming the trait, so
+            // everything after it is the item — one segment, or a shape this build
+            // does not have (`<T as A>::B::C`).
+            let position = qself.position;
+            let items: Vec<String> = segments.iter().skip(position).map(|seg| seg.ident.to_string()).collect();
+            match items.as_slice() {
+                [name] if position > 0 => TySrc::Qualified {
+                    self_ty: Box::new(ty_src(&qself.ty)),
+                    trait_path: segments.iter().take(position).map(|seg| seg.ident.to_string()).collect(),
+                    name: name.clone(),
+                },
+                _ => TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
+            }
+        }
         syn::Type::Path(path) if path.qself.is_none() => {
             let Some(segment) = path.path.segments.first() else {
                 return TySrc::Unsupported("a type of an unnamed path".to_owned());

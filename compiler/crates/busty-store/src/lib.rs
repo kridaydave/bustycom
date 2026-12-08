@@ -812,6 +812,18 @@ pub enum Ty {
     /// type and coerces it to a pointer; here it is the function's address, so no
     /// coercion has to move anything.
     FnItem(DefId),
+    /// An associated type as a type: `Self::Buffer` in a trait the crate declares,
+    /// or `T::Item` under a bound. It indexes the resolver's projection table — the
+    /// self type and the name — because the type it stands for is an `impl`'s
+    /// binding and substituting the self type is what finds it. A projection
+    /// survives only inside a template; instantiation normalises it, so nothing
+    /// downstream of the type checker reads one.
+    Assoc(u32),
+    /// `&Self::Buffer` / `&mut T::Item`: a reference to a projection, for the same
+    /// reason [`Ty::ParamRef`] and [`Ty::AppRef`] exist. Instantiation normalises
+    /// it into the reference its binding names, and a binding that is not a
+    /// reference's pointee makes the instantiation impossible rather than wrong.
+    AssocRef { assoc: u32, mutable: bool },
     /// `&dyn Trait`, `&mut dyn Trait` (`owned: false`) or `Box<dyn Trait>`
     /// (`owned: true`): a trait object. It is two words — the address of the
     /// value and the address of its vtable — the same shape [`Ty::Slice`] and
@@ -874,6 +886,9 @@ impl Ty {
             Ty::Box(_) => "Box<{struct}>".to_owned(),
             Ty::FnPtr(_) => "{function pointer}".to_owned(),
             Ty::FnItem(_) => "{function}".to_owned(),
+            Ty::Assoc(_) => "{associated type}".to_owned(),
+            Ty::AssocRef { mutable: false, .. } => "&{associated type}".to_owned(),
+            Ty::AssocRef { mutable: true, .. } => "&mut {associated type}".to_owned(),
             Ty::Dyn { mutable: false, owned: false, .. } => "&dyn {trait}".to_owned(),
             Ty::Dyn { mutable: true, owned: false, .. } => "&mut dyn {trait}".to_owned(),
             Ty::Dyn { owned: true, .. } => "Box<dyn {trait}>".to_owned(),
@@ -954,8 +969,12 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)]) -> u64 {
             }
             None => 0,
         },
+        // A projection is replaced by its binding before codegen: it is here for the
+        // same reason the other open types are, so a body that reaches this with one
+        // reads a word rather than failing to compile this table.
         Ty::IntVar(_) | Ty::FloatVar(_) | Ty::Param(_) | Ty::App(_) | Ty::GenVar(_) => 8,
         Ty::ParamRef { .. } | Ty::GenRef { .. } | Ty::AppRef { .. } => 8,
+        Ty::Assoc(_) | Ty::AssocRef { .. } => 8,
     }
 }
 

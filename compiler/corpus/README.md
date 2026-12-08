@@ -643,6 +643,43 @@ because they are runtime behaviour this layer deliberately does not implement:
   *function* over values, not a recursive *type*: a list or a tree needs `Box` or a
   lifetime-annotated `&`, and both sit above this layer.
 
+- **Traits, associated types, and what a generic body promises.** A trait declares
+  `type Buffer;` with bounds (`type Buffer: Show + 'static;`), an impl binds it
+  (`type Buffer = Buf;`), and a use is `Self::Buffer`, `T::Buffer` or the qualified
+  `<T as Sealed>::Buffer`. An impl owes a binding for each type its trait declares
+  (`E0046`), may bind none it does not (`E0437`), an unknown projection is `E0220`,
+  two bounds declaring one name is `E0221`, and a binding that does not satisfy the
+  declaration's bound is `E0277`. A supertrait is an obligation on the impl
+  (`E0277`), and `T: Sub` reaches `Super`'s associated type through it, which is
+  what makes the sealed pattern — `trait Sealed: Copy { type Buffer; }` behind a
+  private module, `trait Integer: private::Sealed` in front — writable. Three
+  divergences follow.
+  - **A generic body is checked at each instantiation, not at its definition**, so
+    `T::Buffer` there is the type the instantiation's impl binds. A body that is
+    only ever instantiated with a type whose binding supports the operation
+    compiles here where rustc refuses the body against the opaque projection —
+    exactly the rule this build already applies to every other operation on a
+    parameter (`fn plus<T>(x: T) -> i64 { x + 1 }` compiles here too, and rustc's
+    `E0369` is what the corpus does not exercise). A body is compiled, and
+    measured against rustc's bytes, only for the instantiations a program uses.
+  - **`Copy`, `Send`, `Sync`, `Sized` and `Unpin` are accepted as bounds and not
+    checked**, on a parameter, on an associated type and after a trait's colon.
+    They are markers rustc's compiler decides from a type's shape and this build has
+    no `Copy` trait to consult; refusing them would refuse `trait Sealed: Copy` and
+    every generic item a published crate writes. What a `Copy` bound promises is
+    enforced where it is testable here — a body that copies a value which owns
+    something is refused by the move rules at the instantiation.
+  - **An impl's associated types are read where the block is read.** `impl
+    private::Sealed for u8 { type Buffer = Buf; }` may be written above or below the
+    `impl Encode for u8` whose method signature names `Self::Buffer`, but an impl
+    that *binds nothing* names a type from another impl, and that one has to be
+    written first: `conformance/corpus/items/assoc_type_binding_later.rs` is the
+    order this build refuses by name (`BUSTY002`), where rustc accepts either.
+  - Generic associated types (`type Buffer<T>;`) and associated-type defaults
+    (`type Buffer = i64;`) are refused by name (`BUSTY002`), and so is a reference
+    as a binding (`type Buffer = &Point;`), which would make the `: 'static`
+    promise on a declaration untrue.
+
 - **Modules and paths, what is not resolved.** `mod name;` finds `name.rs` or
   `name/mod.rs` beside the file that declares it (the crate root's own directory,
   any module file's stem directory), and `use`, `crate::`, `super::` and `self::`

@@ -182,7 +182,17 @@ impl<'a> CodegenItem<'a> {
             // every one of them with the instantiation it names, and reaching
             // codegen with one is this compiler's own bug.
             Ty::IntVar(_) | Ty::FloatVar(_) => "i32".to_owned(),
-            Ty::Param(_) | Ty::GenVar(_) | Ty::App(_) | Ty::AppRef { .. } | Ty::ParamRef { .. } | Ty::GenRef { .. } => "i32".to_owned(),
+            // So would a projection: an associated type is normalised where its
+            // self type becomes concrete, and one reaching codegen is this
+            // compiler's own bug for the same reason a parameter is.
+            Ty::Param(_)
+            | Ty::GenVar(_)
+            | Ty::App(_)
+            | Ty::AppRef { .. }
+            | Ty::ParamRef { .. }
+            | Ty::GenRef { .. }
+            | Ty::Assoc(_)
+            | Ty::AssocRef { .. } => "i32".to_owned(),
         }
     }
 

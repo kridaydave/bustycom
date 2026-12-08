@@ -261,6 +261,9 @@ fn debuggable(ty: &TySrc) -> bool {
         // has no `Debug` entry point to dispatch: refused by name rather than
         // written as an impl the `{:?}` cannot reach.
         TySrc::Dyn(_) => false,
+        // A projection is a type this build knows nothing about until an
+        // instantiation names its binding, and a derive is written once.
+        TySrc::Qualified { .. } => false,
         TySrc::Unsupported(_) => false,
     }
 }

@@ -256,6 +256,14 @@ impl Code {
     pub const SELF_OUTSIDE_IMPL: Code = Code("E0411");
     /// An `impl` that does not provide every item its trait declares.
     pub const MISSING_TRAIT_ITEM: Code = Code("E0046");
+    /// An `impl` that binds a `type` item its trait does not declare.
+    pub const ASSOC_TYPE_NOT_MEMBER: Code = Code("E0437");
+    /// A `Self::A` or `T::A` naming an associated type that no trait in the self
+    /// type's bounds declares.
+    pub const ASSOC_TYPE_NOT_FOUND: Code = Code("E0220");
+    /// A `Self::A`/`T::A` where more than one trait of the self type's bounds
+    /// declares `A`, so the name does not decide which one is meant.
+    pub const ASSOC_TYPE_AMBIGUOUS: Code = Code("E0221");
     /// An instantiation chain that never ends: a generic that asks for a new
     /// instantiation of itself at every step. rustc reports the same condition
     /// uncoded ("reached the recursion limit while instantiating"); a build system
