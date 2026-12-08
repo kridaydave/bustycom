@@ -36,9 +36,9 @@ struct Blank {
 }
 
 // `Default` covers the field types whose zero is not a literal: an empty `Vec`, an
-// empty `String` and an empty `Option`. This type is not `Clone` here, because a
-// `Vec`'s element-wise copy is not a shape this build writes yet.
-#[derive(Default)]
+// empty `String` and an empty `Option`. `Clone` walks each of them element by
+// element, which `p43_derives_containers` exercises in full.
+#[derive(Clone, Default)]
 struct Owned {
     count: u64,
     name: String,
@@ -89,6 +89,8 @@ fn main() {
     println!("{} {} {}", blank.count, blank.ready, blank.name.len());
     let owned = Owned::default();
     println!("{} {} {} {}", owned.count, owned.name.len(), owned.tags.len(), owned.missing.is_none());
+    let copied = owned.clone();
+    println!("{} {} {}", copied.name.len(), copied.tags.len(), copied.missing.is_none());
 }
 
 fn take(op: Op) -> u64 {

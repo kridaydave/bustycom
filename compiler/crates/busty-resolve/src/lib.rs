@@ -294,6 +294,13 @@ pub struct ImplHeader {
     /// The associated type bindings the block declares, with the types it gave
     /// them; a projection reads one of these through the self type's match.
     pub assoc: Vec<(String, Ty)>,
+    /// Whether a builtin `#[derive(…)]` wrote this impl rather than the crate.
+    ///
+    /// rustc's derive writes the field walk itself, so the traits it names oblige
+    /// every field's *element* to implement them too; a hand-written impl obliges
+    /// only what its own body uses. The difference is a diagnostic rustc has and
+    /// this pass may not invent for a body someone wrote by hand.
+    pub derived: bool,
 }
 
 /// One `impl Deref for T` (or `DerefMut`): what `T` dereferences to and the
@@ -2511,7 +2518,7 @@ fn register_items<'a>(
     module: ModuleId,
     def: &mut DefId,
     pending: &mut Vec<(DefId, PendingItem<'a>, ModuleId)>,
-    impls: &mut Vec<(DefId, &'a ImplTree, Span)>,
+    impls: &mut Vec<(DefId, &'a ImplTree, Span, bool)>,
     diags: &mut Diags,
 ) {
     for item in items {
@@ -2642,7 +2649,7 @@ fn register_items<'a>(
                 for method in 1..=tree.methods.len() as DefId {
                     res.places.push((*def + method, module));
                 }
-                impls.push((*def, tree, item.span));
+                impls.push((*def, tree, item.span, written_by_a_builtin_derive(item.origin.as_deref())));
             }
             (ItemData::Mod(tree), _) => {
                 let child = register_module(store, res, module, *def, tree, item.span, diags);
@@ -4006,7 +4013,7 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
     //    rows are written with their variant and field *shapes* here; their field
     //    types wait for every name to exist.
     let mut pending: Vec<(DefId, PendingItem<'_>, ModuleId)> = Vec::new();
-    let mut impls: Vec<(DefId, &ImplTree, Span)> = Vec::new();
+    let mut impls: Vec<(DefId, &ImplTree, Span, bool)> = Vec::new();
     let mut def: DefId = 0;
     register_items(store, &mut res, &root.items, CRATE_ROOT, &mut def, &mut pending, &mut impls, diags);
     // After the items, because a `core` module the crate (or the driver's prelude)
@@ -4171,7 +4178,7 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
     //     `Display`) gets a row of its own, so an impl of it names a trait and
     //     the impl's methods are reachable through it.
     let mut external: Vec<(String, busty_span::FileId)> = Vec::new();
-    for (impl_def, tree, _) in impls.iter() {
+    for (impl_def, tree, _, _) in impls.iter() {
         let Some(path) = &tree.trait_path else { continue };
         let last = path.rsplit("::").next().unwrap_or(path.as_str()).to_owned();
         if res.traits.iter().any(|trait_def| trait_def.name == last) || !builtin_trait(&last) {
@@ -4217,9 +4224,9 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
 
     // 7. The impls: each one's self type, the defs lowering wrote for its methods,
     //    and the signature a call through the type is checked against.
-    for (impl_def, tree, span) in impls {
+    for (impl_def, tree, span, derived) in impls {
         let module = res.module_of(impl_def);
-        register_impl(store, &mut res, module, impl_def, tree, span, diags);
+        register_impl(store, &mut res, module, impl_def, tree, span, derived, diags);
     }
 
     // `DerefMut` promises `Deref` as a supertrait: an impl of the mutable
@@ -4290,6 +4297,12 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
             }
         }
     }
+
+    // A derived builtin trait operates on every field, so a container field
+    // obliges its *element* to implement the trait: rustc reports that obligation
+    // as `E0277` from inside its own expansion, and this pass reports the same
+    // bound for the impl a derive wrote here.
+    derived_containers_are_plain(store, &res, diags);
 
     // Coherence, now that every impl exists. It cannot run inside `register_impl`:
     // whether the reading impl's bound can hold for the arguments it took is a fact
@@ -4407,6 +4420,99 @@ fn copy_impls_are_plain(res: &mut Resolution, diags: &mut Diags) {
         if !refused {
             res.copies.insert(def);
         }
+    }
+}
+
+/// Whether the item's origin says a builtin `#[derive(…)]` wrote it.
+///
+/// A proc-macro derive's items carry ``… from crate `name` `` — a different
+/// origin — because what a linked crate's expander emits is that crate's business.
+/// A builtin derive is this compiler writing rustc's own expansion, so the
+/// obligations rustc's expansion carries are this impl's too.
+fn written_by_a_builtin_derive(origin: Option<&str>) -> bool {
+    origin.is_some_and(|origin| origin.starts_with("`#[derive(") && !origin.contains(" from crate "))
+}
+
+/// The traits a builtin derive writes, which are the ones whose derived impl
+/// operates on every field.
+fn derived_trait(name: &str) -> bool {
+    matches!(name, "Clone" | "Debug" | "PartialEq" | "Eq" | "Ord" | "PartialOrd" | "Hash")
+}
+
+/// A container field of a **derived** impl obliges its element to implement the
+/// trait, which is rustc's `E0277` from inside its own expansion: `#[derive(Clone)]
+/// struct S { v: Vec<NotClone> }` clones every element, so `NotClone: Clone` is
+/// what the program needs and does not have.
+///
+/// The check is here rather than at the derive because the derive runs before any
+/// impl is registered and cannot answer whether the element has one; it runs after
+/// every impl exists, like the `Copy` walk above, and reads the instantiation the
+/// field's type was checked to rather than its spelling.
+fn derived_containers_are_plain(store: &Store, res: &Resolution, diags: &mut Diags) {
+    for header in &res.impls {
+        if !header.derived {
+            continue;
+        }
+        let Some(trait_def) = header.trait_def else { continue };
+        let Some(name) = res.trait_of(trait_def).map(|declared| declared.name.clone()) else { continue };
+        if !derived_trait(&name) {
+            continue;
+        }
+        let Ty::Adt(def) = res.head(header.self_ty) else { continue };
+        let Some(adt) = res.adt(def) else { continue };
+        let Some(layout) = res.layout(def) else { continue };
+        let mut refused = false;
+        for (variant, laid) in layout.variants.iter().enumerate() {
+            for (index, field_ty) in laid.fields.iter().enumerate() {
+                let Some((inner, what)) = container_element(store, *field_ty) else { continue };
+                // The trait this impl names is the one the element is obliged by:
+                // no lookup by name, so a crate's own `trait Clone` cannot be
+                // mistaken for the prelude's builtin one.
+                if res.implements(inner, trait_def) {
+                    continue;
+                }
+                let field = adt.field(variant as u32, index as u32);
+                let named = match field.and_then(|field| field.name.clone()) {
+                    Some(name) => format!("`{name}`"),
+                    None => format!("`{index}`"),
+                };
+                diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    field.map_or(header.span, |field| field.span),
+                    format!(
+                        "the trait bound `{}: {name}` is not satisfied: the `#[derive({name})]` on `{}` operates on every {what} of field {named}, and `{}` has no `{name}` impl",
+                        res.ty_name(inner),
+                        adt.name,
+                        res.ty_name(inner)
+                    ),
+                );
+                refused = true;
+                break;
+            }
+            if refused {
+                break;
+            }
+        }
+    }
+}
+
+/// A container field's element, when it is a type a bound can be stated about. A
+/// number, a `bool` and a `char` implement every trait a derive writes here.
+fn container_element(store: &Store, ty: Ty) -> Option<(Ty, &'static str)> {
+    match ty {
+        Ty::Vec { elem } | Ty::Array { elem, .. } => match elem {
+            ElemTy::Adt(def) => Some((Ty::Adt(def), "element")),
+            _ => None,
+        },
+        Ty::Option { elem } => match elem {
+            ElemTy::Adt(def) => Some((Ty::Adt(def), "payload")),
+            _ => None,
+        },
+        Ty::Box(pointee) => match store.pointee_of(pointee) {
+            Some(Ty::Adt(def)) => Some((Ty::Adt(def), "pointee")),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -6078,6 +6184,7 @@ fn register_impl(
     impl_def: DefId,
     tree: &ImplTree,
     span: Span,
+    derived: bool,
     diags: &mut Diags,
 ) {
     if !judge_attrs(&tree.attrs, Shape::Impl, span, "impl", diags) {
@@ -6560,7 +6667,7 @@ fn register_impl(
         }
     }
 
-    res.impls.push(ImplHeader { def: impl_def, params, trait_def, self_ty, span, assoc: bindings });
+    res.impls.push(ImplHeader { def: impl_def, params, trait_def, self_ty, span, assoc: bindings, derived });
 }
 
 /// Walk the instantiation an `impl` header names, checking every bound the

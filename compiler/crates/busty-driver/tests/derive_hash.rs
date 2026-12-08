@@ -80,6 +80,14 @@ enum Kind {
     Count(u64),
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Bucket {
+    items: Vec<Inner>,
+    counts: Vec<u64>,
+    best: Option<u64>,
+    tags: [Inner; 2],
+}
+
 fn hash_outer(value: &Outer) -> u64 {
     let mut state = std::hash::Hasher::new();
     value.hash(&mut state);
@@ -93,6 +101,12 @@ fn hash_inner(value: &Inner) -> u64 {
 }
 
 fn hash_kind(value: &Kind) -> u64 {
+    let mut state = std::hash::Hasher::new();
+    value.hash(&mut state);
+    state.finish()
+}
+
+fn hash_bucket(value: &Bucket) -> u64 {
     let mut state = std::hash::Hasher::new();
     value.hash(&mut state);
     state.finish()
@@ -125,6 +139,31 @@ fn main() {
     let four = Kind::Count(4);
     let also_four = Kind::Count(4);
     println!("{}", hash_kind(&four) == hash_kind(&also_four));
+
+    let mut base = Bucket {
+        items: Vec::new(),
+        counts: Vec::new(),
+        best: None,
+        tags: [Inner { digits: 1, suffix: 2 }, Inner { digits: 3, suffix: 4 }],
+    };
+    base.items.push(Inner { digits: 1, suffix: 2 });
+    base.counts.push(1);
+    let twin = base.clone();
+    println!("{}", base == twin);
+    println!("{}", hash_bucket(&base) == hash_bucket(&twin));
+    let mut deep = base.clone();
+    deep.items.pop();
+    deep.items.push(Inner { digits: 9, suffix: 9 });
+    println!("{}", hash_bucket(&base) == hash_bucket(&deep));
+    let mut longer = base.clone();
+    longer.counts.push(7);
+    println!("{}", hash_bucket(&base) == hash_bucket(&longer));
+    let mut tagged = base.clone();
+    tagged.best = Some(0);
+    println!("{}", hash_bucket(&base) == hash_bucket(&tagged));
+    let mut array = base.clone();
+    array.tags[1] = Inner { digits: 3, suffix: 5 };
+    println!("{}", hash_bucket(&base) == hash_bucket(&array));
 }
 "#;
 
@@ -134,7 +173,7 @@ fn a_derived_hash_agrees_with_eq_and_mixes_fields_in_declaration_order() {
     assert_eq!(status, Some(0), "the probe compiles and runs; stderr: {stderr}");
     assert_eq!(
         stdout,
-        "true\ntrue\nfalse\nfalse\nfalse\nfalse\nfalse\nfalse\nfalse\nfalse\ntrue\n",
+        "true\ntrue\nfalse\nfalse\nfalse\nfalse\nfalse\nfalse\nfalse\nfalse\ntrue\ntrue\ntrue\nfalse\nfalse\nfalse\nfalse\n",
         "equal values hash equal, every field is felt, the swap is felt and the tag is part of the hash"
     );
 }
