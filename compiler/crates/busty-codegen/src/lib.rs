@@ -1271,6 +1271,16 @@ impl LlvmBackend {
                                         ir.push_str(&format!("  %{handle} = extractvalue {adt} {s}, 0\n"));
                                         ir.push_str(&format!("  call void @busty_fmt_write_string(ptr {f}, i64 %{handle})\n"));
                                     }
+                                    Intrinsic::WriteStringDebug => {
+                                        let (f, _) = value_of(item, &args[0], &mut temps, &mut ir)?;
+                                        let (s, sty) = value_of(item, &args[1], &mut temps, &mut ir)?;
+                                        let adt = item.llvm(sty);
+                                        let handle = temps.next();
+                                        ir.push_str(&format!("  %{handle} = extractvalue {adt} {s}, 0\n"));
+                                        ir.push_str(&format!(
+                                            "  call void @busty_fmt_write_string_debug(ptr {f}, i64 %{handle})\n"
+                                        ));
+                                    }
                                     Intrinsic::Exit => {
                                         ir.push_str("  call void @busty_fmt_exit()\n");
                                     }
@@ -1731,13 +1741,15 @@ fn fmt_runtime(used: &[Intrinsic]) -> String {
         out.push_str("@.fmt.true = private unnamed_addr constant [5 x i8] c\"true\\00\"\n");
         out.push_str("@.fmt.false = private unnamed_addr constant [6 x i8] c\"false\\00\"\n");
     }
-    if has(Intrinsic::WriteStrDebug) {
+    if has(Intrinsic::WriteStrDebug) || has(Intrinsic::WriteStringDebug) {
         out.push_str("@.fmt.quote = private unnamed_addr constant [2 x i8] c\"\\22\\00\"\n");
         out.push_str("@.fmt.esc_quote = private unnamed_addr constant [3 x i8] c\"\\5C\\22\\00\"\n");
         out.push_str("@.fmt.esc_backslash = private unnamed_addr constant [3 x i8] c\"\\5C\\5C\\00\"\n");
         out.push_str("@.fmt.esc_n = private unnamed_addr constant [3 x i8] c\"\\5C\\6E\\00\"\n");
         out.push_str("@.fmt.esc_t = private unnamed_addr constant [3 x i8] c\"\\5C\\74\\00\"\n");
         out.push_str("@.fmt.esc_r = private unnamed_addr constant [3 x i8] c\"\\5C\\72\\00\"\n");
+        out.push_str("@.fmt.esc_zero = private unnamed_addr constant [3 x i8] c\"\\5C\\30\\00\"\n");
+        out.push_str("@.fmt.esc_u = private unnamed_addr constant [7 x i8] c\"\\5C\\75\\7B\\25\\78\\7D\\00\"\n");
     }
     out.push_str(FMT_APPEND_RAW);
     if has(Intrinsic::Open) {
@@ -1761,11 +1773,14 @@ fn fmt_runtime(used: &[Intrinsic]) -> String {
     if has(Intrinsic::WriteBool) {
         out.push_str(FMT_WRITE_BOOL);
     }
-    if has(Intrinsic::WriteStrDebug) {
+    if has(Intrinsic::WriteStrDebug) || has(Intrinsic::WriteStringDebug) {
         out.push_str(FMT_WRITE_STR_DEBUG);
     }
     if has(Intrinsic::WriteString) {
         out.push_str(FMT_WRITE_STRING);
+    }
+    if has(Intrinsic::WriteStringDebug) {
+        out.push_str(FMT_WRITE_STRING_DEBUG);
     }
     if has(Intrinsic::Exit) {
         out.push_str(FMT_EXIT);
@@ -1939,9 +1954,27 @@ tb:
   br label %step
 c4:
   %isr = icmp eq i8 %b, 13
-  br i1 %isr, label %cr, label %plain
+  br i1 %isr, label %cr, label %c5
 cr:
   call void @busty_fmt_append_raw(ptr %f, ptr @.fmt.esc_r, i64 2)
+  br label %step
+c5:
+  %isz = icmp eq i8 %b, 0
+  br i1 %isz, label %zero, label %c6
+zero:
+  call void @busty_fmt_append_raw(ptr %f, ptr @.fmt.esc_zero, i64 2)
+  br label %step
+c6:
+  %control = icmp ult i8 %b, 32
+  %delete = icmp eq i8 %b, 127
+  %escaped = or i1 %control, %delete
+  br i1 %escaped, label %unicode, label %plain
+unicode:
+  %ubuf = alloca [8 x i8]
+  %wide = zext i8 %b to i32
+  %written = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %ubuf, i64 8, ptr @.fmt.esc_u, i32 %wide)
+  %un = sext i32 %written to i64
+  call void @busty_fmt_append_raw(ptr %f, ptr %ubuf, i64 %un)
   br label %step
 plain:
   call void @busty_fmt_append_raw(ptr %f, ptr %bp, i64 1)
@@ -1964,6 +1997,22 @@ entry:
   %bufp = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 1
   %buf = load ptr, ptr %bufp
   call void @busty_fmt_append_raw(ptr %f, ptr %buf, i64 %len)
+  ret void
+}
+"#;
+
+/// A `String` written the way `{:?}` writes it: the sink's own bytes, quoted and
+/// escaped, which is the `str` debug form over the buffer the handle names.
+const FMT_WRITE_STRING_DEBUG: &str = r#"define internal void @busty_fmt_write_string_debug(ptr %f, i64 %handle) {
+entry:
+  %sink = inttoptr i64 %handle to ptr
+  %lenp = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 2
+  %len = load i64, ptr %lenp
+  %bufp = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 1
+  %buf = load ptr, ptr %bufp
+  %pair = insertvalue { ptr, i64 } undef, ptr %buf, 0
+  %full = insertvalue { ptr, i64 } %pair, i64 %len, 1
+  call void @busty_fmt_write_str_debug(ptr %f, { ptr, i64 } %full)
   ret void
 }
 "#;

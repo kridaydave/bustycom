@@ -143,6 +143,11 @@ pub enum Intrinsic {
     /// `Formatter`-internal: append a `String`'s bytes to the formatter. Not a
     /// prelude method; the `{}` dispatch selects it for a `String` argument.
     WriteString,
+    /// `Formatter`-internal: append a `String` as `{:?}` writes it — quoted, with
+    /// the same escapes as a `&str`. `{}` and `{:?}` reach the same value through
+    /// two different leaves, and dropping the flag here printed a `String` raw
+    /// where rustc quotes it.
+    WriteStringDebug,
     /// `panic!`'s exit: the bytes are already flushed, and this ends the process
     /// with rustc's panic status (101).
     Exit,

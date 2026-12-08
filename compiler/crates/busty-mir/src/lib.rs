@@ -345,9 +345,10 @@ impl Builder<'_> {
                     let operand = self.lower_expr(value)?;
                     self.intrinsic(Intrinsic::WriteStrDebug, vec![formatter, operand]);
                 }
-                TFmtPart::StringValue { expr: value, .. } => {
+                TFmtPart::StringValue { expr: value, debug } => {
                     let operand = self.lower_expr(value)?;
-                    self.intrinsic(Intrinsic::WriteString, vec![formatter, operand]);
+                    let which = if *debug { Intrinsic::WriteStringDebug } else { Intrinsic::WriteString };
+                    self.intrinsic(which, vec![formatter, operand]);
                 }
                 TFmtPart::Call { callee, expr: value, ret, .. } => {
                     let operand = self.lower_expr(value)?;

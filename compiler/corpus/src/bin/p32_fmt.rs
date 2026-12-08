@@ -1,6 +1,7 @@
 //! `core::fmt`: `Display` and `Debug` on a user type, driven through `println!`'s
 //! `{}` and `{:?}`, the literal braces of a format string, `format!` into a
-//! `String`, and `eprintln!` off stdout.
+//! `String` (raw through `{}`, quoted through `{:?}`), the escapes a `{:?}` puts
+//! on a `str` with a NUL and control bytes, and `eprintln!` off stdout.
 //!
 //! The trait is implemented the way the surface asks: `fmt(&self, &mut Formatter)`
 //! writes through `write!` and `Formatter::write_str`, and ends with the nominal
@@ -35,5 +36,13 @@ fn main() {
     println!("escaped braces: {{}} and {}", 5);
     let s = format!("[{}]", p);
     println!("{}", s);
+    // `{}` writes a `String`'s bytes and `{:?}` quotes them: the same value, two
+    // leaves, and a `{:?}` that printed the buffer raw would print the two lines
+    // below identically.
+    println!("{}", format!("ab"));
+    println!("{:?}", format!("ab"));
+    // A `str`'s debug form escapes a NUL and every other control byte, which is
+    // the shape a runtime escaper that only knew `\n`/`\t`/`\r` got wrong.
+    println!("{:?}", "one\0two\u{1}three\u{7f}");
     eprintln!("stderr line {}", 1);
 }

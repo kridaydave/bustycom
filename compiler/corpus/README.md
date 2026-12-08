@@ -47,6 +47,7 @@ comparison. Neither is a discovery.
 | `p22_methods` | inherent `impl`: `self`, `&self`, `&mut self`, an associated function, method-call syntax, a method returning the struct |
 | `p23_nested` | a struct inside a struct, a method called on a field, a method returning a struct, `match` over a `bool` field |
 | `p28_generics` | generic structs and a generic enum, a bounded function checked at its call site, a trait with two impls and dispatch through a `&self` receiver, a concrete impl on an instantiation, an associated function, an associated constant and `Self` |
+| `p29_macros` | `macro_rules!` expansion: a recursive arm with a repetition, an item-level macro writing a function, a statement expansion that is several statements, `$x:pat`, `$x:ty`, `$x:literal`, `$x:ident` and `$x:tt`, a macro that calls another, and two arms told apart by a leading identifier |
 | `p27_self_match` | `match self` in an `&self` method, a match on a receiver field and on a borrow of a local |
 | `p26_match_copy` | a `match` over an unannotated integer, and a value matched twice when the arms bind only a scalar payload |
 | `p25_enum_loop` | a `match` inside a `loop` whose `break` arm leaves the binding moved only on the path that exits |
@@ -55,7 +56,7 @@ comparison. Neither is a discovery.
 | `p29_arrays` | `[T; N]` with its length, the literal and the repeat form, an index read and an index write, an array as a parameter and as a return type, an array of structs, `&arr` read as a slice |
 | `p30_slices` | `&[T]` and `&mut [T]` parameters, `&arr`/`&mut arr` coercing to a slice and `&mut [T]` narrowing to `&[T]`, `len()` on an array, a slice, a subslice and a borrow passed through a generic function, subslices `..b`, `a..`, `a..b`, `a..=b` and `..`, `for` over a range and over a slice with `break` and `continue` |
 | `p31_index_panic` | an index past the end at run time: the same stdout and the same exit status, 101, as rustc's binary (the message it writes to stderr is rustc's; the panic line around it is this build's, and no rig compares stderr) |
-| `p32_fmt` | `core::fmt`: `Display` and `Debug` on a user type, dispatched by `{}` and `{:?}`, written through `write!` and `Formatter::write_str`, ending in the nominal `fmt::Result::Ok(())`, plus `{{`/`}}` literal braces, `format!` into a `String`, and `eprintln!` off stdout |
+| `p32_fmt` | `core::fmt`: `Display` and `Debug` on a user type, dispatched by `{}` and `{:?}`, written through `write!` and `Formatter::write_str`, ending in the nominal `fmt::Result::Ok(())`, plus `{{`/`}}` literal braces, `format!` into a `String` (raw through `{}`, quoted through `{:?}`), the `\0`/`\u{..}` escapes `{:?}` puts on a `str`'s control bytes, and `eprintln!` off stdout |
 
 ## What the two compilers do *not* agree on, and why the corpus avoids it
 
@@ -99,6 +100,133 @@ because they are runtime behaviour this layer deliberately does not implement:
   blocks, so both bounds are real divergences, named here rather than discovered by
   a user; the driver also runs its work on a worker thread whose stack it sizes for
   the recursion, which is the margin behind the expression budget.
+- **`macro_rules!` expansion, and where it stops.** Definitions are real
+  (`crates/busty-syntax/src/macro_rules.rs`): matchers and transcribers, the
+  `expr`, `ty`, `ident`, `pat`, `literal`, `tt`, `path` and `lifetime` fragments,
+  `$( … )*`/`+`/`?` with separators and nesting, and invocations in item,
+  statement and expression position — an invocation inside an `impl` or `trait`
+  body is refused by the resolver, so a macro that writes methods is not yet usable
+  where most real ones are called. An expansion is tokens the front end parses
+  again, so an item a macro writes is an ordinary item for every phase after it,
+  and a statement arm may write several statements. What is *not* there is named
+  here rather than left to be found:
+  - **Hygiene is a rename, and one shape is a refusal.** rustc gives a local
+    written in a transcriber its own syntax context, so a macro's `x` and the
+    caller's `x` are different names. This build renames the names a transcriber
+    binds — a `let` binding, a `fn` parameter and a closure parameter — per expansion
+    (`x` becomes `x__macro<serial>_<n>`), which keeps the two apart for the
+    resolver that follows. A parameter's scope ends where its list does: a closure's
+    at the next `,`, a `fn`'s at its body, so a return type's comma does not unbind
+    its parameters. The programs are: `hygiene.rs`, `shadow.rs`, `members.rs`, `receivers.rs`,
+    `rebinding.rs` and `shorthand.rs` are the programs that need it, and all print
+    what rustc prints. Three positions are exemptions, and they are positional
+    rather than guessed from the name: a word after `.` is a field or a method, a
+    word after `::` is a path segment, and a word that opens a brace group's field
+    list is a struct-literal label. A field shorthand (`P { x }`) is both a label
+    and a use, so it keeps its label and has its value renamed
+    (`P { x: x__macro… }`). Telling that brace from a block is the one place this
+    reads position and not grammar, and it reads three answers: a field list, a
+    block, or — when the head is a metavariable that could be a path — neither. The
+    last is refused by name rather than resolved to one reading
+    (`refusals/macro_ambiguous_shorthand.rs`); an `ident`/`ty`/`tt` head is the one
+    refused. A `path` or `expr` metavariable head is read as a field list's, which
+    rustc does not do — it refuses a metavariable immediately before a brace with
+    "macro expansion ignores `{`" — so that reading is an accept-more divergence of
+    this build's. Every *use* of a
+    binding moves with it — a receiver (`x.go()`), a field read (`x.n`), a value
+    filling a field (`P { n: x }`) — and a `let` that rebinds a name it already
+    bound reads the earlier binding in its initialiser. The cost of the scheme is
+    that a program of its own named `x__macro<serial>_<n>` would be shadowed by a
+    rename. What is not renamed is a name bound in a *pattern* a transcriber
+    writes, because renaming it means rewriting the arm it belongs to; a call whose
+    own tokens write that name is refused by name instead
+    (`refusals/macro_hygiene.rs`). A name a repetition's body binds is refused by
+    name too (`refusals/macro_repeat_binding.rs`): a repetition is transcribed once
+    per iteration from one template, so the binding would have to be fresh in each
+    of them, and binding it once reads the wrong value without saying so. The corpus
+    exercises every half.
+  - **A macro call written with braces is left as written, or refused.** Its body is
+    the inner macro's tokens, and renaming a name inside it would change what the
+    inner matcher sees, so a body that names nothing this expansion binds is spliced
+    unchanged, and one that does name a binding is refused by name
+    (`refusals/macro_brace_body.rs`). rustc resolves such a name by context and does
+    neither. A parenthesised call — `println!("{}", n)` — is an ordinary expression
+    position and is renamed as a use.
+  - **A brace-delimited call in a block's tail is spliced as statements.** `five!()`
+    and `five![]` are expressions wherever they stand, but `fn f() -> i32 { five! { } }`
+    is read as a statement whose expansion is spliced, so the block has no value —
+    `E0308` rather than rustc's answer. Written as `five!()` it is the tail
+    expression rustc sees. Everything else about a brace-delimited call — item
+    position, statement position, several statements in one arm — behaves as rustc's.
+  - **A definition this build cannot read is refused when it is called, not when it
+    is written.** `macro_rules! bad { ($x:expr) => }` is accepted here and rustc
+    refuses it at the definition, so a program with a broken definition that is
+    never called compiles here; and a `{ … }` matcher, which rustc accepts, is
+    refused only when a call needs it.
+  - **An `expr` fragment is substituted inside a group of its own, beside an
+    operator.** rustc wraps a parsed fragment in invisible delimiters, so `$e * 2`
+    with `1 + 1` is `(1 + 1) * 2`; this build writes the parenthesis, and a one-token
+    fragment is left exactly as written. It writes it only where the parenthesis is
+    the same tree: beside an operator (`+ - * / % ^ & | < > !`, the `=` of `==`/`!=`,
+    or `as`). A fragment that is a place (`$e.m = v`), or one whose neighbour is a
+    lone `=`, is spliced as written, since a parenthesis there would make the place a
+    temporary. A `ty`, `pat` or `path` fragment is spliced as written too: those
+    layers do not take a group where rustc's invisible delimiter sits.
+  - **Five fragment specifiers are refused by name** (`BUSTY002`, never matched as
+    something else): `item`, `stmt`, `block`, `meta` and `vis`. So is `$crate`,
+    which this build has no crate-relative path for.
+    `refusals/macro_item_fragment.rs` and `refusals/macro_dollar_crate.rs`.
+  - **Matching backtracks** where rustc's matcher commits: a fragment takes the
+    longest token range that parses and still leaves the rest of the matcher a
+    match. The difference is one-directional — this build accepts a few ambiguous
+    matchers rustc answers "no rules expected" for, and never the reverse.
+  - **A definition's follow set is not checked.** rustc refuses a matcher that
+    puts an `expr` fragment before a token an expression cannot be followed by
+    (`($x:expr + 1)` is a definition error there); this build accepts the
+    definition and matches it. Accepting more, the same direction as above.
+  - **A transcriber's free identifier resolves at the call site.** rustc's
+    def-site hygiene makes `macro_rules! pick { () => { x } }` an `E0425` unless
+    `x` exists where the macro is *written*; here it finds the caller's `x`. This
+    is the mirror of the refusal above: the build refuses where a *binding* in a
+    transcriber could capture a caller name, and does not refuse where a
+    transcriber *reads* a name only the caller has.
+  - **Produced code carries the invocation's span and names the macro only in its
+    origin.** Every token an arm writes is positioned at the call, so a
+    type error inside an expansion points at the macro call rather than at the
+    line the arm wrote, and a later phase's diagnostic says "did not implement"
+    about the invocation rather than the macro's name.
+  - **Scope is a module and the order the walk reaches items in.** A definition is
+    in scope for the items and bodies after it, inside the module that writes it and
+    the modules inside that. A call above its definition is refused by name
+    (`refusals/macro_before_definition.rs`); a module's `m` does not shadow the
+    file's `m` (`macros/mod_scope.rs`); a module a macro writes is that module for
+    this purpose (`macros/mod_written.rs`, `macros/produced_scope.rs`); and a
+    `macro_rules!` an expansion writes is in scope for the code after it in that
+    module, as a written one is, because rustc's scope is textual
+    (`macros/expansion_scope.rs`). Every item carries that scope — its module path
+    and its place in the walk — because items a macro writes all keep the
+    invocation's span, and a span cannot order them. Two consequences are named
+    rather than left to be found: a definition written in *another* file is not
+    visible at all, so a call to one is refused under `BUSTY002` rather than
+    expanded without its `use` path being understood, and a module loaded from
+    another file is that other file for this purpose; and where rustc refuses two
+    definitions of one name in one module as `E0659` — a written one and an expanded
+    one, or two expansions' — this build takes the last, which is the same direction
+    as the other over-acceptances here. A `use`d macro is not resolved either, and
+    a `macro_rules!` written inside a body is not registered at all, so a call to
+    one is refused rather than expanded.
+  - **Bounded, and the bound names the macro.** A chain of expansions bounded at
+    rustc's own `recursion_limit`, a per-crate invocation count and a per-crate
+    token-volume budget are refused under `BUSTY004`, and the numbers live in
+    `RECURSION_LIMIT` in `compiler/crates/busty-syntax/src/macro_rules.rs` and
+    the two per-crate budgets in `compiler/crates/busty-syntax/src/lib.rs`
+    rather than in this page:
+    `refusals/macro_recursion_limit.rs` is a macro that expands to itself, and the
+    token budget is the bound a macro that *duplicates* its arguments meets. rustc refuses the same program with an uncoded "recursion limit
+    reached while expanding `echo!`", which is why this row carries this build's
+    code and no `E…`. The same holds for a call no arm accepts —
+    `refusals/macro_no_rule.rs`, rustc's uncoded "no rules expected" — and for an
+    arm whose expansion is not what its position needs.
 - **Division by zero.** rustc panics with exit 101; this build emits a plain
   `sdiv`/`udiv`, so the CPU traps (SIGFPE) instead of unwinding. No program here
   divides by zero.
