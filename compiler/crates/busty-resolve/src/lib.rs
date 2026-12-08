@@ -2362,7 +2362,10 @@ fn classify(attr: &busty_syntax::Attr, shape: Shape) -> Verdict {
                             "transparent" => {
                                 return Verdict::Refused("a `#[repr(transparent)]` on a struct that does not have exactly one field")
                             }
-                            _ if term.starts_with("align(") && term.ends_with(')') => aligned = true,
+                            // The argument tokens are spaced (`align (8)`), so the
+                            // term is matched on its name and its parentheses, not
+                            // on a spelling nobody writes.
+                            _ if term.starts_with("align") && term.ends_with(')') => aligned = true,
                             _ => {
                                 return Verdict::Refused(
                                     "this layout: a struct's fields are laid out in declaration order with their natural alignment, so a packed field would be a different type",
