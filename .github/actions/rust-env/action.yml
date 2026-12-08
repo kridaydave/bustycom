@@ -64,8 +64,15 @@ runs:
     # is inside that path too; what keeps it current is the order — this restore
     # runs before `dtolnay/rust-toolchain@stable`, which syncs the channel — not
     # the scope of the path.
+    # Hosted only. The cache is 383 MB, and on a self-hosted worker it took 3.9
+    # minutes of the job to restore (run 48098603541, `build` job, 15:51:19 to
+    # 15:55:13) to save a 1.5 s `rustup toolchain install`, because `~/.rustup`
+    # already persists on the box. A cache that costs more than the work it saves
+    # is not a cache; on a hosted image the install is a download and the same
+    # cache pays for itself.
     - name: Restore the pinned toolchain
       id: toolchain-cache
+      if: runner.environment == 'github-hosted'
       uses: actions/cache@v4
       with:
         path: ~/.rustup/toolchains
