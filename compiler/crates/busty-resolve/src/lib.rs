@@ -2667,11 +2667,19 @@ fn ty_of(
             // A refusal here has to fail the type as well as name it: this pass
             // resolves a field with a scratch diagnostic list, and a diagnostic
             // that came with a type is dropped when the type itself resolved.
-            if *len > busty_store::MAX_ARRAY_LEN {
+            // The length alone is not the measure: `[P; 2]` where `P` holds a
+            // 40000-element array is 80000 elements to the backend, one node per
+            // element of the type it lays out.
+            let elements = (*len).saturating_mul(aggregate_elements(res, inner).max(1));
+            if elements > busty_store::MAX_ARRAY_LEN {
                 refusal(
                     diags,
                     span,
-                    &format!("an array longer than {} elements (the most this backend lays out)", busty_store::MAX_ARRAY_LEN),
+                    &format!(
+                        "an array holding {} elements in total (more than the {} this backend lays out)",
+                        elements,
+                        busty_store::MAX_ARRAY_LEN
+                    ),
                 );
                 return None;
             }

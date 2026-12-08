@@ -1858,7 +1858,17 @@ impl<'a> Checker<'a> {
                 let inner = self.ty_of(elem, span)?;
                 // An annotation is a place a length is written, beside a repeat, a
                 // literal and a type, and it is checked where it is read.
-                if !self.array_len_ok(*len, busty_store::MAX_ARRAY_LEN, span, "an array", "the most this backend lays out") {
+                let elements = (*len).saturating_mul(self.laid_out_elements(inner).max(1));
+                if elements > busty_store::MAX_ARRAY_LEN {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!(
+                            "an array holding {} elements in total (more than the {} this backend lays out)",
+                            elements,
+                            busty_store::MAX_ARRAY_LEN
+                        ),
+                    );
                     return None;
                 }
                 match ElemTy::of(inner) {
@@ -3138,6 +3148,30 @@ impl<'a> Checker<'a> {
         }
         refusal(self.diags, span, &format!("{what} longer than {limit} elements ({why})"));
         false
+    }
+
+    /// The elements a type lays out, the same measure `busty-resolve` applies to
+    /// an ADT: an array's length times whatever its element holds, an ADT's fields
+    /// summed. `llc` builds one node per element of the whole type, so `[P; 2]`
+    /// with a 40000-element field in `P` is 80000 and not 2.
+    fn laid_out_elements(&self, ty: Ty) -> u64 {
+        match ty {
+            Ty::Array { elem, len } => len.saturating_mul(self.laid_out_elements(elem.ty()).max(1)),
+            Ty::Adt(def) => self
+                .res
+                .adts
+                .iter()
+                .find(|(id, _)| *id == def)
+                .map(|(_, adt)| {
+                    adt.variants
+                        .iter()
+                        .flat_map(|variant| variant.fields.iter())
+                        .map(|field| self.laid_out_elements(field.ty))
+                        .sum::<u64>()
+                })
+                .unwrap_or(0),
+            _ => 0,
+        }
     }
 
     /// `[a, b, c]`: every element against the first (and against the expected
