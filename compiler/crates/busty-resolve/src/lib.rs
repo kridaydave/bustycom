@@ -4795,19 +4795,13 @@ fn assoc_type_of(
             diags.error(Code::SELF_OUTSIDE_IMPL, span, format!("can't use `Self` outside of an impl or trait: {what}"));
             return None;
         };
-        // The block's own trait answers first: `Self::Buffer` in `impl Enc for A`
-        // is the binding `Enc` (or a supertrait of it) declares, and another trait
-        // that happens to declare the same name — and that `A` also implements — is
-        // not this block's to read. rustc resolves through the block's trait here.
-        if let Some(trait_def) = scope.self_trait {
-            if let Some(declaring) = res.assoc_declaring(trait_def, name) {
-                return Some(res.projection(store, self_ty, declaring, name));
-            }
-        }
-        // Otherwise the binding may belong to another block of the same type:
+        // In an `impl`, the binding may belong to another block of the same type:
         // `impl Encode for u8` binds nothing, and its `Self::Buffer` is the one
         // `impl Sealed for u8` gave. The impl that answers is the answer, and two
-        // that answer differently are rustc's `E0223`.
+        // that answer differently are rustc's `E0223` — unless the block's own trait
+        // (or a supertrait of it) declares the name, and then that is the one to
+        // read: a type that also implements an unrelated trait declaring the same
+        // name is not ambiguous, and rustc resolves through the block's trait here.
         if res.is_closed(self_ty) {
             let mut found = res.assoc_bindings(store, self_ty, None, name);
             match found.len() {
@@ -4825,6 +4819,14 @@ fn assoc_type_of(
                     return None;
                 }
                 _ => {
+                    // The block's own trait decides between them, and only when it
+                    // declares one of them: `Self::Buffer` in `impl Enc for A` is the
+                    // binding `Enc` or a supertrait of it wrote.
+                    if let Some(trait_def) = scope.self_trait {
+                        if let Some(declaring) = res.assoc_declaring(trait_def, name) {
+                            return Some(res.projection(store, self_ty, declaring, name));
+                        }
+                    }
                     diags.error(
                         Code::ASSOC_TYPE_AMBIGUOUS,
                         span,
