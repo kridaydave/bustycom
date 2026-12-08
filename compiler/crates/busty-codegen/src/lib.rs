@@ -2616,6 +2616,16 @@ fn cast_value(
             ir.push_str(&format!("  %{temp} = {op} {from_llvm} {text} to {to_llvm}\n"));
         }
         (Ty::Bool, Ty::Int(_)) => ir.push_str(&format!("  %{temp} = zext i1 {text} to {to_llvm}\n")),
+        (Ty::Char, Ty::Int(int)) => {
+            // A `char` is a `u32`: truncated into a narrower integer, zero-extended
+            // into a wider one, and unchanged at its own width.
+            let op = match 32u32.cmp(&int.bits()) {
+                std::cmp::Ordering::Greater => "trunc",
+                std::cmp::Ordering::Less => "zext",
+                std::cmp::Ordering::Equal => return Ok(text.to_owned()),
+            };
+            ir.push_str(&format!("  %{temp} = {op} {from_llvm} {text} to {to_llvm}\n"));
+        }
         (Ty::Int(int), Ty::Float(_)) => {
             let op = match int.signed() {
                 true => "sitofp",

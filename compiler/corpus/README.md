@@ -2,9 +2,9 @@
 
 Two directories, one test:
 
-- `src/bin/` — forty-one programs this compiler must compile **and run like rustc**.
-  One of them, `p28_modules`, is a directory: a crate root `main.rs` and the modules
-  its `mod` declarations reach.
+- `src/bin/` — forty-three programs this compiler must compile **and run like rustc**.
+  Two of them, `p28_modules` and `p36_use_consts`, are directories: a crate root
+  `main.rs` and the modules its `mod` declarations reach.
   `crates/busty-driver/tests/corpus_diff.rs` builds all of them twice through the
   interface a build system uses (`cargo build` with `RUSTC` naming `bustc`, then
   `cargo build` with rustc), runs both executables, and compares stdout and exit
@@ -61,6 +61,7 @@ comparison. Neither is a discovery.
 | `p32_io_fs` | the file surface: `create_dir_all`, `File::create` and `fs::write` making two files, `Read::read` reading them back and `str::from_utf8` printing their text (with the `Utf8Error` arm of its `Result` taken), `Metadata::{len,is_file,is_dir}`, `Seek::{seek}` with `SeekFrom::{Start,End,Current}`, `?` propagating an `io::Error` out of four `Result` bodies and `Ok(())` as one of their returns, `read_dir` counted through a `for` loop over a `Result` per turn, `remove_file`, and `io::Error::{kind}` reporting `ErrorKind::NotFound` for a path that is not there |
 | `p34_consts` | module-level `const` and `static` items of array, tuple-struct and `char` types, read by index and through a field; a constant folded from another constant; a `char` compared with a literal in both its true and its false branch |
 | `p35_prelude` | `Option` named as a return type, `Some`/`None` built at the expected type, `unwrap_or` on both tags, `is_some`/`is_none`, `impl From<u32>` and `From::from` called through the type, and `&str` as an annotated type whose `len()` is read |
+| `p36_use_consts` | a `const` and a `static` imported from another module as one name, through a group, under an alias and by a `pub use` re-export through a third file; a constant whose initialiser reads one it imported; the same values read through `tables::LEAF`, `crate::tables::…` and `crate::reader::…` |
 | `p33_fmt` | `core::fmt`: `Display` and `Debug` on a user type, dispatched by `{}` and `{:?}`, written through `write!` and `Formatter::write_str`, ending in the nominal `fmt::Result::Ok(())`, plus `{{`/`}}` literal braces, `format!` into a `String` (raw through `{}`, quoted through `{:?}`), the `\0`/`\u{..}` escapes `{:?}` puts on a `str`'s control bytes, and `eprintln!` off stdout |
 | `p33_assert` | the prelude's other macros: `assert!`, `assert_eq!`, `assert_ne!`, `debug_assert!`, `debug_assert_eq!`, `debug_assert_ne!`, `assert!(cond, "message")` and `matches!`, every passing check as a print, an index read checked and asserted on in one function, and a failing `assert_eq!` at the end that ends the program with rustc's status 101 after those lines have been written |
 

@@ -746,6 +746,10 @@ fn castable(from: Ty, to: Ty) -> bool {
         // rustc takes `bool` to an integer and nowhere else: `true as f64` is
         // E0605 and `p as bool` is E0054.
         (Ty::Bool, Ty::Int(_)) => true,
+        // A `char` is a `u32` value with its own type: rustc casts it to every
+        // integer, truncating or zero-extending. It is what `ch as usize` in a
+        // trie lookup is.
+        (Ty::Char, Ty::Int(_)) => true,
         (Ty::Int(_) | Ty::IntVar(_), Ty::RawPtr { .. }) => true,
         (Ty::RawPtr { .. }, Ty::Int(_)) => true,
         (Ty::RawPtr { .. }, Ty::RawPtr { .. }) => true,
