@@ -1448,20 +1448,30 @@ impl Drop for Scratch {
 /// Compile `hashmap_runtime.c` and answer the object the link wants.
 fn compile_map_runtime() -> Result<MapRuntime, String> {
     // A C compiler, not the linker the crate names: `-C linker=ld` is a choice
-    // about linking, and `ld -c` is not a compile.
-    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_owned());
-    // The directory is the process's and the link's, never the process's alone:
-    // this compiler is called once per crate by cargo but many times over by its
-    // own tests, which link in parallel threads of one process.
+    // about linking, and `ld -c` is not a compile. `CC` is a command line, as every
+    // build system that sets it means (`ccache cc`, `zig cc`), so its words are the
+    // program and its arguments.
+    let named = std::env::var("CC").unwrap_or_else(|_| "cc".to_owned());
+    let mut words: Vec<String> = named.split_whitespace().map(str::to_owned).collect();
+    let program = match words.is_empty() {
+        true => "cc".to_owned(),
+        false => words.remove(0),
+    };
+    // The directory belongs to one link, not to the process: this compiler is
+    // called once per crate by cargo but many times over by its own tests, which
+    // link in parallel threads of one process. It is created exclusively — an
+    // existing path is an error rather than a directory this link writes into and
+    // then deletes.
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nth = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("busty-map-{}-{nth}", std::process::id()));
     let scratch = Scratch { dir: dir.clone() };
-    std::fs::create_dir_all(&dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+    std::fs::create_dir(&dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
     let source = dir.join("hashmap_runtime.c");
     let object = dir.join("hashmap_runtime.o");
     std::fs::write(&source, MAP_RUNTIME).map_err(|e| format!("could not write {}: {e}", source.display()))?;
-    let output = std::process::Command::new(&cc)
+    let output = std::process::Command::new(&program)
+        .args(&words)
         .arg("-c")
         .arg("-O2")
         .arg("-fPIC")
@@ -1469,7 +1479,7 @@ fn compile_map_runtime() -> Result<MapRuntime, String> {
         .arg(&object)
         .arg(&source)
         .output()
-        .map_err(|e| format!("could not run {cc} to build the map runtime: {e}"))?;
+        .map_err(|e| format!("could not run {program} to build the map runtime: {e}"))?;
     if !output.status.success() {
         return Err(format!(
             "the map runtime did not compile: {}",

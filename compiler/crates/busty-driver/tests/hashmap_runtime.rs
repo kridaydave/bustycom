@@ -4,7 +4,7 @@
 //! cannot be the whole check on it: a corpus program that sums what it walks can
 //! pass over a table that lost an entry to a tombstone if the program never looks
 //! that key up again. This test builds the runtime with its own `-DBUSTY_MAP_TEST`
-//! and runs it — 1000 inserts, an overwrite returning the value it replaced, 500
+//! and runs it under `-Wall -Wextra` — 1000 inserts, an overwrite returning the value it replaced, 500
 //! removals with tombstone reuse, re-inserts, an order-independent iteration sum,
 //! `probe`/`put_at`, `or_insert` identity, and `&str` keys matched by content — so
 //! the algorithm is asserted independently of the compiler and of the corpus.
@@ -31,6 +31,8 @@ fn the_table_passes_its_own_test() {
     let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_owned());
     let built = Command::new(&cc)
         .arg("-O1")
+        .arg("-Wall")
+        .arg("-Wextra")
         .arg("-DBUSTY_MAP_TEST")
         .arg("-o")
         .arg(&binary)
@@ -40,6 +42,14 @@ fn the_table_passes_its_own_test() {
     assert!(
         built.status.success(),
         "{cc} refused the map runtime: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    // The body says `-Wall -Wextra` is clean, so the flags are here and the warning
+    // is the assertion: a file that starts warning has been edited by someone who
+    // has not read this test.
+    assert!(
+        built.stderr.is_empty(),
+        "{cc} warned about the map runtime: {}",
         String::from_utf8_lossy(&built.stderr)
     );
     let ran = Command::new(&binary).output().expect("the table's own test runs");

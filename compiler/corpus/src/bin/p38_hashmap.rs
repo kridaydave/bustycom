@@ -114,4 +114,11 @@ fn main() {
         j = j + 1;
     }
     println!("{} {}", removed_still_there, survivors);
+
+    // A map behind a `Box` reaches its methods through the box, as rustc's
+    // auto-deref does, and the box gives the table block back when it goes.
+    let mut boxed: Box<HashMap<i64, i64>> = Box::new(HashMap::new());
+    boxed.insert(7, 8);
+    boxed.insert(9, 10);
+    println!("{} {}", boxed.len(), *boxed.get(&7).unwrap_or(&zero2));
 }

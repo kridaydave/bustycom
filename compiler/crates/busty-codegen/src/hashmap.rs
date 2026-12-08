@@ -23,7 +23,8 @@ use busty_store::{BuiltinKind, Intrinsic, Ty};
 use crate::{align_of, size_of, value_of, CodegenItem, TempCounter};
 
 /// The runtime functions a module that names a map declares. Every one is defined
-/// in `hashmap_runtime.c` and linked into a program that uses a map.
+/// in `hashmap_runtime.c` and linked into every binary, because a dependency's
+/// archived calls are only resolvable at the binary's own link.
 pub const DECLARATIONS: [&'static str; 11] = [
     "declare ptr @busty_map_new(i64 noundef, i64 noundef, i64 noundef)",
     "declare i32 @busty_map_insert(ptr noundef, ptr noundef, ptr noundef, ptr noundef)",

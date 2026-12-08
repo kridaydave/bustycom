@@ -88,11 +88,12 @@ because they are runtime behaviour this layer deliberately does not implement:
   or an enum — because every lookup answers it as `&V` or as an `Option<V>`; a
   `&str` value is refused for the same reason a `&str` slice element is. A key this
   build cannot hash that way is refused *at the instantiation* by name
-  (`refusals/` has no row: rustc accepts a struct key with
-  a `Hash` and an `Eq` impl, so this is a missing feature and not a construct both
-  compilers refuse): integers, `bool`, `char` and `&str` are the keys, and a
-  struct, a float or a `String` key is rustc's `K: Hash + Eq` obligation answered
-  with `BUSTY002` rather than a table that hashes struct padding. `iter()` answers
+  (`refusals/hashmap_struct_key.rs`, which carries `BUSTY002`: rustc accepts the
+  map and refuses the first `insert` with `E0599`, so this is a missing feature and
+  not a construct both compilers refuse): integers, `bool`, `char` and `&str` are
+  the keys, and a struct, a float or a `String` key is rustc's `K: Hash + Eq`
+  obligation answered with `BUSTY002` rather than a table that hashes struct
+  padding. `iter()` answers
   a borrow of the map — there is no `Iter` type here — and a `for` loop over a
   map binds the key as `&K` (`&str` for a `&str` key, not rustc's `&&str`) and the
   value as `&V`. `get_mut`, `or_insert` and `Value`-style mutation hold a raw

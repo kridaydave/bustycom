@@ -2573,7 +2573,7 @@ impl<'a> Checker<'a> {
                     // leak one buffer per element, so it is refused by name until
                     // the element glue is real.
                     if matches!(inner, Ty::Adt(def) if self.adt_owns_a_buffer(def)) {
-                        refusal(self.diags, span, "a vector of a type that holds a vector (its elements would need drop glue this build does not have)");
+                        refusal(self.diags, span, "a vector of a type that owns a buffer (its elements would need drop glue this build does not have)");
                         return None;
                     }
                     return match ElemTy::of(inner) {
@@ -4756,6 +4756,12 @@ impl<'a> Checker<'a> {
     }
 
     fn adt_owns_a_buffer_at(&self, def: DefId, depth: usize) -> bool {
+        // A map's declared field is the block it allocated, so the walk below reads
+        // a pointer and calls the type inert; the block still has to be given back,
+        // which is the reason `owns_a_droppable` has an arm of its own too.
+        if matches!(self.res.builtin_kind(def), Some((busty_store::BuiltinKind::HashMap, _))) {
+            return true;
+        }
         // A type that contains itself is refused at registration, so the walk only
         // has to survive a deep chain rather than a cycle.
         if depth > 16 {
