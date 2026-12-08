@@ -98,6 +98,15 @@ ambiguous_bare_type.rs	E0283	type annotations needed
 impl_header_bound.rs	E0277	T: Show` is not satisfied
 ref_param_return.rs	BUSTY002	a function that returns a reference
 generic_method.rs	BUSTY002	a generic method
+macro_no_rule.rs	BUSTY004	has no rule matching
+macro_recursion_limit.rs	BUSTY004	reached this build's expansion depth of 128
+macro_before_definition.rs	BUSTY002	used before its `macro_rules!` definition
+macro_item_fragment.rs	BUSTY002	the fragment specifier `item`
+macro_dollar_crate.rs	BUSTY002	`$crate` in a transcriber
+macro_hygiene.rs	BUSTY002	no macro hygiene
+macro_repeat_binding.rs	BUSTY002	a repetition whose transcriber binds `x`
+macro_ambiguous_shorthand.rs	BUSTY002	a brace holding `debug` alone
+macro_brace_body.rs	BUSTY002	a macro call in a transcriber whose braces name `n`
 array_of_array.rs	BUSTY002	an array of
 for_over_array_value.rs	BUSTY002	a `for` loop over `[{integer}; 3]`
 for_over_mut_slice.rs	BUSTY002	a `for` loop over a `&mut [T]`
