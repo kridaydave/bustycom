@@ -1212,9 +1212,9 @@ impl<'a> Checker<'a> {
             },
             TySrc::Array { elem, len } => {
                 let inner = self.ty_of(elem, span)?;
-                // An annotation is a third place a length is written, beside a
-                // repeat and a type, and it is checked where it is read.
-                if !self.array_len_ok(*len, busty_store::MAX_ARRAY_LEN, span, "an array type", "the most this backend lays out") {
+                // An annotation is a place a length is written, beside a repeat, a
+                // literal and a type, and it is checked where it is read.
+                if !self.array_len_ok(*len, busty_store::MAX_ARRAY_LEN, span, "an array", "the most this backend lays out") {
                     return None;
                 }
                 match ElemTy::of(inner) {
