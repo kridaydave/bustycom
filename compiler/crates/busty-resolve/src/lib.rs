@@ -240,6 +240,12 @@ pub struct TraitDef {
     /// the prelude's name and is not the lang item, exactly as rustc reads it, so
     /// the glue lookup and the deref lookup need the difference.
     pub prelude: bool,
+    /// Whether this row was synthesised for a *prelude* trait the crate never
+    /// declared (`Copy`, `Clone`, `PartialEq`): a row an `impl` of the name
+    /// produced, not a `trait` item. It is what a query about the marker's meaning
+    /// must key on — a crate that declares its own `trait Copy {}` has a row of the
+    /// same name and is not this one.
+    pub builtin: bool,
 }
 
 /// One `impl` block's header: the type it is for (a template), the trait it
@@ -435,6 +441,10 @@ pub struct Resolution {
     pub methods: Vec<Method>,
     pub traits: Vec<TraitDef>,
     pub impls: Vec<ImplHeader>,
+    /// The types a `Copy` impl covers, by head def: what `move_out` and `is_copy_ty`
+    /// ask on every read, answered in one lookup rather than a scan of every impl
+    /// in the crate.
+    pub copies: std::collections::HashSet<DefId>,
     /// Every `Deref`/`DerefMut` impl: the type it is for, the `Target` it names
     /// and the method that produces the reference. Method lookup walks one of
     /// these when the receiver's own type has no such method, which is the
@@ -1003,9 +1013,27 @@ impl Resolution {
     /// `Clone`, `PartialEq` — which is what a `#[derive(…)]` writes and what a
     /// value's copy, comparison and clone are keyed by.
     pub fn implements_builtin(&self, ty: Ty, name: &str) -> bool {
-        match self.traits.iter().find(|decl| decl.name == name && decl.methods.is_empty() || decl.name == name) {
+        // Keyed on the synthesised row, not the name: a crate that declares its own
+        // `trait Copy {}` has a row of the same name and is not the marker.
+        match self.traits.iter().find(|decl| decl.builtin && decl.name == name) {
             Some(decl) => self.implements(ty, decl.def),
             None => false,
+        }
+    }
+
+    /// The synthesised row of a prelude trait, when an `impl` of the name exists —
+    /// what a comparison is keyed on, because a crate's own `trait PartialEq` is a
+    /// different trait with the same name.
+    pub fn builtin_trait_def(&self, name: &str) -> Option<DefId> {
+        self.traits.iter().find(|decl| decl.builtin && decl.name == name).map(|decl| decl.def)
+    }
+
+    /// Whether a value of `ty` is copied rather than moved: the `Copy` marker, by
+    /// head def.
+    pub fn is_copy(&self, ty: Ty) -> bool {
+        match self.head(ty) {
+            Ty::Adt(def) => self.copies.contains(&def),
+            _ => true,
         }
     }
 
@@ -1336,6 +1364,12 @@ impl Resolution {
                     .iter()
                     .find(|constant| constant.trait_def.is_some() && self.head(constant.self_ty) == head && constant.name == name)
             })
+    }
+
+    /// The row of the method whose own def is `def` — `impl_method` answers with
+    /// one, and `self_def` is the *self type's* def rather than the method's.
+    pub fn method_by_def(&self, def: DefId) -> Option<&Method> {
+        self.methods.iter().find(|method| method.def == def)
     }
 
     /// The self type of the body being checked: the impl's type for a method, with
@@ -2103,7 +2137,15 @@ fn register_items<'a>(
                     // resolved, because a bound names it: its items are filled in
                     // once every type it names exists.
                     register_type_name(store, res, module, *def, &t.name, &Vis::Public, item.span, diags);
-                    res.traits.push(TraitDef { def: *def, name: t.name.clone(), methods: Vec::new(), consts: Vec::new(), supertraits: Vec::new(), prelude: false });
+                    res.traits.push(TraitDef {
+                        def: *def,
+                        name: t.name.clone(),
+                        methods: Vec::new(),
+                        consts: Vec::new(),
+                        supertraits: Vec::new(),
+                        prelude: false,
+                        builtin: false,
+                    });
                     pending.push((*def, PendingItem::Trait(t), module));
                 }
             }
@@ -3428,6 +3470,7 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
         methods: Vec::new(),
         traits: Vec::new(),
         impls: Vec::new(),
+        copies: std::collections::HashSet::new(),
         derefs: Vec::new(),
         drops: Vec::new(),
         consts: Vec::new(),
@@ -3647,7 +3690,15 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
     for name in external {
         let interned = store.intern_str(&name);
         let def = store.add_def(DefRow { span_lo: 0, file: busty_span::FileId(0), name: interned, kind: def_kind::OTHER, sig: 0, parent: 0 });
-        res.traits.push(TraitDef { def, name: name.clone(), methods: Vec::new(), consts: Vec::new(), supertraits: Vec::new(), prelude: false });
+        res.traits.push(TraitDef {
+            def,
+            name: name.clone(),
+            methods: Vec::new(),
+            consts: Vec::new(),
+            supertraits: Vec::new(),
+            prelude: false,
+            builtin: true,
+        });
     }
 
     // 6. The impls: each one's self type, the defs lowering wrote for its methods,
@@ -3678,6 +3729,12 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
         }
     }
 
+    // `impl Copy` obliges every field to be `Copy` — rustc's E0204 on the field that
+    // is not — and this runs after every impl exists, because the field's own type
+    // may be a struct whose `Copy` impl is declared further down the file. A
+    // derived `impl Copy` is the same impl and meets the same check.
+    copy_impls_are_plain(&mut res, diags);
+
     // Coherence, now that every impl exists. It cannot run inside `register_impl`:
     // whether the reading impl's bound can hold for the arguments it took is a fact
     // about the whole crate, and reading it as each impl arrived made the answer —
@@ -3692,6 +3749,66 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
     res.builtins = find_builtins(store, &res);
     locate_builtins(store, &mut res);
     res
+}
+
+/// Every field of an `impl Copy` is `Copy`, which is what makes the marker true.
+///
+/// rustc's E0204 names the field that is not; a copy of a value that owns a buffer
+/// would be two owners of one allocation and a double free, so the impl is refused
+/// rather than accepted as a promise nothing keeps.
+fn copy_impls_are_plain(res: &mut Resolution, diags: &mut Diags) {
+    for header in &res.impls {
+        let Some(trait_def) = header.trait_def else { continue };
+        let Some(decl) = res.trait_of(trait_def) else { continue };
+        if !decl.builtin || decl.name != "Copy" {
+            continue;
+        }
+        let Ty::Adt(def) = res.head(header.self_ty) else { continue };
+        res.copies.insert(def);
+        let Some(adt) = res.adt(def) else { continue };
+        let Some(layout) = res.layout(def) else { continue };
+        for (variant, laid) in layout.variants.iter().enumerate() {
+            for (index, field_ty) in laid.fields.iter().enumerate() {
+                if copyable_field(res, *field_ty) {
+                    continue;
+                }
+                let field = adt.field(variant as u32, index as u32);
+                let named = field.and_then(|field| field.name.clone());
+                let what = match named {
+                    Some(name) => format!("field `{name}`"),
+                    None => format!("field `{index}`"),
+                };
+                diags.error(
+                    Code::COPY_NOT_IMPLEMENTED,
+                    header.span,
+                    format!(
+                        "the trait `Copy` cannot be implemented for this type: {what} of `{}` has type `{}`, which is not `Copy` (a `String`, a `Vec`, a `Box` and a `&mut` own what they point at)",
+                        adt.name,
+                        res.ty_name(*field_ty)
+                    ),
+                );
+                break;
+            }
+        }
+    }
+}
+
+/// Whether a field of an `impl Copy` is itself copyable. A parameter is what the
+/// impl's own bound says it is, and a named type is copyable when a `Copy` impl of
+/// it exists in this crate.
+fn copyable_field(res: &Resolution, ty: Ty) -> bool {
+    match ty {
+        Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Float(_) | Ty::Unit | Ty::Never | Ty::Str => true,
+        Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::Slice { .. } | Ty::RawPtr { .. } | Ty::FnPtr(_) | Ty::FnItem(_) => true,
+        Ty::Param(_) | Ty::ParamRef { .. } | Ty::GenVar(_) | Ty::GenRef { .. } | Ty::App(_) | Ty::AppRef { .. } => true,
+        Ty::IntVar(_) | Ty::FloatVar(_) => true,
+        Ty::Adt(def) => res.implements_builtin(Ty::Adt(def), "Copy"),
+        Ty::Array { elem, .. } | Ty::Option { elem } => match elem {
+            ElemTy::Adt(def) => res.implements_builtin(Ty::Adt(def), "Copy"),
+            _ => true,
+        },
+        Ty::String | Ty::Vec { .. } | Ty::Box(_) | Ty::Closure(_) | Ty::Ptr(_) | Ty::OptRef { .. } => false,
+    }
 }
 
 /// Find the shipped `core::fmt` floor in the registered tree. Absent when the
@@ -4902,6 +5019,7 @@ fn prelude_trait(store: &mut Store, res: &mut Resolution, path: &str) -> Option<
         consts: Vec::new(),
         supertraits: Vec::new(),
         prelude: true,
+        builtin: false,
     });
     res.generics.push((def, Vec::new()));
     Some(def)
@@ -5027,6 +5145,7 @@ fn register_trait(
             consts,
             supertraits,
             prelude: false,
+            builtin: false,
         }),
     }
 }

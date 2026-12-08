@@ -2167,12 +2167,13 @@ impl<'a> Checker<'a> {
             // E0382 for a second use of it is the rule `is_copy` already states.
             // A vector owns its buffer, so a whole-value read of one moves it, and
             // so does the `Option` holding a bindable payload. An array of a
-            // struct moves with it, unless the struct implements `Copy`.
+            // struct is moved here whatever the struct's own `Copy` impl says — the
+            // one case below is a bare struct or enum.
             //
             // A struct or an enum that implements `Copy` is read rather than
             // moved: `#[derive(Copy)]` is exactly what makes the second use of a
             // value legal, and this build honours it here.
-            Ty::Adt(def) if self.res.implements_builtin(Ty::Adt(def), "Copy") => false,
+            Ty::Adt(_) if self.res.is_copy(ty) => false,
             Ty::Adt(_) | Ty::App(_) | Ty::Vec { .. } | Ty::String | Ty::Option { elem: ElemTy::Adt(_) } | Ty::Array { elem: ElemTy::Adt(_), .. } => {
                 let decl = &mut self.locals[local as usize];
                 let was = decl.moved;
@@ -2372,6 +2373,19 @@ impl<'a> Checker<'a> {
         let Some(llvm) = self.layout_index(def, 0, index) else { return Err(()) };
         let ty = self.res.subst_shape(&mut *self.store, adt.variants[0].fields[index as usize].ty, &args);
         Ok((llvm, ty))
+    }
+
+    /// Whether a comparison operand is a place a borrow can name as it stands: a
+    /// local, a constant, or a field path from one of them, and no `*` anywhere —
+    /// a dereference is a read the value path below already takes, and asking
+    /// `check_place` for one answers a refusal that has nothing to do with the
+    /// comparison.
+    fn plain_place(&self, expr: &ExprTree) -> bool {
+        match &expr.kind {
+            ExprKind::Field { base, .. } => self.plain_place(base),
+            ExprKind::Path { .. } => self.is_place(expr),
+            _ => false,
+        }
     }
 
     /// Whether an expression names a place a reference or a write can start from.
@@ -2980,7 +2994,9 @@ impl<'a> Checker<'a> {
         match (left, right) {
             (Ty::Str, Ty::Str) => true,
             (Ty::Adt(a), Ty::Adt(b)) => a == b,
-            (Ty::Adt(a), Ty::Ref { def, .. }) | (Ty::Ref { def, .. }, Ty::Adt(a)) => a == def,
+            // Both sides behind a reference, which is what an enum's payload has
+            // after a match through `&self`. `T == &T` is rustc's E0308 and is not
+            // this path's business.
             (Ty::Ref { def: a, .. }, Ty::Ref { def: b, .. }) => a == b,
             _ => false,
         }
@@ -3052,7 +3068,19 @@ impl<'a> Checker<'a> {
             BinOp::Ge => "ge",
             _ => return None,
         };
-        let Lookup::Found(found, inst) = self.applicable_method(Ty::Adt(def), method, span, true) else {
+        // The method is the *trait's*, not any method of that name: an inherent
+        // `fn eq` and a crate's own `trait Mine { fn eq }` are different functions,
+        // and rustc's `a == b` calls `PartialEq::eq` or nothing.
+        let trait_name = match matches!(op, BinOp::Eq | BinOp::Ne) {
+            true => "PartialEq",
+            false => "PartialOrd",
+        };
+        let found = self
+            .res
+            .builtin_trait_def(trait_name)
+            .and_then(|trait_def| self.res.impl_method(Ty::Adt(def), trait_def, method))
+            .and_then(|(callee, inst)| self.res.method_by_def(callee).map(|row| (row.clone(), inst)));
+        let Some((found, inst)) = found else {
             // No impl to call: rustc's operator-trait code, the same one the
             // numeric path gives an operand that has no operator.
             self.diags.error(
@@ -3110,7 +3138,11 @@ impl<'a> Checker<'a> {
         right: &ExprTree,
         span: Span,
     ) -> Option<Result<(Ty, TExprKind), ()>> {
-        if !self.is_place(left) || !self.is_place(right) {
+        // A name or a field path, never a `*place`: a dereference of a primitive
+        // reference is a read the value path below already takes, and asking
+        // `check_place` for one answers a refusal that has nothing to do with the
+        // comparison.
+        if !self.plain_place(left) || !self.plain_place(right) {
             return None;
         }
         let (left_place, left_ty) = match self.check_place(left) {
@@ -3136,7 +3168,6 @@ impl<'a> Checker<'a> {
         right: &ExprTree,
         span: Span,
     ) -> Result<(Ty, TExprKind), ()> {
-        let (left_src, right_src) = (left, right);
         // A comparison of two places of one type this crate declares is that
         // type's own `PartialEq`/`PartialOrd` impl, and a `&str` place compares
         // byte for byte. It is decided on the places themselves — borrowing them
@@ -3167,16 +3198,29 @@ impl<'a> Checker<'a> {
         // A comparison of two values that are not places — two variant
         // constructors, two call results — takes the same impl, each side in a
         // temporary of its own. A place on either side was answered above, where
-        // borrowing it did not read it.
+        // borrowing it did not read it; here the operand was read as a value, so
+        // the *place* it read is put back. What the operand's own subexpressions
+        // moved stands: `x == wrap(t)` still moves `t`, exactly as rustc's does.
         if op.is_comparison() && self.comparable_by_impl(left_ty, right_ty) {
+            let mut read: Vec<LocalId> = Vec::new();
+            for operand in [&left, &right] {
+                match &operand.kind {
+                    TExprKind::Read { place } | TExprKind::Borrow { place, .. } => read.push(place.local),
+                    TExprKind::Local(local) => read.push(*local),
+                    _ => {}
+                }
+            }
             if let Some(saved) = saved_moves {
-                self.restore_move_flags(&saved);
+                for local in read {
+                    if let Some(flag) = saved.get(local as usize) {
+                        self.locals[local as usize].moved = *flag;
+                    }
+                }
             }
             return self
                 .comparison_call(op, ComparisonOperand::Value(left, left_ty), ComparisonOperand::Value(right, right_ty), span)
                 .expect("a comparable pair");
         }
-        let _ = (left_src, right_src);
         // `String + &str`: rustc's `Add<&str> for String`, which takes the left
         // side by value and grows its buffer. It is not the numeric operator, so it
         // is read before the two sides are unified.
@@ -6991,7 +7035,7 @@ impl<'a> Checker<'a> {
             Ty::Box(_) | Ty::App(_) | Ty::Dyn { owned: true, .. } => false,
             // A struct or an enum is copyable when an `impl Copy` of it exists —
             // the marker a `#[derive(Copy)]` writes.
-            Ty::Adt(def) => self.res.implements_builtin(Ty::Adt(def), "Copy"),
+            Ty::Adt(_) => self.res.is_copy(ty),
             // A written capture makes the closure a thing with state: copying it
             // would give two values one environment, so it is moved like a struct.
             Ty::Closure(id) => self
@@ -9845,12 +9889,24 @@ impl<'a> Checker<'a> {
                 // `[v; N]` needs `Copy`, and a repeat over a struct is one this
                 // backend does not emit — rustc's E0277 for a type that is not
                 // `Copy`, and a refusal by name for one that is.
-                if matches!(elem, ElemTy::Adt(_)) {
+                if let ElemTy::Adt(def) = elem {
                     let name = self.shown(elem.ty());
+                    // A struct that is not `Copy` is rustc's E0277; one that is
+                    // `Copy` is a program rustc compiles, and the refusal is this
+                    // backend's own.
+                    let code = match self.res.is_copy(Ty::Adt(def)) {
+                        true => Code::UNSUPPORTED,
+                        false => Code::TRAIT_NOT_IMPLEMENTED,
+                    };
                     self.diags.error(
-                        Code::TRAIT_NOT_IMPLEMENTED,
+                        code,
                         span,
-                        format!("the trait bound `{name}: Copy` is not satisfied: a repeat expression copies its value, and this build repeats a scalar rather than a struct"),
+                        match code {
+                            Code::UNSUPPORTED => format!(
+                                "a repeat expression over `{name}`: this build repeats a scalar rather than a struct, and `{name}` is `Copy` so rustc compiles the program"
+                            ),
+                            _ => format!("the trait bound `{name}: Copy` is not satisfied: a repeat expression copies its value"),
+                        },
                     );
                     return Err(());
                 }

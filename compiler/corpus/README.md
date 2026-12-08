@@ -1174,26 +1174,47 @@ parsed, registered, checked and lowered like an item the crate wrote. That is wh
 `p40_derives` compares against rustc field by field, and `tests/derive_hash.rs`
 holds the one property a number cannot: two values `Eq` calls equal hash equal.
 
-Four shapes rustc derives and this build refuses **by name** (`BUSTY002`), because
-the impl it would have to write does not compile here — a refusal, not a wrong
-answer:
+Shapes rustc derives and this build refuses **by name** (`BUSTY002`), because the
+impl it would have to write does not compile here — a refusal, not a wrong answer.
+The rule is the field's *leaf*: `derive.rs` names the types each derive can operate
+on, and a field outside that set is refused at the derive by its name:
 
 - **A generic parameter.** `impl<T: Clone> Clone for W<T>` needs a method call
   through a bound on a *builtin* trait, and this build resolves methods through
-  impls it can see rather than through bounds on undeclared traits. `Clone`,
-  `Copy`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Debug`, `Default` and `Hash` on
-  `struct W<T>` are refused (`refusals/derive_generic_parameter.rs`); the same
-  derive on a type whose fields are concrete types is written.
-- **A `Vec` field in `Clone`.** There is no element-wise copy of a vector here, so
-  a `#[derive(Clone)]` over a `Vec` field is refused rather than written as a
-  shallow copy — which would be two owners of one buffer.
-- **A `String` or `Vec` field in `PartialEq`, `PartialOrd` or `Ord`.** A `String`
-  comparison is not an operator this build lowers, and `==` on two vectors is not
-  one either; the derive names the field and refuses.
+  impls it can see rather than through bounds on undeclared traits. Every derive on
+  `struct W<T>` is refused (`refusals/derive_generic_parameter.rs`).
+- **`Clone` of a `Vec`, an `Option`, a `Box` or an array field.** There is no
+  element-wise copy of a vector here, and no clone of the other three, so the
+  derive refuses the field rather than writing a shallow copy — which would be two
+  owners of one buffer.
+- **`PartialEq`/`PartialOrd`/`Ord` over a `String` or `Vec` field.** A `String`
+  comparison is not an operator this build lowers, and neither is `==` on two
+  vectors.
+- **`Debug` over a `Vec`, an `Option`, a `Box`, an array, a raw pointer or a
+  function pointer field.** `{:?}` writes an integer, a `bool`, a `char`, a `&str`,
+  a `String` and a type with its own `Debug` impl, and those are the leaves the
+  derive may use.
+- **`Hash` over an `Option`, a `Box`, a `Vec`, an array or a reference that is not
+  `&str`.** The hasher this build carries mixes integers, `char`, `bool`, `&str`,
+  `String` and a type with its own `Hash` impl.
+- **`Default` over a reference, a pointer, a function pointer or an array field**,
+  and over an enum: the first three have no zero value here, and an enum's empty
+  variant is what `#[default]` says, which this build does not read (rustc refuses
+  that one too, with `E0665`).
+- **`PartialOrd` over a float.** rustc's `partial_cmp` answers nothing for a `NaN`
+  pair, and this build's `PartialOrd` — `lt`/`le`/`gt`/`ge`, with no
+  `Option<Ordering>` to answer in — would answer `Equal`.
 - **A non-scalar payload in an enum.** A payload read through `&self` is bound by
   copying it, which is right for a number, a `bool`, a `char`, a reference and a
-  raw pointer, and wrong for a `String`, a `Vec` or a struct. The enum derives
-  refuse those variants by name.
+  raw pointer, and wrong for a `String`, a `Vec` or a struct — whatever the payload
+  type's own `Copy` impl says, because the binding is the limit and not the type.
+
+Two of those the crate author can hit with a type this build *does* handle, and the
+refusal says so rather than blaming the type: `Copy` over a field whose type is
+this crate's own `Copy` struct is **not** refused — the `impl Copy` is written and
+the registration pass checks every field, so `Outer { inner: Inner }` with
+`Inner: Copy` derives `Copy` like rustc's does. A field that is not `Copy` is
+rustc's `E0204`, naming the field, from that same pass.
 
 Three more differences are semantic rather than a refusal:
 

@@ -214,6 +214,9 @@ impl Code {
     /// `#[derive(Copy)]` on a type one of whose fields is not `Copy`: rustc's own
     /// code for the marker's only obligation.
     pub const COPY_NOT_IMPLEMENTED: Code = Code("E0204");
+    /// `#[derive(Default)]` on an enum with no `#[default]` variant: rustc's own
+    /// code for a derive that needs to be told which variant is the empty one.
+    pub const NO_DEFAULT_VARIANT: Code = Code("E0665");
     /// A call through a closure value with the wrong number of arguments. A named
     /// function's arity error is `E0061`; a closure's is this one.
     pub const CLOSURE_WRONG_ARG_COUNT: Code = Code("E0057");

@@ -1206,6 +1206,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     // 27 objects for a `hello`, and an archive full of them for a library. So the
     // list starts with the crate's own bodies and grows as calls name the rest.
     let mut body_of: std::collections::HashMap<DefId, u32> = std::collections::HashMap::new();
+    let preludes = s.preludes();
     for body in bodies {
         let owner = s.store.bodies.get(body as usize).map(|row| row.owner).unwrap_or(0);
         body_of.insert(owner, body);
@@ -1216,7 +1217,6 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         // the prelude, the `std` surface and the `core` floor beside it — and a
         // `core::fmt` leaf is lowered by the compiler rather than checked and
         // emitted from the prelude's placeholder body: it has no program of its own.
-        let preludes = s.preludes();
         let from_prelude = s
             .store
             .defs
@@ -2444,8 +2444,12 @@ fn expand_derives(items: &mut Vec<ItemTree>, inv: &Invocation, diags: &mut Diags
                         return false;
                     }
                 },
-                Err(refusal) => {
-                    diags.error(refusal.code, span, refusal.message);
+                Err((builtin, refusal)) => {
+                    // The diagnostic points at the *name the source wrote*, not at
+                    // the first derive in the list: `#[derive(Clone, Copy)]` that
+                    // fails on `Copy` must underline `Copy`.
+                    let at = derives.iter().find(|derive| derive.name == builtin.name()).map(|derive| derive.span).unwrap_or(span);
+                    diags.error(refusal.code, at, refusal.message);
                 }
             }
         }

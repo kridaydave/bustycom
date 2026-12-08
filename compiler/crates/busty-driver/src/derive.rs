@@ -133,7 +133,7 @@ impl Refusal {
 /// The derives are read in the order the source wrote them, because one may
 /// depend on another: `Copy` is only meaningsful beside `Clone`, and rustc's own
 /// refusal for the pair names the missing one.
-pub fn expand(shape: &Shape, derives: &[Derive]) -> Result<String, Refusal> {
+pub fn expand(shape: &Shape, derives: &[Derive]) -> Result<String, (Builtin, Refusal)> {
     let requested: Vec<Builtin> = derives
         .iter()
         .filter_map(|derive| match registry(&derive.name) {
@@ -146,33 +146,33 @@ pub fn expand(shape: &Shape, derives: &[Derive]) -> Result<String, Refusal> {
     for builtin in &requested {
         match builtin {
             Builtin::Copy if !requested.contains(&Builtin::Clone) => {
-                return Err(Refusal::new(
+                return Err((Builtin::Copy, Refusal::new(
                     Code::TRAIT_NOT_IMPLEMENTED,
                     format!(
                         "the trait bound `{}: Clone` is not satisfied: `Copy` requires `Clone`, and this `#[derive(Copy)]` does not derive it",
                         shape.name()
                     ),
-                ));
+                )));
             }
             Builtin::Eq if !requested.contains(&Builtin::PartialEq) => {
-                return Err(Refusal::new(
+                return Err((Builtin::Eq, Refusal::new(
                     Code::TRAIT_NOT_IMPLEMENTED,
                     format!(
                         "can't compare `{}` with `{}`: `Eq` requires `PartialEq`, and this `#[derive(Eq)]` does not derive it",
                         shape.name(),
                         shape.name()
                     ),
-                ));
+                )));
             }
             Builtin::Ord if !(requested.contains(&Builtin::PartialOrd) && requested.contains(&Builtin::Eq)) => {
-                return Err(Refusal::new(
+                return Err((Builtin::Ord, Refusal::new(
                     Code::TRAIT_NOT_IMPLEMENTED,
                     format!(
                         "can't compare `{}` with `{}`: `Ord` requires `PartialOrd` and `Eq`, and this `#[derive(Ord)]` does not derive them",
                         shape.name(),
                         shape.name()
                     ),
-                ));
+                )));
             }
             _ => {}
         }
@@ -183,16 +183,17 @@ pub fn expand(shape: &Shape, derives: &[Derive]) -> Result<String, Refusal> {
         // repeated name is rustc's E0119 and will be refused by coherence when the
         // twice-written impl lands, so nothing is dropped here.
         let written = match builtin {
-            Builtin::Clone => clone_impl(shape)?,
-            Builtin::Copy => copy_impl(shape)?,
-            Builtin::PartialEq => partial_eq_impl(shape)?,
-            Builtin::Eq => eq_impl(shape)?,
-            Builtin::PartialOrd => partial_ord_impl(shape)?,
-            Builtin::Ord => ord_impl(shape)?,
-            Builtin::Debug => debug_impl(shape)?,
-            Builtin::Default => default_impl(shape)?,
-            Builtin::Hash => hash_impl(shape)?,
-        };
+            Builtin::Clone => clone_impl(shape),
+            Builtin::Copy => copy_impl(shape),
+            Builtin::PartialEq => partial_eq_impl(shape),
+            Builtin::Eq => eq_impl(shape),
+            Builtin::PartialOrd => partial_ord_impl(shape),
+            Builtin::Ord => ord_impl(shape),
+            Builtin::Debug => debug_impl(shape),
+            Builtin::Default => default_impl(shape),
+            Builtin::Hash => hash_impl(shape),
+        }
+        .map_err(|refusal| (builtin, refusal))?;
         source.push_str(&written);
     }
     Ok(source)
@@ -406,37 +407,15 @@ fn clone_binding(ty: &TySrc, bind: &str, variant: &busty_syntax::VariantTree) ->
     )))
 }
 
-/// `impl Copy for S {}`: a marker, and an obligation on every field.
+/// `impl Copy for S {}`: the marker itself, and nothing else.
+///
+/// The obligation is on the fields, and it is checked where the impls are: a field
+/// that is not `Copy` is rustc's `E0204`, refused by the registration pass once
+/// every `impl` in the crate exists — so a field whose type is *this crate's* own
+/// `Copy` struct is copyable here, and a `String` field is not. A derive cannot
+/// answer that question itself: it runs before any impl is registered.
 fn copy_impl(shape: &Shape) -> Result<String, Refusal> {
     let (generics, self_ty) = generics_of(shape, "Copy")?;
-    let check = |field: &FieldTree| -> Result<(), Refusal> {
-        if copied(&field.ty) {
-            return Ok(());
-        }
-        Err(Refusal::new(
-            Code::COPY_NOT_IMPLEMENTED,
-            format!(
-                "the trait `Copy` cannot be implemented for this type: field `{}` of `{}` has type {}, which does not implement `Copy` in this build (a `String`, a `Vec`, a `Box` and a `&mut` all own what they point at)",
-                field.describe(),
-                shape.name(),
-                describe(&field.ty)
-            ),
-        ))
-    };
-    match shape {
-        Shape::Struct(_) => {
-            for field in struct_fields(shape) {
-                check(field)?;
-            }
-        }
-        Shape::Enum(enumeration) => {
-            for variant in &enumeration.variants {
-                for field in &variant.fields {
-                    check(field)?;
-                }
-            }
-        }
-    }
     Ok(format!("impl{generics} Copy for {self_ty} {{}}\n"))
 }
 
@@ -622,6 +601,20 @@ fn ord_enum(enumeration: &EnumTree, generics: &str, self_ty: &str) -> Result<Str
     for (index, variant) in enumeration.variants.iter().enumerate() {
         let mut binds = Vec::new();
         for field in &variant.fields {
+            // A float has no total order, which is rustc's own refusal for an
+            // `Ord` derive over one — the same rule the struct arm applies.
+            if let TySrc::Float(float) = &field.ty {
+                return Err(Refusal::new(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    format!(
+                        "the trait bound `{}: Ord` is not satisfied: `{}` has no total order (`NaN`), so `{}` cannot derive `Ord` with the payload of `{}`",
+                        float.name(),
+                        float.name(),
+                        enumeration.name,
+                        variant.name
+                    ),
+                ));
+            }
             if !copied(&field.ty) {
                 return Err(Refusal::not_built(format!(
                     "a `#[derive(Ord)]` on enum `{}` with a payload of type {} in `{}`: this build binds a payload through a reference by copying it, so only a copied type can be ordered there",
@@ -665,7 +658,6 @@ fn ord_enum(enumeration: &EnumTree, generics: &str, self_ty: &str) -> Result<Str
             inner.join("\n")
         ));
     }
-    let _ = enumeration;
     Ok(format!(
         "impl{generics} Ord for {self_ty} {{\n    fn cmp(&self, other: &{self_ty}) -> core::cmp::Ordering {{\n        match self {{\n{}\n        }}\n    }}\n}}\n",
         arms.join("\n")
@@ -713,6 +705,17 @@ fn partial_ord_enum(enumeration: &EnumTree, generics: &str, self_ty: &str) -> Re
     for (index, variant) in enumeration.variants.iter().enumerate() {
         let mut binds = Vec::new();
         for field in &variant.fields {
+            // `NaN` has no place in an order, and this build's `PartialOrd` has no
+            // `Option<Ordering>` to answer "nothing" in: refused, as the struct arm
+            // refuses it.
+            if let TySrc::Float(float) = &field.ty {
+                return Err(Refusal::not_built(format!(
+                    "a `#[derive(PartialOrd)]` on enum `{}` with a payload of type `{}` in `{}`: rustc's `partial_cmp` answers nothing for a `NaN` pair, and this build's `PartialOrd` — `lt`/`le`/`gt`/`ge`, with no `Option<Ordering>` to answer in — would answer `Equal`. Refused rather than answered wrongly",
+                    enumeration.name,
+                    float.name(),
+                    variant.name
+                )));
+            }
             if !copied(&field.ty) {
                 return Err(Refusal::not_built(format!(
                     "a `#[derive(PartialOrd)]` on enum `{}` with a payload of type {} in `{}`: this build binds a payload through a reference by copying it, so only a copied type can be ordered there",
@@ -784,12 +787,7 @@ fn debug_body(shape: &Shape) -> Result<String, Refusal> {
             if !structure.fields.is_empty() {
                 let format = field_format(structure.style, structure.fields.iter());
                 let args: Vec<String> = structure.fields.iter().map(|field| place("self", field)).collect();
-                lines.push(format!(
-                    "        write!(f, {:?}, {});",
-                    format.0,
-                    args.join(", ")
-                ));
-                let _ = format;
+                lines.push(format!("        write!(f, {:?}, {});", format.0, args.join(", ")));
             }
         }
         Shape::Enum(enumeration) => {
@@ -853,10 +851,15 @@ fn field_format<'a>(style: FieldsStyle, fields: impl Iterator<Item = &'a FieldTr
 fn default_impl(shape: &Shape) -> Result<String, Refusal> {
     let (generics, self_ty) = generics_of(shape, "Default")?;
     if let Shape::Enum(enumeration) = shape {
-        return Err(Refusal::not_built(format!(
-            "a `#[derive(Default)]` on enum `{}`: rustc asks for `#[default]` on a variant and this build has no way to be told which one",
-            enumeration.name
-        )));
+        // rustc refuses the same program: which variant is the empty one is what
+        // `#[default]` says, and a `#[derive(Default)]` without it is its E0665.
+        return Err(Refusal::new(
+            Code::NO_DEFAULT_VARIANT,
+            format!(
+                "`#[derive(Default)]` on enum `{}` with no `#[default]`: which variant is the empty one is what `#[default]` says, and this build reads no variant attribute",
+                enumeration.name
+            ),
+        ));
     }
     let exprs = map_fields(shape, |field| default_of(shape, field))?;
     let body = struct_literal(shape, &exprs)?;
@@ -953,8 +956,8 @@ fn hash_impl(shape: &Shape) -> Result<String, Refusal> {
                 }
                 let pattern = variant_pattern(&enumeration.name, variant, &binds);
                 let mut arm = vec![format!("                state.write_u64({index});")];
-                for (index, field) in variant.fields.iter().enumerate() {
-                    arm.extend(hash_value(shape, field, &format!("v{index}"))?);
+                for field in &variant.fields {
+                    arm.extend(hash_value(shape, field, &format!("v{}", field.index))?);
                 }
                 arms.push(format!("            {pattern} => {{\n{}\n            }}", arm.join("\n")));
             }
