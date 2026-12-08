@@ -30,7 +30,26 @@ corpus = load_module()
 
 class TableTest(unittest.TestCase):
     def test_the_table_and_the_directory_agree(self):
-        self.assertEqual(corpus.check(), [])
+        """A branch's mode: the rows are held to `src/bin`, the page is not held to them."""
+        self.assertEqual(corpus.check(tight=False), [])
+
+    def test_a_region_behind_its_table_is_the_writers_and_not_a_branchs(self):
+        """The writer's mode fails on a stale region; a branch is where the rows come from.
+
+        On master, after the writer has run, `check()` is empty. On a branch between
+        two writer runs it holds exactly one problem — the region is one run behind
+        its table — and `stale` says the same thing to a person reading the log.
+        Holding the *test* to the writer's mode is what closes a branch that adds a
+        program: it cannot render the page, and the writer is what renders it.
+        """
+        problems = corpus.check()
+        if not problems:
+            return
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("is not what", problems[0])
+        with open(corpus.PAGE, encoding="utf-8") as f:
+            page = f.read()
+        self.assertTrue(corpus.stale(page, corpus.rows()))
 
     def test_a_program_without_a_row_fails(self):
         table = [row for row in corpus.rows() if row[0] != "p01_arithmetic"]

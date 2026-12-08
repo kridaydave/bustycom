@@ -203,7 +203,7 @@ def check(page_text=None, table=None, tight=True, manifest=None):
     on_disk = programs()
     unrowed = [name for name in on_disk if name not in set(names)]
     if unrowed:
-        problems.append("%s has no row for %s, so the page does not say what %s pin"
+        problems.append("%s has no row for %s, so the page does not say what %s"
                         % (label(TABLE, "compiler/corpus/programs.tsv"), ", ".join(unrowed),
                            "it pins" if len(unrowed) == 1 else "they pin"))
     missing = [name for name in names if name not in set(on_disk)]
