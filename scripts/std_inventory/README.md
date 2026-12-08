@@ -11,7 +11,8 @@ python3 scripts/std_inventory/inventory.py --check     # fail if the report drif
 
 That is the whole interface. `--check` is the gate a CI job would run once the tree is cached; it is
 not wired into `.github/workflows/busty.yml` today, because a cold run needs a clone and crate
-downloads (about two minutes warm, one process, no compiler).
+downloads, and the two passes over 1,538 files take about twenty minutes on two cores. No compiler
+runs at any point.
 
 ## What it reads, and where it writes
 
@@ -28,20 +29,30 @@ pinned tree is never modified.
 
 ## How it counts
 
-Three passes per `.rs` file under each crate's `src/` (plus a root `build.rs`), with
-`tests/`, `examples/`, `benches/` and `fuzz/` excluded because `cargo check` does not build them:
+Four passes per crate, with `tests/`, `examples/`, `benches/` and `fuzz/` excluded because
+`cargo check` does not build them:
 
-1. **blank non-code.** A scanner replaces comments, string, byte-string, raw-string and char
-   literals with spaces, at equal length, so line numbers survive and prose never counts.
-2. **evaluate cfg.** `#[cfg(...)]` items whose predicate is false for `x86_64-unknown-linux-gnu`
-   with that crate's recorded features are blanked. The facts are `target_os=linux`,
-   `target_arch=x86_64`, `unix`, `target_env=gnu`, `target_pointer_width=64`, `debug_assertions`;
-   unknown predicates are false. This is what removes windows/wasi code and `#[cfg(test)]` bodies.
-3. **extract paths.** Every `use` tree is expanded to leaf paths; every qualified
-   `std::`/`core::`/`alloc::` path outside a `use` statement is matched. Item keys truncate after
-   the first upper-cased segment, so `std::collections::HashMap::new` is
-   `std::collections::HashMap`. Bare prelude identifiers and `.method(` call sites are counted
-   separately, because they are the surface a path extractor cannot see.
+1. **walk modules.** The scan follows `mod name;` declarations from each crate root (`src/lib.rs`,
+   `src/main.rs`, a root `lib.rs`/`main.rs`, `build.rs`), so a file whose `mod` is cfg'd out is never
+   read. A package with none of those roots is walked as a directory instead, and the report says
+   how many were.
+2. **blank non-code.** A scanner replaces comments, string, byte-string, raw-string and char
+   literals with spaces, at equal length, so offsets survive and prose never counts.
+3. **evaluate cfg.** `#[cfg(...)]` items whose predicate is false for `x86_64-unknown-linux-gnu`
+   with that crate's recorded features are blanked. The predicate is read from the *unblanked* text
+   (blanking turns `target_arch = "aarch64"` into `target_arch =`, which no evaluator should treat
+   as "keep"). Facts: `target_os=linux`, `target_arch=x86_64`, `unix`, `target_env=gnu`,
+   `target_pointer_width=64`, `debug_assertions`; an unparsed predicate keeps the code, because
+   over-counting is recoverable and a silently dropped `use` is not.
+4. **extract paths.** Every `use` tree is expanded to leaf paths (nested trees included); every
+   qualified `std::`/`core::`/`alloc::` path outside a `use` statement is matched. Item keys
+   truncate after the first upper-cased segment, so `std::collections::HashMap::new` is
+   `std::collections::HashMap`; a glob import counts as its module. Bare prelude identifiers and
+   `.method(` call sites are counted separately, because they are the surface a path extractor
+   cannot see.
+
+`inventory.py` runs the scan twice, once with the cfg pass and once without (`--no-cfg`), so the
+report can price exactly what the filter removes instead of asserting it.
 
 `analyze.py` then groups items by prefix, ranks them by references and crate breadth, computes the
 greedy set cover and the tree's dependency levels from `Cargo.lock`, and renders the page. The group
@@ -58,10 +69,13 @@ the crates, which is why the report publishes both the prelude-name and method-n
 ## Files
 
 - `inventory.py` — the one-liner: stage, extract, analyse, render, `--check`.
-- `extract.py` — the scanner; writes per-crate, per-item counts.
+- `extract.py` — the scanner; writes per-crate, per-item counts (`--no-cfg` for the unfiltered pass).
 - `analyze.py` — grouping, ranking, set cover, dependency levels; renders the page.
 - `template.md` — the report with `{{placeholders}}`; `analyze.py` fills every one and fails rather
   than emit a page with one left.
 
 Exit codes: 0 done, 2 bad input or an inventory too small to be the tree (a gate must fail on an
-empty scan), 3 a wall budget that ran out.
+empty scan), 3 a wall budget that ran out. `scripts/test_std_inventory.py` pins the four ways this
+census can go quietly wrong — a cfg predicate with a value, a nested `use` tree, a glob, and a file
+behind a cfg'd-out `mod` — plus the two gates: an edited published number and an empty inventory both
+exit 2.

@@ -1,27 +1,35 @@
 #!/usr/bin/env python3
 """Extract every std/core/alloc path a crate tree names, per crate, mechanically.
 
-For each crate in `--vendor` plus the root tree in `--tree`, read every `.rs` file
-the package ships under `src/` (plus a root `build.rs`), and:
+For each crate in `--vendor` plus the root tree in `--tree`, read the `.rs` files
+its build can actually reach, and:
 
   1. blank comments and string/char/raw-string literals with a scanner, so prose
-     and `panic!` text never count;
-  2. blank items whose `#[cfg(...)]` is false for the host, using the crate's
-     recorded feature set from the census artifact, so windows/wasi and
-     `#[cfg(test)]` bodies do not count;
-  3. parse every `use` tree into leaf paths and match every qualified
+     and `panic!` text never count. Blanking preserves offsets, so a predicate is
+     still readable in the text it was found in;
+  2. blank items whose `#[cfg(...)]` is false for the host, evaluating the
+     predicate on the *unblanked* text and using the crate's recorded feature
+     set, so windows/wasi code and `#[cfg(test)]` bodies do not count;
+  3. follow `mod name;` declarations from the crate roots, so a file whose `mod`
+     is cfg'd out is never read at all;
+  4. parse every `use` tree into leaf paths and match every qualified
      `std::`/`core::`/`alloc::` path outside a `use` statement;
-  4. count bare identifiers for a fixed prelude-name list, and `.method(`
+  5. count bare identifiers for a fixed prelude-name list, and `.method(`
      call sites for a fixed std-trait-method list, which are the surface a path
      extractor cannot see.
 
 Item keys truncate after the first upper-cased segment, so
 `std::collections::HashMap::new` is `std::collections::HashMap` and
-`std::mem::swap` keeps its full path.
+`std::mem::swap` keeps its full path. A glob import (`use std::net::*;`) is
+recorded as its module (`std::net`), not as a path named `*`.
+
+`--no-cfg` runs the same scan with the cfg pass disabled, which is how the report
+prices what the filter removes.
 
 Output is one JSON object keyed by `name-version` (`blueline` for the root tree),
 each holding `items` (inline path sites), `imports` (use-tree leaves), `names`,
-`methods`, `files`, `lines`. Exit 0 done, 2 bad input, 3 wall budget.
+`methods`, `files`, `lines`, and `fallback` when a package had no crate root and
+had to be walked as a directory. Exit 0 done, 2 bad input, 3 wall budget.
 """
 import argparse
 import json
@@ -31,9 +39,13 @@ import sys
 import time
 
 SKIP_DIRS = {"tests", "examples", "benches", "fuzz", "target", "scripts"}
+ROOTS = ("src/lib.rs", "src/main.rs", "lib.rs", "main.rs", "build.rs")
 
 PATH_RE = re.compile(r"(?<![\w:])(std|core|alloc)::[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*")
-USE_RE = re.compile(r"(?:^|[;{}\)])\s*(?:pub(?:\([^)]*\))?\s+)?use\s+([^;{}]+?);")
+USE_HEAD = re.compile(r"(?:^|[;{}\n])\s*(?:pub(?:\([^)]*\))?\s+)?use\s")
+MOD_RE = re.compile(r"(?:^|[;}\)\n])\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;")
+PATH_ATTR_SHAPE = re.compile(r"#\[\s*path\s*=\s*")
+PATH_ATTR_RAW = re.compile(r'#\[\s*path\s*=\s*"([^"]+)"\s*\]')
 CFG_ATTR = re.compile(r"#\[\s*cfg\((.*?)\)\s*\]", re.S)
 ATTR = re.compile(r"#\s*!?\[", re.S)
 CHAR_RE = re.compile(r"'(\\.|[^\\'])'")
@@ -78,6 +90,8 @@ class Cfg:
         try:
             return self._expr(body)
         except Exception:
+            # An unparsed predicate keeps the code: over-counting the surface is
+            # recoverable, silently dropping compiled code is not.
             return True
 
     def _expr(self, s):
@@ -175,11 +189,15 @@ def blank_noncode(text):
     return "".join(out)
 
 
-def strip_cfg(code, cfg):
-    """Blank out items whose #[cfg(...)] is false on this target."""
+def strip_cfg(code, raw, cfg):
+    """Blank out items whose #[cfg(...)] is false on this target.
+
+    The predicate is read from `raw`, not from `code`: blanking preserves offsets,
+    so `code` locates the attribute while `raw` still holds `"aarch64"`.
+    """
     out = list(code)
     for m in CFG_ATTR.finditer(code):
-        if cfg.eval(m.group(1)):
+        if cfg.eval(raw[m.start(1):m.end(1)]):
             continue
         start = m.start()
         j = m.end()
@@ -242,27 +260,39 @@ def use_leaves(body):
     body = re.sub(r"\s+as\s+[A-Za-z_]\w*$", "", body.strip())
     if body.startswith("::"):
         body = body[2:]
-    depth = 0
-    for idx, ch in enumerate(body):
-        if ch == "{":
-            if depth == 0:
-                prefix = body[:idx].rstrip().rstrip(":")
-                inner = body[idx + 1:body.rindex("}")]
-                out = []
-                for leaf in split_top(inner):
-                    if leaf == "self":
-                        out.append(prefix)
-                    else:
-                        out.extend(prefix + "::" + sub if prefix else sub
-                                   for sub in use_leaves(leaf))
-                return out
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-    return [body]
+    brace = body.find("{")
+    if brace < 0:
+        return [body]
+    prefix = body[:brace].rstrip().rstrip(":")
+    inner = body[brace + 1:body.rindex("}")]
+    out = []
+    for leaf in split_top(inner):
+        if leaf == "self":
+            out.append(prefix)
+        else:
+            out.extend(prefix + "::" + sub if prefix else sub for sub in use_leaves(leaf))
+    return out
+
+
+def statements(code, head):
+    """Yield the body of each `use` statement, which may contain braces."""
+    for m in head.finditer(code):
+        j, depth = m.end(), 0
+        while j < len(code):
+            ch = code[j]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            elif ch == ";" and depth <= 0:
+                yield code[m.end():j]
+                break
+            j += 1
 
 
 def item_key(path):
+    if path.endswith("::*"):
+        path = path[:-3]
     segs = path.split("::")
     for i in range(1, len(segs)):
         if segs[i][:1].isupper():
@@ -270,71 +300,142 @@ def item_key(path):
     return path
 
 
-def tree_files(root):
-    for dirpath, dirnames, filenames in os.walk(root):
-        rel = os.path.relpath(dirpath, root)
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.startswith("."))
-        if rel == ".":
-            dirnames[:] = [d for d in dirnames if d == "src"]
-        elif rel.split(os.sep)[0] != "src":
-            continue
-        for f in sorted(filenames):
-            if f.endswith(".rs"):
-                yield os.path.join(dirpath, f)
-
-
 NAME_PATS = [(n, re.compile(r"(?<![\w:.])" + re.escape(n) + r"\b")) for n in PRELUDE]
 METHOD_PATS = [(n, re.compile(r"\." + re.escape(n) + r"\s*\(")) for n in METHODS]
 
 
-def scan(path):
-    try:
-        text = open(path, encoding="utf-8", errors="replace").read()
-    except OSError:
-        return None
-    code = blank_noncode(text)
-    if CFG is not None:
-        code = strip_cfg(code, CFG)
+def read_unit(path, cfg):
+    """Blank and cfg-filter one file; return (raw, code) of equal length."""
+    with open(path, encoding="utf-8", errors="replace") as f:
+        raw = f.read()
+    code = blank_noncode(raw)
+    if cfg is not None:
+        code = strip_cfg(code, raw, cfg)
+    return raw, code
+
+
+def scan_unit(code):
     items, imports = {}, {}
-    for m in USE_RE.finditer(code):
-        for leaf in use_leaves(m.group(1)):
+    for body in statements(code, USE_HEAD):
+        for leaf in use_leaves(body):
             if leaf.split("::")[0] in ("std", "core", "alloc"):
                 k = item_key(leaf)
                 imports[k] = imports.get(k, 0) + 1
-    inline = list(code)
-    for m in USE_RE.finditer(code):
-        for p in range(m.start(1), m.end(1)):
-            inline[p] = " "
-    for m in PATH_RE.finditer("".join(inline)):
+    for m in PATH_RE.finditer(_without_uses(code)):
         k = item_key(m.group(0))
         items[k] = items.get(k, 0) + 1
+    names = {}
+    for name, pat in NAME_PATS:
+        c = len(pat.findall(code))
+        if c:
+            names[name] = c
+    methods = {}
+    for name, pat in METHOD_PATS:
+        c = len(pat.findall(code))
+        if c:
+            methods[name] = c
     return {
-        "lines": text.count("\n") + 1,
         "items": items,
         "imports": imports,
-        "names": {n: len(p.findall(code)) for n, p in NAME_PATS if p.findall(code)},
-        "methods": {n: len(p.findall(code)) for n, p in METHOD_PATS if p.findall(code)},
+        "names": names,
+        "methods": methods,
         "question_marks": len(re.findall(r"\?", code)),
-        "for_loops": len(re.findall(r"\bfor\b[^\n;{]{0,120}\bin\b", code)),
+        "for_loops": len(re.findall(r"\bfor\b[^\n;]{0,120}\bin\b", code)),
     }
+
+
+def _without_uses(code):
+    out = list(code)
+    for m in USE_HEAD.finditer(code):
+        j, depth = m.end(), 0
+        while j < len(code):
+            ch = code[j]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            elif ch == ";" and depth <= 0:
+                break
+            j += 1
+        for p in range(m.end(), min(j, len(code))):
+            if out[p] != "\n":
+                out[p] = " "
+    return "".join(out)
+
+
+def child_dir(path):
+    """Where a `mod name;` declared in `path` looks for its file.
+
+    A crate root and a `mod.rs` keep their directory; any other file owns a
+    directory named after itself (`src/aead.rs` owns `src/aead/`).
+    """
+    here = os.path.dirname(path)
+    base = os.path.basename(path)
+    if base in ("mod.rs", "lib.rs", "main.rs", "build.rs"):
+        return here
+    return os.path.join(here, base[:-3])
+
+
+def declared_mods(code, raw, here):
+    """Files a `mod name;` declaration pulls in, cfg-filtered out ones excluded.
+
+    A `#[path = "..."]` is read from `raw`: blanking has already emptied the
+    literal in `code`, which is why the attribute is located by shape in `code`
+    and its value read at the same offsets in `raw`.
+    """
+    out = []
+    for m in MOD_RE.finditer(code):
+        name = m.group(1)
+        shape = list(PATH_ATTR_SHAPE.finditer(code, max(0, m.start() - 400), m.start()))
+        if shape:
+            attr = PATH_ATTR_RAW.match(raw, shape[-1].start())
+            if attr:
+                out.append(os.path.normpath(os.path.join(here, attr.group(1))))
+                continue
+        for cand in (f"{name}.rs", os.path.join(name, "mod.rs")):
+            p = os.path.join(here, cand)
+            if os.path.exists(p):
+                out.append(p)
+                break
+    return out
+
+
+def units(root, cfg):
+    """Yield (raw, code) for every file the package's build reaches, once each."""
+    roots = [os.path.join(root, r) for r in ROOTS if os.path.exists(os.path.join(root, r))]
+    if not roots:
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.startswith("."))
+            for f in sorted(filenames):
+                if f.endswith(".rs"):
+                    yield read_unit(os.path.join(dirpath, f), cfg)
+        return
+    seen, queue = set(), list(roots)
+    while queue:
+        p = queue.pop()
+        if p in seen or not os.path.exists(p) or not p.endswith(".rs"):
+            continue
+        seen.add(p)
+        try:
+            raw, code = read_unit(p, cfg)
+        except OSError:
+            continue
+        queue.extend(declared_mods(code, raw, child_dir(p)))
+        yield raw, code
 
 
 def one(args):
     root, features = args
     global CFG
-    CFG = Cfg(FACTS, features)
+    CFG = None if features is None else Cfg(FACTS, features)
+    has_roots = any(os.path.exists(os.path.join(root, r)) for r in ROOTS)
     tot = {"files": 0, "lines": 0, "items": {}, "imports": {}, "names": {},
-           "methods": {}, "question_marks": 0, "for_loops": 0}
-    for f in tree_files(root):
-        r = scan(f)
-        if not r:
-            continue
+           "methods": {}, "question_marks": 0, "for_loops": 0, "fallback": not has_roots}
+    for raw, code in units(root, CFG):
+        r = scan_unit(code)
         tot["files"] += 1
-        tot["lines"] += r["lines"]
-        for key in ("items", "imports"):
-            for k, v in r[key].items():
-                tot[key][k] = tot[key].get(k, 0) + v
-        for key in ("names", "methods"):
+        tot["lines"] += raw.count("\n") + 1
+        for key in ("items", "imports", "names", "methods"):
             for k, v in r[key].items():
                 tot[key][k] = tot[key].get(k, 0) + v
         tot["question_marks"] += r["question_marks"]
@@ -348,6 +449,7 @@ def main():
     ap.add_argument("--tree", required=True, help="root tree checkout (scanned as crate 'blueline')")
     ap.add_argument("--census", required=True, help="the compiled-crate census artifact (features per crate)")
     ap.add_argument("--out", required=True, help="JSON output path")
+    ap.add_argument("--no-cfg", action="store_true", help="disable the cfg pass (prices what it removes)")
     ap.add_argument("--jobs", type=int, default=2, help="parallel processes (default 2)")
     ap.add_argument("--budget-s", type=int, default=3600, help="wall budget (default 3600)")
     a = ap.parse_args()
@@ -366,8 +468,9 @@ def main():
     for entry in sorted(os.listdir(a.vendor)):
         d = os.path.join(a.vendor, entry)
         if os.path.isdir(d):
-            jobs.append((d, set(census.get(entry, {}).get("features") or [])))
-    jobs.append((a.tree, set()))
+            feats = set(census.get(entry, {}).get("features") or [])
+            jobs.append((d, None if a.no_cfg else feats))
+    jobs.append((a.tree, None if a.no_cfg else set()))
 
     from multiprocessing import Pool
     with Pool(max(1, a.jobs)) as pool:
@@ -389,11 +492,13 @@ def main():
     json.dump(crates, open(a.out, "w"), indent=1, sort_keys=True)
     print(json.dumps({
         "out": a.out,
+        "cfg": not a.no_cfg,
         "crates": len(crates),
         "files": sum(c["files"] for c in crates.values()),
         "lines": sum(c["lines"] for c in crates.values()),
         "items": len({k for c in crates.values() for k in c["items"]}),
         "sites": sites,
+        "fallback_packages": sorted(k for k, c in crates.items() if c.get("fallback")),
     }))
     return 0
 

@@ -119,15 +119,21 @@ def main():
         return 3
 
     counts = os.path.join(work, "counts.json")
+    unfiltered = os.path.join(work, "counts-unfiltered.json")
+    budget = lambda: str(max(60, a.budget_s - int(time.time() - started)))
     try:
         run([sys.executable, os.path.join(HERE, "extract.py"), "--vendor", vendor,
-             "--tree", tree, "--census", a.census, "--out", counts,
-             "--budget-s", str(max(60, a.budget_s - int(time.time() - started)))])
+             "--tree", tree, "--census", a.census, "--out", counts, "--budget-s", budget()])
+        # the same scan with the cfg pass off: the report prices what it removes
+        run([sys.executable, os.path.join(HERE, "extract.py"), "--vendor", vendor,
+             "--tree", tree, "--census", a.census, "--out", unfiltered, "--no-cfg",
+             "--budget-s", budget()])
     except RuntimeError as e:
         print(json.dumps({"error": str(e)}))
         return 2
 
     cmd = [sys.executable, os.path.join(HERE, "analyze.py"), "--counts", counts,
+           "--unfiltered", unfiltered,
            "--census", a.census, "--lock", os.path.join(tree, "Cargo.lock"),
            "--template", a.template, "--out", summary, "--report", a.report]
     if a.check:

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Turn `extract.py`'s per-crate counts into the std-inventory report.
 
-Reads the counts JSON, the census artifact and the tree's `Cargo.lock`, and writes
-one JSON summary plus (with --report) the markdown report rendered from
-`template.md`. Every published number is a cell of that JSON, so the page is
-re-derived rather than transcribed; --check fails when the committed page and the
-rendered one differ.
+Reads the counts JSON (and, with --unfiltered, the same scan with the cfg pass
+disabled), the census artifact and the tree's `Cargo.lock`, and writes one JSON
+summary plus (with --report) the markdown report rendered from `template.md`.
+Every number the page prints is a placeholder filled from that summary, so the
+page is re-derived rather than transcribed; --check fails when the committed page
+and the rendered one differ.
 
 Exit 0 done, 2 bad input or drift under --check, 3 wall budget.
 """
@@ -19,7 +20,7 @@ GROUPS = {
     "formatting": ("std::fmt", "core::fmt", "alloc::fmt", "std::write", "std::writeln",
                    "std::print", "std::println", "std::eprint", "std::eprintln", "std::format",
                    "core::write", "core::writeln", "core::print", "core::println",
-                   "core::format", "alloc::format", "std::format_args"),
+                   "core::format", "alloc::format", "std::format_args", "core::format_args"),
     "io/fs": ("std::io", "std::fs", "std::path", "std::net", "core::net", "std::read", "std::write"),
     "core traits": ("std::cmp", "core::cmp", "std::clone", "core::clone", "std::marker",
                     "core::marker", "std::convert", "core::convert", "std::default",
@@ -30,7 +31,8 @@ GROUPS = {
     "panics & macros": ("std::panic", "core::panic", "std::unwind", "std::unreachable",
                         "std::todo", "std::unimplemented", "std::assert", "std::debug_assert",
                         "core::assert", "core::debug_assert", "core::concat", "core::stringify",
-                        "std::stringify", "std::dbg", "std::cfg", "std::matches", "core::matches"),
+                        "std::stringify", "std::dbg", "std::cfg", "std::matches", "core::matches",
+                        "core::cfg", "std::module_path", "core::module_path"),
     "time": ("std::time", "core::time"),
     "sync": ("std::sync", "core::sync", "std::cell", "core::cell", "std::rc", "alloc::rc",
              "core::hint", "std::hint"),
@@ -53,19 +55,30 @@ GROUPS = {
                           "core::usize", "std::u8", "std::u16", "std::u32", "std::u64",
                           "std::u128", "std::usize", "std::i8", "std::i16", "std::i32",
                           "std::i64", "std::isize", "std::f64", "std::f32"),
+    "residual (extractor artifacts)": (),
 }
 
+# Exact keys first, then whole prefixes: a handful of items sit in a module whose
+# group differs from the item's own kind (a Cow is a type, Borrow is a trait).
 OVERRIDES = {
     "std::fmt::Debug": "formatting",
     "std::fmt::Display": "formatting",
     "std::borrow::Cow": "alloc types",
     "alloc::borrow::Cow": "alloc types",
-    "alloc::borrow": "alloc types",
+    "std::borrow::ToOwned": "core traits",
+    "alloc::borrow::ToOwned": "core traits",
+    "std::borrow::Borrow": "core traits",
+    "core::borrow::Borrow": "core traits",
+    "std::borrow::BorrowMut": "core traits",
+    "core::borrow::BorrowMut": "core traits",
     "core::str::FromStr": "core traits",
     "std::str::FromStr": "core traits",
-    "core::error::Error": "core traits",
-    "std::error::Error": "core traits",
+    "alloc::borrow": "alloc types",
 }
+PREFIX_OVERRIDES = (
+    ("std::borrow::", "core traits"),
+    ("alloc::borrow::", "core traits"),
+)
 
 # The order a plan ships them in. This ordering is the one judgement in the page;
 # the coverage it prints is computed.
@@ -75,12 +88,13 @@ STAGES = [
     "residual (extractor artifacts)",
 ]
 
-GROUPS["residual (extractor artifacts)"] = ()
-
 
 def group_of(item):
     if item in OVERRIDES:
         return OVERRIDES[item]
+    for prefix, g in PREFIX_OVERRIDES:
+        if item.startswith(prefix):
+            return g
     for g, prefixes in GROUPS.items():
         for p in prefixes:
             if item == p or item.startswith(p + "::"):
@@ -88,17 +102,19 @@ def group_of(item):
     return "residual (extractor artifacts)"
 
 
-def summarise(counts, census, lock):
-    artifact = {f"{c['name']}-{c['version']}": c for c in census["crates"]}
-    crates = {k: v for k, v in counts.items() if k == "blueline" or k in artifact}
-    if not crates:
-        raise ValueError("no crate in the counts is in the census")
+def merge(crates, field):
+    out = {}
+    for c in crates.values():
+        for k, v in c.get(field, {}).items():
+            out[k] = out.get(k, 0) + v
+    return out
 
-    items = {}
-    crate_items = {}
+
+def per_item(crates):
+    items, crate_items = {}, {}
     for crate, data in crates.items():
-        per = dict(data["imports"])
-        for k, v in data["items"].items():
+        per = dict(data.get("imports", {}))
+        for k, v in data.get("items", {}).items():
             per[k] = per.get(k, 0) + v
         crate_items[crate] = sorted(per)
         for item, n in per.items():
@@ -106,11 +122,22 @@ def summarise(counts, census, lock):
                                           "imports": 0, "group": group_of(item)})
             row["sites"] += n
             row["crates"] += 1
-            row["inline"] += data["items"].get(item, 0)
-            row["imports"] += data["imports"].get(item, 0)
+            row["inline"] += data.get("items", {}).get(item, 0)
+            row["imports"] += data.get("imports", {}).get(item, 0)
             if crate == "blueline":
                 row["root"] += n
+    return items, crate_items
 
+
+def summarise(counts, census, lock, unfiltered=None):
+    artifact = {f"{c['name']}-{c['version']}": c for c in census["crates"]}
+    root_key = next((k for k in artifact if k.rsplit("-", 1)[0] == "blueline"), None)
+    alias = {k: ("blueline" if k == root_key else k) for k in artifact}
+    crates = {k: v for k, v in counts.items() if k in alias.values()}
+    if not crates:
+        raise ValueError("no crate in the counts is in the census")
+
+    items, crate_items = per_item(crates)
     groups = {}
     for item, row in items.items():
         g = groups.setdefault(row["group"], {"items": 0, "sites": 0, "root": 0, "crate_set": set()})
@@ -157,21 +184,19 @@ def summarise(counts, census, lock):
         name = re.search(r'name = "([^"]+)"', block).group(1)
         ver = re.search(r'version = "([^"]+)"', block).group(1)
         pkgs[(name, ver)] = re.findall(r'^ "([^" ]+)(?: [^"]+)?"', block, re.M)
-    compiled = set(artifact) | {"blueline"}
     names_count = {}
-    for key in compiled:
-        base = key.rsplit("-", 1)[0] if key != "blueline" else key
-        names_count[base] = names_count.get(base, 0) + 1
+    for key in artifact:
+        names_count[key.rsplit("-", 1)[0]] = names_count.get(key.rsplit("-", 1)[0], 0) + 1
     edges = {}
     for (name, ver), deps in pkgs.items():
         key = f"{name}-{ver}"
-        if key not in compiled:
+        if key not in artifact:
             continue
         edges[key] = set()
         for d in deps:
             if names_count.get(d, 0) == 1:
-                edges[key] |= {k for k in compiled if k.rsplit("-", 1)[0] == d}
-    levels, pending, level = {}, set(compiled), 0
+                edges[key] |= {k for k in artifact if k.rsplit("-", 1)[0] == d}
+    levels, pending, level = {}, set(artifact), 0
     while pending:
         ready = {k for k in pending if not (edges.get(k, set()) & pending)}
         if not ready:
@@ -180,20 +205,37 @@ def summarise(counts, census, lock):
             levels[k] = level
         pending -= ready
         level += 1
-    level_table, cum_items = [], set()
+    level_table, cum = [], set()
     for lv in range(level):
         at = sorted(k for k, v in levels.items() if v == lv)
         new = set()
-        for c in at:
-            new |= set(crate_items.get(c, []))
-        added = new - cum_items
-        cum_items |= new
+        for k in at:
+            new |= set(crate_items.get(alias[k], []))
+        added = new - cum
+        cum |= new
         level_table.append({"level": lv, "crates": len(at), "new_items": len(added),
-                            "cum_items": len(cum_items), "examples": at[:6],
-                            "added": sorted(added)})
+                            "cum_items": len(cum), "examples": at[:6], "added": sorted(added)})
+
+    # what each stage unlocks, which is how the page can name the hinge
+    shipped, stage_rows, before = set(), [], 0
+    for g in STAGES:
+        shipped |= {i for i, v in items.items() if v["group"] == g}
+        ok = sum(1 for its in crate_items.values() if set(its) <= shipped)
+        stage_rows.append({"group": g, "items": groups.get(g, {"items": 0})["items"],
+                           "sites": groups.get(g, {"sites": 0})["sites"],
+                           "covered": ok, "unlocked": ok - before})
+        before = ok
+
+    tail_start = next((i for i, lv in enumerate(level_table) if lv["crates"] == 1), None)
+    tail = {"from_level": tail_start, "items": 0, "crates": 0}
+    if tail_start is not None:
+        tail["items"] = sum(lv["new_items"] for lv in level_table[tail_start:])
+        tail["crates"] = sum(lv["crates"] for lv in level_table[tail_start:])
+        tail["crate_names"] = [k for lv in level_table[tail_start:] for k in
+                               sorted(k for k, v in levels.items() if v == lv["level"])]
 
     root_items = {i: items[i]["root"] for i in crate_items.get("blueline", [])}
-    return {
+    flat = {
         "tree": {
             "crates": len(crates),
             "files": sum(c["files"] for c in crates.values()),
@@ -201,40 +243,68 @@ def summarise(counts, census, lock):
             "artifact_lines": sum(artifact[k]["lines"] for k in artifact),
             "sites": sum(r["sites"] for r in items.values()),
             "items": len(items),
+            "fallback_packages": sorted(k for k, c in crates.items() if c.get("fallback")),
         },
         "groups": groups,
         "items": items,
         "cover": cover,
         "levels": level_table,
+        "stages": stage_rows,
+        "tail": tail,
         "crate_items": crate_items,
         "root": {"items": root_items, "sites": sum(root_items.values()),
                  "files": crates["blueline"]["files"], "lines": crates["blueline"]["lines"],
-                 "names": crates["blueline"]["names"], "methods": crates["blueline"]["methods"],
-                 "qmarks": crates["blueline"]["question_marks"],
-                 "fors": crates["blueline"]["for_loops"]},
+                 "names": crates["blueline"].get("names", {}),
+                 "methods": crates["blueline"].get("methods", {}),
+                 "qmarks": crates["blueline"].get("question_marks", 0),
+                 "fors": crates["blueline"].get("for_loops", 0)},
         "names": merge(crates, "names"),
         "methods": merge(crates, "methods"),
     }
-
-
-def merge(crates, field):
-    out = {}
-    for c in crates.values():
-        for k, v in c[field].items():
-            out[k] = out.get(k, 0) + v
-    return out
+    if unfiltered:
+        u_items, u_crate_items = per_item({k: v for k, v in unfiltered.items()
+                                           if k in alias.values()})
+        flat["filter"] = {
+            "items": len(u_items),
+            "sites": sum(r["sites"] for r in u_items.values()),
+            "root_sites": sum(v["root"] for v in u_items.values()),
+            "fallback_packages": sorted(k for k, c in unfiltered.items() if c.get("fallback")),
+        }
+    dep_items = set()
+    for crate, its in crate_items.items():
+        if crate != "blueline":
+            dep_items |= set(its)
+    root_only = sorted(set(root_items) - dep_items)
+    flat["root_only"] = root_only
+    pm = census.get("features", {}).get("proc-macro-host", {})
+    flat["proc_macros"] = sorted(pm.get("crates", []))
+    flat["foreign_fns"] = census.get("totals", {}).get("foreign_fns")
+    # cross-check the walk against rustc's own dep-info file lists, per crate
+    mine = {k: v["files"] for k, v in crates.items()}
+    theirs = {}
+    for k, art in artifact.items():
+        theirs[alias[k]] = art.get("files", 0)
+    flat["files_vs_rustc"] = {
+        "mine": sum(mine.values()),
+        "rustc": sum(theirs.values()),
+        "exact": sum(1 for k in theirs if mine.get(k) == theirs[k]),
+        "crates": len(theirs),
+        "share": round(100.0 * sum(mine.values()) / max(1, sum(theirs.values())), 1),
+    }
+    flat["ffi_crates"] = sorted(census.get("features", {}).get("ffi-extern", {}).get("crates", []))
+    return flat
 
 
 def table(rows, head):
-    out = ["| " + " | ".join(head) + " |", "|" + "|".join("---" if i == 0 else "---:"
-                                                          for i in range(len(head))) + "|"]
+    out = ["| " + " | ".join(head) + " |",
+           "|" + "|".join("---" if i == 0 else "---:" for i in range(len(head))) + "|"]
     out.extend("| " + " | ".join(str(c) for c in r) + " |" for r in rows)
     return "\n".join(out)
 
 
 def render(A, template):
     items, groups, root, t = A["items"], A["groups"], A["root"], A["tree"]
-    crate_items = A["crate_items"]
+    crate_items, stages = A["crate_items"], A["stages"]
     by_root = {}
     for i, v in items.items():
         by_root[i.split("::")[0]] = by_root.get(i.split("::")[0], 0) + v["sites"]
@@ -256,25 +326,23 @@ def render(A, template):
     for rank, i in enumerate(by_crates):
         rs[i] = rs.get(i, 0) + rank
     top = sorted(rs, key=lambda i: rs[i])[:20]
+    top10 = sum(items[i]["sites"] for i in top[:10])
+    top10_share = round(100.0 * top10 / t["sites"], 1)
 
     r_rows = [(f"`{i}`", n) for i, n in sorted(root["items"].items(), key=lambda kv: (-kv[1], kv[0]))]
-
-    shipped, cum, s_rows = set(), 0, []
-    for stage, g in enumerate(STAGES, 1):
-        shipped |= {i for i, v in items.items() if v["group"] == g}
-        gs = groups.get(g, {"items": 0, "sites": 0})
-        cum += gs["items"]
-        ok = sum(1 for its in crate_items.values() if set(its) <= shipped)
-        s_rows.append((stage, g, gs["items"], f"{gs['sites']:,}", ok,
-                       f"{round(100.0 * ok / t['crates'], 1)}%", cum))
-
+    s_rows = [(n, s["group"], s["items"], f"{s['sites']:,}", s["covered"],
+               f"{round(100.0 * s['covered'] / t['crates'], 1)}%",
+               sum(x["items"] for x in stages[:n])) for n, s in enumerate(stages, 1)]
     l_rows = [(lv["level"], lv["crates"], lv["new_items"], lv["cum_items"],
                ", ".join(f"`{e}`" for e in lv["examples"][:3])) for lv in A["levels"]]
-
     n_rows = [(f"`{n}`", f"{v:,}") for n, v in sorted(A["names"].items(), key=lambda kv: -kv[1])[:24]
               if n != "cfg"]
     m_rows = [(f"`.{n}(`", f"{v:,}") for n, v in sorted(A["methods"].items(), key=lambda kv: -kv[1])[:16]]
 
+    def stage_unlocked(name):
+        return next(s["unlocked"] for s in stages if s["group"] == name)
+
+    filt = A.get("filter")
     cffi = "\n".join([
         "| crate | what it is | why a RUSTC replacement does not cover it |",
         "|---|---|---|",
@@ -294,10 +362,41 @@ def render(A, template):
         "{{ONE}}": sum(1 for v in items.values() if v["crates"] == 1),
         "{{TEN}}": sum(1 for v in items.values() if v["crates"] >= 10),
         "{{THIRTY}}": sum(1 for v in items.values() if v["crates"] >= 30),
+        "{{TOP10SHARE}}": top10_share,
         "{{ROOTFILES}}": root["files"], "{{ROOTLINES}}": f"{root['lines']:,}",
         "{{ROOTITEMS}}": len(root["items"]), "{{ROOTSITES}}": root["sites"],
-        "{{IOREAD}}": f"{groups.get('io/fs', {'sites': 0})['sites']:,}", "{{FOREIGN}}": "1,095",
+        "{{ROOTONLY}}": len(A["root_only"]),
+        "{{ROOTONLYLIST}}": ", ".join(f"`{i}`" for i in A["root_only"]),
+        "{{IOREAD}}": f"{groups.get('io/fs', {'sites': 0})['sites']:,}",
+        "{{IOROOT}}": groups.get("io/fs", {"root": 0})["root"],
+        "{{LASTLEVEL}}": len(A["levels"]) - 1,
+        "{{FMTCRATES}}": groups.get("formatting", {"crates": 0})["crates"],
+        "{{ALLOCITES}}": groups.get("alloc types", {"items": 0})["items"],
+        "{{ALLOCCRATES}}": groups.get("alloc types", {"crates": 0})["crates"],
+        "{{FFIITEMS}}": groups.get("ffi", {"items": 0})["items"],
+        "{{FFISITES}}": f"{groups.get('ffi', {'sites': 0})['sites']:,}",
+        "{{RESIDUAL}}": groups.get("residual (extractor artifacts)", {"items": 0})["items"],
+        "{{SYNCHINGE}}": stage_unlocked("sync"),
+        "{{PANICGATE}}": stage_unlocked("panics & macros"),
+        "{{SYNCITEMS}}": groups.get("sync", {"items": 0})["items"],
+        "{{PANICITEMS}}": groups.get("panics & macros", {"items": 0})["items"],
+        "{{TAILFROM}}": A["tail"]["from_level"],
+        "{{TAILITEMS}}": A["tail"]["items"], "{{TAILCRATES}}": A["tail"]["crates"],
+        "{{TAILLIST}}": ", ".join(f"`{n.rsplit('-', 1)[0] if n != 'blueline' else n}`"
+                                  for n in A["tail"].get("crate_names", [])),
+        "{{UNFILTERITEMS}}": filt["items"] if filt else "—",
+        "{{UNFILTERSITES}}": f"{filt['sites']:,}" if filt else "—",
+        "{{UNFILTERROOT}}": f"{filt['root_sites']:,}" if filt else "—",
         "{{QMARKS}}": f"{root['qmarks']:,}", "{{FORS}}": f"{root['fors']:,}",
+        "{{FALLBACK}}": len(t["fallback_packages"]),
+        "{{FILESHARE}}": A["files_vs_rustc"]["share"],
+        "{{FILEEXACT}}": A["files_vs_rustc"]["exact"],
+        "{{FILEMINE}}": f"{A['files_vs_rustc']['mine']:,}",
+        "{{FILERUSTC}}": f"{A['files_vs_rustc']['rustc']:,}",
+        "{{PROCMACROCOUNT}}": len(A["proc_macros"]),
+        "{{PROCMACROS}}": ", ".join(f"`{c}`" for c in A["proc_macros"]),
+        "{{FOREIGN}}": f"{A['foreign_fns']:,}" if A.get("foreign_fns") else "—",
+        "{{FFICRATES}}": ", ".join(f"`{c}`" for c in A.get("ffi_crates", [])),
         "{{groups}}": table(g_rows, ["group", "distinct items", "references",
                                      "crates needing ≥1", "blueline"]),
         "{{top}}": table([(f"`{i}`", items[i]["group"], f"{items[i]['sites']:,}", items[i]["crates"],
@@ -314,7 +413,7 @@ def render(A, template):
     page = template
     for k, v in repl.items():
         page = page.replace(k, str(v))
-    left = re.findall(r"\{\{[A-Za-z]+\}\}", page)
+    left = re.findall(r"\{\{[A-Za-z0-9]+\}\}", page)
     if left:
         raise SystemExit(json.dumps({"error": "template placeholders left unfilled", "left": left}))
     return page
@@ -322,7 +421,8 @@ def render(A, template):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--counts", required=True, help="extract.py output")
+    ap.add_argument("--counts", required=True, help="extract.py output (cfg-filtered)")
+    ap.add_argument("--unfiltered", help="extract.py output with --no-cfg, for the filter deltas")
     ap.add_argument("--census", required=True, help="the compiled-crate census artifact")
     ap.add_argument("--lock", required=True, help="the root tree's Cargo.lock")
     ap.add_argument("--template", required=True, help="report template with {{placeholders}}")
@@ -337,12 +437,13 @@ def main():
         census = json.load(open(a.census))
         lock = open(a.lock).read()
         template = open(a.template).read()
+        unfiltered = json.load(open(a.unfiltered)) if a.unfiltered else None
     except (OSError, ValueError) as e:
         print(json.dumps({"error": f"input unreadable: {e}"}))
         return 2
 
     try:
-        A = summarise(counts, census, lock)
+        A = summarise(counts, census, lock, unfiltered)
     except ValueError as e:
         print(json.dumps({"error": str(e)}))
         return 2
@@ -351,7 +452,6 @@ def main():
         return 2
     json.dump(A, open(a.out, "w"), indent=1, sort_keys=True)
 
-    page = None
     if a.report:
         page = render(A, template)
         if a.check:

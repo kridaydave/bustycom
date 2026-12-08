@@ -11,6 +11,7 @@ Three properties, the ones a report-rendering gate can get wrong:
 The fixture is synthetic and small on purpose: it is above the script's own
 "too small to be this tree" floor (100 items, 10 crates) and nothing else.
 """
+import importlib.util
 import json
 import os
 import subprocess
@@ -20,7 +21,15 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ANALYZE = os.path.join(HERE, "std_inventory", "analyze.py")
+EXTRACT = os.path.join(HERE, "std_inventory", "extract.py")
 TEMPLATE = os.path.join(HERE, "std_inventory", "template.md")
+
+
+def load_extract():
+    spec = importlib.util.spec_from_file_location("std_inventory_extract", EXTRACT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 CRATES = 12
 PER = 10
@@ -102,6 +111,68 @@ class Gates(unittest.TestCase):
                                               "question_marks": 0, "for_loops": 0}}, f)
             p = run(root, counts, census, lock, os.path.join(root, "report.md"), False)
             self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+
+
+class Extractor(unittest.TestCase):
+    """The three ways a path census goes wrong quietly, each pinned to a case."""
+
+    def package(self, root, files):
+        os.makedirs(os.path.join(root, "src"), exist_ok=True)
+        for name, text in files.items():
+            path = os.path.join(root, name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write(text)
+        return root
+
+    def scan(self, files):
+        ex = load_extract()
+        with tempfile.TemporaryDirectory() as root:
+            self.package(root, files)
+            return ex.one((root, set())), ex
+
+    def test_cfg_with_a_value_is_evaluated(self):
+        # A predicate like target_arch = "aarch64" is a string: blanking the text
+        # before evaluating it turns the predicate into `target_arch =`, which an
+        # evaluator can only treat as "keep", and the whole filter goes inert.
+        out, _ = self.scan({"src/lib.rs": (
+            '#[cfg(target_arch = "aarch64")]\n'
+            'mod neon { pub fn a() { let _ = core::arch::aarch64::vreinterpretq(); } }\n'
+            '#[cfg(target_os = "linux")]\n'
+            'mod lin { pub fn b() { let _ = std::fs::File::open("x"); } }\n'
+            '#[cfg(test)]\n'
+            'mod t { pub fn c() { let _ = std::fs::write("x", b""); } }\n')})
+        self.assertIn("std::fs::File", out["items"])
+        self.assertNotIn("core::arch::aarch64::vreinterpretq", out["items"])
+        self.assertNotIn("std::fs::write", out["items"])
+
+    def test_nested_use_trees_expand(self):
+        out, _ = self.scan({"src/lib.rs": "use core::fmt::{self, Debug, Formatter};\n"})
+        self.assertEqual(sorted(out["imports"]),
+                         ["core::fmt", "core::fmt::Debug", "core::fmt::Formatter"])
+
+    def test_glob_counts_as_its_module(self):
+        out, _ = self.scan({"src/lib.rs": "use std::net::*;\n"})
+        self.assertEqual(sorted(out["imports"]), ["std::net"])
+
+    def test_path_attribute_routes_a_module(self):
+        # The literal is blanked before the walk, so a #[path] that is read back
+        # out of the blanked text is always lost and the module never loads.
+        out, _ = self.scan({
+            "src/lib.rs": '#[path = "x86_64/errno.rs"]\npub mod errno;\n',
+            "src/x86_64/errno.rs": "pub fn a() { let _ = std::fs::File::open(\"x\"); }\n",
+        })
+        self.assertEqual(out["files"], 2)
+        self.assertIn("std::fs::File", out["items"])
+
+    def test_a_cfg_false_mod_is_never_read(self):
+        out, _ = self.scan({
+            "src/lib.rs": '#[cfg(target_arch = "aarch64")]\nmod neon;\nmod plain;\n',
+            "src/neon.rs": "pub fn a() { let _ = core::arch::aarch64::vreinterpretq(); }\n",
+            "src/plain.rs": "pub fn b() { let _ = std::thread::spawn(|| {}); }\n",
+        })
+        self.assertEqual(out["files"], 2)
+        self.assertEqual(sorted(out["items"]), ["std::thread::spawn"])
 
 
 if __name__ == "__main__":
