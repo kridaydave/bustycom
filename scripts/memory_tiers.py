@@ -301,6 +301,26 @@ def _bytes(n):
         n /= 1024
 
 
+def _ladder(wanted, all_names):
+    """Which rungs a run was asked for, and whether that is the whole ladder.
+
+    `wanted` is what the caller typed or None for "every tier"; `requested` is
+    that set in the fixture's order, because the ladder is climbed in that order
+    and a caller's order is not a measurement. A duplicate or a reordering of the
+    full set is the full ladder, and naming no tier at all is bad input rather
+    than a run that measured nothing: a gate that passes on an empty plan is the
+    one failure this record exists to prevent.
+    """
+    whole = list(all_names)
+    if wanted is None:
+        return {"requested": whole, "of": whole, "partial": False}
+    taken = set(wanted)
+    requested = [n for n in whole if n in taken]
+    if not requested:
+        raise ValueError("--tiers named no rung of %s: %r" % (", ".join(whole), wanted))
+    return {"requested": requested, "of": whole, "partial": taken != set(whole)}
+
+
 def _summary(payload) -> str:
     """Markdown for the workflow's job summary: peaks, bytes, and the slope."""
     lines = ["### memory tiers", ""]
@@ -457,14 +477,17 @@ def main(argv=None):
         defs = fixture.definitions(ROOT)
         ceiling_mb = args.ceiling_mb or float(defs.get("ceiling_mb") or 5500)
         all_names = [t["name"] for t in defs["tiers"]]
-        names = all_names
         wanted = None
-        if args.tiers:
+        if args.tiers is not None:
             wanted = [t.strip() for t in args.tiers.split(",") if t.strip()]
-            names = [n for n in all_names if n in wanted]
-            missing = [n for n in wanted if n not in names]
+            missing = [n for n in wanted if n not in all_names]
             if missing:
                 raise SystemExit(f"busty: no such tier: {', '.join(missing)}")
+        try:
+            ladder = _ladder(wanted, all_names)
+        except ValueError as exc:
+            raise SystemExit(str(exc))
+        names = ladder["requested"]
         by_tier = {t["name"]: int(t["lines"]) for t in defs["tiers"]}
         cases = plan_cases()
     except SystemExit as exc:
@@ -664,10 +687,7 @@ def main(argv=None):
               for variant, pts in sorted(points.items())}
     # Which ladder this is, not only what it found: a run asked for two rungs
     # measured a sample of the ladder, and every reader of `tiers` needs the
-    # denominator to say so. `requested` has no order of its own -- it is what the
-    # caller named -- so `of` is the full set in the fixture's order.
-    ladder = {"requested": wanted or all_names, "of": all_names,
-              "partial": bool(wanted) and wanted != all_names}
+    # denominator to say so.
     payload = {"ok": not failures, "floor_kb": floor_kb, "declined": declined,
                "not_attempted": not_attempted, "tiers": tiers, "slope": slopes,
                "failed": failures, "ladder": ladder}

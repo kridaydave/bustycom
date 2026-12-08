@@ -1741,6 +1741,52 @@ class StderrKeepTest(unittest.TestCase):
                        "of": ["10k", "100k", "500k", "1m"], "partial": False}})
         self.assertNotIn("rungs", full)
 
+    def test_a_two_rung_ladder_says_it_is_a_sample_of_four(self):
+        sys.path.insert(0, os.path.join(ROOT, "scripts"))
+        import memory_tiers
+        # The workflow hands a pull request `--tiers 10k,100k`; the artifact and the
+        # job summary must then say two of four rungs, so a reader cannot take the
+        # rows for the whole ladder.
+        all4 = ["10k", "100k", "500k", "1m"]
+        ladder = memory_tiers._ladder(["10k", "100k"], all4)
+        self.assertEqual(ladder, {"requested": ["10k", "100k"], "of": all4, "partial": True})
+        sample = memory_tiers._summary({
+            "floor_kb": 26000, "ceiling_mb": 5500, "tiers": [], "failed": [], "ladder": ladder})
+        self.assertIn("2 of 4 rungs", sample)
+        self.assertIn("10k, 100k", sample)
+        full = memory_tiers._summary({
+            "floor_kb": 26000, "ceiling_mb": 5500, "tiers": [], "failed": [],
+            "ladder": memory_tiers._ladder(None, all4)})
+        self.assertNotIn("rungs", full)
+
+    def test_the_ladder_record_is_the_set_named_not_the_order_typed(self):
+        sys.path.insert(0, os.path.join(ROOT, "scripts"))
+        import memory_tiers
+        all4 = ["10k", "100k", "500k", "1m"]
+        # Every rung, typed backwards, is still the whole ladder: comparing the
+        # typed list called it "4 of 4 rungs", which is a fraction of itself.
+        self.assertFalse(memory_tiers._ladder(["1m", "500k", "100k", "10k"], all4)["partial"])
+        # A duplicate is not a fifth rung, and the record keeps the fixture's order
+        # because that is the order the ladder was climbed in.
+        dup = memory_tiers._ladder(["100k", "100k", "10k"], all4)
+        self.assertEqual(dup, {"requested": ["10k", "100k"], "of": all4, "partial": True})
+        self.assertEqual(memory_tiers._ladder(None, all4),
+                         {"requested": all4, "of": all4, "partial": False})
+
+    def test_naming_no_rung_is_bad_input_not_a_run_of_nothing(self):
+        sys.path.insert(0, os.path.join(ROOT, "scripts"))
+        import memory_tiers
+        # `--tiers ,` used to be a ladder over zero rows that exited 0 — a gate
+        # passing on an empty plan. It has to be exit 2, with one JSON object and
+        # the error inside it.
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        with self.assertRaises(SystemExit) as raised:
+            memory_tiers.main(["--tiers", ",", "--out", tmp])
+        self.assertEqual(raised.exception.code, 2)
+        with open(os.path.join(tmp, "gate.json")) as f:
+            self.assertIn("named no rung", json.load(f)["error"])
+
     def test_a_time_passes_probe_keeps_its_table_without_being_asked(self):
         base = {"run": ["rustc", "-Z", "time-passes", "x.rs"], "kind": "probe"}
         self.assertTrue(cases_mod.Case(dict(base, variant="time_passes"), 0).stderr_keep)

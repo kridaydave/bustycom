@@ -48,9 +48,11 @@ runs:
         echo "channel=$channel" >> "$GITHUB_OUTPUT"
         echo "pinned rustc: $channel"
 
-    # Only the pinned toolchain is cached. `stable` stays rustup's own, so a cache
-    # can never freeze what a job asked for by name; what is saved here is the
-    # release this tree would have downloaded anyway, keyed on the pin file.
+    # The cached path is all of `~/.rustup/toolchains` and the key names the pin,
+    # so an entry can only be restored for the pin it was saved against. `stable`
+    # is inside that path too; what keeps it current is the order — this restore
+    # runs before `dtolnay/rust-toolchain@stable`, which syncs the channel — not
+    # the scope of the path.
     - name: Restore the pinned toolchain
       id: toolchain-cache
       uses: actions/cache@v4
