@@ -703,8 +703,10 @@ because they are runtime behaviour this layer deliberately does not implement:
     instantiation and this build reads a template's field types once.
   - A bound on an associated type resolves a trait by path, so `type Buffer:
     private::Show;` works. A marker is read by name: bare (`T: Copy`) and by its
-    `std::marker` or `core::marker` path, while an alias a `use` introduces
-    (`use std::marker::Copy as C; T: C`) is not followed, so that bound is `E0405`.
+    `std::marker` or `core::marker` path, matched as written: a name a `use`
+    introduces is not followed, so `use std::marker::Copy as C; T: C` and
+    `use core::marker; fn f<T: marker::Copy>()` are both `E0405`, where rustc
+    accepts them.
 
 - **Modules and paths, what is not resolved.** `mod name;` finds `name.rs` or
   `name/mod.rs` beside the file that declares it (the crate root's own directory,

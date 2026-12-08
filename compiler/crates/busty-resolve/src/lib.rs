@@ -1220,13 +1220,6 @@ impl Resolution {
     /// parameters carry, checked where a candidate is selected. An argument that is
     /// still open may yet satisfy the bound, so it is not refused here.
     pub fn bounds_hold(&self, params: &[GenericParam], args: &[Ty]) -> bool {
-        self.bounds_hold_against(params, args, params)
-    }
-
-    /// The same question when the arguments name parameters of *another* impl:
-    /// coherence matches one impl's template against another's, and a parameter in
-    /// the argument position belongs to the other list, not this one.
-    fn bounds_hold_against(&self, params: &[GenericParam], args: &[Ty], foreign: &[GenericParam]) -> bool {
         params.iter().enumerate().all(|(index, param)| {
             let Some(arg) = args.get(index).copied() else { return param.bounds.is_empty() && param.markers.is_empty() };
             // A marker is not enforced at a call, but coherence reads it: an open
@@ -1624,28 +1617,17 @@ impl Resolution {
     /// The type an associated type names for a self type that is already resolved:
     /// the binding the impl gives it when the self type is concrete, and a
     /// projection over it when not.
-    pub fn assoc_of(
-        &mut self,
-        store: &mut Store,
-        self_ty: Ty,
-        trait_def: DefId,
-        name: &str,
-        span: Span,
-        what: &str,
-        diags: &mut Diags,
-    ) -> Option<Ty> {
+    pub fn assoc_of(&mut self, store: &mut Store, self_ty: Ty, trait_def: DefId, name: &str) -> Ty {
         if self.is_closed(self_ty) {
             if let Some(ty) = self.assoc_unique(store, self_ty, trait_def, name) {
-                return Some(ty);
+                return ty;
             }
             // No impl has been read yet — a field's type and a signature are both
-            // resolved before the impls are — so the projection is carried and
-            // read again at the instantiation. A field that still holds one is
-            // refused by name where fields are read.
-            let _ = what;
-            let _ = diags;
+            // resolved before the impls are — so the projection is carried and read
+            // again at the instantiation. A field that still holds one is refused by
+            // name where fields are read.
         }
-        Some(self.projection(store, self_ty, trait_def, name))
+        self.projection(store, self_ty, trait_def, name)
     }
 
     /// Intern a projection: two writes of the same `Self::Buffer` are one row.
@@ -1969,13 +1951,12 @@ impl Resolution {
     /// `impl Show for Wrap<i64>` is accepted by both compilers while the same pair
     /// with a `Show`-implementing `A` is E0119 in both.
     pub fn overlaps_with(&self, one: Ty, one_params: &[GenericParam], other: Ty, other_params: &[GenericParam]) -> bool {
-        self.overlaps_direction(one, one_params, other, other_params)
-            || self.overlaps_direction(other, other_params, one, one_params)
+        self.overlaps_direction(one, one_params, other) || self.overlaps_direction(other, other_params, one)
     }
 
     /// Whether a blanket impl for one parameter reaches `other`: two parameters
     /// always share a subject, a closed type only when it is what the bound asks.
-    fn param_covers(&self, mine: &GenericParam, other: Ty, foreign: &[GenericParam]) -> bool {
+    fn param_covers(&self, mine: &GenericParam, other: Ty) -> bool {
         if matches!(other, Ty::Param(_)) {
             return true;
         }
@@ -1989,13 +1970,13 @@ impl Resolution {
         mine.bounds.iter().all(|bound| self.implements(arg, *bound))
     }
 
-    fn overlaps_direction(&self, template: Ty, params: &[GenericParam], other: Ty, foreign: &[GenericParam]) -> bool {
+    fn overlaps_direction(&self, template: Ty, params: &[GenericParam], other: Ty) -> bool {
         // A template that is the parameter itself covers whatever its bounds admit:
         // `impl<T: Copy> Show for T` reaches every `Copy` type and no other, which is
         // a question about the other impl's type, not about a match against it.
         if let Ty::Param(index) = template {
             let Some(mine) = params.get(index as usize) else { return false };
-            return self.param_covers(mine, other, foreign);
+            return self.param_covers(mine, other);
         }
         // The other way round the bounded side is the one that decides; leaving it
         // here would refuse a pair only the blanket impl can tell apart.
@@ -2012,7 +1993,7 @@ impl Resolution {
             return false;
         }
         let args: Vec<Ty> = binds.iter().map(|slot| slot.unwrap_or(Ty::Unit)).collect();
-        self.bounds_hold_against(params, &args, foreign)
+        self.bounds_hold(params, &args)
     }
 
     /// The bounds an instantiation breaks: `(argument, trait)` for every parameter
@@ -4995,7 +4976,7 @@ fn ty_of(
                 );
                 return None;
             };
-            return res.assoc_of(store, base, declaring, name, span, what, diags);
+            return Some(res.assoc_of(store, base, declaring, name));
         }
         // `shapes::Point`: the module tree decides, in the type namespace only.
         TySrc::Path(segments) => {
