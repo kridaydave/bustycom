@@ -519,20 +519,30 @@ pub enum TyKind {
     Error,
 }
 
-/// An integer's width and signedness. Rust spells these as ten primitive types
-/// and this compiler implements all ten: the width is what the arithmetic's
+/// An integer's width and signedness. Rust spells these as twelve primitive types
+/// and this compiler implements all twelve: the width is what the arithmetic's
 /// overflow behaviour and the codegen's register class both turn on.
+///
+/// A 128-bit literal is carried in an `i128` as its **bit pattern**, which is the
+/// only width every phase already holds: `u128::MAX` is `-1` there, and the type
+/// decides whether it is read signed or unsigned. [`IntTy::min`] and
+/// [`IntTy::max`] answer at that same width, so the pair for `u128` is `(0, -1)`
+/// and every range check that compares a literal against them has to know it is
+/// looking at bits rather than a mathematical value — [`IntTy::holds_literal`] is
+/// that rule.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum IntTy {
     I8,
     I16,
     I32,
     I64,
+    I128,
     Isize,
     U8,
     U16,
     U32,
     U64,
+    U128,
     Usize,
 }
 
@@ -543,11 +553,12 @@ impl IntTy {
             IntTy::I16 | IntTy::U16 => 16,
             IntTy::I32 | IntTy::U32 => 32,
             IntTy::I64 | IntTy::U64 | IntTy::Isize | IntTy::Usize => 64,
+            IntTy::I128 | IntTy::U128 => 128,
         }
     }
 
     pub fn signed(self) -> bool {
-        matches!(self, IntTy::I8 | IntTy::I16 | IntTy::I32 | IntTy::I64 | IntTy::Isize)
+        matches!(self, IntTy::I8 | IntTy::I16 | IntTy::I32 | IntTy::I64 | IntTy::I128 | IntTy::Isize)
     }
 
     pub fn name(self) -> &'static str {
@@ -556,11 +567,13 @@ impl IntTy {
             IntTy::I16 => "i16",
             IntTy::I32 => "i32",
             IntTy::I64 => "i64",
+            IntTy::I128 => "i128",
             IntTy::Isize => "isize",
             IntTy::U8 => "u8",
             IntTy::U16 => "u16",
             IntTy::U32 => "u32",
             IntTy::U64 => "u64",
+            IntTy::U128 => "u128",
             IntTy::Usize => "usize",
         }
     }
@@ -572,27 +585,56 @@ impl IntTy {
             "i16" => IntTy::I16,
             "i32" => IntTy::I32,
             "i64" => IntTy::I64,
+            "i128" => IntTy::I128,
             "isize" => IntTy::Isize,
             "u8" => IntTy::U8,
             "u16" => IntTy::U16,
             "u32" => IntTy::U32,
             "u64" => IntTy::U64,
+            "u128" => IntTy::U128,
             "usize" => IntTy::Usize,
             _ => return None,
         })
     }
 
+    /// The smallest value this type holds, as the `i128` a literal is carried in.
     pub fn min(self) -> i128 {
-        match self.signed() {
-            true => -(1i128 << (self.bits() - 1)),
-            false => 0,
+        match self {
+            IntTy::I128 => i128::MIN,
+            IntTy::U128 => 0,
+            _ => match self.signed() {
+                true => -(1i128 << (self.bits() - 1)),
+                false => 0,
+            },
         }
     }
 
+    /// The largest value this type holds, at the same width. `u128`'s answer is
+    /// its bit pattern, `-1`, because no `i128` holds `u128::MAX` as a number.
     pub fn max(self) -> i128 {
-        match self.signed() {
-            true => (1i128 << (self.bits() - 1)) - 1,
-            false => (1i128 << self.bits()) - 1,
+        match self {
+            IntTy::I128 => i128::MAX,
+            IntTy::U128 => -1,
+            _ => match self.signed() {
+                true => (1i128 << (self.bits() - 1)) - 1,
+                false => (1i128 << self.bits()) - 1,
+            },
+        }
+    }
+
+    /// Whether a literal's carried `i128` fits this type.
+    ///
+    /// Every type narrower than 128 bits compares as a number, exactly as before.
+    /// A 128-bit one compares bits, because that is how its literal was read: an
+    /// `i128` literal is any pattern at all (rustc's own overflow lint has nothing
+    /// to catch above its width, since a `u128` literal is read as a `u128`), and a
+    /// value that reached `i128` from a `u128` spelling carries the unsigned
+    /// pattern. So both 128-bit types hold every literal, which is what the parser
+    /// already guarantees by refusing anything that does not fit 128 bits.
+    pub fn holds_literal(self, value: i128) -> bool {
+        match self.bits() {
+            128 => true,
+            _ => value >= self.min() && value <= self.max(),
         }
     }
 }
@@ -642,6 +684,10 @@ pub enum ElemTy {
     /// payload type to hold, and so that `["-c", "exit 3"]` is an array a
     /// `Command::args` can be handed.
     Str,
+    /// A tuple, by its row in [`Store::tuples`]: `Vec<(u128, u64)>` and
+    /// `[(u128, u64); 2]` are elements this build lays out, because the row holds
+    /// the element types their own layout is walked from.
+    Tuple(u32),
     /// An element the checker has not settled yet: `[0; 4]`'s element is whatever
     /// the first write into it makes it, exactly as rustc infers it. Only the type
     /// checker ever holds one; finalization resolves every one of them before a
@@ -659,6 +705,7 @@ impl ElemTy {
             Ty::Int(int) => Some(ElemTy::Int(int)),
             Ty::Float(float) => Some(ElemTy::Float(float)),
             Ty::Adt(def) => Some(ElemTy::Adt(def)),
+            Ty::Tuple(index) => Some(ElemTy::Tuple(index)),
             Ty::Str => Some(ElemTy::Str),
             Ty::IntVar(index) => Some(ElemTy::IntVar(index)),
             Ty::FloatVar(index) => Some(ElemTy::FloatVar(index)),
@@ -673,6 +720,7 @@ impl ElemTy {
             ElemTy::Int(int) => Ty::Int(int),
             ElemTy::Float(float) => Ty::Float(float),
             ElemTy::Adt(def) => Ty::Adt(def),
+            ElemTy::Tuple(index) => Ty::Tuple(index),
             ElemTy::Str => Ty::Str,
             ElemTy::IntVar(index) => Ty::IntVar(index),
             ElemTy::FloatVar(index) => Ty::FloatVar(index),
@@ -689,6 +737,7 @@ impl ElemTy {
     pub fn name(self) -> String {
         match self {
             ElemTy::Adt(_) => "{struct}".to_owned(),
+            ElemTy::Tuple(_) => "{tuple}".to_owned(),
             other => other.ty().name(),
         }
     }
@@ -729,6 +778,15 @@ pub enum Ty {
     /// its fields, its variants, its layout — is [`AdtDef`], which registration
     /// builds and every later phase reads.
     Adt(DefId),
+    /// `(A, B, …)`: a tuple, by its row in [`Store::tuples`]. It is a value like
+    /// a struct — the elements laid out in order with rustc's padding — but no
+    /// item declares it, so it has no def: the row holds the element types, which
+    /// is everything the layout, the field projection and the backend need.
+    ///
+    /// It cannot hold a `*mut`/`Vec`-shaped element list itself because [`Ty`] is
+    /// `Copy`; the table is interned, so `(u128, u64)` written twice in one crate
+    /// is one type and two bodies agree about it without comparing element lists.
+    Tuple(u32),
     /// `&T` / `&mut T`, by the pointee's def: a struct or an enum this crate
     /// declares, which is what `&self` and `&place` in this layer can be.
     Ref { def: DefId, mutable: bool },
@@ -864,6 +922,7 @@ impl Ty {
             Ty::IntVar(_) => "{integer}".to_owned(),
             Ty::FloatVar(_) => "{float}".to_owned(),
             Ty::Adt(_) => "{struct}".to_owned(),
+            Ty::Tuple(_) => "{tuple}".to_owned(),
             Ty::Ref { mutable: false, .. } => "&{struct}".to_owned(),
             Ty::Ref { mutable: true, .. } => "&mut {struct}".to_owned(),
             Ty::PrimRef { elem, mutable: false } => format!("&{}", elem.name()),
@@ -931,7 +990,7 @@ impl Ty {
 /// `String` the same three, and the builtin `Option<T>` is a one-byte tag beside a
 /// payload. An enum *declared in source* is an `i32` tag beside every variant's
 /// payload, which `AdtLayout::members` already carries — once.
-pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)]) -> u64 {
+pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) -> u64 {
     match ty {
         Ty::Unit | Ty::Never => 0,
         Ty::Bool => 1,
@@ -953,13 +1012,13 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)]) -> u64 {
         // with a table where the length sits.
         Ty::Slice { .. } | Ty::Str | Ty::Dyn { .. } => 16,
         Ty::Vec { .. } | Ty::String => 24,
-        Ty::Array { elem, len } => size_of(elem.ty(), layouts).saturating_mul(len),
+        Ty::Array { elem, len } => size_of(elem.ty(), layouts, tuples).saturating_mul(len),
         // The builtin `Option<T>` is `{ i1, T }`: a one-byte tag at the payload's
         // alignment, which is 2 bytes for an `Option<u8>`.
         Ty::Option { elem } => {
-            let align = align_of(elem.ty(), layouts).max(1);
+            let align = align_of(elem.ty(), layouts, tuples).max(1);
             let at = 1u64.next_multiple_of(align);
-            (at + size_of(elem.ty(), layouts)).next_multiple_of(align)
+            (at + size_of(elem.ty(), layouts, tuples)).next_multiple_of(align)
         }
         Ty::Adt(def) => match layouts.iter().find(|(id, _)| *id == def).map(|(_, layout)| layout) {
             // `members()` carries an enum's tag as its first member, so the layout
@@ -968,9 +1027,26 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)]) -> u64 {
                 let mut offset = 0u64;
                 let mut align = 1u64;
                 for member in layout.members() {
-                    let member_align = align_of(member, layouts).max(1);
+                    let member_align = align_of(member, layouts, tuples).max(1);
                     align = align.max(member_align);
-                    offset = offset.next_multiple_of(member_align) + size_of(member, layouts);
+                    offset = offset.next_multiple_of(member_align) + size_of(member, layouts, tuples);
+                }
+                offset.next_multiple_of(align)
+            }
+            None => 0,
+        },
+        // A tuple is laid out exactly as the anonymous struct rustc lowers it to:
+        // each element at its own alignment, the whole rounded up to the widest.
+        // `(u128, u64)` is 24 bytes at alignment 16, which is the layout that lets
+        // a `u128` field and a `[u8; 16]` in a tuple agree with rustc.
+        Ty::Tuple(index) => match tuples.get(index as usize) {
+            Some(elements) => {
+                let mut offset = 0u64;
+                let mut align = 1u64;
+                for member in elements.iter() {
+                    let member_align = align_of(*member, layouts, tuples).max(1);
+                    align = align.max(member_align);
+                    offset = offset.next_multiple_of(member_align) + size_of(*member, layouts, tuples);
                 }
                 offset.next_multiple_of(align)
             }
@@ -987,7 +1063,7 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)]) -> u64 {
 
 /// How much a value of `ty` has to be aligned: an aggregate is as aligned as its
 /// most aligned member, and a reference, a pointer and a function is a word.
-pub fn align_of(ty: Ty, layouts: &[(DefId, AdtLayout)]) -> u64 {
+pub fn align_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) -> u64 {
     match ty {
         Ty::Unit | Ty::Never => 1,
         Ty::Bool => 1,
@@ -995,10 +1071,19 @@ pub fn align_of(ty: Ty, layouts: &[(DefId, AdtLayout)]) -> u64 {
         Ty::Int(int) => (int.bits() / 8).max(1) as u64,
         Ty::Float(FloatTy::F32) => 4,
         Ty::Float(FloatTy::F64) => 8,
-        Ty::Array { elem, .. } => align_of(elem.ty(), layouts).max(1),
-        Ty::Option { elem } => align_of(elem.ty(), layouts).max(1),
+        Ty::Array { elem, .. } => align_of(elem.ty(), layouts, tuples).max(1),
+        Ty::Option { elem } => align_of(elem.ty(), layouts, tuples).max(1),
         Ty::Adt(def) => match layouts.iter().find(|(id, _)| *id == def).map(|(_, layout)| layout) {
-            Some(layout) => layout.members().iter().map(|member| align_of(*member, layouts).max(1)).max().unwrap_or(1),
+            Some(layout) => {
+                layout.members().iter().map(|member| align_of(*member, layouts, tuples).max(1)).max().unwrap_or(1)
+            }
+            None => 1,
+        },
+        // An aggregate is as aligned as its most aligned member, and a tuple is one.
+        Ty::Tuple(index) => match tuples.get(index as usize) {
+            Some(elements) => {
+                elements.iter().map(|member| align_of(*member, layouts, tuples).max(1)).max().unwrap_or(1)
+            }
             None => 1,
         },
         _ => 8,
@@ -1344,6 +1429,11 @@ pub struct Store {
     pub pointees: Vec<Ty>,
     /// Every `fn(..) -> ..` signature, by [`Ty::FnPtr`]'s index.
     pub fn_ptrs: Vec<FnSig>,
+    /// Every tuple type's element list, by [`Ty::Tuple`]'s index. Interned, so the
+    /// two bodies that write `(u128, u64)` hold one type; like `pointees` it is
+    /// never truncated, because a body's row would otherwise name a tuple another
+    /// body had dropped.
+    pub tuples: Vec<Box<[Ty]>>,
     /// Every vtable this crate's bodies build, by the row a `MakeDyn` names.
     pub vtables: Vec<VTableRow>,
     /// The prelude routines a call lowers to a kernel call, by the def the path
@@ -1464,6 +1554,23 @@ impl Store {
     /// What a [`Ty::Box`] or a [`Ty::Ptr`] points at.
     pub fn pointee_of(&self, index: u32) -> Option<Ty> {
         self.pointees.get(index as usize).copied()
+    }
+
+    /// The index of a tuple type for [`Ty::Tuple`]: the element types in order,
+    /// interned so one list is one type.
+    pub fn intern_tuple(&mut self, elements: &[Ty]) -> u32 {
+        match self.tuples.iter().position(|row| &row[..] == elements) {
+            Some(index) => index as u32,
+            None => {
+                self.tuples.push(elements.to_vec().into_boxed_slice());
+                (self.tuples.len() - 1) as u32
+            }
+        }
+    }
+
+    /// A tuple type's elements, by [`Ty::Tuple`]'s index.
+    pub fn tuple_of(&self, index: u32) -> Option<&[Ty]> {
+        self.tuples.get(index as usize).map(|row| &row[..])
     }
 
     /// The index of a `fn(..) -> ..` signature for [`Ty::FnPtr`].
@@ -1628,6 +1735,32 @@ mod tests {
             code += 1;
         }
         assert_eq!(code, 66, "the intrinsic table has {code} codes; a new one takes the next number at the end");
+    }
+
+    #[test]
+    fn tuple_layout() {
+        // The layout a `u128`-holding tuple has to agree on. rustc's own answers
+        // for these are the numbers asserted: `(u128, u64)` is 16 + 8 rounded up
+        // to alignment 16, `(u8, u128)` pads one byte to sixteen, and a single
+        // `u128` is its own size. A struct storing one of these as a field and a
+        // `[u8; 16]` beside it agree only if this is rustc's layout.
+        let mut store = Store::new();
+        let wide = Ty::Int(IntTy::U128);
+        let narrow = Ty::Int(IntTy::U64);
+        let byte = Ty::Int(IntTy::U8);
+        let pair = Ty::Tuple(store.intern_tuple(&[wide, narrow]));
+        let mixed = Ty::Tuple(store.intern_tuple(&[byte, wide]));
+        let single = Ty::Tuple(store.intern_tuple(&[wide]));
+        let empty = Ty::Tuple(store.intern_tuple(&[]));
+        assert_eq!(size_of(wide, &[], &store.tuples), 16);
+        assert_eq!(align_of(wide, &[], &store.tuples), 16);
+        assert_eq!((size_of(pair, &[], &store.tuples), align_of(pair, &[], &store.tuples)), (32, 16));
+        assert_eq!((size_of(mixed, &[], &store.tuples), align_of(mixed, &[], &store.tuples)), (32, 16));
+        assert_eq!((size_of(single, &[], &store.tuples), align_of(single, &[], &store.tuples)), (16, 16));
+        assert_eq!((size_of(empty, &[], &store.tuples), align_of(empty, &[], &store.tuples)), (0, 1));
+        // One element list is one type: the same pair written twice is one row.
+        assert_eq!(store.intern_tuple(&[wide, narrow]), store.intern_tuple(&[wide, narrow]));
+        assert_eq!(store.tuples.len(), 4);
     }
 
     #[test]

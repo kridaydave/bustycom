@@ -799,14 +799,22 @@ state is: the order is real, and the language surface behind it is small
 The surface on top of that slice is the language's control and arithmetic core,
 and it is checked rather than promised: parameters with their types, return
 types, typed locals plus inference for the literal-inference cases rustc has,
-integer and float arithmetic with the usual operators, comparison, logical
-operators with their short-circuit order, ordinary calls including recursion and
-mutual recursion, `if`/`else` as a statement and as a value, `while`, `loop`,
-`break`, `continue`, early `return`, assignment to `mut` bindings, and
-`println!` of integers and booleans.
+integer and float arithmetic with the usual operators — every integer width,
+`u128` and `i128` included, with their own literals and casts — comparison,
+logical operators with their short-circuit order, ordinary calls including
+recursion and mutual recursion, `if`/`else` as a statement and as a value,
+`while`, `loop`, `break`, `continue`, early `return`, assignment to `mut`
+bindings, and `println!` of integers and booleans.
 
 On that core the data layer is the one almost every crate is written in:
-**structs** in their named-field, tuple and unit forms, with construction, field
+**tuples**, as values and as types — construction, `.0` access, a multi-value
+return read back through its fields, a field, an element, and the four builtin
+traits a tuple of `Copy` types inherits, with the tuple's element list interned
+once in the store so layout, projection and drop glue are the anonymous-struct
+machinery rather than a second path (a tuple *pattern* is a shape of the pattern
+framework below, and is refused until that framework grows a tuple arm);
+**structs** in their
+named-field, tuple and unit forms, with construction, field
 access, field assignment, and use in a signature and a return type; **enums** with
 unit and payload variants and `match` over a known set — literal patterns,
 variant patterns with their bindings, `_`, and exhaustiveness checked against the

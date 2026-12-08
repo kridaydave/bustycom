@@ -242,6 +242,9 @@ fn copied(ty: &TySrc) -> bool {
         TySrc::Ptr { .. } => true,
         TySrc::Fn { .. } => true,
         TySrc::Array { elem, .. } => copied(elem),
+        // A tuple is copied when each of its elements is, which is rustc's
+        // builtin `Copy` for tuples.
+        TySrc::Tuple(elements) => elements.iter().all(copied),
         _ => false,
     }
 }

@@ -1200,6 +1200,20 @@ impl Resolution {
         self.lookup_trait(store, path).map(|found| found.def)
     }
 
+    /// [`Resolution::is_copy`] with the tuple table in reach: a tuple is `Copy`
+    /// exactly when each of its members is, which is rustc's builtin impl. A caller
+    /// that holds the store asks this one; `is_copy` alone cannot see a tuple's
+    /// elements.
+    pub fn is_copy_with(&self, store: &Store, ty: Ty) -> bool {
+        match self.head(ty) {
+            Ty::Tuple(index) => match store.tuple_of(index) {
+                Some(elements) => elements.iter().all(|member| self.is_copy_with(store, *member)),
+                None => false,
+            },
+            _ => self.is_copy(ty),
+        }
+    }
+
     pub fn trait_of(&self, def: DefId) -> Option<&TraitDef> {
         self.traits.iter().find(|trait_def| trait_def.def == def)
     }
@@ -2288,6 +2302,13 @@ impl Resolution {
                 }
                 mapped.ret = self.subst_ty(store, sig.ret, args)?;
                 Some(Ty::FnPtr(store.intern_fn_ptr(mapped)))
+            }
+            // A tuple substitutes element by element and re-interns, so
+            // `fn first<T>(p: (T, u8)) -> T` is one signature per `T`.
+            Ty::Tuple(index) => {
+                let elements = store.tuple_of(index)?.to_vec();
+                let mapped = self.subst_all(store, &elements, args)?;
+                Some(Ty::Tuple(store.intern_tuple(&mapped)))
             }
             other => Some(other),
         }
@@ -4740,7 +4761,7 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
     // is not — and this runs after every impl exists, because the field's own type
     // may be a struct whose `Copy` impl is declared further down the file. A
     // derived `impl Copy` is the same impl and meets the same check.
-    copy_impls_are_plain(&mut res, diags);
+    copy_impls_are_plain(store, &mut res, diags);
 
     // Two obligations an impl carries are answered only by the whole crate — the
     // bounds on the associated types it binds, and its trait's supertraits — so
@@ -4811,7 +4832,7 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
 /// rustc's E0204 names the field that is not; a copy of a value that owns a buffer
 /// would be two owners of one allocation and a double free, so the impl is refused
 /// rather than accepted as a promise nothing keeps.
-fn copy_impls_are_plain(res: &mut Resolution, diags: &mut Diags) {
+fn copy_impls_are_plain(store: &Store, res: &mut Resolution, diags: &mut Diags) {
     // The instantiation an `impl Copy for W<u64>` names: its arguments are what a
     // parameter in the layout stands for, and a bare `impl<T> Copy for W<T>` has
     // none, so its parameters stay parameters.
@@ -4851,7 +4872,7 @@ fn copy_impls_are_plain(res: &mut Resolution, diags: &mut Diags) {
         let mut refused = false;
         for (variant, laid) in layout.variants.iter().enumerate() {
             for (index, field_ty) in laid.fields.iter().enumerate() {
-                let copy = copyable_field(res, def, *field_ty, &args, &header.params);
+                let copy = copyable_field(store, res, def, *field_ty, &args, &header.params);
                 if copy == FieldCopy::Copy {
                     continue;
                 }
@@ -5016,7 +5037,7 @@ enum FieldCopy {
     Unreadable(String),
 }
 
-fn copyable_field(res: &Resolution, def: DefId, ty: Ty, args: &[Ty], params: &[GenericParam]) -> FieldCopy {
+fn copyable_field(store: &Store, res: &Resolution, def: DefId, ty: Ty, args: &[Ty], params: &[GenericParam]) -> FieldCopy {
     match ty {
         Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Float(_) | Ty::Unit | Ty::Never | Ty::Str => FieldCopy::Copy,
         Ty::Assoc(_) | Ty::AssocRef { .. } => FieldCopy::NotCopy,
@@ -5033,7 +5054,7 @@ fn copyable_field(res: &Resolution, def: DefId, ty: Ty, args: &[Ty], params: &[G
         // names an instantiation this pass cannot read, and that is a refusal by
         // name rather than a code.
         Ty::Param(which) => match args.get(which as usize) {
-            Some(arg) => copyable_field(res, def, *arg, &[], params),
+            Some(arg) => copyable_field(store, res, def, *arg, &[], params),
             None => match params.get(which as usize) {
                 Some(param) => match res.builtin_trait_def("Copy") {
                     Some(copy_marker) if param.bounds.contains(&copy_marker) => FieldCopy::Copy,
@@ -5068,6 +5089,14 @@ fn copyable_field(res: &Resolution, def: DefId, ty: Ty, args: &[Ty], params: &[G
         Ty::Dyn { owned: true, .. } => FieldCopy::NotCopy,
         Ty::Dyn { .. } => FieldCopy::Copy,
         Ty::String | Ty::Vec { .. } | Ty::Box(_) | Ty::Closure(_) | Ty::Ptr(_) => FieldCopy::NotCopy,
+        // A tuple is `Copy` when each of its members is, which is rustc's builtin
+        // impl for every tuple whose elements are `Copy`.
+        Ty::Tuple(index) => match store.tuple_of(index) {
+            Some(elements) if elements.iter().all(|member| copyable_field(store, res, def, *member, args, params) == FieldCopy::Copy) => {
+                FieldCopy::Copy
+            }
+            _ => FieldCopy::NotCopy,
+        },
     }
 }
 
@@ -5641,6 +5670,16 @@ fn ty_of(
                 format!("the size for values of type `str` cannot be known at compilation time: {what}"),
             );
             None
+        }
+        // `(A, B)`: a tuple type. Its elements are resolved like any other type,
+        // so a tuple of a generic parameter is one monomorphisation substitutes
+        // through ([`Resolution::subst_ty`]).
+        TySrc::Tuple(elements) => {
+            let mut members = Vec::with_capacity(elements.len());
+            for element in elements {
+                members.push(ty_of(store, res, module, element, scope, what, span, diags)?);
+            }
+            Some(Ty::Tuple(store.intern_tuple(&members)))
         }
         // `Self` inside an `impl` or a `trait` is that block's type, exactly as
         // rustc resolves it.

@@ -901,9 +901,15 @@ pub fn emit(
         }
         Intrinsic::StrParseInt => {
             // The digits, an optional sign, and the two limits the caller passed
-            // at the destination's own width. Everything is accumulated at `u64`
-            // width; the caller narrows the answer to the type it asked for,
-            // which is exact because the limits were that type's.
+            // at the destination's own width. The accumulator is that width too —
+            // `i64` for every type below 128 bits and `i128` for the two that are
+            // not — so the limits and the value are compared as one pair of words
+            // and no narrowing happens at the end. The limits are magnitudes, which
+            // is why every comparison here is unsigned.
+            let w = match dest_ty {
+                Ty::Int(int) if int.bits() == 128 => "i128",
+                _ => "i64",
+            };
             let (text, text_len) = words(item, &args.first().cloned().unwrap_or(Operand::Unit), temps, ir)?;
             let mut bound = |index: usize| -> Result<String, String> {
                 let operand = args.get(index).ok_or("a parse bound that is not there")?;
@@ -921,8 +927,8 @@ pub fn emit(
             ir.push_str(&format!("  store i1 false, ptr %{negative}\n"));
             let cursor = temps.slot("i64");
             ir.push_str(&format!("  store i64 0, ptr %{cursor}\n"));
-            let accumulator = temps.slot("i64");
-            ir.push_str(&format!("  store i64 0, ptr %{accumulator}\n"));
+            let accumulator = temps.slot(w);
+            ir.push_str(&format!("  store {w} 0, ptr %{accumulator}\n"));
             let (fail, sign, head, body, done, join) = (
                 temps.label(),
                 temps.label(),
@@ -983,11 +989,11 @@ pub fn emit(
             ir.push_str(&format!("  br i1 %{notdigit}, label %{fail}, label %{digit}\n"));
             ir.push_str(&format!("{digit}:\n"));
             let widened = temps.next();
-            ir.push_str(&format!("  %{widened} = zext i8 %{byte} to i64\n"));
+            ir.push_str(&format!("  %{widened} = zext i8 %{byte} to {w}\n"));
             let value = temps.next();
-            ir.push_str(&format!("  %{value} = sub i64 %{widened}, 48\n"));
+            ir.push_str(&format!("  %{value} = sub {w} %{widened}, 48\n"));
             let held = temps.next();
-            ir.push_str(&format!("  %{held} = load i64, ptr %{accumulator}\n"));
+            ir.push_str(&format!("  %{held} = load {w}, ptr %{accumulator}\n"));
             // Which pair of limits applies is the sign's answer, known now.
             let was_negative = temps.next();
             ir.push_str(&format!("  %{was_negative} = load i1, ptr %{negative}\n"));
@@ -996,22 +1002,22 @@ pub fn emit(
             // pairs are passed.
             let limit_div = temps.next();
             ir.push_str(&format!(
-                "  %{limit_div} = select i1 %{was_negative}, i64 {negative_div}, i64 {positive_div}\n",
+                "  %{limit_div} = select i1 %{was_negative}, {w} {negative_div}, {w} {positive_div}\n",
                 negative_div = bounds[2],
                 positive_div = bounds[0]
             ));
             let limit_digit = temps.next();
             ir.push_str(&format!(
-                "  %{limit_digit} = select i1 %{was_negative}, i64 {negative_digit}, i64 {positive_digit}\n",
+                "  %{limit_digit} = select i1 %{was_negative}, {w} {negative_digit}, {w} {positive_digit}\n",
                 negative_digit = bounds[3],
                 positive_digit = bounds[1]
             ));
             let over = temps.next();
-            ir.push_str(&format!("  %{over} = icmp ugt i64 %{held}, %{limit_div}\n"));
+            ir.push_str(&format!("  %{over} = icmp ugt {w} %{held}, %{limit_div}\n"));
             let level = temps.next();
-            ir.push_str(&format!("  %{level} = icmp eq i64 %{held}, %{limit_div}\n"));
+            ir.push_str(&format!("  %{level} = icmp eq {w} %{held}, %{limit_div}\n"));
             let top = temps.next();
-            ir.push_str(&format!("  %{top} = icmp ugt i64 %{value}, %{limit_digit}\n"));
+            ir.push_str(&format!("  %{top} = icmp ugt {w} %{value}, %{limit_digit}\n"));
             let tipping = temps.next();
             ir.push_str(&format!("  %{tipping} = and i1 %{level}, %{top}\n"));
             let too_big = temps.next();
@@ -1019,23 +1025,23 @@ pub fn emit(
             ir.push_str(&format!("  br i1 %{too_big}, label %{fail}, label %{grow}\n"));
             ir.push_str(&format!("{grow}:\n"));
             let scaled = temps.next();
-            ir.push_str(&format!("  %{scaled} = mul i64 %{held}, 10\n"));
+            ir.push_str(&format!("  %{scaled} = mul {w} %{held}, 10\n"));
             let summed = temps.next();
-            ir.push_str(&format!("  %{summed} = add i64 %{scaled}, %{value}\n"));
-            ir.push_str(&format!("  store i64 %{summed}, ptr %{accumulator}\n"));
+            ir.push_str(&format!("  %{summed} = add {w} %{scaled}, %{value}\n"));
+            ir.push_str(&format!("  store {w} %{summed}, ptr %{accumulator}\n"));
             let advanced = temps.next();
             ir.push_str(&format!("  %{advanced} = add i64 %{here}, 1\n"));
             ir.push_str(&format!("  store i64 %{advanced}, ptr %{cursor}\n"));
             ir.push_str(&format!("  br label %{head}\n"));
             ir.push_str(&format!("{done}:\n"));
             let held = temps.next();
-            ir.push_str(&format!("  %{held} = load i64, ptr %{accumulator}\n"));
+            ir.push_str(&format!("  %{held} = load {w}, ptr %{accumulator}\n"));
             let was_negative = temps.next();
             ir.push_str(&format!("  %{was_negative} = load i1, ptr %{negative}\n"));
             let negated = temps.next();
-            ir.push_str(&format!("  %{negated} = sub i64 0, %{held}\n"));
+            ir.push_str(&format!("  %{negated} = sub {w} 0, %{held}\n"));
             let answer = temps.next();
-            ir.push_str(&format!("  %{answer} = select i1 %{was_negative}, i64 %{negated}, i64 %{held}\n"));
+            ir.push_str(&format!("  %{answer} = select i1 %{was_negative}, {w} %{negated}, {w} %{held}\n"));
             store_raw(item, dest, dest_ty, &format!("%{answer}"), ir);
             ir.push_str(&format!("  store i1 true, ptr {flag}\n"));
             ir.push_str(&format!("  br label %{join}\n"));
