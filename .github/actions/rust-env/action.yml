@@ -32,9 +32,20 @@ inputs:
 runs:
   using: composite
   steps:
+    # A hosted image starts with no Python; the self-hosted worker on Kriday's box
+    # starts with the distribution's, which `setup-python` has no build of (it
+    # looks for a tarball of '3.12' for Arch and finds none). So install only on a
+    # hosted runner, and require *a* `python3` either way rather than assuming.
     - uses: actions/setup-python@v5
+      if: runner.environment == 'github-hosted'
       with:
         python-version: '3.12'
+
+    - name: Require a python3
+      shell: bash
+      run: |
+        command -v python3 >/dev/null || { echo '::error::no python3 on this runner'; exit 2; }
+        python3 --version
 
     - name: Read the rustc release the tree pins
       id: pin
