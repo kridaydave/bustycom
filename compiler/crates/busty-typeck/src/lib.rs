@@ -6939,47 +6939,6 @@ fn write_text(place: &busty_syntax::PlaceTree) -> String {
     text
 }
 
-/// The `printf` format for one `println!`: every `%` in the source's text is
-/// doubled (a literal percent is not a specifier), each `{}` becomes the
-/// specifier of its argument's own width, and `println!`'s newline is appended.
-fn printf_format(format: &str, args: &[TExpr]) -> Option<String> {
-    let mut out = String::with_capacity(format.len() + args.len() * 3);
-    let mut args = args.iter();
-    let chars: Vec<char> = format.chars().collect();
-    let mut index = 0;
-    while index < chars.len() {
-        match chars[index] {
-            '%' => {
-                out.push_str("%%");
-                index += 1;
-            }
-            '{' => {
-                // `{}` is two characters and one specifier; the closing brace is
-                // consumed here so it is not printed as text.
-                match args.next()?.ty {
-                    Ty::Int(int) => out.push_str(match (int.signed(), int.bits()) {
-                        (true, 64) => "%ld",
-                        (true, _) => "%d",
-                        (false, 64) => "%lu",
-                        (false, _) => "%u",
-                    }),
-                    // A `bool` prints as `true`/`false`: codegen passes one of two
-                    // string constants to this `%s`, so the text is Rust's.
-                    Ty::Bool => out.push_str("%s"),
-                    _ => return None,
-                }
-                index += 2;
-            }
-            other => {
-                out.push(other);
-                index += 1;
-            }
-        }
-    }
-    out.push('\n');
-    Some(out)
-}
-
 /// The elements a type lays out, for a pass holding `Resolution` but not a
 /// `Checker`: an array's length times what its element holds, an ADT's fields
 /// summed, and an instantiation measured through the fields its arguments give it.
