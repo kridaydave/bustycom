@@ -280,7 +280,7 @@ struct LoopTarget {
 /// decides the same question exactly, from the layouts; this is the coarse test
 /// that puts a `Drop` where one might be needed.
 fn owns_something(ty: Ty) -> bool {
-    matches!(ty, Ty::Box(_) | Ty::Adt(_))
+    matches!(ty, Ty::Box(_) | Ty::Adt(_) | Ty::Array { .. })
 }
 
 /// One lexical scope's locals.
@@ -456,6 +456,8 @@ impl Builder<'_> {
         self.terminate(Terminator::Switch { cond: Operand::Copy(flag), then_bb: drop_bb, else_bb: join_bb });
         self.switch_to(drop_bb);
         self.emit(Statement::Drop(place));
+        // The value is gone now: a later drop on the same path must not run again.
+        self.assign(flag, Rvalue::Use(Operand::Bool(false)));
         self.terminate(Terminator::Goto(join_bb));
         self.switch_to(join_bb);
     }
@@ -531,7 +533,10 @@ impl Builder<'_> {
             TExprKind::Local(local) => {
                 // A whole-value use is a move: the checker has already refused a
                 // second use, and the value's new owner is the one that drops it.
-                self.set_flag(Local(*local), false);
+                // A type that owns nothing has no flag and nothing to clear.
+                if owns_something(expr.ty) {
+                    self.set_flag(Local(*local), false);
+                }
                 Ok(Operand::Copy(Local(*local)))
             }
             TExprKind::Unary(op, inner) => {
@@ -595,7 +600,13 @@ impl Builder<'_> {
                 // of holds nothing: its new owner drops it, and freeing it here
                 // as well is a double free (`let q = *b; b = Box::new(..);`).
                 let place_has_no_projections = place.projections.is_empty();
-                match place_has_no_projections {
+                let target_owns = self
+                    .mir
+                    .locals
+                    .get(target.0 as usize)
+                    .copied()
+                    .is_some_and(owns_something);
+                match place_has_no_projections && target_owns {
                     true => {
                         let flag = self.flag_of(target);
                         self.drop_if_held(place.clone(), flag);
@@ -611,7 +622,7 @@ impl Builder<'_> {
                     false => self.emit(Statement::Store { place, value }),
                 }
                 // A store puts a value back into a binding that was moved out of.
-                if place_has_no_projections {
+                if place_has_no_projections && target_owns {
                     self.set_flag(target, true);
                 }
                 Ok(Operand::Unit)

@@ -234,12 +234,14 @@ because they are runtime behaviour this layer deliberately does not implement:
   is refused by name (`BUSTY002`) rather than printed with a format that differs
   from Rust's `Display`. The float programs therefore read their values through
   comparisons.
-- **Panics and unwinding.** There is no panic runtime in this build, so
-  `panic!`, array indexing and `unwrap` do not exist here at all — they are
-  refusals, not runtime divergences. Nothing can unwind, so **drop glue never runs
-  on a panic**: rustc would run it while unwinding and this build has no unwinding
-  path to run it on. There is no case here whose observable behaviour depends on
-  it, because a program that panics is not a program this front end accepts.
+- **Panics and unwinding.** There is no panic runtime in this build: `panic!` and
+  `unwrap` do not exist here at all, and an index past the end is the one failing
+  path that has a runtime — it writes rustc's message on stderr and exits 101 (see
+  the indexing bullet above). Nothing can unwind, so **drop glue never runs on a
+  panic**: rustc would run it while unwinding and this build has no unwinding path
+  to run it on. No case here depends on that, because the only panic this build
+  has is the index check, whose case compares stdout and exit status and not the
+  glue rustc runs on the way out.
 - **Boxes and drop glue.** `Box<T>` is one `malloc`-sized allocation holding the
   value, freed with libc's `free`; `Box::new`, `*b`, `&*b` and `&mut *b` of a
   struct or enum pointee, `*b = v`,

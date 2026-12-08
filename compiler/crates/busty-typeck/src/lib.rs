@@ -3019,7 +3019,13 @@ impl<'a> Checker<'a> {
                 ),
                 None => (self.check_expr(receiver, None)?, None),
             },
-            _ => (self.check_expr(receiver, None)?, None),
+            _ => match self.is_place(receiver) {
+                true => {
+                    let (place, ty) = self.check_place(receiver)?;
+                    (TExpr { ty, span: receiver.span, kind: TExprKind::Read { place } }, None)
+                }
+                false => (self.check_expr(receiver, None)?, None),
+            },
         };
         let mut receiver_ty = self.representative(receiver_expr.ty);
         // The method is looked up on the receiver's own type, with two
@@ -3194,8 +3200,17 @@ impl<'a> Checker<'a> {
             },
             _ => match kind {
                 busty_syntax::ReceiverKind::Value => {
-                    if let Some(local) = receiver_local {
-                        self.move_out(local, span)?;
+                    match receiver_local {
+                        Some(local) => {
+                            self.move_out(local, span)?;
+                        }
+                        // Taking the value out of a field is the partial move the
+                        // field read refuses; this build copies fields, so the
+                        // callee would own a copy the caller still drops.
+                        None => {
+                            refusal(self.diags, span, "a by-value method receiver on a place that is not a local (`w.n.take()`)");
+                            return Err(());
+                        }
                     }
                     (receiver_expr, None)
                 }
@@ -5960,6 +5975,14 @@ impl<'a> Checker<'a> {
                     return Err(());
                 }
                 let (base, elem) = self.check_index_base(base, span)?;
+                // Reading an element that owns something out of an array is a
+                // partial move of the array in rustc; this build copies the
+                // element and would release it twice, so the shape is refused by
+                // name — the same rule as a field read of an owning value.
+                if self.owns_a_droppable(elem.ty()) {
+                    refusal(self.diags, span, "reading an element that owns something out of an array (`a[0]`)");
+                    return Err(());
+                }
                 let index = self.check_expr(index, Some(Ty::Int(IntTy::Usize)))?;
                 (elem.ty(), TExprKind::Index { base, index: Box::new(index) })
             }
@@ -6068,7 +6091,17 @@ impl<'a> Checker<'a> {
                 // would call it E0070 — rustc's code for a *write* to something
                 // that is not a place — so the shape is refused by name instead.
                 if !self.is_place(inner) {
-                    refusal(self.diags, span, "a dereference of a value that is not a place (`*make()`)");
+                    // A place reached through an index is a shape this build's
+                    // place tree cannot carry, which is a different fact from a
+                    // dereference of a value that names no storage.
+                    refusal(
+                        self.diags,
+                        span,
+                        match reaches_index(inner) {
+                            true => "a dereference of a place reached through an index (`*a[0]`)",
+                            false => "a dereference of a value that is not a place (`*make()`)",
+                        },
+                    );
                     return Err(());
                 }
                 let (place, ty) = self.check_place(expr)?;
@@ -7223,6 +7256,16 @@ impl Finalize<'_> {
     }
 }
 
+
+/// Whether a field chain bottoms out in an index (`a[0].b`): a place this build's
+/// tree does not carry.
+fn reaches_index(expr: &ExprTree) -> bool {
+    let mut cursor = expr;
+    while let ExprKind::Field { base, .. } = &cursor.kind {
+        cursor = base;
+    }
+    matches!(cursor.kind, ExprKind::Index { .. })
+}
 
 /// A place as the source wrote it, for a diagnostic.
 /// The def a reference points at, when it points at one.

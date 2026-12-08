@@ -855,7 +855,12 @@ impl LlvmBackend {
                         continue;
                     }
                     Statement::StoreIndex { base, index, value } => {
-                        let (pointer, _) = checked_element(item, base, index, &mut temps, &mut ir)?;
+                        let (pointer, element_ty) = checked_element(item, base, index, &mut temps, &mut ir)?;
+                        // The element the store overwrites is released first, as
+                        // an assignment to a local releases what it held.
+                        if needs_glue(item, element_ty) {
+                            emit_drop(item, element_ty, pointer.clone(), &mut temps, &mut ir)?;
+                        }
                         let (written, ty) = value_of(item, value, &mut temps, &mut ir)?;
                         if item.llvm(ty) != "void" {
                             ir.push_str(&format!("  store {} {written}, ptr {pointer}\n", item.llvm(ty)));
@@ -1410,6 +1415,8 @@ fn drop_method(item: &CodegenItem<'_>, def: DefId) -> Option<DefId> {
 fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
     match ty {
         Ty::Box(_) => true,
+        // An array releases every element that owns something.
+        Ty::Array { elem, len } => len > 0 && needs_glue(item, elem.ty()),
         Ty::Adt(def) => {
             if drop_method(item, def).is_some() {
                 return true;
@@ -1470,6 +1477,17 @@ fn emit_drop(
                 emit_drop(item, pointee, format!("%{loaded}"), temps, ir)?;
             }
             ir.push_str(&format!("  call void @free(ptr %{loaded})\n"));
+        }
+        // An array releases every element it holds, in order.
+        Ty::Array { elem, len } => {
+            for index in 0..len {
+                let address = temps.next();
+                ir.push_str(&format!(
+                    "  %{address} = getelementptr inbounds {}, ptr {pointer}, i64 0, i64 {index}\n",
+                    item.llvm(ty)
+                ));
+                emit_drop(item, elem.ty(), format!("%{address}"), temps, ir)?;
+            }
         }
         // A struct or an enum: its glue is a function of its own, so a type that
         // contains a box of itself is a call and not a loop.
