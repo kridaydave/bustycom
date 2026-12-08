@@ -162,7 +162,7 @@ def ratchet_values(path, text):
 
 
 def produced_here(changes, allowed):
-    """Whether this change set holds the producer (or input) a generated file names.
+    """Whether this change set holds the generator a generated file names.
 
     A marker may name its renderer by a path relative to its own directory
     (`derive.py` beside the experiment), so a path that ends in the named one
@@ -224,7 +224,12 @@ def judged(changes):
             moved = name not in before or before[name][2] != body
             if not moved:
                 continue
-            allowed = [producer, source]
+            # A rendering may move with its *renderer* and never with its data. The
+            # renderer changing means the block must be carried or it no longer
+            # matches what the tree produces; the data changing is the writer's to
+            # render on master, and a branch that renders it instead is the copy two
+            # branches then conflict over — in the worst file of the census.
+            allowed = [producer] if producer else []
             if not produced_here(changes, allowed):
                 problems.append("%s line %d-%d is the rendered `%s` region, written by %s: a branch may carry it "
                                 "only when it changes %s, and this one does not. Edit the artifact it reads, or "
@@ -442,6 +447,7 @@ def simulate(legacy=False, root=ROOT):
         cloned = run(["git", "clone", "-q", "--shared", "--no-hardlinks", root, clone])
         if cloned.returncode != 0:
             return {"ok": False, "error": "cannot clone %s: %s" % (root, cloned.stderr.strip())}
+        branch_gates = {}
         for name, seed in (("a", "alpha"), ("b", "beta")):
             git("checkout", "-q", "-B", "sim-" + name, head, cwd=clone)
             _branch_files(clone, name, seed, legacy)
@@ -449,6 +455,12 @@ def simulate(legacy=False, root=ROOT):
                 done = run(argv, cwd=clone, env=env)
                 if done.returncode != 0:
                     return {"ok": False, "error": "%s: %s" % (" ".join(argv), done.stderr.strip())}
+            # The branch state has to pass the checks CI runs on it, or this
+            # simulation is modelling a flow the repository rejects: a branch that adds
+            # a program and its row and leaves the page alone is the flow, and a
+            # renderer check that demanded the page would make the branch render it —
+            # the copy two branches then conflict over.
+            branch_gates[name] = _branch_gates(clone, head)
 
         orders = []
         for into, source in (("b", "a"), ("a", "b")):
@@ -462,7 +474,9 @@ def simulate(legacy=False, root=ROOT):
                 run(["git", "merge", "--abort"], cwd=clone)
         ok = all(order["clean"] and not order["conflict_markers"] for order in orders)
         coherent = all(order["both_cases"] and order["bijection"] and order["unique_rows"] for order in orders)
-        return {"ok": ok and coherent, "legacy": legacy, "orders": orders}
+        gateable = all(not problems for problems in branch_gates.values())
+        return {"ok": ok and coherent and gateable, "legacy": legacy, "orders": orders,
+                "branches": branch_gates}
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -533,6 +547,24 @@ def _branch_files(clone, name, seed, legacy):
             text = text.replace(old, new, 1)
         with open(test, "w", encoding="utf-8") as f:
             f.write(text)
+
+
+def _branch_gates(clone, head):
+    """The checks CI runs on one branch, run against the simulated branch itself."""
+    problems = []
+    for argv in (["scripts/compiler_corpus.py", "--check", "--json"],
+                 ["scripts/check_derived.py", "--check", "--base", head]):
+        done = run(["python3"] + argv, cwd=clone)
+        try:
+            document = json.loads(done.stdout or "{}")
+        except ValueError:
+            problems.append("%s printed no JSON: %s" % (" ".join(argv), (done.stderr or done.stdout)[:300]))
+            continue
+        for problem in document.get("problems") or []:
+            problems.append("%s: %s" % (argv[0], problem))
+        if not document.get("ok"):
+            problems.append("%s: not ok" % " ".join(argv))
+    return problems
 
 
 def _markers(clone):
@@ -689,6 +721,9 @@ def main(argv=None):
                     problems.append("%s duplicated a row or a table entry" % where)
                 if not order["bijection"]:
                     problems.append("%s left the corpus page and src/bin disagreeing" % where)
+            for name, branch_problems in (result.get("branches") or {}).items():
+                for problem in branch_problems:
+                    problems.append("simulated branch %s does not pass its own gate: %s" % (name, problem))
             return report(result["ok"] and not problems, problems, args.text, {"simulation": result})
         if args.raise_floors:
             counts, changed = raise_corpus_floors()

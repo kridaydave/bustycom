@@ -114,8 +114,17 @@ def block_of(page):
     return start + len(BEGIN), end
 
 
-def check(page_text=None, table=None):
-    """Every property the page's table claims, against the table and the directory."""
+def check(page_text=None, table=None, tight=True):
+    """Every property the page's table claims, against the table and the directory.
+
+    `tight` is the writer's mode: the page's region has to be *this* table rendered,
+    because the writer is about to make it so. A branch's table is ahead of the
+    rendered page by up to an hour — a branch that adds a program adds its row and
+    leaves the page alone, which is the whole point — so on a branch the region is
+    compared and reported as `stale`, not failed. The rows themselves are held to
+    `src/bin` in both modes: an unrowed program or a row for no program is never
+    staleness.
+    """
     problems = []
     table = rows() if table is None else table
     names = [name for name, _ in table]
@@ -143,11 +152,23 @@ def check(page_text=None, table=None):
     start, end = block_of(page_text)
     published = page_text[start:end].strip()
     rendered = render(table).strip()
-    if published != rendered:
+    if published != rendered and tight:
         problems.append("%s's `corpus:programs` region is not what %s renders: the writer re-renders it on master, "
                         "and a branch that edits it by hand is editing a rendering"
                         % (label(PAGE, "compiler/corpus/README.md"), label(TABLE, "compiler/corpus/programs.tsv")))
     return problems
+
+
+def stale(page_text, table):
+    """Where the page's region is behind its table: the writer's job, not a branch's."""
+    start, end = block_of(page_text)
+    published = page_text[start:end].strip()
+    rendered = render(table).strip()
+    if published == rendered:
+        return []
+    return ["%s's `corpus:programs` region is the table as it stood at the last writer run, and "
+            "compiler/corpus/programs.tsv now states %d row(s): .github/workflows/derived-write.yml re-renders the "
+            "page on master, and a branch leaves it alone" % (label(PAGE, "compiler/corpus/README.md"), len(table))]
 
 
 def mutations(page_text, table):
@@ -200,7 +221,7 @@ def main(argv=None):
             if rendered is None:
                 raise NoSubject("%s has no `corpus:programs` region to write into"
                                 % label(PAGE, "compiler/corpus/README.md"))
-            problems = check(rendered, table)
+            problems = check(rendered, table, tight=True)
             if problems:
                 return report(False, problems, args.text)
             if rendered != page:
@@ -210,7 +231,7 @@ def main(argv=None):
                 os.replace(tmp, PAGE)
                 return report(True, [], args.text, {"written": label(PAGE, "compiler/corpus/README.md")})
             return report(True, [], args.text, {"written": None})
-        problems = check(page, table)
+        problems = check(page, table, tight=args.mutate)
         if problems:
             return report(False, problems, args.text)
         if args.mutate:
@@ -218,7 +239,7 @@ def main(argv=None):
             escaped = []
             for old, new, mutated in mutations(page, table):
                 tried += 1
-                if not check(mutated, table):
+                if not check(mutated, table, tight=True):
                     escaped.append("%s -> %s" % (old, new))
             if escaped:
                 return report(False, ["a mutation of the block passed the check: %s" % ", ".join(escaped[:10])],
@@ -226,7 +247,8 @@ def main(argv=None):
             if tried == 0:
                 return report(False, ["the block publishes no number, so the check proves nothing"], args.text)
             return report(True, [], args.text, {"mutations": (tried, tried)})
-        return report(True, [], args.text, {"rows": len(table), "programs": len(programs())})
+        return report(True, [], args.text, {"rows": len(table), "programs": len(programs()),
+                                           "stale": stale(page, table)})
     except NoSubject as e:
         return report(False, [str(e)], args.text, {"exit": 4})
 

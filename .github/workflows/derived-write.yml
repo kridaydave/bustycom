@@ -49,20 +49,20 @@ jobs:
           sudo apt-get install -y -qq clang
           clang --version | head -1
       - name: Register this repository's merge drivers
-        # The writer may have to take in a merge of a generated file; the driver is
-        # what makes that a clean take-latest rather than a conflict, and it is the
-        # same registration a person gets from scripts/install_merge_drivers.sh.
+        # The same registration a person gets from scripts/install_merge_drivers.sh, so
+        # that anything this job's checkout has to merge resolves a generated artifact
+        # by taking the newer side instead of leaving markers.
         run: sh scripts/install_merge_drivers.sh
       - name: Build the compiler under test
         run: (cd compiler && cargo build -p busty-driver --bin bustc)
       - name: Render the corpus page's table from its rows
         # The page holds prose and merges as text; the rows live in programs.tsv,
         # where two branches that each add a program append their own row.
-        run: ./scripts/compiler_corpus.py --write --as-writer --text
+        run: ./scripts/compiler_corpus.py --write --as-writer --json > corpus.json
       - name: Raise the corpus floors to what the corpus holds
         # Counting files needs no compiler, so this half of the ratchet is raised from
         # the directory rather than from a measurement.
-        run: ./scripts/check_derived.py --raise-floors --text
+        run: ./scripts/check_derived.py --raise-floors --json > floors.json
       - name: Measure master, write the scoreboard, its block and the rungs
         # `--as-writer` is the only thing that may pass `--write`. It raises both rungs
         # to what it measured and is then held to leaving no slack, so a red exit here
@@ -81,22 +81,41 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: derived-write-${{ github.run_id }}
-          path: write.json
+          path: |
+            write.json
+            corpus.json
+            floors.json
           if-no-files-found: error
           retention-days: 90
       - name: Commit and fast-forward master, or say nothing moved
         run: |
           set -euo pipefail
-          # "Nothing moved" is a property of the measurement, not of the file: every
-          # run restamps `host`, `measured_at` and `run_s`, so `git diff` is never
-          # quiet and committing on it would push twenty-four empty-ish commits a day.
-          # `changed` is the artifact compared with the committed one ignoring those
-          # three fields; the reverted files are the ones the two write steps touch.
-          changed="$(python3 -c "import json;print(str(json.load(open('write.json')).get('changed', True)).lower())")"
-          touched='conformance/scoreboard.json conformance/floor.json README.md compiler/corpus/floor.tsv compiler/corpus/README.md'
-          if [ "$changed" = false ]; then
-            git checkout -- $touched
-          fi
+          # "Nothing moved" is a property of each measurement, not of a file: every run
+          # restamps `host`, `measured_at` and `run_s`, so `git diff` is never quiet and
+          # committing on it would push twenty-four commits a day. Each writer step says
+          # whether it changed anything, and the paths it owns are reverted when it did
+          # not — per group, because a change to the corpus moves the corpus page and
+          # its floor without moving the conformance scoreboard at all.
+          python3 - <<'PY'
+          import json, os, subprocess
+
+          def said(name, key, default=None):
+              try:
+                  return json.load(open(name)).get(key, default)
+              except (OSError, ValueError):
+                  return default
+
+          groups = [
+              (["conformance/scoreboard.json", "conformance/floor.json", "README.md"],
+               said("write.json", "changed", True)),
+              (["compiler/corpus/README.md"], said("corpus.json", "written") is not None),
+              (["compiler/corpus/floor.tsv"], said("floors.json", "raised", True)),
+          ]
+          for paths, moved in groups:
+              if not moved:
+                  subprocess.run(["git", "checkout", "--"] + paths, check=True)
+                  print("reverted %s: nothing moved" % ", ".join(paths))
+          PY
           if git diff --quiet && git diff --cached --quiet; then
             echo 'nothing moved: master is what this run measured' >> "$GITHUB_STEP_SUMMARY"
             exit 0
@@ -106,6 +125,10 @@ jobs:
           git add conformance/scoreboard.json conformance/floor.json README.md compiler/corpus/floor.tsv \
                   compiler/corpus/README.md
           git commit -m 'chore(derived): re-measure the conformance corpus and raise the floors'
+          # A push made with the default GITHUB_TOKEN does not trigger workflows, so this
+          # commit is not itself CI-verified: the `--write` above is its gate (tight
+          # floors, host failures refused, the block re-rendered and checked), and the
+          # next ordinary push to master runs `busty.yml` on a tree that includes it.
           # A push that reports success can still not reach the remote, and a writer
           # that thinks it wrote is worse than one that failed.
           git push origin master

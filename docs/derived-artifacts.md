@@ -36,6 +36,12 @@ can recompute were in the diff, where a merge cannot recompute them.**
 > A generated file may change in a branch only when the thing that generates it
 > changes in the same branch.
 
+A *rendering* is stricter than that: it may move with its **renderer** and never with
+its data. A block carried alongside the script that produces it is a block that would
+otherwise no longer match the tree; a block carried alongside the table it is rendered
+from is the copy that two branches then conflict over, and the writer renders that on
+master within the hour.
+
 `scripts/check_derived.py --check` enforces it, from the files themselves: a
 rendered region's marker names its renderer (`<!-- name:key (rendered from A by B)
 -->`), and a whole-file artifact is listed with its producer. There is no exemption
@@ -74,7 +80,11 @@ rows, and it would equally have kept *both* versions of a sentence two branches 
 edited, silently, with nothing to catch it. So the rows live in
 `compiler/corpus/programs.tsv`, one row per program, and the page's table is rendered
 from that file by `scripts/compiler_corpus.py` (the writer's, hourly). A branch adds
-its row to the tsv — union, both survive — and leaves the prose alone.
+its row to the tsv — union, both survive — and leaves the prose alone. For up to an
+hour the page's table is one row behind its file, and `compiler_corpus.py --check`
+says so in `stale` rather than failing: a branch that was made to re-render the page
+is a branch rendering the worst file of the census, which is what this arrangement
+removes.
 
 **The one-line-per-item records merge by union.** `compiler/corpus/refusals.tsv`, the
 program table and the corpus manifest are marked `merge=union` in

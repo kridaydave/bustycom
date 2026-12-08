@@ -1224,24 +1224,28 @@ def render(artifact):
     return "\n".join(lines)
 
 
-# What an artifact records about the run rather than about the corpus: two runs on
-# two quiet hosts that measured the same thing differ in exactly these.
-VOLATILE = ("host", "measured_at", "run_s")
+# What an artifact records *about the corpus and the compiler*, as opposed to about
+# the run: two runs on two quiet hosts that measured the same thing agree on exactly
+# these and differ on the rest (`host`, `measured_at`, `run_s`, `notes`, the `gate`
+# block and this module's own `changed` key, which the writer adds and the committed
+# file may not have).
+MEASUREMENT = ("subject", "compilers", "totals", "categories", "cases")
 
 
 def same_measurement(left, right):
-    """Two artifacts that differ only in when and where they were measured.
+    """Two artifacts that measured the same thing.
 
     The writer runs hourly and measures the same corpus, so without this it would
     restamp the file every hour and commit a change nobody asked for, twenty-four
-    times a day, each one a push to master that runs every workflow. `changed` in the
-    writer's output is this comparison, and the workflow reverts the files when it is
-    false.
+    times a day. `changed` in the writer's output is this comparison, and the job
+    reverts the files when it is false. The fields are named rather than the volatile
+    ones excluded: an allowlist cannot accidentally swallow a field somebody adds to
+    the artifact later, which is how the first version of this never returned true.
     """
     if not isinstance(left, dict) or not isinstance(right, dict):
         return False
-    strip = lambda document: {key: value for key, value in document.items() if key not in VOLATILE}
-    return strip(left) == strip(right)
+    pick = lambda document: {key: document.get(key) for key in MEASUREMENT}
+    return pick(left) == pick(right)
 
 
 def raise_floor(floor, totals):

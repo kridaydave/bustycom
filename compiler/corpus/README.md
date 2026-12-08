@@ -1321,10 +1321,11 @@ in `refusals.tsv` that a real rustc build re-checks.
 
 ## Adding a case
 
-Add a `pNN_name.rs` with a `fn main`, its `[[bin]]` entry in `Cargo.toml`, its
-row in the table above, and — if it prints — nothing else: the test finds it by
-name. No count moves: `compiler/corpus/floor.tsv` states minima, and the
-scheduled writer raises them to what master measures. A crate with modules adds a
+Add a `pNN_name.rs` with a `fn main`, its `[[bin]]` entry in `Cargo.toml`, its row in
+`programs.tsv`, and — if it prints — nothing else: the test finds it by name. No count
+moves (`compiler/corpus/floor.tsv` states minima and the writer raises them) and the
+table above is not yours to edit: the writer re-renders it from `programs.tsv` on
+master, and for up to an hour it is one row behind its file. A crate with modules adds a
 directory `pNN_name/` whose root is `main.rs` (the `[[bin]]` path points at it) and
 whose other `.rs` files are the modules it declares; a module file beside
 `src/bin/pNN_name/main.rs` is `src/bin/pNN_name/<module>.rs`, and one declared by
