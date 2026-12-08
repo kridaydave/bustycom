@@ -209,7 +209,7 @@ fn every_refusal_carries_its_code_and_names_what_it_met() {
         .collect();
     // Exact, for the same reason as the program count: a row that disappears is a
     // construct the table no longer says it refuses.
-    assert_eq!(entries.len(), 122, "the refusal table has {} entries", entries.len());
+    assert_eq!(entries.len(), 123, "the refusal table has {} entries", entries.len());
 
     let out = scratch("refusals");
     let mut failures: Vec<String> = Vec::new();

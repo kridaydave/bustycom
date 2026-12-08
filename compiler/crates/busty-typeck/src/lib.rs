@@ -5894,17 +5894,18 @@ fn finalize_body(
         reachable: true,
         lints,
         reported: Vec::new(),
-        refused_instances: Vec::new(),
         pending_instances: Vec::new(),
         reported_size: false,
         span: Span::DUMMY,
     };
     for local in &mut body.locals {
         local.ty = ctx.resolve(local.ty);
-        if let Some(def) = ctx.pending_instances.first().copied() {
-            // The binding is where the type is written or settled, so it is the
-            // line the refusal names.
-            let elements = laid_out_shape(ctx.res, Ty::Adt(def));
+        if ctx.pending_instances.first().is_some() {
+            // The binding is where the type is written or settled, so it is the line
+            // the refusal names, and the count is the count of the type at that line
+            // — the whole value, however many instances it nests.
+            let ty = local.ty;
+            let elements = laid_out_shape(ctx.res, ty);
             ctx.pending_instances.clear();
             ctx.report_instance(local.span, elements);
         }
@@ -5927,12 +5928,9 @@ struct Finalize<'a> {
     /// The generic variables already reported, so one unresolved call is one
     /// E0282 rather than one per place its type was read.
     reported: Vec<u32>,
-    /// The instances already refused for their size, so one constructed value is
-    /// one BUSTY002 rather than one per place its type is read.
-    refused_instances: Vec<DefId>,
-    /// Instances found oversized while a binding's type was settled, which have no
-    /// span of their own: they are reported at the first expression that carries
-    /// one, so the refusal names a line.
+    /// Instances found oversized while a type was settled, which have no span of
+    /// their own: the binding pass reports them at the binding's line, and the walk
+    /// reports a value no binding carries at the expression that built it.
     pending_instances: Vec<DefId>,
     /// Whether this body has already been refused for an instance's size.
     reported_size: bool,
