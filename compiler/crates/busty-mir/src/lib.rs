@@ -282,8 +282,10 @@ pub struct Local(pub u32);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum UnwindAction {
-    /// A call that cannot unwind in this build: libc's `printf` does not, and a
-    /// call to another item of this crate has no unwinding path.
+    /// A call with no cleanup of its own: libc's `printf` does not unwind, and a
+    /// call to another item of this crate needs none. That a panic anywhere unwinds
+    /// is not this field's business — the records a frame pushes are what a panic
+    /// walks, and the panic itself is a terminator's own block.
     #[default]
     Unreachable,
 }
