@@ -51,15 +51,97 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+
+      - name: Give this job scratch and a build tree of its own
+        id: scratch
+        # `/tmp` on the worker is a 3.8 GB tmpfs shared with every other job on the
+        # box: the conformance lane stages a crate per corpus case plus a cargo
+        # target under `tempfile.TemporaryDirectory`, which reads `TMPDIR`, and run
+        # 48109943711 died there with `OSError: [Errno 122] Disk quota exceeded`
+        # while staging, with the compiler lane green. And `compiler/target` inside
+        # the checkout is one directory for whoever lands on the workspace — two
+        # pods writing it produced `could not parse/generate dep info at ...
+        # /compiler/target/debug/deps/proc_macro2-*.d: No such file or directory`
+        # (run 48110270390), cargo reading a dep-info another process had removed.
+        #
+        # So both live under the runner's own work directory, beside the checkout,
+        # in a path that names the run. Not `~/.capy/work` itself: that is shared
+        # crew scratch, and a tree put there lost its workspace crates between the
+        # two jobs twice tonight (run 48120434068: 411M at 17:49:52, 36M at
+        # 18:03:28, only the registry deps surviving).
+        #
+        # The compiler workspace reaches the run's tree through `compiler/target`,
+        # a symlink to it — which is also why `CARGO_TARGET_DIR` is *not* exported:
+        # it would redirect every cargo in the job, and `harness/tests/
+        # test_roundtrip.py` builds `experiments/flat-store` and runs the binary at
+        # `experiments/flat-store/target/release/`, so all five of its tests errored
+        # (run 48126435739). The symlink scopes exactly the one workspace this is
+        # about, and the slice and the corpus name `compiler/target/debug/bustc`
+        # literally.
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          base="$(dirname "$GITHUB_WORKSPACE")/gha-work"
+          mkdir -p "$base" "$RUNNER_TEMP"
+          # A cancelled run never reaches its cleanup step. Three hours is six
+          # times the longest job timeout, so anything this old is dead; the globs
+          # keep the sweep to paths this workflow made, and it lists before
+          # removing so the log says what it took.
+          find "$base" -mindepth 1 -maxdepth 1 \
+            \( -name 'busty-target-*' -o -name 'busty-build-*.tar' \) -mmin +180 -print -exec rm -rf {} +
+          find "$RUNNER_TEMP" -mindepth 1 -maxdepth 1 -name 'busty-tmp-*' -mmin +180 -print -exec rm -rf {} +
+          run="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          scratch="$RUNNER_TEMP/busty-tmp-$run-$GITHUB_JOB"
+          target="$base/busty-target-$run"
+          mkdir -p "$scratch" "$target"
+          {
+            echo "TMPDIR=$scratch"
+            echo "TMP=$scratch"
+            echo "TEMP=$scratch"
+            echo "BUSTY_TMP_ROOT=$scratch"
+            echo "BUSTY_TARGET_ROOT=$target"
+            echo "BUSTY_BUILD_TAR=$base/busty-build-$run.tar"
+          } >> "$GITHUB_ENV"
+          if [ -e compiler/target ] && [ ! -L compiler/target ]; then rm -rf compiler/target; fi
+          ln -sfn "$target" compiler/target
+          echo "scratch: $scratch"
+          echo "target:  $target"
+          echo "handoff: $base/busty-build-$run.tar"
+          df -h "$scratch"
+
       - uses: ./.github/actions/rust-env
         with:
           shared-key: compiler
           workspaces: compiler -> target
           ir-assembler: true
+          # A cached `compiler/target` is the shared build directory this job just
+          # moved out of the checkout, and on a self-hosted worker it does not hit
+          # anyway (`No cache found`, run 48110270390 attempt 4). The registry
+          # still caches; the tree does not.
+          cache-targets: ${{ runner.environment == 'self-hosted' && 'false' || 'true' }}
       - name: Compile the driver and the tests once
         run: (cd compiler && cargo build -p busty-driver --bin bustc && cargo test --no-run)
 
+      - name: Package this run's build for the gate
+        # A tar, not the directory: a tree left for the next job to pick up lost
+        # its workspace crates but kept its registry deps between the two jobs
+        # twice tonight (run 48120434068, 411M → 36M), while a file this job wrote
+        # and the gate unpacks is one this run made and nothing else touches.
+        # `-C` plus a bare basename keeps the archive free of absolute paths.
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          tar -cf "$BUSTY_BUILD_TAR" -C "$(dirname "$BUSTY_TARGET_ROOT")" "$(basename "$BUSTY_TARGET_ROOT")"
+          echo "handoff: $(du -h "$BUSTY_BUILD_TAR" | cut -f1), $(tar -tf "$BUSTY_BUILD_TAR" | wc -l) entries"
+          tar -tf "$BUSTY_BUILD_TAR" | grep -qx "$(basename "$BUSTY_TARGET_ROOT")/debug/bustc" \
+            || { echo '::error::the handoff carries no bustc'; exit 2; }
+
       - name: Keep the build for the gate that runs it
+        # Not on a self-hosted worker: there the gate unpacks this run's tar from
+        # the box's own disk, so a cache round-trip would move the same bytes over
+        # the network to reach one machine. On a hosted runner the two jobs are
+        # different machines and this is the handoff.
+        if: runner.environment != 'self-hosted'
         uses: actions/cache/save@v4
         with:
           path: compiler/target
@@ -67,6 +149,34 @@ jobs:
           # gate can only ever run the binaries this run built. A snapshot from
           # another commit is not addressable from here.
           key: compiler-target-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Remove this job's scratch
+        # Two workers share one 237 GB disk, so a job that walks away from its
+        # object files and staged crates fills it. `always()` because a red job
+        # cleans up too, and the `du`/`df` lines are the readings a reviewer asks
+        # for: how much this job staged, and what the disk looked like after. The
+        # build tree goes too — the tar above is what the gate reads, so nothing
+        # here has to survive this job.
+        if: always() && steps.scratch.outcome == 'success'
+        shell: bash
+        run: |
+          for root in "$BUSTY_TMP_ROOT" "$BUSTY_TARGET_ROOT"; do
+            echo "== $root"
+            df -h "$root"
+            du -sh "$root" || true
+            find "$root" -mindepth 1 -maxdepth 1 -printf '   %f\n' | head -20
+            case "$root" in
+              */busty-tmp-*|*/busty-target-*) rm -rf -- "$root" ;;
+              *) echo "::error::refusing to remove '$root': not a scratch root this job made"; exit 2 ;;
+            esac
+          done
+          if [ -f "$BUSTY_BUILD_TAR" ]; then
+            echo "handoff kept for the gate: $(du -h "$BUSTY_BUILD_TAR" | cut -f1)"
+          elif [ "${{ job.status }}" = "success" ]; then
+            echo "::error::this job succeeded and left no handoff at $BUSTY_BUILD_TAR"
+            exit 2
+          fi
+          df -h "$(dirname "$BUSTY_TMP_ROOT")"
 
   selftest:
     # The merge bar, in one job and three lanes: the harness's own tests and the
@@ -77,29 +187,145 @@ jobs:
     runs-on: ${{ github.event_name == 'pull_request' && fromJSON('["self-hosted","poopmachine"]') || 'ubuntu-24.04' }}
     needs: build
     timeout-minutes: 30
+    env:
+      # `harness/tests/test_denominator.py` holds two tests that measure a live
+      # process tree against absolute thresholds: they allocate 120-200 MiB and
+      # assert an absolute tree PSS, which on a shared four-core box is a coin
+      # flip — #107 went red on the sampler test with a diff that touches no
+      # measurement code, because the box was building another tree that minute.
+      # They run on every landing (master push, schedule, dispatch) and are
+      # skipped on a pull request, so the merge bar keeps only verdicts that do
+      # not depend on the load. The page gates that re-derive the published
+      # numbers from the artifact run in both cases.
+      BUSTY_SAMPLER_TESTS: ${{ github.event_name != 'pull_request' && '1' || '' }}
     steps:
+      # Full history: the derived-file gate judges this branch against its merge
+      # base, and a depth-1 checkout of a pull request's merge ref carries neither
+      # the base commit nor the branch's own log.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Give this job scratch and a build tree of its own
+        id: scratch
+        # The same roots `build` computed, and they matter here for a different
+        # reason: the lanes need scratch on the 237 GB disk rather than in `/tmp`
+        # (a 3.8 GB tmpfs shared with every other job here — the conformance lane
+        # staged into it and died with `Errno 122`, run 48109943711), and the build
+        # arrives as a tar this run wrote, which the next step unpacks into a tree
+        # that is this job's alone.
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          base="$(dirname "$GITHUB_WORKSPACE")/gha-work"
+          mkdir -p "$base" "$RUNNER_TEMP"
+          find "$base" -mindepth 1 -maxdepth 1 \
+            \( -name 'busty-target-*' -o -name 'busty-build-*.tar' \) -mmin +180 -print -exec rm -rf {} +
+          find "$RUNNER_TEMP" -mindepth 1 -maxdepth 1 -name 'busty-tmp-*' -mmin +180 -print -exec rm -rf {} +
+          run="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          scratch="$RUNNER_TEMP/busty-tmp-$run-$GITHUB_JOB"
+          target="$base/busty-target-$run"
+          mkdir -p "$scratch" "$target"
+          {
+            echo "TMPDIR=$scratch"
+            echo "TMP=$scratch"
+            echo "TEMP=$scratch"
+            echo "BUSTY_TMP_ROOT=$scratch"
+            echo "BUSTY_TARGET_ROOT=$target"
+            echo "BUSTY_BUILD_TAR=$base/busty-build-$run.tar"
+          } >> "$GITHUB_ENV"
+          if [ -e compiler/target ] && [ ! -L compiler/target ]; then rm -rf compiler/target; fi
+          ln -sfn "$target" compiler/target
+          echo "scratch: $scratch"
+          echo "target:  $target"
+          echo "handoff: $base/busty-build-$run.tar"
+          df -h "$scratch"
       - uses: ./.github/actions/rust-env
         with:
           shared-key: compiler
           workspaces: compiler -> target
           ir-assembler: true
+          cache-targets: ${{ runner.environment == 'self-hosted' && 'false' || 'true' }}
 
       - name: Take this run's build
+        # A hosted runner gets it through the cache; a self-hosted worker unpacks
+        # the tar `build` wrote into this run's own target root. Unpacking rather
+        # than reusing a directory left behind is deliberate: the tar is one file
+        # this run named, and the directory `build` left in shared scratch lost its
+        # workspace crates twice tonight (411M → 36M between the two jobs while the
+        # registry deps survived), so nothing survives the gap but a file.
+        if: runner.environment != 'self-hosted'
         uses: actions/cache/restore@v4
         with:
           path: compiler/target
           key: compiler-target-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Unpack this run's build
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          du -h "$BUSTY_BUILD_TAR"
+          rm -rf "$BUSTY_TARGET_ROOT"
+          tar -xf "$BUSTY_BUILD_TAR" -C "$(dirname "$BUSTY_TARGET_ROOT")"
+          echo "unpacked $(tar -tf "$BUSTY_BUILD_TAR" | wc -l) entries into $BUSTY_TARGET_ROOT"
+          du -sh "$BUSTY_TARGET_ROOT"
 
       - name: Make the build newer than the checkout
         # cargo compares mtimes and a fresh checkout writes every source now, so
         # a restored artifact looks older than the tree and cargo rebuilds all of
         # it — paying a download *and* a build. The `bustc` check is the same
         # rule one level up: a restore that carried no binary must fail here, not
-        # be rebuilt quietly.
+        # be rebuilt quietly. `-L` because on a self-hosted worker `compiler/target`
+        # is a symlink to this run's tree.
         run: |
           test -x compiler/target/debug/bustc || { echo '::error::the restored build carries no bustc'; exit 2; }
-          find compiler/target -exec touch {} +
+          find -L compiler/target -exec touch {} +
+
+      - name: Gate the published conformance pair against itself
+        # `--gate` on the branch no longer compares the live run to the committed
+        # scoreboard — that comparison is the writer's, and asking a branch for it is
+        # what put `--write` in every branch's diff. What it still holds is the pair
+        # the README publishes: the block must be what the committed artifact renders,
+        # and that artifact's totals must be its own rows. `--mutate` re-derives every
+        # number in the block and edits each one in turn, so a page that has stopped
+        # following its artifact fails here rather than being nobody's check.
+        run: |
+          python3 scripts/conformance.py --mutate --text
+          python3 scripts/compiler_corpus.py --check --json > corpus-check.json
+          python3 scripts/compiler_corpus.py --mutate --text
+
+      - name: Gate the generated files against the branch that wrote them
+        # The conflict class this repository kept paying for: a branch that adds a
+        # corpus case also wrote the floor's rungs, the scoreboard's rows, the block
+        # that renders it and the corpus test's count, so any two such branches
+        # conflicted in the same six files. `check_derived.py` is the rule that a
+        # generated file moves only with the thing that generates it, plus the
+        # simulation of two branches each adding a case, merged in both orders — and
+        # the same simulation in the pre-change layout, where it must conflict, so a
+        # passing simulation cannot be vacuous. Then the marker rule: a tracked file
+        # may not hold a merge marker (master carried one at
+        # compiler/corpus/README.md:75).
+        #
+        # The merge drivers are registered first, because the simulation asks git the
+        # same question a person does after running scripts/install_merge_drivers.sh.
+        run: |
+          set -o pipefail
+          sh scripts/install_merge_drivers.sh
+          base='${{ github.event.pull_request.base.sha }}'
+          [ -n "$base" ] || base="$(git rev-parse HEAD~1 2>/dev/null || git rev-parse HEAD)"
+          # The writer's own commit is the one change to these files that is not a
+          # branch. It is named by who pushed it, not by what the commit is called: a
+          # branch writes its own commit titles, so a title-matching exemption is a
+          # branch exempting itself.
+          writer=''
+          if [ '${{ github.actor }}' = 'github-actions[bot]' ] && [ '${{ github.event_name }}' = 'push' ]; then
+            writer='--writer'
+          fi
+          python3 scripts/check_derived.py --check --base "$base" --text $writer
+          python3 scripts/check_derived.py --mutate --text
+          python3 scripts/check_derived.py --simulate --text
+          python3 scripts/check_derived.py --simulate --legacy 2>&1 | tee /tmp/legacy.txt || true
+          grep -q 'conflicted in' /tmp/legacy.txt
 
       - name: The gate, three lanes at once
         # Each lane writes its own log, so a failure is readable and the other two
@@ -189,6 +415,167 @@ jobs:
           # 710a1d13 this step went green with "No files were found".
           if-no-files-found: error
           retention-days: 90
+
+      - name: Remove this job's scratch
+        # Two workers share one 237 GB disk, so a job that walks away from its
+        # object files and staged crates fills it. `always()` because a red job
+        # cleans up too — the conformance lane is the one that ran out of room —
+        # and the `du`/`df` lines are the readings a reviewer asks for: how much
+        # this job staged, and what the disk looked like after. This job is the last
+        # consumer of the run's build, so the tar goes with it.
+        if: always() && steps.scratch.outcome == 'success'
+        shell: bash
+        run: |
+          for root in "$BUSTY_TMP_ROOT" "$BUSTY_TARGET_ROOT"; do
+            echo "== $root"
+            df -h "$root"
+            du -sh "$root" || true
+            find "$root" -mindepth 1 -maxdepth 1 -printf '   %f\n' | head -20
+            case "$root" in
+              */busty-tmp-*|*/busty-target-*) rm -rf -- "$root" ;;
+              *) echo "::error::refusing to remove '$root': not a scratch root this job made"; exit 2 ;;
+            esac
+          done
+          if [ -f "$BUSTY_BUILD_TAR" ]; then
+            ls -l "$BUSTY_BUILD_TAR"
+            rm -f -- "$BUSTY_BUILD_TAR"
+          fi
+          df -h "$(dirname "$BUSTY_TMP_ROOT")"
+  derive:
+    # The one writer, and it is the push job — and it must read the build the way
+    # `selftest` does: on a master push both run hosted, so the handoff is the cache
+    # keyed by this run, not the self-hosted tar (which `selftest` leaves alone on a
+    # hosted runner because it never made one).
+    # The one writer, and it is the push job: `conformance/scoreboard.json`, the
+    # block rendered from it, both floors and the corpus page's table are written
+    # here and nowhere else. They used to be written by whichever branch had just
+    # changed a case, which is why a landing made every other open branch conflict:
+    # the branch carried a measurement of a tree that had moved. A branch now states
+    # no count and edits none of these files — `scripts/check_derived.py` fails one
+    # that tries — and is judged against master's floor and record through
+    # `git show origin/master:`, so it never needs them current to go green.
+    #
+    # Only after `selftest` is green on this landing: a red master does not get its
+    # artifacts rewritten, and `--write` is its own gate (tight floors, host failures
+    # refused, the block re-rendered and checked).
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    needs: [build, selftest]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/rust-env
+        with:
+          shared-key: compiler
+          workspaces: compiler -> target
+          ir-assembler: true
+
+      - name: Take this run's build
+        uses: actions/cache/restore@v4
+        with:
+          path: compiler/target
+          key: compiler-target-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Make the build newer than the checkout
+        run: |
+          test -x compiler/target/debug/bustc || { echo '::error::the restored build carries no bustc'; exit 2; }
+          find compiler/target -exec touch {} +
+
+      - name: Render the corpus page's table from its rows
+        run: ./scripts/compiler_corpus.py --write --as-writer --json > corpus.json
+
+      - name: Raise the corpus floors to what the corpus holds
+        # Counting files needs no compiler, so this half of the ratchet is raised from
+        # the directory rather than from a measurement.
+        run: ./scripts/check_derived.py --raise-floors > floors.json
+
+      - name: Measure master, write the scoreboard, its block and the rungs
+        # No pipe, and `pipefail` if there ever is one: `--write` persists the artifact
+        # *before* it decides its exit code, so a step whose status is `tee`'s would
+        # commit a run that failed the floor.
+        run: |
+          set -o pipefail
+          ./scripts/conformance.py --write --as-writer --json > write.json
+          test -s write.json
+
+      - name: Keep the record
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: derived-write-${{ github.run_id }}
+          path: |
+            write.json
+            corpus.json
+            floors.json
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Commit and push, or say nothing moved
+        run: |
+          set -euo pipefail
+          # "Nothing moved" is a property of each measurement, not of a file: every run
+          # restamps `host`, `measured_at` and `run_s`, so `git diff` is never quiet.
+          # Each writer step says whether it changed anything, and the paths it owns are
+          # reverted when it did not — per group, because a change to the corpus moves
+          # the corpus page and its floor without moving the conformance scoreboard.
+          python3 - <<'PY'
+          import json, subprocess
+
+          def said(name, key, default=None):
+              try:
+                  return json.load(open(name)).get(key, default)
+              except (OSError, ValueError):
+                  return default
+
+          groups = [
+              (["conformance/scoreboard.json", "conformance/floor.json", "README.md"],
+               said("write.json", "changed", False) is True),
+              (["compiler/corpus/README.md"], said("corpus.json", "written") is not None),
+              (["compiler/corpus/floor.tsv"], said("floors.json", "raised", False) is True),
+          ]
+          for paths, moved in groups:
+              if not moved:
+                  subprocess.run(["git", "checkout", "--"] + paths, check=True)
+                  print("reverted %s: nothing moved" % ", ".join(paths))
+          PY
+          if git diff --quiet && git diff --cached --quiet; then
+            echo 'nothing moved: master is what this run measured' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add conformance/scoreboard.json conformance/floor.json README.md compiler/corpus/floor.tsv \
+                  compiler/corpus/README.md
+          git commit -m 'chore(derived): re-measure the conformance corpus and raise the floors'
+          # A push made with the default GITHUB_TOKEN does not trigger workflows, so this
+          # commit is not itself CI-verified: the `--write` above is its gate, and the
+          # next ordinary push to master runs `busty.yml` on a tree that includes it.
+          git push origin master
+          test "$(git ls-remote origin refs/heads/master | cut -f1)" = "$(git rev-parse HEAD)"
+
+      - name: Summarize
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ -s write.json ]; then
+            python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY" || true
+          import json
+          document = json.load(open("write.json"))
+          totals, gate = document.get("totals") or {}, document.get("gate") or {}
+          print("### derived-write")
+          print("- %s cases, %s passed, %s refused, %s failed"
+                % (totals.get("cases"), totals.get("passed"), totals.get("refused"), totals.get("failed")))
+          print("- floor %s passed of %s cases, slack %s"
+                % (gate.get("min_passed"), gate.get("min_cases"), gate.get("slack")))
+          print("- ok: %s" % gate.get("ok"))
+          for reason in gate.get("reasons") or []:
+              print("  - %s" % reason)
+          PY
+          fi
 
   compat:
     # What the rewrite has to compile before anything else can be claimed: the

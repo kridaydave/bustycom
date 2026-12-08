@@ -1,0 +1,321 @@
+"""The derived-artifact gate and the two-branch simulation, held to their claims.
+
+`scripts/check_derived.py` is the rule that keeps a branch out of the files this
+repository generates. A gate is only a gate if it can fail, so each rule is fed the
+change it exists to refuse and the change it must allow (`--mutate`), and the
+simulation of two concurrent pull requests is run twice — once as the repository was
+laid out before this change, where it must conflict, and once as it is now, where it
+must not. A gate whose simulation passes in both layouts would be proving nothing.
+"""
+
+import importlib.util
+import json
+import os
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+SCRIPT = os.path.join(ROOT, "scripts", "check_derived.py")
+
+
+def load_module():
+    spec = importlib.util.spec_from_file_location("check_derived", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.ROOT = ROOT
+    return module
+
+
+check_derived = load_module()
+
+
+class MutationTest(unittest.TestCase):
+    """Every rule refuses the change it guards and allows the one it does not."""
+
+    def test_every_mutation_is_caught_and_every_allowance_survives(self):
+        results = check_derived.mutate()
+        self.assertTrue(results, "the self-test covers no rule")
+        for row in results:
+            with self.subTest(rule=row["rule"]):
+                self.assertTrue(row["ok"], "%s: expected %s, got %s: %s"
+                                % (row["rule"], "a failure" if row["expected"] else "no failure",
+                                   "a failure" if row["failed"] else "no failure", row["problems"]))
+        self.assertGreaterEqual(sum(1 for row in results if row["expected"]), 5,
+                                "too few rules refuse anything to be a gate")
+
+    def test_the_self_test_does_not_pass_everything(self):
+        """The allowance rows are what a rule-plus-carve-out looks like when it is vacuous."""
+        results = check_derived.mutate()
+        self.assertTrue(all(not row["failed"] for row in results if not row["expected"]),
+                        "a change that is allowed was refused: %s"
+                        % [row["rule"] for row in results if not row["expected"] and row["failed"]])
+
+
+class RegionTest(unittest.TestCase):
+    """The region parser, on the shapes markers are actually written in."""
+
+    def test_a_region_carries_its_body_and_its_renderer(self):
+        text = "before\n<!-- sim:block (rendered from a.json by scripts/render.py) -->\nbody\n<!-- /sim:block -->\nafter\n"
+        regions = check_derived.regions_of(text)
+        self.assertEqual(list(regions), ["sim:block"])
+        first, last, body, marker = regions["sim:block"]
+        self.assertEqual((first, last), (2, 4))
+        self.assertEqual(body, "body")
+        self.assertEqual(check_derived.producer_of(marker), ("scripts/render.py", "a.json"))
+
+    def test_an_unclosed_region_is_not_a_region(self):
+        self.assertEqual(check_derived.regions_of("<!-- sim:block -->\nbody\n"), {})
+
+    def test_every_region_in_this_repository_names_its_renderer(self):
+        """An unnamed region is one this check cannot judge, so it must not exist."""
+        import subprocess
+        tracked = subprocess.run(["git", "ls-files", "*.md"], cwd=ROOT, capture_output=True,
+                                 text=True).stdout.split()
+        unnamed = []
+        for path in tracked:
+            text = check_derived.read(ROOT, path)
+            if not text:
+                continue
+            for name, (_a, _b, _body, marker) in check_derived.regions_of(text).items():
+                if check_derived.producer_of(marker)[0] is None:
+                    unnamed.append("%s: %s" % (path, name))
+        self.assertEqual(unnamed, [], "these rendered regions name no renderer: %s" % unnamed)
+
+
+class ListTest(unittest.TestCase):
+    """The gate's own list, which is the half of it a person maintains."""
+
+    def test_every_listed_artifact_exists(self):
+        missing = [path for path in check_derived.DERIVED_FILES
+                   if not os.path.exists(os.path.join(ROOT, path))]
+        self.assertEqual(missing, [], "listed as generated and not there: %s" % missing)
+
+    def test_every_listed_artifact_names_a_producer_that_exists(self):
+        for path, (producer, source) in check_derived.DERIVED_FILES.items():
+            with self.subTest(path=path):
+                self.assertTrue(os.path.exists(os.path.join(ROOT, producer)),
+                                "%s names %s, which is not in the tree" % (path, producer))
+                if source:
+                    self.assertTrue(os.path.exists(os.path.join(ROOT, source)),
+                                    "%s names %s, which is not in the tree" % (path, source))
+
+    def test_the_repository_agrees_with_the_list(self):
+        """A generated file this list does not name is a file nothing guards."""
+        self.assertEqual(check_derived.check(base="HEAD"), [])
+
+
+class GateEndToEndTest(unittest.TestCase):
+    """The rule end to end: git plumbing, the diff, and the finding.
+
+    `--mutate` feeds `judged()` a change set no repository holds; this one makes the
+    same change in a real repository and asks the gate, because the half that reads
+    git is the half that can be wrong in a way a pure function cannot.
+    """
+
+    def setUp(self):
+        import subprocess
+        import tempfile
+        self.dir = tempfile.mkdtemp(prefix="gate-")
+        env = dict(os.environ, **check_derived.IDENTITY)
+        subprocess.run(["git", "init", "-q"], cwd=self.dir, check=True)
+        os.makedirs(os.path.join(self.dir, "conformance"))
+        os.makedirs(os.path.join(self.dir, "scripts"))
+        with open(os.path.join(self.dir, "conformance", "scoreboard.json"), "w") as f:
+            f.write('{"host": "here"}\n')
+        with open(os.path.join(self.dir, "scripts", "conformance.py"), "w") as f:
+            f.write("# the renderer\n")
+        # Every artifact the check lists, so the list is not stale in this repository:
+        # that rule is asserted on the real tree by ListTest.
+        for path in check_derived.DERIVED_FILES:
+            target = os.path.join(self.dir, path)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target, "w") as f:
+                f.write("{}\n")
+        subprocess.run(["git", "add", "-A"], cwd=self.dir, check=True)
+        subprocess.run(["git", "commit", "-qm", "base"], cwd=self.dir, check=True, env=env)
+        self.env = env
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def commit(self, message):
+        import subprocess
+        subprocess.run(["git", "add", "-A"], cwd=self.dir, check=True)
+        subprocess.run(["git", "commit", "-qm", message], cwd=self.dir, check=True, env=self.env)
+
+    def edit(self, relative, body):
+        with open(os.path.join(self.dir, relative), "w", encoding="utf-8") as f:
+            f.write(body)
+
+    def test_an_artifact_edited_alone_fails_the_gate(self):
+        self.edit("conformance/scoreboard.json", '{"host": "somebody-else"}\n')
+        self.commit("hand-edit the scoreboard")
+        problems = check_derived.check(base="HEAD~1", cwd=self.dir)
+        self.assertTrue(any("conformance/scoreboard.json is written on master" in problem for problem in problems),
+                        problems)
+
+    def test_an_artifact_carried_with_its_renderer_fails_too(self):
+        """Master-only is master-only: a measurement in a branch is the conflict.
+
+        This used to pass — a renderer change licensed carrying its output — and the
+        allowance is what let a branch hold a measurement of a tree that then moved.
+        The renderer lands; the push job writes what it renders.
+        """
+        self.edit("conformance/scoreboard.json", '{"host": "somebody-else"}\n')
+        self.edit("scripts/conformance.py", "# the renderer, changed\n")
+        self.commit("re-render")
+        problems = check_derived.check(base="HEAD~1", cwd=self.dir)
+        self.assertTrue(any("conformance/scoreboard.json is written on master" in problem for problem in problems),
+                        problems)
+
+    def test_a_branch_behind_the_base_does_not_read_as_a_base_change(self):
+        """The diff is from where the branch diverged, not from the base's tip.
+
+        The fixture forks on purpose: the branch edits prose outside a rendered
+        region while the base edits prose inside it, so a two-dot diff from the base
+        reads the base's own edit as this branch deleting the region. Only a diff
+        from the merge base is quiet, which is what makes this case discriminating.
+        """
+        import subprocess
+        region = "<!-- sim:block (rendered from a.json by scripts/render.py) -->\nrendered\n<!-- /sim:block -->\n"
+        self.edit("page.md", "intro\n" + region + "tail\n")
+        self.commit("the page, with a region")
+        forked = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.dir, capture_output=True,
+                                text=True).stdout.strip()
+        # The base moves on inside the region.
+        self.edit("page.md", "intro\n" + region.replace("rendered", "rendered again") + "tail\n")
+        self.edit("scripts/render.py", "# renders it\n")
+        self.commit("the base re-renders")
+        # The branch edits prose well outside it, from the fork point.
+        subprocess.run(["git", "checkout", "-q", "-B", "side", forked], cwd=self.dir, check=True)
+        self.edit("page.md", "intro, rewritten\n" + region + "tail\n")
+        self.commit("the branch edits the prose")
+        problems = check_derived.check(base="master", cwd=self.dir)
+        self.assertEqual(problems, [], "a branch that never touched the region was blamed for it")
+
+    def test_a_region_edit_in_the_branch_is_still_found(self):
+        """The other half: the same fixture, edited inside the region, must fail."""
+        import subprocess
+        region = "<!-- sim:block (rendered from a.json by scripts/render.py) -->\nrendered\n<!-- /sim:block -->\n"
+        self.edit("page.md", "intro\n" + region + "tail\n")
+        self.commit("the page, with a region")
+        forked = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.dir, capture_output=True,
+                                text=True).stdout.strip()
+        self.edit("page.md", "intro\n" + region.replace("rendered", "edited by hand") + "tail\n")
+        self.commit("edit the region")
+        subprocess.run(["git", "checkout", "-q", "-B", "side", forked], cwd=self.dir, check=True)
+        self.edit("page.md", "intro\n" + region.replace("rendered", "edited by hand") + "tail\n")
+        self.commit("the same edit, on the branch")
+        problems = check_derived.check(base="master", cwd=self.dir)
+        self.assertTrue(any("sim:block" in problem for problem in problems), problems)
+
+
+class MarkerTest(unittest.TestCase):
+    """A merge marker is the same class of artifact arriving by hand.
+
+    Master carried one at `compiler/corpus/README.md:75` for eleven minutes: a
+    hand-resolved rebase left `>>>>>>>` in the middle of the table, where it reads as
+    a row like any other and no test looked at. The rule is that a tracked file may
+    not hold one, and the two `=======` cases are the reason it is written carefully:
+    a setext heading underline is exactly seven `=` characters, so a separator is
+    only a finding beside an opener or a closer.
+    """
+
+    def setUp(self):
+        import subprocess
+        import tempfile
+        self.dir = tempfile.mkdtemp(prefix="markers-")
+        env = dict(os.environ, **check_derived.IDENTITY)
+        subprocess.run(["git", "init", "-q"], cwd=self.dir, check=True)
+        for name, body in (("block.md", "a\n<<<<<<< HEAD\nb\n=======\nc\n>>>>>>> other\n"),
+                           ("underline.md", "A heading\n=======\n\ntext\n"),
+                           ("lone.md", "text\n<<<<<<< HEAD\n")):
+            with open(os.path.join(self.dir, name), "w", encoding="utf-8") as f:
+                f.write(body)
+        subprocess.run(["git", "add", "-A"], cwd=self.dir, check=True)
+        subprocess.run(["git", "commit", "-qm", "plant"], cwd=self.dir, check=True, env=env)
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def findings(self):
+        return check_derived.marker_findings(self.dir)
+
+    def test_a_conflict_block_is_found_line_by_line(self):
+        rows = [row for row in self.findings() if row["path"] == "block.md"]
+        self.assertEqual([row["kind"] for row in rows], ["open", "separator", "close"])
+        self.assertEqual([row["line"] for row in rows], [2, 4, 6])
+
+    def test_a_setext_underline_is_not_a_conflict(self):
+        self.assertEqual([row for row in self.findings() if row["path"] == "underline.md"], [],
+                         "a `=======` underline in markdown is prose, not a marker")
+
+    def test_a_lone_opener_is_a_finding(self):
+        self.assertEqual([row["kind"] for row in self.findings() if row["path"] == "lone.md"], ["open"])
+
+    def test_the_gate_fails_on_a_planted_marker(self):
+        problems = check_derived.check(base="HEAD", cwd=self.dir)
+        self.assertTrue(any("block.md:2 carries a merge marker" in problem for problem in problems), problems)
+        self.assertEqual([problem for problem in problems if "underline.md" in problem], [],
+                         "the gate fired on a markdown underline")
+
+    def test_this_repository_carries_none(self):
+        self.assertEqual(check_derived.marker_findings(ROOT), [],
+                         "a tracked file still holds a merge marker")
+
+
+class SimulationTest(unittest.TestCase):
+    """Two concurrent pull requests, each adding a case, merged in both orders."""
+
+    def test_two_branches_that_each_add_a_case_merge_in_either_order(self):
+        result = check_derived.simulate()
+        self.assertTrue(result["ok"], json.dumps(result["orders"], indent=1))
+        self.assertEqual(len(result["orders"]), 2, "both orders have to be tried")
+        for order in result["orders"]:
+            with self.subTest(into=order["into"]):
+                self.assertTrue(order["clean"], "conflicts: %s" % order["conflicts"])
+                self.assertEqual(order["conflict_markers"], [])
+                self.assertTrue(order["both_cases"], "one branch's case did not survive: %s" % order["cases"])
+                self.assertTrue(order["unique_rows"], "a row was duplicated by the merge")
+                self.assertTrue(order["bijection"], "the corpus page and src/bin disagree after the merge")
+
+    def test_a_branch_diff_carries_no_measurement(self):
+        """The number this arrangement exists for, measured on the simulated pair.
+
+        A branch adds its case, its refusal and its program and appends two rows: five
+        files, two of them `merge=union` and none of them an artifact. In the layout
+        before this change the same two branches each touched eight, three of them
+        files every other branch also rewrites — which is why any two of them
+        conflicted and why a landing invalidated the whole open queue.
+        """
+        result = check_derived.simulate()
+        self.assertTrue(result["ok"], json.dumps(result["orders"], indent=1))
+        self.assertEqual(result["carried"], [], "a branch still carries a master-only artifact")
+        for name, paths in result["touched"].items():
+            with self.subTest(branch=name):
+                self.assertEqual(len(paths), 5, paths)
+                self.assertEqual([path for path in paths if path.endswith(".tsv")],
+                                 ["compiler/corpus/programs.tsv", "compiler/corpus/refusals.tsv"], paths)
+
+    def test_the_old_layout_carries_three_shared_files_that_this_one_does_not(self):
+        result = check_derived.simulate(legacy=True)
+        self.assertIn("conformance/floor.json", result["carried"])
+        for name, paths in result["touched"].items():
+            with self.subTest(branch=name):
+                self.assertEqual(len(paths), 8, paths)
+                self.assertIn("compiler/corpus/Cargo.toml", paths)
+                self.assertIn("conformance/floor.json", paths)
+
+    def test_the_same_simulation_conflicts_in_the_old_layout(self):
+        """Otherwise the passing simulation above proves nothing about this change."""
+        result = check_derived.simulate(legacy=True)
+        self.assertFalse(result["ok"], "the old layout merged cleanly, so nothing here was ever a conflict")
+        for order in result["orders"]:
+            with self.subTest(into=order["into"]):
+                self.assertTrue(order["conflicts"], "no conflict reported where the old layout had them")
+                self.assertIn("conformance/floor.json", order["conflicts"])
+
+
+if __name__ == "__main__":
+    unittest.main()

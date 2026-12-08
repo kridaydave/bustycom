@@ -15,7 +15,11 @@ gate to fail when it should:
   peak and passes the compiler's exit code through.
 
 The check lives in `./busty selftest` because a check no merge waits on is
-decoration however green its logic.
+decoration however green its logic. The two sampler tests are the exception to
+running on every pull request: their thresholds are absolute and move with host
+load, so `selftest` runs them on master, a schedule and a dispatch and skips them
+on a pull request (`BUSTY_SAMPLER_TESTS`, see below). Everything that re-derives
+the published page from its artifact runs in both cases.
 """
 
 import json
@@ -47,6 +51,23 @@ def _load(name, filename):
 
 
 measure = _load("denominator_measure", "measure.py")
+
+
+# The two sampler tests hold 120-200 MiB of live allocation and assert an absolute
+# tree PSS, which is a coin flip on a shared four-core box: #107 failed
+# `test_sampler_sees_children_spawned_from_worker_threads` with a diff that touches
+# no sampling, experiment or measurement code, because the box was building
+# someone else's tree in the same minute. A verdict that moves with the load is
+# not evidence about the sampler.
+#
+# `selftest` sets BUSTY_SAMPLER_TESTS=1 for a push to master, a schedule and a
+# dispatch and leaves it unset on a pull request, so the merge bar keeps only the
+# checks whose verdict does not depend on what else the machine is doing, while
+# every landing still runs these two on a runner: a sampler that stops walking
+# children from worker threads is caught before the next published peak uses it.
+SAMPLER_INSTRUMENT = os.environ.get("BUSTY_SAMPLER_TESTS") == "1"
+HOST_DEPENDENT = ("its thresholds are absolute tree-PSS values and move with host "
+                  "load; `selftest` sets BUSTY_SAMPLER_TESTS=1 on master")
 
 
 def problems_for(artifact, readme=README):
@@ -293,6 +314,7 @@ class Fingerprint(unittest.TestCase):
 
 
 class Instrument(unittest.TestCase):
+    @unittest.skipUnless(SAMPLER_INSTRUMENT, HOST_DEPENDENT)
     def test_sampler_reads_a_known_allocation(self):
         tmp = tempfile.mkdtemp(prefix="denominator-sampler-")
         try:
@@ -310,6 +332,7 @@ class Instrument(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    @unittest.skipUnless(SAMPLER_INSTRUMENT, HOST_DEPENDENT)
     def test_sampler_sees_children_spawned_from_worker_threads(self):
         """cargo spawns rustc from jobserver threads, not its main thread.
 

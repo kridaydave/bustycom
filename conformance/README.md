@@ -5,8 +5,13 @@ Does busty produce the same program as rustc, on the same source? Every case in
 case twice — once with the system `rustc`, once with `bustc` behind `RUSTC=` — and
 running both executables.
 
-Adding a case is adding a file (or a directory), and raising `min_cases` to the new
-count in the same commit — the floor is exact in both directions.
+Adding a case is adding a file (or a directory) and nothing else: the floor is a
+minimum, so growing the corpus never edits `floor.json`, and two branches that each
+add a case touch no line in common. `scoreboard.json` and the block in `../README.md`
+are written by the push job on master (the `derive` job of `.github/workflows/busty.yml`), which
+measures master, raises the rungs to what it measured and commits all three files
+together — a branch that regenerates them is the conflict this arrangement removes,
+and `scripts/check_derived.py` fails a branch that touches them.
 `corpus/<category>/<name>.rs` is one crate source with a header of `// key = value`
 lines above a `// ---` line:
 
@@ -280,18 +285,22 @@ expectation, and the gate refuses to treat a `--write` as the fix for it.
 
 ## The floor
 
-`floor.json` is the gate. `min_cases` stops the corpus shrinking: deleting a case
-is not a way to pass, and it is exact in both directions, so adding case 32 means
-raising `min_cases` to 32 in the same commit — otherwise the floor is one case
-behind the corpus and deleting that case later is silent. `min_passed` is exact in both directions, so it fails on the
-commit that breaks a pass and on the case that starts passing: a rung below the
-count is slack the next regression eats, so the floor is raised in the same commit
-as the improvement. `failed_exempt` names each known defect by case *and* reason, so a
+`floor.json` is the gate, and both rungs are **minima**. `min_cases` stops the
+corpus shrinking: deleting a case is not a way to pass, and the count falling below
+the rung is the commit that says so. `min_passed` fails on the commit that breaks a
+pass. Neither is an equal count, because a rung that has to be moved up in every
+commit that grows the corpus is a line two branches both write, and the merge they
+then have to resolve by hand is this repository's most reliable source of
+conflicts. The slack a minimum allows is not silent: the run publishes it
+(`gate.slack` in the artifact, and the block above states how far the run sits above
+each rung), and the scheduled writer raises both rungs to what master measured and
+is held to leaving none of it behind. A rung that *falls* is a deliberate corpus
+decision and appears in a pull request's diff as exactly that. `failed_exempt` names each known defect by case *and* reason, so a
 different failure of the same file still fails, and an exemption that stops failing
 — or starts failing for another reason — fails the gate until it is retired. A
 `refuse` case the compiler has outgrown is the same kind of debt: the scoreboard
-marks it `promote`, and the gate fails until the case is flipped to `pass` and
-`min_passed` is raised in the same commit. `refused_exempt` is the mirror image of
+marks it `promote`, and the gate fails until the case is flipped to `pass` — the
+promotion is the branch's, the rung is the writer's. `refused_exempt` is the mirror image of
 that budget: a case the corpus declares `pass` that this build refuses lands in the
 refused tally, which no floor counts, so without a rule it would be born dead and
 the gate would stay green. Each entry names the case, the code and the phrase it refuses with,
@@ -302,11 +311,27 @@ entry whose case starts passing is stale and fails the gate.
 ## Running it
 
 ```
-./scripts/conformance.py --write     # run, write conformance/scoreboard.json, render the README
-./scripts/conformance.py --check     # the page re-derives from the artifact
-./scripts/conformance.py --mutate    # ... and every integer the block publishes is gated
-./scripts/conformance.py --gate      # run, then enforce floor.json   (CI)
+./scripts/conformance.py --check          # the page re-derives from the artifact (default)
+./scripts/conformance.py --mutate         # ... and every integer the block publishes is gated  (CI)
+./scripts/conformance.py --gate           # run, then enforce floor.json                          (CI)
+./scripts/conformance.py --write --as-writer   # the scheduled writer only
 ```
+
+`--write` is the scheduled writer's: it runs the corpus, writes
+`scoreboard.json`, raises `floor.json`'s rungs to what it measured and re-renders the
+block, in one commit (the `derive` job of `.github/workflows/busty.yml`). Without `--as-writer`
+it exits 2 before measuring anything and names the writer, because a branch that
+regenerates these files is exactly the copy of a number that two branches then
+conflict over. A branch adds its case and states no count.
+
+`--gate` on a branch does not read the files in its tree at all: it takes the floor
+and the scoreboard out of `origin/master` (`git show`, or `--master-ref` for another
+revision) and holds this head to what that record claims, row by row — a case master
+passes must still pass, a case master refuses must still be refused, no case may
+vanish, and the totals may not fall below master's rungs. So a branch is judged on
+master's guarantees however far behind master it is, and it never has to re-derive a
+number to go green. When master lands something new, the next rebase is a text merge
+of the branch's own lines; the artifacts are not in it.
 
 A case's build gets `CONFORMANCE_BUILD_TIMEOUT_S` seconds (default 180) and its run
 `CONFORMANCE_RUN_TIMEOUT_S` (default 20). A reference that times out is a host failure,
@@ -314,9 +339,17 @@ not a case failure, so `--write` refuses to record it: raise the limit for a cas
 is genuinely slower than the default.
 
 Exit 0 when the check passes and, with `--gate`, the floor is met; 2 on any
-disagreement between the page and the artifact, an unmet floor, or a case file that
-does not parse; 4 when the committed scoreboard is missing or empty, so a caller can
-tell "regenerate the artifact" from "the gate failed".
+disagreement between the page and the artifact, an unmet floor, a `--write` without
+`--as-writer`, or a case file that does not parse; 4 when the committed scoreboard is
+missing or empty, so a caller can tell a missing artifact from a failed gate.
+
+`--gate` has two modes. As a branch (`--gate`) it enforces the floor and the
+exemptions, requires the *committed* scoreboard to be internally consistent and to
+render the block the page publishes, and reports — without failing — how far the
+branch's run is from the committed record (`stale`), because that record is a
+measurement of master and the writer refreshes it hourly. As the writer
+(`--gate --as-writer`) it requires the committed scoreboard to be *this* run, row by
+row, and the floor to carry no slack.
 
 `--run` is a recording of the corpus, not a verdict: it exits 0 whenever the run finished,
 even with a `failed` row in it, and 2 only when a case file does not parse or the compiler

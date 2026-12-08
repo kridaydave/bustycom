@@ -2,8 +2,9 @@
 
 Two directories, one test:
 
-- `src/bin/` — fifty programs this compiler must compile **and run like rustc**.
-  Two of them, `p28_modules` and `p36_use_consts`, are directories: a crate root
+- `src/bin/` — one program per construct this compiler must compile **and run
+  like rustc**, one file each. Two of them, `p28_modules` and `p36_use_consts`,
+  are directories: a crate root
   `main.rs` and the modules its `mod` declarations reach.
   `crates/busty-driver/tests/corpus_diff.rs` builds all of them twice through the
   interface a build system uses (`cargo build` with `RUSTC` naming `bustc`, then
@@ -20,6 +21,8 @@ breaks the table; a construct that compiles to the wrong program breaks the
 comparison. Neither is a discovery.
 
 ## What the programs cover
+
+<!-- corpus:programs (rendered from compiler/corpus/programs.tsv by scripts/compiler_corpus.py) -->
 
 | program | the construct it pins |
 |---|---|
@@ -63,6 +66,7 @@ comparison. Neither is a discovery.
 | `p38_hashmap` | `HashMap`: `new` from the annotation, `insert` replacing an existing key, `get`/`get_mut` through the `Option` their lookups answer, `contains_key`, `remove` with the value it took out, `len`, `entry().or_insert()` writing through the reference it returns, iteration over `&map` and over `map.iter()`, a map in a struct field, a map passed to a function, and 200 integer keys with a third of them removed — every printed number independent of the table's order |
 | `p35_prelude` | `Option` named as a return type, `Some`/`None` built at the expected type, `unwrap_or` on both tags, `is_some`/`is_none`, `impl From<u32>` and `From::from` called through the type, and `&str` as an annotated type whose `len()` is read |
 | `p36_use_consts` | a `const` and a `static` imported from another module as one name, through a group, under an alias and by a `pub use` re-export through a third file; a constant whose initialiser reads one it imported; the same values read through `tables::LEAF`, `crate::tables::…` and `crate::reader::…` |
+| `p36_casts` | the `as` matrix a crate writes: between integer widths in both directions, a `bool` widened, a reference cast to a raw pointer and on to `usize` and back, and every result printed so a wrong width is the wrong program |
 | `p38_iterators` | an iterator chain over a slice, an array and a vector: `iter` and `into_iter`, the adapters `map`, `filter`, `take`, `skip` and `rev`, the consumers `collect` into a `Vec<i64>`, `count`, `sum`, `for_each`, `last` and an iterator bound to a name that `next` advances twice and then exhausts, a `for` loop over a chain, and `skip` then `take` as one window |
 | `p40_derives` | the builtin derives written from a type's own shape: `Clone`, `Copy`, `Debug`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Default` and `Hash` on named, tuple and unit-shaped structs and on a `match`-like enum — `Debug`'s shape per struct kind and per variant, `==` as field conjunction, `Ord`'s declaration order (two values that differ only in the *second* field), a `Copy` value used after being passed by value, a clone that copies a `String`'s bytes, and `Default`'s zero for a number, a `bool`, a `String`, a `Vec` and an `Option` |
 | `p41_copy_generic` | a `Copy` impl whose field is a bound parameter: `impl<T: Copy> Copy for Wrapper<T>` with its `Clone` beside it, a value handed to a function by value and used again, and the same value copied twice — rustc's accepted program for the shape `refusals/derive_copy_unbounded_parameter.rs` refuses |
@@ -73,12 +77,26 @@ comparison. Neither is a discovery.
 | `sync_arc` | `Arc<T>`: a heap value with a reference count, `Arc::clone` raising it, `drop` lowering it, `ptr_eq`, and the value read through the handle |
 | `sync_mutex` | `Mutex<T>`: `lock` handing out a guard, the guard read and written through, and one guard at a time across blocks |
 | `sync_oncelock` | `OnceLock<T>`: `get` before the write, `set` writing once and refusing the second write, and `get_or_init` leaving an already-written cell alone |
+| `p37_reference_to_primitive` | a reference to a primitive as a type: an annotated parameter and return, a `&mut` write through the caller's binding, and a struct field borrowed out of a place |
 | `p38_build_script` | the surface a published crate's build script is written in: `Command::new(..).arg(..).output()` over a real child, `Output::{status, stdout, stderr}`, `ExitStatus::{code, success}`, `str::from_utf8` on the child's bytes, `str::split(char)` with `next()`, `str::parse` at the width the expectation names, `?` on an `Option`, `Option<&str>` compared with `Some(..)`, and a `Command` built a statement at a time |
 | `mem_ops` | `core::mem`: `size_of` on a scalar, a `char`, a struct, an array, a `Vec`, a `String`, an enum with a payload and an `Option`; `align_of` on a scalar and an array; `size_of_val` on a borrow; `swap` on two scalars and on two structs; `replace` on a scalar and a struct; `take` on a scalar; `forget` on a `Box`; `drop` on a value with its own `Drop` impl; and `MaybeUninit` through `uninit`, `write` and `assume_init`. Every number is compared with rustc's, so the program is a claim that this build's layout and rustc's agree on these shapes |
 | `cfg_macro` | `cfg!(…)` folded at compile time: the target's pointer width and OS, `unix` and `windows`, `all`/`any`/`not`, a key written without a value, the same predicate deciding an item's `#[cfg]` and an `if` at run time, and `debug_assertions` |
 | `p38_dyn` | trait objects: `&dyn Trait` and `&mut dyn Trait` parameters, `Box<dyn Trait>` owning its value, two concrete types behind one object, a supertrait's method dispatched through the same table, a write through `&mut dyn` reaching the local behind it, and a `Drop` impl on one concrete type running from the table's slot 0 — the drop site names no type at all |
 | `p39_dyn_error` | `Box<dyn Error>` as a return type: `Result<i64, Box<dyn Error>>` built by a function and read by a caller that cannot name the error, `Error`'s two supertraits flattened into one table so `description()`, `{}` and `{:?}` all dispatch through it, and an object in a struct field released by the struct's glue |
 | `p40_dyn_temp` | an object a call builds and a dispatch consumes with no binding (`make(2).show()`): the table's slot 0 releases it right after the call, so its destructor prints before the value the dispatch answered; a receiver that is a binding is borrowed twice and released once at the scope's end, and a `&dyn` argument releases nothing |
+| `p42_path_ffi` | `std::path`, `std::ffi` and `std::process::Stdio`, the three items a proc-macro crate's build script meets before anything else: a table of the path edge cases `Components` decides — trailing separators, a `.` that is not a component, a root with no parent, a name of only dots, the extension after the last dot — for `parent`, `file_name`, `extension` and both `join` shapes; `OsString` as a value with `to_str`, `is_empty` and `==` against a `&str` and against another; `env::var_os` answering rustc's `Option<OsString>` for a set and an unset name; `Path::new(&OsString)`, `PathBuf::from`, `exists` and `is_dir`; and `Stdio::{null, piped, inherit}` on `Command` through `status` and `output`, with `env` and `env_remove` deciding what the child inherits |
+
+<!-- /corpus:programs -->
+
+The table is rendered from `programs.tsv`, one row per program, which is the file a
+branch edits: adding a program adds its row there and leaves this page alone (the
+push job on master re-renders, the `derive` job of `.github/workflows/busty.yml`). The table states
+no total — how many programs there are is what `src/bin` holds — and both the
+bijection and the rendering are checked: `scripts/compiler_corpus.py --check` (and
+`--mutate`) for the rendering, the corpus test for the rows. On a branch the table
+above is one row behind `programs.tsv` until the writer next runs, and `--check` says
+so in `stale`.
+
 
 ## What the two compilers do *not* agree on, and why the corpus avoids it
 
@@ -711,9 +729,11 @@ because they are runtime behaviour this layer deliberately does not implement:
     prelude source rather than a language gap (a `Vec<u8>` and a `String` are both
     types this build has now). A file is read into a `[u8; N]` through
     `File::read` and printed through `str::from_utf8`.
-  - **`Path` and `PathBuf`.** Nothing carries a path but a `&str`, so
-    `DirEntry::path` does not exist and `file_name` returns `&str` where rustc
-    returns an `OsString`. `fs::*` take `&str` rather than `impl AsRef<Path>`.
+  - **`fs::*` take a `&str`, not a `Path`.** `Path`, `PathBuf`, `OsString` and
+    `OsStr` exist now (`p42_path_ffi`), but the file surface predates them and
+    was not widened: a path argument is still the bytes of a `&str`, `fs::*`
+    still take `&str` rather than `impl AsRef<Path>`, `DirEntry::path` still does
+    not exist, and `file_name` returns `&str` where rustc returns an `OsString`.
   - **`From` on the error type.** `?` requires the body's own error type to be
     the operand's, and a conversion is `E0277` rather than a call to `From`.
   - **The prelude's bare names, and what backs them.** `Option`, `Some`, `None`,
@@ -804,11 +824,16 @@ because they are runtime behaviour this layer deliberately does not implement:
 
   The rest of the surface is bounded in the ways the corpus README names elsewhere:
 
-  - **Two pipes and a wait, and nothing else.** `spawn`, `status`, `stdin`,
-    `stdout` and `stderr` are refused under `BUSTY002` by name
-    (`refusals/command_spawn.rs`), because a child this build starts it cannot wait
-    for or write to. There are no signals, no timeouts and no `kill`; a child that
-    outlives the program is the process table's business, as with `std`.
+  - **`spawn` is the one `Command` method refused.** rustc hands back a `Child`
+    that is waited on, written to and dropped; this build has no such type, so
+    `spawn` is refused under `BUSTY002` by name (`refusals/command_spawn.rs`)
+    rather than reported missing. `status`, `stdin`, `stdout` and `stderr` do
+    exist (`p42_path_ffi`): `status` runs the child and waits, `stdin`/`stdout`/
+    `stderr` take a `Stdio` whose `null` and `inherit` behave as rustc's, and what
+    `piped` under `status` does instead is named among the divergences below.
+    `env` and `env_remove` decide the child's environment. There are no signals,
+    no timeouts and no `kill`; a child that outlives the program is the process
+    table's business, as with `std`.
   - **Both streams are drained before the child is reaped**, through `poll`, so a
     child writing more than a pipe buffer to stderr cannot block a parent reading
     stdout. The buffers grow by doubling and are the `Vec<u8>` fields `Output`
@@ -833,10 +858,11 @@ because they are runtime behaviour this layer deliberately does not implement:
     than a name. A leading `+` or `-` is read, a `-` on an unsigned width is an `Err`, and the
     digits are checked against the width's own limit, so `"4294967296".parse::<u32>`
     is `Err` and `"4294967295"` is not.
-  - **`env::var_os` answers a `&str`, not an `OsString`.** There is no `OsString`
-    here, so `var_os` returns `Option<&str>` — "not set" told apart from "set to
-    nothing", which is the one thing `var` cannot say — and a value that is not
-    UTF-8 is read as its bytes rather than refused.
+  - **`env::var_os` answers an `OsString`, and `env::var` a `String`.** "Not set"
+    is told apart from "set to nothing", which is the one thing `var` cannot say.
+    A value that is not UTF-8 is read as its bytes into an `OsString` rather than
+    refused, and `to_str` on it — which is always `Some` here, see the path
+    divergence below — is how a program reads one.
 
 - **Strings are built in, and bounded.** `String` is a type of this compiler's own,
   laid out as the three words a `Vec<u8>` is — a buffer, a length and a capacity —
@@ -1260,11 +1286,57 @@ without `PartialEq` are `E0277`, a `Copy` over a field that is not `Copy` is
 `E0204`, and a float field under `Eq` is `E0277` naming the float — each one a row
 in `refusals.tsv` that a real rustc build re-checks.
 
+- **`Path`, `PathBuf`, `OsString` and `OsStr` own their text; rustc borrows it.**
+  rustc's `Path` and `OsStr` are unsized, so `Path::new(&s)` hands back a `&Path`
+  into `s`, `file_name` a `&OsStr` into the path, and `OsString: Deref<Target=OsStr>`
+  a view of one value as the other. This build has one string representation — a
+  `String` of UTF-8 bytes — and no unsized type beyond `str`, so all four are sized
+  values that hold their own bytes: `Path::new(..)` answers a `Path`, while
+  `parent`, `file_name` and `extension` answer values rather than borrows, and
+  `display()` answers a copy of the path rather than a `Display` adapter. What a
+  program *reads* is the same — `p42_path_ffi` compares 219 lines of it against
+  rustc's own — and what changes is ownership: `let p: &Path = Path::new(s);` does
+  not compile here, a program cannot put a non-UTF-8 byte into an `OsString` at
+  all, and `OsString::to_str` is always `Some`. A `&OsString` passed where a `&OsStr`
+  is wanted, and a `&PathBuf` where a `&Path` is — rustc's `Deref` impls — are
+  accepted, because all four have one layout and the borrow is the same pointer
+  under another type. An `OsString`, `OsStr`, `Path` or `PathBuf`, by value or
+  behind a reference, is also accepted wherever a `&str` parameter is declared:
+  those are the `impl AsRef<OsStr>` bounds rustc writes on the same calls. One
+  case is *not* a divergence: `env::var_os` answers an `Option<OsString>` whose
+  bytes are the process's own environment, which outlives the program that asked.
+- **A `Path`/`OsStr` method this build does not have is refused by name.** `push`,
+  `components`, `canonicalize`, `set_extension`, `to_string_lossy`, `to_path_buf`
+  and the fourteen other names in `UNIMPLEMENTED_TEXT_METHODS`
+  (`crates/busty-typeck/src/lib.rs`) are `BUSTY002`
+  (`refusals/path_unimplemented_method.rs`) rather than `E0599`, which would tell
+  the reader no such method exists on a type rustc's library has it on.
+- **`Command::status` gives a `piped()` stream no reader.** rustc keeps the pipe
+  open for the lifetime of the `Child` it hands back and drops it when that is
+  dropped; this build has no `Child`, so a `piped()` stream under `status` goes to
+  `/dev/null` and a child that writes more than a pipe's buffer finishes here where
+  rustc's waits forever. `inherit` (the default) and `null` are the same on both
+  sides, and `output()` still captures both streams. `process::exit` ends the
+  process with the caller's status without unwinding, which is rustc's contract,
+  and there is nothing buffered to lose because every print writes its sink out
+  when the statement ends.
+
 ## Adding a case
 
-Add a `pNN_name.rs` with a `fn main`, its `[[bin]]` entry in `Cargo.toml`, and —
-if it prints — nothing else: the test finds it by name. A crate with modules adds a
-directory `pNN_name/` whose root is `main.rs` (the `[[bin]]` path points at it) and
+Add a `pNN_name.rs` with a `fn main` and its row in `programs.tsv`, and — if it
+prints — nothing else: the test finds it by name. There is no `[[bin]]` entry to add.
+`Cargo.toml` used to carry one per program, and that table was the one seam in the
+corpus a merge could break without a conflict: it merged by `union`, both branches
+wrote the same `[[bin]]` header, the identical header merged once and both
+`name =` keys landed under it — two programs in one block, one binary silently gone,
+and a manifest that still parsed. Two pull requests lost their green to it. Cargo
+discovers `src/bin/<name>.rs` as `<name>` (and `src/bin/<name>/main.rs` as `<name>`)
+on its own, so the table was deleted rather than merged, and
+`scripts/compiler_corpus.py --check` fails if one comes back. No count
+moves (`compiler/corpus/floor.tsv` states minima and the writer raises them) and the
+table above is not yours to edit: the writer re-renders it from `programs.tsv` on
+master, and for up to an hour it is one row behind its file. A crate with modules adds a
+directory `pNN_name/` whose root is `main.rs` and
 whose other `.rs` files are the modules it declares; a module file beside
 `src/bin/pNN_name/main.rs` is `src/bin/pNN_name/<module>.rs`, and one declared by
 that module is `src/bin/pNN_name/<module>/<child>.rs`. A refusal case needs a file

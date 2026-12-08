@@ -1,0 +1,794 @@
+#!/usr/bin/env python3
+"""What a pull request may not touch: the files this repository generates.
+
+Fifteen landings in six hours conflicted, nearly every one of them in the same six
+files, and none of the six is code: they are the conformance floor, the scoreboard,
+the block in the README that renders it, the corpus page, the refusal table and the
+exact counts in the corpus test. A branch that added a corpus case wrote to as many
+as five of them — the floor's two rungs, the scoreboard's rows, the rendered block,
+the refusal table's last line and the test's number — so any two branches landing in
+the same hour wrote the same lines of the same files and had to be resolved by hand.
+
+This script is the rule that makes that shape impossible rather than discouraged.
+One rule, over everything generated, with no exemption list:
+
+  a generated file may change in a branch only when the thing that generates it
+  changes in the same branch.
+
+So a branch that adds a case changes no generated file at all — the floor is a
+minimum, the scoreboard and its block are written by one writer on master, and the
+files that exist to be appended to (the refusal table, the corpus page's table) are
+`merge=union` in `.gitattributes`, where two branches that each append a row merge
+with both rows. A branch that changes a *renderer* may
+carry that renderer's output with it, because the output is what the renderer now
+produces; nothing else may.
+
+The producers are read out of the files themselves rather than listed here: a
+rendered region's marker names the script that renders it
+(`<!-- name:key (rendered from A by B) -->`), and a whole-file artifact is listed
+with its producer below. A region whose marker names no script is a finding, not a
+default: the check cannot tell what may regenerate it.
+
+  ./scripts/check_derived.py --check              # this branch against its merge base
+  ./scripts/check_derived.py --check --base HEAD~3
+  ./scripts/check_derived.py --simulate           # two concurrent PRs, both merge orders
+  ./scripts/check_derived.py --simulate --legacy  # ... as the repository was laid out before this
+  ./scripts/check_derived.py --mutate             # every rule proved to fail on its own mutation
+  ./scripts/check_derived.py --text               # for humans; JSON is the default
+
+Exit 0 when the change is one a branch may make, 2 when it is not, 4 when the base
+cannot be resolved — so a caller can tell "this branch is wrong" from "this clone is
+shallow".
+"""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+
+# Wholly generated artifacts, and the file that writes each one. The list is stated
+# rather than discovered — a generated file is a decision, and docs/derived-artifacts.md
+# is where the decision is written down — and `--check` fails when an entry stops
+# existing, so the list cannot rot into guarding nothing.
+DERIVED_FILES = {
+    "compiler/slice/phase-stamps.json": ("scripts/compiler_slice.py", None),
+    "compiler/slice/phase-stamps-core.json": ("scripts/compiler_slice.py", None),
+    "experiments/compat-inventory/results/inventory.json": ("scripts/compat_inventory.py", None),
+    "compiler/slice/macro-host-cost.json": ("scripts/macro_host_cost.py", None),
+}
+
+# Master-only: no branch writes these, at all. A branch that re-derives them is a
+# branch every other open branch now conflicts with — that is the queue's whole
+# bottleneck, measured: before this rule, five of the seven open pull requests carried
+# three to six of these files each, and two landings in one hour turned four of them
+# `CONFLICTING`. The push job on master writes them from its own run's artifact
+# (`.github/workflows/busty.yml`), which is also what makes a branch independent of
+# master's artifact state: its CI reads master's floor and scoreboard through
+# `git show origin/master:`, never its own copies.
+MASTER_ONLY = {
+    "conformance/scoreboard.json": "scripts/conformance.py --write",
+    "conformance/floor.json": "scripts/conformance.py --write",
+    "compiler/corpus/floor.tsv": "scripts/check_derived.py --raise-floors",
+}
+
+CORPUS_FLOOR = "compiler/corpus/floor.tsv"
+CORPUS = "compiler/corpus"
+
+# The regions that have a writer on master: one job re-renders them, so a branch
+# never carries one and the gate allows them to move only with their renderer. Every
+# other region in the repository is rendered by whoever re-measures its data (the
+# compat inventory page, the budget block, the experiment pages), where carrying the
+# page beside its artifact is the only way the work can land at all.
+WRITER_REGIONS = ("conformance:scoreboard", "corpus:programs")
+
+# A rendered region: `<!-- name:key (rendered from A by B) -->` closes at
+# `<!-- /name:key -->`.
+REGION = re.compile(r"<!--\s*(/)?([a-z0-9-]+:[a-z0-9-]+)\b([^>]*)-->")
+RENDERED_BY = re.compile(r"\bby\s+([\w./-]+\.(?:py|rs|sh|mjs|js))\b")
+RENDERED_FROM = re.compile(r"\brendered from\s+([\w./*-]+\.(?:json|tsv|md))\b")
+
+class NoBase(Exception):
+    """The base revision this check needs is not in this clone."""
+
+
+def run(argv, cwd=None, env=None):
+    return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, env=env)
+
+
+def git(*args, cwd=None, check=True):
+    result = run(["git"] + list(args), cwd=cwd or ROOT)
+    if check and result.returncode != 0:
+        raise NoBase("git %s: %s" % (" ".join(args), result.stderr.strip() or result.stdout.strip()))
+    return result
+
+
+def base_of(asked=None, cwd=None):
+    """The revision a branch is judged against: its merge base with master."""
+    if asked:
+        return asked
+    for candidate in ("origin/master", "master"):
+        if git("rev-parse", "--verify", "--quiet", candidate, cwd=cwd, check=False).returncode == 0:
+            return candidate
+    raise NoBase("no `origin/master` and no `master`: name a base with --base")
+
+
+def regions_of(text):
+    """Every rendered region in a document: name -> (first line, last line, body, marker).
+
+    The body is the text between the markers, which is the unit the rule compares:
+    it does not care that lines above it moved, only that what it renders changed.
+    """
+    out = {}
+    opened = {}
+    lines = text.splitlines()
+    for number, line in enumerate(lines, start=1):
+        for match in REGION.finditer(line):
+            closing, name, rest = match.group(1), match.group(2), match.group(3) or ""
+            if closing:
+                if name in opened:
+                    at, marker = opened.pop(name)
+                    out[name] = (at, number, "\n".join(lines[at:number - 1]), marker)
+            else:
+                opened.setdefault(name, (number, rest))
+    return out
+
+
+def producer_of(marker):
+    """The script a region's marker names as its renderer, and the artifact it reads."""
+    by = RENDERED_BY.search(marker)
+    frm = RENDERED_FROM.search(marker)
+    return (by.group(1) if by else None), (frm.group(1) if frm else None)
+
+
+def ratchet_values(path, text):
+    """The rungs a floor states, as a dict, or {} when it states none.
+
+    Read by the writer, which raises a floor from a count it took; a branch no longer
+    reaches this, because a floor is master-only and a branch that moves one fails
+    before any rung is read.
+    """
+    if text is None:
+        return {}
+    if path.endswith(".json"):
+        try:
+            document = json.loads(text)
+        except ValueError:
+            return {}
+        if not isinstance(document, dict):
+            return {}
+        keys = tuple(document)
+        return {key: document[key] for key in keys if isinstance(document.get(key), int)}
+    values = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, _, value = line.partition("\t")
+        try:
+            values[key.strip()] = int(value.strip())
+        except ValueError:
+            continue
+    return values
+
+
+def produced_here(changes, allowed):
+    """Whether this change set holds the generator a generated file names.
+
+    A marker may name its renderer by a path relative to its own directory
+    (`derive.py` beside the experiment), so a path that ends in the named one
+    counts: the rule is that the generator moved in this branch, not that the
+    marker spelled the whole path.
+    """
+    for name in allowed:
+        if not name:
+            continue
+        for path in changes:
+            if path == name or path.endswith("/" + name) or name.endswith("/" + path):
+                return True
+    return False
+
+
+def judged(changes):
+    """The violations in one change set. Pure, so `--mutate` can feed it fictions.
+
+    `changes` maps a path to `{"base_text": str|None, "head_text": str|None}`. A
+    path is a violation when it is generated and the thing that generates it is not
+    in the same change set, or when it raises a ratchet.
+    """
+    problems = []
+    for path in sorted(changes):
+        if path in MASTER_ONLY:
+            problems.append("%s is written on master, by %s from its own run's artifact: a branch that changes it "
+                            "is a branch every other open branch conflicts with, and its numbers are a measurement "
+                            "this branch did not take. Change the corpus; the push job re-derives it after the "
+                            "landing" % (path, MASTER_ONLY[path]))
+            continue
+        if path in DERIVED_FILES:
+            producer, source = DERIVED_FILES[path]
+            allowed = [producer, source]
+            if not produced_here(changes, allowed):
+                problems.append("%s is generated by %s: a branch may carry it only when it changes %s, and this "
+                                "one does not. Change the input; the writer re-measures and commits the output on "
+                                "master" % (path, producer, " or ".join(name for name in allowed if name)))
+            continue
+        if not path.endswith((".md", ".markdown")):
+            # A rendered region is a block of a *page*. A source file that holds a
+            # marker as a string literal — this check's own tests do — is not one.
+            continue
+        base_text = changes[path].get("base_text")
+        head = changes[path].get("head_text")
+        before = regions_of(base_text) if base_text else {}
+        after = regions_of(head) if head else {}
+        if not before and not after:
+            continue
+        for name, (first, last, body, marker) in after.items():
+            producer, source = producer_of(marker)
+            if producer is None:
+                problems.append("%s line %d-%d renders `%s` and its marker names no script: nothing says what may "
+                                "regenerate it, so this check cannot tell an edit from a rendering"
+                                % (path, first, last, name))
+                continue
+            moved = name not in before or before[name][2] != body
+            if not moved:
+                continue
+            # A region with a writer on master may move with its *renderer* and never
+            # with its data: the renderer changing means the block must be carried or
+            # it no longer matches what the tree produces, while the data changing is
+            # the writer's to render, and a branch that renders it instead is the copy
+            # two branches then conflict over — in the worst file of the census. A
+            # region with no writer is the branch's to carry beside its artifact,
+            # because nothing else will.
+            writer_owned = name in WRITER_REGIONS
+            allowed = [producer] if writer_owned else [producer, source]
+            if not produced_here(changes, allowed):
+                problems.append("%s line %d-%d is the rendered `%s` region, written by %s: a branch may carry it "
+                                "only when it changes %s, and this one does not. Edit the artifact it reads, or "
+                                "let the writer re-render" % (path, first, last, name, producer,
+                                                             " or ".join(n for n in allowed if n)))
+        for name, (first, last, body, marker) in before.items():
+            if name not in after:
+                producer, _source = producer_of(marker)
+                problems.append("%s's rendered `%s` region (line %d-%d, written by %s) is gone: a branch removes a "
+                                "rendering by removing its generator, not its output"
+                                % (path, name, first, last, producer or "an unnamed script"))
+    return problems
+
+
+def read(cwd, path):
+    try:
+        with open(os.path.join(cwd or ROOT, path), encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def change_set(base, cwd=None):
+    """Every path this branch changed, with the text it changed from and to."""
+    out = {}
+    result = git("diff", "--name-status", "--no-renames", base, "--", cwd=cwd)
+    for line in result.stdout.splitlines():
+        fields = line.split("\t")
+        if len(fields) < 2:
+            continue
+        path = fields[-1]
+        out[path] = {"base_text": git("show", "%s:%s" % (base, path), cwd=cwd, check=False).stdout or None,
+                     "head_text": read(cwd, path)}
+    # A file this branch added is part of its change set before anybody stages it:
+    # `git diff` says nothing about an untracked path, so an added program table would
+    # not license the region it renders.
+    untracked = git("ls-files", "--others", "--exclude-standard", cwd=cwd, check=False).stdout.splitlines()
+    for path in untracked:
+        if path and path not in out:
+            out[path] = {"base_text": None, "head_text": read(cwd, path)}
+    return out
+
+
+def check(base=None, cwd=None, writer=False):
+    """The gate: what this branch changed that it may not.
+
+    `writer` is the writer itself, which is the only caller allowed to say so — the
+    workflow that owns these files, on master. It is not inferred from a commit
+    title: a branch writes its own titles, so a title is a branch exempting itself,
+    which is the shape this gate exists to refuse.
+    """
+    root = cwd or ROOT
+    if writer:
+        return []
+    resolved = base_of(base, cwd=root)
+    # Judged from where this branch diverged, not from where the base has got to: a
+    # branch that is behind master holds none of master's newer lines, and a plain
+    # two-dot diff from master's tip would read every one of them as this branch
+    # deleting them — including the ones a generated file gained.
+    resolved = git("merge-base", resolved, "HEAD", cwd=root, check=False).stdout.strip() or resolved
+    problems = judged(change_set(resolved, cwd=root))
+    # A marker a merge left behind is the same class arriving by hand: it is not
+    # code, it is a resolution nobody finished, and it reads as prose in a table.
+    problems.extend("%s:%d carries a merge marker: %s" % (row["path"], row["line"], row["text"])
+                    for row in marker_findings(root))
+    # A listed artifact that no longer exists is a stale entry, and a stale entry is
+    # a file that is quietly no longer checked.
+    for path in DERIVED_FILES:
+        if not os.path.exists(os.path.join(root, path)):
+            problems.append("%s is listed as a generated artifact and does not exist: this check's list is stale, "
+                            "so nothing is guarding whatever replaced it" % path)
+    return problems
+
+
+def corpus_counts(root=ROOT):
+    """What the compiler corpus holds: programs, refusal rows, rows carrying a rustc code.
+
+    Counting files needs no compiler, so the writer can raise these floors on the
+    same schedule as the conformance ones rather than in the branch that grew the
+    corpus.
+    """
+    base = os.path.join(root, CORPUS)
+    programs = 0
+    for name in os.listdir(os.path.join(base, "src", "bin")):
+        path = os.path.join(base, "src", "bin", name)
+        programs += 1 if name.endswith(".rs") or os.path.isfile(os.path.join(path, "main.rs")) else 0
+    refusals = sum(1 for name in os.listdir(os.path.join(base, "refusals")) if name.endswith(".rs"))
+    coded = 0
+    with open(os.path.join(base, "refusals.tsv"), encoding="utf-8") as f:
+        for line in f:
+            fields = line.split("\t")
+            if len(fields) > 1 and fields[1].strip().startswith("E"):
+                coded += 1
+    return {"min_programs": programs, "min_refusals": refusals, "min_rustc_rows": coded}
+
+
+def raise_corpus_floors(root=ROOT):
+    """Raise `compiler/corpus/floor.tsv` to what the corpus holds, and never lower it.
+
+    Returns `(counts, changed)`. A floor only ever rises here: a corpus that
+    genuinely shrank is a decision with a diff of its own, and this leaves that diff
+    to the branch that makes it.
+    """
+    path = os.path.join(root, CORPUS_FLOOR)
+    counts = corpus_counts(root)
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    lines, seen, changed = [], set(), False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "\t" not in stripped:
+            lines.append(line)
+            continue
+        key, _, value = stripped.partition("\t")
+        key = key.strip()
+        seen.add(key)
+        try:
+            current = int(value.strip())
+        except ValueError:
+            lines.append(line)
+            continue
+        raised = max(current, counts.get(key, current))
+        changed = changed or raised != current
+        lines.append("%s\t%d" % (key, raised))
+    for key in sorted(set(counts) - seen):
+        lines.append("%s\t%d" % (key, counts[key]))
+        changed = True
+    if changed:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+    return counts, changed
+
+
+# --- the conflict markers ---------------------------------------------------
+
+# Indented markers are still markers (a conflict inside an indented block keeps the
+# indentation), and so is one with nothing after the run of characters.
+MARKERS = {"open": re.compile(r"^[ \t]*<{7}(?:[ \t]|$)"), "close": re.compile(r"^[ \t]*>{7}(?:[ \t]|$)")}
+SEPARATOR = re.compile(r"^[ \t]*={7}[ \t]*$")
+
+
+def marker_findings(root=ROOT, paths=None):
+    """Lines in tracked files that a merge or a rebase left behind.
+
+    `<<<<<<<` and `>>>>>>>` at the start of a line are nobody's prose, so they are
+    findings on their own. `=======` is: a setext heading underline is exactly seven
+    `=` characters in a markdown file, so a bare separator is only a finding when the
+    same file also carries an opener or a closer — which is what a real conflict block
+    always has.
+    """
+    out = []
+    if paths is None:
+        paths = [path for path in git("ls-files", cwd=root).stdout.splitlines() if path]
+    for path in paths:
+        try:
+            with open(os.path.join(root, path), encoding="utf-8") as f:
+                lines = f.read().splitlines()
+        except (OSError, UnicodeDecodeError):
+            continue
+        found = []
+        for number, line in enumerate(lines, start=1):
+            kind = None
+            for name, pattern in MARKERS.items():
+                if pattern.match(line):
+                    kind = name
+            if kind is None and SEPARATOR.match(line):
+                kind = "separator"
+            if kind:
+                found.append((number, kind, line[:40]))
+        if not found:
+            continue
+        has_pair = any(kind in ("open", "close") for _n, kind, _t in found)
+        for number, kind, text in found:
+            if kind == "separator" and not has_pair:
+                continue
+            out.append({"path": path, "line": number, "kind": kind, "text": text})
+    return out
+
+
+# --- the simulation ---------------------------------------------------------
+
+CASE = """// kind = "pass"
+// stdout = "%s\\n"
+// exit = 0
+// ---
+fn main() { println!("%s"); }
+"""
+
+REFUSAL = """// A construct the table says this build refuses.
+fn main() {
+    let _ = %s;
+}
+"""
+
+IDENTITY = {"GIT_AUTHOR_NAME": "derived-merge-simulation", "GIT_AUTHOR_EMAIL": "simulation@invalid",
+            "GIT_COMMITTER_NAME": "derived-merge-simulation", "GIT_COMMITTER_EMAIL": "simulation@invalid"}
+
+
+def simulate(legacy=False, root=ROOT):
+    """Two branches, each adding one corpus case and one refusal, merged both ways.
+
+    Each branch does exactly what a branch does: adds a case file, adds a refusal
+    file, and appends the rows that name them. `--legacy` adds what a branch *used to
+    have to* add as well — the floor's two rungs raised and the corpus test's exact
+    counts moved — which is the layout that made any two such branches conflict.
+
+    The commits are synthetic and never pushed, and CI has no git identity at all,
+    so one is named for this clone rather than taken from whoever runs the check.
+    """
+    work = tempfile.mkdtemp(prefix="derived-sim-")
+    clone = os.path.join(work, "repo")
+    env = dict(os.environ, **IDENTITY)
+    try:
+        head = snapshot(root)
+        cloned = run(["git", "clone", "-q", "--shared", "--no-hardlinks", root, clone])
+        if cloned.returncode != 0:
+            return {"ok": False, "error": "cannot clone %s: %s" % (root, cloned.stderr.strip())}
+        branch_gates = {}
+        touched = {}
+        for name, seed in (("a", "alpha"), ("b", "beta")):
+            git("checkout", "-q", "-B", "sim-" + name, head, cwd=clone)
+            _branch_files(clone, name, seed, legacy)
+            for argv in (["git", "add", "-A"], ["git", "commit", "-q", "-m", "add %s's case" % name]):
+                done = run(argv, cwd=clone, env=env)
+                if done.returncode != 0:
+                    return {"ok": False, "error": "%s: %s" % (" ".join(argv), done.stderr.strip())}
+            # The branch state has to pass the checks CI runs on it, or this
+            # simulation is modelling a flow the repository rejects: a branch that adds
+            # a program and its row and leaves the page alone is the flow, and a
+            # renderer check that demanded the page would make the branch render it —
+            # the copy two branches then conflict over.
+            branch_gates[name] = _branch_gates(clone, head)
+            # What a branch's diff touches, which is the number this arrangement is
+            # judged on: a branch that carries a measurement makes every other open
+            # branch conflict with it, so the file list is the claim, not a feeling.
+            touched[name] = sorted(git("diff", "--name-only", head, cwd=clone).stdout.split())
+
+        orders = []
+        for into, source in (("b", "a"), ("a", "b")):
+            git("checkout", "-q", "sim-" + into, cwd=clone)
+            merged = run(["git", "merge", "--no-ff", "--no-edit", "sim-" + source], cwd=clone, env=env)
+            conflicts = sorted({_conflict_path(line) for line in merged.stdout.splitlines()
+                                if line.startswith("CONFLICT")} - {None})
+            orders.append(dict(into=into, from_branch=source, clean=merged.returncode == 0,
+                               conflicts=conflicts, conflict_markers=_markers(clone), **_merged_state(clone)))
+            if merged.returncode != 0:
+                run(["git", "merge", "--abort"], cwd=clone)
+        ok = all(order["clean"] and not order["conflict_markers"] for order in orders)
+        coherent = all(order["both_cases"] and order["bijection"] and order["unique_rows"] for order in orders)
+        gateable = all(not problems for problems in branch_gates.values())
+        carried = sorted({path for paths in touched.values() for path in paths if path in MASTER_ONLY})
+        return {"ok": ok and coherent and gateable and not carried, "legacy": legacy, "orders": orders,
+                "branches": branch_gates, "touched": touched, "carried": carried}
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def snapshot(root=ROOT):
+    """A commit of this working tree, so the simulation tests the tree under test.
+
+    In CI that tree is committed and equal to HEAD. Locally it is usually not, and
+    the tree that wants this answer is the uncommitted one. `git stash create` would
+    be the shorter route and it drops untracked files, which is most of what this
+    change adds; a throwaway index does not touch the real one.
+    """
+    where = tempfile.mkdtemp(prefix="derived-index-")
+    env = dict(os.environ, GIT_INDEX_FILE=os.path.join(where, "index"), **IDENTITY)
+    tree = None
+    for argv in (["git", "add", "-A"], ["git", "write-tree"]):
+        done = run(argv, cwd=root, env=env)
+        if done.returncode != 0:
+            shutil.rmtree(where, ignore_errors=True)
+            raise NoBase("%s: %s" % (" ".join(argv), done.stderr.strip()))
+        tree = done.stdout.strip()
+    shutil.rmtree(where, ignore_errors=True)
+    made = run(["git", "commit-tree", tree, "-p", "HEAD", "-m", "chore: the tree under test"], cwd=root, env=env)
+    if made.returncode != 0:
+        raise NoBase("git commit-tree: " + made.stderr.strip())
+    return made.stdout.strip()
+
+
+def _branch_files(clone, name, seed, legacy):
+    """What one branch writes: files of its own, and rows appended to shared ones."""
+    def write(relative, body, mode="w"):
+        path = os.path.join(clone, relative)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, mode, encoding="utf-8") as f:
+            f.write(body)
+
+    write("conformance/corpus/slice/sim_%s_%s.rs" % (name, seed), CASE % (seed, seed))
+    write("compiler/corpus/refusals/sim_%s.rs" % name, REFUSAL % ("1 + " if name == "a" else "2 + "))
+    write("compiler/corpus/src/bin/sim_%s.rs" % name, 'fn main() { println!("%s"); }\n' % seed)
+    write("compiler/corpus/refusals.tsv", "sim_%s.rs\tBUSTY002\t`sim_%s`\n" % (name, name), "a")
+    # The row goes into programs.tsv, which is `merge=union`: two branches that each
+    # add a program append their own row at the same place and both survive. The page
+    # is prose and merges as text, so the branch does not touch it at all.
+    write("compiler/corpus/programs.tsv", "sim_%s\tthe %s program the simulation adds\n" % (name, seed), "a")
+    if legacy:
+        # The repository as it was laid out before this change: no merge attributes,
+        # and a branch that grew the corpus moved the floor's rungs itself. Two
+        # branches rarely move them to the same number — they add different cases —
+        # so this writes a different count on each side, which is the ordinary case.
+        attributes = os.path.join(clone, ".gitattributes")
+        if os.path.exists(attributes):
+            os.remove(attributes)
+        floor = os.path.join(clone, "conformance", "floor.json")
+        with open(floor, encoding="utf-8") as f:
+            document = json.load(f)
+        document["min_cases"] += 1 if name == "a" else 2
+        document["min_passed"] += 1 if name == "a" else 2
+        with open(floor, "w", encoding="utf-8") as f:
+            json.dump(document, f, indent=2)
+            f.write("\n")
+        write("compiler/corpus/Cargo.toml", '[[bin]]\nname = "sim_%s"\npath = "src/bin/sim_%s.rs"\n' % (name, name),
+              "a")
+        test = os.path.join(clone, "compiler", "crates", "busty-driver", "tests", "corpus_diff.rs")
+        with open(test, encoding="utf-8") as f:
+            text = f.read()
+        for old, new in (("names.len(), 51", "names.len(), 52"), ("entries.len(), 165", "entries.len(), 166"),
+                         ("rows.len(), 80", "rows.len(), 81")):
+            text = text.replace(old, new, 1)
+        with open(test, "w", encoding="utf-8") as f:
+            f.write(text)
+
+
+def _branch_gates(clone, head):
+    """The checks CI runs on one branch, run against the simulated branch itself."""
+    problems = []
+    # Every gate a branch runs, on a branch that adds a case and a program. All three
+    # of these have, at some point in this change's review, demanded the writer's round
+    # trip of a branch and so closed the branch; the simulation is where that shows up
+    # as a red `--simulate` rather than as a red pull request.
+    for argv in (["scripts/compiler_corpus.py", "--check"],
+                 ["scripts/compiler_corpus.py", "--mutate"],
+                 ["scripts/conformance.py", "--check"],
+                 ["scripts/conformance.py", "--mutate"],
+                 ["scripts/check_derived.py", "--check", "--base", head]):
+        done = run(["python3"] + argv, cwd=clone)
+        try:
+            document = json.loads(done.stdout or "{}")
+        except ValueError:
+            problems.append("%s printed no JSON: %s" % (" ".join(argv), (done.stderr or done.stdout)[:300]))
+            continue
+        for problem in document.get("problems") or []:
+            problems.append("%s: %s" % (argv[0], problem))
+        if not document.get("ok"):
+            problems.append("%s: not ok" % " ".join(argv))
+    return problems
+
+
+def _markers(clone):
+    """Files a merge left conflict markers in."""
+    found = []
+    for base, dirs, files in os.walk(clone):
+        dirs[:] = [name for name in dirs if name != ".git"]
+        for name in files:
+            path = os.path.join(base, name)
+            try:
+                with open(path, encoding="utf-8") as f:
+                    body = f.read()
+            except (OSError, UnicodeDecodeError):
+                continue
+            if "\n<<<<<<< " in body:
+                found.append(os.path.relpath(path, clone))
+    return sorted(found)
+
+
+def _conflict_path(line):
+    """The path a `CONFLICT (…)` line names, or None for the shapes that name none."""
+    for pattern in (r"Merge conflict in (.+?)\s*$", r"CONFLICT \([^)]*\): (.+?)\s*$"):
+        match = re.search(pattern, line)
+        if match:
+            return match.group(1)
+    return None
+
+
+def _program_names(bin_dir):
+    """The corpus's programs, the way the corpus test counts them: a file, or a directory with `main.rs`."""
+    for name in os.listdir(bin_dir):
+        path = os.path.join(bin_dir, name)
+        if name.endswith(".rs"):
+            yield name[:-3]
+        elif os.path.isfile(os.path.join(path, "main.rs")):
+            yield name
+
+
+def _merged_state(clone):
+    """What the merged tree holds, read the way the corpus test reads it."""
+    corpus = os.path.join(clone, "compiler", "corpus")
+    with open(os.path.join(corpus, "refusals.tsv"), encoding="utf-8") as f:
+        rows = [line.split("\t")[0] for line in f if line.strip() and not line.lstrip().startswith("#")]
+    programs = sorted(_program_names(os.path.join(corpus, "src", "bin")))
+    with open(os.path.join(corpus, "programs.tsv"), encoding="utf-8") as f:
+        table = [line.split("\t")[0].strip() for line in f
+                 if line.strip() and not line.lstrip().startswith("#")]
+    cases = sorted(name for name in os.listdir(os.path.join(clone, "conformance", "corpus", "slice"))
+                   if name.startswith("sim_"))
+    return {"cases": cases, "both_cases": len(cases) == 2,
+            "unique_rows": len(rows) == len(set(rows)) and len(table) == len(set(table)),
+            "bijection": table and sorted(table) == programs,
+            "rows": len(rows), "programs": len(programs), "table": len(table)}
+
+
+# --- the self-test ----------------------------------------------------------
+
+def mutate():
+    """Every rule, fed the change it refuses and the change it must allow."""
+    region = "<!-- sim:block (rendered from sim.json by scripts/sim_render.py) -->\nx\n<!-- /sim:block -->\n"
+    scoreboard_region = ("<!-- conformance:scoreboard (rendered from conformance/scoreboard.json by "
+                         "scripts/conformance.py) -->\nx\n<!-- /conformance:scoreboard -->\n")
+    scoreboard_other = scoreboard_region.replace("\nx\n", "\ny\n")
+    compat_region = ("<!-- compat:tree (rendered from results/inventory.json by scripts/check_compat_claims.py) "
+                     "-->\nx\n<!-- /compat:tree -->\n")
+    compat_other = compat_region.replace("\nx\n", "\ny\n")
+    other = "<!-- sim:block (rendered from sim.json by scripts/sim_render.py) -->\ny\n<!-- /sim:block -->\n"
+    floor = json.dumps({"min_cases": 10, "min_passed": 9})
+    cases = [
+        ("a rendered region edited by hand", True,
+         {"README.md": {"base_text": region, "head_text": other}}),
+        ("a rendered region carried with its renderer", False,
+         {"README.md": {"base_text": region, "head_text": other},
+          "scripts/sim_render.py": {"base_text": "x", "head_text": "y"}}),
+        ("a rendered region removed", True, {"README.md": {"base_text": region, "head_text": "nothing\n"}}),
+        ("a writer-owned region carried with its source", True,
+         {"README.md": {"base_text": scoreboard_region, "head_text": scoreboard_other},
+          "conformance/scoreboard.json": {"base_text": "{}", "head_text": '{"a": 1}'}}),
+        ("a re-measured page carried with its artifact", False,
+         {"docs/compat-inventory.md": {"base_text": compat_region, "head_text": compat_other},
+          "results/inventory.json": {"base_text": "{}", "head_text": '{"a": 1}'}}),
+        ("a region whose marker names no script", True,
+         {"README.md": {"base_text": "<!-- sim:block -->\nx\n<!-- /sim:block -->\n",
+                        "head_text": "<!-- sim:block -->\ny\n<!-- /sim:block -->\n"}}),
+        ("the scoreboard changed alone", True,
+         {"conformance/scoreboard.json": {"base_text": "{}", "head_text": '{"a": 1}'}}),
+        ("the scoreboard carried with its renderer", True,
+         {"conformance/scoreboard.json": {"base_text": "{}", "head_text": '{"a": 1}'},
+          "scripts/conformance.py": {"base_text": "x", "head_text": "y"}}),
+        ("the scoreboard carried with an unrelated committed file", True,
+         {"conformance/scoreboard.json": {"base_text": "{}", "head_text": '{"a": 1}'},
+          "conformance/floor.json": {"base_text": "{}", "head_text": "{}"}}),
+        ("a floor raised by a branch", True,
+         {"conformance/floor.json": {"base_text": floor,
+                                     "head_text": json.dumps({"min_cases": 11, "min_passed": 9})}}),
+        ("a floor lowered by a branch", True,
+         {"conformance/floor.json": {"base_text": floor,
+                                     "head_text": json.dumps({"min_cases": 9, "min_passed": 9})}}),
+        ("the corpus floor carried with its count", True,
+         {"compiler/corpus/floor.tsv": {"base_text": "min_programs\t51\n", "head_text": "min_programs\t51\nmin_refusals\t3\n"}}),
+        ("a corpus floor raised by a branch", True,
+         {"compiler/corpus/floor.tsv": {"base_text": "min_programs\t51\n", "head_text": "min_programs\t52\n"}}),
+        ("a case added and nothing else", False,
+         {"conformance/corpus/slice/new.rs": {"base_text": None, "head_text": "fn main() {}"}}),
+        ("a refusal row appended", False,
+         {"compiler/corpus/refusals.tsv": {"base_text": "a.rs\tBUSTY002\t`a`\n",
+                                           "head_text": "a.rs\tBUSTY002\t`a`\nb.rs\tBUSTY002\t`b`\n"}}),
+    ]
+    results = []
+    for name, expected, change in cases:
+        problems = judged(change)
+        results.append({"rule": name, "expected": expected, "failed": bool(problems),
+                        "ok": bool(problems) == expected, "problems": problems})
+    return results
+
+
+def report(ok, problems, text, extra=None):
+    if text:
+        print("ok" if ok else "not ok")
+        for problem in problems:
+            print("  " + problem)
+    else:
+        out = dict(extra or {})
+        out.update({"ok": ok, "problems": problems})
+        print(json.dumps(out, indent=2, sort_keys=True))
+    return 0 if ok else 2
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    what = ap.add_mutually_exclusive_group()
+    what.add_argument("--check", action="store_true", help="judge this branch against its merge base (default)")
+    what.add_argument("--simulate", action="store_true", help="two concurrent pull requests, merged in both orders")
+    what.add_argument("--mutate", action="store_true", help="prove each rule fails on the change it guards")
+    what.add_argument("--markers", action="store_true",
+                      help="tracked files a merge or a rebase left conflict markers in (the default of --check too)")
+    what.add_argument("--raise-floors", action="store_true",
+                      help="the writer: raise compiler/corpus/floor.tsv to what the corpus holds")
+    ap.add_argument("--legacy", action="store_true", help="with --simulate: add what a branch had to write before")
+    ap.add_argument("--writer", action="store_true",
+                    help="this caller is the writer on master (the `derive` job of .github/workflows/busty.yml); never inferred "
+                         "from a commit title, which a branch writes for itself")
+    ap.add_argument("--base", help="the revision to judge against (default: origin/master)")
+    ap.add_argument("--repo", default=ROOT, help="the repository to simulate in")
+    ap.add_argument("--text", action="store_true", help="human output; JSON is the default")
+    args = ap.parse_args(argv)
+
+    try:
+        if args.mutate:
+            results = mutate()
+            problems = ["%s: expected %s" % (row["rule"], "a failure" if row["expected"] else "no failure")
+                        for row in results if not row["ok"]]
+            return report(not problems, problems, args.text, {"mutations": results})
+        if args.simulate:
+            result = simulate(legacy=args.legacy, root=args.repo)
+            if "error" in result:
+                return report(False, [result["error"]], args.text, {"simulation": result})
+            problems = []
+            for order in result["orders"]:
+                where = "merging %s into %s" % (order["from_branch"], order["into"])
+                if not order["clean"]:
+                    problems.append("%s conflicted in %s" % (where, ", ".join(order["conflicts"]) or "?"))
+                if order["conflict_markers"]:
+                    problems.append("%s left markers in %s" % (where, ", ".join(order["conflict_markers"])))
+                if not order["both_cases"]:
+                    problems.append("%s lost a case: %s" % (where, order["cases"]))
+                if not order["unique_rows"]:
+                    problems.append("%s duplicated a row or a table entry" % where)
+                if not order["bijection"]:
+                    problems.append("%s left the corpus page and src/bin disagreeing" % where)
+            for path in result.get("carried") or []:
+                problems.append("a simulated branch carries %s, which is written on master" % path)
+            for name, branch_problems in (result.get("branches") or {}).items():
+                for problem in branch_problems:
+                    problems.append("simulated branch %s does not pass its own gate: %s" % (name, problem))
+            return report(result["ok"] and not problems, problems, args.text, {"simulation": result})
+        if args.raise_floors:
+            counts, changed = raise_corpus_floors()
+            return report(True, [], args.text, {"corpus": counts, "raised": changed})
+        if args.markers:
+            findings = marker_findings(ROOT)
+            problems = ["%s:%d carries a merge marker: %s" % (row["path"], row["line"], row["text"])
+                        for row in findings]
+            return report(not problems, problems, args.text, {"markers": findings})
+        base = base_of(args.base)
+        problems = check(args.base, writer=args.writer)
+        return report(not problems, problems, args.text, {"base": base})
+    except NoBase as e:
+        if args.text:
+            print("cannot resolve the base: %s" % e)
+        else:
+            print(json.dumps({"ok": False, "problems": [str(e)]}, indent=2))
+        return 4
+
+
+if __name__ == "__main__":
+    sys.exit(main())

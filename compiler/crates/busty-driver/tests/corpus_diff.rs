@@ -1,7 +1,7 @@
 //! The language core, against rustc: the differential corpus.
 //!
-//! `compiler/corpus/src/bin` holds fifty-eight programs that exercise exactly the
-//! constructs this layer implements — parameters and return types, typed and
+//! `compiler/corpus/src/bin` holds one program per construct this layer
+//! implements — parameters and return types, typed and
 //! inferred locals, integer and float arithmetic, comparison, calls (recursive,
 //! mutual and forward), `if`/`else`, `while`, `loop`, `break`/`continue`, early
 //! `return`, `println!` of integers and bools, structs (named, tuple and unit),
@@ -22,6 +22,12 @@
 //! (`E…`) is also compiled by rustc, which has to refuse it under that code: a
 //! table that only ever compares this compiler with itself would keep a wrong code
 //! green, which is how `E0580` survived a round here.
+//!
+//! Neither half keeps an exact count. The counts these tests assert are minima
+//! from `compiler/corpus/floor.tsv`, and the refusal table is held to the corpus
+//! by the bijection between its rows and the files in `refusals/` — so adding a
+//! program or a refusal is adding its file, and two branches that each add one
+//! touch no line in common.
 //!
 //! It needs `rustc`, `cc` and an LLVM IR assembler (`llc` or `clang`), which are
 //! the tools the shipped build requires; their absence fails the test rather than
@@ -92,14 +98,93 @@ fn run(binary: &Path) -> (String, Option<i32>) {
     (String::from_utf8_lossy(&output.stdout).into_owned(), output.status.code())
 }
 
+/// The corpus's anti-shrink floors: one `key<TAB>value` line per count, read from
+/// `compiler/corpus/floor.tsv`.
+///
+/// A floor is a minimum, so a case that is added never edits this table and two
+/// branches that each add one edit nothing in common. A key stated twice is an
+/// error — the resolved value would depend on line order, which is exactly what a
+/// `merge=union` resolution of this file can produce.
+fn floors(corpus: &Path) -> Vec<(String, usize)> {
+    let path = corpus.join("floor.tsv");
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let mut out: Vec<(String, usize)> = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let at = n + 1;
+        let (key, value) = line
+            .split_once('\t')
+            .unwrap_or_else(|| panic!("{}:{at}: `{line}` is not `key<TAB>value`", path.display()));
+        let key = key.trim();
+        let count: usize = value
+            .trim()
+            .parse()
+            .unwrap_or_else(|_| panic!("{}:{at}: `{value}` is not a count", path.display()));
+        assert!(
+            !out.iter().any(|(seen, _)| seen == key),
+            "{}:{at}: `{key}` is stated twice, so its value depends on line order",
+            path.display()
+        );
+        out.push((key.to_owned(), count));
+    }
+    out
+}
+
+/// One floor by name. A floor the table does not state fails the test rather than
+/// defaulting to zero: a missing bound is a bound that passes whatever ran.
+fn floor(corpus: &Path, key: &str) -> usize {
+    floors(corpus)
+        .into_iter()
+        .find(|(name, _)| name == key)
+        .unwrap_or_else(|| panic!("compiler/corpus/floor.tsv states no `{key}`"))
+        .1
+}
+
+/// The rows of `refusals.tsv` as `(file, code, phrase)`.
+fn refusal_rows(corpus: &Path) -> Vec<(String, String, String)> {
+    let table = std::fs::read_to_string(corpus.join("refusals.tsv")).expect("the refusal table");
+    table
+        .lines()
+        .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+        .map(|line| {
+            let mut fields = line.split('\t');
+            (
+                fields.next().expect("a file").trim().to_owned(),
+                fields.next().expect("a code").trim().to_owned(),
+                fields.next().expect("a phrase").trim().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// The refusals on disk, by file name.
+fn refusal_files(corpus: &Path) -> Vec<String> {
+    let mut files: Vec<String> = std::fs::read_dir(corpus.join("refusals"))
+        .expect("the corpus has refusals/")
+        .map(|entry| entry.expect("a directory entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
+        .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    files.sort();
+    files
+}
+
 #[test]
 fn every_corpus_program_prints_what_rustc_prints() {
     let corpus = repo_corpus();
     let names = programs(&corpus);
-    // An exact count, so a program cannot vanish unseen: the corpus grows with
-    // the language, and growing it means editing this number as well, which is
-    // the moment to notice one that went missing.
-    assert_eq!(names.len(), 58, "the corpus is fifty-eight programs: {names:?}");
+    // A floor, not an equal count: adding a program is adding its file, and the
+    // floor rises in the scheduled writer rather than in the branch that grew the
+    // corpus. A program that vanishes still falls below it and fails here.
+    let minimum = floor(&corpus, "min_programs");
+    assert!(
+        names.len() >= minimum,
+        "the corpus holds {} programs and the floor is {minimum}: one went missing: {names:?}",
+        names.len()
+    );
 
     let work = scratch("diff");
     let busty_target = work.join("busty");
@@ -194,24 +279,17 @@ fn first_error_code(output: &str) -> Option<(String, String)> {
 #[test]
 fn every_refusal_carries_its_code_and_names_what_it_met() {
     let corpus = repo_corpus();
-    let table = std::fs::read_to_string(corpus.join("refusals.tsv")).expect("the refusal table");
-    let entries: Vec<(String, String, String)> = table
-        .lines()
-        .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
-        .map(|line| {
-            let mut fields = line.split('\t');
-            (
-                fields.next().expect("a file").trim().to_owned(),
-                fields.next().expect("a code").trim().to_owned(),
-                fields.next().expect("a phrase").trim().to_owned(),
-            )
-        })
-        .collect();
-    // Exact, for the same reason as the program count: a row that disappears is a
-    // construct the table no longer says it refuses. It falls only when a construct
-    // moves to `src/bin` — `cast.rs` and `reference_type.rs` did, as the two
-    // programs above them in that directory now show the surface they exercised.
-    assert_eq!(entries.len(), 188, "the refusal table has {} entries", entries.len());
+    let entries = refusal_rows(&corpus);
+    // A floor, not an equal count, for the same reason as the program count. What
+    // keeps the table honest is the bijection in `the_refusal_table_names_every_
+    // refusal_once` below: every file in `refusals/` has exactly one row naming it,
+    // so a row cannot vanish with its coverage and a row cannot be stated twice.
+    let minimum = floor(&corpus, "min_refusals");
+    assert!(
+        entries.len() >= minimum,
+        "the refusal table has {} entries and the floor is {minimum}",
+        entries.len()
+    );
 
     let out = scratch("refusals");
     let mut failures: Vec<String> = Vec::new();
@@ -293,21 +371,19 @@ fn every_refusal_carries_its_code_and_names_what_it_met() {
 #[test]
 fn every_rustc_code_in_the_table_is_the_code_rustc_gives() {
     let corpus = repo_corpus();
-    let table = std::fs::read_to_string(corpus.join("refusals.tsv")).expect("the refusal table");
-    let rows: Vec<(String, String)> = table
-        .lines()
-        .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
-        .map(|line| {
-            let mut fields = line.split('\t');
-            (
-                fields.next().expect("a file").trim().to_owned(),
-                fields.next().expect("a code").trim().to_owned(),
-            )
-        })
+    let rows: Vec<(String, String)> = refusal_rows(&corpus)
+        .into_iter()
+        .map(|(file, code, _)| (file, code))
         .filter(|(_, code)| code.starts_with('E'))
         .collect();
-    // Exact, like the other counts: a row added beside a row downgraded to a
-    assert_eq!(rows.len(), 96, "the table has {} rows carrying a rustc code", rows.len());
+    // A floor, like the other counts: a row downgraded from an `E…` code to ours
+    // slips past a minimum, and the rustc half of that row then verifies nothing.
+    let minimum = floor(&corpus, "min_rustc_rows");
+    assert!(
+        rows.len() >= minimum,
+        "the table has {} rows carrying a rustc code and the floor is {minimum}",
+        rows.len()
+    );
 
     let out = scratch("rustc-codes");
     let mut failures: Vec<String> = Vec::new();
@@ -350,22 +426,94 @@ fn every_rustc_code_in_the_table_is_the_code_rustc_gives() {
 /// programs have to stay in step with each other: a program whose construct is
 /// refused, or a refusal whose construct compiles, is a statement that drifted.
 #[test]
-fn the_refusal_table_has_no_duplicate_rows() {
+fn the_refusal_table_names_every_refusal_once() {
     let corpus = repo_corpus();
-    let table = std::fs::read_to_string(corpus.join("refusals.tsv")).expect("the refusal table");
-    let mut seen: Vec<String> = Vec::new();
-    for line in table.lines().filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#')) {
-        let file = line.split('\t').next().unwrap_or_default().trim().to_owned();
-        assert!(!seen.contains(&file), "{file} appears twice in the refusal table");
+    let entries = refusal_rows(&corpus);
+    let mut seen: Vec<&str> = Vec::new();
+    for (file, _, _) in &entries {
+        assert!(!seen.contains(&file.as_str()), "refusals.tsv names {file} twice");
         seen.push(file);
     }
-    let on_disk: Vec<String> = std::fs::read_dir(corpus.join("refusals"))
-        .expect("the refusals directory")
-        .map(|entry| entry.expect("an entry").path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
-        .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+    let missing: Vec<&str> = seen
+        .iter()
+        .copied()
+        .filter(|file| !corpus.join("refusals").join(file).is_file())
         .collect();
-    for file in &on_disk {
-        assert!(seen.contains(file), "refusals/{file} is not in refusals.tsv: a refusal nothing asserts");
+    assert!(missing.is_empty(), "refusals.tsv names files that are not in refusals/: {missing:?}");
+    // The other direction, and the reason this table is `merge=union`: a row that
+    // disappears takes its file's coverage with it and nothing else notices.
+    let unrowed: Vec<String> =
+        refusal_files(&corpus).into_iter().filter(|file| !seen.contains(&file.as_str())).collect();
+    assert!(
+        unrowed.is_empty(),
+        "these files are in refusals/ and no row in refusals.tsv asserts them, so nothing checks what they \
+         refuse: {unrowed:?}"
+    );
+}
+
+/// `programs.tsv` states one row per program, and this test is what holds it there.
+///
+/// The rows live in their own file because `merge=union` — which is what lets two
+/// branches that each add a program merge without a person — cannot tell a table row
+/// from a sentence. The page's table is rendered from this file by
+/// `scripts/compiler_corpus.py`, and the page itself holds the prose, which merges as
+/// text.
+#[test]
+fn programs_tsv_names_every_program_once() {
+    let corpus = repo_corpus();
+    let table = std::fs::read_to_string(corpus.join("programs.tsv")).expect("the program table");
+    let rowed: Vec<String> = table
+        .lines()
+        .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+        .map(|line| line.split('\t').next().unwrap_or_default().trim().to_owned())
+        .collect();
+    let mut seen: Vec<&str> = Vec::new();
+    for name in &rowed {
+        assert!(!seen.contains(&name.as_str()),
+                "programs.tsv states {name} twice, which is a merge that kept both sides of one edit");
+        seen.push(name);
+    }
+    let programs = programs(&corpus);
+    let unrowed: Vec<&String> = programs.iter().filter(|name| !seen.contains(&name.as_str())).collect();
+    assert!(
+        unrowed.is_empty(),
+        "these programs are in src/bin and have no row in programs.tsv, so nothing says what they pin: \
+         {unrowed:?}"
+    );
+    let missing: Vec<&str> =
+        seen.iter().copied().filter(|name| !programs.iter().any(|program| program == name)).collect();
+    assert!(missing.is_empty(), "programs.tsv states programs that are not in src/bin: {missing:?}");
+}
+
+#[test]
+fn the_corpus_page_publishes_no_program_count() {
+    // A count in the prose is a second copy of a number the directory already
+    // holds, and it moves in every branch that adds a program — which is one
+    // line of every such branch's diff, and the line two branches both write.
+    // The page tabulates the programs; how many there are is the directory.
+    let corpus = repo_corpus();
+    let page = std::fs::read_to_string(corpus.join("README.md")).expect("the corpus page").to_lowercase();
+    // Ten and up, because that is where a claim about the corpus lives — the page
+    // has never held fewer. A count below ten in this page's prose counts something
+    // inside one program ("two programs in one block", of the `[[bin]]` table this
+    // file explains), and forbidding those words would forbid the explanation.
+    let spelled = ["ten", "eleven", "twelve", "twenty", "thirty", "forty", "fifty", "sixty",
+                   "seventy", "eighty", "ninety", "hundred"];
+    for word in spelled {
+        assert!(
+            !page.contains(&format!("{word} program")),
+            "the corpus page states a program count (`{word} program…`): how many programs there are is \
+             what `src/bin` holds, and a copy of it moves in every branch that adds one"
+        );
+    }
+    for (at, _) in page.match_indices(" program") {
+        let before = page[..at].trim_end();
+        let word: String = before.chars().rev().take_while(|c| c.is_ascii_digit()).collect();
+        assert!(
+            word.is_empty(),
+            "the corpus page states a program count (`{} program…`): how many programs there are is what \
+             `src/bin` holds",
+            word.chars().rev().collect::<String>()
+        );
     }
 }
