@@ -110,7 +110,8 @@ because they are runtime behaviour this layer deliberately does not implement:
   path to run it on. There is no case here whose observable behaviour depends on
   it, because a program that panics is not a program this front end accepts.
 - **Boxes and drop glue.** `Box<T>` is one `malloc`-sized allocation holding the
-  value, freed with libc's `free`; `Box::new`, `*b`, `&*b`, `&mut *b`, `*b = v`,
+  value, freed with libc's `free`; `Box::new`, `*b`, `&*b` and `&mut *b` of a
+  struct or enum pointee, `*b = v`,
   field reads and writes through the box, a value moved out of it, and a method
   borrowed through it are all lowered — including a field read off a `Box` that is
   not a local place (`Box::new(P { x: 5 }).x`). Drop glue runs for a body's locals and
@@ -171,25 +172,31 @@ because they are runtime behaviour this layer deliberately does not implement:
     header is the spelling that both compilers accept.
   - **A user `Deref`/`DerefMut` impl is reached by method calls, one level deep.**
     `w.method()` on a wrapper whose `Target` has `method` runs the wrapper's own
-    `deref` first. Three shapes rustc lowers through the same impl are refused by
-    name here rather than reported as a diagnostic on a program rustc accepts:
-    field access through a user `Deref` (`w.field`, which rustc autoderefs and
-    this build does not), a *place* use of `*w` (`&*w`, `&mut *w`, `*w = v`), and
-    any dereference level. `Box`'s own dereference is the language's and is
+    `deref` first. What rustc reaches through the same impl and this build does
+    not is refused by name rather than reported as a diagnostic on a program
+    rustc accepts: field access through a user `Deref` (`w.field`, which rustc
+    autoderefs), a *place* use of `*w` (`&*w`, `&mut *w`, `*w = v`), a write
+    through it (`*w = v`), and a method more than one wrapper deep. A name that
+    exists on no level keeps its `E0609`/`E0599`. `Box`'s own dereference is the language's and is
     not a `Deref` impl.
   - **A box held in a struct field is reached, not moved out of.** Read and copy
     (`h.b.v`, `*h.b` where the pointee is `Copy`) lower; moving the pointee out
     (`let x = *h.b;`) is refused by name with `BUSTY002`, because it is the same
     partial move the field read refuses — the parent would free the box and drop the
     pointee again.
-  - **A *write* whose place mixes stars and fields is refused** (`*h.b = v`,
-    `(*h).x = v`). A place here is written as leading stars and then fields, so
-    rustc's `*(h.b)` and its `(*h).b` are one tree and there is nowhere to keep them
-    apart; the write declines rather than landing in whichever program the walk
-    happens to reach. Whole-place writes through a box (`*b = v`) and field writes
-    through a plain struct (`h.b = v`) are unaffected.
-  - **A move out of a reference is refused** (`let x = *r;` for `r: &mut T`):
-    rustc's E0507, declined by name here because a reference has no box to release.
+  - **A *write* whose place mixes stars and fields is refused** (`*h.b = v`). A
+    place here is written as leading stars and then fields, so rustc's `*(h.b)` and
+    its `(*h).b` are one tree and there is nowhere to keep them apart; the write
+    declines rather than landing in whichever program the walk happens to reach.
+    The parenthesised spelling is refused earlier, by the parser, which does not
+    accept a parenthesised base as a place at all. Whole-place writes through a box
+    (`*b = v`) and field writes through a plain struct (`h.b = v`) are unaffected.
+  - **A value read through a reference is refused when it would move.** `let x = *r;`
+    and `match *r { .. }` want the value behind the reference; rustc gives E0507 for
+    the first and matches in place for the second, and this build has no lowering for
+    either — a reference owns no storage to release, so both decline by name. The
+    place forms do lower: `&*r`, `*r = v`, a field read or write through `r`, and
+    `match r { .. }`.
   - **A by-value receiver through a box is refused** by name: moving the value on
     the heap into a `self` parameter is a dereference-and-move this build has no
     lowering for, and `Box`'s `Deref` cannot be called explicitly to fake one.

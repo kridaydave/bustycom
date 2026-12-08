@@ -5425,7 +5425,7 @@ impl<'a> Checker<'a> {
                     // and this build declines by name.
                     let root_is_box = matches!(self.representative(self.locals[place.local as usize].ty), Ty::Box(_));
                     if !root_is_box {
-                        refusal(self.diags, span, "moving a value out of a reference (`let x = *r;`)");
+                        refusal(self.diags, span, "a value read through a reference (`let x = *r;`, `match *r`)");
                         return Err(());
                     }
                     if let [TProjection::Deref] = place.projections.as_slice() {
