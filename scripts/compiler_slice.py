@@ -203,6 +203,13 @@ def render(subject, artifact):
             stamp["defs"], stamp["hir"], stamp["bodies"]))
     lines.append("")
     lines.extend(textwrap.wrap(
+        "The defs, hir and bodies columns are the store rows of the program itself: the synthesised "
+        "`std` prelude is spliced into the crate root before lowering and sits in the same store, so "
+        "its rows are set aside rather than counted here (the artifact keeps the library's share as "
+        "`prelude_rows`).",
+        width=100))
+    lines.append("")
+    lines.extend(textwrap.wrap(
         "Peak over the run: **%d kB**; %d phases stamped once each, in the driver's order; the module "
         "was assembled by `%s` and the object linked by `%s`. The subject is `%s` at sha256 `%s`. "
         "Measured on the device `%s`, not in CI, and re-derived by `./scripts/compiler_slice.py` from "
@@ -421,6 +428,10 @@ def measure(subject):
                  "because the pass fuses them per item. A debug build of the driver compiling one "
                  "small crate: these are process-floor readings, not a budget claim.",
         "stamps": stamps.get("stamps", []),
+        # The store rows the columns leave out. Not rendered: every figure in the
+        # block is one `--check` re-derives, and a number no check reads is a claim
+        # with nothing behind it.
+        "prelude_rows": stamps.get("prelude_rows"),
     }
     shutil.rmtree(work, ignore_errors=True)
     return artifact

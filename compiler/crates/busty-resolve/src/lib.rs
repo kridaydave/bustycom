@@ -48,8 +48,8 @@ use busty_store::{
     TyData, TyId, TyKind, VariantDef, VariantLayout,
 };
 use busty_syntax::{
-    BoundTree, ConstTree, EnumTree, ExprKind, FieldsStyle, FnTree, ImplTree, ItemData, ItemTree, ModTree, ParsedFile,
-    ReceiverKind, StructTree, TraitTree, TySrc, UseLeaf, Vis,
+    BoundTree, ConstTree, EnumTree, ExprKind, ExprTree, FieldsStyle, FnTree, ImplTree, ItemData, ItemTree, ModTree,
+    ParsedFile, ReceiverKind, StructTree, TraitTree, TySrc, UseLeaf, Vis,
 };
 
 /// The dependencies this compilation can name, in `--extern` order. Empty in
@@ -249,6 +249,24 @@ pub enum ConstVal {
     Bool(bool),
 }
 
+/// One module-level `const` or `static`: its declared type, and the initialiser
+/// the checker expands where the value is read.
+///
+/// The initialiser is kept as a source expression rather than folded here: a
+/// constant may build a generic tuple struct (`Align8([0u8; 512])`), whose
+/// instantiation only the checker can name, so the value is checked in the
+/// constant's own module at the read site and inlined there.
+#[derive(Clone, Debug)]
+pub struct ValueItem {
+    pub def: DefId,
+    pub module: ModuleId,
+    pub name: String,
+    pub ty: Ty,
+    pub value: ExprTree,
+    pub is_static: bool,
+    pub span: Span,
+}
+
 /// One associated constant: `const K: i64 = 5;`.
 #[derive(Clone, Debug)]
 pub struct ConstDef {
@@ -335,6 +353,8 @@ pub struct Resolution {
     pub traits: Vec<TraitDef>,
     pub impls: Vec<ImplHeader>,
     pub consts: Vec<ConstDef>,
+    /// Every module-level `const` and `static`, keyed by def.
+    pub values: Vec<ValueItem>,
     /// The module every item was declared in, keyed by def: the context a body's
     /// paths are resolved from, and the module a private item is readable in.
     pub places: Vec<(DefId, ModuleId)>,
@@ -433,6 +453,11 @@ impl Resolution {
     /// one in the value namespace.
     pub fn lookup_value(&self, store: &Store, module: ModuleId, name: &str) -> Option<DefId> {
         self.binding(store, module, name, Namespace::Value).map(|entry| entry.def)
+    }
+
+    /// A module-level constant or static by def.
+    pub fn value_item(&self, def: DefId) -> Option<&ValueItem> {
+        self.values.iter().find(|item| item.def == def)
     }
 
     /// The item a *type* name names in `module`, if the module declares or
@@ -593,7 +618,16 @@ impl Resolution {
             }
             _ => {}
         }
-        let _ = store;
+        // `std` is the crate's own prelude, spliced in at the root, and rustc's
+        // `std` is reachable from every module because it is an extern crate. A
+        // path whose first name is `std` therefore starts at the root wherever it
+        // is written, unless a module here declares a `std` of its own — which
+        // shadows it, exactly as a user's module shadows nothing else rustc has.
+        if consumed == 0 && segments[0] == "std" && self.child(store, module, "std").is_none() {
+            if self.child(store, CRATE_ROOT, "std").is_some() {
+                module = CRATE_ROOT;
+            }
+        }
         Ok((module, consumed))
     }
 
@@ -760,7 +794,22 @@ impl Resolution {
 
     /// The trait a name names, if the crate declares one.
     pub fn lookup_trait(&self, store: &Store, name: &str) -> Option<&TraitDef> {
-        self.traits.iter().find(|trait_def| store.get_str(store.defs[trait_def.def as usize].name) == Some(name))
+        if let Some(found) =
+            self.traits.iter().find(|trait_def| store.get_str(store.defs[trait_def.def as usize].name) == Some(name))
+        {
+            return Some(found);
+        }
+        // A trait the crate does not declare but the prelude provides: `From` is
+        // nameable, plain or through `core::fmt::`-style path, and an `impl` of it
+        // carries its methods like any other impl.
+        let last = name.rsplit("::").next().unwrap_or(name);
+        let qualifier = name.strip_suffix(last).map(|head| head.trim_end_matches("::")).unwrap_or("");
+        if builtin_trait(last) && (qualifier.is_empty() || builtin_trait_module(qualifier)) {
+            return self.traits.iter().find(|trait_def| {
+                trait_def.name == last && store.get_str(store.defs[trait_def.def as usize].name) == Some(last)
+            });
+        }
+        None
     }
 
     pub fn trait_of(&self, def: DefId) -> Option<&TraitDef> {
@@ -836,7 +885,7 @@ impl Resolution {
     /// it has to wait for the argument rather than be judged against the variable.
     pub fn is_closed(&self, ty: Ty) -> bool {
         match ty {
-            Ty::Bool | Ty::Unit | Ty::Never | Ty::Int(_) | Ty::Float(_) => true,
+            Ty::Bool | Ty::Char | Ty::Unit | Ty::Never | Ty::Int(_) | Ty::Float(_) => true,
             Ty::Ref { def, .. } => self.is_closed(Ty::Adt(def)),
             Ty::AppRef { app, .. } => self.is_closed(Ty::App(app)),
             Ty::Adt(_) | Ty::App(_) => match self.shape(ty) {
@@ -1432,6 +1481,43 @@ impl Footprint for Resolution {
     }
 }
 
+/// The trait names the prelude provides without a declaration: an `impl` of one
+/// names a trait this crate does not declare, and this build carries the methods
+/// without a bound it could check.
+pub fn builtin_trait(name: &str) -> bool {
+    matches!(
+        name,
+        "From" | "Into" | "TryFrom" | "TryInto" | "Default" | "Clone" | "Copy" | "PartialEq" | "Eq" | "Display" | "Debug"
+    )
+}
+
+/// The modules a prelude trait is reachable through: naming one anywhere else
+/// (`std::nonexistent::From`) is a path that does not exist.
+pub fn builtin_trait_module(qualifier: &str) -> bool {
+    matches!(
+        qualifier,
+        "core" | "std" | "core::fmt" | "std::fmt" | "core::convert" | "std::convert" | "core::default"
+            | "std::default" | "core::clone" | "std::clone" | "core::cmp" | "std::cmp"
+    )
+}
+
+/// The methods a builtin trait requires of an impl. An `impl` missing one is
+/// rustc's E0046, which is what keeps `impl From<u8> for S {}` from compiling.
+pub fn builtin_trait_required(name: &str) -> &'static [&'static str] {
+    match name {
+        "From" => &["from"],
+        "Into" => &["into"],
+        "TryFrom" => &["try_from"],
+        "TryInto" => &["try_into"],
+        "Default" => &["default"],
+        "Clone" => &["clone"],
+        "PartialEq" => &["eq"],
+        "Eq" | "Copy" => &[],
+        "Display" | "Debug" => &["fmt"],
+        _ => &[],
+    }
+}
+
 /// The macros expansion implements. A path that is not here is refused with
 /// `BUSTY002` by name, never silently treated as an unresolved name.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1553,6 +1639,22 @@ fn register_items<'a>(
                     register_type_name(store, res, module, *def, &t.name, &Vis::Public, item.span, diags);
                     res.traits.push(TraitDef { def: *def, name: t.name.clone(), methods: Vec::new(), consts: Vec::new() });
                     pending.push((*def, PendingItem::Trait(t), module));
+                }
+            }
+            // A module-level `const`/`static` is a name in the value namespace,
+            // and its declared type is read once every type exists.
+            (ItemData::Const(c), def_kind::CONST) => {
+                if c.mutable {
+                    refusal(diags, item.span, "a `static mut` (only an immutable `static` is a value here)");
+                } else if c.value.is_none() {
+                    diags.error(
+                        Code::NOT_BUILT,
+                        item.span,
+                        format!("the constant `{}` has no value", c.name),
+                    );
+                } else {
+                    register_name(store, res, module, *def, &c.name, &c.visibility, item.span, diags);
+                    pending.push((*def, PendingItem::Const(c), module));
                 }
             }
             (ItemData::Impl(tree), def_kind::IMPL) => {
@@ -1888,6 +1990,20 @@ fn resolve_leaf(
     }
     let mut written: Vec<String> = path.to_vec();
     written.push(last.clone());
+    // A name under `std` that this build does not declare: the library here is the
+    // prelude's own (`io`, `fs`, `str`, `result`, `option`), and rustc would
+    // resolve the rest from a sysroot this build reads nothing of. Refused by name
+    // rather than reported unresolved, which would claim rustc refuses a program
+    // it accepts.
+    if written.len() > 1 && written[0] == "std" {
+        return Err(PathError {
+            code: Code::UNSUPPORTED,
+            message: format!(
+                "a `std` path this build does not declare is not implemented in this build: `{}` (the prelude declares `std::io`, `std::fs`, `std::str`, `std::result` and `std::option`)",
+                written.join("::")
+            ),
+        });
+    }
     Err(PathError { code: Code::UNRESOLVED_IMPORT, message: format!("unresolved import `{}`", written.join("::")) })
 }
 
@@ -1946,6 +2062,21 @@ fn leaf_modules(
                 });
             }
             None => {
+                // A name under `std` that this build does not declare: the
+                // library's surface here is the prelude's own (`io`, `fs`, `str`,
+                // `result`, `option`), and rustc would resolve the rest from a
+                // sysroot this build reads nothing of. Refused by name rather than
+                // reported unresolved, which would claim rustc refuses a program it
+                // accepts.
+                if written.len() > 1 && written[0] == "std" {
+                    return Err(PathError {
+                        code: Code::UNSUPPORTED,
+                        message: format!(
+                            "a `std` path this build does not declare is not implemented in this build: `{}` (the prelude declares `std::io`, `std::fs`, `std::str`, `std::result` and `std::option`)",
+                            written.join("::")
+                        ),
+                    });
+                }
                 return Err(PathError {
                     code: Code::UNRESOLVED_IMPORT,
                     message: format!("unresolved import `{}`", written.join("::")),
@@ -2086,7 +2217,7 @@ fn bind_item(
             // every one of them, as rustc does.
             let mut namespaces: Vec<Namespace> = Vec::new();
             match kind_of(store, def) {
-                def_kind::STRUCT | def_kind::ENUM => namespaces.push(Namespace::Type),
+                def_kind::STRUCT | def_kind::ENUM | def_kind::TRAIT => namespaces.push(Namespace::Type),
                 def_kind::FN | def_kind::METHOD => namespaces.push(Namespace::Value),
                 _ => {}
             }
@@ -2194,6 +2325,7 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
         traits: Vec::new(),
         impls: Vec::new(),
         consts: Vec::new(),
+        values: Vec::new(),
         places: Vec::new(),
         unit_structs: Vec::new(),
         enum_variants: Vec::new(),
@@ -2269,6 +2401,9 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
             PendingItem::Struct(s) => generic_params(store, &mut res, *module, &s.generics, diags),
             PendingItem::Enum(e) => generic_params(store, &mut res, *module, &e.generics, diags),
             PendingItem::Trait(_) => Some(vec![GenericParam { name: "Self".to_owned(), bounds: Vec::new(), call: None, span: Span::DUMMY }]),
+            // A constant has no parameters of its own: a generic constant is a
+            // construct this build refuses by name rather than guesses.
+            PendingItem::Const(_) => None,
         };
         if let Some(params) = params {
             if !params.is_empty() {
@@ -2345,6 +2480,32 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
         }
     }
 
+    // 4b. Module-level constants: their declared type, which every read site is
+    //     checked against. The initialiser is kept for the checker to expand
+    //     where the value is used, so a constant that builds a generic tuple
+    //     struct needs no instantiation here.
+    for (def, item, module) in &pending {
+        let PendingItem::Const(c) = item else { continue };
+        if c.value.is_none() {
+            continue;
+        }
+        let Some(value) = c.value.clone() else { continue };
+        let span = store.defs.get(*def as usize).map(|row| Span::new(row.file, row.span_lo, 0)).unwrap_or(Span::DUMMY);
+        let scope = Scope { params: &[], self_ty: None };
+        let what = format!("the type of `{}`", c.name);
+        if let Some(ty) = ty_of(store, &mut res, *module, &c.ty, &scope, &what, span, diags) {
+            res.values.push(ValueItem {
+                def: *def,
+                module: *module,
+                name: c.name.clone(),
+                ty,
+                value,
+                is_static: c.is_static,
+                span,
+            });
+        }
+    }
+
     // 5. Traits: the promises a bound and an impl are checked against.
     let traits: Vec<(DefId, &TraitTree, ModuleId)> = pending
         .iter()
@@ -2355,6 +2516,26 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
         .collect();
     for (def, tree, module) in &traits {
         register_trait(store, &mut res, *module, *def, tree, diags);
+    }
+
+    // 5b. A trait the crate does not declare but the prelude provides (`From`,
+    //     `Display`) gets a row of its own, so an impl of it names a trait and
+    //     the impl's methods are reachable through it.
+    let mut external: Vec<String> = Vec::new();
+    for (_, tree, _) in impls.iter() {
+        let Some(path) = &tree.trait_path else { continue };
+        let last = path.rsplit("::").next().unwrap_or(path.as_str()).to_owned();
+        if res.traits.iter().any(|trait_def| trait_def.name == last) || !builtin_trait(&last) {
+            continue;
+        }
+        if !external.iter().any(|seen| seen == &last) {
+            external.push(last);
+        }
+    }
+    for name in external {
+        let interned = store.intern_str(&name);
+        let def = store.add_def(DefRow { span_lo: 0, file: busty_span::FileId(0), name: interned, kind: def_kind::OTHER, sig: 0, parent: 0 });
+        res.traits.push(TraitDef { def, name: name.clone(), methods: Vec::new(), consts: Vec::new() });
     }
 
     // 6. The impls: each one's self type, the defs lowering wrote for its methods,
@@ -2409,6 +2590,7 @@ fn find_builtins(store: &Store, res: &Resolution) -> Builtins {
 /// One item's shape before its field types are resolved.
 enum PendingItem<'a> {
     Fn(&'a FnTree),
+    Const(&'a ConstTree),
     Struct(&'a StructTree),
     Enum(&'a EnumTree),
     Trait(&'a TraitTree),
@@ -2628,6 +2810,17 @@ fn ty_of(
         TySrc::Int(int) => Some(Ty::Int(*int)),
         TySrc::Float(float) => Some(Ty::Float(*float)),
         TySrc::Bool => Some(Ty::Bool),
+        TySrc::Char => Some(Ty::Char),
+        // `str` is unsized: it is only a type behind a reference, and `&str`
+        // arrives here already spelled as the slice of bytes it is.
+        TySrc::Str => {
+            diags.error(
+                Code::TRAIT_NOT_IMPLEMENTED,
+                span,
+                format!("the size for values of type `str` cannot be known at compilation time: {what}"),
+            );
+            None
+        }
         // `Self` inside an `impl` or a `trait` is that block's type, exactly as
         // rustc resolves it.
         TySrc::Named(name) if name == "Self" => match scope.self_ty {
@@ -2641,6 +2834,14 @@ fn ty_of(
                 None
             }
         },
+        TySrc::Str => {
+            diags.error(
+                Code::TRAIT_NOT_IMPLEMENTED,
+                span,
+                format!("the size for values of type `str` cannot be known at compilation time: {what} needs `&str`"),
+            );
+            None
+        }
         TySrc::Named(name) => {
             if let Some(index) = scope.params.iter().position(|param| &param.name == name) {
                 return Some(Ty::Param(index as u32));
@@ -2663,6 +2864,14 @@ fn ty_of(
                         Code::GENERIC_ARGS,
                         span,
                         format!("missing generics for struct `Vec`: expected 1 generic argument, found 0: {what}"),
+                    );
+                    None
+                }
+                None if name == "Option" => {
+                    diags.error(
+                        Code::GENERIC_ARGS,
+                        span,
+                        format!("missing generics for enum `Option`: expected 1 generic argument, found 0: {what}"),
                     );
                     None
                 }
@@ -2708,6 +2917,30 @@ fn ty_of(
             if scope.params.iter().any(|param| &param.name == name) {
                 refusal(diags, span, &format!("applying a type parameter to arguments (`{name}<…>`)"));
                 return None;
+            }
+            // `Option<T>` is built in: the tag-and-payload shape `Vec::pop`
+            // already returns, now nameable and constructible.
+            if name == "Option" && res.lookup_type(store, module, name).is_none() {
+                if args.len() != 1 {
+                    diags.error(
+                        Code::GENERIC_ARGS,
+                        span,
+                        format!("wrong number of type arguments for `Option`: expected 1, found {}", args.len()),
+                    );
+                    return None;
+                }
+                let inner = ty_of(store, res, module, &args[0], scope, what, span, diags)?;
+                return match ElemTy::of(inner) {
+                    Some(elem) => Some(Ty::Option { elem }),
+                    None => {
+                        refusal(
+                            diags,
+                            span,
+                            &format!("an `Option` of `{}` (an option's payload is a number, a bool, a struct or an enum)", inner.name()),
+                        );
+                        None
+                    }
+                };
             }
             // `Vec<T>` is built in, beside the array and the slice, and a crate
             // declaring its own `Vec` shadows it the way it shadows a prelude name.
@@ -2782,6 +3015,16 @@ fn ty_of(
                     None
                 }
             }
+        }
+        // `&str` is a value of two words — a pointer and a length — and not a
+        // reference to a sized pointee, so it is its own type. A `&mut str` is
+        // refused: nothing here can write one.
+        TySrc::Ref { mutable: false, of } if matches!(of.as_ref(), TySrc::Str) => {
+            Some(Ty::Str)
+        }
+        TySrc::Ref { mutable: true, of } if matches!(of.as_ref(), TySrc::Str) => {
+            refusal(diags, span, "a `&mut str`");
+            None
         }
         TySrc::Ref { mutable, of } => match ty_of(store, res, module, of, scope, what, span, diags) {
             Some(Ty::Adt(def)) => Some(Ty::Ref { def, mutable: *mutable }),
@@ -2976,7 +3219,7 @@ fn resolve_adt(
     diags: &mut Diags,
 ) -> Option<AdtDef> {
     match item {
-        PendingItem::Fn(_) | PendingItem::Trait(_) => None,
+        PendingItem::Fn(_) | PendingItem::Trait(_) | PendingItem::Const(_) => None,
         PendingItem::Struct(s) => {
             let fields = resolve_fields(store, res, module, &s.fields, scope, &format!("a field of `{}`", s.name), diags)?;
             let elements: u64 = fields.iter().map(|field| aggregate_elements(res, field.ty)).sum();
@@ -3444,6 +3687,32 @@ fn register_impl(
         },
         None => None,
     };
+
+    // A builtin trait's methods are not declared in this crate, so the impl is
+    // checked against the names the trait is known to require: `impl From<u8> for
+    // S {}` is rustc's E0046, not an empty impl of a method-less trait.
+    if let Some(trait_def) = trait_def {
+        if let Some(name) = res.trait_of(trait_def).map(|trait_def| trait_def.name.clone()) {
+            if builtin_trait(&name) && res.trait_of(trait_def).is_some_and(|t| t.methods.is_empty()) {
+                let missing: Vec<&str> = builtin_trait_required(&name)
+                    .iter()
+                    .copied()
+                    .filter(|method| !tree.methods.iter().any(|f| f.name == *method))
+                    .collect();
+                if !missing.is_empty() {
+                    diags.error(
+                        Code::MISSING_TRAIT_ITEM,
+                        tree.self_ty_span,
+                        format!(
+                            "not all trait items implemented, missing: {}",
+                            missing.iter().map(|name| format!("`{name}`")).collect::<Vec<_>>().join(", ")
+                        ),
+                    );
+                    return;
+                }
+            }
+        }
+    }
 
     // The self type: `Pair<T>` for a generic impl, `Pair<i32>` or `i64` for a
     // concrete one. An inherent impl is only for a struct or an enum this crate

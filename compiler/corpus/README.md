@@ -2,7 +2,7 @@
 
 Two directories, one test:
 
-- `src/bin/` — thirty-four programs this compiler must compile **and run like rustc**.
+- `src/bin/` — thirty-eight programs this compiler must compile **and run like rustc**.
   One of them, `p28_modules`, is a directory: a crate root `main.rs` and the modules
   its `mod` declarations reach.
   `crates/busty-driver/tests/corpus_diff.rs` builds all of them twice through the
@@ -56,11 +56,11 @@ comparison. Neither is a discovery.
 | `p29_arrays` | `[T; N]` with its length, the literal and the repeat form, an index read and an index write, an array as a parameter and as a return type, an array of structs, `&arr` read as a slice |
 | `p30_slices` | `&[T]` and `&mut [T]` parameters, `&arr`/`&mut arr` coercing to a slice and `&mut [T]` narrowing to `&[T]`, `len()` on an array, a slice, a subslice and a borrow passed through a generic function, subslices `..b`, `a..`, `a..b`, `a..=b` and `..`, `for` over a range and over a slice with `break` and `continue` |
 | `p31_index_panic` | an index past the end at run time: the same stdout and the same exit status, 101, as rustc's binary (the message it writes to stderr is rustc's; the panic line around it is this build's, and no rig compares stderr) |
-<<<<<<< HEAD
-| `p33_fmt` | `core::fmt`: `Display` and `Debug` on a user type, dispatched by `{}` and `{:?}`, written through `write!` and `Formatter::write_str`, ending in the nominal `fmt::Result::Ok(())`, plus `{{`/`}}` literal braces, `format!` into a `String` (raw through `{}`, quoted through `{:?}`), the `\0`/`\u{..}` escapes `{:?}` puts on a `str`'s control bytes, and `eprintln!` off stdout |
-=======
 | `p32_vec` | `Vec` through `Vec::new` and `Vec::with_capacity`, `push` with `std`'s growth, `len` and `capacity`, an index read and write, `&v` and `&v[a..b]` as slices, `for` over a vector by reference and by value, `pop` with the `Option` tag it answers, `clear`, a vector of structs, a vector in a struct field, and a vector passed in and returned |
->>>>>>> origin/master
+| `p32_io_fs` | the file surface: `create_dir_all`, `File::create` and `fs::write` making two files, `Read::read` reading them back and `str::from_utf8` printing their text (with the `Utf8Error` arm of its `Result` taken), `Metadata::{len,is_file,is_dir}`, `Seek::{seek}` with `SeekFrom::{Start,End,Current}`, `?` propagating an `io::Error` out of four `Result` bodies and `Ok(())` as one of their returns, `read_dir` counted through a `for` loop over a `Result` per turn, `remove_file`, and `io::Error::{kind}` reporting `ErrorKind::NotFound` for a path that is not there |
+| `p34_consts` | module-level `const` and `static` items of array, tuple-struct and `char` types, read by index and through a field; a constant folded from another constant; a `char` compared with a literal in both its true and its false branch |
+| `p35_prelude` | `Option` named as a return type, `Some`/`None` built at the expected type, `unwrap_or` on both tags, `is_some`/`is_none`, `impl From<u32>` and `From::from` called through the type, and `&str` as an annotated type whose `len()` is read |
+| `p33_fmt` | `core::fmt`: `Display` and `Debug` on a user type, dispatched by `{}` and `{:?}`, written through `write!` and `Formatter::write_str`, ending in the nominal `fmt::Result::Ok(())`, plus `{{`/`}}` literal braces, `format!` into a `String` (raw through `{}`, quoted through `{:?}`), the `\0`/`\u{..}` escapes `{:?}` puts on a `str`'s control bytes, and `eprintln!` off stdout |
 
 ## What the two compilers do *not* agree on, and why the corpus avoids it
 
@@ -237,7 +237,10 @@ because they are runtime behaviour this layer deliberately does not implement:
 - **Float printing.** `println!` formats integers and `bool`s; a float argument
   is refused by name (`BUSTY002`) rather than printed with a format that differs
   from Rust's `Display`. The float programs therefore read their values through
-  comparisons.
+  comparisons. A `&str` is written through the same `Formatter` leaves as a
+  `&[u8]` slice — a pointer and a length — so a string that is a window on
+  somebody else's buffer (what `str::from_utf8` returns) prints exactly its bytes
+  and cannot run to a terminator it does not have.
 - **Panics and unwinding.** There is no unwinding runtime. `panic!` exists as a
   formatting macro — it writes its message to stderr and exits 101, which is the
   status rustc's panic leaves behind, but the bytes on stderr are this build's
@@ -246,6 +249,7 @@ because they are runtime behaviour this layer deliberately does not implement:
   and it checks its bounds — but the failure path is a call to a small helper the
   module emits, which writes rustc's words to stderr and exits 101 rather than
   unwinding:
+
   `index out of bounds: the len is 3 but the index is 7`,
   `range start index 5 out of range for slice of length 3`,
   `range end index 9 out of range for slice of length 3` and
@@ -445,6 +449,77 @@ because they are runtime behaviour this layer deliberately does not implement:
   per file builds at 33 files and is refused at 34.
   `crates/busty-driver/tests/module_depth.rs` builds each of those four facts, so the
   bound cannot move silently.
+- **The file surface, and where it stops.** `std` is not read from a sysroot here:
+  a synthesised `pub mod std` is spliced in front of the crate root's items
+  (`crates/busty-driver/src/prelude.rs`), written in the Rust this front end
+  reads, so `use std::fs::File` and `std::fs::read_dir(...)` resolve as ordinary
+  paths and the types are ordinary ADTs over the generic machinery `p28_generics`
+  pins. The routines that need the kernel are declared with stub bodies and
+  carry an intrinsic id the backend lowers to `open`/`read`/`write`/`lseek`/
+  `stat`/`mkdir`/`unlink`/`opendir`/`readdir`. What that surface *is*:
+  `fs::{metadata, create_dir_all, remove_file, write, read_dir}`, `File::{open,
+  create}`, `Read::read`, `Write::write`, `Seek::seek` with
+  `SeekFrom::{Start, End, Current}`, `Metadata::{len, is_file, is_dir}`,
+  `DirEntry::file_name`, `io::{Error, ErrorKind, Utf8Error}`, `str::from_utf8`,
+  `Result`/`Option` as real enums, and `?` on a `Result<T, io::Error>`.
+  What it is **not**, each absent rather than approximated:
+  - **`fs::read` and `read_to_string`.** Neither is declared, and neither is
+    `String`: the first would answer a `Vec<u8>` this build can now make, the
+    second a `String` it cannot. A file is read into a `[u8; N]` through
+    `File::read` and printed through `str::from_utf8`.
+  - **`Path` and `PathBuf`.** Nothing carries a path but a `&str`, so
+    `DirEntry::path` does not exist and `file_name` returns `&str` where rustc
+    returns an `OsString`. `fs::*` take `&str` rather than `impl AsRef<Path>`.
+  - **`From` on the error type.** `?` requires the body's own error type to be
+    the operand's, and a conversion is `E0277` rather than a call to `From`.
+  - **The prelude's bare names.** `Ok`, `Err`, `Some` and `None` are not bound by
+    a prelude here, so a program writes `Result::Ok(x)` — valid under rustc too.
+  - **`Drop for File`.** A `File` is a descriptor and closing one is the
+    process's exit; nothing closes it early, and a `read_dir` handle is never
+    closed at all.
+  - **The `Iterator` trait.** A `ReadDir` is walked by a `for` loop, which is
+    lowered directly to one entry per turn; `.next()` on it does not exist, so
+    the loop binds `Result<DirEntry, io::Error>` and `?` is how a program gets
+    the entry out. `.` and `..` are skipped, which is `read_dir`'s own contract.
+  - **`str::from_utf8`'s validation is structural.** A lead byte decides how many
+    continuation bytes follow it and a lone continuation fails, so every
+    well-formed UTF-8 string is accepted; overlong forms and surrogate halves are
+    accepted too, which rustc refuses. `valid_up_to` is the offset of the first
+    byte of the sequence that failed, which is also where a string cut off
+    mid-sequence reports: the lead byte that wanted more bytes than it got.
+  - **`Error` carries a kind and nothing else.** `io::Error::kind` maps `errno`
+    (`ENOENT`, `EACCES`, `EEXIST`, `EISDIR`, `ENOTDIR`, `EINVAL`, anything else
+    is `Other`); there is no message, no `source`, and no `Display`, so an
+    `io::Error` cannot be printed.
+  - **`ErrorKind` is an ordinary enum.** rustc's is `#[non_exhaustive]`, so a
+    `match` over it needs a `_` arm there and does not here. A program that
+    writes the `_` arm anyway builds under both.
+  - **`&str` has no methods of its own.** `len`, `is_empty`, `starts_with` and
+    `to_string` are not implemented, so `.len()` on a `&str` is `E0599` where
+    rustc has it; `str::from_utf8` and a `&str` value's own printing are what
+    this build offers. There is also no `PartialEq` for `&str`, so two `&str`s
+    cannot be compared with `==`.
+  - **`fs::write` takes `&[u8]`.** rustc's parameter is `impl AsRef<[u8]>`, so a
+    `&str` literal writes without a cast there and needs `as_bytes()` here.
+  - **Paths are truncated at 4095 bytes, not refused.** A path argument is
+    copied into a `PATH_MAX` buffer under a clamped length, so a longer one is
+    cut to fit and the kernel answers `ENOENT` for the shortened name; rustc
+    refuses the same call only when the path is long enough for its own
+    `PATH_MAX` check to fire, and truncates nothing.
+  - **`println!` of a directory entry's order and name.** The listing's *order*
+    is the filesystem's, so `p32_io_fs` prints how many entries it found rather
+    than their names: a comparison of two runs that print an unordered list
+    would be comparing the directory's hashing, not the compiler. The name
+    itself is also unprintable across the two: `file_name` returns a `&str`
+    here and an `OsString` in rustc, which has no `Display`, so no single
+    program both compilers build can print one. `DirEntry::file_name` is
+    therefore declared and exercised by no case in this corpus — a gap held by
+    review, not by the rig.
+  - **One fixed scratch path.** `p32_io_fs` uses `/tmp/busty-io-fs-corpus` and
+    clears it at the start, so the two binaries the rig runs must not overlap in
+    time (they do not: it runs them one after the other). Two of these rigs
+    running at once on one host would share that directory.
+
 - **Vectors are built in, and bounded.** `Vec<T>` is a type of this compiler's own,
   beside the array and the slice, and not a row of `std` read from metadata: its
   three words are laid out here (`{ ptr, i64, i64 }`), its methods are the

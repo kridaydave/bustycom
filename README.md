@@ -87,19 +87,23 @@ at the first item's boundary, because the pass fuses them per item.
 
 | phase | VmHWM (kB) | VmRSS (kB) | defs | hir | bodies |
 |---|---:|---:|---:|---:|---:|
-| parse | 6784 | 6784 | 0 | 0 | 0 |
-| expand | 6848 | 6848 | 0 | 0 | 0 |
-| lower | 6912 | 6912 | 21 | 31 | 10 |
-| resolve | 7180 | 7180 | 21 | 31 | 10 |
-| coherence | 7308 | 7308 | 21 | 31 | 10 |
-| typeck | 7692 | 7692 | 21 | 31 | 10 |
-| mir | 7692 | 7692 | 21 | 31 | 10 |
-| borrowck | 7692 | 7692 | 21 | 31 | 10 |
-| mono | 7692 | 7692 | 21 | 31 | 10 |
-| codegen | 7884 | 7884 | 21 | 31 | 10 |
-| link | 7884 | 7884 | 21 | 31 | 10 |
+| parse | 7216 | 7216 | 0 | 0 | 0 |
+| expand | 7472 | 7472 | 0 | 0 | 0 |
+| lower | 7472 | 7472 | 1 | 2 | 1 |
+| resolve | 7548 | 7548 | 1 | 2 | 1 |
+| coherence | 7740 | 7740 | 1 | 2 | 1 |
+| typeck | 7996 | 7996 | 1 | 2 | 1 |
+| mir | 8060 | 8060 | 1 | 2 | 1 |
+| borrowck | 8060 | 8060 | 1 | 2 | 1 |
+| mono | 8060 | 8060 | 1 | 2 | 1 |
+| codegen | 8380 | 8380 | 1 | 2 | 1 |
+| link | 8380 | 8380 | 1 | 2 | 1 |
 
-Peak over the run: **7884 kB**; 11 phases stamped once each, in the driver's order; the module was
+The defs, hir and bodies columns are the store rows of the program itself: the synthesised `std`
+prelude is spliced into the crate root before lowering and sits in the same store, so its rows are
+set aside rather than counted here (the artifact keeps the library's share as `prelude_rows`).
+
+Peak over the run: **8380 kB**; 11 phases stamped once each, in the driver's order; the module was
 assembled by `llc 23.1.3` and the object linked by `cc`. The subject is
 `compiler/slice/hello/src/main.rs` at sha256 `0955a8767e80cb2d`. Measured on the device
 `poopmachine`, not in CI, and re-derived by `./scripts/compiler_slice.py` from
@@ -137,19 +141,23 @@ floor readings of a debug build of a few dozen lines and are not a budget claim.
 
 | phase | VmHWM (kB) | VmRSS (kB) | defs | hir | bodies |
 |---|---:|---:|---:|---:|---:|
-| parse | 6972 | 6972 | 0 | 0 | 0 |
-| expand | 6972 | 6972 | 0 | 0 | 0 |
-| lower | 7036 | 7036 | 32 | 73 | 17 |
-| resolve | 7304 | 7304 | 32 | 73 | 17 |
-| coherence | 7432 | 7432 | 32 | 73 | 17 |
-| typeck | 7752 | 7752 | 32 | 73 | 17 |
-| mir | 7816 | 7816 | 32 | 73 | 17 |
-| borrowck | 7816 | 7816 | 32 | 73 | 17 |
-| mono | 7816 | 7816 | 32 | 73 | 17 |
-| codegen | 8008 | 8008 | 32 | 73 | 17 |
-| link | 8124 | 8124 | 32 | 73 | 17 |
+| parse | 7360 | 7360 | 0 | 0 | 0 |
+| expand | 7552 | 7552 | 0 | 0 | 0 |
+| lower | 7552 | 7552 | 12 | 44 | 8 |
+| resolve | 7692 | 7692 | 12 | 44 | 8 |
+| coherence | 7884 | 7884 | 12 | 44 | 8 |
+| typeck | 8140 | 8140 | 12 | 44 | 8 |
+| mir | 8204 | 8204 | 12 | 44 | 8 |
+| borrowck | 8204 | 8204 | 12 | 44 | 8 |
+| mono | 8204 | 8204 | 12 | 44 | 8 |
+| codegen | 8460 | 8460 | 12 | 44 | 8 |
+| link | 8624 | 8624 | 12 | 44 | 8 |
 
-Peak over the run: **8124 kB**; 11 phases stamped once each, in the driver's order; the module was
+The defs, hir and bodies columns are the store rows of the program itself: the synthesised `std`
+prelude is spliced into the crate root before lowering and sits in the same store, so its rows are
+set aside rather than counted here (the artifact keeps the library's share as `prelude_rows`).
+
+Peak over the run: **8624 kB**; 11 phases stamped once each, in the driver's order; the module was
 assembled by `llc 23.1.3` and the object linked by `cc`. The subject is
 `compiler/slice/core/src/main.rs` at sha256 `52e70a6fb063c35b`. Measured on the device
 `poopmachine`, not in CI, and re-derived by `./scripts/compiler_slice.py` from
@@ -173,10 +181,10 @@ case that busty refuses under `BUSTY002`, the code for a surface not implemented
 `refused`: a result, not a failure. A `pass` case that busty compiles into a different program,
 crashes on, or refuses under any other code — `BUSTY001` and a compiler error code included — is
 `failed`, a bug; an `error` case is the one place a refusal is a pass, because rejection is what it
-asks for. Of 252 cases, 235 pass, 17 are refusals and 0 fail. The 235 passes are of two kinds: 158
+asks for. Of 252 cases, 237 pass, 15 are refusals and 0 fail. The 237 passes are of two kinds: 160
 are programs that wrote the bytes rustc's binary wrote, and 77 are invalid programs both compilers
 refused with the same code — a refusal is never counted as a pass of a program that must run. The
-floor is 235 cases passing and 252 cases in the corpus; the corpus cannot shrink, and the floor
+floor is 237 cases passing and 252 cases in the corpus; the corpus cannot shrink, and the floor
 rises on the commit that implements more of the language.
 
 | category | cases | passed | refused | failed |
@@ -186,14 +194,14 @@ rises on the commit that implements more of the language.
 | errors | 23 | 23 | 0 | 0 |
 | expr | 26 | 25 | 1 | 0 |
 | fmt | 10 | 9 | 1 | 0 |
-| items | 30 | 26 | 4 | 0 |
+| items | 30 | 28 | 2 | 0 |
 | macros | 34 | 32 | 2 | 0 |
 | slice | 10 | 9 | 1 | 0 |
 | unsafe | 8 | 8 | 0 | 0 |
 | vec | 17 | 16 | 1 | 0 |
-| **total** | **252** | **235** | **17** | **0** |
+| **total** | **252** | **237** | **15** | **0** |
 
-The corpus is `conformance/corpus` at sha256 `c3d4ecd1f42677e3`, 252 cases — one file each, or a
+The corpus is `conformance/corpus` at sha256 `3c2bd92e12fb2603`, 252 cases — one file each, or a
 directory of files for a crate with modules: a header naming the behaviour the case demands, then
 the source. This scoreboard was written with `bustc` (which answers `rustc 1.99.0 (busty compiler
 0.1.0)`) against `rustc 1.96.1 (31fca3adb 2026-06-26)`; the gate re-derives every case against
