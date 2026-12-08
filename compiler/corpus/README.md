@@ -117,10 +117,12 @@ because they are runtime behaviour this layer deliberately does not implement:
     list is a struct-literal label. A field shorthand (`P { x }`) is both a label
     and a use, so it keeps its label and has its value renamed
     (`P { x: x__macro… }`). Telling that brace from a block is the one place this
-    reads position and not grammar, so a brace whose head does not decide — a
-    struct literal whose path is a metavariable, `$ty { x }` — is refused by name
-    rather than resolved to one reading (`refusals/macro_ambiguous_shorthand.rs`).
-    Every *use* of a
+    reads position and not grammar, and it reads three answers: a field list, a
+    block, or — when the head is a metavariable that could be a path — neither. The
+    last is refused by name rather than resolved to one reading
+    (`refusals/macro_ambiguous_shorthand.rs`); a `path` or `expr` metavariable is a
+    value and is read as a field list's head, so only an `ident`/`ty`/`tt` one is
+    refused. Every *use* of a
     binding moves with it — a receiver (`x.go()`), a field read (`x.n`), a value
     filling a field (`P { n: x }`) — and a `let` that rebinds a name it already
     bound reads the earlier binding in its initialiser. The cost of the scheme is
@@ -144,6 +146,10 @@ because they are runtime behaviour this layer deliberately does not implement:
     refuses it at the definition, so a program with a broken definition that is
     never called compiles here; and a `{ … }` matcher, which rustc accepts, is
     refused only when a call needs it.
+  - **A fragment is substituted inside a group of its own.** rustc wraps a parsed
+    fragment in invisible delimiters, so `$e * 2` with `1 + 1` is `(1 + 1) * 2`; this
+    build writes the parenthesis, which is the same tree. A one-token fragment is
+    left exactly as written, as rustc leaves it.
   - **Five fragment specifiers are refused by name** (`BUSTY002`, never matched as
     something else): `item`, `stmt`, `block`, `meta` and `vis`. So is `$crate`,
     which this build has no crate-relative path for.

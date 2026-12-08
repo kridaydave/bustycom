@@ -237,14 +237,16 @@ impl Definition {
                      because every iteration would need its own binding of that name"
                 )));
             }
-            let mut renamed = Renamer::new(invocation);
+            let mut kinds = std::collections::HashMap::new();
+            fragment_kinds(&arm.matcher, &mut kinds);
+            let mut renamed = Renamer::new(invocation, kinds.clone());
             let mut scope = Vec::new();
             let transcriber = renamed.rewrite(&arm.transcriber, &mut scope, false);
             if let Some(message) = renamed.refused {
                 return Err(Failure::Unsupported(message));
             }
             let mut out = Vec::new();
-            transcribe(&transcriber, &bindings, &mut out)?;
+            transcribe(&transcriber, &bindings, &kinds, &mut out)?;
             return Ok(out.into_iter().collect());
         }
         Err(Failure::NoRule { expected, found: found.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(" ") })
@@ -753,17 +755,46 @@ fn collect_matcher_vars(items: &[Matcher], names: &mut Vec<String>) {
     }
 }
 
-fn transcribe(items: &[Transcriber], bindings: &Bindings, out: &mut Vec<TokenTree>) -> Result<(), Failure> {
+/// What each metavariable of one arm was matched as, by name.
+fn fragment_kinds(matcher: &[Matcher], out: &mut std::collections::HashMap<String, Fragment>) {
+    for item in matcher {
+        match item {
+            Matcher::Fragment { name, kind } => {
+                out.insert(name.clone(), *kind);
+            }
+            Matcher::Group { items, .. } | Matcher::Repeat { items, .. } => fragment_kinds(items, out),
+            Matcher::Token(_) => {}
+        }
+    }
+}
+
+fn transcribe(
+    items: &[Transcriber],
+    bindings: &Bindings,
+    kinds: &std::collections::HashMap<String, Fragment>,
+    out: &mut Vec<TokenTree>,
+) -> Result<(), Failure> {
     for item in items {
         match item {
             Transcriber::Token(token) => out.push(token.clone()),
             Transcriber::Group { delim, items } => {
                 let mut inner = Vec::new();
-                transcribe(items, bindings, &mut inner)?;
+                transcribe(items, bindings, kinds, &mut inner)?;
                 out.push(TokenTree::Group(Group::new(*delim, inner.into_iter().collect())));
             }
             Transcriber::Var(name) => match bindings.get(name) {
-                Some(Binding::Tokens(tokens)) => out.extend(tokens.iter().cloned()),
+                Some(Binding::Tokens(tokens)) => {
+                    // rustc substitutes a parsed fragment inside invisible
+                    // delimiters, so `$e * 2` with `1 + 1` is `(1 + 1) * 2`. This
+                    // has no invisible delimiter to use, so it writes the
+                    // parenthesis and gets the same tree.
+                    let grouped = tokens.len() > 1
+                        && matches!(kinds.get(name), Some(Fragment::Expr | Fragment::Ty | Fragment::Pat | Fragment::Path));
+                    match grouped {
+                        true => out.push(TokenTree::Group(Group::new(Delimiter::Parenthesis, tokens.iter().cloned().collect()))),
+                        false => out.extend(tokens.iter().cloned()),
+                    }
+                }
                 Some(Binding::Seq(_)) => {
                     return Err(Failure::Unguarded(name.clone()));
                 }
@@ -793,7 +824,7 @@ fn transcribe(items: &[Transcriber], bindings: &Bindings, out: &mut Vec<TokenTre
                         };
                         one.insert(name.clone(), value);
                     }
-                    transcribe(items, &one, out)?;
+                    transcribe(items, &one, kinds, out)?;
                     if let Some(separator) = sep {
                         if index + 1 < count {
                             out.push(separator.clone());
@@ -882,6 +913,7 @@ fn token_matches(pattern: &TokenTree, found: &TokenTree) -> bool {
 struct Renamer {
     invocation: u64,
     fresh: usize,
+    kinds: std::collections::HashMap<String, Fragment>,
     /// A shape this walk cannot decide, reported by the caller as a refusal rather
     /// than resolved to whichever reading happens to be cheaper.
     refused: Option<String>,
@@ -898,7 +930,11 @@ struct Renamer {
 /// and is stepped over. Two heads decide nothing: a metavariable, which stands for
 /// tokens this cannot see, and an operator that is neither a lone `=` nor an
 /// operand boundary.
-fn opens_a_struct_literal(items: &[Transcriber], at: usize) -> Option<bool> {
+fn opens_a_struct_literal(
+    items: &[Transcriber],
+    at: usize,
+    kinds: &std::collections::HashMap<String, Fragment>,
+) -> Option<bool> {
     let mut saw_path = false;
     let mut index = at;
     let mut steps = 0;
@@ -908,7 +944,11 @@ fn opens_a_struct_literal(items: &[Transcriber], at: usize) -> Option<bool> {
         if steps > 256 {
             return None;
         }
-        let joined = matches!(items.get(back.wrapping_sub(1)), Some(Transcriber::Token(TokenTree::Punct(p))) if p.spacing() == proc_macro2::Spacing::Joint);
+        // A multi-character operator joins its halves in either direction: the
+        // first half is Joint towards the second, and the second sees the first
+        // behind it.
+        let joined = matches!(items.get(back.wrapping_sub(1)), Some(Transcriber::Token(TokenTree::Punct(p))) if p.spacing() == proc_macro2::Spacing::Joint)
+            || matches!(items.get(back), Some(Transcriber::Token(TokenTree::Punct(p))) if p.spacing() == proc_macro2::Spacing::Joint);
         match items.get(back) {
             Some(Transcriber::Token(TokenTree::Ident(word))) => {
                 if matches!(
@@ -936,8 +976,38 @@ fn opens_a_struct_literal(items: &[Transcriber], at: usize) -> Option<bool> {
                 let operator_tail = joined && matches!(p.as_char(), '=' | '|' | '&' | '<' | '>' | '!');
                 match p.as_char() {
                     '=' | '|' if operator_tail => {}
+                    // `f: { n }` is a block and `f: Q { n }` is a literal, so the
+                    // colon leaves the answer to the path that follows it.
+                    ':' => return Some(saw_path),
                     '|' | '=' | ',' | ';' => return Some(saw_path),
                     _ => {}
+                }
+            }
+            // A brace that closes a statement before this one ends the search.
+            Some(Transcriber::Group { delim: Delimiter::Brace, .. }) => return Some(saw_path),
+            // A metavariable or a repetition stands for tokens this cannot see.
+            // One that follows an operator or a condition's keyword is an operand of
+            // the head, not the head — `if $a == $b { … }` — and the search goes on.
+            // One standing directly in front of the brace is the head: a `path` or an
+            // `expr` is a value, and a value followed by a brace is a literal's field
+            // list; anything else could be a path this cannot see, so it decides
+            // nothing.
+            Some(Transcriber::Var(_)) | Some(Transcriber::Repeat { .. }) => {
+                let before = items.get(back.wrapping_sub(1));
+                let operand = match before {
+                    Some(Transcriber::Token(TokenTree::Punct(p))) => {
+                        matches!(p.as_char(), '=' | '!' | '<' | '>' | '&' | '|' | '+' | '-' | '*' | '/' | '%' | '^')
+                    }
+                    Some(Transcriber::Token(TokenTree::Ident(word))) => matches!(
+                        word.to_string().as_str(),
+                        "if" | "while" | "match" | "for" | "in" | "else"
+                    ),
+                    _ => false,
+                };
+                if !operand {
+                    let value = matches!(items.get(back), Some(Transcriber::Var(name))
+                        if matches!(kinds.get(name), Some(Fragment::Expr | Fragment::Path)));
+                    return value.then_some(true);
                 }
             }
             // A brace that closes a statement before this one ends the search.
@@ -947,6 +1017,11 @@ fn opens_a_struct_literal(items: &[Transcriber], at: usize) -> Option<bool> {
             // this cannot answer. One that follows an operator is an operand of the
             // head — `if $x == $y { … }` — and the head itself is further back.
             Some(Transcriber::Var(_)) | Some(Transcriber::Repeat { .. }) => {
+                // A `path` or an `expr` metavariable is a value, and a value
+                // followed by a brace is a struct literal's field list.
+                if matches!(items.get(back), Some(Transcriber::Var(name)) if matches!(kinds.get(name), Some(Fragment::Expr | Fragment::Path))) {
+                    return Some(true);
+                }
                 let before = items.get(back.wrapping_sub(1));
                 let operand = match before {
                     Some(Transcriber::Token(TokenTree::Punct(p))) => {
@@ -1030,8 +1105,8 @@ fn binding_in_repetition(items: &[Transcriber], in_repeat: bool) -> Option<Strin
 }
 
 impl Renamer {
-    fn new(invocation: u64) -> Renamer {
-        Renamer { invocation, fresh: 0, refused: None }
+    fn new(invocation: u64, kinds: std::collections::HashMap<String, Fragment>) -> Renamer {
+        Renamer { invocation, fresh: 0, refused: None, kinds }
     }
 
     fn name(&mut self, written: &proc_macro2::Ident) -> proc_macro2::Ident {
@@ -1067,7 +1142,14 @@ impl Renamer {
                     {
                         name_at += 1;
                     }
-                    match items.get(name_at) {
+                    // `let Some(v) = …` binds `v`: the word after `let` is a path
+                    // this expansion did not introduce, so `(` or `{` after it says
+                    // a pattern is being destructured and nothing is renamed here.
+                    let destructures = matches!(
+                        items.get(name_at + 1),
+                        Some(Transcriber::Group { delim: Delimiter::Parenthesis | Delimiter::Brace, .. })
+                    );
+                    match items.get(name_at).filter(|_| !destructures) {
                         Some(Transcriber::Token(TokenTree::Ident(name))) => {
                             let fresh = self.name(name);
                             let rest = self.rewrite(&items[name_at + 1..end], scope, literal_body);
@@ -1141,8 +1223,14 @@ impl Renamer {
                     // `.name` is a field or method and `::name` a path segment; a
                     // bare `name: value` is a struct-literal *value* and does get
                     // renamed, while the label before the colon does not.
-                    let member = matches!(previous, Some(('.', _)))
-                        || matches!(previous, Some((':', proc_macro2::Spacing::Joint)));
+                    // A `::` is two `:` twice: the second is the one before the
+                    // segment and it is Alone, so the pair is what names the path.
+                    let after_double_colon = matches!(previous, Some((':', _)))
+                        && matches!(
+                            at.checked_sub(2).and_then(|back| items.get(back)),
+                            Some(Transcriber::Token(TokenTree::Punct(p))) if p.as_char() == ':'
+                        );
+                    let member = matches!(previous, Some(('.', _))) || after_double_colon;
                     // A label opens a brace group's stream or follows a comma in
                     // one, and the colon after it is never part of a `::`.
                     let starts = previous.is_none() || matches!(previous, Some((',', _)));
@@ -1177,7 +1265,7 @@ impl Renamer {
                 }
                 Transcriber::Group { delim: Delimiter::Brace, items: inside } => {
                     let mut inner = scope.clone();
-                    let literal = match opens_a_struct_literal(items, at) {
+                    let literal = match opens_a_struct_literal(items, at, &self.kinds) {
                         Some(literal) => literal,
                         // The head does not decide the brace. If a name this
                         // expansion bound sits alone in it, the two readings differ
@@ -1248,7 +1336,12 @@ mod tests {
     fn the_longest_expression_a_fragment_can_take_is_the_one_it_takes() {
         // `1 + 2` is one expression; the whole stream is one too. The rest of the
         // matcher decides where the fragment stops, which is what backtracking is for.
-        assert_eq!(expand("macro_rules! m { ($a:expr, $b:expr) => { $b - $a } }", "1 + 2, 3").unwrap(), "3 - 1 + 2");
+        // The substitution is grouped, as rustc's invisible delimiters are, so the
+        // fragment keeps its own precedence: `3 - (1 + 2)`, never `3 - 1 + 2`.
+        assert_eq!(expand("macro_rules! m { ($a:expr, $b:expr) => { $b - $a } }", "1 + 2, 3").unwrap(), "3 - (1 + 2)");
+        assert_eq!(expand("macro_rules! m { ($e:expr) => { $e * 2 } }", "1 + 1").unwrap(), "(1 + 1) * 2");
+        // A single token needs no group, so the common shape stays as written.
+        assert_eq!(expand("macro_rules! m { ($e:expr) => { $e * 2 } }", "3").unwrap(), "3 * 2");
     }
 
     #[test]
@@ -1439,7 +1532,7 @@ mod tests {
     fn a_pattern_fragment_matches_a_pattern_a_type_fragment_a_type() {
         assert_eq!(
             expand("macro_rules! m { ($p:pat) => { match v { $p => 1, _ => 0 } } }", "Some(x)").unwrap(),
-            "match v { Some (x) => 1 , _ => 0 }"
+            "match v { (Some (x)) => 1 , _ => 0 }"
         );
         // The transcriber's own `v` is renamed per expansion: rustc's hygiene keeps
         // it away from a `v` at the call site, and so does this.
