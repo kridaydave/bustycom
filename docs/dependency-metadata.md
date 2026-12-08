@@ -87,15 +87,15 @@ Two things were missing on the compiler side:
   empty string rather than `Result::Err`. A script written against this surface is
   not portable back to rustc.
 
-`option_env!` is refused by name: `Option<&str>` is a value the expression layer can
-build, but the macro is not a string literal and nothing in the current subset needs
-it.
+`option_env!` is refused by name: the prelude has no `Option` at a compile-time
+fold, and nothing in the current subset needs it.
 
 ## `--test`
 
-`--test` turns on `cfg(test)`, removes the crate root's own `main` (rustc replaces
-it too), and appends a generated `main` that calls every `#[test]` in the tree,
-printing libtest's lines:
+`--test` turns on `cfg(test)`, appends a generated harness that calls every
+`#[test]` in the tree, and makes that harness the entry point — the crate root's
+own `main` stays an ordinary function, as it does under rustc. The harness prints
+libtest's lines:
 
 ```
 running 3 tests

@@ -1466,6 +1466,18 @@ fn read_externs(inv: &Invocation, diags: &mut Diags) -> Option<busty_resolve::Ex
                 );
                 ok = false;
             }
+            Err(busty_meta::MetaError::Version { found }) => {
+                diags.error(
+                    Code::UNSUPPORTED,
+                    Span::DUMMY,
+                    format!(
+                        "the metadata of `{}` is an image from another build of this compiler (`{found}`, this build writes `{}`): rebuild the dependency",
+                        extern_crate.name,
+                        busty_meta::MAGIC
+                    ),
+                );
+                ok = false;
+            }
             Err(error) => {
                 diags.error(
                     Code::UNSUPPORTED,
@@ -1555,7 +1567,49 @@ fn metadata_image(
         path.push(name.to_owned());
         adt_paths.push((*id, path.join("::")));
     }
-    let adt_name = |def: DefId| adt_paths.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone());
+    // A published ADT is representable only if every type it names is itself
+    // representable: a `pub struct Pub { helper: Helper }` whose field type is
+    // private is left out rather than written with a path the reader cannot
+    // resolve (rustc warns `private_interfaces` and builds). Dropping one type
+    // can make another unrepresentable, so the set shrinks to a fixpoint.
+    let candidates: Vec<(DefId, String)> = adt_paths
+        .iter()
+        .filter(|(def, _)| {
+            let module = res.module_of(*def);
+            public_module[module as usize]
+                && modules[module as usize]
+                    .types
+                    .iter()
+                    .any(|entry| entry.def == *def && matches!(entry.vis, busty_syntax::Vis::Public))
+        })
+        .cloned()
+        .collect();
+    let mut kept = candidates.clone();
+    loop {
+        let snapshot = kept.clone();
+        let name = |def: DefId| snapshot.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone());
+        let mut keep: Vec<bool> = Vec::with_capacity(kept.len());
+        for (def, _) in &kept {
+            let representable = res.adt(*def).is_some_and(|adt| {
+                adt.variants
+                    .iter()
+                    .all(|variant| variant.fields.iter().all(|field| ty_to_meta(field.ty, &name).is_some()))
+            });
+            keep.push(representable);
+        }
+        let before = kept.len();
+        let mut next = Vec::with_capacity(before);
+        for (index, entry) in std::mem::take(&mut kept).into_iter().enumerate() {
+            if keep[index] {
+                next.push(entry);
+            }
+        }
+        kept = next;
+        if kept.len() == before {
+            break;
+        }
+    }
+    let adt_name = |def: DefId| kept.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone());
 
     let mut index = busty_meta::MetaIndex {
         name: inv.crate_name.clone(),
@@ -1573,19 +1627,8 @@ fn metadata_image(
             .collect(),
     };
     // Structs first: a function's signature is encoded against this list.
-    for (def, path) in &adt_paths {
-        let module = res.module_of(*def);
-        if !public_module[module as usize] {
-            continue;
-        }
+    for (def, path) in &kept {
         let Some(adt) = res.adt(*def) else { continue };
-        let is_public_name = modules[module as usize]
-            .types
-            .iter()
-            .any(|entry| entry.def == *def && matches!(entry.vis, busty_syntax::Vis::Public));
-        if !is_public_name {
-            continue;
-        }
         let mut structure = busty_meta::MetaStruct {
             path: path.clone(),
             kind: match adt.kind {
@@ -1624,23 +1667,10 @@ fn metadata_image(
             index.structs.push(structure);
         }
     }
-    // Only a published ADT may appear in a published signature: a `pub fn`
-    // returning a private struct is left out of the image (rustc warns
-    // `private_interfaces` and builds), and a dependent sees "cannot find". The
-    // pathmap is the published set, not every ADT.
-    let published: Vec<(DefId, String)> = adt_paths
-        .iter()
-        .filter(|(def, _)| {
-            let module = res.module_of(*def);
-            public_module[module as usize]
-                && modules[module as usize]
-                    .types
-                    .iter()
-                    .any(|entry| entry.def == *def && matches!(entry.vis, busty_syntax::Vis::Public))
-        })
-        .cloned()
-        .collect();
-    let published_name = |def: DefId| published.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone());
+    // Only a represented ADT may appear in a published signature: a `pub fn`
+    // returning a type the image does not carry is left out, and a dependent
+    // sees "cannot find".
+    let published_name = |def: DefId| adt_name(def);
     for (module_id, (module, path)) in modules.iter().zip(module_paths.iter()).enumerate() {
         let Some(module_path) = path else { continue };
         // An item inside a private module is not part of the surface, however it

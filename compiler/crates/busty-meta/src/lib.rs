@@ -6,7 +6,7 @@
 //! (`RUSTC_META_VERSION`). That lock is why the reader is its own crate: it is the
 //! only place in the tree where a rustc upgrade is a code change.
 //!
-//! Our own image is a line-oriented text format, `BUSTYMETA2`, because the one
+//! Our own image is a line-oriented text format, `BUSTYMETA3`, because the one
 //! thing a metadata reader has to be is readable when it goes wrong: a crate that
 //! cannot read its dependency says which record it stopped at, and a byte dump
 //! says nothing. It carries the public surface a dependent crate can name — the
@@ -310,11 +310,14 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
     let mut lines = text.split('\n');
     let magic = lines.next().ok_or(MetaError::Corrupt)?;
     if magic != MAGIC {
-        // rustc's image is a format this build does not read; anything else is
-        // a file that is not an image at all. An empty file is the second.
-        return Err(match bytes.starts_with(b"rust") {
-            true => MetaError::NotBuilt,
-            false => MetaError::Corrupt,
+        // rustc's image is a format this build does not read; an earlier version
+        // of ours is refused by the version it names (cargo fingerprints on the
+        // compiler's `-vV`, so a stale dependency is a rebuild, not a mystery);
+        // anything else is not an image at all.
+        return Err(match () {
+            _ if bytes.starts_with(b"rust") => MetaError::NotBuilt,
+            _ if magic.starts_with("BUSTYMETA") => MetaError::Version { found: magic.to_owned() },
+            _ => MetaError::Corrupt,
         });
     }
     let mut index = MetaIndex::default();
@@ -511,7 +514,10 @@ mod tests {
         assert_eq!(read_meta(b"").err(), Some(MetaError::Corrupt));
         assert_eq!(read_meta(b"rust\x00\x01\x02").err(), Some(MetaError::NotBuilt));
         assert!(matches!(read_meta(b"BUSTYMETA3\nfn\tonly-a-path\n"), Err(MetaError::Record(_))));
-        // A previous image of ours is not this build's image.
-        assert_eq!(read_meta(b"BUSTYMETA2\ncrate\tdep\n").err(), Some(MetaError::Corrupt));
+        // A previous image of ours is refused by the version it names.
+        assert_eq!(
+            read_meta(b"BUSTYMETA2\ncrate\tdep\n").err(),
+            Some(MetaError::Version { found: "BUSTYMETA2".to_owned() })
+        );
     }
 }

@@ -528,3 +528,48 @@ fn a_test_may_call_the_crates_main() {
     assert!(stdout.contains("hello from main"), "the test called the crate's main:\n{stdout}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+/// A published struct with a field whose type is private is left out of the
+/// image, not written with a path the reader cannot resolve: an unrelated
+/// function in the same dependency must still be callable.
+#[test]
+fn a_struct_with_a_private_field_type_does_not_poison_the_image() {
+    let dir = scratch("private-field");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).expect("an output directory");
+    std::fs::write(
+        dir.join("dep.rs"),
+        "struct Helper { x: i64 }\n\
+         pub struct Pub { helper: Helper, pub x: i64 }\n\
+         pub fn ok() -> i64 { 5 }\n",
+    )
+    .expect("the dependency");
+    let (code, _, stderr) = run(&[
+        "--crate-name".as_ref(),
+        "dep".as_ref(),
+        "--edition=2024".as_ref(),
+        "--crate-type".as_ref(),
+        "lib".as_ref(),
+        "--emit=metadata,link".as_ref(),
+        "--out-dir".as_ref(),
+        out.as_os_str(),
+        dir.join("dep.rs").as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "the dependency compiles:\n{stderr}");
+    std::fs::write(dir.join("app.rs"), "fn main() { println!(\"{}\", dep::ok()); }\n").expect("the dependent");
+    let extern_arg = format!("dep={}", out.join("libdep.rlib").display());
+    let (code, _, stderr) = run(&[
+        "--crate-name".as_ref(),
+        "app".as_ref(),
+        "--edition=2024".as_ref(),
+        "--emit=link".as_ref(),
+        "--out-dir".as_ref(),
+        out.as_os_str(),
+        "--extern".as_ref(),
+        extern_arg.as_ref(),
+        dir.join("app.rs").as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "a private field type does not make the image unreadable:\n{stderr}");
+    let output = Command::new(out.join("app")).output().expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "5\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}

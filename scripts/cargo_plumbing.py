@@ -6,11 +6,14 @@ because every one of these paths is a *cargo* invocation, not a compiler flag: t
 compiler can accept `--extern` and still be unreachable if cargo is never handed
 back the artifact it asked for.
 
-Four scenarios, each a crate tree written to a scratch directory:
+Five scenarios, each a crate tree written to a scratch directory:
 
 - `dependency`: a two-crate workspace. `dep` is a library with a public function,
   a public struct and a `&str` return; `app` calls all three. Cargo compiles `dep`
   with `--emit=metadata,link`, then hands `libdep*.rlib` to `app` as `--extern`.
+- `transitive`: `app` -> `mid` -> `leaf`. Cargo hands a *library* target its
+  dependency's `.rmeta`, not the archive, so this is the shape that says whether
+  the link line follows the image's records.
 - `build-script`: `build.rs` prints `cargo:rerun-if-changed`, `cargo:rustc-cfg`
   and `cargo:rustc-env`; the crate's `main` exists only behind the cfg and prints
   the env value, so a run that prints is a run where both were honoured.
