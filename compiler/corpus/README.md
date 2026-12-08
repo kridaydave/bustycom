@@ -2,7 +2,7 @@
 
 Two directories, one test:
 
-- `src/bin/` — forty-one programs this compiler must compile **and run like rustc**.
+- `src/bin/` — forty-three programs this compiler must compile **and run like rustc**.
   Two of them, `p28_modules` and `p36_use_consts`, are directories: a crate root
   `main.rs` and the modules its `mod` declarations reach.
   `crates/busty-driver/tests/corpus_diff.rs` builds all of them twice through the

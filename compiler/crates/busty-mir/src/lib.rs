@@ -27,6 +27,7 @@ use busty_span::Footprint;
 use busty_store::{BodyId, DefId, ElemTy, IntTy, Intrinsic, Prelude, Store, Ty};
 use busty_syntax::{BinOp, UnOp};
 use busty_typeck::{CheckedBody, TArm, TBlock, TFmtPart, TFmtTarget, TExpr, TExprKind, TPat, TPlace, TProjection, TStmt};
+pub use busty_typeck::IntMethod;
 
 pub type Bb = u32;
 
@@ -111,6 +112,19 @@ pub enum Rvalue {
     Borrow(Place),
     Binary(BinOp, Operand, Operand),
     Unary(UnOp, Operand),
+    /// `*p`: the value at an address. The type this reads is the local's own, so
+    /// codegen sizes the load from the destination and needs nothing else.
+    Deref(Operand),
+    /// `value as to`: one of the conversions [`crate`]'s checker admits.
+    Cast { value: Operand, to: Ty },
+    /// `base[index]` as an address, without the panic a read makes. `checked`
+    /// produces the option's pair — a tag and a pointer — and the other form the
+    /// pointer alone.
+    ElementGet { base: Place, index: Operand, checked: bool },
+    /// `o.unwrap_or(d)`: the payload when the tag is set, `d` otherwise.
+    UnwrapOr { value: Operand, default: Operand },
+    /// An integer's own method. `arg` is absent for the ones that take none.
+    IntMethod { op: IntMethod, value: Operand, arg: Option<Operand> },
     Call { callee: Callee, args: Vec<Operand> },
     /// A struct or enum value. `variant` is `Some` for an enum constructor, and
     /// `fields` are the payload in declaration order; codegen places each field
@@ -972,6 +986,63 @@ impl Builder<'_> {
                 self.assign(temp, Rvalue::Read(self.place(place)));
                 Ok(Operand::Copy(temp))
             }
+            TExprKind::Deref(inner) => {
+                let pointer = self.lower_expr(inner)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Deref(pointer));
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::DerefAssign { ptr, value } => {
+                let pointer = self.lower_expr(ptr)?;
+                let value = self.lower_expr(value)?;
+                // The address is a local of its own: `Store` walks a place, and a
+                // pointer read out of a temporary would have no place to walk.
+                let slot = self.temp(ptr.ty);
+                self.assign(slot, Rvalue::Use(pointer));
+                self.emit(Statement::Store { place: Place { local: slot, projections: vec![Projection::Deref] }, value });
+                Ok(Operand::Unit)
+            }
+            TExprKind::Cast { value, to } => {
+                let value = self.lower_expr(value)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Cast { value, to: *to });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::TempRef { value, .. } => {
+                // The value gets a slot of its own so there is an address to take:
+                // the borrow of a temporary is the borrow of that slot.
+                let inner_ty = value.ty;
+                let lowered = self.lower_expr(value)?;
+                let slot = self.temp(inner_ty);
+                self.assign(slot, Rvalue::Use(lowered));
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Borrow(Place { local: slot, projections: Vec::new() }));
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::SliceGet { base, index, checked, .. } => {
+                let place = self.place(base);
+                let index = self.lower_expr(index)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::ElementGet { base: place, index, checked: *checked });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::UnwrapOr { value, default } => {
+                let value = self.lower_expr(value)?;
+                let default = self.lower_expr(default)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::UnwrapOr { value, default });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::IntMethod { op, value, arg } => {
+                let value = self.lower_expr(value)?;
+                let arg = match arg {
+                    Some(arg) => Some(self.lower_expr(arg)?),
+                    None => None,
+                };
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::IntMethod { op: *op, value, arg });
+                Ok(Operand::Copy(temp))
+            }
             TExprKind::Borrow { place, .. } => {
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Borrow(self.place(place)));
@@ -1818,7 +1889,7 @@ impl Builder<'_> {
         // `match self` inside an `&self` method compares the tag of the value the
         // receiver points at, not the pointer.
         let through = match scrutinee.ty {
-            Ty::Ref { .. } => vec![Projection::Deref],
+            Ty::Ref { .. } | Ty::PrimRef { .. } => vec![Projection::Deref],
             _ => Vec::new(),
         };
         let scrutinee_place = Place { local: scrutinee_local, projections: through.clone() };
@@ -2014,6 +2085,22 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                         Rvalue::Index { base, index } | Rvalue::ElementRef { base, index } => {
                             read.push(base.local);
                             read.extend(operand_local(index));
+                        }
+                        Rvalue::Deref(operand) => read.extend(operand_local(operand)),
+                        Rvalue::Cast { value, .. } => read.extend(operand_local(value)),
+                        Rvalue::ElementGet { base, index, .. } => {
+                            read.push(base.local);
+                            read.extend(operand_local(index));
+                        }
+                        Rvalue::UnwrapOr { value, default } => {
+                            read.extend(operand_local(value));
+                            read.extend(operand_local(default));
+                        }
+                        Rvalue::IntMethod { value, arg, .. } => {
+                            read.extend(operand_local(value));
+                            if let Some(arg) = arg {
+                                read.extend(operand_local(arg));
+                            }
                         }
                         Rvalue::MakeSlice { place, .. } => read.push(place.local),
                         Rvalue::SliceRange { base, start, end, .. } => {

@@ -523,6 +523,18 @@ pub enum Ty {
     /// `&T` / `&mut T`, by the pointee's def: a struct or an enum this crate
     /// declares, which is what `&self` and `&place` in this layer can be.
     Ref { def: DefId, mutable: bool },
+    /// `&T` / `&mut T` where `T` is a number or a `bool`: a pointer the pointee's
+    /// own layout sizes. It is the type `&0` has, so it is what `unwrap_or`'s
+    /// default argument and a slice's `get` hand back to a dereference.
+    PrimRef { elem: ElemTy, mutable: bool },
+    /// `*const T` / `*mut T`: a raw pointer. A read or a write through one goes
+    /// over the layout the element already has; there is no provenance, no
+    /// aliasing model and no borrow checking, because an `unsafe` block is a
+    /// scope this checker does not police rather than a second kind of lowering.
+    RawPtr { elem: ElemTy, mutable: bool },
+    /// `Option<&T>`, which is what a slice's `get` returns: an `i1` tag beside a
+    /// pointer. It is the only `Option` here whose payload is an address.
+    OptRef { elem: ElemTy, mutable: bool },
     /// `[T; N]`, by value: `N` elements laid out back to back.
     Array { elem: ElemTy, len: u64 },
     /// `&[T]` / `&mut [T]`: a pointer to the first element and a length, which is
@@ -611,6 +623,12 @@ impl Ty {
             Ty::Adt(_) => "{struct}".to_owned(),
             Ty::Ref { mutable: false, .. } => "&{struct}".to_owned(),
             Ty::Ref { mutable: true, .. } => "&mut {struct}".to_owned(),
+            Ty::PrimRef { elem, mutable: false } => format!("&{}", elem.name()),
+            Ty::PrimRef { elem, mutable: true } => format!("&mut {}", elem.name()),
+            Ty::RawPtr { elem, mutable: false } => format!("*const {}", elem.name()),
+            Ty::RawPtr { elem, mutable: true } => format!("*mut {}", elem.name()),
+            Ty::OptRef { elem, mutable: false } => format!("Option<&{}>", elem.name()),
+            Ty::OptRef { elem, mutable: true } => format!("Option<&mut {}>", elem.name()),
             Ty::Array { elem, len } => format!("[{}; {len}]", elem.name()),
             Ty::Slice { elem, mutable: false } => format!("&[{}]", elem.name()),
             Ty::Slice { elem, mutable: true } => format!("&mut [{}]", elem.name()),

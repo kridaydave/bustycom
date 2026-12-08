@@ -1,12 +1,10 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = "4\n"
 // exit = 0
 //
-// The source `*h.b` on the left of an assignment means `*(h.b)` to rustc: a
-// write into the box's pointee. This build's place grammar writes leading stars
-// and then fields, so that source parses as `(*h).b`. Two different programs, and
-// the tree keeps no room between them: the write refuses by name instead.
+// The source `*h.b` on the left of an assignment means `*(h.b)` to rustc — a write
+// into the box's pointee — and that is what it means here: the `*`-write is its own
+// expression, so the star applies to the field, not to `h`.
 // ---
 struct P {
     v: i64,

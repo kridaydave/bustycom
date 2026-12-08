@@ -727,6 +727,9 @@ pub enum TySrc {
     Array { elem: Box<TySrc>, len: u64 },
     /// `&[T]` / `&mut [T]`: a slice, which is a reference by another name.
     Slice { mutable: bool, of: Box<TySrc> },
+    /// `*const T` / `*mut T`. Only an element, a struct or an enum is a pointee:
+    /// a pointer to a pointer is a shape this build does not lay out.
+    Ptr { mutable: bool, of: Box<TySrc> },
     /// `fn(i64, bool) -> i64`: a function pointer's type. The signature is what a
     /// call through one is checked against.
     Fn { params: Vec<TySrc>, ret: Box<TySrc> },
@@ -758,6 +761,8 @@ impl TySrc {
             TySrc::Array { elem, len } => format!("the type `[{}; {len}]`", elem.describe()),
             TySrc::Slice { mutable: false, of } => format!("the type `&[{}]`", of.describe()),
             TySrc::Slice { mutable: true, of } => format!("the type `&mut [{}]`", of.describe()),
+            TySrc::Ptr { mutable: false, of } => format!("the type `*const {}`", of.describe()),
+            TySrc::Ptr { mutable: true, of } => format!("the type `*mut {}`", of.describe()),
             TySrc::Unsupported(text) => text.clone(),
         }
     }
@@ -899,6 +904,18 @@ pub enum ExprKind {
     /// `base[index] = value`: a write through an index, which is the shape a
     /// buffer is filled in.
     IndexAssign { base: Box<ExprTree>, index: Box<ExprTree>, value: Box<ExprTree> },
+    /// `*p = value`: a write through a raw pointer or a `&mut` this build cannot
+    /// name as a place. The checker refuses it when what it writes through is not
+    /// an address.
+    DerefAssign { place: Box<ExprTree>, value: Box<ExprTree> },
+    /// `unsafe { … }`. It is a scope and nothing else: the checker stops policing
+    /// raw-pointer reads and writes inside it, and the block's value is its
+    /// body's.
+    Unsafe(Box<ExprTree>),
+    /// `value as T`. The checker only admits the conversions it lowers: between
+    /// numbers, from a number to a pointer, from a pointer to a number, and
+    /// between pointers.
+    Cast { value: Box<ExprTree>, ty: TySrc },
     /// `a..b`, `a..=b`, `a..`, `..b`, `..`. A range is not a value here: it is
     /// read where it means something, by a `for` loop or an index.
     Range { start: Option<Box<ExprTree>>, end: Option<Box<ExprTree>>, inclusive: bool },
@@ -1038,8 +1055,10 @@ pub enum PatTree {
 pub enum UnOp {
     Neg,
     Not,
-    /// `*place`: the value the place points at. The operand must be a place — a
-    /// box or a reference — which is the checker's question, not the parser's.
+    /// `*place`: the value the place points at. Over a reference it reads the
+    /// pointee, over a raw pointer it is the read an `unsafe` block exists to
+    /// permit. The operand must be a place — a box or a reference — which is the
+    /// checker's question, not the parser's.
     Deref,
 }
 
@@ -1058,6 +1077,12 @@ pub enum BinOp {
     Ge,
     And,
     Or,
+    /// `&`: the bitwise and, which every bit-scan a crate writes is made of.
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
 }
 
 impl BinOp {
@@ -1077,6 +1102,11 @@ impl BinOp {
             BinOp::Ge => ">=",
             BinOp::And => "&&",
             BinOp::Or => "||",
+            BinOp::BitAnd => "&",
+            BinOp::BitOr => "|",
+            BinOp::BitXor => "^",
+            BinOp::Shl => "<<",
+            BinOp::Shr => ">>",
         }
     }
 
@@ -1084,6 +1114,17 @@ impl BinOp {
     /// non-numeric operand is worded around.
     pub fn is_arithmetic(self) -> bool {
         matches!(self, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem)
+    }
+
+    /// Whether this operator combines two integers bit by bit.
+    pub fn is_bitwise(self) -> bool {
+        matches!(self, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor)
+    }
+
+    /// Whether this operator is a shift, whose count may be a different integer
+    /// type than the value it shifts.
+    pub fn is_shift(self) -> bool {
+        matches!(self, BinOp::Shl | BinOp::Shr)
     }
 
     /// Whether this operator yields `bool` from two operands of one type.
@@ -2264,6 +2305,11 @@ fn ty_src(ty: &syn::Type) -> TySrc {
                 of: Box::new(ty_src(&reference.elem)),
             }
         }
+        // `*const T` / `*mut T`.
+        syn::Type::Ptr(pointer) => TySrc::Ptr {
+            mutable: pointer.mutability.is_some(),
+            of: Box::new(ty_src(&pointer.elem)),
+        },
         // `[T; N]`. The length has to be an integer literal: a constant length is
         // a const evaluation this build refuses by name rather than guesses.
         syn::Type::Array(array) => match &array.len {
@@ -2773,12 +2819,28 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                 syn::UnOp::Neg(_) => UnOp::Neg,
                 syn::UnOp::Not(_) => UnOp::Not,
                 syn::UnOp::Deref(_) => UnOp::Deref,
+                // syn's `UnOp` is exhaustive over the three operators above, so
+                // this arm is unreachable today rather than a refusal anyone can
+                // reach.
                 _ => {
                     return ExprTree { span, kind: ExprKind::Unsupported("a borrow in an expression position".to_owned()) };
                 }
             };
             ExprKind::Unary(unop, Box::new(expr_tree(&unary.expr, lines, file)))
         }
+        syn::Expr::Unsafe(block) => ExprKind::Unsafe(Box::new(expr_tree(
+            &syn::Expr::Block(syn::ExprBlock {
+                attrs: Vec::new(),
+                label: None,
+                block: block.block.clone(),
+            }),
+            lines,
+            file,
+        ))),
+        syn::Expr::Cast(cast) => ExprKind::Cast {
+            value: Box::new(expr_tree(&cast.expr, lines, file)),
+            ty: ty_src(&cast.ty),
+        },
         syn::Expr::Binary(binary) => {
             let Some(op) = binop(binary.op) else {
                 return ExprTree {
@@ -2876,6 +2938,10 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             (syn::Expr::Index(index), value) => ExprKind::IndexAssign {
                 base: Box::new(expr_tree(&index.expr, lines, file)),
                 index: Box::new(expr_tree(&index.index, lines, file)),
+                value: Box::new(expr_tree(value, lines, file)),
+            },
+            (syn::Expr::Unary(unary), value) if matches!(unary.op, syn::UnOp::Deref(_)) => ExprKind::DerefAssign {
+                place: Box::new(expr_tree(&unary.expr, lines, file)),
                 value: Box::new(expr_tree(value, lines, file)),
             },
             _ => match place_tree(&assign.left, lines, file) {
@@ -3122,6 +3188,11 @@ fn binop(op: syn::BinOp) -> Option<BinOp> {
         syn::BinOp::Ge(_) => BinOp::Ge,
         syn::BinOp::And(_) => BinOp::And,
         syn::BinOp::Or(_) => BinOp::Or,
+        syn::BinOp::BitAnd(_) => BinOp::BitAnd,
+        syn::BinOp::BitOr(_) => BinOp::BitOr,
+        syn::BinOp::BitXor(_) => BinOp::BitXor,
+        syn::BinOp::Shl(_) => BinOp::Shl,
+        syn::BinOp::Shr(_) => BinOp::Shr,
         _ => return None,
     })
 }
@@ -3670,6 +3741,15 @@ impl BuiltinExpansion {
                 base: Box::new(self.expr(base, diags, failed, depth)),
                 index: Box::new(self.expr(index, diags, failed, depth)),
                 value: Box::new(self.expr(value, diags, failed, depth)),
+            }),
+            ExprKind::DerefAssign { place, value } => keep(ExprKind::DerefAssign {
+                place: Box::new(self.expr(place, diags, failed, depth)),
+                value: Box::new(self.expr(value, diags, failed, depth)),
+            }),
+            ExprKind::Unsafe(inner) => keep(ExprKind::Unsafe(Box::new(self.expr(inner, diags, failed, depth)))),
+            ExprKind::Cast { value, ty } => keep(ExprKind::Cast {
+                value: Box::new(self.expr(value, diags, failed, depth)),
+                ty: ty.clone(),
             }),
             ExprKind::Range { start, end, inclusive } => keep(ExprKind::Range {
                 start: start.as_ref().map(|bound| Box::new(self.expr(bound, diags, failed, depth))),
@@ -4884,11 +4964,12 @@ mod tests {
             // `*p` parses now: the checker lowers a dereference as a place read,
             // so the tree carries the operator rather than a named refusal.
             ("fn main() { let x = *p; }", "Unary(Deref"),
+            ("fn main() { let p = 1; let y = &raw const p; }", "a raw borrow (`&raw"),
             ("fn main() { for (a, b) in 0..1 {} }", "a `for` loop whose pattern is not a binding"),
             ("fn main() { let x = -1i8; }", ""),
-            ("fn main() { let x = 1 as i64; }", "a cast (`as`)"),
+            ("fn main() { let f = async { 1 }; }", "an `async` block"),
             ("fn main() { let x = (1, 2); }", "a tuple expression"),
-            ("fn main() { let x = 1; let y = 1 << 2; }", "the operator `<<`"),
+            ("fn main() { let x = 1; let y = x.await; }", "an `.await`"),
         ] {
             let parsed = parsed(src);
             let f = fn_of(&parsed);
