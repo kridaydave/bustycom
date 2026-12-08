@@ -47,6 +47,11 @@ pub struct ItemTree {
     pub kind: ItemKind,
     pub tokens: TokenStream,
     pub data: ItemData,
+    /// The attributes written on the item, whichever kind it is. The shaped items
+    /// carry their own copy (a `FnTree`'s attributes are on the function); this one
+    /// is what an item without a shape — a `static`, a `macro_rules!` — is judged
+    /// by, so no attribute is dropped without a verdict.
+    pub attrs: Attrs,
     /// Where an item came from when a macro produced it, in the words a refusal
     /// quotes: "`#[derive(Greeting)]` from crate `hello_derive`". `None` for
     /// items written in the file, so a refusal can say which it is refusing.
@@ -272,24 +277,74 @@ impl Default for CfgSet {
     }
 }
 
+/// The cfgs this compiler reports for the host it builds for: `--print cfg`'s
+/// list, and the set a `#[cfg]` is evaluated against. **One table**, because two
+/// tables are two answers: a build script asking `--print cfg` and an item's
+/// `#[cfg]` must agree about the same build, and a key in one and not the other
+/// silently drops items a probe said were there.
+///
+/// `panic = "abort"` is what this build is: a panic writes its message and calls
+/// `exit(101)`, and nothing unwinds. `debug_assertions` is set for the same kind
+/// of reason — the assert macros here are always expanded, so a crate gated on
+/// `#[cfg(debug_assertions)]` and this build agree about which checks happen.
+pub fn host_cfg_lines() -> Vec<String> {
+    const ARCH: &str = if cfg!(target_arch = "x86_64") {
+        "x86_64"
+    } else if cfg!(target_arch = "aarch64") {
+        "aarch64"
+    } else {
+        "unknown"
+    };
+    const OS: &str = if cfg!(target_os = "linux") {
+        "linux"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "unknown"
+    };
+    const ENV: &str = if cfg!(target_env = "gnu") {
+        "gnu"
+    } else if cfg!(target_env = "musl") {
+        "musl"
+    } else if cfg!(target_env = "msvc") {
+        "msvc"
+    } else {
+        ""
+    };
+    let mut out = vec![
+        format!("target_arch=\"{ARCH}\""),
+        format!("target_os=\"{OS}\""),
+        format!("target_env=\"{ENV}\""),
+        "target_abi=\"\"".to_owned(),
+        "target_vendor=\"unknown\"".to_owned(),
+        "target_family=\"unix\"".to_owned(),
+        "target_pointer_width=\"64\"".to_owned(),
+        "target_endian=\"little\"".to_owned(),
+        "debug_assertions".to_owned(),
+        "panic=\"abort\"".to_owned(),
+        "unix".to_owned(),
+    ];
+    // The baseline x86-64 feature set rustc reports, and the atomic widths it
+    // promises: a crate gated on either would otherwise see the predicate as false
+    // on a host where rustc says it holds.
+    if ARCH == "x86_64" {
+        out.extend(["target_feature=\"fxsr\"", "target_feature=\"sse\"", "target_feature=\"sse2\""].map(str::to_owned));
+        out.extend(["16", "32", "64", "8", "ptr"].map(|w| format!("target_has_atomic=\"{w}\"")));
+    }
+    out
+}
+
 impl CfgSet {
-    /// The host's target cfgs.
+    /// The host's target cfgs, read from [`host_cfg_lines`] so the two cannot
+    /// disagree.
     pub fn host() -> CfgSet {
+        CfgSet::new(&host_cfg_lines())
+    }
+
+    /// A set built from `name` / `name="value"` specs alone.
+    pub fn new(specs: &[String]) -> CfgSet {
         let mut set = CfgSet { names: Vec::new(), keys: Vec::new() };
-        for (key, value) in [
-            ("target_arch", "x86_64"),
-            ("target_os", "linux"),
-            ("target_family", "unix"),
-            ("target_env", "gnu"),
-            ("target_vendor", "unknown"),
-            ("target_endian", "little"),
-            ("target_pointer_width", "64"),
-            ("panic", "abort"),
-        ] {
-            set.keys.push((key.to_owned(), value.to_owned()));
-        }
-        set.names.push("unix".to_owned());
-        set.names.push("debug_assertions".to_owned());
+        set.extend(specs);
         set
     }
 
@@ -1701,6 +1756,7 @@ fn item_tree_spans<S: SpanSource>(item: &syn::Item, spans: &S, file: FileId, cfg
         scope: None,
         kind: kind_of(item),
         tokens: item.to_token_stream(),
+        attrs: attrs.clone(),
         data: match item {
             syn::Item::Fn(f) => {
                 ItemData::Fn(fn_tree_of_sig(&f.sig, attrs, vis_of(&f.vis), &f.block, spans, file))

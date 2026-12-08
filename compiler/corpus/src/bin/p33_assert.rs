@@ -25,6 +25,11 @@ fn main() {
     assert!(classify(3) == 1);
     assert!(classify(2) == 0);
     println!("{}", classify(3));
+    // A bounds check and an assert in one function: both reach for `@stderr` and
+    // `exit`, and a module that declared either twice would be an object the IR
+    // assembler refuses.
+    let values = [1, 2, 3];
+    assert_eq!(values[1], 2);
     println!("{}", matches!(0, 0));
     println!("{}", matches!(7, 1));
     assert_eq!(1 + 1, 3);

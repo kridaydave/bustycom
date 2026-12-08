@@ -1573,7 +1573,15 @@ fn register_items<'a>(
                 }
                 judge_attrs(&tree.attrs, Shape::Use, item.span, "use", diags);
             }
-            _ => register_name(store, res, module, *def, "", &Vis::Private, Span::DUMMY, diags),
+            _ => {
+                // An item of a shape this build does not register is refused
+                // elsewhere by name; its *attributes* are judged here, so an
+                // attribute that decides something (`#[global_allocator]` on a
+                // `static`) is named rather than lost in the item's own refusal.
+                if judge_attrs(&item.attrs, Shape::Item, item.span, "", diags) {
+                    register_name(store, res, module, *def, "", &Vis::Private, Span::DUMMY, diags);
+                }
+            }
         }
         // The method rows that follow an `impl` block's own row are this item's,
         // so the walk steps over them here; `register_impl` finds them by parent.
@@ -1695,7 +1703,7 @@ fn register_floor(store: &mut Store, res: &mut Resolution) {
         let root = match existing {
             Some(root) => root,
             None => {
-                let root = push_floor_module(res, root_name);
+                let root = push_floor_module(res, CRATE_ROOT, root_name);
                 res.floor.push(root);
                 root
             }
@@ -1704,7 +1712,7 @@ fn register_floor(store: &mut Store, res: &mut Resolution) {
             if res.child(store, root, name).is_some() {
                 continue;
             }
-            let child = push_floor_module(res, name);
+            let child = push_floor_module(res, root, name);
             res.floor.push(child);
             res.modules.modules[root as usize].children.push(Child {
                 name: store.intern_str(name),
@@ -1717,11 +1725,11 @@ fn register_floor(store: &mut Store, res: &mut Resolution) {
     }
 }
 
-fn push_floor_module(res: &mut Resolution, name: &str) -> ModuleId {
+fn push_floor_module(res: &mut Resolution, parent: ModuleId, name: &str) -> ModuleId {
     let id = res.modules.modules.len() as ModuleId;
     res.modules.modules.push(Module {
         def: None,
-        parent: Some(CRATE_ROOT),
+        parent: Some(parent),
         name: name.to_owned(),
         values: Vec::new(),
         types: Vec::new(),
@@ -2259,6 +2267,10 @@ enum Shape {
     Impl,
     Mod,
     Use,
+    /// An item without one of the shapes above: a `static`, a `macro_rules!`, a
+    /// `type`. Its attributes are judged like any other item's, so none of them is
+    /// dropped without a verdict.
+    Item,
 }
 
 impl Shape {
@@ -2271,6 +2283,7 @@ impl Shape {
             Shape::Impl => "an `impl` block",
             Shape::Mod => "a `mod` item",
             Shape::Use => "a `use` declaration",
+            Shape::Item => "this item",
         }
     }
 }
@@ -2324,7 +2337,7 @@ fn classify(attr: &busty_syntax::Attr, shape: Shape) -> Verdict {
         "test" | "bench" | "ignore" | "should_panic" => Verdict::Ignored("this build compiles no test harness"),
         // A crate-export annotation: one crate is compiled, and nothing outside it
         // reads the attribute.
-        "macro_export" | "macro_use" | "automatically_derived" | "non_exhaustive" | "doc"
+        "macro_export" | "automatically_derived" | "non_exhaustive" | "doc"
         | "allow_internal_unstable" | "rustc_std_internal_symbol" | "rustc_builtin_macro" => {
             Verdict::Ignored("it decides nothing when one crate is compiled on its own")
         }
@@ -2369,6 +2382,9 @@ fn classify(attr: &busty_syntax::Attr, shape: Shape) -> Verdict {
             Verdict::Refused("a compiler-internal attribute")
         }
         "path" => Verdict::Refused("it moves the file a module is read from, and this build looks beside the module"),
+        "macro_use" => Verdict::Refused(
+            "it decides which macros a module brings into the scope above it, and this build's `macro_rules!` scope is the file that wrote the definition",
+        ),
         "cfg" | "cfg_attr" => Verdict::Refused(
             "a `#[cfg]`/`#[cfg_attr]` this build could not read, so it cannot decide whether the item exists",
         ),
@@ -2385,19 +2401,25 @@ fn classify(attr: &busty_syntax::Attr, shape: Shape) -> Verdict {
 /// does not.
 fn judge_attrs(attrs: &busty_syntax::Attrs, shape: Shape, span: Span, name: &str, diags: &mut Diags) -> bool {
     let mut accepted = true;
+    // An item with no name to quote (a `static`, a `macro_rules!`) is named by its
+    // shape alone, so the message reads `on this item` rather than `on this item ``.
+    let subject = match name.is_empty() {
+        true => shape.describe().to_owned(),
+        false => format!("{} `{}`", shape.describe(), name),
+    };
     for attr in &attrs.list {
         match classify(attr, shape) {
             Verdict::Honoured => {}
             Verdict::Ignored(reason) => diags.push(busty_diag::Diagnostic::warning(
                 None,
                 span,
-                format!("{} on {} `{}` is accepted and not applied: {}", attr.describe(), shape.describe(), name, reason),
+                format!("{} on {subject} is accepted and not applied: {}", attr.describe(), reason),
             )),
             Verdict::Refused(reason) => {
                 diags.error(
                     Code::UNSUPPORTED,
                     span,
-                    format!("{} on {} `{}` is not implemented in this build: {}", attr.describe(), shape.describe(), name, reason),
+                    format!("{} on {subject} is not implemented in this build: {}", attr.describe(), reason),
                 );
                 accepted = false;
             }

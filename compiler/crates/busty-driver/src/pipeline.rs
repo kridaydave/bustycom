@@ -2339,7 +2339,10 @@ mod tests {
             ("#[no_mangle]\npub fn f() -> u8 { 1 }\n", "#[no_mangle]"),
             ("#[repr(packed)]\npub struct P { a: u8, b: u32 }\n", "#[repr(packed)]"),
             ("#[repr(u8)]\npub enum E { A }\n", "#[repr(u8)]"),
-            ("#[global_allocator]\nstatic A: usize = 0;\n", "static"),
+            // An item with no shape this build registers (`static`, `macro_rules!`)
+            // still has its attributes judged, so an attribute that decides
+            // something is named rather than lost in the item's own refusal.
+            ("#[global_allocator]\nstatic A: usize = 0;\n", "#[global_allocator]"),
             ("#[frobnicate]\npub fn f() -> u8 { 1 }\n", "#[frobnicate]"),
         ] {
             let path = write_crate(source);
@@ -2359,6 +2362,9 @@ mod tests {
     /// build that kept that import would look for a crate that is not there.
     #[test]
     fn a_cfg_is_evaluated_from_the_target_and_the_invocation() {
+        // Each predicate the host holds keeps an item a *later item calls*, so a
+        // host table that lost `unix` or `target_pointer_width` fails this test
+        // rather than dropping an unreferenced function in silence.
         let gated = concat!(
             "#[cfg(feature = \"no-panic\")]\n",
             "use no_panic::no_panic;\n",
@@ -2367,7 +2373,9 @@ mod tests {
             "#[cfg(unix)]\n",
             "fn unix_only() -> u8 { 7 }\n",
             "#[cfg(all(unix, target_pointer_width = \"64\"))]\n",
-            "pub fn wide() -> u8 { unix_only() }\n",
+            "pub fn wide() -> u8 { unix_only() + 1 }\n",
+            "#[cfg(target_feature = \"sse2\")]\n",
+            "pub fn vectored() -> u8 { wide() }\n",
         );
         let path = write_crate(gated);
         let inv = inv_for(&path, "--crate-type lib --emit=metadata");

@@ -693,12 +693,12 @@ impl LlvmBackend {
             declares.push_str("declare i32 @printf(ptr noundef, ...)\n");
         }
         if needs_panic_message {
-            // The same globals the runtime checks use: libc's stderr, a byte
-            // writer that does not read a `%` in the message as a specifier, and
-            // the exit that carries rustc's panic status.
-            declares.push_str("@stderr = external global ptr\n");
+            // A byte writer that does not read a `%` in the message as a
+            // specifier. `@stderr` and `@exit` are declared once, below, for the
+            // runtime checks and for a panic alike: a function that both
+            // bounds-checks and asserts must not declare either of them twice,
+            // because a duplicate declaration is a module `llc` refuses.
             declares.push_str("declare i32 @fputs(ptr noundef, ptr noundef)\n");
-            declares.push_str("declare void @exit(i32)\n");
         }
         if needs_allocator {
             declares.push_str("declare ptr @malloc(i64 noundef)\n");
@@ -736,10 +736,12 @@ impl LlvmBackend {
         }
         panics.sort_unstable();
         panics.dedup();
-        if !panics.is_empty() {
+        if !panics.is_empty() || needs_panic_message {
             ir.push_str("@stderr = external global ptr\n");
-            ir.push_str("declare i32 @fprintf(ptr, ...)\n");
             ir.push_str("declare void @exit(i32)\n");
+        }
+        if !panics.is_empty() {
+            ir.push_str("declare i32 @fprintf(ptr, ...)\n");
             for name in &panics {
                 ir.push_str(&panic_helper(name));
             }

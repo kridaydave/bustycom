@@ -256,6 +256,13 @@ because they are runtime behaviour this layer deliberately does not implement:
   are static strings: `assert!(cond, "message")` takes a literal message and a
   format with arguments is refused by name at expansion. `p33_assert` compares what
   the rig can compare — stdout and the exit status 101.
+- **`debug_assert!` is always live.** `#[cfg(debug_assertions)]` holds in every
+  build here, because the assert macros are expanded whether or not the invocation
+  passed `-C debug-assertions=off`: the flag is parsed and does not change what is
+  compiled. rustc's release profile compiles those checks out, so a `debug_assert!`
+  that would fire in a debug build fires here in a release one as well. The panic
+  status is the same (101) and the message is the same; what differs is that a
+  release build of this compiler can fail where rustc's cannot.
 - **A constant index past the end.** rustc refuses `let a = [1, 2, 3]; a[5]` at
   compile time, through the deny-by-default `unconditional_panic` lint — an error
   with no code, which neither corpus format can express. This build instead emits
@@ -426,10 +433,14 @@ because they are runtime behaviour this layer deliberately does not implement:
   that table resolves, and an item inside it is refused under `BUSTY002` until the
   phase that implements it registers it. A path *through* a crate in expression or
   type position (`std::process::exit(0)`, `fn f(x: std::string::String)`) resolves
-  the same way, so a missing item there names the path it could not find. What is
-  still a divergence is the *item* surface: this build compiles one crate and reads
-  no dependency's metadata, so a path whose item the floor does not have is refused
-  where rustc resolves the sysroot crate. A `mod` nested more than 64 levels deep is
+  the same way. A *`use`* whose item the floor does not have is refused by its full
+  path under `BUSTY002`; a path *through* a crate in expression or type position
+  (`std::process::exit(0)`, `fn f(x: std::string::String)`) still fails as a name
+  the module does not have (`E0425`/`E0412`), which is less informative than the
+  `use` refusal and than rustc's own answer. What is still a divergence is the
+  *item* surface: this build compiles one crate and reads no dependency's metadata,
+  so a path whose item the floor does not have is refused where rustc resolves the
+  sysroot crate. A `mod` nested more than 64 levels deep is
   refused under `BUSTY002` where rustc builds it: the crate root is level 0, every
   file a `mod` loads adds a level, and every inline `mod` adds one too. It is a depth
   and not a count: seventy modules beside the root build, a chain of 65 files builds
