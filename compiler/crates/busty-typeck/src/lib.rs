@@ -299,6 +299,8 @@ pub enum TExprKind {
     Fmt { target: TFmtTarget, parts: Vec<TFmtPart> },
     /// A call to one of the shipped `core::fmt` leaves the compiler lowers itself.
     Intrinsic { id: busty_resolve::Intrinsic, receiver: Option<Box<TExpr>>, args: Vec<TExpr> },
+    /// A panic: the message is the text the program prints before it exits 101.
+    Panic { message: String },
 }
 
 /// Where a formatting expression writes.
@@ -545,6 +547,8 @@ fn shift_expr(expr: &mut TExpr) {
             }
             args.iter_mut().for_each(shift_expr);
         }
+        // A panic has no operand a type reaches: its message is static text.
+        TExprKind::Panic { .. } => {}
         TExprKind::Str(_) | TExprKind::Unit => {}
         TExprKind::Try { operand, .. } => shift_expr(operand),
         TExprKind::Closure { captures, .. } => {
@@ -1032,7 +1036,6 @@ pub fn check_body(
     // calling the function means, so discarding either compiles a program rustc
     // rejects.
     for (bit, what) in [
-        (def_sig::ATTRS, "a function attribute (`#[…]`)"),
         (def_sig::UNSAFE, "an `unsafe fn`"),
         (def_sig::ABI, "an `extern` function"),
         (def_sig::CONST, "a `const fn`"),
@@ -7250,6 +7253,12 @@ impl<'a> Checker<'a> {
                 };
                 (out, TExprKind::Fmt { target, parts })
             }
+            // A panic never returns, and it is typed the way rustc types it:
+            // `panic!("x")` is `!`, so `fn f() -> u8 { panic!("x") }` is a body
+            // whose tail never comes back. The formatted spelling lowers through
+            // the formatter and is `!` for the same reason; `()` here made the two
+            // spellings disagree about the same macro.
+            ExprKind::Panic { message } => (Ty::Never, TExprKind::Panic { message: message.clone() }),
             ExprKind::Macro { path, .. } => {
                 // Expansion owns macros: one that reached the checker is this
                 // compiler's own bug, not a construct.
@@ -7869,6 +7878,8 @@ impl Finalize<'_> {
                     self.expr(arg, false);
                 }
             }
+            // A panic has no operand a type reaches: its message is static text.
+            TExprKind::Panic { .. } => {}
             TExprKind::Intrinsic { receiver, args, .. } => {
                 if let Some(receiver) = receiver {
                     self.expr(receiver, false);
@@ -8252,7 +8263,9 @@ impl Names for ExprTree {
             // A qualified path may name another module's constant; the join keeps
             // it apart from the bare names.
             ExprKind::Path { segments, .. } => out.push(segments.join("::")),
-            ExprKind::Path { .. }
+            // A panic's message is static text: it names no name to collect.
+            ExprKind::Panic { .. }
+            | ExprKind::Path { .. }
             | ExprKind::Int { .. }
             | ExprKind::Float { .. }
             | ExprKind::Bool(_)
