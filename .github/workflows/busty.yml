@@ -502,6 +502,18 @@ jobs:
           ./scripts/conformance.py --write --as-writer --json > write.json
           test -s write.json
 
+      - name: Gate the writer's own mode against the pair it just wrote
+        # Four tests assert what only a writer can make true — that a corpus and the
+        # artifact describing it are written together, and that a page which does not
+        # re-derive leaves both alone. On a branch they are skipped, because a branch's
+        # corpus is ahead of master's record by every case it adds, and demanding they
+        # agree is exactly the rule #112 removed. Here the pair was written a step ago,
+        # so they run: `BUSTY_WRITER` is the flag and this job is the only thing that
+        # sets it.
+        env:
+          BUSTY_WRITER: '1'
+        run: python3 -m unittest harness.tests.test_conformance.WriteTest harness.tests.test_conformance.WriteRefusalTest -v
+
       - name: Keep the record
         if: always()
         uses: actions/upload-artifact@v4
