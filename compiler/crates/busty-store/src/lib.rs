@@ -114,6 +114,13 @@ pub struct BodyData {
     pub stmts: u32,
 }
 
+/// The longest array this build will lay out: 65536 elements crash `llc` in X86
+/// instruction selection and 65535 do not, in both element widths tried. The
+/// boundary above it is not clean — 65537 assembles — so this is the last length
+/// below the first failure found, not the largest length that works. rustc accepts
+/// longer ones, which is why `compiler/corpus/README.md` names the bound.
+pub const MAX_ARRAY_LEN: u64 = 65535;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TyKind {
     Bool,
@@ -232,6 +239,77 @@ impl FloatTy {
     }
 }
 
+/// The element of an array or a slice: a type small enough to sit inside a
+/// [`Ty`] without indirection, which is what keeps `Ty` `Copy` for the whole
+/// pipeline.
+///
+/// It is the reason `[[T; N]; M]` is a refusal rather than a type: an element
+/// cannot hold an array. A nested array is a shape this build does not lay out,
+/// and it says so by name in `compiler/corpus/README.md` rather than guessing.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ElemTy {
+    Bool,
+    Int(IntTy),
+    Float(FloatTy),
+    /// A struct or an enum of this crate. A zero-sized element cannot be held by
+    /// an array here: its layout has no byte to point at.
+    Adt(DefId),
+    /// An element the checker has not settled yet: `[0; 4]`'s element is whatever
+    /// the first write into it makes it, exactly as rustc infers it. Only the type
+    /// checker ever holds one; finalization resolves every one of them before a
+    /// body reaches MIR.
+    IntVar(u32),
+    FloatVar(u32),
+}
+
+impl ElemTy {
+    /// The element a type is, when it can be one at all.
+    pub fn of(ty: Ty) -> Option<ElemTy> {
+        match ty {
+            Ty::Bool => Some(ElemTy::Bool),
+            Ty::Int(int) => Some(ElemTy::Int(int)),
+            Ty::Float(float) => Some(ElemTy::Float(float)),
+            Ty::Adt(def) => Some(ElemTy::Adt(def)),
+            Ty::IntVar(index) => Some(ElemTy::IntVar(index)),
+            Ty::FloatVar(index) => Some(ElemTy::FloatVar(index)),
+            _ => None,
+        }
+    }
+
+    pub fn ty(self) -> Ty {
+        match self {
+            ElemTy::Bool => Ty::Bool,
+            ElemTy::Int(int) => Ty::Int(int),
+            ElemTy::Float(float) => Ty::Float(float),
+            ElemTy::Adt(def) => Ty::Adt(def),
+            ElemTy::IntVar(index) => Ty::IntVar(index),
+            ElemTy::FloatVar(index) => Ty::FloatVar(index),
+        }
+    }
+
+    /// Whether the checker still has to settle this element.
+    pub fn is_open(self) -> bool {
+        matches!(self, ElemTy::IntVar(_) | ElemTy::FloatVar(_))
+    }
+
+    /// How a diagnostic names the element. A struct's name is the caller's, as
+    /// everywhere the store is out of reach.
+    pub fn name(self) -> String {
+        match self {
+            ElemTy::Adt(_) => "{struct}".to_owned(),
+            other => other.ty().name(),
+        }
+    }
+
+    /// Every struct and enum this element names, for a module's declarations.
+    pub fn adt(self) -> Option<DefId> {
+        match self {
+            ElemTy::Adt(def) => Some(def),
+            _ => None,
+        }
+    }
+}
+
 /// The types this compiler has, as a value rather than as a row in the `types`
 /// arena: a signature's types and a body's locals are per-item data, and the
 /// arena's 53.3 B-per-type row is the crate-wide surface coherence is keyed in.
@@ -258,6 +336,11 @@ pub enum Ty {
     /// `&T` / `&mut T`, by the pointee's def: a struct or an enum this crate
     /// declares, which is what `&self` and `&place` in this layer can be.
     Ref { def: DefId, mutable: bool },
+    /// `[T; N]`, by value: `N` elements laid out back to back.
+    Array { elem: ElemTy, len: u64 },
+    /// `&[T]` / `&mut [T]`: a pointer to the first element and a length, which is
+    /// what `&arr` coerces to and what an index is bounds-checked against.
+    Slice { elem: ElemTy, mutable: bool },
     /// A generic parameter, by its position in the enclosing item's parameter
     /// list. It exists only in a *template* — a declared signature or a body
     /// before an instantiation — and monomorphisation replaces it with a
@@ -320,6 +403,9 @@ impl Ty {
             Ty::Adt(_) => "{struct}".to_owned(),
             Ty::Ref { mutable: false, .. } => "&{struct}".to_owned(),
             Ty::Ref { mutable: true, .. } => "&mut {struct}".to_owned(),
+            Ty::Array { elem, len } => format!("[{}; {len}]", elem.name()),
+            Ty::Slice { elem, mutable: false } => format!("&[{}]", elem.name()),
+            Ty::Slice { elem, mutable: true } => format!("&mut [{}]", elem.name()),
             Ty::Param(_) => "{type parameter}".to_owned(),
             Ty::App(_) => "{struct}".to_owned(),
             Ty::GenVar(_) => "{generic}".to_owned(),

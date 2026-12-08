@@ -19,7 +19,7 @@ fn main() { println!("hello"); }
 ```
 
 The directory is the category (`slice`, `items`, `macros`, `expr`, `crate`,
-`errors`), the file name is the case name, and the header is the whole contract.
+`errors`, `arrays`), the file name is the case name, and the header is the whole contract.
 
 ## A case is one file, or a directory of files
 

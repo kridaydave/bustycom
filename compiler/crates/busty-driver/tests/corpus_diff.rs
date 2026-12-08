@@ -1,12 +1,14 @@
 //! The language core, against rustc: the differential corpus.
 //!
-//! `compiler/corpus/src/bin` holds thirty programs that exercise exactly the
+//! `compiler/corpus/src/bin` holds thirty-three programs that exercise exactly the
 //! constructs this layer implements — parameters and return types, typed and
 //! inferred locals, integer and float arithmetic, comparison, calls (recursive,
 //! mutual and forward), `if`/`else`, `while`, `loop`, `break`/`continue`, early
 //! `return`, `println!` of integers and bools, structs (named, tuple and unit),
 //! enums with payloads, `match` over a known set, inherent methods and `&T`
-//! signatures. Each one is built **twice
+//! signatures, modules and `use`, and arrays and slices — `[T; N]` with its
+//! literal and repeat forms, indexing with a run-time bounds check, `&[T]`
+//! coercion and subslices, and `for` over a range and over a slice. Each one is built **twice
 //! through the interface a build system uses** — once with `RUSTC` naming this
 //! compiler and once with rustc — and the two executables' stdout and exit status
 //! are compared. A construct that compiles here but prints something else is the
@@ -97,7 +99,7 @@ fn every_corpus_program_prints_what_rustc_prints() {
     // An exact count, so a program cannot vanish unseen: the corpus grows with
     // the language, and growing it means editing this number as well, which is
     // the moment to notice one that went missing.
-    assert_eq!(names.len(), 30, "the corpus is thirty programs: {names:?}");
+    assert_eq!(names.len(), 33, "the corpus is thirty-three programs: {names:?}");
 
     let work = scratch("diff");
     let busty_target = work.join("busty");
@@ -143,6 +145,27 @@ fn every_corpus_program_prints_what_rustc_prints() {
 }
 
 /// The first error-level diagnostic's `(code, message)` in a JSON line stream.
+/// The line the first coded error's primary span starts on, or 0 when it names
+/// none. A refusal about a construct has a place in the source; one about the crate
+/// (a missing `main`) does not, which is why this is read per row rather than
+/// assumed.
+fn first_error_line(output: &str) -> u32 {
+    for line in output.lines() {
+        let line = line.trim();
+        if !line.starts_with('{') || !line.contains("\"level\":\"error\"") {
+            continue;
+        }
+        if !line.contains("\"code\":{\"code\":") {
+            continue;
+        }
+        let at = line.find("\"line_start\":").map(|at| at + "\"line_start\":".len());
+        let Some(at) = at else { continue };
+        let digits: String = line[at..].chars().take_while(|c| c.is_ascii_digit()).collect();
+        return digits.parse().unwrap_or(0);
+    }
+    0
+}
+
 fn first_error_code(output: &str) -> Option<(String, String)> {
     for line in output.lines() {
         let line = line.trim();
@@ -186,7 +209,7 @@ fn every_refusal_carries_its_code_and_names_what_it_met() {
         .collect();
     // Exact, for the same reason as the program count: a row that disappears is a
     // construct the table no longer says it refuses.
-    assert_eq!(entries.len(), 102, "the refusal table has {} entries", entries.len());
+    assert_eq!(entries.len(), 132, "the refusal table has {} entries", entries.len());
 
     let out = scratch("refusals");
     let mut failures: Vec<String> = Vec::new();
@@ -228,6 +251,16 @@ fn every_refusal_carries_its_code_and_names_what_it_met() {
             Some((found, message)) => {
                 if &found != code {
                     failures.push(format!("{file}: code {found}, expected {code} ({message})"));
+                }
+                // A size refusal is about a construct the source wrote, so it names the
+                // line that wrote it. The rule is keyed on the message rather than on
+                // the code because `BUSTY002` also carries refusals about the crate
+                // (`a block nested more than 12 levels deep`), which have no line to
+                // name. This is the property a refusal rendered with no span at all
+                // passes: the element bound printed at 0:0 twice and every suite stayed
+                // green, because nothing read the span.
+                if found == "BUSTY002" && message.contains("elements") && first_error_line(&stderr) == 0 {
+                    failures.push(format!("{file}: a size refusal names no line: {message}"));
                 }
                 if !message.contains(phrase) {
                     failures.push(format!("{file}: message does not name `{phrase}`: {message}"));
@@ -273,7 +306,7 @@ fn every_rustc_code_in_the_table_is_the_code_rustc_gives() {
         .collect();
     // Exact, like the other counts: a row added beside a row downgraded to a
     // `BUSTY…` code would keep the total and silently lose its check.
-    assert_eq!(rows.len(), 58, "the table has {} rows carrying a rustc code", rows.len());
+    assert_eq!(rows.len(), 64, "the table has {} rows carrying a rustc code", rows.len());
 
     let out = scratch("rustc-codes");
     let mut failures: Vec<String> = Vec::new();

@@ -477,6 +477,13 @@ pub enum TySrc {
     /// `&T` / `&mut T`. Only an ADT pointee is accepted; anything else is carried
     /// as [`TySrc::Unsupported`] with the source's own spelling.
     Ref { mutable: bool, of: Box<TySrc> },
+    /// `[T; N]`, by value. The length is the literal the source wrote: a length
+    /// that is not an integer literal (`[T; LEN]`, `[T; 2 + 1]`) is a const
+    /// evaluation this build does not do, and it is refused by name rather than
+    /// folded optimistically.
+    Array { elem: Box<TySrc>, len: u64 },
+    /// `&[T]` / `&mut [T]`: a slice, which is a reference by another name.
+    Slice { mutable: bool, of: Box<TySrc> },
     /// `fn(i64, bool) -> i64`: a function pointer's type. The signature is what a
     /// call through one is checked against.
     Fn { params: Vec<TySrc>, ret: Box<TySrc> },
@@ -503,6 +510,9 @@ impl TySrc {
                 format!("the type `fn({}) -> {}`", params.join(", "), ret.describe())
             }
             TySrc::Ref { mutable: true, of } => format!("the type `&mut {}`", of.describe()),
+            TySrc::Array { elem, len } => format!("the type `[{}; {len}]`", elem.describe()),
+            TySrc::Slice { mutable: false, of } => format!("the type `&[{}]`", of.describe()),
+            TySrc::Slice { mutable: true, of } => format!("the type `&mut [{}]`", of.describe()),
             TySrc::Unsupported(text) => text.clone(),
         }
     }
@@ -621,6 +631,27 @@ pub enum ExprKind {
     /// `&place` / `&mut place`. The operand must be a place; a borrow of a
     /// temporary is refused by name rather than given a lifetime it does not have.
     Ref { mutable: bool, inner: Box<ExprTree> },
+    /// `[a, b, c]`: every element written out.
+    Array { elements: Vec<ExprTree> },
+    /// `[value; len]`: one value repeated. `len_span` is where the refusal names
+    /// a length this build cannot fold.
+    Repeat { value: Box<ExprTree>, len: Box<ExprTree>, len_span: Span },
+    /// `base[index]`. The index is an integer expression or a range, and which
+    /// of the two it is decides whether the result is an element or a subslice.
+    Index { base: Box<ExprTree>, index: Box<ExprTree> },
+    /// `base[index] = value`: a write through an index, which is the shape a
+    /// buffer is filled in.
+    IndexAssign { base: Box<ExprTree>, index: Box<ExprTree>, value: Box<ExprTree> },
+    /// `a..b`, `a..=b`, `a..`, `..b`, `..`. A range is not a value here: it is
+    /// read where it means something, by a `for` loop or an index.
+    Range { start: Option<Box<ExprTree>>, end: Option<Box<ExprTree>>, inclusive: bool },
+    /// `for pattern in iter { body }`. The pattern is a binding `i`/`mut i`, or
+    /// `_` for an element the body ignores.
+    For {
+        binding: Option<(String, Span, bool)>,
+        iter: Box<ExprTree>,
+        body: BodyTree,
+    },
     /// `receiver.name(args…)`.
     MethodCall { receiver: Box<ExprTree>, name: String, name_span: Span, args: Vec<ExprTree> },
     /// `|x: i64| x + 1`, `move || n`. `by_move` is the `move` keyword: the
@@ -1608,9 +1639,28 @@ fn ty_src(ty: &syn::Type) -> TySrc {
         // `&T` / `&mut T`. What the pointee may be is registration's question: a
         // parameter and an applied type are both refutable there, an unsupported
         // type is refused by the type itself.
-        syn::Type::Reference(reference) => TySrc::Ref {
-            mutable: reference.mutability.is_some(),
-            of: Box::new(ty_src(&reference.elem)),
+        syn::Type::Reference(reference) => {
+            // `&[T]` is a slice, not a reference to one: this compiler's slice
+            // type is the fat pointer itself, so the two are one shape here.
+            if let syn::Type::Slice(slice) = &*reference.elem {
+                return TySrc::Slice {
+                    mutable: reference.mutability.is_some(),
+                    of: Box::new(ty_src(&slice.elem)),
+                };
+            }
+            TySrc::Ref {
+                mutable: reference.mutability.is_some(),
+                of: Box::new(ty_src(&reference.elem)),
+            }
+        }
+        // `[T; N]`. The length has to be an integer literal: a constant length is
+        // a const evaluation this build refuses by name rather than guesses.
+        syn::Type::Array(array) => match &array.len {
+            syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(int), .. }) => match int.base10_parse::<u64>() {
+                Ok(len) => TySrc::Array { elem: Box::new(ty_src(&array.elem)), len },
+                Err(_) => TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
+            },
+            _ => TySrc::Unsupported(format!("the type `{}` (an array length that is not an integer literal)", quote::quote!(#ty))),
         },
         // `fn(A, B) -> C`. An `unsafe`, `extern "…"` or variadic function pointer is
         // a different ABI or a different contract, so it is refused by name.
@@ -2196,17 +2246,84 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             }
             None => ExprKind::Continue,
         },
-        syn::Expr::Assign(assign) => match place_tree(&assign.left, lines, file) {
-            Some(place) => ExprKind::Assign { place, value: Box::new(expr_tree(&assign.right, lines, file)) },
-            // A field of a temporary is a place rustc writes and discards; this
-            // build has no place for a temporary, so the shape is refused by name
-            // rather than mistaken for an invalid left-hand side.
-            None if matches!(&*assign.left, syn::Expr::Field(_)) => {
-                ExprKind::Unsupported("an assignment to a field of a temporary (`make().n = 2`)".to_owned())
-            }
-            None => ExprKind::NotAValue,
+        // `a[i] = v` is not a place this build projects into; it is its own shape,
+        // because the write goes through a run-time bounds check and a place
+        // cannot carry one.
+        syn::Expr::Assign(assign) => match (&*assign.left, &*assign.right) {
+            (syn::Expr::Index(index), value) => ExprKind::IndexAssign {
+                base: Box::new(expr_tree(&index.expr, lines, file)),
+                index: Box::new(expr_tree(&index.index, lines, file)),
+                value: Box::new(expr_tree(value, lines, file)),
+            },
+            _ => match place_tree(&assign.left, lines, file) {
+                Some(place) => ExprKind::Assign { place, value: Box::new(expr_tree(&assign.right, lines, file)) },
+                // A field of a temporary is a place rustc writes and discards; this
+                // build has no place for a temporary, so the shape is refused by name
+                // rather than mistaken for an invalid left-hand side.
+                // A field of an indexed value is a place rustc writes and this
+                // build does not project into: naming it as a field of a
+                // *temporary* pointed the reader at the wrong problem.
+                None if field_base_is_index(&assign.left) => {
+                    ExprKind::Unsupported("an assignment to a field of an indexed value (`a[i].f = …`)".to_owned())
+                }
+                None if matches!(&*assign.left, syn::Expr::Field(_)) => {
+                    ExprKind::Unsupported("an assignment to a field of a temporary (`make().n = 2`)".to_owned())
+                }
+                None => ExprKind::NotAValue,
+            },
         },
         syn::Expr::Macro(mac) => macro_expr(&mac.mac, lines, file),
+        syn::Expr::Array(array) => ExprKind::Array {
+            elements: array.elems.iter().map(|element| expr_tree(element, lines, file)).collect(),
+        },
+        syn::Expr::Repeat(repeat) => ExprKind::Repeat {
+            value: Box::new(expr_tree(&repeat.expr, lines, file)),
+            len: Box::new(expr_tree(&repeat.len, lines, file)),
+            len_span: lines.span_of(repeat.len.span(), file),
+        },
+        syn::Expr::Index(index) => ExprKind::Index {
+            base: Box::new(expr_tree(&index.expr, lines, file)),
+            index: Box::new(expr_tree(&index.index, lines, file)),
+        },
+        syn::Expr::Range(range) => ExprKind::Range {
+            start: range.start.as_ref().map(|bound| Box::new(expr_tree(bound, lines, file))),
+            end: range.end.as_ref().map(|bound| Box::new(expr_tree(bound, lines, file))),
+            inclusive: matches!(range.limits, syn::RangeLimits::Closed(_)),
+        },
+        syn::Expr::ForLoop(for_loop) => {
+            // A label names a loop to break out of, and dropping it would retarget
+            // the `break`; the body is refused by name like every other labelled
+            // loop in this build.
+            if let Some(label) = &for_loop.label {
+                let written = label.name.ident.to_string();
+                return ExprTree {
+                    span,
+                    kind: ExprKind::Unsupported(format!("a labelled loop (`{written}: for … in …`)")),
+                };
+            }
+            let binding = match &*for_loop.pat {
+                syn::Pat::Ident(ident) if ident.subpat.is_none() => Some((
+                    ident.ident.to_string(),
+                    lines.span_of(ident.ident.span(), file),
+                    ident.mutability.is_some(),
+                )),
+                syn::Pat::Wild(_) => None,
+                other => {
+                    return ExprTree {
+                        span,
+                        kind: ExprKind::Unsupported(format!(
+                            "a `for` loop whose pattern is not a binding (`{}`)",
+                            quote::quote!(#other)
+                        )),
+                    };
+                }
+            };
+            ExprKind::For {
+                binding,
+                iter: Box::new(expr_tree(&for_loop.expr, lines, file)),
+                body: block_tree(&for_loop.body, lines, file),
+            }
+        }
         other => ExprKind::Unsupported(expr_name(other)),
     };
     ExprTree { span, kind }
@@ -2240,6 +2357,17 @@ fn expr_name(expr: &syn::Expr) -> String {
         syn::Expr::Yield(_) => "a generator expression".to_owned(),
         other => format!("the expression `{}`", quote::quote!(#other)),
     }
+}
+
+/// Whether a field access chain bottoms out in an index (`a[i].f`), which is a
+/// write this build does not implement and names as such.
+#[cfg(feature = "syn-frontend")]
+fn field_base_is_index(expr: &syn::Expr) -> bool {
+    let mut cursor = expr;
+    while let syn::Expr::Field(field) = cursor {
+        cursor = &field.base;
+    }
+    matches!(cursor, syn::Expr::Index(_))
 }
 
 /// An assignable place, read from the left side of an `=`: a local, then a chain
@@ -2876,6 +3004,33 @@ impl BuiltinExpansion {
                 format: format.clone(),
                 args: args.iter().map(|arg| self.expr(arg, diags, failed, depth)).collect(),
             }),
+            ExprKind::Array { elements } => keep(ExprKind::Array {
+                elements: elements.iter().map(|element| self.expr(element, diags, failed, depth)).collect(),
+            }),
+            ExprKind::Repeat { value, len, len_span } => keep(ExprKind::Repeat {
+                value: Box::new(self.expr(value, diags, failed, depth)),
+                len: Box::new(self.expr(len, diags, failed, depth)),
+                len_span: *len_span,
+            }),
+            ExprKind::Index { base, index } => keep(ExprKind::Index {
+                base: Box::new(self.expr(base, diags, failed, depth)),
+                index: Box::new(self.expr(index, diags, failed, depth)),
+            }),
+            ExprKind::IndexAssign { base, index, value } => keep(ExprKind::IndexAssign {
+                base: Box::new(self.expr(base, diags, failed, depth)),
+                index: Box::new(self.expr(index, diags, failed, depth)),
+                value: Box::new(self.expr(value, diags, failed, depth)),
+            }),
+            ExprKind::Range { start, end, inclusive } => keep(ExprKind::Range {
+                start: start.as_ref().map(|bound| Box::new(self.expr(bound, diags, failed, depth))),
+                end: end.as_ref().map(|bound| Box::new(self.expr(bound, diags, failed, depth))),
+                inclusive: *inclusive,
+            }),
+            ExprKind::For { binding, iter, body } => keep(ExprKind::For {
+                binding: binding.clone(),
+                iter: Box::new(self.expr(iter, diags, failed, depth)),
+                body: self.block(body, diags, failed, depth),
+            }),
             ExprKind::Int { .. }
             | ExprKind::Float { .. }
             | ExprKind::Bool(_)
@@ -3423,13 +3578,26 @@ mod tests {
 
     #[test]
     fn a_type_this_compiler_lacks_is_carried_by_name() {
-        let parsed = parsed("fn f(a: &i32) -> [u8; 4] { }\n");
-        let f = fn_of(&parsed);
+        let one = parsed("fn f(a: &i32) -> i32 { }\nstruct Holder { g: [u8; 4] }\n");
+        let f = fn_of(&one);
         // A reference is a shape the parser carries whatever its pointee: whether
         // `&i32` is a type this build has is registration's question, and a
         // pointee it cannot lay out is refused there by name.
         assert_eq!(f.params[0].ty, TySrc::Ref { mutable: false, of: Box::new(TySrc::Int(IntTy::I32)) });
-        assert_eq!(f.ret, TySrc::Unsupported("the type `[u8 ; 4]`".to_owned()));
+        // An array is a type now, and its length is the literal the source wrote.
+        let struct_ty = match &one.items[1].data {
+            ItemData::Struct(item) => item.fields[0].ty.clone(),
+            other => panic!("a struct, got {other:?}"),
+        };
+        assert_eq!(struct_ty, TySrc::Array { elem: Box::new(TySrc::Int(IntTy::U8)), len: 4 });
+        // A length that is not an integer literal is still carried by name.
+        let two = parsed("fn f() -> [u8; LEN] { }\n");
+        let g = fn_of(&two);
+        assert!(
+            matches!(&g.ret, TySrc::Unsupported(text) if text.contains("an array length that is not an integer literal")),
+            "{:?}",
+            g.ret
+        );
     }
 
     #[test]
@@ -3709,7 +3877,7 @@ mod tests {
             // closure with a qualifier this build does not implement.
             ("fn main() { let f = async || 1; }", "the closure"),
             ("fn main() { let x = *p; }", "a dereference (`*`)"),
-            ("fn main() { for i in 0..1 {} }", "a `for` loop"),
+            ("fn main() { for (a, b) in 0..1 {} }", "a `for` loop whose pattern is not a binding"),
             ("fn main() { let x = -1i8; }", ""),
             ("fn main() { let x = 1 as i64; }", "a cast (`as`)"),
             ("fn main() { let x = (1, 2); }", "a tuple expression"),
@@ -3780,12 +3948,15 @@ mod tests {
 
     #[test]
     fn a_macro_that_expands_to_itself_stops_at_the_depth_bound_and_names_itself() {
-        let (_, diags) = expand_all(
+        // 128 levels of expansion on a worker stack, as the doubling case below is:
+        // a test thread's 2 MiB is less than the driver's own, and the bound is
+        // about the expansion, not about which stack it ran on.
+        let diags = expand_on_a_worker_stack(
             "macro_rules! echo { ($($t:tt)*) => { echo!($($t)*) } }\nfn main() { let x = echo!(); }\n",
         );
-        let message = diags.items().iter().map(|d| d.message.clone()).collect::<Vec<_>>().join("\n");
+        let message = diags.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>().join("\n");
         assert!(message.contains("the macro `echo!` reached this build's expansion depth"), "{message}");
-        assert_eq!(diags.items()[0].code, Some(busty_diag::Code::MACRO_FAILED));
+        assert_eq!(diags[0].0, Some(busty_diag::Code::MACRO_FAILED));
     }
 
     #[test]

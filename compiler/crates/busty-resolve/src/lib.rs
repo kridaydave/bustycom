@@ -43,7 +43,8 @@ use busty_diag::{Code, Diags};
 use busty_meta::MetaIndex;
 use busty_span::{Footprint, Span};
 use busty_store::{
-    def_kind, AdtDef, AdtKind, AdtLayout, CallKind, DefId, DefRow, FieldDef, FieldVis, FnSig, ImplRow, Store, StrId, Ty,
+    def_kind, AdtDef, AdtKind, AdtLayout, CallKind, DefId, DefRow, ElemTy, FieldDef, FieldVis, FnSig, ImplRow,
+    Store, StrId, Ty,
     TyData, TyId, TyKind, VariantDef, VariantLayout,
 };
 use busty_syntax::{
@@ -2637,7 +2638,25 @@ fn ty_of(
                 concrete.push(ty_of(store, res, module, arg, scope, what, span, diags)?);
             }
             match res.instantiate(store, def, &concrete) {
-                Some(clone) => Some(Ty::Adt(clone)),
+                Some(clone) => {
+                    // Substitution composes, so the bound is measured on the
+                    // instance: `Pair<[i64; 40000]>` is 80000 elements although
+                    // every length in the source is small.
+                    let elements = aggregate_elements(res, Ty::Adt(clone));
+                    if elements > busty_store::MAX_ARRAY_LEN {
+                        refusal(
+                            diags,
+                            span,
+                            &format!(
+                                "an instance holding {} elements in total (more than the {} this backend lays out)",
+                                elements,
+                                busty_store::MAX_ARRAY_LEN
+                            ),
+                        );
+                        return None;
+                    }
+                    Some(Ty::Adt(clone))
+                }
                 None => {
                     report_instantiation_failure(store, res, def, span, diags);
                     None
@@ -2657,6 +2676,60 @@ fn ty_of(
             }
             None => None,
         },
+        TySrc::Array { elem, len } => {
+            let inner = ty_of(store, res, module, elem, scope, what, span, diags)?;
+            // A type that is not an element (an array of arrays, a reference, a
+            // generic parameter) is refused by name: `Ty` carries an element
+            // without indirection, and a shape it cannot hold is a shape this build
+            // does not lay out.
+            // A refusal here has to fail the type as well as name it: this pass
+            // resolves a field with a scratch diagnostic list, and a diagnostic
+            // that came with a type is dropped when the type itself resolved.
+            // The length alone is not the measure: `[P; 2]` where `P` holds a
+            // 40000-element array is 80000 elements to the backend, one node per
+            // element of the type it lays out.
+            let elements = (*len).saturating_mul(aggregate_elements(res, inner).max(1));
+            if elements > busty_store::MAX_ARRAY_LEN {
+                refusal(
+                    diags,
+                    span,
+                    &format!(
+                        "an array holding {} elements in total (more than the {} this backend lays out)",
+                        elements,
+                        busty_store::MAX_ARRAY_LEN
+                    ),
+                );
+                return None;
+            }
+            match ElemTy::of(inner) {
+                // A zero-sized element has no byte to lay out — `[3 x void]` is not
+                // a type any backend accepts — so it is refused rather than reaching
+                // codegen as one.
+                Some(ElemTy::Adt(def)) if res.layout(def).is_some_and(|layout| layout.is_zst()) => {
+                    refusal(diags, span, &format!("an array of the zero-sized type `{}`", inner.name()));
+                    None
+                }
+                Some(elem) => Some(Ty::Array { elem, len: *len }),
+                None => {
+                    refusal(diags, span, &format!("an array of `{}` (an array element is a number, a bool, a struct or an enum)", inner.name()));
+                    None
+                }
+            }
+        }
+        TySrc::Slice { mutable, of } => {
+            let inner = ty_of(store, res, module, of, scope, what, span, diags)?;
+            match ElemTy::of(inner) {
+                Some(ElemTy::Adt(def)) if res.layout(def).is_some_and(|layout| layout.is_zst()) => {
+                    refusal(diags, span, &format!("a slice of the zero-sized type `{}`", inner.name()));
+                    None
+                }
+                Some(elem) => Some(Ty::Slice { elem, mutable: *mutable }),
+                None => {
+                    refusal(diags, span, &format!("a slice of `{}` (a slice element is a number, a bool, a struct or an enum)", inner.name()));
+                    None
+                }
+            }
+        }
         TySrc::Fn { params, ret } => {
             let mut sig = FnSig { params: Vec::with_capacity(params.len()), ret: Ty::Unit };
             for param in params {
@@ -2729,6 +2802,30 @@ pub fn report_instantiation_failure(store: &Store, res: &mut Resolution, templat
     );
 }
 
+/// The elements an aggregate lays out: every array in its fields, and every array
+/// in the fields of an aggregate it holds by value. `llc` builds one node per
+/// element of the whole type, so the bound that keeps a single array walkable has
+/// to be measured over the aggregate as well — two `[T; 40000]` fields are 80000
+/// elements to the backend however separately they were written.
+fn aggregate_elements(res: &Resolution, ty: Ty) -> u64 {
+    match ty {
+        Ty::Array { elem, len } => len.saturating_mul(aggregate_elements(res, elem.ty()).max(1)),
+        Ty::Adt(def) => res
+            .adts
+            .iter()
+            .find(|(id, _)| *id == def)
+            .map(|(_, adt)| {
+                adt.variants
+                    .iter()
+                    .flat_map(|variant| variant.fields.iter())
+                    .map(|field| aggregate_elements(res, field.ty))
+                    .sum::<u64>()
+            })
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
+
 /// One struct or enum, with its fields resolved.
 fn resolve_adt(
     store: &mut Store,
@@ -2742,6 +2839,19 @@ fn resolve_adt(
         PendingItem::Fn(_) | PendingItem::Trait(_) => None,
         PendingItem::Struct(s) => {
             let fields = resolve_fields(store, res, module, &s.fields, scope, &format!("a field of `{}`", s.name), diags)?;
+            let elements: u64 = fields.iter().map(|field| aggregate_elements(res, field.ty)).sum();
+            if elements > busty_store::MAX_ARRAY_LEN {
+                refusal(
+                    diags,
+                    s.name_span,
+                    &format!(
+                        "a struct whose arrays hold {} elements in total (more than the {} this backend lays out)",
+                        elements,
+                        busty_store::MAX_ARRAY_LEN
+                    ),
+                );
+                return None;
+            }
             Some(AdtDef {
                 name: s.name.clone(),
                 kind: AdtKind::Struct,
@@ -2804,6 +2914,26 @@ fn resolve_adt(
             if duplicate {
                 return None;
             }
+            // An enum's type is its tag beside every variant's payload, so the
+            // aggregate's element count is the sum over all of them, not the
+            // largest.
+            let elements: u64 = variants
+                .iter()
+                .flat_map(|variant| variant.fields.iter())
+                .map(|field| aggregate_elements(res, field.ty))
+                .sum();
+            if elements > busty_store::MAX_ARRAY_LEN {
+                refusal(
+                    diags,
+                    e.name_span,
+                    &format!(
+                        "an enum whose arrays hold {} elements in total (more than the {} this backend lays out)",
+                        elements,
+                        busty_store::MAX_ARRAY_LEN
+                    ),
+                );
+                return None;
+            }
             Some(AdtDef { name: e.name.clone(), kind: AdtKind::Enum, variants })
         }
     }
@@ -2827,7 +2957,7 @@ fn resolve_fields(
             return None;
         }
         let ty = ty_of(store, res, module, &field.ty, scope, &format!("{what} `{}`", field.describe()), field.span, diags)?;
-        if matches!(ty, Ty::Ref { .. }) {
+        if matches!(ty, Ty::Ref { .. } | Ty::Slice { .. }) {
             // A struct or an enum field of reference type needs a lifetime
             // parameter in Rust, and this build has no lifetimes. Accepting it
             // would compile a program rustc refuses, and would store a reference
@@ -3014,7 +3144,7 @@ fn signature_of(
         params.push(ty);
     }
     let ret = ty_of(store, res, module, &f.ret, scope, &format!("the return type of `{}`", f.name), f.name_span, diags)?;
-    if matches!(ret, Ty::Ref { .. } | Ty::ParamRef { .. }) {
+    if matches!(ret, Ty::Ref { .. } | Ty::ParamRef { .. }) || matches!(ret, Ty::Slice { .. }) {
         // A function returning a reference is a lifetime-annotated program, and
         // this build checks none: a `&local` returned from a body would dangle and
         // rustc's borrow checker is what refuses it. `&T` is the same shape as

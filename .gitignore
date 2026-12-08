@@ -28,3 +28,5 @@ conformance-run.json
 
 # a bare `bustyc file.rs` writes its binary here
 busty_out
+# compiler scratch: a build that writes its metadata beside the crate
+*.rmeta

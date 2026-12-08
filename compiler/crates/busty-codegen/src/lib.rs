@@ -32,8 +32,9 @@
 //!
 //! ## The IR this backend generates
 //!
-//! Every local is an `alloca` in the function's entry block and every MIR block is
-//! an LLVM block; a call's arguments are the callee's own parameter types, and a
+//! Every `alloca` is in the function's entry block — each local's, and every slot a
+//! statement needs for itself, so one copy serves every turn of an enclosing loop —
+//! and every MIR block is an LLVM block; a call's arguments are the callee's own parameter types, and a
 //! `println!` is a `printf` call with one specifier per argument, chosen from the
 //! argument's width and signedness (the type checker built that format). One
 //! symbol is exported — `main` — and every other item is a plain external symbol
@@ -90,6 +91,12 @@ impl<'a> CodegenItem<'a> {
             Ty::Float(busty_store::FloatTy::F64) => "double".to_owned(),
             Ty::Unit | Ty::Never => "void".to_owned(),
             Ty::Ref { .. } => "ptr".to_owned(),
+            // An array is its length of elements back to back, and a slice is the
+            // pair rustc's fat pointer is: a data pointer and a length. LLVM's
+            // pointers are opaque here, so every slice of every element is one
+            // type.
+            Ty::Array { elem, len } => format!("[{} x {}]", len, self.llvm(elem.ty())),
+            Ty::Slice { .. } => "{ ptr, i64 }".to_owned(),
             // A function pointer and a function item are one word; a captured
             // address is too.
             Ty::FnPtr(_) | Ty::FnItem(_) | Ty::Ptr(_) => "ptr".to_owned(),
@@ -146,8 +153,14 @@ impl<'a> CodegenItem<'a> {
         }
         // A reference names its pointee's type in every `getelementptr` through it,
         // so the pointee is a type this module names even though no local holds one.
+        // An array's element is named the same way, by the `getelementptr` that
+        // walks it.
         let ty = match ty {
             Ty::Ref { def, .. } => Ty::Adt(def),
+            Ty::Array { elem, .. } | Ty::Slice { elem, .. } => match elem.adt() {
+                Some(def) => Ty::Adt(def),
+                None => return,
+            },
             other => other,
         };
         let Ty::Adt(def) = ty else { return };
@@ -167,17 +180,20 @@ impl<'a> CodegenItem<'a> {
 
 /// Whether a type is one monomorphisation was supposed to have replaced.
 fn is_open(ty: Ty) -> bool {
-    matches!(
-        ty,
+    match ty {
         Ty::Param(_)
-            | Ty::ParamRef { .. }
-            | Ty::App(_)
-            | Ty::AppRef { .. }
-            | Ty::GenVar(_)
-            | Ty::GenRef { .. }
-            | Ty::IntVar(_)
-            | Ty::FloatVar(_)
-    )
+        | Ty::ParamRef { .. }
+        | Ty::App(_)
+        | Ty::AppRef { .. }
+        | Ty::GenVar(_)
+        | Ty::GenRef { .. }
+        | Ty::IntVar(_)
+        | Ty::FloatVar(_) => true,
+        // An array whose element the checker left open has no length-by-element
+        // to emit: it would be an `[4 x i32]` the array's own type never named.
+        Ty::Array { elem, .. } | Ty::Slice { elem, .. } => elem.is_open(),
+        _ => false,
+    }
 }
 
 /// One emitted object file's bytes.
@@ -524,7 +540,7 @@ impl LlvmBackend {
             for statement in &block.statements {
                 let rvalue = match statement {
                     Statement::Assign(_, rvalue) => rvalue,
-                    Statement::Store { .. } => continue,
+                    Statement::Store { .. } | Statement::StoreIndex { .. } => continue,
                 };
                 let Rvalue::Call { callee, .. } = rvalue else { continue };
                 match callee {
@@ -564,7 +580,7 @@ impl LlvmBackend {
             for statement in &block.statements {
                 let rvalue = match statement {
                     Statement::Assign(_, rvalue) => rvalue,
-                    Statement::Store { value, .. } => {
+                    Statement::Store { value, .. } | Statement::StoreIndex { value, .. } => {
                         if let Operand::FnAddr(def) = value {
                             addressed.push(*def);
                         }
@@ -585,7 +601,16 @@ impl LlvmBackend {
                         all
                     }
                     Rvalue::Aggregate { fields, .. } => fields.iter().collect(),
-                    Rvalue::Read(_) | Rvalue::Borrow(_) | Rvalue::Discriminant(_) | Rvalue::Closure { .. } => Vec::new(),
+                    Rvalue::Index { index, .. } | Rvalue::ElementRef { index, .. } => vec![index],
+                    Rvalue::SliceRange { start, end, .. } => vec![start, end],
+                    Rvalue::ArrayLiteral(elements) => elements.iter().collect(),
+                    Rvalue::ArrayRepeat { value, .. } => vec![value],
+                    Rvalue::Read(_)
+                    | Rvalue::Borrow(_)
+                    | Rvalue::Discriminant(_)
+                    | Rvalue::Len(_)
+                    | Rvalue::MakeSlice { .. }
+                    | Rvalue::Closure { .. } => Vec::new(),
                 };
                 for operand in operands {
                     if let Operand::FnAddr(def) = operand {
@@ -629,6 +654,38 @@ impl LlvmBackend {
             ir.push('\n');
         }
 
+        // The runtime checks an index and a subslice need: which panic functions
+        // this module's bodies can reach, and their definitions. They are internal
+        // to the module because every item is its own module here, and a program
+        // that never indexes emits none of them.
+        let mut panics: Vec<&'static str> = Vec::new();
+        for block in &item.mir.blocks {
+            for statement in &block.statements {
+                match statement {
+                    Statement::Assign(_, Rvalue::Index { .. })
+                    | Statement::Assign(_, Rvalue::ElementRef { .. })
+                    | Statement::StoreIndex { .. } => panics.push("index"),
+                    Statement::Assign(_, Rvalue::SliceRange { .. }) => {
+                        panics.push("start");
+                        panics.push("end");
+                        panics.push("order");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        panics.sort_unstable();
+        panics.dedup();
+        if !panics.is_empty() {
+            ir.push_str("@stderr = external global ptr\n");
+            ir.push_str("declare i32 @fprintf(ptr, ...)\n");
+            ir.push_str("declare void @exit(i32)\n");
+            for name in &panics {
+                ir.push_str(&panic_helper(name));
+            }
+            ir.push('\n');
+        }
+
         let is_main = item.symbol == "main";
         let params: Vec<String> = (0..item.mir.params)
             .map(|index| {
@@ -659,6 +716,9 @@ impl LlvmBackend {
             }
             ir.push_str(&format!("  store {ty} %p{index}, ptr %l{index}\n"));
         }
+        // Where a statement's own slots will be spliced in: after the last local's
+        // declaration and before the branch into the first block.
+        let after_locals = ir.len();
         ir.push_str("  br label %b0\n");
 
         // `%t{n}` names the temporaries a statement produces; the count is per
@@ -672,6 +732,14 @@ impl LlvmBackend {
                     Statement::Store { place, value } => {
                         let (pointer, ty) = place_address(item, place, &mut temps, &mut ir)?;
                         let (written, _) = value_of(item, value, &mut temps, &mut ir)?;
+                        if item.llvm(ty) != "void" {
+                            ir.push_str(&format!("  store {} {written}, ptr {pointer}\n", item.llvm(ty)));
+                        }
+                        continue;
+                    }
+                    Statement::StoreIndex { base, index, value } => {
+                        let (pointer, _) = checked_element(item, base, index, &mut temps, &mut ir)?;
+                        let (written, ty) = value_of(item, value, &mut temps, &mut ir)?;
                         if item.llvm(ty) != "void" {
                             ir.push_str(&format!("  store {} {written}, ptr {pointer}\n", item.llvm(ty)));
                         }
@@ -793,6 +861,165 @@ impl LlvmBackend {
                         let tag = temps.next();
                         ir.push_str(&format!("  %{tag} = load i32, ptr %{slot}\n"));
                         ir.push_str(&format!("  store i32 %{tag}, ptr %l{}\n", dest.0));
+                    }
+                    Rvalue::Len(place) => {
+                        let (_, len, _) = sequence_parts(item, place, &mut temps, &mut ir)?;
+                        ir.push_str(&format!("  store i64 {len}, ptr %l{}\n", dest.0));
+                    }
+                    // An array is filled element by element straight into the
+                    // local that holds it. An `insertvalue` chain would name the
+                    // whole array type once per element and make the IR quadratic in
+                    // the length, which a `[0; 10000]` shows as minutes of codegen.
+                    Rvalue::ArrayLiteral(elements) => {
+                        let Ty::Array { elem, .. } = dest_ty else {
+                            return Err("an array literal into a value that is not an array".to_owned());
+                        };
+                        let elem_ty = item.llvm(elem.ty());
+                        let base = temps.next();
+                        ir.push_str(&format!(
+                            "  %{base} = getelementptr inbounds {}, ptr %l{}, i64 0, i64 0\n",
+                            item.llvm(dest_ty),
+                            dest.0
+                        ));
+                        for (index, element) in elements.iter().enumerate() {
+                            let (value, _) = value_of(item, element, &mut temps, &mut ir)?;
+                            let slot = temps.next();
+                            ir.push_str(&format!(
+                                "  %{slot} = getelementptr {elem_ty}, ptr %{base}, i64 {index}\n"
+                            ));
+                            ir.push_str(&format!("  store {elem_ty} {value}, ptr %{slot}\n"));
+                        }
+                    }
+                    Rvalue::ArrayRepeat { value, len } => {
+                        let Ty::Array { elem, .. } = dest_ty else {
+                            return Err("a repeat into a value that is not an array".to_owned());
+                        };
+                        let elem_ty = item.llvm(elem.ty());
+                        let (value, _) = value_of(item, value, &mut temps, &mut ir)?;
+                        let base = temps.next();
+                        ir.push_str(&format!(
+                            "  %{base} = getelementptr inbounds {}, ptr %l{}, i64 0, i64 0\n",
+                            item.llvm(dest_ty),
+                            dest.0
+                        ));
+                        // One store per element in a loop, not `len` instructions:
+                        // the value is the same one every turn, and the length is the
+                        // type's. The counter is a stack slot rather than a `phi`
+                        // because a statement before this one may have left the block
+                        // in the middle of a bounds check, so this block's own label is
+                        // not the predecessor.
+                        let counter = temps.slot("i64");
+                        ir.push_str(&format!("  store i64 0, ptr %{counter}\n"));
+                        let head = temps.next();
+                        let slot = temps.next();
+                        let more = temps.next();
+                        let body = temps.next();
+                        let next = temps.next();
+                        let done = temps.next();
+                        // The length is tested before the first store, so a
+                        // `[v; 0]` writes nothing.
+                        ir.push_str(&format!("  br label %{head}\n"));
+                        ir.push_str(&format!("{head}:\n"));
+                        ir.push_str(&format!("  %{slot} = load i64, ptr %{counter}\n"));
+                        ir.push_str(&format!("  %{more} = icmp ult i64 %{slot}, {len}\n"));
+                        ir.push_str(&format!("  br i1 %{more}, label %{body}, label %{done}\n"));
+                        ir.push_str(&format!("{body}:\n"));
+                        let address = temps.next();
+                        ir.push_str(&format!(
+                            "  %{address} = getelementptr {elem_ty}, ptr %{base}, i64 %{slot}\n"
+                        ));
+                        ir.push_str(&format!("  store {elem_ty} {value}, ptr %{address}\n"));
+                        ir.push_str(&format!("  %{next} = add i64 %{slot}, 1\n"));
+                        ir.push_str(&format!("  store i64 %{next}, ptr %{counter}\n"));
+                        ir.push_str(&format!("  br label %{head}\n"));
+                        ir.push_str(&format!("{done}:\n"));
+                    }
+                    Rvalue::MakeSlice { place, .. } => {
+                        let (data, len, _) = sequence_parts(item, place, &mut temps, &mut ir)?;
+                        let with_data = temps.next();
+                        ir.push_str(&format!(
+                            "  %{with_data} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0\n"
+                        ));
+                        let done = temps.next();
+                        ir.push_str(&format!(
+                            "  %{done} = insertvalue {{ ptr, i64 }} %{with_data}, i64 {len}, 1\n"
+                        ));
+                        ir.push_str(&format!("  store {{ ptr, i64 }} %{done}, ptr %l{}\n", dest.0));
+                    }
+                    Rvalue::SliceRange { base, start, end, inclusive } => {
+                        let (data, len, elem) = sequence_parts(item, base, &mut temps, &mut ir)?;
+                        let (start_value, _) = value_of(item, start, &mut temps, &mut ir)?;
+                        let (end_value, _) = value_of(item, end, &mut temps, &mut ir)?;
+                        // An inclusive range reads one past the end it names, so it is
+                        // inside the length when the end itself is — one less than the
+                        // half-open bound. The step that turns it into a half-open end
+                        // happens *after* the two checks: stepping `usize::MAX` first
+                        // wraps to 0 and would pass both of them.
+                        let written_end = end_value.clone();
+                        let inside_op = match inclusive {
+                            true => "ult",
+                            false => "ule",
+                        };
+                        // rustc checks the two ends against the length before it
+                        // checks their order, which is why `&a[5..3]` reports the
+                        // start and `&a[2..1]` reports the order.
+                        let started = temps.next();
+                        ir.push_str(&format!("  %{started} = icmp ule i64 {start_value}, {len}\n"));
+                        ir.push_str(&format!("  br i1 %{started}, label %{started}.in, label %{started}.out\n"));
+                        ir.push_str(&format!(
+                            "{started}.out:\n  call void @busty_panic_slice_start(i64 {start_value}, i64 {len})\n  unreachable\n"
+                        ));
+                        ir.push_str(&format!("{started}.in:\n"));
+                        let inside = temps.next();
+                        ir.push_str(&format!("  %{inside} = icmp {inside_op} i64 {written_end}, {len}\n"));
+                        ir.push_str(&format!("  br i1 %{inside}, label %{inside}.in, label %{inside}.out\n"));
+                        ir.push_str(&format!(
+                            "{inside}.out:\n  call void @busty_panic_slice_end(i64 {written_end}, i64 {len})\n  unreachable\n"
+                        ));
+                        ir.push_str(&format!("{inside}.in:\n"));
+                        let end_value = match inclusive {
+                            true => {
+                                let stepped = temps.next();
+                                ir.push_str(&format!("  %{stepped} = add i64 {written_end}, 1\n"));
+                                format!("%{stepped}")
+                            }
+                            false => written_end,
+                        };
+                        let ordered = temps.next();
+                        ir.push_str(&format!("  %{ordered} = icmp ule i64 {start_value}, {end_value}\n"));
+                        ir.push_str(&format!("  br i1 %{ordered}, label %{ordered}.in, label %{ordered}.out\n"));
+                        ir.push_str(&format!(
+                            "{ordered}.out:\n  call void @busty_panic_slice_order(i64 {start_value}, i64 {end_value})\n  unreachable\n"
+                        ));
+                        ir.push_str(&format!("{ordered}.in:\n"));
+                        let at = temps.next();
+                        ir.push_str(&format!(
+                            "  %{at} = getelementptr inbounds {}, ptr {data}, i64 {start_value}\n",
+                            item.llvm(elem)
+                        ));
+                        let length = temps.next();
+                        ir.push_str(&format!("  %{length} = sub i64 {end_value}, {start_value}\n"));
+                        let with_data = temps.next();
+                        ir.push_str(&format!(
+                            "  %{with_data} = insertvalue {{ ptr, i64 }} undef, ptr %{at}, 0\n"
+                        ));
+                        let done = temps.next();
+                        ir.push_str(&format!(
+                            "  %{done} = insertvalue {{ ptr, i64 }} %{with_data}, i64 %{length}, 1\n"
+                        ));
+                        ir.push_str(&format!("  store {{ ptr, i64 }} %{done}, ptr %l{}\n", dest.0));
+                    }
+                    Rvalue::ElementRef { base, index } => {
+                        let (element, _) = checked_element(item, base, index, &mut temps, &mut ir)?;
+                        ir.push_str(&format!("  store ptr {element}, ptr %l{}\n", dest.0));
+                    }
+                    Rvalue::Index { base, index } => {
+                        let (element, elem) = checked_element(item, base, index, &mut temps, &mut ir)?;
+                        if item.llvm(elem) != "void" {
+                            let loaded = temps.next();
+                            ir.push_str(&format!("  %{loaded} = load {}, ptr {element}\n", item.llvm(elem)));
+                            ir.push_str(&format!("  store {} %{loaded}, ptr %l{}\n", item.llvm(elem), dest.0));
+                        }
                     }
                     Rvalue::Use(operand) => {
                         let (value, _) = value_of(item, operand, &mut temps, &mut ir)?;
@@ -992,6 +1219,12 @@ impl LlvmBackend {
                 Some(Terminator::Unreachable) | None => ir.push_str("  unreachable\n"),
             }
         }
+        // A statement's own slots join the locals in the entry block, so a loop
+        // body that runs a thousand times still has one of each.
+        let scratch = temps.take_scratch();
+        if !scratch.is_empty() {
+            ir.insert_str(after_locals, &scratch);
+        }
         ir.push_str("}\n");
         Ok(ir)
     }
@@ -1000,6 +1233,10 @@ impl LlvmBackend {
 #[derive(Default)]
 struct TempCounter {
     next: u32,
+    /// Slots a statement needs for itself, emitted in the entry block beside the
+    /// locals. A slot declared where it is used would be re-declared on every
+    /// execution of an enclosing loop and grow the frame each turn.
+    scratch: Vec<String>,
 }
 
 impl TempCounter {
@@ -1008,10 +1245,84 @@ impl TempCounter {
         self.next += 1;
         name
     }
+
+    /// A slot of its own type in the entry block, named like a temporary.
+    fn slot(&mut self, ty: &str) -> String {
+        let name = self.next();
+        self.scratch.push(format!("  %{name} = alloca {ty}\n"));
+        name
+    }
+
+    fn take_scratch(&mut self) -> String {
+        self.scratch.drain(..).collect()
+    }
 }
 
 /// The address of a place, and the type living there: a local's own address, then
 /// a `load ptr` for every `&` walked and a `getelementptr` for every field.
+/// One bounds-checked element address: `base[index]` after the check that the
+/// index is inside the base's length, with the failure path panicking in rustc's
+/// words and exiting 101.
+fn checked_element(
+    item: &CodegenItem<'_>,
+    base: &Place,
+    index: &Operand,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(String, Ty), String> {
+    let (index_value, _) = value_of(item, index, temps, ir)?;
+    let (data, len, elem) = sequence_parts(item, base, temps, ir)?;
+    let ok = temps.next();
+    ir.push_str(&format!("  %{ok} = icmp ult i64 {index_value}, {len}\n"));
+    ir.push_str(&format!("  br i1 %{ok}, label %{ok}.in, label %{ok}.out\n"));
+    ir.push_str(&format!(
+        "{ok}.out:\n  call void @busty_panic_index(i64 {len}, i64 {index_value})\n  unreachable\n"
+    ));
+    ir.push_str(&format!("{ok}.in:\n"));
+    let element = temps.next();
+    ir.push_str(&format!(
+        "  %{element} = getelementptr inbounds {}, ptr {data}, i64 {index_value}\n",
+        item.llvm(elem)
+    ));
+    Ok((format!("%{element}"), elem))
+}
+
+/// A place holding an array or a slice, as the pointer to its first element and
+/// its length as an SSA `i64`. An array's length is the constant its type fixed;
+/// a slice's is the second word of its fat pointer.
+fn sequence_parts(
+    item: &CodegenItem<'_>,
+    place: &Place,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(String, String, Ty), String> {
+    let (pointer, ty) = place_address(item, place, temps, ir)?;
+    match ty {
+        Ty::Array { elem, len } => {
+            let data = temps.next();
+            ir.push_str(&format!(
+                "  %{data} = getelementptr inbounds {}, ptr {pointer}, i64 0, i64 0\n",
+                item.llvm(ty)
+            ));
+            Ok((format!("%{data}"), len.to_string(), elem.ty()))
+        }
+        Ty::Slice { elem, .. } => {
+            let slot = temps.next();
+            ir.push_str(&format!("  %{slot} = getelementptr inbounds {{ ptr, i64 }}, ptr {pointer}, i32 0, i32 0\n"));
+            let data = temps.next();
+            ir.push_str(&format!("  %{data} = load ptr, ptr %{slot}\n"));
+            let length_slot = temps.next();
+            ir.push_str(&format!(
+                "  %{length_slot} = getelementptr inbounds {{ ptr, i64 }}, ptr {pointer}, i32 0, i32 1\n"
+            ));
+            let length = temps.next();
+            ir.push_str(&format!("  %{length} = load i64, ptr %{length_slot}\n"));
+            Ok((format!("%{data}"), format!("%{length}"), elem.ty()))
+        }
+        other => Err(format!("a `{}` indexed or sliced: only an array and a slice are one", other.name())),
+    }
+}
+
 fn place_address(
     item: &CodegenItem<'_>,
     place: &Place,
@@ -1279,6 +1590,35 @@ fn module_source(module: &str) -> String {
 
 fn first_lines(text: &str, count: usize) -> String {
     text.lines().take(count).collect::<Vec<_>>().join(" | ")
+}
+
+/// The panic a failed run-time check reports, in rustc's words, written to stderr
+/// and ending the process with rustc's panic status (101). The location rustc
+/// prints before the message (`at src/main.rs:2:13`) is not here: MIR carries no
+/// spans in this build, and `compiler/corpus/README.md` names that difference
+/// rather than inventing a line number.
+fn panic_helper(kind: &str) -> String {
+    let (symbol, message) = match kind {
+        "index" => ("busty_panic_index", "index out of bounds: the len is %lu but the index is %lu"),
+        "start" => ("busty_panic_slice_start", "range start index %lu out of range for slice of length %lu"),
+        "end" => ("busty_panic_slice_end", "range end index %lu out of range for slice of length %lu"),
+        _ => ("busty_panic_slice_order", "slice index starts at %lu but ends at %lu"),
+    };
+    let text = format!(
+        "thread 'main' panicked at '{message}'\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n"
+    );
+    let escaped = escape_c_string(&text);
+    let bytes = text.len() + 1;
+    format!(
+        "@.busty.{symbol} = private unnamed_addr constant [{bytes} x i8] c\"{escaped}\"\n\
+         define internal void @{symbol}(i64 %first, i64 %second) {{\n  \
+         %err = load ptr, ptr @stderr\n  \
+         %fmt = getelementptr inbounds [{bytes} x i8], ptr @.busty.{symbol}, i64 0, i64 0\n  \
+         %printed = call i32 (ptr, ...) @fprintf(ptr %err, ptr %fmt, i64 %first, i64 %second)\n  \
+         call void @exit(i32 101)\n  \
+         unreachable\n\
+         }}\n"
+    )
 }
 
 /// One string as an LLVM `c"..."` body: bytes only, so a literal with a quote, a
