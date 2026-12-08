@@ -54,6 +54,9 @@ pub struct CheckedBody {
     pub locals: Vec<LocalDecl>,
     pub params: Vec<LocalId>,
     pub block: TBlock,
+    /// The row of [`Store::closures`] this body belongs to, for the body of a
+    /// closure and `None` for an item's.
+    pub closure: Option<u32>,
     /// The closure bodies this body's check produced — its own, and one level down
     /// for a closure written inside a closure. Each is a body of its own, with its
     /// shim def as its owner, and the item pass emits it like any other.
@@ -844,6 +847,7 @@ pub fn check_body(
     let vars = checker.vars.clone();
     let generic = std::mem::take(&mut checker.generic);
     let mut checked = CheckedBody {
+        closure: None,
         owner: row.owner,
         body,
         ty: block.ty,
@@ -874,20 +878,46 @@ pub fn check_body(
                 None => break,
             }
         }
-        if !finalize_body(&mut closure.body, &merged, &closure.generic, store, res, diags, lints) {
+        if !finalize_closure_body(&mut closure.body, &merged, &closure.generic, store, res, diags, lints) {
             return None;
         }
-        // The shim's signature is the one the body settled: a return type nothing
-        // declared is the tail's, resolved against the creator's inference. The
-        // registered copy is refreshed with it, env parameter and all, because that
-        // is what a bound reads when the closure is passed as an argument — it was
-        // registered before the tail had a type.
-        let settled = store.closures.get(closure.id as usize).map(|row| (row.shim, row.env, row.captures.is_empty()));
-        if let Some(row) = store.closures.get_mut(closure.id as usize) {
-            row.sig = closure.body.sig.clone();
+    }
+    checked.closures = pending.into_iter().map(|closure| closure.body).collect();
+    if !finalize_body(&mut checked, &vars, &generic, store, res, diags, lints) {
+        return None;
+    }
+    Some(checked)
+}
+
+/// A closure body and the bodies written inside it, finalised against the creating
+/// body's settled inference. A closure in a closure is a body of its own one level
+/// down, and its types are written in the same variable space as its grandparent's:
+/// leaving it unfinalised is what left an inner shim returning the fallback width
+/// while its call site had already been pinned to `i64`.
+fn finalize_closure_body(
+    body: &mut CheckedBody,
+    vars: &[VarCell],
+    generic: &[(Option<Ty>, Span)],
+    store: &mut Store,
+    res: &mut Resolution,
+    diags: &mut Diags,
+    lints: busty_diag::Lints,
+) -> bool {
+    if !finalize_body(body, vars, generic, store, res, diags, lints) {
+        return false;
+    }
+    // The shim's signature is the one the body settled: a return type nothing
+    // declared is the tail's, resolved against the creator's inference. The
+    // registered copy is refreshed with it, env parameter and all, because that is
+    // what a bound reads when the closure is passed as an argument — it was
+    // registered before the tail had a type.
+    if let Some(id) = body.closure {
+        let settled = store.closures.get(id as usize).map(|row| (row.shim, row.env, row.captures.is_empty()));
+        if let Some(row) = store.closures.get_mut(id as usize) {
+            row.sig = body.sig.clone();
         }
         if let Some((shim, env, no_captures)) = settled {
-            let mut sig = closure.body.sig.clone();
+            let mut sig = body.sig.clone();
             if !no_captures {
                 sig.params.insert(0, Ty::Ptr(store.intern_pointee(Ty::Adt(env))));
             }
@@ -896,11 +926,12 @@ pub fn check_body(
             }
         }
     }
-    checked.closures = pending.into_iter().map(|closure| closure.body).collect();
-    if !finalize_body(&mut checked, &vars, &generic, store, res, diags, lints) {
-        return None;
+    for inner in body.closures.iter_mut() {
+        if !finalize_closure_body(inner, vars, generic, store, res, diags, lints) {
+            return false;
+        }
     }
-    Some(checked)
+    true
 }
 
 /// What a method lookup found: the one that applies, several that could, or none.
@@ -3387,6 +3418,7 @@ impl<'a> Checker<'a> {
         // row, and the environment pointer as its first parameter.
         let body_id = self.store.add_body(busty_store::BodyData { owner: shim, first_hir: 0, end_hir: 0, stmts: 0 });
         let mut checked = CheckedBody {
+            closure: Some(id),
             owner: shim,
             body: body_id,
             ty: checked_block.ty,

@@ -65,9 +65,11 @@ body row while its `ClosureRow`, its captures and its signature stay — and a
 whatever def took those slots. The surface is crate-wide even though half of each
 closure is per item, and the half that stays is the half a truncation cannot
 repoint. It is small (rows per closure, not per line), and `resident_bytes` counts
-the arenas it lives in — the resolver's environment layouts and the shim
-signatures are in no `--print=busty-memory` row yet, so the store row is a lower
-bound on a closure's cost rather than the whole of it. It is the price of the
+the arenas it lives in: the closure rows with their names, captures and signature
+vectors, the pointee table and the pointer signatures. What it does not count is
+the shim's entry in the resolver's signature table and the environment layouts
+there, so the store row is a lower bound on a closure's cost rather than the whole
+of it. It is the price of the
 property that matters: a closure's body is an ordinary item body, so nothing
 downstream of the checker has a calling convention for closures to learn.
 

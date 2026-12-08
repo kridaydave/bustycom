@@ -2367,6 +2367,14 @@ fn generic_params(
         refusal(diags, span, text);
         return None;
     }
+    // Every parameter is in scope in every bound, the way rustc has it: `fn
+    // run<F: FnOnce() -> T, T>` names `T` before `T` is written, and resolving the
+    // bounds in the order they appear refused it with `cannot find type T`.
+    let all: Vec<GenericParam> = generics
+        .params
+        .iter()
+        .map(|param| GenericParam { name: param.name.clone(), bounds: Vec::new(), call: None, span: param.span })
+        .collect();
     let mut params: Vec<GenericParam> = Vec::with_capacity(generics.params.len());
     for param in &generics.params {
         let mut bounds = Vec::new();
@@ -2396,7 +2404,7 @@ fn generic_params(
                         "FnMut" => CallKind::FnMut,
                         _ => CallKind::FnOnce,
                     };
-                    let scope = Scope { params: &params, self_ty: None };
+                    let scope = Scope { params: &all, self_ty: None };
                     let mut sig = FnSig { params: Vec::with_capacity(inputs.len()), ret: Ty::Unit };
                     let mut resolved = true;
                     for input in inputs {
