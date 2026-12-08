@@ -1,7 +1,5 @@
 // kind = "error"
 // code = "E0277"
-// stdout = ""
-// exit = 0
 //
 // A method's own bound is asked of the type the call settled it to: `bool` is not
 // `Integer`, so the call that passes one does not compile.

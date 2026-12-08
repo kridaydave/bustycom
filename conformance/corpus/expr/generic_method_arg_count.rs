@@ -1,7 +1,5 @@
 // kind = "error"
 // code = "E0107"
-// stdout = ""
-// exit = 0
 //
 // A turbofish names every one of the method's own parameters and no more: two
 // written for a method that declares one is rustc's arity error, not a silent
