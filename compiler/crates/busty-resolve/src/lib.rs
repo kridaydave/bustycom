@@ -436,6 +436,9 @@ pub struct Resolution {
     /// declared shape, because an import resolves before the ADT table exists.
     unit_structs: Vec<DefId>,
     enum_variants: Vec<(DefId, Vec<String>)>,
+    /// The `static`s among the module-level values: a `const` and a `static` share
+    /// one def kind, and a privacy refusal names the one the crate wrote.
+    statics: Vec<DefId>,
     /// Every def's generic parameters: a function's own, an ADT's, a trait's
     /// (`Self` first), or an impl's followed by a method's.
     pub generics: Vec<(DefId, Vec<GenericParam>)>,
@@ -874,7 +877,7 @@ impl Resolution {
         if !self.visible(&entry.vis, module, from) {
             return Err(PathError {
                 code: Code::PRIVATE_ITEM,
-                message: format!("{} `{last}` is private", noun_of(store, entry.def)),
+                message: format!("{} `{last}` is private", noun_of(self, store, entry.def)),
             });
         }
         Ok(entry.def)
@@ -1686,6 +1689,7 @@ impl Footprint for Resolution {
             + busty_span::vec_capacity_bytes(&self.traits)
             + busty_span::vec_capacity_bytes(&self.impls)
             + busty_span::vec_capacity_bytes(&self.consts)
+            + busty_span::vec_capacity_bytes(&self.statics)
             + busty_span::vec_capacity_bytes(&self.generics)
             + busty_span::vec_capacity_bytes(&self.instances)
             + busty_span::vec_capacity_bytes(&self.pending)
@@ -1743,12 +1747,16 @@ pub fn builtin_macro(path: &[String]) -> Option<BuiltinMacro> {
     }
 }
 
-fn noun_of(store: &Store, def: DefId) -> &'static str {
+fn noun_of(res: &Resolution, store: &Store, def: DefId) -> &'static str {
     match store.defs.get(def as usize).map(|row| row.kind) {
         Some(def_kind::FN) => "function",
         Some(def_kind::STRUCT) => "struct",
         Some(def_kind::ENUM) => "enum",
         Some(def_kind::METHOD) => "method",
+        // A `const` and a `static` share one def kind, and rustc's `E0603` names
+        // the one that was written.
+        Some(def_kind::CONST) if res.statics.contains(&def) => "static",
+        Some(def_kind::CONST) => "constant",
         _ => "item",
     }
 }
@@ -1876,6 +1884,9 @@ fn register_items<'a>(
                         diags.error(Code::NOT_BUILT, item.span, format!("the constant `{}` has no value", c.name));
                     } else {
                         register_name(store, res, module, *def, &c.name, &c.visibility, item.span, diags);
+                        if c.is_static {
+                            res.statics.push(*def);
+                        }
                         pending.push((*def, PendingItem::Const(c), module));
                     }
                 }
@@ -2319,7 +2330,7 @@ fn resolve_leaf(
             if !res.visible(&entry.vis, module, from) {
                 return Err(PathError {
                     code: Code::PRIVATE_ITEM,
-                    message: format!("{} `{last}` is private", noun_of(store, entry.def)),
+                    message: format!("{} `{last}` is private", noun_of(res, store, entry.def)),
                 });
             }
             if wider_than(res, vis, from, &entry.vis, module) {
@@ -2337,7 +2348,7 @@ fn resolve_leaf(
             if !res.visible(&entry.vis, module, scope) {
                 return Err(PathError {
                     code: Code::PRIVATE_ITEM,
-                    message: format!("{} `{last}` is private", noun_of(store, entry.def)),
+                    message: format!("{} `{last}` is private", noun_of(res, store, entry.def)),
                 });
             }
         }
@@ -2594,11 +2605,13 @@ fn bind_item(
         {
             // The namespaces the item lives in: a struct is a type, a unit struct
             // is a type and a value, and a function is a value. A `use` of it binds
-            // every one of them, as rustc does.
+            // every one of them, as rustc does. A module-level `const` and a
+            // `static` are values like a function: a crate that keeps its tables in
+            // one module reads them through a `use` as often as through a path.
             let mut namespaces: Vec<Namespace> = Vec::new();
             match kind_of(store, def) {
                 def_kind::STRUCT | def_kind::ENUM | def_kind::TRAIT => namespaces.push(Namespace::Type),
-                def_kind::FN | def_kind::METHOD => namespaces.push(Namespace::Value),
+                def_kind::FN | def_kind::METHOD | def_kind::CONST => namespaces.push(Namespace::Value),
                 _ => {}
             }
             // A `trait` is a type-namespace name like a struct: `use core::fmt::Display;`
@@ -2610,7 +2623,17 @@ fn bind_item(
                 namespaces.push(Namespace::Value);
             }
             if namespaces.is_empty() {
-                refusal(diags, span, "an import of a constant, a static or another item this build does not name");
+                // Every def a `use` can name has a namespace: a module binds
+                // through `target.module` above, and a function, a type, a trait
+                // and a module-level value each have their own. A def kind that
+                // reaches here is a hole in this table, not a construct to refuse
+                // by name — this compiler not implementing a surface is said with
+                // `BUSTY002`, and this is not that.
+                diags.error(
+                    Code::NOT_BUILT,
+                    span,
+                    format!("an import of `{name}` names a def with no namespace ({})", kind_of(store, def)),
+                );
                 return;
             }
             // A name already bound here: rustc's E0255 when an item holds it and
@@ -2900,6 +2923,7 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
         places: Vec::new(),
         unit_structs: Vec::new(),
         enum_variants: Vec::new(),
+        statics: Vec::new(),
         generics: Vec::new(),
         instances: Vec::new(),
         apps: Vec::new(),
