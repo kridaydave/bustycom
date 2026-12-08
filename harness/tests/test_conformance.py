@@ -1276,6 +1276,29 @@ class WriteRefusalTest(unittest.TestCase):
             with open(artifact_path) as f:
                 self.assertEqual(f.read(), "committed\n")
 
+    def test_write_reports_whether_there_was_anything_to_commit(self):
+        """The writer's `changed` has to reach the JSON the workflow reads, not just the artifact."""
+        with tempfile.TemporaryDirectory() as tmp:
+            page = os.path.join(tmp, "README.md")
+            shutil.copy(PAGE, page)
+            artifact_path = os.path.join(tmp, "scoreboard.json")
+            shutil.copy(ARTIFACT, artifact_path)
+            measured = json.load(open(ARTIFACT))
+            real = conformance.measure
+            conformance.measure = lambda corpus, bustc: json.loads(json.dumps(measured))
+            try:
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    code = conformance.main(["--write", "--as-writer", "--json", "--corpus", CORPUS,
+                                             "--artifact", artifact_path, "--page", page,
+                                             "--floor", os.path.join(ROOT, "conformance", "floor.json")])
+            finally:
+                conformance.measure = real
+            self.assertEqual(code, 0, out.getvalue())
+            written = json.loads(out.getvalue())
+            self.assertIn("changed", written, "the workflow reads `changed` out of this object")
+            self.assertFalse(written["changed"], "an identical measurement is not a change")
+
     def test_write_without_the_writer_assertion_refuses_before_measuring(self):
         """One writer, and it says so: a branch that regenerates the artifact is the conflict."""
         with tempfile.TemporaryDirectory() as tmp:

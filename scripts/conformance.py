@@ -1880,7 +1880,12 @@ def main(argv=None):
                     return report(False, problems, artifact, text=args.text)
                 # The artifact records reality whether or not the floor is met; the
                 # exit says which, so a run that lost a case cannot look green.
-                return report(artifact["gate"]["ok"], artifact["gate"]["reasons"], artifact, text=args.text)
+                # `changed` is the writer's answer to "is there anything to commit",
+                # and it is in the report because `report` prints the totals and the
+                # gate, not the whole artifact: a key set on the artifact alone never
+                # reaches the workflow that reads it.
+                return report(artifact["gate"]["ok"], artifact["gate"]["reasons"], artifact, text=args.text,
+                              extra={"changed": changed})
             if args.gate:
                 # The artifact this job uploads is the record the gate decided on: the
                 # rows, the subject digest and the compiler block, not only the verdict.
