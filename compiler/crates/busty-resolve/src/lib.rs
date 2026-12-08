@@ -3054,9 +3054,10 @@ fn classify(attr: &busty_syntax::Attr, shape: Shape) -> Verdict {
         // Test metadata. `#[test]` and `#[ignore]` are honoured: the `--test`
         // build finds the functions they mark and runs the ones not ignored, and
         // an ordinary build keeps the function as rustc does. `#[should_panic]`
-        // is not: this build has no unwinding, so a test that must panic fails.
+        // is not: a panic runs the frames' glue and ends the process, and there is
+        // no `catch_unwind` for a harness to hold one.
         "test" | "ignore" => Verdict::Honoured,
-        "should_panic" => Verdict::Ignored("this build has no unwinding, so a test that must panic fails"),
+        "should_panic" => Verdict::Ignored("a panic ends the process and there is no `catch_unwind` to hold it"),
         "bench" => Verdict::Ignored("this build runs no benchmarks"),
         // A crate-export annotation: one crate is compiled, and nothing outside it
         // reads the attribute.

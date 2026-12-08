@@ -1095,8 +1095,9 @@ def measure(corpus=CORPUS, bustc=BUSTC):
 # The artifact's own sentence about how to read it. A published field, so `check()`
 # compares it to this rather than trusting whatever the file carries.
 NOTES = (
-    "stdout is compared byte for byte and rendered here with backslash escapes; `exit` is the program's exit "
-    "code. `refused` means busty stopped with `BUSTY002` (the surface is not implemented) and emitted nothing, "
+    "stdout is compared byte for byte and rendered here with backslash escapes; `exit` is the status the "
+    "program's binary reports — an exit code, or the negative number a run reports for a signal, `-6` for "
+    "`SIGABRT`. `refused` means busty stopped with `BUSTY002` (the surface is not implemented) and emitted nothing, "
     "so nothing was claimed about its behaviour; for a `pass` case a refusal under any other code is `failed`, "
     "while an `error` case's whole demand is that the program be refused. `failed` is a bug in one of the two "
     "compilers or a stale case — `reason` says which, and `corpus-invalid` is a defect in this corpus rather "
@@ -1145,7 +1146,8 @@ def render(artifact):
     lines.append("")
     lines.extend(textwrap.wrap(
         "Each case is one crate, built twice — once with the system rustc and once with `bustc` behind "
-        "`RUSTC=` — and the two executables are run and compared byte for byte on stdout and exit code. "
+        "`RUSTC=` — and the two executables are run and compared byte for byte on stdout and on the status "
+        "each exits or is killed with. "
         "A case that busty refuses under `BUSTY002`, the code for a surface not implemented yet, is counted "
         "`refused`: a result, not a failure. A `pass` case that busty compiles into a different program, "
         "crashes on, or refuses under any other code — `BUSTY001` and a compiler error code included — is "

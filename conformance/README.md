@@ -57,7 +57,7 @@ modules live in, and nothing else, not even a `README.md`. An unknown key, a key
 |---|---|---|
 | `kind` | yes | `pass`, `refuse`, or `error` |
 | `stdout` | `pass`, `refuse` | the exact bytes rustc's binary writes, JSON-escaped |
-| `exit` | `pass`, `refuse` | the exit code rustc's binary returns |
+| `exit` | `pass`, `refuse` | the status rustc's binary returns: a non-negative exit code, or the negative number a run reports for a signal (`-6` for `SIGABRT`, which a panic inside a destructor during unwinding produces) |
 | `code` | `refuse`, `error` | the diagnostic code busty must emit: `BUSTY002` for a `refuse`, or the code rustc emits (`E0601`, …) for an `error` |
 | `rustc_code` | no | `error` only: the code rustc must emit, when it differs from `code` |
 | `notes` | no | a sentence for the reader; never read by the rig |
@@ -126,7 +126,8 @@ different surface. None of those is exercised here. The divergences that *are* n
 ## The three kinds
 
 - **`pass`** — busty must reproduce rustc's observable behaviour: the same stdout,
-  byte for byte, and the same exit code. A refusal under `BUSTY002` — the code that
+  byte for byte, and the same status — an exit code, or the signal a binary dies of,
+  which a run reports as a negative number. A refusal under `BUSTY002` — the code that
   means the surface is not implemented yet — is a `refused`, not a `failed`: a case
   not asked is a result rather than a bug, and the floor's `min_passed` is what
   notices when a case that used to pass stops passing. A refusal under any other

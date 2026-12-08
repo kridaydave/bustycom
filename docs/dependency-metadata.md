@@ -130,7 +130,8 @@ This is a harness, not libtest. Stated limits, each a shape a crate can write:
 - A failing assertion ends the process through the panic path (exit 101), so no
   later test runs.
 - `#[ignore]` is honoured: the test is reported as `ignored` and not run.
-- `#[should_panic]` is not: this build has no unwinding, so such a test fails.
+- `#[should_panic]` is not: a panic unwinds to the top and ends the process, and
+  there is no `catch_unwind` for the harness to hold one, so such a test fails.
 - A filter argument on the command line is ignored, and there is no `--list`.
 - The crate root's `main` stays an ordinary function and only the entry point is
   replaced, as rustc does: a test may call `main()`. The harness itself is a
