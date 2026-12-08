@@ -677,7 +677,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         }
     }
     if !apply_inner_attrs(s, file, &parsed.attrs, "") {
-        s.stamps.stamp(Phase::Parse, &s.store);
+        s.stamps.stamp(Phase::Parse, &s.store, &s.preludes());
         return finish(s, inv, input_path.as_deref());
     }
     // The directory a root's `mod name;` is looked up in is the root file's own
