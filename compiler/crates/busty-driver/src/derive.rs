@@ -356,7 +356,13 @@ fn clone_impl(shape: &Shape) -> Result<String, Refusal> {
         match &field.ty {
             TySrc::App { name, .. } if name == "Option" => Err(unbuilt("an `Option`")),
             TySrc::App { name, .. } if name == "Box" => Err(unbuilt("a `Box`")),
-            TySrc::Array { elem, .. } if !copied(elem) => Err(unbuilt("an array of a type it cannot copy")),
+            // The element's *spelling* is what this derive reads: an in-crate struct
+            // that implements `Copy` is still refused here, because `[E; 2].clone()`
+            // resolves no method in this build even hand-written.
+            TySrc::Array { elem, .. } if !copied(elem) => Err(Refusal::not_built(format!(
+                "a `#[derive(Clone)]` on a field of type {}: this build clones a `String`'s bytes and a scalar's value, and an array of an element it does not spell as one of those has no element-wise clone even when the element's type implements `Copy`",
+                describe(&field.ty)
+            ))),
             TySrc::Unsupported(text) => Err(Refusal::not_built(format!("a `#[derive(Clone)]` on a field of type {text}"))),
             _ => Ok(format!("{place}.clone()")),
         }

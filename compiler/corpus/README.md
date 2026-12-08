@@ -1187,8 +1187,9 @@ on, and a field outside that set is refused at the derive by its name:
 - **`Clone` of a `Vec`, an `Option`, a `Box` or an array of a type this build
   cannot copy.** There is no element-wise copy of a vector here, and no clone of
   the other three, so the derive refuses the field rather than writing a shallow
-  copy — which would be two owners of one buffer. An array of a scalar or of a
-  `Copy` type is cloned and is not refused.
+  copy — which would be two owners of one buffer. An array of a *scalar* is
+  cloned; an array of anything else is refused, because the derive reads the
+  element's written type rather than the `Copy` impl it may have.
 - **`PartialEq`/`PartialOrd`/`Ord` over a `String` or `Vec` field.** A `String`
   comparison is not an operator this build lowers, and neither is `==` on two
   vectors.
