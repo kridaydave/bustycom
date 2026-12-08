@@ -639,6 +639,10 @@ struct Checker<'a> {
     /// has no parameters of its own, and `let y: T = t;` inside a closure written in
     /// `fn go<T>(t: T)` names `T` one scope out.
     param_owner: DefId,
+    /// A closure's parameter types as its source wrote them, `Ty::Param` and all,
+    /// where the checked signature has the instantiation substituted in. A call
+    /// through such a parameter is decided by the bound the name carries.
+    written_params: Vec<Option<Ty>>,
     /// The generic arguments a call site left open, and the span that site is at.
     /// A body finalised with one of these still unbound is rustc's E0282: there is
     /// no fallback for a type parameter, and guessing one would compile a program
@@ -831,6 +835,7 @@ pub fn check_body(
         self_ty,
         owner: row.owner,
         param_owner: row.owner,
+        written_params: Vec::new(),
         generic: Vec::new(),
         vars: Vec::new(),
         locals: Vec::new(),
@@ -1250,6 +1255,11 @@ impl<'a> Checker<'a> {
         match expected {
             None => Ok(self.representative(ty)),
             Some(expected) => match self.unify(ty, expected) {
+                // A diverging expression keeps its own type: `!` agrees with
+                // everything, and answering the expected type instead is what made a
+                // closure whose tail cannot complete look like a value of the return
+                // slot, leaving that slot open (`let a = || loop {};`).
+                Some(_) if matches!(self.representative(ty), Ty::Never) => Ok(Ty::Never),
                 Some(ty) => Ok(self.representative(ty)),
                 None => self.mismatch(span, expected, ty),
             },
@@ -3024,11 +3034,36 @@ impl<'a> Checker<'a> {
         if !self.locals[local as usize].param {
             return instantiated;
         }
-        let index = self.locals[..=local as usize].iter().filter(|inner| inner.param).count() - 1;
-        match self.res.sig(self.param_owner).and_then(|sig| sig.params.get(index).copied()) {
+        // The parameter's type as the body *wrote* it — the item's signature with its
+        // `Ty::Param`s, or a shim's with the environment in front of them — and the
+        // bound is looked up in the item that declares those parameters. Reading the
+        // signature of the wrong body is what made a call of a `FnOnce`-bounded
+        // parameter inside a closure consume it once and then again: the ordinal is a
+        // body-local count, so it is anchored at the *end* of the signature and the
+        // environment, when there is one, falls out of the subtraction.
+        let ordinal = self.locals[..=local as usize].iter().filter(|inner| inner.param).count() - 1;
+        // The ordinal counts every parameter local, and a closure's first one is the
+        // environment: anchoring the count at the *end* of the written list is what
+        // makes the two line up, with or without an environment in front.
+        let total = self.locals.iter().filter(|inner| inner.param).count();
+        if !self.written_params.is_empty() {
+            if let Some(index) = (self.written_params.len() + ordinal).checked_sub(total) {
+                if let Some(Some(Ty::Param(generic))) = self.written_params.get(index) {
+                    return self
+                        .res
+                        .params(self.param_owner)
+                        .get(*generic as usize)
+                        .and_then(|param| param.call.as_ref())
+                        .map(|bound| bound.kind);
+                }
+            }
+        }
+        let sig = self.res.sig(self.owner)?;
+        let position = (sig.params.len() + ordinal).checked_sub(total)?;
+        match sig.params.get(position).copied() {
             Some(Ty::Param(generic)) => self
                 .res
-                .params(self.owner)
+                .params(self.param_owner)
                 .get(generic as usize)
                 .and_then(|param| param.call.as_ref())
                 .map(|bound| bound.kind),
@@ -3184,6 +3219,7 @@ impl<'a> Checker<'a> {
         expected: Option<&FnSig>,
     ) -> Result<TExpr, ()> {
         let mut sig = FnSig { params: Vec::with_capacity(params.len()), ret: Ty::Unit };
+        let mut written: Vec<Option<Ty>> = Vec::with_capacity(params.len());
         for (index, param) in params.iter().enumerate() {
             let ty = match &param.ty {
                 Some(ty) => match self.ty_of(ty, param.span) {
@@ -3202,6 +3238,17 @@ impl<'a> Checker<'a> {
                     }
                 },
             };
+            // The type as *written*, when it is a bare name of the item's generic
+            // parameter: the substituted form is what the body is checked against, but
+            // a call through such a parameter is decided by the bound that name
+            // carries, which the substitution has erased.
+            written.push(match &param.ty {
+                Some(busty_syntax::TySrc::Named(name)) => self.res.param_index(self.param_owner, name).map(Ty::Param),
+                Some(busty_syntax::TySrc::Path(segments)) if segments.len() == 1 => {
+                    self.res.param_index(self.param_owner, &segments[0]).map(Ty::Param)
+                }
+                _ => None,
+            });
             sig.params.push(ty);
         }
         if let Some(expected) = expected {
@@ -3306,6 +3353,10 @@ impl<'a> Checker<'a> {
         // as a call's argument settles the same open generics and the same literal
         // variables its creator would have, and one index space is what makes that
         // one chain of resolution rather than two that disagree.
+        // The signature is registered *before* the body is checked: a call of a
+        // parameter inside the body reads the type the closure wrote for it, and the
+        // bound that type names is what says whether the call consumes it.
+        self.res.sigs.push((shim, FnSig { params: sig.params.clone(), ret: sig.ret }));
         let outer_generic = self.generic.clone();
         let outer_vars = self.vars.clone();
         let mut sub = Checker {
@@ -3322,6 +3373,7 @@ impl<'a> Checker<'a> {
             self_ty: self.self_ty,
             owner: shim,
             param_owner: self.param_owner,
+            written_params: written.clone(),
             generic: outer_generic,
             vars: outer_vars,
             locals: Vec::new(),
@@ -3382,6 +3434,10 @@ impl<'a> Checker<'a> {
         if sub.diags.has_errors() {
             return Err(());
         }
+        // A tail that cannot complete has no type to give: `expect` unified `!` with
+        // the return slot and answered the slot, so reading the block's type back
+        // would take the diverging arm for a value of the slot's type and leave the
+        // slot open (`let a = || loop {};` is rustc's `fn() -> !`).
         let body_ty = checked_block.ty;
         // The body's value is the closure's value: a declared or expected return
         // type is what the tail must have, and it is the closure's return type.
@@ -3391,9 +3447,19 @@ impl<'a> Checker<'a> {
                     sub.unify(want, body_ty);
                 }
                 // The tail settles a return type nothing declared; a `return` that
-                // bound it first wins only when there is no tail value at all.
+                // bound it first wins only when there is no tail value at all. A
+                // diverging tail settles the slot on `!` — leaving it open is the
+                // E0282 the finaliser would report for a type the source never had to
+                // name (`let a = || loop {};`).
                 match sub.representative(want) {
-                    Ty::GenVar(_) => body_ty,
+                    Ty::GenVar(index) => {
+                        if body_ty == Ty::Never {
+                            if let Some(cell) = sub.generic.get_mut(index as usize) {
+                                cell.0 = Some(Ty::Never);
+                            }
+                        }
+                        body_ty
+                    }
                     other => other,
                 }
             }
@@ -3501,7 +3567,13 @@ impl<'a> Checker<'a> {
             },
             ret: sig.ret,
         };
-        self.res.sigs.push((shim, shim_sig));
+        // The body has been checked against this signature; the registered copy is
+        // the shim's own, environment parameter first, and the finaliser refreshes it
+        // once the creating body has settled.
+        match self.res.sigs.iter_mut().find(|(def, _)| *def == shim) {
+            Some(entry) => entry.1 = shim_sig,
+            None => self.res.sigs.push((shim, shim_sig)),
+        }
         if let Some(row) = self.store.closures.get_mut(id as usize) {
             row.sig = sig.clone();
             row.kind = kind;
