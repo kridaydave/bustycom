@@ -114,6 +114,64 @@ pub struct BodyData {
     pub stmts: u32,
 }
 
+/// The methods of the shipped `core::fmt` floor that the compiler lowers itself.
+/// Everything else in that module is source; these are the leaves that touch
+/// memory or a file descriptor and cannot be written in the language yet.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Intrinsic {
+    /// `Formatter::raw_open(kind) -> i64`: allocate a sink of kind 1 (stdout),
+    /// 2 (stderr) or 0 (an in-memory buffer).
+    Open,
+    /// `Formatter::raw_take(self) -> i64`: the sink's buffer, as a `String`'s handle.
+    Take,
+    /// `Formatter::append(&mut self, s: &[u8])`: append the bytes to the sink.
+    Append,
+    /// `Formatter::flush(&mut self)`: write a stdout/stderr sink's bytes out.
+    Flush,
+    /// `Formatter::write_str`: the same append, with rustc's name.
+    WriteStr,
+    /// `Formatter::write_int(&mut self, v: i64)`: the decimal digits of a signed
+    /// integer.
+    WriteInt,
+    /// `Formatter::write_uint(&mut self, v: u64)`: the decimal digits of an
+    /// unsigned integer.
+    WriteUint,
+    /// `Formatter::write_bool(&mut self, v: bool)`: `true` or `false`.
+    WriteBool,
+    /// `Formatter::write_str_debug(&mut self, s: &[u8])`: a quoted, escaped `str`.
+    WriteStrDebug,
+    /// `Formatter`-internal: append a `String`'s bytes to the formatter. Not a
+    /// prelude method; the `{}` dispatch selects it for a `String` argument.
+    WriteString,
+    /// `Formatter`-internal: append a `String` as `{:?}` writes it — quoted, with
+    /// the same escapes as a `&str`. `{}` and `{:?}` reach the same value through
+    /// two different leaves, and dropping the flag here printed a `String` raw
+    /// where rustc quotes it.
+    WriteStringDebug,
+    /// `panic!`'s exit: the bytes are already flushed, and this ends the process
+    /// with rustc's panic status (101).
+    Exit,
+}
+
+impl Intrinsic {
+    /// The intrinsic a prelude method's name selects, or `None` for source.
+    pub fn of(method: &str) -> Option<Intrinsic> {
+        Some(match method {
+            "open" => Intrinsic::Open,
+            "take" => Intrinsic::Take,
+            "append" => Intrinsic::Append,
+            "flush" => Intrinsic::Flush,
+            "write_str" => Intrinsic::WriteStr,
+            "write_int" => Intrinsic::WriteInt,
+            "write_uint" => Intrinsic::WriteUint,
+            "write_bool" => Intrinsic::WriteBool,
+            "write_str_debug" => Intrinsic::WriteStrDebug,
+            _ => return None,
+        })
+    }
+}
+
+
 /// The longest array this build will lay out: 65536 elements crash `llc` in X86
 /// instruction selection and 65535 do not, in both element widths tried. The
 /// boundary above it is not clean — 65537 assembles — so this is the last length
@@ -665,21 +723,32 @@ pub struct AdtLayout {
 
 impl AdtLayout {
     pub fn is_zst(&self) -> bool {
-        !self.has_tag && self.variants.iter().all(|variant| variant.fields.is_empty())
+        !self.has_tag && self.variants.iter().all(|variant| variant.fields.iter().all(|ty| *ty == Ty::Unit))
+    }
+
+    /// Whether a field occupies no LLVM slot. `()` is the unit type and has no
+    /// representation: a struct or enum carries it in the type system and not in
+    /// the layout, so `Ok(())` is a tag with no payload bytes.
+    fn has_slot(ty: Ty) -> bool {
+        ty != Ty::Unit
     }
 
     /// The LLVM struct index of a payload field. The tag is index 0 when there is
     /// one, so a struct's field `i` is `i` and an enum's variant-3 field 1 is the
-    /// tag plus the payloads before it.
+    /// tag plus the payloads before it. A `()` field has no slot and answers
+    /// `None`, the same as a field past the end.
     pub fn llvm_index(&self, variant: u32, field: u32) -> Option<u32> {
-        let variant = self.variants.get(variant as usize)?;
-        if field as usize >= variant.fields.len() {
+        let layout = self.variants.get(variant as usize)?;
+        let ty = *layout.fields.get(field as usize)?;
+        if !Self::has_slot(ty) {
             return None;
         }
-        Some(variant.first + field)
+        let before = layout.fields[..field as usize].iter().filter(|ty| Self::has_slot(**ty)).count() as u32;
+        Some(layout.first + before)
     }
 
-    /// The type at one LLVM struct index: `None` is the tag itself.
+    /// The type at one LLVM struct index: `None` is the tag itself, or an index no
+    /// field occupies.
     pub fn field_ty(&self, llvm_index: u32) -> Option<Ty> {
         let mut index = llvm_index;
         if self.has_tag {
@@ -689,22 +758,24 @@ impl AdtLayout {
             index -= 1;
         }
         for variant in &self.variants {
-            if index < variant.fields.len() as u32 {
-                return Some(variant.fields[index as usize]);
+            let occupied: Vec<Ty> = variant.fields.iter().copied().filter(|ty| Self::has_slot(*ty)).collect();
+            if (index as usize) < occupied.len() {
+                return Some(occupied[index as usize]);
             }
-            index -= variant.fields.len() as u32;
+            index -= occupied.len() as u32;
         }
         None
     }
 
-    /// Every LLVM struct member's type, the tag included.
+    /// Every LLVM struct member's type, the tag included. A `()` field is not a
+    /// member.
     pub fn members(&self) -> Vec<Ty> {
         let mut members = Vec::new();
         if self.has_tag {
             members.push(Ty::Int(IntTy::I32));
         }
         for variant in &self.variants {
-            members.extend(variant.fields.iter().copied());
+            members.extend(variant.fields.iter().copied().filter(|ty| Self::has_slot(*ty)));
         }
         members
     }

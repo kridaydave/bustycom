@@ -43,6 +43,94 @@ use busty_typeck::{build_coherence, check_body, ParamName};
 use crate::cli::{CrateType, Invocation, Print};
 use crate::Status;
 
+/// The formatting floor this compiler ships, written in the language it compiles.
+///
+/// `core::fmt` is the widest surface in the tree it targets — 221 references across
+/// 42 crates — and it is what `println!`, `format!`, `assert_eq!` and every error
+/// type are built on. This build reads no dependency's metadata, so the traits and
+/// the `Formatter` have to exist somewhere: they are parsed here, beside the crate
+/// root, and registered through the same path every other item takes.
+///
+/// What is here is the *surface*. The leaves that touch memory — the sink, the
+/// integer and bool conversions, the byte append — are intrinsics the compiler
+/// lowers (`Method` bodies that are empty `loop {}` below are markers, replaced at
+/// type checking by the intrinsic the method's own name selects).
+///
+/// `fmt::Result` is a nominal enum of its own: `Ok(())` or `Err(Error)`, declared
+/// under `core::fmt`, so a `std::io::Result` — a differently-declared type with a
+/// different `DefId` — can never satisfy it and the reverse holds too. The two
+/// share a shape and not an identity, which is exactly the rule the acceptance has
+/// to keep.
+const CORE_PRELUDE: &str = r#"
+pub mod core {
+    pub mod fmt {
+        // `fmt::Result`: `Ok(())` or `Err(Error)`. A nominal type of its own, not
+        // the generic `Result`, so a `std::io::Result` — a differently-declared
+        // type with a different `DefId` — can never satisfy it and the reverse
+        // holds. They share a shape and not an identity.
+        pub enum Result {
+            Ok(()),
+            Err(Error),
+        }
+
+        pub struct Error {
+            pub code: i64,
+        }
+
+        pub struct Formatter {
+            pub handle: i64,
+        }
+
+        pub struct String {
+            pub handle: i64,
+        }
+
+        pub trait Display {
+            fn fmt(&self, f: &mut Formatter) -> Result;
+        }
+
+        pub trait Debug {
+            fn fmt(&self, f: &mut Formatter) -> Result;
+        }
+
+        impl Formatter {
+            pub fn open(kind: i64) -> Formatter {
+                loop {}
+            }
+            pub fn append(&mut self, s: &[u8]) {
+                loop {}
+            }
+            pub fn flush(&mut self) {
+                loop {}
+            }
+            pub fn write_str(&mut self, s: &[u8]) {
+                loop {}
+            }
+            pub fn write_int(&mut self, v: i64) {
+                loop {}
+            }
+            pub fn write_uint(&mut self, v: u64) {
+                loop {}
+            }
+            pub fn write_bool(&mut self, v: bool) {
+                loop {}
+            }
+            pub fn write_str_debug(&mut self, s: &[u8]) {
+                loop {}
+            }
+            pub fn take(&mut self) -> String {
+                loop {}
+            }
+        }
+
+    }
+}
+
+pub mod std {
+    pub use crate::core::fmt;
+}
+"#;
+
 /// The phases, in the order they run. A test asserts the session's trace is this
 /// sequence, so the order is a checked claim rather than a comment.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -506,6 +594,20 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         s.stamps.stamp(Phase::Parse, &s.store);
         return finish(s, inv, input_path.as_deref());
     };
+    // The crate's own `core`/`std` floor, shipped as source and parsed beside the
+    // crate root. It is what `use core::fmt::…` resolves against: this build reads
+    // no dependency's metadata, so the formatting traits, the `Formatter` and the
+    // `Result` they return have to exist somewhere. Parsing it here rather than
+    // registering it by hand keeps one registration path for every item.
+    if let Some(prelude_file) = s.sources.add("<core>".to_owned(), CORE_PRELUDE.to_owned()) {
+        match s.frontend.parse_file(prelude_file, CORE_PRELUDE, &mut s.diags) {
+            Some(prelude) => parsed.items.extend(prelude.items),
+            None => {
+                s.stamps.stamp(Phase::Parse, &s.store);
+                return finish(s, inv, input_path.as_deref());
+            }
+        }
+    }
     if parsed.attrs > 0 {
         // `#![no_std]`, `#![no_main]` and a crate-level `#![cfg(…)]` change what the
         // file means; this front end carries them and this build refuses them
@@ -696,6 +798,11 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     for body in bodies {
         let owner = s.store.bodies.get(body as usize).map(|row| row.owner).unwrap_or(0);
         if !resolution.params(owner).is_empty() {
+            continue;
+        }
+        // A `core::fmt` leaf is lowered by the compiler, not checked and emitted
+        // from the prelude's placeholder body: it has no program of its own.
+        if resolution.builtins.methods.contains_key(&owner) {
             continue;
         }
         work.push_back(Job { instance: owner, template: owner, body, args: Vec::new(), chain: Vec::new() });
@@ -1018,7 +1125,11 @@ fn bodies_without_objects(store: &Store, res: &busty_resolve::Resolution, emitte
         store
             .bodies
             .get(body as usize)
-            .map(|row| res.params(row.owner).is_empty() && !emitted.contains(&row.owner))
+            .map(|row| {
+                res.params(row.owner).is_empty()
+                    && !res.builtins.methods.contains_key(&row.owner)
+                    && !emitted.contains(&row.owner)
+            })
             .unwrap_or(false)
     })
 }
@@ -1661,7 +1772,17 @@ fn lower_body(s: &mut Session, def: DefId, body: Option<BodyTree>, params: Vec<P
         let (kind, span, value) = match &statement.form {
             StmtForm::Let { name, .. } => (hir_kind::LET_STMT, statement.span, name.clone()),
             StmtForm::Expr(expr) => match &expr.kind {
-                ExprKind::Print { format, .. } => (hir_kind::PRINTLN_STMT, statement.span, format.clone()),
+                ExprKind::Fmt { pieces, .. } => (
+                    hir_kind::PRINTLN_STMT,
+                    statement.span,
+                    pieces
+                        .iter()
+                        .find_map(|piece| match piece {
+                            busty_syntax::FmtPiece::Lit(text) => Some(text.clone()),
+                            busty_syntax::FmtPiece::Arg { .. } => None,
+                        })
+                        .unwrap_or_default(),
+                ),
                 _ => (hir_kind::STMT, statement.span, String::new()),
             },
             StmtForm::Unsupported(what) => (hir_kind::UNSUPPORTED, statement.span, what.clone()),
@@ -1791,6 +1912,16 @@ mod tests {
     use crate::Status;
     use busty_codegen::{Backend, CodegenItem, Object};
     use std::ffi::OsString;
+
+    /// What the shipped `core::fmt` prelude adds to the store, so a test that
+    /// counts the rows a *source* produced can say so: the module and its two
+    /// children, the four declarations, the one `impl` and its nine method bodies.
+    /// The item pass skips the method bodies (they are intrinsics, not programs),
+    /// so they are defs and bodies but not objects.
+    const PRELUDE_DEFS: u32 = 20;
+    const PRELUDE_BODIES: u32 = 9;
+    const PRELUDE_HIR: u32 = 29;
+    const PRELUDE_IMPLS: u32 = 1;
 
     struct DryLinker {
         called: usize,
@@ -2029,7 +2160,7 @@ mod tests {
         assert_eq!(s.items_checked, 1);
         assert_eq!(s.objects, 1, "one item, one object");
         let counts = s.store.counts();
-        assert_eq!((counts.defs, counts.bodies, counts.hir), (1, 1, 2), "a def, a body and its item row + statement");
+        assert_eq!((counts.defs, counts.bodies, counts.hir), (1 + PRELUDE_DEFS, 1 + PRELUDE_BODIES, 2 + PRELUDE_HIR), "a def, a body and its item row + statement, plus the prelude");
         assert_eq!(s.store.get_str(s.store.body_nodes(0).unwrap()[0].def), Some("hello"));
         // The object is named for the crate's artifact stem, not for `main`: two
         // bins in one `--out-dir` share the symbol and must not share the file.
@@ -2057,7 +2188,7 @@ mod tests {
         // `main`'s and the `use` item's — one def per item — with one body per
         // function.
         let counts = s.store.counts();
-        assert_eq!((counts.defs, counts.bodies), (4, 2), "a def per item, a body per function");
+        assert_eq!((counts.defs, counts.bodies), (4 + PRELUDE_DEFS, 2 + PRELUDE_BODIES), "a def per item, a body per function, plus the prelude");
         assert_eq!(s.objects, 2, "one object per function, both linked");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2140,7 +2271,7 @@ mod tests {
             let first = first_error(&s);
             assert_eq!(first.code, Some(Code::UNSUPPORTED), "{body}");
             assert!(first.message.contains(named), "{body}: {}", first.message);
-            assert_eq!(s.store.counts().bodies, 1, "{body}: the function is a body in the store");
+            assert_eq!(s.store.counts().bodies, 1 + PRELUDE_BODIES, "{body}: the function is a body in the store, plus the prelude");
         }
     }
 
@@ -2293,8 +2424,8 @@ mod tests {
         let inv = inv_for(&path, "--emit=metadata");
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
-        assert_eq!(s.store.counts().defs, 2, "a def for the struct and one for main");
-        assert_eq!(s.store.counts().bodies, 1, "only the function has a body");
+        assert_eq!(s.store.counts().defs, 2 + PRELUDE_DEFS, "a def for the struct and one for main, plus the prelude");
+        assert_eq!(s.store.counts().bodies, 1 + PRELUDE_BODIES, "only the function has a body, plus the prelude");
     }
 
     /// Every other struct shape is refused by name, so a promise about layout is
@@ -2374,9 +2505,9 @@ mod tests {
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
         let counts = s.store.counts();
-        assert_eq!(counts.defs, 6, "two types, one impl, two methods and `main`");
-        assert_eq!(counts.bodies, 3, "two methods and `main`");
-        assert_eq!(counts.impls, 1, "the impl row the coherence pass reads");
+        assert_eq!(counts.defs, 6 + PRELUDE_DEFS, "two types, one impl, two methods and `main`, plus the prelude");
+        assert_eq!(counts.bodies, 3 + PRELUDE_BODIES, "two methods and `main`, plus the prelude");
+        assert_eq!(counts.impls, 1 + PRELUDE_IMPLS, "the impl row the coherence pass reads, plus the prelude's");
         assert_eq!(s.objects, 3, "one object per body");
     }
 
@@ -2402,7 +2533,7 @@ mod tests {
         let _ = compile(&inv, &mut s);
         let rows = s.memory_rows();
         assert!(rows.iter().any(|(name, bytes)| *name == "store" && *bytes > 0));
-        assert_eq!(s.store.counts().defs, 2);
+        assert_eq!(s.store.counts().defs, 2 + PRELUDE_DEFS);
     }
 
     /// A flag that asks for an artifact this build cannot write is refused, not
