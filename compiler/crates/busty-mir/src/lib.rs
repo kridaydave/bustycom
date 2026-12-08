@@ -792,9 +792,10 @@ impl Builder<'_> {
                         // Only a place *read* is side-effect free. `ReadField`
                         // and `DerefRead` carry a base expression that may be a
                         // call, so they are values: they are lowered and dropped
-                        // like any other.
-                        let place_shaped =
-                            matches!(init.kind, TExprKind::Local(_) | TExprKind::Read { .. } | TExprKind::BoxTake { .. });
+                        // like any other. The predicate is the checker's own, so a
+                        // shape that moves flags back there cannot disagree with
+                        // the shape that emits no MIR here.
+                        let place_shaped = busty_typeck::is_place_read(init);
                         if !place_shaped {
                             let value = self.lower_expr(init)?;
                             if owns_something(init.ty) {

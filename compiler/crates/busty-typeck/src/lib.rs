@@ -948,7 +948,7 @@ fn shift_pat(pattern: &mut TPat) {
 /// Whether an expression is a read of a place rather than a value: a local, or a
 /// chain of field and deref projections off one. Reading either has no side effect
 /// and moves nothing when a wildcard `let` asks for it.
-fn is_place_read(expr: &TExpr) -> bool {
+pub fn is_place_read(expr: &TExpr) -> bool {
     // `*b` on a box is a read of the box's pointee, not a value: a wildcard over
     // it leaves the box alone, exactly as it leaves a local alone.
     matches!(expr.kind, TExprKind::Local(_) | TExprKind::Read { .. } | TExprKind::BoxTake { .. })

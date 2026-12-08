@@ -181,10 +181,10 @@ each exits or is killed with. A case that busty refuses under `BUSTY002`, the co
 implemented yet, is counted `refused`: a result, not a failure. A `pass` case that busty compiles
 into a different program, crashes on, or refuses under any other code — `BUSTY001` and a compiler
 error code included — is `failed`, a bug; an `error` case is the one place a refusal is a pass,
-because rejection is what it asks for. Of 361 cases, 326 pass, 35 are refusals and 0 fail. The 326
+because rejection is what it asks for. Of 362 cases, 326 pass, 36 are refusals and 0 fail. The 326
 passes are of two kinds: 233 are programs that wrote the bytes rustc's binary wrote, and 93 are
 invalid programs both compilers refused with the same code — a refusal is never counted as a pass of
-a program that must run. The floor is 326 cases passing and 361 cases in the corpus; the corpus
+a program that must run. The floor is 326 cases passing and 362 cases in the corpus; the corpus
 cannot shrink, and the floor rises on the commit that implements more of the language.
 
 | category | cases | passed | refused | failed |
@@ -192,7 +192,7 @@ cannot shrink, and the floor rises on the commit that implements more of the lan
 | arrays | 20 | 19 | 1 | 0 |
 | crate | 74 | 70 | 4 | 0 |
 | errors | 27 | 27 | 0 | 0 |
-| expr | 64 | 56 | 8 | 0 |
+| expr | 65 | 56 | 9 | 0 |
 | fmt | 13 | 10 | 3 | 0 |
 | items | 71 | 60 | 11 | 0 |
 | macros | 39 | 36 | 3 | 0 |
@@ -202,9 +202,9 @@ cannot shrink, and the floor rises on the commit that implements more of the lan
 | string | 11 | 8 | 3 | 0 |
 | unsafe | 8 | 8 | 0 | 0 |
 | vec | 19 | 18 | 1 | 0 |
-| **total** | **361** | **326** | **35** | **0** |
+| **total** | **362** | **326** | **36** | **0** |
 
-The corpus is `conformance/corpus` at sha256 `67cf98eef836f037`, 361 cases — one file each, or a
+The corpus is `conformance/corpus` at sha256 `1e608f5f842106ab`, 362 cases — one file each, or a
 directory of files for a crate with modules: a header naming the behaviour the case demands, then
 the source. This scoreboard was written with `bustc` (which answers `rustc 1.99.0 (busty compiler
 0.1.0)`) against `rustc 1.96.1 (31fca3adb 2026-06-26)`; the gate re-derives every case against

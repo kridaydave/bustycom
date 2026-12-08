@@ -146,6 +146,10 @@ nothing.
   pins that refusal. A `&str` element is the one non-scalar spelling this build
   accepts, and it binds `&str` where rustc binds `&&str` — the same divergence,
   carried by the same rule.
+- **A binding pattern written with a type annotation is refused** — `let [x, y]:
+  [i64; 2] = a;`, `let Some(x): Option<i64> = o else { return; };`
+  (`corpus/expr/typed_pattern_let.rs`) — and only the annotation is missing: the
+  same patterns without one are lowered.
 - **`[first, .., last]`, `rest @ ..`, and literals or nested patterns inside a
   slice pattern are refused.** The first needs an index counted from the end, the
   second a subslice value, and the third an element test the length test does not
