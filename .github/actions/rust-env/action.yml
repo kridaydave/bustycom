@@ -111,3 +111,20 @@ runs:
         shared-key: ${{ inputs.shared-key }}
         workspaces: ${{ inputs.workspaces }}
         cache-targets: ${{ inputs.cache-targets }}
+        # `cache-bin: true` (the default) restores `~/.cargo/bin` from whichever
+        # image saved it, and on a self-hosted worker that overwrote the box's
+        # `rustup` with a snapshot of a hosted image's bin: the `cargo -> rustup`
+        # shims there were left pointing at nothing, so `rustc -vV` failed inside
+        # `dtolnay/rust-toolchain` and all three lanes began with "cargo: command
+        # not found" (run 48102224278). rust-cache's own README names this on
+        # long-lived runners. The bin directory is rustup's, not a build artifact:
+        # it has no business in a cache.
+        cache-bin: false
+
+    - name: Prove the next steps can build
+      # A missing `cargo` three lanes into a gate is a bad way to learn this.
+      shell: bash
+      run: |
+        cargo --version
+        rustc --version
+        rustc +"${{ steps.pin.outputs.channel }}" --version
