@@ -30,21 +30,43 @@ permissions:
   contents: read
 
 jobs:
+  # The name a merge already waits on, and still the gate: the work behind it now
+  # runs as three jobs that share no file, and this one is the verdict over them.
+  # `needs: selftest` elsewhere therefore means all three passed; a part that
+  # failed, was skipped or was cancelled fails here — without `always()` a job
+  # whose need failed is skipped, and a skipped gate reads green.
   selftest:
+    needs: [selftest-harness, selftest-compiler, selftest-conformance]
+    if: always()
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Every part passed
+        run: |
+          parts="${{ needs.selftest-harness.result }} ${{ needs.selftest-compiler.result }} ${{ needs.selftest-conformance.result }}"
+          echo "harness, compiler, conformance: $parts"
+          for part in $parts; do
+            if [ "$part" != "success" ]; then
+              echo "::error::a selftest part finished '$part'"
+              exit 1
+            fi
+          done
+
+  selftest-harness:
+    # Python and binaries the tree already ships: the harness's own tests, the
+    # pages re-derived from their artifacts, and the two on-runner measurements.
+    # The one compiler build here is `compiler_slice.py`'s driver for its own
+    # fixture, and it shares the `compiler` cache key with the two parts below so
+    # three jobs build one `target/` between them instead of three.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: ./.github/actions/rust-env
         with:
-          python-version: '3.12'
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install the rustc release `compiler/rust-toolchain.toml` pins
-        # The proc-macro bridge is version-locked, and both `./busty selftest`
-        # (whose Python tests measure the host) and `(cd compiler && cargo test)`
-        # build against that release. Installed here, once, at the top of the job,
-        # so neither relies on rustup downloading it mid-run; the version is read
-        # from the pin rather than named here.
-        run: rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' compiler/rust-toolchain.toml)" --profile minimal
+          shared-key: compiler
+          workspaces: compiler -> target
+          ir-assembler: true
       - run: ./busty selftest --json
 
       - name: Gate the compatibility inventory page against its artifact
@@ -72,38 +94,6 @@ jobs:
         run: |
           ./scripts/check_compiler_budget.py --mutate --json
           python3 scripts/test_check_compiler_budget.py -v
-
-      - name: Test the compiler workspace, including the slice's RUSTC contract
-        # What this proves is the interface *and* one program: every phase's types
-        # compile, the documented phase order runs, rustc's own cargo argv parses,
-        # the exit statuses are rustc's, and `cargo build` with RUSTC naming
-        # `bustc` produces an executable that prints what the program prints.
-        # The proc-macro host's tests build a real `--crate-type proc-macro` dylib
-        # with rustc and expand a derive from it end to end. An IR assembler is
-        # installed here because the backend emits LLVM IR text and hands each
-        # module to the system one (`llc`, or `clang -x ir`, which is what this
-        # runner has); without it the slice's end-to-end test fails rather than
-        # skipping, which is what a gate is.
-        #
-        # Run from `compiler/`: its `.cargo/config.toml` scopes
-        # `RUSTC_BOOTSTRAP=busty_macro_host` to the one crate that speaks the
-        # unstable `proc_macro` bridge, and cargo only reads the config beside the
-        # directory it runs in. Every other crate in the workspace stays stable.
-        # `compiler/rust-toolchain.toml` pins the rustc release whose bridge the host
-        # speaks; the selftest job installs that pin before anything runs, so both
-        # this step and `./busty selftest` use it.
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq clang
-          clang --version | head -1
-          (cd compiler && cargo test)
-          # The cargo path itself: a real `RUSTC=bustc cargo run` through a
-          # dependency, a build script and `cargo test`, with the portable
-          # scenarios diffed against the toolchain's rustc. The integration tests
-          # above call bustc directly; this is the only check that sees cargo's
-          # own argv, its `--extern` shape and the `.rmeta` sibling.
-          ./scripts/cargo_plumbing.py --json
-          ./experiments/syn-cost/scripts/check_render.py --mutate
 
       - name: Gate the proc-macro hosting decision against its artifact
         # `docs/proc-macro-hosting.md` states what hosting one expansion costs, and
@@ -171,6 +161,70 @@ jobs:
           path: slice-stamps.json
           retention-days: 90
 
+      - name: Gate the 1M baseline page against its own logs
+        # The page publishes both rlib tiers' rep spreads and the -Z time-passes
+        # readings, and nothing else re-derives them (bustycom#41): this step
+        # re-renders every block from experiments/1m-baseline/logs/ and evidence/
+        # and fails on a log that is missing, empty or short, never skipping it.
+        run: |
+          ./scripts/check_1m_baseline.py --mutate --json
+          python3 scripts/test_check_1m_baseline.py -v
+
+  selftest-compiler:
+    # The compiler workspace's own contract: every phase's types, the documented
+    # phase order, rustc's own cargo argv, the exit statuses, and one program built
+    # with `RUSTC=bustc`. It shares `compiler/target` with the conformance part
+    # through one cache key rather than through one job's scratch directory.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/rust-env
+        with:
+          shared-key: compiler
+          workspaces: compiler -> target
+          ir-assembler: true
+      - name: Test the compiler workspace, including the slice's RUSTC contract
+        # What this proves is the interface *and* one program: every phase's types
+        # compile, the documented phase order runs, rustc's own cargo argv parses,
+        # the exit statuses are rustc's, and `cargo build` with RUSTC naming
+        # `bustc` produces an executable that prints what the program prints.
+        # The proc-macro host's tests build a real `--crate-type proc-macro` dylib
+        # with rustc and expand a derive from it end to end. The IR assembler is
+        # installed by the composite above (`ir-assembler: true`) because the
+        # backend emits LLVM IR text and hands each module to the system one
+        # (`llc`, or `clang -x ir`, which is what this runner has); without it the
+        # slice's end-to-end test fails rather than skipping, which is what a gate is.
+        #
+        # Run from `compiler/`: its `.cargo/config.toml` scopes
+        # `RUSTC_BOOTSTRAP=busty_macro_host` to the one crate that speaks the
+        # unstable `proc_macro` bridge, and cargo only reads the config beside the
+        # directory it runs in. Every other crate in the workspace stays stable.
+        # `compiler/rust-toolchain.toml` pins the rustc release whose bridge the host
+        # speaks; the composite installs that pin before anything runs, so this
+        # step, the conformance part and `./busty selftest` all use it.
+        run: |
+          (cd compiler && cargo test)
+          # The cargo path itself: a real `RUSTC=bustc cargo run` through a
+          # dependency, a build script and `cargo test`, with the portable
+          # scenarios diffed against the toolchain's rustc. The integration tests
+          # above call bustc directly; this is the only check that sees cargo's
+          # own argv, its `--extern` shape and the `.rmeta` sibling.
+          ./scripts/cargo_plumbing.py --json
+          ./experiments/syn-cost/scripts/check_render.py --mutate
+
+  selftest-conformance:
+    # The differential rig over the corpus: the longest part of the old job, and it
+    # shares nothing with the other two but the source tree and a warm build.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/rust-env
+        with:
+          shared-key: compiler
+          workspaces: compiler -> target
+          ir-assembler: true
       - name: Gate the conformance corpus against the compiler
         # The differential rig: every case in conformance/corpus/ is built twice —
         # with the system rustc and with `bustc` behind `RUSTC=` — and both
@@ -184,7 +238,7 @@ jobs:
         # that no longer runs. Exit 2 on any of that, or on an empty corpus.
         # `pipefail` is load-bearing: without it the step's status is `tee`'s, and a
         # red gate would upload a green one. The build needs an IR assembler
-        # (`llc`, or `clang -x ir`), which the step three above installs.
+        # (`llc`, or `clang -x ir`), which the composite above installs.
         # The build runs from `compiler/`, not `--manifest-path` from the root: its
         # `.cargo/config.toml` scopes `RUSTC_BOOTSTRAP` to the proc-macro host and its
         # `rust-toolchain.toml` pins the rustc whose `proc_macro` bridge that host
@@ -208,15 +262,6 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
-      - name: Gate the 1M baseline page against its own logs
-        # The page publishes both rlib tiers' rep spreads and the -Z time-passes
-        # readings, and nothing else re-derives them (bustycom#41): this step
-        # re-renders every block from experiments/1m-baseline/logs/ and evidence/
-        # and fails on a log that is missing, empty or short, never skipping it.
-        run: |
-          ./scripts/check_1m_baseline.py --mutate --json
-          python3 scripts/test_check_1m_baseline.py -v
-
   compat:
     # What the rewrite has to compile before anything else can be claimed: the
     # language surface of blueline's locked dependency tree, counted from the
@@ -228,10 +273,16 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: ./.github/actions/rust-env
         with:
-          python-version: '3.12'
-      - uses: dtolnay/rust-toolchain@stable
+          shared-key: compat
+          workspaces: experiments/compat-inventory/census -> target
+          # Targets stay out of this job's cache: the inventory *is* the build —
+          # a recorder appends every `cargo check --locked` invocation and the
+          # count comes from the files rustc opens, so a warm `target/` would
+          # compile fewer crates and count a smaller tree. Registry only.
+          cache-targets: "false"
+          ir-assembler: false
 
       - name: Check the counter against input whose count is known
         # A counter nobody has validated is a number with a name. The fixture
@@ -285,19 +336,32 @@ jobs:
     runs-on: ubuntu-24.04
     needs: selftest
     env:
-      # A dispatch may narrow the sweep to the tiers a question needs; a push or
-      # a pull request runs every tier, which is what the gate is for.
-      TIERS: ${{ github.event.inputs.tiers }}
+      # A dispatch may narrow the sweep to the tiers a question needs. A pull
+      # request runs the two cheapest rungs: the ladder is what a fold spends most
+      # of its wall on, and the larger rungs measure the same slope at a size the
+      # runner can only just hold. Master, a scheduled sweep and a dispatch (or a
+      # pull request labelled `heavy`) run every rung, so the published numbers
+      # still come from a full ladder. A narrow ladder says so — `memory_tiers.py`
+      # records the requested tiers against the full set and prints the fraction
+      # in the job summary, and the artifact carries it.
+      TIERS: ${{ github.event.inputs.tiers || ((github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'heavy')) && '10k,100k' || '') }}
     # Above the sum of the budgets the driver hands out: 4 tiers x 1800 s + the
     # 120 s floor is 122 min, and a job cancelled by its own timeout writes no
     # gate.json, so the exit-3 contract would never be reachable.
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: ./.github/actions/rust-env
         with:
-          python-version: '3.12'
-      - uses: dtolnay/rust-toolchain@stable
+          shared-key: memory
+          # One entry per line, `manifest -> target`: the store's crate and the
+          # bench crate's build are what this job repeats every run, and the
+          # `.rmeta` the ingest reads comes out of the second.
+          workspaces: |
+            experiments/flat-store -> target
+            bench/app -> target
+          cache-targets: "true"
+          ir-assembler: false
 
       - name: Ask the host
         run: |
@@ -476,10 +540,12 @@ jobs:
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: ./.github/actions/rust-env
         with:
-          python-version: '3.12'
-      - uses: dtolnay/rust-toolchain@stable
+          shared-key: codegen
+          workspaces: bench/app -> target
+          cache-targets: "false"
+          ir-assembler: false
 
       - name: Ask the host
         run: |
@@ -541,10 +607,12 @@ jobs:
     needs: selftest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: ./.github/actions/rust-env
         with:
-          python-version: '3.12'
-      - uses: dtolnay/rust-toolchain@stable
+          shared-key: benchmark
+          workspaces: bench/app -> target
+          cache-targets: "false"
+          ir-assembler: false
 
       - name: Ask the host
         run: |
@@ -616,10 +684,12 @@ jobs:
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: ./.github/actions/rust-env
         with:
-          python-version: '3.12'
-      - uses: dtolnay/rust-toolchain@stable
+          shared-key: coverage
+          workspaces: bench/app -> target
+          cache-targets: "false"
+          ir-assembler: false
 
       - name: Compile the tier to metadata and report the fraction
         # A crate that fails to compile is data, not a failed step: the driver

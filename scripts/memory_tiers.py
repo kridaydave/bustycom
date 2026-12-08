@@ -307,6 +307,14 @@ def _summary(payload) -> str:
     if payload.get("floor_kb"):
         lines += [f"floor {_mb(payload['floor_kb'])} (`rustc --version`, exact `ru_maxrss`)"
                   f" · ceiling {payload.get('ceiling_mb')} MB", ""]
+    ladder = payload.get("ladder") or {}
+    if ladder.get("partial"):
+        # A fraction prints its denominator: two rows below are not the ladder.
+        lines += [f"**a sample of the ladder: {len(ladder['requested'])} of "
+                  f"{len(ladder['of'])} rungs ({', '.join(ladder['requested'])})** — the "
+                  f"rows below are those rungs only; the rest of the ladder was not "
+                  f"measured here. The published numbers come from a full ladder on "
+                  f"master.", ""]
     lines.append("| Tier | Lines | rlib peak RSS | rlib peak PSS | GAP | rlib bytes | rmeta bytes |")
     lines.append("|---|---:|---:|---:|---:|---:|---:|")
     for tier in payload.get("tiers") or []:
@@ -448,10 +456,12 @@ def main(argv=None):
     try:
         defs = fixture.definitions(ROOT)
         ceiling_mb = args.ceiling_mb or float(defs.get("ceiling_mb") or 5500)
-        names = [t["name"] for t in defs["tiers"]]
+        all_names = [t["name"] for t in defs["tiers"]]
+        names = all_names
+        wanted = None
         if args.tiers:
             wanted = [t.strip() for t in args.tiers.split(",") if t.strip()]
-            names = [n for n in names if n in wanted]
+            names = [n for n in all_names if n in wanted]
             missing = [n for n in wanted if n not in names]
             if missing:
                 raise SystemExit(f"busty: no such tier: {', '.join(missing)}")
@@ -652,9 +662,15 @@ def main(argv=None):
 
     slopes = {variant: gate.slope(pts, floor_kb=floor_kb)
               for variant, pts in sorted(points.items())}
+    # Which ladder this is, not only what it found: a run asked for two rungs
+    # measured a sample of the ladder, and every reader of `tiers` needs the
+    # denominator to say so. `requested` has no order of its own -- it is what the
+    # caller named -- so `of` is the full set in the fixture's order.
+    ladder = {"requested": wanted or all_names, "of": all_names,
+              "partial": bool(wanted) and wanted != all_names}
     payload = {"ok": not failures, "floor_kb": floor_kb, "declined": declined,
                "not_attempted": not_attempted, "tiers": tiers, "slope": slopes,
-               "failed": failures}
+               "failed": failures, "ladder": ladder}
     finish(payload, 3 if budget_out else (0 if payload["ok"] else 2))
 
 

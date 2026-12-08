@@ -1723,6 +1723,24 @@ class StderrKeepTest(unittest.TestCase):
         self.assertEqual(got["pairing"], "merged_last_rep")
         self.assertIsNone(got["table_path"])
 
+    def test_a_two_rung_ladder_says_it_is_a_sample_of_four(self):
+        sys.path.insert(0, os.path.join(ROOT, "scripts"))
+        import memory_tiers
+        # The workflow hands a pull request `--tiers 10k,100k`; the artifact and the
+        # job summary must then say two of four rungs, so a reader cannot take the
+        # rows for the whole ladder. A full run says nothing about sampling.
+        sample = memory_tiers._summary({
+            "floor_kb": 26000, "ceiling_mb": 5500, "tiers": [], "failed": [],
+            "ladder": {"requested": ["10k", "100k"], "of": ["10k", "100k", "500k", "1m"],
+                       "partial": True}})
+        self.assertIn("2 of 4 rungs", sample)
+        self.assertIn("10k, 100k", sample)
+        full = memory_tiers._summary({
+            "floor_kb": 26000, "ceiling_mb": 5500, "tiers": [], "failed": [],
+            "ladder": {"requested": ["10k", "100k", "500k", "1m"],
+                       "of": ["10k", "100k", "500k", "1m"], "partial": False}})
+        self.assertNotIn("rungs", full)
+
     def test_a_time_passes_probe_keeps_its_table_without_being_asked(self):
         base = {"run": ["rustc", "-Z", "time-passes", "x.rs"], "kind": "probe"}
         self.assertTrue(cases_mod.Case(dict(base, variant="time_passes"), 0).stderr_keep)

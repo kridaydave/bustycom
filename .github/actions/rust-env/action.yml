@@ -1,0 +1,85 @@
+name: Rust environment
+description: >
+  Python, the rustc this repository pins, and the caches a job reads. The pin comes
+  from `compiler/rust-toolchain.toml`, not from a literal here; a job that runs the
+  toolchain through the composite can only see a cache its own tree produced.
+
+inputs:
+  workspaces:
+    description: >
+      `manifest -> target` pairs for `Swatinem/rust-cache`, comma separated. Each
+      workspace's `target/` is cached against that workspace's own lockfile.
+    default: "."
+  shared-key:
+    description: >
+      A cache scope shared by jobs that build the same tree. Two jobs given one key
+      build one workspace between them instead of each from cold.
+    default: busty
+  cache-targets:
+    description: >
+      `false` for a job whose wall time is the thing measured: a warm `target/`
+      changes the build a measurement arm sees, a warm registry only removes a
+      download. Peak-RSS and byte-count jobs may keep it on.
+    default: "true"
+  ir-assembler:
+    description: >
+      Install `clang`, the IR assembler the backend hands each module to. The
+      compiler workspace's tests, the conformance corpus and the slice's
+      end-to-end test fail rather than skip without it, so the jobs that run any
+      of them ask for it instead of each installing it inline.
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+
+    - name: Read the rustc release the tree pins
+      id: pin
+      shell: bash
+      run: |
+        channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' compiler/rust-toolchain.toml)
+        if [ -z "$channel" ]; then
+          echo '::error::compiler/rust-toolchain.toml names no channel'
+          exit 2
+        fi
+        echo "channel=$channel" >> "$GITHUB_OUTPUT"
+        echo "pinned rustc: $channel"
+
+    # Only the pinned toolchain is cached. `stable` stays rustup's own, so a cache
+    # can never freeze what a job asked for by name; what is saved here is the
+    # release this tree would have downloaded anyway, keyed on the pin file.
+    - name: Restore the pinned toolchain
+      id: toolchain-cache
+      uses: actions/cache@v4
+      with:
+        path: ~/.rustup/toolchains
+        key: rustup-${{ runner.os }}-${{ steps.pin.outputs.channel }}-${{ hashFiles('compiler/rust-toolchain.toml') }}
+
+    - uses: dtolnay/rust-toolchain@stable
+
+    - name: Install the IR assembler
+      if: inputs.ir-assembler == 'true'
+      shell: bash
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq clang
+        clang --version | head -1
+
+    - name: Install the pinned release if the cache did not carry it
+      shell: bash
+      run: |
+        if rustup toolchain list | grep -q "^${{ steps.pin.outputs.channel }}-"; then
+          echo "from cache: ${{ steps.pin.outputs.channel }}"
+        else
+          rustup toolchain install "${{ steps.pin.outputs.channel }}" --profile minimal
+        fi
+        rustup toolchain list
+
+    - uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: ${{ inputs.shared-key }}
+        workspaces: ${{ inputs.workspaces }}
+        cache-targets: ${{ inputs.cache-targets }}
