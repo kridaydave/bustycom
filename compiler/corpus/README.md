@@ -56,7 +56,7 @@ comparison. Neither is a discovery.
 | `p29_arrays` | `[T; N]` with its length, the literal and the repeat form, an index read and an index write, an array as a parameter and as a return type, an array of structs, `&arr` read as a slice |
 | `p30_slices` | `&[T]` and `&mut [T]` parameters, `&arr`/`&mut arr` coercing to a slice and `&mut [T]` narrowing to `&[T]`, `len()` on an array, a slice, a subslice and a borrow passed through a generic function, subslices `..b`, `a..`, `a..b`, `a..=b` and `..`, `for` over a range and over a slice with `break` and `continue` |
 | `p31_index_panic` | an index past the end at run time: the same stdout and the same exit status, 101, as rustc's binary (the message it writes to stderr is rustc's; the panic line around it is this build's, and no rig compares stderr) |
-| `p32_io_fs` | the file surface: `create_dir_all`, `File::create` and `fs::write` making two files, `Read::read` reading them back and `str::from_utf8` printing their text, `Metadata::{len,is_file,is_dir}`, `Seek::{seek}` with `SeekFrom::{Start,End}`, `read_dir` listed through a `for` loop, `remove_file`, and `io::Error::{kind}` reporting `ErrorKind::NotFound` for a path that is not there |
+| `p32_io_fs` | the file surface: `create_dir_all`, `File::create` and `fs::write` making two files, `Read::read` reading them back and `str::from_utf8` printing their text (with the `Utf8Error` arm of its `Result` taken), `Metadata::{len,is_file,is_dir}`, `Seek::{seek}` with `SeekFrom::{Start,End,Current}`, `?` propagating an `io::Error` out of four `Result` bodies and `Ok(())` as one of their returns, `read_dir` counted through a `for` loop over a `Result` per turn, `remove_file`, and `io::Error::{kind}` reporting `ErrorKind::NotFound` for a path that is not there |
 
 ## What the two compilers do *not* agree on, and why the corpus avoids it
 
@@ -461,13 +461,34 @@ because they are runtime behaviour this layer deliberately does not implement:
     (`ENOENT`, `EACCES`, `EEXIST`, `EISDIR`, `ENOTDIR`, `EINVAL`, anything else
     is `Other`); there is no message, no `source`, and no `Display`, so an
     `io::Error` cannot be printed.
-  - **Paths are capped at 4096 bytes.** A path argument is copied into a
-    `PATH_MAX` buffer with no length check, so a longer one is truncated rather
-    than refused.
-  - **`println!` of a directory entry's order.** The listing's *order* is the
-    filesystem's, so `p32_io_fs` prints how many entries it found rather than
-    their names: a comparison of two runs that print an unordered list would be
-    comparing the directory's hashing, not the compiler.
+  - **`ErrorKind` is an ordinary enum.** rustc's is `#[non_exhaustive]`, so a
+    `match` over it needs a `_` arm there and does not here. A program that
+    writes the `_` arm anyway builds under both.
+  - **`&str` has no methods of its own.** `len`, `is_empty`, `starts_with` and
+    `to_string` are not implemented, so `.len()` on a `&str` is `E0599` where
+    rustc has it; `str::from_utf8` and a `&str` value's own printing are what
+    this build offers. There is also no `PartialEq` for `&str`, so two `&str`s
+    cannot be compared with `==`.
+  - **`fs::write` takes `&[u8]`.** rustc's parameter is `impl AsRef<[u8]>`, so a
+    `&str` literal writes without a cast there and needs `as_bytes()` here.
+  - **Paths are truncated at 4095 bytes, not refused.** A path argument is
+    copied into a `PATH_MAX` buffer under a clamped length, so a longer one is
+    cut to fit and the kernel answers `ENOENT` for the shortened name; rustc
+    refuses the same call only when the path is long enough for its own
+    `PATH_MAX` check to fire, and truncates nothing.
+  - **`println!` of a directory entry's order and name.** The listing's *order*
+    is the filesystem's, so `p32_io_fs` prints how many entries it found rather
+    than their names: a comparison of two runs that print an unordered list
+    would be comparing the directory's hashing, not the compiler. The name
+    itself is also unprintable across the two: `file_name` returns a `&str`
+    here and an `OsString` in rustc, which has no `Display`, so no single
+    program both compilers build can print one. `DirEntry::file_name` is
+    therefore declared and exercised by no case in this corpus — a gap held by
+    review, not by the rig.
+  - **One fixed scratch path.** `p32_io_fs` uses `/tmp/busty-io-fs-corpus` and
+    clears it at the start, so the two binaries the rig runs must not overlap in
+    time (they do not: it runs them one after the other). Two of these rigs
+    running at once on one host would share that directory.
 
 ## Adding a case
 

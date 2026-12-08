@@ -563,7 +563,16 @@ impl Resolution {
             }
             _ => {}
         }
-        let _ = store;
+        // `std` is the crate's own prelude, spliced in at the root, and rustc's
+        // `std` is reachable from every module because it is an extern crate. A
+        // path whose first name is `std` therefore starts at the root wherever it
+        // is written, unless a module here declares a `std` of its own — which
+        // shadows it, exactly as a user's module shadows nothing else rustc has.
+        if consumed == 0 && segments[0] == "std" && self.child(store, module, "std").is_none() {
+            if self.child(store, CRATE_ROOT, "std").is_some() {
+                module = CRATE_ROOT;
+            }
+        }
         Ok((module, consumed))
     }
 
@@ -2584,7 +2593,7 @@ fn ty_of(
         },
         TySrc::Named(name) if name == "str" => {
             diags.error(
-                Code::TYPE_MISMATCH,
+                Code::TRAIT_NOT_IMPLEMENTED,
                 span,
                 format!("the size for values of type `str` cannot be known at compilation time: {what} needs `&str`"),
             );

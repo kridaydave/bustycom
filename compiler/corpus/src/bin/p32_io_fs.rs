@@ -1,5 +1,5 @@
-//! The file surface: a directory made, two files written, read back, stat'd,
-//! listed, seeked and removed.
+//! The file surface: a directory made, files written, read back, stat'd, seeked,
+//! listed and removed.
 //!
 //! Everything it prints is a fact about the kernel, so both compilers have to
 //! print the same bytes. The directory is a fixed path that each run clears first,
@@ -39,32 +39,32 @@ fn describe(path: &str) {
 // owns rather than the filesystem's own bookkeeping: a directory's `len` is the
 // blocks its entries fit in, and comparing that between two runs compares the
 // filesystem, not the compiler.
-fn size(path: &str) {
-    match metadata(path) {
-        Result::Ok(found) => println!("size {}: {}", path, found.len()),
-        Result::Err(_) => println!("size {}: missing", path),
-    }
+fn size(path: &str) -> Result<u64, std::io::Error> {
+    let found = metadata(path)?;
+    Result::Ok(found.len())
 }
 
-fn contents(path: &str) {
-    let mut file = match File::open(path) {
-        Result::Ok(handle) => handle,
-        Result::Err(_) => {
-            println!("open {}: failed", path);
-            return;
-        }
-    };
+// `?` is what a program uses instead of matching every `Result`, so the corpus
+// runs it: a create, a write, a read and a stat, each stopping at its first error.
+fn seed(path: &str) -> Result<usize, std::io::Error> {
+    let mut handle = File::create(path)?;
+    let greeting = [104u8, 101u8, 108u8, 108u8, 111u8, 10u8];
+    let written = handle.write(&greeting)?;
+    Result::Ok(written)
+}
+
+fn read_back(path: &str) -> Result<usize, std::io::Error> {
+    let mut file = File::open(path)?;
     let mut buffer = [0u8; 64];
-    match file.read(&mut buffer) {
-        Result::Ok(read) => match from_utf8(&buffer[..read]) {
-            Result::Ok(text) => println!("contents {}: [{}]", path, text),
-            Result::Err(problem) => println!("contents {}: not utf8, valid up to {}", path, problem.valid_up_to()),
-        },
-        Result::Err(_) => println!("read {}: failed", path),
+    let taken = file.read(&mut buffer)?;
+    match from_utf8(&buffer[..taken]) {
+        Result::Ok(text) => println!("contents {}: [{}]", path, text),
+        Result::Err(problem) => println!("contents {}: not utf8, valid up to {}", path, problem.valid_up_to()),
     }
+    Result::Ok(taken)
 }
 
-fn tail(path: &str) {
+fn tails(path: &str) {
     let mut file = match File::open(path) {
         Result::Ok(handle) => handle,
         Result::Err(_) => {
@@ -73,23 +73,32 @@ fn tail(path: &str) {
         }
     };
     match file.seek(SeekFrom::Start(3u64)) {
-        Result::Ok(at) => println!("seek {}: at {}", path, at),
-        Result::Err(_) => println!("seek {}: failed", path),
+        Result::Ok(at) => println!("seek start {}: at {}", path, at),
+        Result::Err(_) => println!("seek start {}: failed", path),
+    }
+    match file.seek(SeekFrom::Current(1i64)) {
+        Result::Ok(at) => println!("seek current {}: at {}", path, at),
+        Result::Err(_) => println!("seek current {}: failed", path),
     }
     let mut rest = [0u8; 64];
     match file.read(&mut rest) {
-        Result::Ok(read) => match from_utf8(&rest[..read]) {
+        Result::Ok(taken) => match from_utf8(&rest[..taken]) {
             Result::Ok(text) => println!("tail {}: [{}]", path, text),
             Result::Err(_) => println!("tail {}: not utf8", path),
         },
         Result::Err(_) => println!("tail {}: failed", path),
     }
     match file.seek(SeekFrom::End(-1i64)) {
-        Result::Ok(at) => println!("end {}: at {}", path, at),
-        Result::Err(_) => println!("end {}: failed", path),
+        Result::Ok(at) => println!("seek end {}: at {}", path, at),
+        Result::Err(_) => println!("seek end {}: failed", path),
     }
 }
 
+// A directory is a `for` loop over `read_dir`, and each turn is a `Result`. The
+// entry's *name* is not printed here: rustc's `DirEntry::file_name` is an
+// `OsString`, which has no `Display`, so a name this build returns as a `&str`
+// cannot be printed by a program rustc also builds. `compiler/corpus/README.md`
+// names that divergence; the count is what both compilers can compare.
 fn list(dir: &str) {
     match read_dir(dir) {
         Result::Ok(entries) => {
@@ -97,7 +106,7 @@ fn list(dir: &str) {
             for entry in entries {
                 match entry {
                     Result::Ok(_) => count = count + 1,
-                    Result::Err(_) => println!("entry: failed"),
+                    Result::Err(_) => println!("entry {}: failed", dir),
                 }
             }
             println!("entries {}: {}", dir, count);
@@ -109,12 +118,14 @@ fn list(dir: &str) {
 fn main() {
     let alpha = "/tmp/busty-io-fs-corpus/alpha.txt";
     let beta = "/tmp/busty-io-fs-corpus/beta.txt";
+    let gamma = "/tmp/busty-io-fs-corpus/gamma.txt";
     let dir = "/tmp/busty-io-fs-corpus";
 
     // A run that follows another one starts from the same state: the files it is
     // about to write are gone before it writes them.
     remove_file(alpha);
     remove_file(beta);
+    remove_file(gamma);
     describe(alpha);
 
     match create_dir_all(dir) {
@@ -122,19 +133,9 @@ fn main() {
         Result::Err(_) => println!("create_dir_all {}: failed", dir),
     }
 
-    {
-        let mut handle = match File::create(alpha) {
-            Result::Ok(file) => file,
-            Result::Err(_) => {
-                println!("create {}: failed", alpha);
-                return;
-            }
-        };
-        let greeting = [104u8, 101u8, 108u8, 108u8, 111u8, 10u8];
-        match handle.write(&greeting) {
-            Result::Ok(written) => println!("write {}: {}", alpha, written),
-            Result::Err(_) => println!("write {}: failed", alpha),
-        }
+    match seed(alpha) {
+        Result::Ok(written) => println!("seed {}: {}", alpha, written),
+        Result::Err(_) => println!("seed {}: failed", alpha),
     }
 
     let second = [97u8, 98u8, 10u8];
@@ -146,11 +147,37 @@ fn main() {
     describe(alpha);
     describe(beta);
     describe(dir);
-    size(alpha);
-    size(beta);
-    contents(alpha);
-    contents(beta);
-    tail(alpha);
+    match size(alpha) {
+        Result::Ok(bytes) => println!("size {}: {}", alpha, bytes),
+        Result::Err(_) => println!("size {}: failed", alpha),
+    }
+    match size(beta) {
+        Result::Ok(bytes) => println!("size {}: {}", beta, bytes),
+        Result::Err(_) => println!("size {}: failed", beta),
+    }
+
+    match read_back(alpha) {
+        Result::Ok(taken) => println!("read {}: {}", alpha, taken),
+        Result::Err(_) => println!("read {}: failed", alpha),
+    }
+    match read_back(beta) {
+        Result::Ok(taken) => println!("read {}: {}", beta, taken),
+        Result::Err(_) => println!("read {}: failed", beta),
+    }
+    tails(alpha);
+
+    // A byte string that is not UTF-8: `from_utf8` says where the well-formed part
+    // ends, and a file that carries one is a file like any other.
+    let broken = [65u8, 226u8];
+    match write(gamma, &broken) {
+        Result::Ok(_) => println!("fs::write {}: written", gamma),
+        Result::Err(_) => println!("fs::write {}: failed", gamma),
+    }
+    match read_back(gamma) {
+        Result::Ok(taken) => println!("read {}: {}", gamma, taken),
+        Result::Err(_) => println!("read {}: failed", gamma),
+    }
+
     list(dir);
 
     match remove_file(beta) {

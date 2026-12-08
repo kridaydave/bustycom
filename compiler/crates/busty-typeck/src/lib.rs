@@ -3352,7 +3352,6 @@ impl<'a> Checker<'a> {
 
     /// `for x in … { … }`, over a range or over a slice. Both are lowered with the
     /// loop machinery `while` already uses; what is new is the step at the head
-    /// (a counter, or the next element) and that `continue` runs it.
     /// `operand?`: the operand must be a `Result<T, E>` whose `E` is the enclosing
     /// body's own error type, and the expression's type is `T`.
     ///
@@ -3381,6 +3380,14 @@ impl<'a> Checker<'a> {
             not_a_result(self.diags);
             return Err(());
         };
+        if template == prelude.option {
+            // rustc propagates an `Option`'s `None` through the same operator,
+            // through `FromResidual`. This build has the one shape, so a program
+            // rustc accepts is refused by *name* rather than with the code that says
+            // `?` cannot be used at all.
+            refusal(self.diags, span, "the `?` operator on an `Option`");
+            return Err(());
+        }
         if template != prelude.result || args.len() != 2 {
             not_a_result(self.diags);
             return Err(());
@@ -3395,12 +3402,12 @@ impl<'a> Checker<'a> {
             );
             return Err(());
         };
+        // The body's return type is a type with variants that is not this build's
+        // `Result` — an `Option`, say, which rustc propagates through the same
+        // operator. Refused by name: `E0277` here would say rustc refuses a program
+        // it compiles.
         if ret_template != prelude.result || ret_args.len() != 2 {
-            self.diags.error(
-                Code::TRAIT_NOT_IMPLEMENTED,
-                span,
-                "the `?` operator can only be used in a function that returns `Result`".to_owned(),
-            );
+            refusal(self.diags, span, "the `?` operator in a body whose return type is not this build's `Result`");
             return Err(());
         }
         // The error types are compared as types, not unified: an open variable on

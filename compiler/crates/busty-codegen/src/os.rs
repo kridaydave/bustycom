@@ -97,14 +97,18 @@ pub fn emit(
             Ok(())
         }
         Intrinsic::FsCreateDirAll => {
-            let (path, len) = c_path(item, args, 0, temps, ir)?;
+            // The walk needs its own writable buffer, and its length is the one
+            // `c_path` clamped: the copy and the walk stop at the same bound, so a
+            // path longer than the buffer is cut, never overrun.
+            let (source, clamped) = c_path(item, args, 0, temps, ir)?;
             let buffer = temps.slot(&format!("[{} x i8]", PATH_BUF));
             let base = temps.next();
             ir.push_str(&format!("  %{base} = getelementptr inbounds [{} x i8], ptr %{buffer}, i64 0, i64 0\n", PATH_BUF));
-            ir.push_str(&format!("  call void @llvm.memcpy.p0.p0.i64(ptr %{base}, ptr {path}, i64 {len}, i1 false)\n"));
+            ir.push_str(&format!("  call void @llvm.memcpy.p0.p0.i64(ptr %{base}, ptr {source}, i64 {clamped}, i1 false)\n"));
             let end = temps.next();
-            ir.push_str(&format!("  %{end} = getelementptr i8, ptr %{base}, i64 {len}\n"));
+            ir.push_str(&format!("  %{end} = getelementptr i8, ptr %{base}, i64 {clamped}\n"));
             ir.push_str(&format!("  store i8 0, ptr %{end}\n"));
+            let len = clamped;
             // Every separator is a directory to make on the way: the path is
             // walked in place, each `/` written as a NUL and put back after its
             // prefix has been made.
@@ -185,6 +189,12 @@ pub fn emit(
             ir.push_str(&format!("  %{failed} = icmp slt i32 %{fd}, 0\n"));
             let wrote = temps.slot("i64");
             ir.push_str(&format!("  store i64 0, ptr %{wrote}\n"));
+            // Whether the open itself failed, kept because an empty `contents` makes
+            // "everything was written" true of a file that was never opened.
+            let opened = temps.slot("i1");
+            let holding = temps.next();
+            ir.push_str(&format!("  %{holding} = xor i1 %{failed}, true\n"));
+            ir.push_str(&format!("  store i1 %{holding}, ptr %{opened}\n"));
             let head = temps.next();
             let body = temps.next();
             let done = temps.next();
@@ -217,8 +227,12 @@ pub fn emit(
             ir.push_str(&format!("  %{end} = load i64, ptr %{wrote}\n"));
             let complete = temps.next();
             ir.push_str(&format!("  %{complete} = icmp eq i64 %{end}, {len}\n"));
+            let was_opened = temps.next();
+            ir.push_str(&format!("  %{was_opened} = load i1, ptr %{opened}\n"));
+            let whole = temps.next();
+            ir.push_str(&format!("  %{whole} = and i1 %{complete}, %{was_opened}\n"));
             let result = temps.next();
-            ir.push_str(&format!("  %{result} = select i1 %{complete}, i64 0, i64 -1\n"));
+            ir.push_str(&format!("  %{result} = select i1 %{whole}, i64 0, i64 -1\n"));
             store_raw(item, dest, dest_ty, &result, ir);
             Ok(())
         }
@@ -493,7 +507,10 @@ fn c_path(
     let end = temps.next();
     ir.push_str(&format!("  %{end} = getelementptr i8, ptr %{base}, i64 %{copy}\n"));
     ir.push_str(&format!("  store i8 0, ptr %{end}\n"));
-    Ok((format!("%{base}"), len))
+    // The clamped length is what a caller may copy or walk: the raw one belongs to
+    // the caller's own argument, not to this buffer.
+    let _ = len;
+    Ok((format!("%{base}"), format!("%{copy}")))
 }
 
 /// A `&str` as `printf`'s `%.*s` takes it: a length and a pointer. Printing by
@@ -643,6 +660,9 @@ fn file_descriptor(
 fn utf8_prefix(data: &str, len: &str, temps: &mut TempCounter, ir: &mut String) -> Result<String, String> {
     let index = temps.slot("i64");
     let position = temps.slot("i64");
+    // Where the sequence being read started: `valid_up_to` is the offset of the
+    // first byte of the invalid sequence, not the byte the walk stopped on.
+    let sequence = temps.slot("i64");
     let owed = temps.slot("i32");
     ir.push_str(&format!("  store i64 0, ptr %{index}\n"));
     let head = temps.next();
@@ -664,6 +684,7 @@ fn utf8_prefix(data: &str, len: &str, temps: &mut TempCounter, ir: &mut String) 
 
     ir.push_str(&format!("{body}:\n"));
     ir.push_str(&format!("  store i64 %{at}, ptr %{position}\n"));
+    ir.push_str(&format!("  store i64 %{at}, ptr %{sequence}\n"));
     let here = temps.next();
     ir.push_str(&format!("  %{here} = getelementptr i8, ptr {data}, i64 %{at}\n"));
     let byte = temps.next();
@@ -740,7 +761,7 @@ fn utf8_prefix(data: &str, len: &str, temps: &mut TempCounter, ir: &mut String) 
 
     ir.push_str(&format!("{reject}:\n"));
     let failed_at = temps.next();
-    ir.push_str(&format!("  %{failed_at} = load i64, ptr %{position}\n"));
+    ir.push_str(&format!("  %{failed_at} = load i64, ptr %{sequence}\n"));
     let bad = temps.next();
     ir.push_str(&format!("  %{bad} = add i64 %{failed_at}, 1\n"));
     ir.push_str(&format!("  br label %{end}\n"));

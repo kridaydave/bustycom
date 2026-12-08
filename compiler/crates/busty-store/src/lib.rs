@@ -920,13 +920,13 @@ impl Store {
         self.hir.get(row.first_hir as usize..row.end_hir as usize)
     }
 
-    /// One def's name, as lowering interned it.
     /// The [`Intrinsic`] a def names, or `None` for an item with a body of its own.
     pub fn intrinsic(&self, def: DefId) -> Option<Intrinsic> {
         let (_, code) = self.intrinsics.iter().find(|(id, _)| *id == def).copied()?;
         Intrinsic::from_code(code)
     }
 
+    /// One def's name, as lowering interned it.
     pub fn def_name(&self, def: DefId) -> Option<&str> {
         let row = self.defs.get(def as usize)?;
         self.strings.get(row.name)

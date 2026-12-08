@@ -964,7 +964,12 @@ impl Builder<'_> {
             self.terminate(Terminator::Goto(head));
         }
 
-        // A read that failed: `Err(Error { code })` for the body's last turn.
+        // A read that failed: `Err(Error { code })` for the body's last turn. A
+        // `continue` from that turn leaves the loop rather than going back to the
+        // head, where the same failure would be read again and again.
+        self.loops.pop();
+        self.loops.push(LoopTarget { head: exit, exit });
+
         self.switch_to(failed_bb);
         let kind = self.temp(Ty::Int(IntTy::U8));
         self.assign(kind, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::OsErrorKind.code()), args: Vec::new() });

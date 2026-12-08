@@ -1485,9 +1485,6 @@ pub(crate) fn value_of(
     }
 }
 
-/// Widen an integer to the width `printf` reads from its varargs list: the C
-/// calling convention passes `int` and `long`, so a narrow argument is extended
-/// before the call and never passed at its own width.
 /// The declaration one libc function is called through. The signatures are the
 /// platform's own on x86_64 Linux, which is the only target this backend emits
 /// for; a call passes exactly these.
@@ -1511,6 +1508,9 @@ fn libc_declaration(name: &str) -> &'static str {
     }
 }
 
+/// Widen an integer to the width `printf` reads from its varargs list: the C
+/// calling convention passes `int` and `long`, so a narrow argument is extended
+/// before the call and never passed at its own width.
 fn promote(item: &CodegenItem<'_>, ir: &mut String, temps: &mut TempCounter, value: String, ty: Ty) -> String {
     match ty {
         Ty::Int(int) => {
