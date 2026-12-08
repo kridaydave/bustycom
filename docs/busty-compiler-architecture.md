@@ -167,9 +167,10 @@ engines:
   use of one moves with it, which the resolver that follows can honour. What stays
   as written is what a name's *position* says it is not the binding — a field or a
   method after `.`, a path segment after `::`, and a struct-literal label, whose
-  shorthand value is renamed under the label it keeps. The one binding shape it
-  cannot rename — a name bound in a pattern — is refused by name rather than
-  resolved to the caller's.
+  shorthand value is renamed under the label it keeps. A closure parameter is a name
+  the transcriber writes and is renamed like a `let`; the one binding shape it cannot
+  rename — a name bound in a pattern, a `match` arm's or a destructuring closure
+  parameter — is refused by name rather than resolved to the caller's.
 - **proc macros** are not. A proc-macro crate is a dylib linked against the
   sysroot's `proc_macro`, and expanding one means speaking rustc's bridge ABI.
   Kriday's ruling allows a **rustc host process**, which is the route

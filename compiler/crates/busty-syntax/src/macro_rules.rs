@@ -1183,6 +1183,73 @@ impl Renamer {
                         }
                     }
                 }
+                // A closure's parameters are bindings a transcriber writes: `|x| …`
+                // shadows the caller's `x` exactly as a `let` does, and rustc's
+                // hygiene keeps them apart. A parameter list is renamed here when it
+                // is a list of names, and refused when it destructures, because a
+                // pattern a transcriber writes is refused by name elsewhere too.
+                Transcriber::Token(TokenTree::Punct(bar))
+                    if bar.as_char() == '|'
+                        && !matches!(at.checked_sub(1).and_then(|back| items.get(back)), Some(Transcriber::Token(TokenTree::Punct(p))) if p.as_char() == '|') =>
+                {
+                    let close = (at + 1..items.len()).find(|index| {
+                        matches!(items.get(*index), Some(Transcriber::Token(TokenTree::Punct(p))) if p.as_char() == '|')
+                    });
+                    match close {
+                        Some(close) if close > at + 1 || at + 1 == close => {
+                            out.push(items[at].clone());
+                            let mut cursor = at + 1;
+                            // Only the name that opens a parameter is a binding: the
+                            // type after its `:` is a type.
+                            let mut expect_name = true;
+                            while cursor < close {
+                                match items.get(cursor) {
+                                    Some(Transcriber::Token(TokenTree::Ident(word))) if word == "mut" => {
+                                        out.push(items[cursor].clone());
+                                        cursor += 1;
+                                    }
+                                    Some(Transcriber::Token(TokenTree::Punct(p))) if p.as_char() == ',' => {
+                                        expect_name = true;
+                                        out.push(items[cursor].clone());
+                                        cursor += 1;
+                                    }
+                                    Some(Transcriber::Token(TokenTree::Punct(p))) if p.as_char() == ':' => {
+                                        expect_name = false;
+                                        out.push(items[cursor].clone());
+                                        cursor += 1;
+                                    }
+                                    Some(Transcriber::Token(TokenTree::Ident(name))) if expect_name => {
+                                        let fresh = self.name(name);
+                                        out.push(Transcriber::Token(TokenTree::Ident(fresh.clone())));
+                                        scope.push((name.to_string(), fresh.to_string()));
+                                        expect_name = false;
+                                        cursor += 1;
+                                    }
+                                    Some(item @ Transcriber::Group { .. }) => {
+                                        self.refused.get_or_insert_with(|| {
+                                            "a closure whose parameter destructures is not implemented in this build: \
+                                             the pattern it writes would need renaming with it"
+                                                .to_owned()
+                                        });
+                                        out.push(item.clone());
+                                        cursor += 1;
+                                    }
+                                    Some(item) => {
+                                        out.push(item.clone());
+                                        cursor += 1;
+                                    }
+                                    None => break,
+                                }
+                            }
+                            out.push(items[close].clone());
+                            at = close + 1;
+                        }
+                        _ => {
+                            out.push(items[at].clone());
+                            at += 1;
+                        }
+                    }
+                }
                 Transcriber::Token(TokenTree::Ident(word)) if word == "fn" => {
                     out.push(items[at].clone());
                     at += 1;
