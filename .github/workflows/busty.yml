@@ -993,10 +993,17 @@ jobs:
         # read as a cheap tree.
         run: |
           set -o pipefail
-          mkdir -p memory/ast-census
+          # The release arm builds its own binary in an earlier step of this job.
+          # Until that step lands the release row is skipped by name rather than
+          # failing the job for a binary nobody asked to build here.
+          RELEASE=""
+          if [ -f compiler/target/release/bustc ]; then
+            RELEASE="--release compiler/target/release/bustc"
+          else
+            echo "no release bustc in this job: counting the debug build only" >&2
+          fi
           ./scripts/ast_census.py --shapes "$CENSUS_SHAPES" --size 5k \
-            --bustc compiler/target/debug/bustc \
-            --release compiler/target/release/bustc \
+            --bustc compiler/target/debug/bustc $RELEASE \
             --out memory/ast-census --text | tee memory/ast-census/stdout.txt
           cat memory/ast-census/summary.md >> "$GITHUB_STEP_SUMMARY"
         env:
