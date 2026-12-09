@@ -4582,8 +4582,9 @@ impl<'a> Checker<'a> {
             Ty::Option { .. } => self.check_expr(right, Some(left_ty))?,
             // A settled integer on the left names what the right one is: `n < 1 <<
             // 83` on a `u128` is a `u128` shift, and the literal on either side
-            // takes the other's width rather than the fallback.
-            Ty::Int(_) => self.check_expr(right, Some(left_ty))?,
+            // takes the other's width rather than the fallback. A shift's count is
+            // the exception — it is any integer type — so it is left to itself.
+            Ty::Int(_) if !matches!(op, BinOp::Shl | BinOp::Shr) => self.check_expr(right, Some(left_ty))?,
             _ => self.check_expr(right, None)?,
         };
         let right_ty = self.representative(right.ty);
