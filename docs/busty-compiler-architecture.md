@@ -297,6 +297,15 @@ borrow's shape — a reference to a struct, or to a number — is decided where 
 passing a literal (`&0`, `&false`) is already accepted, because the literal's type
 is its own.
 
+**A reference to a container or an array is read through.** `&T` and `&mut T` for a
+pointee the checker already knows — a `Vec`, a `String`, an `Option`, an array — are
+one word holding the referent's address, and the referent decides what an index, a
+range and a length are: `buf[i] = v` on `buf: &mut [u8; 4]` writes the caller's
+array, `buf.len()` and `buf.is_empty()` are the array's own, and `&buf[1..3]` slices
+the referent. A method called through one is the pointee's method, and a write
+through a `&` is `E0596`. What an array does not have is its raw-pointer surface —
+`as_ptr` and `as_mut_ptr` sit outside the method list and are rustc's `E0599`.
+
 The rule behind that table is one line: **where the compiler is weaker than rustc
 it must refuse, because a false rejection breaks a build and a false acceptance
 corrupts one.** Every row above is a refusal; none is a silent pass.

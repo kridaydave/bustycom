@@ -2666,6 +2666,13 @@ impl<'a> Checker<'a> {
                 Some(ty) => format!("Box<{}>", self.ty_text(*ty)),
                 None => "Box<{struct}>".to_owned(),
             },
+            // A reference to a container names the pointee: `&mut [u8; 4]`, not
+            // `&mut {struct}`. Its row is in the store this checker holds.
+            Ty::RefTo { pointee, mutable } => match self.store.pointee_of(pointee) {
+                Some(ty) => format!("{}{}", if mutable { "&mut " } else { "&" }, self.ty_text(ty)),
+                None if mutable => "&mut {struct}".to_owned(),
+                None => "&{struct}".to_owned(),
+            },
             Ty::Tuple(index) => match self.store.tuple_of(index) {
                 Some(elements) => {
                     let listed: Vec<String> = elements.iter().map(|element| self.ty_text(*element)).collect();
@@ -6680,7 +6687,7 @@ impl<'a> Checker<'a> {
         if matches!(name, "len" | "is_empty") && args.is_empty() {
             let receiver_expr = match self.is_place(receiver) {
                 true => {
-                    let (place, ty) = self.check_place(receiver)?;
+                    let (place, ty) = self.read_through_reference(receiver)?;
                     TExpr { ty, span: receiver.span, kind: TExprKind::Read { place } }
                 }
                 false => self.check_expr(receiver, None)?,
@@ -7564,6 +7571,7 @@ impl<'a> Checker<'a> {
                 Ty::Ref { def, .. } => Some(Ty::Adt(def)),
                 Ty::AppRef { app, .. } => Some(Ty::App(app)),
                 Ty::Ptr(id) => self.store.pointee_of(id),
+                Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee),
                 _ => None,
             },
             TProjection::Field(index) => {
@@ -7820,13 +7828,31 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// The place a reference reads through, and its pointee's type. A `&mut [u8; 4]`
+    /// parameter is a pointer to an array, and an index, a range and a length are
+    /// asked of the array: one `Deref` projection is the referent's own place, which
+    /// is what codegen already loads a `RefTo` through.
+    fn read_through_reference(&mut self, base: &ExprTree) -> Result<(TPlace, Ty), ()> {
+        let (mut place, ty) = self.check_place(base)?;
+        match self.representative(ty) {
+            Ty::RefTo { pointee, .. } => match self.store.pointee_of(pointee) {
+                Some(pointee) => {
+                    place.projections.push(TProjection::Deref);
+                    Ok((place, pointee))
+                }
+                None => Ok((place, ty)),
+            },
+            _ => Ok((place, ty)),
+        }
+    }
+
     /// The place an index reads and the element type it produces.
     fn check_index_base(&mut self, base: &ExprTree, span: Span) -> Result<(TPlace, ElemTy), ()> {
         if !self.is_place(base) {
             refusal(self.diags, span, "an index into a temporary value");
             return Err(());
         }
-        let (place, ty) = self.check_place(base)?;
+        let (place, ty) = self.read_through_reference(base)?;
         match self.representative(ty) {
             Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Vec { elem } => Ok((place, elem)),
             other => {
@@ -7850,7 +7876,7 @@ impl<'a> Checker<'a> {
             refusal(self.diags, span, "a slice of a temporary value");
             return Err(());
         }
-        let (place, ty) = self.check_place(base)?;
+        let (place, ty) = self.read_through_reference(base)?;
         let elem = match self.representative(ty) {
             Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Vec { elem } => elem,
             other => {
