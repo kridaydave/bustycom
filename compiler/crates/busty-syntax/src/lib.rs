@@ -3609,19 +3609,44 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                             };
                         }
                     };
-                    if leading.iter().any(|segment| !matches!(segment.arguments, syn::PathArguments::None)) {
-                        // `MaybeUninit::<[u8; 4]>::uninit()`: the type arguments
-                        // belong to a *type* in the middle of the path, and this
-                        // build settles type arguments for the function at its
-                        // end. Refused by name with the spelling that works,
-                        // rather than read as the function's own.
+                    // `MaybeUninit::<[u8; 4]>::uninit()`: the type arguments belong
+                    // to the *type* the call is written on, and this build settles a
+                    // call's type arguments at its end. They are the same arguments —
+                    // `MaybeUninit::<u8>::uninit()` is `<MaybeUninit<u8>>::uninit` —
+                    // so one list is read as the call's own. Two lists are two
+                    // spellings of one call, and are refused by name.
+                    let leading_args: Vec<&syn::AngleBracketedGenericArguments> = leading
+                        .iter()
+                        .filter_map(|segment| match &segment.arguments {
+                            syn::PathArguments::AngleBracketed(arguments) => Some(arguments),
+                            _ => None,
+                        })
+                        .collect();
+                    let last_has_args = !matches!(last.arguments, syn::PathArguments::None);
+                    if leading_args.len() > 1 || (leading_args.len() == 1 && last_has_args) {
                         return ExprTree {
                             span,
                             kind: ExprKind::Unsupported(format!(
-                                "a call whose path writes type arguments on a type (`{}`) rather than on the function: this build reads them on the function, so write the type where the binding is declared",
+                                "a call whose path writes type arguments on a type (`{}`) as well as on the function: this build reads one list, so write one of them",
                                 quote::quote!(#func)
                             )),
                         };
+                    }
+                    if let Some(arguments) = leading_args.first() {
+                        for argument in &arguments.args {
+                            match argument {
+                                syn::GenericArgument::Type(ty) => type_args.push(ty_src(ty)),
+                                other => {
+                                    return ExprTree {
+                                        span,
+                                        kind: ExprKind::Unsupported(format!(
+                                            "a call whose type arguments include `{}`",
+                                            quote::quote!(#other)
+                                        )),
+                                    };
+                                }
+                            }
+                        }
                     }
                     match &last.arguments {
                         syn::PathArguments::None => {}
