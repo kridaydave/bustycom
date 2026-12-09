@@ -165,6 +165,9 @@ impl<'a> CodegenItem<'a> {
             // A function pointer and a function item are one word; a captured
             // address is too.
             Ty::FnPtr(_) | Ty::FnItem(_) | Ty::Ptr(_) | Ty::Box(_) => "ptr".to_owned(),
+            // A reference to a container is one address, the same word every other
+            // reference is.
+            Ty::RefTo { .. } => "ptr".to_owned(),
             // A raw pointer, and a reference to a number, are one word; the
             // option `get` returns is that word beside its tag.
             Ty::RawPtr { .. } | Ty::PrimRef { .. } => "ptr".to_owned(),
@@ -3961,7 +3964,7 @@ fn place_address(
                 }
                 // A captured place is reached through an address the type checker
                 // interned; a `&T` is reached through its own row.
-                if let Ty::Ptr(pointee) = ty {
+                if let Ty::Ptr(pointee) | Ty::RefTo { pointee, .. } = ty {
                     let Some(target) = item.pointees.get(pointee as usize).copied() else {
                         return Err(format!("a dereference of pointee {pointee}, which is not declared"));
                     };

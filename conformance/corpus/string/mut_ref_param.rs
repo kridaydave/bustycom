@@ -1,11 +1,11 @@
-// kind = "refuse"
+// kind = "pass"
 // stdout = "2\n"
 // exit = 0
-// code = "BUSTY002"
 //
-// `&mut String` as a parameter: rustc's type is a reference to the `String`, and
-// this build has no reference to a built-in type that owns a buffer — a `&String`
-// read is its `&str` view, and a write through one is not a shape it has.
+// `&mut String` as a parameter is a reference to the `String` itself, so a method
+// that writes through it reaches the caller's buffer. (A bare `&mut s` with no
+// expected type is still refused by name; see
+// `refusals/ref_string_mut_untyped.rs`.)
 // ---
 fn add_suffix(s: &mut String) {
     s.push_str("!");
