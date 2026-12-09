@@ -1828,7 +1828,7 @@ is no point between them to stop at; the boundaries are {}.",
         // 4. Lower into the flat store. One item, one row; the store's arenas are
         //    the budget, and nothing here is kept per file.
         s.trace.push(Phase::Lower);
-        lower(s, &parsed.items);
+        lower(s, &mut parsed.items);
         accounted_ast(s, &parsed.items);
     }
     s.stamps.stamp(Phase::Lower, &s.store, &s.preludes());
@@ -3435,17 +3435,27 @@ fn refuse_item(item: &ItemTree) -> Option<(Span, String)> {
 /// the measured 201.1 kB per body is a statement about: a body's tree exists for
 /// one item, and is dropped when that item's object does.
 ///
+/// **The tree is moved, not copied.** A body's tree is taken out of the parsed
+/// item list here and put in [`Session::bodies`], where the item pass takes it in
+/// turn; a lowering that cloned it instead left the whole AST resident twice,
+/// once in the parsed list and once in the body table, for every item that had not
+/// been checked yet. Nothing after this point reads a body out of the parsed tree
+/// — registration reads signatures, and the item pass reads the body table — so
+/// an empty tree left behind is the invariant rather than a loss. A body that is
+/// still in the parsed list when the compile ends is what
+/// `scripts/retention_probe.py`'s `ast` row measures.
+///
 /// The order is registration's: a module's own row, then its items. Registration
 /// pairs a signature with the def this walk wrote, so the two must agree.
-fn lower(s: &mut Session, items: &[ItemTree]) {
+fn lower(s: &mut Session, items: &mut [ItemTree]) {
     // A prelude's bodies are lowered like any other item's, because some of them
     // are real programs: `std::sync`'s `Arc::clone` is an atomic add, and
     // `Option::is_none` is a `match`. What keeps a stub out of the output is the
     // work list, not this step: a body no crate reaches is never checked, never
     // emitted, and is exempt from the "lowered and never emitted" check by the same
     // schedule.
-    for item in items {
-        match &item.data {
+    for item in items.iter_mut() {
+        match &mut item.data {
             ItemData::Fn(f) => {
                 let name = s.store.intern_str(&f.name);
                 let def = s.store.add_def(DefRow {
@@ -3466,7 +3476,7 @@ fn lower(s: &mut Session, items: &[ItemTree]) {
                         span: param.span,
                     })
                     .collect();
-                lower_body(s, def, Some(f.body.clone()), params);
+                lower_body(s, def, Some(std::mem::take(&mut f.body)), params);
             }
             ItemData::Trait(tree) => {
                 // A trait declares names and promises bodies it has none of: the
@@ -3495,7 +3505,7 @@ fn lower(s: &mut Session, items: &[ItemTree]) {
                     parent: 0,
                 });
                 s.store.push_hir(HirNode { kind: hir_kind::OTHER_ITEM, span: item.span, def });
-                for method in &tree.methods {
+                for method in &mut tree.methods {
                     let name = s.store.intern_str(&method.name);
                     let method_def = s.store.add_def(DefRow {
                         span_lo: method.name_span.lo,
@@ -3522,7 +3532,7 @@ fn lower(s: &mut Session, items: &[ItemTree]) {
                         mutable: param.mutable,
                         span: param.span,
                     }));
-                    let body = Some(method.body.clone());
+                    let body = Some(std::mem::take(&mut method.body));
                     lower_body(s, method_def, body, params);
                 }
             }
@@ -3563,7 +3573,7 @@ fn lower(s: &mut Session, items: &[ItemTree]) {
                     parent: 0,
                 });
                 s.store.push_hir(HirNode { kind: hir_kind::OTHER_ITEM, span: item.span, def });
-                if let Some(nested) = &tree.items {
+                if let Some(nested) = &mut tree.items {
                     lower(s, nested);
                 }
             }
@@ -5208,6 +5218,27 @@ mod tests {
         assert!(first_error(&s).message.contains("recursive type `Node`"), "{}", first_error(&s).message);
     }
 
+    /// Lowering moves each body's tree into the body table. The invariant is the
+    /// empty tree it leaves behind: a copy left in the parsed list is the whole
+    /// AST resident twice until codegen, which is the retention this pins.
+    #[test]
+    fn lowering_moves_each_body_out_of_the_parsed_tree() {
+        let path = write_crate("fn main() { println!(\"x\"); }\nfn twice(x: u64) -> u64 { x * 2 }\n");
+        let inv = inv_for(&path, "--emit=metadata");
+        let mut s = session_with(&inv);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let file = s.sources.add(path.display().to_string(), text.clone()).unwrap();
+        let mut parsed = s.frontend.parse_file(file, &text, &mut s.diags).expect("the crate parses");
+        assert!(busty_syntax::body_bytes(&parsed.items) > 0, "the parser builds the bodies");
+        lower(&mut s, &mut parsed.items);
+        assert_eq!(busty_syntax::body_bytes(&parsed.items), 0, "every body's tree moved to the body table");
+        assert_eq!(s.bodies.len(), 2, "and the table holds both");
+        assert!(
+            s.bodies.iter().flatten().all(|body| body.ast.capacity_bytes() > 0),
+            "and each one's statements moved with it, not just its parameters"
+        );
+    }
+
     /// The budget rows the document publishes are rows this session can be asked
     /// for, and they are capacity bytes rather than live length.
     #[test]
@@ -5330,15 +5361,33 @@ mod tests {
         let inv = inv_for(&path, "--emit=link");
         let mut s = session_with(&inv);
         let stamp_path = std::env::temp_dir().join(format!("bustc-stamps-{}.json", std::process::id()));
-        s.stamps = PhaseStamps { stamps: Vec::new(), path: Some(stamp_path.clone()), stop: None, prelude_rows: None };
+        s.stamps = PhaseStamps { stamps: Vec::new(), path: Some(stamp_path.clone()), stop: None, prelude_rows: None, heap: Vec::new() };
         assert_eq!(compile(&inv, &mut s), Status::Success);
         let text = std::fs::read_to_string(&stamp_path).expect("the run wrote its stamps");
         let _ = std::fs::remove_file(&stamp_path);
-        let phases: Vec<&str> = text
+        // Two arrays carry a phase name: the stamps, and the heap readings taken
+        // at the same boundaries. The order is asserted on the stamps, and the
+        // heap array is checked against them below.
+        let (stamps_text, heap_text) = text
+            .split_once("\"heap\": [")
+            .expect("the run wrote a heap array beside its stamps");
+        let phases: Vec<&str> = stamps_text
             .lines()
             .filter_map(|line| line.split("\"phase\": \"").nth(1))
             .map(|rest| rest.split('"').next().unwrap())
             .collect();
+        let heap: Vec<&str> = heap_text
+            .lines()
+            .filter_map(|line| line.split("\"phase\": \"").nth(1))
+            .map(|rest| rest.split('"').next().unwrap())
+            .collect();
+        assert_eq!(heap, phases, "one heap reading per boundary, in the same order");
+        assert!(
+            heap_text.lines().filter(|line| line.contains("\"live\": ")).all(|line| {
+                !line.contains("\"live\": 0,") || line.contains("\"peak\": 0")
+            }),
+            "a boundary's live reading is not a placeholder"
+        );
         let documented: Vec<&str> = PHASE_ORDER.iter().map(|p| p.name()).collect();
         assert_eq!(phases, documented, "every phase stamped once, in the documented order");
         for phase in &s.stamps.stamps {
