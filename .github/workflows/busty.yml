@@ -845,6 +845,32 @@ jobs:
         env:
           SCALING_RUNGS: 2k,10k,20k,50k
 
+      - name: Split bustc's slope by input shape
+        # The slope above is a sum over everything a line of source can carry: an
+        # item, a statement, a field on a crate-wide type, a monomorphised
+        # instance. This compiles four crates of the *same size* in the same
+        # language subset, two sizes each, both compilers, and takes the marginal
+        # kB per 1k lines for every shape -- with one attribution run per rung, so
+        # a shape's slope lands on a phase boundary and an arena total rather than
+        # on a whole caution.
+        #
+        # The sizes are 5k and 10k, not the ladder's 50k: a difference between two
+        # peaks cancels the fixed floor, so the slope is as well-measured at this
+        # size as at forty thousand lines and costs a fifth of the wall. bustc is
+        # a debug build at ~35 s for 20k lines, which is what makes 50k expensive.
+        #
+        # Nothing is gated on a slope. The gate is that every shape and size
+        # measured, and a shape that refuses is data on its row (exit 2 only when
+        # rustc could not compile the shape, which would mean a broken fixture).
+        run: |
+          set -o pipefail
+          mkdir -p memory/shapes
+          ./scripts/shape_peak.py --sizes "$SHAPE_SIZES" --reps 2 --warmup 1 \
+            --out memory/shapes --text | tee memory/shapes/stdout.txt
+          cat memory/shapes/summary.md >> "$GITHUB_STEP_SUMMARY"
+        env:
+          SHAPE_SIZES: 5k,10k
+
       - name: Generate the tiers, measure the peaks, gate them
         # Peak RSS and byte counts only. Wall is recorded and never gated: a
         # shared runner cannot claim it. A tenth of every hello and mid peak is
