@@ -510,7 +510,7 @@ impl<'a> Checker<'a> {
     }
 
     /// The signature a value is called with, when it is something callable.
-    fn callable_sig(&self, ty: Ty) -> Option<FnSig> {
+    pub(crate) fn callable_sig(&self, ty: Ty) -> Option<FnSig> {
         match self.representative(ty) {
             Ty::Closure(id) => self.store.closures.get(id as usize).map(|row| row.sig.clone()),
             Ty::FnPtr(id) => self.store.fn_ptrs.get(id as usize).cloned(),

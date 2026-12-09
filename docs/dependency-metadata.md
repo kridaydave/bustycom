@@ -95,12 +95,15 @@ Two things were missing on the compiler side:
 - `env!` and `concat!` are folded to string literals at expansion, which is how
   `cargo:rustc-env=K=V` reaches the crate (`env!("K")`) and how `OUT_DIR` is
   spelled (`concat!(env!("OUT_DIR"), "/gen.rs")`).
-- `std::env::var(name) -> &'static str` reads the process environment through
-  `getenv`, which is how a build script reads `OUT_DIR`, `CARGO_CFG_*` and the
-  rest. This is a surface divergence from rustc: the value is borrowed rather than
-  owned, and a variable that is not set is an empty string rather than
-  `Result::Err`. A script written against this surface is not portable back to
-  rustc. `std::env::var_os(name) -> Option<OsString>` is rustc's own signature —
+- `std::env::var(name) -> Result<String, VarError>` is rustc's own signature:
+  the value is copied out of the process environment, and a name that is not set
+  is `Err(VarError::NotPresent)`. `VarError` is rustc's enum with its `Display`,
+  `Debug`, `PartialEq` and `Clone`. One divergence, and it is unreachable through
+  `var`: this build's `OsString` always holds UTF-8, so `var` never answers
+  `NotUnicode`, and because a payload cannot be read through a `&` here, the four
+  impls render that variant's payload as `..` rather than printing it. A script
+  that constructs `VarError::NotUnicode` by hand sees that; one that calls `var`
+  cannot. `std::env::var_os(name) -> Option<OsString>` is rustc's signature too —
   the one a script reads a path out of — and it needs nothing from rustc that this
   build lacks.
 

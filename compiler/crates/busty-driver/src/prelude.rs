@@ -747,15 +747,92 @@ pub mod std {
     }
 
     pub mod env {
+        use crate::core::fmt;
+        use crate::core::fmt::Debug;
+        use crate::core::fmt::Display;
         use crate::std::ffi::OsString;
+        use crate::std::result::Result;
 
-        /// The value of an environment variable, or the empty string when it is
-        /// not set. rustc's returns `Result<String, VarError>`; this surface has
-        /// neither `String` nor a runtime variant payload, so it borrows the
-        /// process's own bytes. That is what a build script reads `OUT_DIR` and
-        /// `CARGO_CFG_*` through.
-        pub fn var(name: &str) -> &'static str {
-            loop {}
+        /// Why `env::var` has no value: rustc's `std::env::VarError`, both variants
+        /// under rustc's names, with `Display`, `Debug`, `Clone` and `PartialEq`.
+        ///
+        /// **The one divergence, and where it comes from.** A payload cannot be
+        /// bound through a reference in this build ("a payload bound through a
+        /// reference" is refused by name), and every impl of a trait on an enum
+        /// takes `&self` — so `NotUnicode`'s `OsString` is not readable from inside
+        /// `Display`, `Debug`, `Clone` or `PartialEq`. Those four therefore see the
+        /// variant and not its text: `{:?}` renders `NotUnicode(..)`, a clone keeps
+        /// the variant with an empty string, and two `NotUnicode` values compare
+        /// equal. None of it is reachable from `env::var`, which cannot answer
+        /// `NotUnicode` at all because every `OsString` here holds UTF-8 — it takes
+        /// a program that writes `VarError::NotUnicode(..)` by hand to see it.
+        pub enum VarError {
+            /// The variable is not set.
+            NotPresent,
+            /// The value is not valid unicode.
+            NotUnicode(OsString),
+        }
+
+        impl VarError {
+            /// Whether this is the missing-variable variant, which is all of a
+            /// `&VarError` this build can read.
+            fn missing(&self) -> bool {
+                match self {
+                    VarError::NotPresent => true,
+                    VarError::NotUnicode(_) => false,
+                }
+            }
+        }
+
+        impl PartialEq for VarError {
+            pub fn eq(&self, other: &VarError) -> bool {
+                self.missing() == other.missing()
+            }
+        }
+
+        impl Eq for VarError {}
+
+        impl Clone for VarError {
+            pub fn clone(&self) -> VarError {
+                match self.missing() {
+                    true => VarError::NotPresent,
+                    false => VarError::NotUnicode(OsString::new()),
+                }
+            }
+        }
+
+        impl Debug for VarError {
+            pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                match self.missing() {
+                    true => f.write_str("NotPresent"),
+                    false => f.write_str("NotUnicode(..)"),
+                }
+                fmt::Result::Ok(())
+            }
+        }
+
+        impl Display for VarError {
+            pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                match self.missing() {
+                    true => f.write_str("environment variable not found"),
+                    false => f.write_str("environment variable was not valid unicode: .."),
+                }
+                fmt::Result::Ok(())
+            }
+        }
+
+        /// The value of an environment variable, or why there is none — rustc's
+        /// signature and rustc's two answers. That is what a build script reads
+        /// `OUT_DIR`, `CARGO_CFG_*` and `CARGO_ENCODED_RUSTFLAGS` through, and
+        /// "unset" is a case it acts on rather than one it can miss.
+        pub fn var(name: &str) -> Result<String, VarError> {
+            match var_os(name) {
+                Some(text) => match text.to_str() {
+                    Some(view) => Result::Ok(String::from(view)),
+                    None => Result::Err(VarError::NotUnicode(text)),
+                },
+                None => Result::Err(VarError::NotPresent),
+            }
         }
 
         /// The value of an environment variable, or `None` when it is not set —
@@ -850,6 +927,12 @@ pub mod std {
         }
 
         impl Eq for OsString {}
+
+        impl Clone for OsString {
+            pub fn clone(&self) -> OsString {
+                OsString { s: String::from(self.s.as_str()) }
+            }
+        }
 
         impl PartialEq for OsStr {
             pub fn eq(&self, other: &OsStr) -> bool {
@@ -1443,7 +1526,7 @@ pub mod std {
         /// `process::exit`: end this process with `code`, after flushing the bytes
         /// this build's own sinks are holding. Not a panic's exit — the status is
         /// the caller's.
-        pub fn exit(code: i32) {
+        pub fn exit(code: i32) -> ! {
             __busty_process_exit(code)
         }
 
@@ -1559,7 +1642,6 @@ pub fn classify(store: &mut busty_store::Store, res: &busty_resolve::Resolution,
     let fs_write = item(fs, "write", false);
     let fs_read_dir = item(fs, "read_dir", false);
     let str_from_utf8 = item(str_mod, "from_utf8", false);
-    let env_var = item(env_mod, "var", false);
     let env_var_os = item(env_mod, "var_os", false);
     let Some(process_mod) = module(std_mod, "process") else {
         diags.not_built(span, "the prelude module `std::process` did not register");
@@ -1651,7 +1733,6 @@ pub fn classify(store: &mut busty_store::Store, res: &busty_resolve::Resolution,
         (fs_write, Intrinsic::FsWrite.code()),
         (fs_read_dir, Intrinsic::FsReadDir.code()),
         (str_from_utf8, Intrinsic::StrFromUtf8.code()),
-        (env_var, Intrinsic::EnvVar.code()),
         (env_var_os, Intrinsic::EnvVarOs.code()),
         (str_eq, Intrinsic::StrEq.code()),
         (process_exit, Intrinsic::ProcessExit.code()),
