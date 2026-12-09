@@ -4558,6 +4558,7 @@ impl<'a> Checker<'a> {
         left: &ExprTree,
         right: &ExprTree,
         span: Span,
+        expected: Option<Ty>,
     ) -> Result<(Ty, TExprKind), ()> {
         // A comparison of two places of one type this crate declares is that
         // type's own `PartialEq`/`PartialOrd` impl, and a `&str` place compares
@@ -4579,6 +4580,11 @@ impl<'a> Checker<'a> {
         // Some("rustc 1")` has nothing else to take the `Some`'s type from.
         let right = match left_ty {
             Ty::Option { .. } => self.check_expr(right, Some(left_ty))?,
+            // A settled integer on the left names what the right one is: `n < 1 <<
+            // 83` on a `u128` is a `u128` shift, and the literal on either side
+            // takes the other's width rather than the fallback. A shift's count is
+            // the exception — it is any integer type — so it is left to itself.
+            Ty::Int(_) if !matches!(op, BinOp::Shl | BinOp::Shr) => self.check_expr(right, Some(left_ty))?,
             _ => self.check_expr(right, None)?,
         };
         let right_ty = self.representative(right.ty);
@@ -4685,7 +4691,13 @@ impl<'a> Checker<'a> {
                     );
                     return Err(());
                 }
-                let fallback = Ty::Int(IntTy::I32);
+                // An open literal on the left settles on what the position asks
+                // for — `n < 1 << 83` on a `u128` shifts a `u128` — and on the
+                // fallback only when nothing asked.
+                let fallback = match expected.map(|ty| self.representative(ty)) {
+                    Some(Ty::Int(int)) => Ty::Int(int),
+                    _ => Ty::Int(IntTy::I32),
+                };
                 let settled = match left_ty {
                     Ty::IntVar(_) => {
                         self.unify(left.ty, fallback);
@@ -12959,7 +12971,7 @@ impl<'a> Checker<'a> {
                 (ty, TExprKind::Unary(*op, Box::new(inner)))
             }
             ExprKind::Binary(op, left, right) => {
-                self.check_binary(*op, left, right, span)?
+                self.check_binary(*op, left, right, span, expected)?
             }
             ExprKind::Assign { place, value } => {
                 // A binding declared with no type gets it from its first
