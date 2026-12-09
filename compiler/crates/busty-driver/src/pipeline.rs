@@ -3725,14 +3725,18 @@ fn stop_at(s: &mut Session, inv: &Invocation, phase: Phase, input: Option<&Path>
         Some(next) => format!("`{}` and every phase after it did not run", next.name()),
         None => "no phase after it was left to run".to_owned(),
     };
-    s.diags.error(
-        Code::NOT_BUILT,
+    // A note in the only form this diagnostic surface has: a codeless warning. It is
+    // not a second finding about the program — the build already failed above — and
+    // it carries no code, because a refusal row asserts exactly the one code it met
+    // and two codes on one crate is exactly what this line must not become.
+    s.diags.push(busty_diag::Diagnostic::warning(
+        None,
         Span::DUMMY,
         format!(
             "the build stopped at `{}`: {did_not}, so the errors above are not the crate's whole list",
             phase.name()
         ),
-    );
+    ));
     finish(s, inv, input)
 }
 
@@ -4308,8 +4312,9 @@ mod tests {
             .diags
             .items()
             .iter()
-            .find(|d| d.code == Some(Code::NOT_BUILT))
+            .find(|d| d.level == busty_diag::Level::Warning && d.message.starts_with("the build stopped at"))
             .unwrap_or_else(|| panic!("no stop line for a phase that refused: {:?}", s.diags.items()));
+        assert_eq!(stop.code, None, "the stop line carries no code: a refusal case carries exactly the code it met");
         assert!(stop.message.contains("stopped at `resolve`"), "{}", stop.message);
         assert!(stop.message.contains("not the crate's whole list"), "{}", stop.message);
 
@@ -4321,7 +4326,7 @@ mod tests {
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Failure, "{source}");
         assert!(
-            s.diags.items().iter().all(|d| d.code != Some(Code::NOT_BUILT)),
+            s.diags.items().iter().all(|d| !d.message.starts_with("the build stopped at")),
             "a checked body adds no stop line: {:?}",
             s.diags.items()
         );
