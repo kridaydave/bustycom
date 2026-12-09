@@ -22,8 +22,9 @@ Three facts follow, and they decide the design:
    `QualifiedPath` inlines a 64-byte `TySrc`, and `For` inlines two 40-byte
    `Option<(String, Span, bool)>`. The `i128` literal is the *smallest* of those
    costs: 16-byte alignment makes a 152 B `ExprTree` round to 160, so it contributes
-   8 B of padding and nothing else until it is boxed (BUST-131's `size_of` ladder,
-   `reports/BUST-131.md`).
+   8 B of padding and nothing else until it is boxed. BUST-131 measured that ladder with
+   `size_of` on the real type text; its report is `reports/BUST-131.md` in the Busting
+   Bro crew drive, not in this repository.
 2. **A statement is three expression nodes.** `StmtForm::Let` inlines an
    `Option<ExprTree>` and an `Option<TySrc>` (`Option<TySrc>` is 64 B), so one
    statement is 496 B before its payload.
