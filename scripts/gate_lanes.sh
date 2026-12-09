@@ -14,7 +14,8 @@ harness() {
     ./scripts/check_compiler_budget.py --mutate --json &&
     python3 scripts/test_check_compiler_budget.py -v &&
     ./scripts/check_1m_baseline.py --mutate --json &&
-    python3 scripts/test_check_1m_baseline.py -v
+    python3 scripts/test_check_1m_baseline.py -v &&
+    python3 scripts/test_floor_math.py -v
 }
 
 compiler() {

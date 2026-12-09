@@ -1,0 +1,1100 @@
+{
+ "arms": {
+  "bustc-debug": "compiler/target/debug/bustc",
+  "bustc-release": "compiler/target/release/bustc",
+  "rustc": "rustc 1.100.1 (rustup stable)"
+ },
+ "cases": {
+  "empty": {
+   "bustc-debug": {
+    "cpu_median_ms": 301.1,
+    "cpu_ms": [
+     317.182,
+     301.115,
+     283.997
+    ],
+    "exits": [
+     0,
+     0,
+     0
+    ],
+    "lines": 0,
+    "load": [
+     "01:57:30 up 1 day,  9:11,  1 user,  load average: 13.76, 15.25, 13.18",
+     "01:57:31 up 1 day,  9:11,  1 user,  load average: 13.76, 15.25, 13.18",
+     "02:00:13 up 1 day,  9:13,  1 user,  load average: 7.94, 12.86, 12.65"
+    ],
+    "median_kb": 14928,
+    "median_mb": 14.58,
+    "peak_kb": [
+     14928,
+     15068,
+     14904
+    ],
+    "process_peak_kb": [
+     14644,
+     15112,
+     14980
+    ],
+    "spread_kb": 164,
+    "tree_peak_kb": [
+     14928,
+     15068,
+     14904
+    ],
+    "tree_pss_kb": [
+     12973,
+     13108,
+     12950
+    ],
+    "wall_ms": [
+     422.7928,
+     475.7163,
+     314.9747
+    ]
+   },
+   "bustc-release": {
+    "cpu_median_ms": 56.0,
+    "cpu_ms": [
+     57.262,
+     55.987,
+     56.018
+    ],
+    "exits": [
+     0,
+     0,
+     0
+    ],
+    "lines": 0,
+    "load": [
+     "01:57:30 up 1 day,  9:11,  1 user,  load average: 13.76, 15.25, 13.18",
+     "01:57:31 up 1 day,  9:11,  1 user,  load average: 13.76, 15.25, 13.18",
+     "02:00:13 up 1 day,  9:13,  1 user,  load average: 7.94, 12.86, 12.65"
+    ],
+    "median_kb": 14452,
+    "median_mb": 14.11,
+    "peak_kb": [
+     14412,
+     14616,
+     14452
+    ],
+    "process_peak_kb": [
+     14496,
+     14508,
+     14576
+    ],
+    "spread_kb": 204,
+    "tree_peak_kb": [
+     14412,
+     14616,
+     14452
+    ],
+    "tree_pss_kb": [
+     9868,
+     9917,
+     9906
+    ],
+    "wall_ms": [
+     82.6585,
+     79.5712,
+     62.7794
+    ]
+   },
+   "rustc": {
+    "cpu_median_ms": 31.1,
+    "cpu_ms": [
+     30.698,
+     32.15,
+     31.051
+    ],
+    "exits": [
+     0,
+     0,
+     0
+    ],
+    "lines": 0,
+    "load": [
+     "01:57:30 up 1 day,  9:11,  1 user,  load average: 13.76, 15.25, 13.18",
+     "01:57:30 up 1 day,  9:11,  1 user,  load average: 13.76, 15.25, 13.18",
+     "02:00:13 up 1 day,  9:13,  1 user,  load average: 7.94, 12.86, 12.65"
+    ],
+    "median_kb": 30896,
+    "median_mb": 30.17,
+    "peak_kb": [
+     30656,
+     30896,
+     53572
+    ],
+    "process_peak_kb": [
+     54260,
+     54616,
+     54264
+    ],
+    "spread_kb": 22916,
+    "tree_peak_kb": [
+     30656,
+     30896,
+     53572
+    ],
+    "tree_pss_kb": [
+     31782,
+     32093,
+     51056
+    ],
+    "wall_ms": [
+     39.8454,
+     54.8421,
+     42.5999
+    ]
+   }
+  },
+  "one": {
+   "bustc-debug": {
+    "cpu_median_ms": 339.8,
+    "cpu_ms": [
+     345.152,
+     339.833,
+     282.169
+    ],
+    "exits": [
+     0,
+     0,
+     0
+    ],
+    "lines": 1,
+    "load": [
+     "01:57:30 up 1 day,  9:11,  1 user,  load average: 13.76, 15.25, 13.18",
+     "01:57:31 up 1 day,  9:11,  1 user,  load average: 13.76, 15.25, 13.18",
+     "02:00:13 up 1 day,  9:13,  1 user,  load average: 7.94, 12.86, 12.65"
+    ],
+    "median_kb": 16044,
+    "median_mb": 15.67,
+    "peak_kb": [
+     16008,
+     16044,
+     16136
+    ],
+    "process_peak_kb": [
+     57932,
+     57820,
+     57892
+    ],
+    "spread_kb": 128,
+    "tree_peak_kb": [
+     16008,
+     16044,
+     16136
+    ],
+    "tree_pss_kb": [
+     14048,
+     14084,
+     14182
+    ],
+    "wall_ms": [
+     411.8545,
+     386.6121,
+     302.1442
+    ]
+   },
+   "bustc-release": {
+    "cpu_median_ms": 107.3,
+    "cpu_ms": [
+     108.217,
+     107.341,
+     107.049
+    ],
+    "exits": [
+     0,
+     0,
+     0
+    ],
+    "lines": 1,
+    "load": [
+     "01:57:29 up 1 day,  9:11,  1 user,  load average: 13.91, 15.30, 13.18",
+     "01:57:32 up 1 day,  9:11,  1 user,  load average: 13.76, 15.25, 13.18",
+     "02:00:12 up 1 day,  9:13,  1 user,  load average: 7.94, 12.86, 12.65"
+    ],
+    "median_kb": 14448,
+    "median_mb": 14.11,
+    "peak_kb": [
+     14600,
+     13784,
+     14448
+    ],
+    "process_peak_kb": [
+     58024,
+     57936,
+     58032
+    ],
+    "spread_kb": 816,
+    "tree_peak_kb": [
+     14600,
+     13784,
+     14448
+    ],
+    "tree_pss_kb": [
+     10853,
+     10708,
+     10781
+    ],
+    "wall_ms": [
+     174.318,
+     134.4198,
+     116.6457
+    ]
+   },
+   "rustc": {
+    "cpu_median_ms": 34.3,
+    "cpu_ms": [
+     34.293,
+     35.339,
+     33.583
+    ],
+    "exits": [
+     0,
+     0,
+     0
+    ],
+    "lines": 1,
+    "load": [
+     "01:57:30 up 1 day,  9:11,  1 user,  load average: 13.76, 15.25, 13.18",
+     "01:57:31 up 1 day,  9:11,  1 user,  load average: 13.76, 15.25, 13.18",
+     "02:00:13 up 1 day,  9:13,  1 user,  load average: 7.94, 12.86, 12.65"
+    ],
+    "median_kb": 61268,
+    "median_mb": 59.83,
+    "peak_kb": [
+     61984,
+     61124,
+     61268
+    ],
+    "process_peak_kb": [
+     64376,
+     64316,
+     64508
+    ],
+    "spread_kb": 860,
+    "tree_peak_kb": [
+     61984,
+     61124,
+     61268
+    ],
+    "tree_pss_kb": [
+     60158,
+     58594,
+     58740
+    ],
+    "wall_ms": [
+     52.8311,
+     64.0723,
+     44.1411
+    ]
+   }
+  },
+  "statements:10k": {
+   "bustc-debug": {
+    "cpu_median_ms": 9940.2,
+    "cpu_ms": [
+     10071.345,
+     9940.233,
+     9336.143
+    ],
+    "exits": [
+     0,
+     0,
+     0
+    ],
+    "lines": 10405,
+    "load": [
+     "01:57:12 up 1 day,  9:10,  1 user,  load average: 14.60, 15.49, 13.21",
+     "01:58:03 up 1 day,  9:11,  1 user,  load average: 13.20, 14.97, 13.15",
+     "02:00:00 up 1 day,  9:13,  1 user,  load average: 8.57, 13.15, 12.74"
+    ],
+    "median_kb": 53452,
+    "median_mb": 52.2,
+    "peak_kb": [
+     53468,
+     53400,
+     53452
+    ],
+    "process_peak_kb": [
+     58648,
+     58644,
+     58624
+    ],
+    "spread_kb": 68,
+    "tree_peak_kb": [
+     53468,
+     53400,
+     53452
+    ],
+    "tree_pss_kb": [
+     51488,
+     51440,
+     51494
+    ],
+    "wall_ms": [
+     13069.0475,
+     12956.4633,
+     10027.2621
+    ]
+   },
+   "bustc-release": {
+    "cpu_median_ms": 7485.8,
+    "cpu_ms": [
+     7485.808,
+     7491.452,
+     7239.204
+    ],
+    "exits": [
+     0,
+     0,
+     0
+    ],
+    "lines": 10405,
+    "load": [
+     "01:56:59 up 1 day,  9:10,  1 user,  load average: 14.89, 15.59, 13.20",
+     "01:58:15 up 1 day,  9:11,  1 user,  load average: 13.90, 15.05, 13.20",
+     "01:59:50 up 1 day,  9:13,  1 user,  load average: 8.84, 13.36, 12.80"
+    ],
+    "median_kb": 47096,
+    "median_mb": 45.99,
+    "peak_kb": [
+     47096,
+     47060,
+     47108
+    ],
+    "process_peak_kb": [
+     58696,
+     58696,
+     58688
+    ],
+    "spread_kb": 48,
+    "tree_peak_kb": [
+     47096,
+     47060,
+     47108
+    ],
+    "tree_pss_kb": [
+     45136,
+     45100,
+     45150
+    ],
+    "wall_ms": [
+     10656.7653,
+     12041.1733,
+     7823.2939
+    ]
+   },
+   "rustc": {
+    "cpu_median_ms": 434.1,
+    "cpu_ms": [
+     436.971,
+     434.133,
+     375.463
+    ],
+    "exits": [
+     0,
+     0,
+     0
+    ],
+    "lines": 10405,
+    "load": [
+     "01:57:12 up 1 day,  9:10,  1 user,  load average: 14.60, 15.49, 13.21",
+     "01:57:50 up 1 day,  9:11,  1 user,  load average: 13.69, 15.12, 13.18",
+     "02:00:00 up 1 day,  9:13,  1 user,  load average: 8.57, 13.15, 12.74"
+    ],
+    "median_kb": 112152,
+    "median_mb": 109.52,
+    "peak_kb": [
+     112152,
+     114732,
+     108100
+    ],
+    "process_peak_kb": [
+     113648,
+     115232,
+     115556
+    ],
+    "spread_kb": 6632,
+    "tree_peak_kb": [
+     112152,
+     114732,
+     108100
+    ],
+    "tree_pss_kb": [
+     109685,
+     110562,
+     106484
+    ],
+    "wall_ms": [
+     650.6356,
+     622.9729,
+     403.8395
+    ]
+   }
+  },
+  "statements:20k": {
+   "bustc-debug": {
+    "cpu_median_ms": 18972.2,
+    "cpu_ms": [
+     18972.181,
+     19821.951,
+     18748.174
+    ],
+    "exits": [
+     0,
+     0,
+     0
+    ],
+    "lines": 20803,
+    "load": [
+     "01:56:47 up 1 day,  9:10,  1 user,  load average: 15.51, 15.73, 13.22",
+     "01:58:41 up 1 day,  9:12,  1 user,  load average: 14.41, 15.08, 13.26",
+     "01:59:41 up 1 day,  9:13,  1 user,  load average: 9.43, 13.62, 12.88"
+    ],
+    "median_kb": 92108,
+    "median_mb": 89.95,
+    "peak_kb": [
+     92108,
+     92096,
+     92156
+    ],
+    "process_peak_kb": [
+     92120,
+     91740,
+     92076
+    ],
+    "spread_kb": 60,
+    "tree_peak_kb": [
+     92108,
+     92096,
+     92156
+    ],
+    "tree_pss_kb": [
+     90148,
+     90137,
+     90198
+    ],
+    "wall_ms": [
+     26960.9325,
+     25152.6178,
+     20914.8122
+    ]
+   },
+   "bustc-release": {
+    "cpu_median_ms": 15031.1,
+    "cpu_ms": [
+     14892.048,
+     15031.074,
+     15202.577
+    ],
+    "exits": [
+     0,
+     0,
+     0
+    ],
+    "lines": 20803,
+    "load": [
+     "01:56:20 up 1 day,  9:09,  1 user,  load average: 16.41, 15.90, 13.20",
+     "01:59:01 up 1 day,  9:12,  1 user,  load average: 13.15, 14.76, 13.20",
+     "01:59:20 up 1 day,  9:12,  1 user,  load average: 11.48, 14.27, 13.07"
+    ],
+    "median_kb": 82628,
+    "median_mb": 80.69,
+    "peak_kb": [
+     82644,
+     82628,
+     82628
+    ],
+    "process_peak_kb": [
+     82576,
+     82548,
+     82404
+    ],
+    "spread_kb": 16,
+    "tree_peak_kb": [
+     82644,
+     82628,
+     82628
+    ],
+    "tree_pss_kb": [
+     80684,
+     80670,
+     80670
+    ],
+    "wall_ms": [
+     21578.2013,
+     20232.2091,
+     19205.5741
+    ]
+   },
+   "rustc": {
+    "cpu_median_ms": 798.1,
+    "cpu_ms": [
+     798.062,
+     800.225,
+     773.998
+    ],
+    "exits": [
+     0,
+     0,
+     0
+    ],
+    "lines": 20803,
+    "load": [
+     "01:56:48 up 1 day,  9:10,  1 user,  load average: 15.51, 15.73, 13.22",
+     "01:58:16 up 1 day,  9:11,  1 user,  load average: 13.90, 15.05, 13.20",
+     "01:59:42 up 1 day,  9:13,  1 user,  load average: 9.43, 13.62, 12.88"
+    ],
+    "median_kb": 151492,
+    "median_mb": 147.94,
+    "peak_kb": [
+     151492,
+     152032,
+     146592
+    ],
+    "process_peak_kb": [
+     151752,
+     152680,
+     151104
+    ],
+    "spread_kb": 5440,
+    "tree_peak_kb": [
+     151492,
+     152032,
+     146592
+    ],
+    "tree_pss_kb": [
+     149025,
+     150162,
+     144096
+    ],
+    "wall_ms": [
+     1223.9985,
+     1007.4907,
+     845.0156
+    ]
+   }
+  },
+  "statements:2k": {
+   "bustc-debug": {
+    "cpu_median_ms": 2207.0,
+    "cpu_ms": [
+     2206.988,
+     2241.555,
+     2177.274
+    ],
+    "exits": [
+     0,
+     0,
+     0
+    ],
+    "lines": 2075,
+    "load": [
+     "01:57:28 up 1 day,  9:11,  1 user,  load average: 13.91, 15.30, 13.18",
+     "01:57:35 up 1 day,  9:11,  1 user,  load average: 13.62, 15.19, 13.17",
+     "02:00:12 up 1 day,  9:13,  1 user,  load average: 7.94, 12.86, 12.65"
+    ],
+    "median_kb": 22548,
+    "median_mb": 22.02,
+    "peak_kb": [
+     22548,
+     22548,
+     22476
+    ],
+    "process_peak_kb": [
+     58588,
+     58588,
+     58588
+    ],
+    "spread_kb": 72,
+    "tree_peak_kb": [
+     22548,
+     22548,
+     22476
+    ],
+    "tree_pss_kb": [
+     20589,
+     20577,
+     20522
+    ],
+    "wall_ms": [
+     2625.5052,
+     2691.4865,
+     2346.2681
+    ]
+   },
+   "bustc-release": {
+    "cpu_median_ms": 1570.4,
+    "cpu_ms": [
+     1577.139,
+     1570.398,
+     1510.333
+    ],
+    "exits": [
+     0,
+     0,
+     0
+    ],
+    "lines": 2075,
+    "load": [
+     "01:57:26 up 1 day,  9:11,  1 user,  load average: 13.91, 15.30, 13.18",
+     "01:57:37 up 1 day,  9:11,  1 user,  load average: 13.62, 15.19, 13.17",
+     "02:00:09 up 1 day,  9:13,  1 user,  load average: 8.28, 13.01, 12.70"
+    ],
+    "median_kb": 18696,
+    "median_mb": 18.26,
+    "peak_kb": [
+     18696,
+     18696,
+     18644
+    ],
+    "process_peak_kb": [
+     58604,
+     58588,
+     58592
+    ],
+    "spread_kb": 52,
+    "tree_peak_kb": [
+     18696,
+     18696,
+     18644
+    ],
+    "tree_pss_kb": [
+     16737,
+     16720,
+     16686
+    ],
+    "wall_ms": [
+     2020.0925,
+     1995.1996,
+     1617.4227
+    ]
+   },
+   "rustc": {
+    "cpu_median_ms": 119.1,
+    "cpu_ms": [
+     119.056,
+     123.702,
+     118.288
+    ],
+    "exits": [
+     0,
+     0,
+     0
+    ],
+    "lines": 2075,
+    "load": [
+     "01:57:29 up 1 day,  9:11,  1 user,  load average: 13.91, 15.30, 13.18",
+     "01:57:32 up 1 day,  9:11,  1 user,  load average: 13.76, 15.25, 13.18",
+     "02:00:12 up 1 day,  9:13,  1 user,  load average: 7.94, 12.86, 12.65"
+    ],
+    "median_kb": 85580,
+    "median_mb": 83.57,
+    "peak_kb": [
+     85580,
+     79924,
+     85920
+    ],
+    "process_peak_kb": [
+     88280,
+     87212,
+     87164
+    ],
+    "spread_kb": 5996,
+    "tree_peak_kb": [
+     85580,
+     79924,
+     85920
+    ],
+    "tree_pss_kb": [
+     83781,
+     77586,
+     83584
+    ],
+    "wall_ms": [
+     199.8353,
+     245.8964,
+     139.5095
+    ]
+   }
+  },
+  "statements:5k": {
+   "bustc-debug": {
+    "cpu_median_ms": 4854.9,
+    "cpu_ms": [
+     4854.917,
+     5161.95,
+     2920.221
+    ],
+    "exits": [
+     0,
+     0,
+     1
+    ],
+    "lines": 5192,
+    "load": [
+     "01:57:23 up 1 day,  9:10,  1 user,  load average: 14.34, 15.41, 13.20",
+     "01:57:44 up 1 day,  9:11,  1 user,  load average: 13.25, 15.09, 13.15",
+     "02:00:07 up 1 day,  9:13,  1 user,  load average: 8.28, 13.01, 12.70"
+    ],
+    "median_kb": 34012,
+    "median_mb": 33.21,
+    "peak_kb": [
+     34064,
+     34012,
+     33004
+    ],
+    "process_peak_kb": [
+     58636,
+     58616,
+     58616
+    ],
+    "spread_kb": 1060,
+    "tree_peak_kb": [
+     34064,
+     34012,
+     33004
+    ],
+    "tree_pss_kb": [
+     32104,
+     32053,
+     31046
+    ],
+    "wall_ms": [
+     6340.4313,
+     6411.7202,
+     3203.7366
+    ]
+   },
+   "bustc-release": {
+    "cpu_median_ms": 3661.5,
+    "cpu_ms": [
+     3656.384,
+     3820.53,
+     3661.541
+    ],
+    "exits": [
+     0,
+     0,
+     0
+    ],
+    "lines": 5192,
+    "load": [
+     "01:57:17 up 1 day,  9:10,  1 user,  load average: 14.63, 15.49, 13.22",
+     "01:57:49 up 1 day,  9:11,  1 user,  load average: 13.23, 15.06, 13.15",
+     "02:00:04 up 1 day,  9:13,  1 user,  load average: 8.57, 13.15, 12.74"
+    ],
+    "median_kb": 29296,
+    "median_mb": 28.61,
+    "peak_kb": [
+     29296,
+     29296,
+     29296
+    ],
+    "process_peak_kb": [
+     58616,
+     58620,
+     58588
+    ],
+    "spread_kb": 0,
+    "tree_peak_kb": [
+     29296,
+     29296,
+     29296
+    ],
+    "tree_pss_kb": [
+     27336,
+     27336,
+     27338
+    ],
+    "wall_ms": [
+     4664.8769,
+     5176.4423,
+     3810.7413
+    ]
+   },
+   "rustc": {
+    "cpu_median_ms": 241.1,
+    "cpu_ms": [
+     241.088,
+     241.354,
+     220.572
+    ],
+    "exits": [
+     0,
+     0,
+     0
+    ],
+    "lines": 5192,
+    "load": [
+     "01:57:24 up 1 day,  9:10,  1 user,  load average: 14.34, 15.41, 13.20",
+     "01:57:37 up 1 day,  9:11,  1 user,  load average: 13.62, 15.19, 13.17",
+     "02:00:08 up 1 day,  9:13,  1 user,  load average: 8.28, 13.01, 12.70"
+    ],
+    "median_kb": 95736,
+    "median_mb": 93.49,
+    "peak_kb": [
+     96112,
+     90768,
+     95736
+    ],
+    "process_peak_kb": [
+     96456,
+     98528,
+     98680
+    ],
+    "spread_kb": 5344,
+    "tree_peak_kb": [
+     96112,
+     90768,
+     95736
+    ],
+    "tree_pss_kb": [
+     87485,
+     89214,
+     93260
+    ],
+    "wall_ms": [
+     421.7522,
+     354.0281,
+     248.9692
+    ]
+   }
+  },
+  "whitespace": {
+   "bustc-debug": {
+    "cpu_median_ms": 301.7,
+    "cpu_ms": [
+     306.878,
+     301.724,
+     301.134
+    ],
+    "exits": [
+     0,
+     0,
+     0
+    ],
+    "lines": 4000,
+    "load": [
+     "01:57:29 up 1 day,  9:11,  1 user,  load average: 13.91, 15.30, 13.18",
+     "01:57:32 up 1 day,  9:11,  1 user,  load average: 13.76, 15.25, 13.18",
+     "02:00:12 up 1 day,  9:13,  1 user,  load average: 7.94, 12.86, 12.65"
+    ],
+    "median_kb": 15124,
+    "median_mb": 14.77,
+    "peak_kb": [
+     15124,
+     15012,
+     15136
+    ],
+    "process_peak_kb": [
+     15072,
+     15084,
+     15040
+    ],
+    "spread_kb": 124,
+    "tree_peak_kb": [
+     15124,
+     15012,
+     15136
+    ],
+    "tree_pss_kb": [
+     13165,
+     13052,
+     13178
+    ],
+    "wall_ms": [
+     382.4952,
+     340.8049,
+     320.8777
+    ]
+   },
+   "bustc-release": {
+    "cpu_median_ms": 57.3,
+    "cpu_ms": [
+     57.264,
+     59.865,
+     55.094
+    ],
+    "exits": [
+     0,
+     0,
+     0
+    ],
+    "lines": 4000,
+    "load": [
+     "01:57:29 up 1 day,  9:11,  1 user,  load average: 13.91, 15.30, 13.18",
+     "01:57:32 up 1 day,  9:11,  1 user,  load average: 13.76, 15.25, 13.18",
+     "02:00:12 up 1 day,  9:13,  1 user,  load average: 7.94, 12.86, 12.65"
+    ],
+    "median_kb": 14428,
+    "median_mb": 14.09,
+    "peak_kb": [
+     14528,
+     14428,
+     13552
+    ],
+    "process_peak_kb": [
+     14484,
+     14552,
+     14572
+    ],
+    "spread_kb": 976,
+    "tree_peak_kb": [
+     14528,
+     14428,
+     13552
+    ],
+    "tree_pss_kb": [
+     10020,
+     9932,
+     9906
+    ],
+    "wall_ms": [
+     93.4922,
+     85.2724,
+     63.2143
+    ]
+   },
+   "rustc": {
+    "cpu_median_ms": 32.5,
+    "cpu_ms": [
+     32.581,
+     32.533,
+     31.655
+    ],
+    "exits": [
+     0,
+     0,
+     0
+    ],
+    "lines": 4000,
+    "load": [
+     "01:57:29 up 1 day,  9:11,  1 user,  load average: 13.91, 15.30, 13.18",
+     "01:57:32 up 1 day,  9:11,  1 user,  load average: 13.76, 15.25, 13.18",
+     "02:00:12 up 1 day,  9:13,  1 user,  load average: 7.94, 12.86, 12.65"
+    ],
+    "median_kb": 53160,
+    "median_mb": 51.91,
+    "peak_kb": [
+     44436,
+     53160,
+     53852
+    ],
+    "process_peak_kb": [
+     54392,
+     56788,
+     54604
+    ],
+    "spread_kb": 9416,
+    "tree_peak_kb": [
+     44436,
+     53160,
+     53852
+    ],
+    "tree_pss_kb": [
+     44114,
+     50626,
+     52160
+    ],
+    "wall_ms": [
+     54.067,
+     52.3542,
+     45.1543
+    ]
+   }
+  }
+ },
+ "fits": {
+  "bustc-debug": {
+   "floor_kb": 14827.611714351908,
+   "held_out_pct": 0.09,
+   "points": [
+    {
+     "lines": 2075,
+     "peak_kb": 22548
+    },
+    {
+     "lines": 10405,
+     "peak_kb": 53452
+    },
+    {
+     "lines": 20803,
+     "peak_kb": 92108
+    }
+   ],
+   "r2": 1.0,
+   "slope_kb_per_1k_lines": 3714.4,
+   "slope_kb_per_line": 3.714363634796871
+  },
+  "bustc-release": {
+   "floor_kb": 11586.174831071927,
+   "held_out_pct": 0.1,
+   "points": [
+    {
+     "lines": 2075,
+     "peak_kb": 18696
+    },
+    {
+     "lines": 5192,
+     "peak_kb": 29296
+    },
+    {
+     "lines": 10405,
+     "peak_kb": 47096
+    },
+    {
+     "lines": 20803,
+     "peak_kb": 82628
+    }
+   ],
+   "r2": 0.999999,
+   "slope_kb_per_1k_lines": 3414.5,
+   "slope_kb_per_line": 3.414458757003568
+  },
+  "rustc": {
+   "floor_kb": 77318.66106695283,
+   "held_out_pct": 4.07,
+   "points": [
+    {
+     "lines": 2075,
+     "peak_kb": 85580
+    },
+    {
+     "lines": 5192,
+     "peak_kb": 95736
+    },
+    {
+     "lines": 10405,
+     "peak_kb": 112152
+    },
+    {
+     "lines": 20803,
+     "peak_kb": 151492
+    }
+   ],
+   "r2": 0.998008,
+   "slope_kb_per_1k_lines": 3526.6,
+   "slope_kb_per_line": 3.5265849443063972
+  }
+ },
+ "head": "76d1e7b47",
+ "host": "poopmachine",
+ "kernel": "7.2.15-4-omarchy",
+ "load_first": "01:54:26 up 1 day,  9:08,  1 user,  load average: 21.70, 15.50, 12.70",
+ "load_last": "02:00:13 up 1 day,  9:13,  1 user,  load average: 7.94, 12.86, 12.65",
+ "nproc": 4,
+ "outcome": "measured",
+ "reps": 3,
+ "rungs": [
+  2075,
+  5192,
+  10405,
+  20803
+ ],
+ "started": "2026-12-09T20:24:26Z",
+ "tool": "floor_sweep.py",
+ "warmup": 1
+}
