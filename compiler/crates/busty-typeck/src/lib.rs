@@ -6076,6 +6076,7 @@ impl<'a> Checker<'a> {
         let inst = self.instance_of(&method, self_ty, span);
         let sig = self.shape_of_sig(&method.sig, &inst);
         let checked = self.check_args(&sig, args, span, &[])?;
+        self.check_own_bounds(&method, &inst, span)?;
         if let Some(id) = self.res.builtins.methods.get(&method.def).copied() {
             return Ok(TExpr { ty: sig.ret, span, kind: TExprKind::Intrinsic { id, receiver: None, args: checked } });
         }
@@ -6275,16 +6276,90 @@ impl<'a> Checker<'a> {
     /// names a bare template (`Outer::wrap(7)`) has nothing to settle them with, so
     /// they stay open and the written arguments settle them.
     fn instance_of(&mut self, method: &busty_resolve::Method, self_ty: Ty, span: Span) -> Vec<Ty> {
-        if method.impl_params.is_empty() {
+        // A method's own parameters come after the impl's, and nothing settles them
+        // until the written arguments are checked against the shape built from
+        // them: `self.format(7u8)` settles `I` from the argument, the way a free
+        // function's parameters are settled.
+        let own = method.own_params.len();
+        if method.impl_params.is_empty() && own == 0 {
             return Vec::new();
         }
-        let vars: Vec<Ty> = method.impl_params.iter().map(|_| self.fresh_generic(span)).collect();
-        if self.is_bare_template(self_ty) {
-            return vars;
+        let mut vars: Vec<Ty> = method.impl_params.iter().map(|_| self.fresh_generic(span)).collect();
+        // No early return for a bare template: the method's own parameters are
+        // open whatever the receiver is.
+        if !self.is_bare_template(self_ty) {
+            let expected = self.res.subst_shape(&mut *self.store, method.self_ty, &vars);
+            let _ = self.unify(self_ty, expected);
         }
-        let expected = self.res.subst_shape(&mut *self.store, method.self_ty, &vars);
-        let _ = self.unify(self_ty, expected);
+        vars.extend((0..own).map(|_| self.fresh_generic(span)));
         vars
+    }
+
+    /// The types a turbofish wrote for a method's own parameters, in the positions
+    /// those parameters hold. A written list that is not the method's own arity is
+    /// rustc's `E0107`; a list for a method that declares none is the same error
+    /// from the other side.
+    fn apply_written_type_args(
+        &mut self,
+        method: &busty_resolve::Method,
+        inst: &mut [Ty],
+        written: &[TySrc],
+        span: Span,
+    ) -> Result<(), ()> {
+        if written.is_empty() {
+            return Ok(());
+        }
+        let own = method.own_params.len();
+        if written.len() != own {
+            self.diags.error(
+                Code::GENERIC_ARGS,
+                span,
+                format!(
+                    "method takes {own} generic argument{} but {} generic argument{} were supplied",
+                    if own == 1 { "" } else { "s" },
+                    written.len(),
+                    if written.len() == 1 { "" } else { "s" }
+                ),
+            );
+            return Err(());
+        }
+        let start = inst.len() - own;
+        for (slot, src) in (start..).zip(written.iter()) {
+            match self.ty_of(src, span) {
+                Some(ty) => inst[slot] = ty,
+                None => return Err(()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Every bound a method declares for itself, checked against the types the
+    /// call settled them to. A bound over a type still open is not a failure: the
+    /// body is checked per instantiation, and an instantiation still open has no
+    /// answer yet.
+    fn check_own_bounds(&mut self, method: &busty_resolve::Method, inst: &[Ty], span: Span) -> Result<(), ()> {
+        if method.own_params.is_empty() {
+            return Ok(());
+        }
+        let Some(start) = inst.len().checked_sub(method.own_params.len()) else { return Ok(()) };
+        let settled: Vec<Ty> = inst[start..].iter().map(|ty| self.settled(*ty)).collect();
+        if self.res.bounds_hold(&method.own_params, &settled) {
+            return Ok(());
+        }
+        for (param, arg) in method.own_params.iter().zip(settled.iter()) {
+            for bound in &param.bounds {
+                if !self.res.bounds_hold(std::slice::from_ref(param), &[*arg]) {
+                    let trait_name = self.res.trait_name(self.store, *bound);
+                    self.diags.error(
+                        Code::TRAIT_NOT_IMPLEMENTED,
+                        span,
+                        format!("the trait bound `{}: {trait_name}` is not satisfied", self.shown(*arg)),
+                    );
+                    return Err(());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// A signature with its impl parameters substituted: the shape a call's
@@ -6549,6 +6624,7 @@ impl<'a> Checker<'a> {
         receiver: &ExprTree,
         name: &str,
         name_span: Span,
+        type_args: &[TySrc],
         args: &[ExprTree],
         span: Span,
         expected: Option<Ty>,
@@ -6871,6 +6947,35 @@ impl<'a> Checker<'a> {
                     // the cell it answers, so its index is the width to watch.
                     let width = self.vars.len() as u32;
                     let payload = self.fresh_var(false);
+                    // A turbofish names the width instead of leaving it to the
+                    // place the result goes: `"12".parse::<u128>()`. The written
+                    // type has to be an integer, because that is what a width is.
+                    if !type_args.is_empty() {
+                        if type_args.len() != 1 {
+                            self.diags.error(
+                                Code::GENERIC_ARGS,
+                                span,
+                                format!(
+                                    "method takes 1 generic argument but {} generic arguments were supplied",
+                                    type_args.len()
+                                ),
+                            );
+                            return Err(());
+                        }
+                        let Some(written) = self.ty_of(&type_args[0], span) else { return Err(()) };
+                        if !matches!(self.representative(written), Ty::Int(_)) {
+                            self.diags.error(
+                                Code::TYPE_MISMATCH,
+                                span,
+                                format!(
+                                    "mismatched types: `parse` reads an integer, and the type argument is `{}`",
+                                    self.shown(written)
+                                ),
+                            );
+                            return Err(());
+                        }
+                        let _ = self.unify(payload, written);
+                    }
                     let error = Ty::Adt(prelude.parse_error);
                     let result = self.res.app(prelude.result, vec![payload, error]);
                     return Ok(TExpr {
@@ -7246,6 +7351,8 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+        let mut inst = inst;
+        self.apply_written_type_args(&method, &mut inst, type_args, name_span)?;
         let shape = self.shape_of_sig(&method.sig, &inst);
         // The receiver is the callee's first parameter in the ABI, but a method
         // call's argument list never names it: this is the signature the written
@@ -7341,6 +7448,11 @@ impl<'a> Checker<'a> {
             },
         };
         let checked = self.check_args(&args_sig, args, span, &[])?;
+        // A method that declares its own parameters carries its own bounds, and
+        // they are answerable only now that the arguments have settled the types:
+        // `format::<I: Integer>(7u8)` asks `u8: Integer`, which is what makes the
+        // bound mean anything.
+        self.check_own_bounds(&method, &inst, span)?;
         // A `core::fmt` leaf is lowered by the compiler, not emitted from the
         // prelude's placeholder body: the call becomes the intrinsic itself.
         if let Some(id) = self.res.builtins.methods.get(&callee).copied() {
@@ -11580,8 +11692,8 @@ impl<'a> Checker<'a> {
             let ty = self.expect(span, call.ty, expected)?;
             return Ok(TExpr { ty, ..call });
         }
-        if let ExprKind::MethodCall { receiver, name, name_span, args } = &expr.kind {
-            let call = self.check_method_call(receiver, name, *name_span, args, span, expected)?;
+        if let ExprKind::MethodCall { receiver, name, name_span, type_args, args } = &expr.kind {
+            let call = self.check_method_call(receiver, name, *name_span, type_args, args, span, expected)?;
             let ty = self.expect(span, call.ty, expected)?;
             return Ok(TExpr { ty, ..call });
         }

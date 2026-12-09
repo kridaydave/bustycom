@@ -1133,8 +1133,9 @@ pub enum ExprKind {
         iter: Box<ExprTree>,
         body: BodyTree,
     },
-    /// `receiver.name(args…)`.
-    MethodCall { receiver: Box<ExprTree>, name: String, name_span: Span, args: Vec<ExprTree> },
+    /// `receiver.name(args…)`, and `receiver.name::<T>(args…)` when the turbofish
+    /// names the method's own parameters.
+    MethodCall { receiver: Box<ExprTree>, name: String, name_span: Span, type_args: Vec<TySrc>, args: Vec<ExprTree> },
     /// `|x: i64| x + 1`, `move || n`. `by_move` is the `move` keyword: the
     /// captures are then moved into the environment instead of borrowed for it.
     Closure { params: Vec<ClosureParamTree>, body: Box<ExprTree>, by_move: bool, ret: Option<TySrc> },
@@ -3328,16 +3329,31 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             inner: Box::new(expr_tree(&reference.expr, lines, file)),
         },
         syn::Expr::MethodCall(call) => {
-            if call.turbofish.is_some() {
-                return ExprTree {
-                    span,
-                    kind: ExprKind::Unsupported(format!("the method call `{}`", quote::quote!(#call))),
-                };
+            // `x.format::<u8>(…)` names the method's own parameters: a turbofish
+            // that is anything but types — a lifetime, an associated-type binding —
+            // is a spelling this build does not carry.
+            let mut type_args = Vec::new();
+            if let Some(written) = &call.turbofish {
+                for arg in &written.args {
+                    match arg {
+                        syn::GenericArgument::Type(ty) => type_args.push(ty_src(ty)),
+                        other => {
+                            return ExprTree {
+                                span,
+                                kind: ExprKind::Unsupported(format!(
+                                    "the method call `{}` (a turbofish argument that is not a type)",
+                                    quote::quote!(#call)
+                                )),
+                            };
+                        }
+                    }
+                }
             }
             ExprKind::MethodCall {
                 receiver: Box::new(expr_tree(&call.receiver, lines, file)),
                 name: call.method.to_string(),
                 name_span: lines.span_of(call.method.span(), file),
+                type_args,
                 args: call.args.iter().map(|arg| expr_tree(arg, lines, file)).collect(),
             }
         }
@@ -4554,9 +4570,10 @@ impl BuiltinExpansion {
             ExprKind::Ref { mutable, inner } => {
                 keep(ExprKind::Ref { mutable: *mutable, inner: Box::new(self.expr(inner, diags, failed, depth)) })
             }
-            ExprKind::MethodCall { receiver, name, name_span, args } => keep(ExprKind::MethodCall {
+            ExprKind::MethodCall { receiver, name, name_span, type_args, args } => keep(ExprKind::MethodCall {
                 receiver: Box::new(self.expr(receiver, diags, failed, depth)),
                 name: name.clone(),
+                type_args: type_args.clone(),
                 name_span: *name_span,
                 args: args.iter().map(|arg| self.expr(arg, diags, failed, depth)).collect(),
             }),

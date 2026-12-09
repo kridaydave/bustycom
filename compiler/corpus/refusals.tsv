@@ -93,7 +93,6 @@ two_traits_one_method.rs	E0034	multiple applicable items
 ambiguous_bare_type.rs	E0283	type annotations needed
 impl_header_bound.rs	E0277	T: Show` is not satisfied
 ref_param_return.rs	BUSTY002	a function that returns a reference
-generic_method.rs	BUSTY002	a generic method
 macro_no_rule.rs	BUSTY004	has no rule matching
 macro_recursion_limit.rs	BUSTY004	reached this build's expansion depth of 128
 macro_before_definition.rs	BUSTY002	used before its `macro_rules!` definition
@@ -155,7 +154,6 @@ const_type_mismatch.rs	E0308	mismatched types
 deref_of_int.rs	E0614	cannot be dereferenced
 use_private_const.rs	E0603	constant `ASCII_START` is private
 use_private_static.rs	E0603	static `CHUNK` is private
-parse_turbofish.rs	BUSTY002	the method call
 split_wide_separator.rs	BUSTY002	not an ASCII character literal
 command_spawn.rs	BUSTY002	a `Command` method this build does not implement
 hashmap_untyped_new.rs	E0282	type annotations needed
@@ -214,3 +212,5 @@ array_len_associated_in_expr.rs	BUSTY002	is an associated constant, and this bui
 ref_container_for_loop.rs	BUSTY002	a `for` loop over `&{struct}`
 ref_string_mut_untyped.rs	BUSTY002	a `&mut String`
 if_let_or_chain.rs	BUSTY002	a `let` expression (a let-chain)
+generic_method_bound.rs	E0277	the trait bound `bool: Integer` is not satisfied
+generic_method_arg_count.rs	E0107	method takes 1 generic argument but 2 generic arguments were supplied

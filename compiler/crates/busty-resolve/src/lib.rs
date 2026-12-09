@@ -250,7 +250,13 @@ pub struct Method {
     pub self_def: DefId,
     pub vis: Vis,
     pub at: ModuleId,
+    /// The impl's parameters, which are the ones a candidate test settles the
+    /// receiver against.
     pub impl_params: Vec<GenericParam>,
+    /// The method's own parameters, in the positions they hold *after* the impl's:
+    /// `impl Buffer { fn format<I: Integer>(…) }` is one parameter at position 1,
+    /// and a call settles it from the argument types.
+    pub own_params: Vec<GenericParam>,
     pub trait_def: Option<DefId>,
     pub name: String,
     pub def: DefId,
@@ -6833,10 +6839,35 @@ pub fn report_instantiation_failure(store: &Store, res: &mut Resolution, templat
         );
         return;
     }
+    // Name the template. `adt_name` knows a struct or an enum the crate declares;
+    // a prelude generic is a def like any other and carries its name in the store,
+    // so a reader gets `MaybeUninit` rather than "a generic item".
+    let named = match res.adt_name(template) {
+        Some(name) => name.to_owned(),
+        None => store
+            .defs
+            .get(template as usize)
+            .and_then(|row| store.get_str(row.name))
+            .map(str::to_owned)
+            .unwrap_or_else(|| "a generic item".to_owned()),
+    };
+    // Say what is missing, not only what was asked for, and say it under the code
+    // for a surface this build does not have: a type declared without a layout is a
+    // construct missing from the language, not an invariant this compiler broke.
+    // The rest of this function's fallbacks are the compiler's own disagreement and
+    // stay `BUSTY001`.
+    let declared_without_layout = match store.defs.get(template as usize).map(|row| row.kind) {
+        Some(busty_store::def_kind::STRUCT) | Some(busty_store::def_kind::ENUM) => res.adt(template).is_none(),
+        _ => false,
+    };
+    if declared_without_layout {
+        refusal(diags, span, &format!("an instantiation of `{named}`, a type declared without a layout this build can build"));
+        return;
+    }
     diags.error(
         Code::NOT_BUILT,
         span,
-        format!("the instantiation of `{}` could not be built", res.adt_name(template).unwrap_or("a generic item")),
+        format!("the instantiation of `{named}` could not be built: the definition is not a function or a type this build instantiates"),
     );
 }
 
@@ -7838,16 +7869,18 @@ fn register_impl(
                 Some(ty)
             }
         };
+        // A method's own parameters come after the impl's, in that order, because
+        // that is the order an instantiation names them in: `impl Buffer { fn
+        // format<I: Integer>(…) }` is `<Buffer, I>` at a call, and the impl's
+        // parameters keep the positions `self_ty` already refers to.
+        let mut method_params = res.params(impl_def).to_vec();
         if !f.generics.params.is_empty() {
-            refusal(diags, f.name_span, "a generic method (the impl's own parameters are the ones this build instantiates)");
-            continue;
+            let Some(own) = generic_params(store, res, module, &f.generics, diags) else { continue };
+            method_params.extend(own);
         }
-        // The method's parameter space is the impl's, so `Self` in its signature
-        // and body is the impl's type.
-        let method_params = res.params(impl_def).to_vec();
         let method_scope = Scope { params: &method_params, self_ty: Some(self_ty), self_trait: trait_def, bindings: &bindings };
         let Some(sig) = signature_of(store, res, module, f, receiver_ty, &method_scope, span, diags) else { continue };
-        res.generics.push((def, params.clone()));
+        res.generics.push((def, method_params.clone()));
         res.sigs.push((def, sig.clone()));
         res.methods.push(Method {
             self_ty,
@@ -7858,6 +7891,7 @@ fn register_impl(
             vis: f.visibility.clone(),
             at: module,
             impl_params: params.clone(),
+            own_params: method_params[params.len()..].to_vec(),
             trait_def,
             name: f.name.clone(),
             def,
