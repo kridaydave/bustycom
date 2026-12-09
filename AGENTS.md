@@ -25,6 +25,10 @@ tool; humans read `results/report.md`, agents drive `./busty`.
 - `./scripts/check_derived.py --check|--mutate|--simulate` — the generated-file gate, its own
   self-test, and the two-branch merge simulation that is its acceptance test.
 - `./busty plans` — built-in plans; `./busty plan <name>` — full expansion with every case.
+- `./scripts/tree_distance.py run --text` — the distance to a *real* dependency tree:
+  `fixtures/distance-tree` (21 crates from crates.io) built with `RUSTC` naming bustc, per crate
+  compiled or refused with the first wall's `file:line`, and both arms' peak RSS. `docs/tree-distance.md`
+  is the reading, the cargo contract it answers, and why an absent ratio is stated rather than guessed.
 - `./busty doctor` — host, toolchain, load, available profilers.
 - `./busty stats <run>`, `./busty compare <a> <b>`, `./busty baseline save <run> --as <name>`.
 - The full agent contract: `skills/busty-profile/SKILL.md`.

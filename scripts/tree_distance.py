@@ -1,0 +1,784 @@
+#!/usr/bin/env python3
+"""How far is `bustc` from a real dependency tree?
+
+The end goal is `bustc` standing in for `RUSTC` on a real dependency graph at
+10x less peak memory than rustc. The nearest milestone (the 500-line corpus)
+does not measure that distance, and a hand-written corpus crate cannot: its
+dependency list is empty, so nothing consumes an rlib and nothing expands a
+`derive`. This script attempts `fixtures/distance-tree` -- a pinned JSON-to-CSV
+CLI, 21 crates from crates.io -- with `RUSTC` naming `bustc`, and records for
+every crate whether it compiled or where it first refused, with the `file:line`
+of that wall and the construct named in the diagnostic.
+
+Two arms, one tree:
+
+  rustc   the reference. `cargo build` with the installed rustc, wrapped so the
+          exact argv cargo passes and each unit's `ru_maxrss` are recorded.
+  bustc   the attempt. The same build with `RUSTC` naming the bustc binary, run
+          with `--keep-going` so one refusal does not hide the others.
+
+Everything is read from cargo's own machine-readable output (`--message-format
+json`), never from the rendered text: a crate's status comes from whether cargo
+reported an artifact for it, and a refusal's wall from the diagnostic's `code`
+and `span`. `cargo build --message-format=json-render-diagnostics` is the wrong
+mode for this -- it prints diagnostics to stderr and emits no
+`compiler-message` on stdout, so a parser keyed on it sees a silent, successful
+build (measured while writing this script: rustc itself produced one
+`build-finished` and nothing else).
+
+  ./scripts/tree_distance.py run                 # one JSON object on stdout
+  ./scripts/tree_distance.py run --text          # the crate table
+  ./scripts/tree_distance.py run --reps 3        # three reference reps, spread reported
+  ./scripts/tree_distance.py wrap LOG -- CMD...  # internal: the measured wrapper
+
+The ratio is only stated when both arms finish the tree, or over the crates both
+arms compiled; a refused crate has no RSS to compare and the row says so.
+Exit 0 when the harness measured the tree (refusals are data, not failures),
+3 when the attempt hit the budget, 2 on bad input or a broken harness.
+"""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TREE = os.path.join(ROOT, "fixtures", "distance-tree")
+WORK = os.path.join(ROOT, "distance", "work")
+ARTIFACT = os.path.join(ROOT, "distance-run.json")
+
+
+# ---------------------------------------------------------------- the wrapper
+
+
+def wrap(log_path, argv):
+    """Run one compiler invocation and record its argv and its peak RSS.
+
+    Cargo calls `$RUSTC_WRAPPER $RUSTC <args>`; this is that wrapper. `ru_maxrss`
+    from `wait4` is the exact high-water mark for the process that just exited,
+    which is what makes it claimable on a host where wall time is not.
+    """
+    import resource
+
+    crate = None
+    source = None
+    for i, arg in enumerate(argv):
+        if arg == "--crate-name" and i + 1 < len(argv):
+            crate = argv[i + 1]
+        elif arg.startswith("--crate-name="):
+            crate = arg.split("=", 1)[1]
+        elif not arg.startswith("-") and i > 0 and not argv[i - 1].startswith("-C"):
+            source = arg
+    if source:
+        source = os.path.abspath(source)
+
+    # Two readings, because they answer different questions. `ru_maxrss` is exact
+    # for the process tree and includes the `llc`/`cc` this compiler spawns, which
+    # is the honest shape of "what this build step cost". `VmHWM` sampled from
+    # /proc is the compiler's own address space, which is what "10x less memory"
+    # is a claim about -- a `ru_maxrss` that carries a 48 MiB linker would charge
+    # the compiler for its linker.
+    started = time.monotonic()
+    child = subprocess.Popen(argv)
+    status_file = f"/proc/{child.pid}/status"
+    own_peak = 0
+    while child.poll() is None:
+        try:
+            with open(status_file) as f:
+                for line in f:
+                    if line.startswith("VmHWM:"):
+                        own_peak = max(own_peak, int(line.split()[1]))
+                        break
+        except (FileNotFoundError, ProcessLookupError):
+            break
+        time.sleep(0.005)
+    status = child.wait()
+    wall = time.monotonic() - started
+    tree_peak_kb = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+
+    with open(log_path, "a") as log:
+        log.write(
+            json.dumps(
+                {
+                    "crate": crate,
+                    "source": source,
+                    "argv": argv,
+                    "wall_s": round(wall, 3),
+                    "peak_kb": own_peak,
+                    "tree_peak_kb": tree_peak_kb,
+                    "exit": status,
+                }
+            )
+            + "\n"
+        )
+    return status
+
+
+# ------------------------------------------------------------------- the guns
+
+
+def sh(cmd, cwd=None, env=None, timeout=3600):
+    merged = dict(os.environ)
+    merged.update(env or {})
+    return subprocess.run(
+        cmd, cwd=cwd, env=merged, timeout=timeout, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+
+
+def cargo_version():
+    out = sh(["cargo", "--version"])
+    return out.stdout.strip()
+
+
+def rustc_version():
+    out = sh(["rustc", "--version"])
+    return out.stdout.strip()
+
+
+def git_rev(path):
+    out = sh(["git", "-C", path, "rev-parse", "HEAD"])
+    return out.stdout.strip() if out.returncode == 0 else None
+
+
+def compiler_version(binary):
+    out = sh([binary, "--version"])
+    return (out.stdout or out.stderr).strip()
+
+
+def stage_tree():
+    """A fresh copy of the fixture, so two arms never share a target directory."""
+    if os.path.isdir(WORK):
+        shutil.rmtree(WORK)
+    os.makedirs(WORK)
+    tree = os.path.join(WORK, "tree")
+    shutil.copytree(TREE, tree)
+    return tree
+
+
+def metadata(tree):
+    out = sh(["cargo", "metadata", "--format-version", "1", "--offline"], cwd=tree)
+    if out.returncode != 0:
+        out = sh(["cargo", "metadata", "--format-version", "1"], cwd=tree)
+    if out.returncode != 0:
+        raise SystemExit(json.dumps({"error": "cargo metadata failed", "stderr": out.stderr[-2000:]}))
+    return json.loads(out.stdout)
+
+
+def id_names(meta):
+    """cargo's package ids, resolved through the metadata rather than parsed.
+
+    A `package_id` looks like `registry+https://...#serde@1.0.230` today and has
+    changed shape between cargo releases; the metadata's own `id` is the only
+    stable way from one to a readable name.
+    """
+    return {package["id"]: f"{package['name']} {package['version']}" for package in meta["packages"]}
+
+
+def package_name(package_id, names):
+    if not package_id:
+        return ""
+    if package_id in names:
+        return names[package_id]
+    tail = package_id.split("#")[-1]
+    return tail.replace("@", " ") if "@" in tail else tail
+
+
+def wrapper_shim():
+    """A path-safe RUSTC_WRAPPER: cargo splits the variable on spaces."""
+    path = os.path.join(WORK, "wrap.sh")
+    log = os.path.join(WORK, "argv.jsonl")
+    with open(path, "w") as f:
+        f.write(
+            "#!/bin/sh\n"
+            f'exec {sys.executable} {os.path.abspath(__file__)} wrap {log} -- "$@"\n'
+        )
+    os.chmod(path, 0o755)
+    return path, log
+
+
+def build_arm(tag, compiler, tree, profile, jobs, timeout):
+    """One `cargo build` of the tree with `compiler` standing where rustc stands."""
+    target = os.path.join(WORK, f"target-{tag}")
+    shim = os.path.join(WORK, "wrap.sh")
+    log = os.path.join(WORK, f"argv-{tag}.jsonl")
+    if os.path.exists(log):
+        os.remove(log)
+    # Each arm gets its own wrapper log, so rewrite the shim rather than share one.
+    with open(shim, "w") as f:
+        f.write(
+            "#!/bin/sh\n"
+            f'exec {sys.executable} {os.path.abspath(__file__)} wrap {log} -- "$@"\n'
+        )
+    os.chmod(shim, 0o755)
+    tmp = os.path.join(WORK, f"tmp-{tag}")
+    os.makedirs(tmp, exist_ok=True)
+
+    cmd = ["cargo", "build", "--keep-going", "--message-format=json", "--jobs", str(jobs)]
+    if profile == "release":
+        cmd.append("--release")
+    env = {
+        "RUSTC": compiler,
+        "RUSTC_WRAPPER": shim,
+        "CARGO_TARGET_DIR": target,
+        "TMPDIR": tmp,
+        "CARGO_INCREMENTAL": "0",
+    }
+    env.pop("RUSTC_WORKSPACE_WRAPPER", None)
+    env.pop("RUSTC_BOOTSTRAP", None)
+    started = time.monotonic()
+    try:
+        out = sh(cmd, cwd=tree, env=env, timeout=timeout)
+        timed_out = False
+        code = out.returncode
+        stdout, stderr = out.stdout, out.stderr
+    except subprocess.TimeoutExpired as expired:
+        timed_out = True
+        code = None
+        stdout = (expired.stdout or b"").decode() if isinstance(expired.stdout, bytes) else (expired.stdout or "")
+        stderr = (expired.stderr or b"").decode() if isinstance(expired.stderr, bytes) else (expired.stderr or "")
+    wall = time.monotonic() - started
+
+    messages = []
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            messages.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    invocations = []
+    if os.path.exists(log):
+        with open(log) as f:
+            invocations = [json.loads(line) for line in f if line.strip()]
+    return {
+        "name": tag,
+        "compiler": compiler,
+        "exit": code,
+        "timed_out": timed_out,
+        "wall_s": round(wall, 1),
+        "messages": messages,
+        "invocations": invocations,
+        "stderr_tail": stderr[-4000:],
+    }
+
+
+# ---------------------------------------------------------------- classifying
+
+
+def classify(arm, names):
+    """Per-package outcome from cargo's JSON messages, never from rendered text."""
+    built = {}
+    errors = {}
+    for message in arm["messages"]:
+        reason = message.get("reason")
+        package = package_name(message.get("package_id") or "", names)
+        if reason == "compiler-artifact":
+            target = message.get("target") or {}
+            kind = (target.get("kind") or ["?"])[0]
+            built.setdefault(package, []).append({"target": target.get("name", "?"), "kind": kind})
+        elif reason == "compiler-message":
+            inner = message.get("message") or {}
+            if inner.get("level") != "error":
+                continue
+            spans = inner.get("spans") or [{}]
+            primary = next((s for s in spans if s.get("is_primary")), spans[0] if spans else {})
+            code = (inner.get("code") or {}).get("code")
+            # A diagnostic on the dummy span is the compiler refusing its own
+            # arguments, not the crate's source: the two are different walls.
+            dummy = not primary.get("file_name")
+            errors.setdefault(package, []).append(
+                {
+                    "code": code,
+                    "file": primary.get("file_name") or "",
+                    "line": primary.get("line_start"),
+                    "column": primary.get("column_start"),
+                    "message": inner.get("message") or "",
+                    "usage": dummy,
+                }
+            )
+
+    # A unit's rlib is only written if its target produced an artifact: the
+    # build-script binary is a separate unit, and cargo reports it separately.
+    rows = {}
+    for package in set(built) | set(errors):
+        units = built.get(package, [])
+        library = [u for u in units if u["kind"] != "custom-build"]
+        refusals = errors.get(package, [])
+        source_refusals = [e for e in refusals if not e["usage"]]
+        usage_refusals = [e for e in refusals if e["usage"]]
+        if library:
+            status = "compiled"
+        elif refusals:
+            status = "refused"
+        else:
+            status = "blocked"
+        first = None
+        if source_refusals:
+            # The wall a crate meets first: the earliest refusal cargo reported,
+            # which is the order the compiler emitted them in.
+            first = source_refusals[0]
+            if first["file"].endswith("build.rs"):
+                first = dict(first, unit="build script")
+            else:
+                first = dict(first, unit="crate")
+        elif usage_refusals:
+            first = dict(usage_refusals[0], unit="arguments")
+        rows[package] = {
+            "package": package,
+            "status": status,
+            "units": units,
+            "build_script": "compiled" if any(u["kind"] == "custom-build" for u in units) else None,
+            "errors": len(refusals),
+            "first_wall": first,
+        }
+    return rows
+
+
+def peaks(arm, names, field="peak_kb"):
+    """Per-crate peak resident set, keyed the way the rows are.
+
+    `peak_kb` is the compiler's own address-space high-water mark; `tree_peak_kb`
+    is the exact `wait4` reading and includes the `llc` and `cc` it spawned.
+
+    A build-script unit is compiled with `--crate-name build_script_build`, so
+    the name alone would merge every crate's build script into one reading. The
+    source path names the package (its directory is `<name>-<version>`); the
+    root crate falls back to matching its own crate name.
+    """
+    stems = {}
+    by_name = {}
+    for package in names.values():
+        name, version = package.split()
+        stems[f"{name}-{version}"] = package
+        by_name.setdefault(name, package)
+    by_package = {}
+    for invocation in arm["invocations"]:
+        peak = invocation.get(field) or 0
+        source = invocation.get("source") or ""
+        package = None
+        # A crate's sources may sit in `<pkg>/src/lib.rs` or in `<pkg>/build.rs`,
+        # so the package is the nearest ancestor directory named `<name>-<version>`.
+        for part in reversed(source.split(os.sep)[:-1]):
+            if part in stems:
+                package = stems[part]
+                break
+        # A crate's own name is spelled with underscores where its package is spelled
+        # with hyphens (`--crate-name csv_core` for `csv-core`).
+        package = package or by_name.get((invocation.get("crate") or "").replace("_", "-"))
+        if package is None:
+            continue
+        if peak > by_package.get(package, 0):
+            by_package[package] = peak
+    return by_package
+
+
+def refused_under(package, rows, nodes, seen=None):
+    """The refused crate a blocked package is waiting on, walking its dependencies."""
+    seen = seen or set()
+    for dep in sorted(nodes.get(package, ())):
+        if dep in seen:
+            continue
+        seen.add(dep)
+        if rows.get(dep, {}).get("status") == "refused":
+            return dep
+        deeper = refused_under(dep, rows, nodes, seen)
+        if deeper:
+            return deeper
+    return None
+
+
+PASSED_THROUGH = {
+    "--crate-name",
+    "--crate-type",
+    "--edition",
+    "--emit",
+    "--out-dir",
+    "-o",
+    "--extern",
+}
+
+VALUED = {
+    "-C",
+    "-L",
+    "--target",
+    "--cfg",
+    "--check-cfg",
+    "--json",
+    "--error-format",
+    "--cap-lints",
+    "--force-warn",
+    "--sysroot",
+    "--target-libdir",
+    "--color",
+    "--diagnostic-width",
+    "-A",
+    "-W",
+    "-D",
+    "-F",
+}
+
+
+def specs(argv):
+    """The flag surface of one invocation, one spec per flag-and-value pair."""
+    out = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg in VALUED and i + 1 < len(argv):
+            out.append(f"{arg} {argv[i + 1]}")
+            i += 2
+            continue
+        if arg.startswith("-") and arg != "-":
+            out.append(arg)
+        i += 1
+    return out
+
+
+HEX = re.compile(r"^[0-9a-f]{8,}$")
+
+
+def normalise(spec):
+    """A spec without the per-crate values that make two crates' argv differ."""
+    tokens = []
+    for token in spec.split(" "):
+        prefix, _, value = token.rpartition("=")
+        stripped = value.lstrip("-")
+        if value and HEX.match(stripped):
+            tokens.append(f"{prefix}=<hash>")
+        elif value and "/" in value and not value.startswith("cfg("):
+            tokens.append(f"{prefix}=<path>")
+        elif "/" in token and not token.startswith("cfg("):
+            tokens.append("<path>")
+        else:
+            tokens.append(token)
+    return " ".join(tokens)
+
+
+def flag_surface(reference, bustc, tree):
+    """What cargo passes, and whether bustc takes each flag.
+
+    The acceptance probe is bustc's own answer, not a reading of its parser: a
+    flag is refused when bustc exits non-zero with a diagnostic whose span is the
+    dummy file (no `file_name`), which is how it reports its own arguments.
+    """
+    # cargo's probe carries a crate name of its own (`___`), so the two calls
+    # that are not a crate's build are told apart from a crate's by that name.
+    seen = {}
+    for invocation in reference["invocations"]:
+        crate = invocation.get("crate")
+        probe = crate in (None, "___")
+        for spec in specs(invocation["argv"]):
+            bucket = seen.setdefault(normalise(spec), {"crates": set(), "probe": False})
+            if probe:
+                bucket["probe"] = True
+            else:
+                bucket["crates"].add(crate)
+
+    probe_dir = os.path.join(WORK, "flag-probe")
+    os.makedirs(probe_dir, exist_ok=True)
+    source = os.path.join(probe_dir, "probe.rs")
+    with open(source, "w") as f:
+        f.write("pub fn probe() -> u8 { 1 }\n")
+
+    table = []
+    for key in sorted(seen):
+        head = key.split(" ")[0]
+        row = {"spec": key, "crates": len(seen[key]["crates"]), "probe": seen[key]["probe"]}
+        if head in PASSED_THROUGH or "<path>" in key or "<hash>" in key:
+            row["bustc"] = "not probed"
+        else:
+            cmd = [
+                bustc,
+                "--crate-name",
+                "probe",
+                "--crate-type",
+                "lib",
+                "--emit=metadata",
+                "--out-dir",
+                probe_dir,
+                "--error-format=json",
+            ] + key.split(" ") + [source]
+            out = sh(cmd)
+            refused = False
+            for line in out.stdout.splitlines():
+                if not line.startswith("{"):
+                    continue
+                try:
+                    message = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                inner = message.get("message") or {}
+                spans = inner.get("spans") or []
+                if inner.get("level") == "error" and spans and not spans[0].get("file_name"):
+                    refused = True
+            row["bustc"] = "refused" if refused else "accepted"
+        table.append(row)
+    return table
+
+
+def consumable(rows, nodes):
+    """Which compiled crates had a dependent that also compiled.
+
+    Reading an rlib is proven, not assumed: a dependent that compiled after
+    `--extern dep=libdep.rlib` parsed this compiler's metadata and resolved its
+    items. A dependent that refused somewhere else proves less, and is not
+    counted here.
+    """
+    compiled = {p for p, r in rows.items() if r["status"] == "compiled"}
+    out = {}
+    for package in compiled:
+        users = sorted(
+            name for name, deps in nodes.items() if package in deps and name in compiled
+        )
+        out[package] = {"consumed_by": users, "consumable": bool(users)}
+    return out
+
+
+def graph(meta, names):
+    """name -> the names it depends on, from the resolver's own edges."""
+    nodes = {}
+    resolved = meta.get("resolve") or {}
+    for node in resolved.get("nodes", []):
+        nodes[names[node["id"]]] = {names[d] for d in node.get("dependencies", []) if d in names}
+    return nodes
+
+
+# ------------------------------------------------------------------- the run
+
+
+def run(args):
+    if not os.path.isdir(TREE):
+        raise SystemExit(json.dumps({"error": f"no tree at {TREE}"}))
+    bustc = args.bustc
+    if bustc is None:
+        for candidate in ("debug", "release"):
+            path = os.path.join(ROOT, "compiler", "target", candidate, "bustc")
+            if os.path.exists(path):
+                bustc = path
+                break
+    if not bustc or not os.path.exists(bustc):
+        raise SystemExit(
+            json.dumps({"error": "no bustc binary; build one with `cd compiler && cargo build -p busty-driver`"})
+        )
+
+    tree = stage_tree()
+    meta = metadata(tree)
+    names = id_names(meta)
+    nodes = graph(meta, names)
+
+    # Every rep builds into a fresh target directory, so a rep recompiles the
+    # tree: a reused directory reports "fresh" and measures nothing.
+    arms = [
+        build_arm(
+            "rustc" if args.reps == 1 else "rustc-r%d" % rep,
+            shutil.which(args.rustc_compiler),
+            tree,
+            args.profile,
+            args.jobs,
+            args.timeout,
+        )
+        for rep in range(args.reps)
+    ]
+    reference = arms[0]
+    reference_rows = classify(reference, names)
+    reference_peaks = peaks(reference, names)
+
+    attempt = build_arm("bustc", os.path.abspath(bustc), tree, args.profile, args.jobs, args.timeout)
+    attempt_rows = classify(attempt, names)
+    attempt_peaks = peaks(attempt, names)
+
+    packages = set(reference_rows) | set(attempt_rows)
+    rows = {}
+    for package in sorted(packages):
+        ref = reference_rows.get(package, {"status": "blocked"})
+        got = attempt_rows.get(package, {"status": "blocked"})
+        rows[package] = {
+            "package": package,
+            "status": got["status"],
+            "rustc_status": ref["status"],
+            "first_wall": got.get("first_wall"),
+            "build_script": got.get("build_script"),
+            "errors": got.get("errors", 0),
+            "blocked_by": refused_under(package, attempt_rows, nodes) if got["status"] == "blocked" else None,
+            "rustc_peak_kb": reference_peaks.get(package),
+            "bustc_peak_kb": attempt_peaks.get(package),
+        }
+
+    counted = {
+        "crates": len(rows),
+        "compiled": sum(1 for r in rows.values() if r["status"] == "compiled"),
+        "refused": sum(1 for r in rows.values() if r["status"] == "refused"),
+        "blocked": sum(1 for r in rows.values() if r["status"] == "blocked"),
+        "attempted": sum(1 for r in rows.values() if r["status"] in ("compiled", "refused")),
+    }
+    reachable = consumable({p: r for p, r in attempt_rows.items()}, nodes)
+
+    ref_peak = max(reference_peaks.values()) if reference_peaks else None
+    got_peak = max(attempt_peaks.values()) if attempt_peaks else None
+    both = [
+        (r["rustc_peak_kb"], r["bustc_peak_kb"])
+        for r in rows.values()
+        if r["status"] == "compiled" and r["rustc_peak_kb"] and r["bustc_peak_kb"]
+    ]
+    ratio = None
+    if counted["crates"] and counted["compiled"] == counted["crates"] and ref_peak and got_peak:
+        ratio = {
+            "scope": "the whole tree",
+            "crates": counted["crates"],
+            "rustc_peak_kb": ref_peak,
+            "bustc_peak_kb": got_peak,
+            "ratio": round(ref_peak / got_peak, 2),
+        }
+    elif both:
+        ratio = {
+            "scope": "%d crates both arms compiled" % len(both),
+            "crates": len(both),
+            "rustc_peak_kb": max(p[0] for p in both),
+            "bustc_peak_kb": max(p[1] for p in both),
+            "ratio": round(max(p[0] for p in both) / max(p[1] for p in both), 2),
+        }
+
+    spread = None
+    if args.reps > 1:
+        readings = [max(peaks(a, names).values()) for a in arms if peaks(a, names)]
+        spread = {"reps": args.reps, "peak_kb": readings, "spread_pct": round(100.0 * (max(readings) - min(readings)) / max(readings), 1)}
+
+    result = {
+        "tree": {
+            "path": os.path.relpath(TREE, ROOT),
+            "packages": len(meta["packages"]),
+            "external": len(meta["packages"]) - 1,
+            "lockfile": os.path.exists(os.path.join(TREE, "Cargo.lock")),
+        },
+        "cargo": cargo_version(),
+        "rustc": rustc_version(),
+        "cargo_probe": [
+            inv["argv"] for inv in reference["invocations"] if inv.get("crate") in (None, "___")
+        ][:3],
+        "flags": flag_surface(reference, os.path.abspath(bustc), tree),
+        "profile": args.profile,
+        "jobs": args.jobs,
+        "bustc": {
+            "path": os.path.relpath(os.path.abspath(bustc), ROOT),
+            "version": compiler_version(os.path.abspath(bustc)),
+            "build": "release" if "/release/" in os.path.abspath(bustc) else "debug",
+        },
+        "master": git_rev(ROOT),
+        "counts": counted,
+        "rows": [rows[p] for p in sorted(rows)],
+        "consumable": reachable,
+        "peaks_kb": {"rustc": ref_peak, "bustc": got_peak},
+        "tree_peaks_kb": {
+            "rustc": max(peaks(reference, names, "tree_peak_kb").values() or [0]),
+            "bustc": max(peaks(attempt, names, "tree_peak_kb").values() or [0]),
+        },
+        "ratio": ratio,
+        "noise": spread,
+        "attempt": {
+            "exit": attempt["exit"],
+            "timed_out": attempt["timed_out"],
+            "wall_s": attempt["wall_s"],
+            "crates_measured": len(attempt_rows),
+        },
+        "reference": {"exit": reference["exit"], "wall_s": reference["wall_s"]},
+    }
+    if counted["attempted"] == 0:
+        # A gate that passes an empty plan is a red result wearing green.
+        result["error"] = "the attempt measured no crate at all"
+        return result, 2
+    if attempt["timed_out"]:
+        return result, 3
+    return result, 0
+
+
+def text(result):
+    lines = []
+    lines.append(
+        "| crate | status | first wall | line | construct | consumable |"
+    )
+    lines.append("| --- | --- | --- | --- | --- | --- |")
+    for row in result["rows"]:
+        wall = row.get("first_wall") or {}
+        file = os.path.basename(wall.get("file") or "")
+        construct = (wall.get("message") or "").replace("|", "\\|")
+        if len(construct) > 96:
+            construct = construct[:93] + "..."
+        consumed = result["consumable"].get(row["package"], {})
+        mark = "-" if row["status"] != "compiled" else ("yes" if consumed.get("consumable") else "unproven")
+        where = f"{file}:{wall.get('line')}" if file else "-"
+        status = row["status"]
+        if row.get("build_script") == "compiled" and row["status"] != "compiled":
+            status += " (build script compiled)"
+        cells = [row["package"], status, where, construct or "-", mark]
+        lines.append("| " + " | ".join(str(c).replace("|", "\\|") for c in cells) + " |")
+    counts = result["counts"]
+    lines.append("")
+    lines.append(
+        "%d crates, %d compiled, %d refused, %d blocked by a refused dependency."
+        % (counts["crates"], counts["compiled"], counts["refused"], counts["blocked"])
+    )
+    if result["ratio"]:
+        ratio = result["ratio"]
+        lines.append(
+            "peak RSS: rustc %.1f MiB vs bustc %.1f MiB over %s = %.2fx"
+            % (
+                ratio["rustc_peak_kb"] / 1024,
+                ratio["bustc_peak_kb"] / 1024,
+                ratio["scope"],
+                ratio["ratio"],
+            )
+        )
+    else:
+        lines.append("peak RSS ratio: not available, the attempt did not finish a comparable set of crates.")
+    lines.append("")
+    lines.append("| cargo passes | crates | bustc |")
+    lines.append("| --- | --- | --- |")
+    for flag in result["flags"]:
+        count = "-" if flag["probe"] and not flag["crates"] else flag["crates"]
+        lines.append(f"| `{flag['spec']}` | {count} | {flag['bustc']} |")
+    return "\n".join(lines)
+
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "wrap":
+        log_path = sys.argv[2]
+        rest = sys.argv[3:]
+        if rest and rest[0] == "--":
+            rest = rest[1:]
+        return wrap(log_path, rest)
+
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = parser.add_subparsers(dest="command")
+    runner = sub.add_parser("run", help="attempt the tree and print the measurement")
+    runner.add_argument("--bustc", default=None, help="the bustc binary to stand in for rustc")
+    runner.add_argument("--rustc-compiler", default="rustc", help="the reference compiler")
+    runner.add_argument("--profile", default="release", choices=["dev", "release"])
+    runner.add_argument("--jobs", type=int, default=1, help="cargo jobs; 1 keeps peak RSS comparable")
+    runner.add_argument("--reps", type=int, default=1, help="reference reps, for a noise reading")
+    runner.add_argument("--timeout", type=int, default=1800)
+    runner.add_argument("--text", action="store_true")
+    runner.add_argument("--compact", action="store_true")
+    args = parser.parse_args()
+    if args.command != "run":
+        parser.print_help()
+        return 2
+
+    result, code = run(args)
+    with open(ARTIFACT, "w") as f:
+        json.dump(result, f, indent=2)
+        f.write("\n")
+    if args.text:
+        print(text(result))
+    else:
+        json.dump(result, sys.stdout, indent=None if args.compact else 2)
+        sys.stdout.write("\n")
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
