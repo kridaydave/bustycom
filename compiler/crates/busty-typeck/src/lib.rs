@@ -6966,14 +6966,8 @@ impl<'a> Checker<'a> {
                 }
                 false => self.check_expr(receiver, None)?,
             };
-            if matches!(self.representative(receiver_expr.ty), Ty::Array { .. } | Ty::Slice { .. } | Ty::Str) {
-                let len = TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Len(Box::new(receiver_expr)) };
-                if name == "len" {
-                    return Ok(len);
-                }
-                // `is_empty` is `len() == 0` on every sequence this build has.
-                let zero = TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Int(0) };
-                return Ok(TExpr { ty: Ty::Bool, span, kind: TExprKind::Binary(BinOp::Eq, Box::new(len), Box::new(zero)) });
+            if let Some(call) = self.sequence_len_call(receiver_expr, name, span) {
+                return Ok(call);
             }
         }
         // The receiver is read *without* moving it: whether `p.area()` moves `p`
@@ -7639,6 +7633,18 @@ impl<'a> Checker<'a> {
                     return Err(());
                 }
                 Lookup::Missing => {
+                    // A sequence's own `len`/`is_empty` are built in rather than
+                    // declared, and the fast path that answers them runs before this
+                    // loop, on the receiver as written. A receiver that reached
+                    // `&str` through a user `Deref` (`self.pre.is_empty()` where
+                    // `Prerelease: Deref<Target = str>`) was rewritten into a `deref`
+                    // call by the loop above, so the same two methods are answered
+                    // here, on the type the dereference produced.
+                    if args.is_empty() {
+                        if let Some(call) = self.sequence_len_call(receiver_expr.clone(), name, span) {
+                            return Ok(call);
+                        }
+                    }
                     // One `Deref`/`DerefMut` level: `w.method()` on a wrapper
                     // implementing `Deref` runs the wrapper's own `deref` first, and
                     // `DerefMut` is the one that applies when the method needs a
@@ -8438,6 +8444,30 @@ impl<'a> Checker<'a> {
         let ok = self.variant_index(prelude.result, "Ok")?;
         let err = self.variant_index(prelude.result, "Err")?;
         Some((result, ok, err))
+    }
+
+    /// `len()` and `is_empty()` on an array, a slice or a `&str`: the length is the
+    /// array's own type or the sequence's fat pointer, and no trait here declares
+    /// it, so the method is built into the compiler rather than written in source.
+    /// Two callers ask — a receiver written as a sequence, and one that reached a
+    /// sequence through a user `Deref` (`self.pre.is_empty()` on a
+    /// `Prerelease: Deref<Target = str>`) — and they must get the same lowering, so
+    /// the rule lives here rather than twice.
+    fn sequence_len_call(&mut self, receiver_expr: TExpr, name: &str, span: Span) -> Option<TExpr> {
+        if !matches!(name, "len" | "is_empty") {
+            return None;
+        }
+        if !matches!(self.representative(receiver_expr.ty), Ty::Array { .. } | Ty::Slice { .. } | Ty::Str) {
+            return None;
+        }
+        let at = receiver_expr.span;
+        let len = TExpr { ty: Ty::Int(IntTy::Usize), span: at, kind: TExprKind::Len(Box::new(receiver_expr)) };
+        if name == "len" {
+            return Some(len);
+        }
+        // `is_empty` is `len() == 0` on every sequence this build has.
+        let zero = TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Int(0) };
+        Some(TExpr { ty: Ty::Bool, span, kind: TExprKind::Binary(BinOp::Eq, Box::new(len), Box::new(zero)) })
     }
 
     /// The index of a variant in an enum, by name: the tag a `match` compares and
