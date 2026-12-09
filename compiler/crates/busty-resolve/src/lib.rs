@@ -4981,7 +4981,11 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
                         diags.error(Code::TRAIT_NOT_FOUND, t.name_span, format!("cannot find trait `{name}` in this scope"));
                     }
                 },
-                BoundTree::Static | BoundTree::Call { .. } => {
+                // `trait Foo: 'static` promises a borrow this build does not track,
+                // so the bound is erased with the lifetime it names. A parenthesised
+                // call-trait bound is not a supertrait shape this build has.
+                BoundTree::Static | BoundTree::Lifetime(_) => {}
+                BoundTree::Call { .. } => {
                     refusal(diags, t.name_span, "a supertrait that is not a trait this build declares");
                 }
                 BoundTree::Assoc { .. } => {
@@ -5871,16 +5875,12 @@ fn apply_bound(
                 diags.error(Code::TRAIT_NOT_FOUND, span, format!("cannot find trait `{name}` in this scope"));
             }
         },
-        // `T: 'static` is a promise about what an instantiation may
-        // borrow, and this build tracks no lifetimes: a parameter can be
-        // instantiated with a reference, so the bound cannot be checked and
-        // is refused by name. On an associated type it is checked — the
-        // binding is walked for a borrow, since a reference field is
-        // accepted here (`struct S { r: &i64 }`, rustc's `E0106`).
-        BoundTree::Static => {
-            refusal(diags, span, "the lifetime bound `'static` on a type parameter");
-            return None;
-        }
+        // `T: 'static` and `T: 'a` are promises about what an instantiation
+        // may borrow, and this build tracks no lifetimes to check them against: the
+        // bound is erased, like the parameter or the reference that carried it. On
+        // an associated type `'static` is still walked (`is_static_ty`), because
+        // there the promise is about a concrete binding rather than a parameter.
+        BoundTree::Static | BoundTree::Lifetime(_) => {}
         BoundTree::Unsupported(text) => {
             refusal(diags, span, text);
             return None;
@@ -5921,10 +5921,6 @@ fn where_bounds(
             // an impl's bound on its own `Self` is not a parameter of this build.
             WhereTarget::SelfType => {
                 refusal(diags, *span, "a `where` clause on `Self` (`where Self: …`)");
-                return None;
-            }
-            WhereTarget::HigherRanked(text) => {
-                refusal(diags, *span, &format!("the higher-ranked `where` predicate `{text}`"));
                 return None;
             }
             WhereTarget::Other(text) => {
@@ -7428,16 +7424,21 @@ fn resolve_fields(
             refusal(diags, field.span, "a field whose type is an associated type (`b: T::Buffer`)");
             return None;
         }
-        if matches!(ty, Ty::Ref { .. } | Ty::Slice { .. }) {
-            // A struct or an enum field of reference type needs a lifetime
-            // parameter in Rust, and this build has no lifetimes. Accepting it
-            // would compile a program rustc refuses, and would store a reference
-            // with nothing checking how long it lives.
+        // A reference field is accepted, and the lifetime that rustc wants written
+        // there is erased with every other lifetime: `struct S<'a> { r: &'a T }` is
+        // `struct S { r: &T }` here, and so is the un-annotated `struct S { r: &T }`
+        // that rustc refuses with `E0106`. Nothing checks how long the referent
+        // lives, which is the divergence the corpus README names: a reference field
+        // is a borrowed pointer this build stores and reads like any other.
+        if matches!(ty, Ty::Slice { .. }) {
+            // A slice is a fat pointer, and as a *field* it is a shape this build
+            // has no storage for — a different question from the lifetime the field
+            // would also need.
             diags.error(
                 Code::MISSING_LIFETIME,
                 field.span,
                 format!(
-                    "missing lifetime specifier: {what} `{}` is of reference type, and a reference field needs a lifetime this build does not have",
+                    "missing lifetime specifier: {what} `{}` is a slice, and a slice field needs a lifetime and a length this build does not store",
                     field.describe()
                 ),
             );
@@ -7753,6 +7754,7 @@ fn register_trait(
         for bound in &assoc.bounds {
             match bound {
                 BoundTree::Static => static_bound = true,
+                BoundTree::Lifetime(_) => {}
                 // `type Buffer: Encode<Item = u8>`: a binding inside the bound on an
                 // associated type is one level further than a call settles, and is
                 // refused by name rather than accepted as the bare trait.

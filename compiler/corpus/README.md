@@ -104,6 +104,34 @@ The comparison is only honest if the divergences are named. These are real
 differences between this compiler and rustc that the corpus does not exercise,
 because they are runtime behaviour this layer deliberately does not implement:
 
+- **Lifetimes are accepted and erased, so the borrow checker's refusals are not
+  ours.** A lifetime parameter is a legal generic parameter here (`struct
+  Borrowed<'a>`, `impl<'a>`, `fn f<'a>`, a trait, a `where` clause, an associated
+  type), a lifetime argument on a type or a call is dropped (`Metadata<'static>`,
+  `f::<'a, i64>`), a lifetime bound (`T: 'static`, `T: 'a`) and a `for<'a>` binder
+  decide nothing, and `&'a T` and `&T` are one type: `p53_lifetimes` prints what
+  rustc prints for every one of those shapes. What erasure cannot do is check how
+  long a borrow lives, so a program rustc's borrow checker rejects compiles and runs
+  here, and behaves exactly as written. Two mutable borrows of one place is the
+  shape to hold in mind:
+
+  ```rust
+  let mut x = 1;
+  let a = &mut x;
+  let b = &mut x;   // rustc: E0499, `x` is already mutably borrowed
+  *a = 2;
+  *b = 3;
+  println!("{}", x); // prints 3 here; rustc builds nothing at all
+  ```
+
+  A reference field is accepted with or without the lifetime rustc requires written
+  on it, so `struct Holder { node: &N }` — rustc's `E0106` — compiles here too, and
+  the field is a pointer this build stores and reads. Mutability is not a lifetime
+  and is not erased: `&` and `&mut` stay different types, so a write through a `&`
+  is `E0594` here as it is in rustc, and a function that returns a reference is still
+  refused by name (`refusals/ref_return.rs`) because the referent it would hand back
+  may be a local.
+
 - **The `alloc`/`core` import surface, and what it does not carry.** `extern crate
   alloc;` binds a shipped `alloc` module (`__busty_alloc_crate` in
   `crates/busty-driver/src/pipeline.rs`), so `alloc::vec`, `alloc::string`,
@@ -647,9 +675,11 @@ because they are runtime behaviour this layer deliberately does not implement:
   takes 2.8 s and laid out one element per line it takes 80 ms, so a generated table
   belongs one element per line. Within the bound codegen's cost does not grow with
   the length: the array is filled element by element into its stack slot, a repeat in
-  a loop. A `&[T]` is a field or a
-  return type only where a reference is (`E0106` for the field, because rustc
-  wants a lifetime there too), so a slice cannot outlive its array.
+  a loop. A `&[T]` is a field only where a reference is not: a slice field is
+  still refused by name (`E0106`), because a slice is a fat pointer this build has
+  no storage for — the lifetime a field would also need is erased (`p53_lifetimes`),
+  the length is what this layer does not keep. A slice as a *return* type is refused
+  with the other reference returns.
 - **`for` and `[v; N]` name what they refuse.** The loop's binding is `&T` for a
   struct element, exactly as rustc's is, so `for p in &ps { p.x = 1 }` is the same
   `E0594` here. A scalar element has no `&T` type in this build, so its binding is
@@ -717,11 +747,10 @@ because they are runtime behaviour this layer deliberately does not implement:
   (`refusals/assign_temporary_field.rs`) writes to a temporary's field, which rustc
   compiles and this build has no place for, so it is refused by name.
 - **Recursion by value.** A type that contains itself with no indirection is
-  rustc's `E0072` here too (`refusals/recursive_type.rs`), and a reference field
-  needs a lifetime parameter, which this build refuses as `E0106`
-  (`refusals/ref_field.rs`). So the recursive shapes here are a recursive
-  *function* over values, not a recursive *type*: a list or a tree needs `Box` or a
-  lifetime-annotated `&`, and both sit above this layer.
+  rustc's `E0072` here too (`refusals/recursive_type.rs`). A reference field is
+  accepted — with its lifetime written or without it (`p53_lifetimes`), because the
+  lifetime is erased and the field is a pointer this build stores — so a list or a
+  tree built from `&` is a shape this layer compiles and never checks.
 
 - **Traits, associated types, and what a generic body promises.** A trait declares
   `type Buffer;` with bounds (`type Buffer: Show + 'static;`), an impl binds it

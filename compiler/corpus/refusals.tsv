@@ -46,7 +46,6 @@ deep_source_nesting.rs	BUSTY002	a source nested more than 2048 levels deep
 deep_unary_run.rs	BUSTY002	an expression built from a run of more than 512 prefix operators
 match_guard.rs	BUSTY002	a `match` arm with a guard
 recursive_type.rs	E0072	recursive type `Node` has infinite size
-ref_field.rs	E0106	missing lifetime specifier
 ref_return.rs	BUSTY002	a function that returns a reference
 unknown_type.rs	E0425	cannot find type `Nope` in this scope
 missing_field.rs	E0063	missing field `y` in initializer of `P`
