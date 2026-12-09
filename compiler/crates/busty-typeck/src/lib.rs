@@ -92,6 +92,33 @@ const UNIMPLEMENTED_TEXT_METHODS: [&str; 19] = [
     "as_bytes",
 ];
 
+/// The `Option` methods rustc has and this build does not. Like the `Vec` list,
+/// these are named so a call is `BUSTY002`, "not built yet" — which a build system
+/// reads as a gap — rather than `E0599`, which would say no such method exists on
+/// a type that has it in rustc's library.
+const UNIMPLEMENTED_OPTION_METHODS: [&str; 20] = [
+    "map",
+    "and_then",
+    "or_else",
+    "or",
+    "filter_map",
+    "flatten",
+    "take",
+    "replace",
+    "insert",
+    "get_or_insert",
+    "get_or_insert_with",
+    "as_ref",
+    "as_mut",
+    "iter",
+    "iter_mut",
+    "zip",
+    "xor",
+    "inspect",
+    "cloned",
+    "copied",
+];
+
 const UNIMPLEMENTED_VEC_METHODS: [&str; 20] = [
     "is_empty",
     "insert",
@@ -7216,7 +7243,7 @@ impl<'a> Checker<'a> {
                 let through = |place: &TPlace, ty: Ty| TExpr { ty, span: receiver_expr.span, kind: TExprKind::Read { place: place.clone() } };
                 let arity = match name {
                     "push" => 1,
-                    "len" | "capacity" | "pop" | "next" | "clear" => 0,
+                    "len" | "capacity" | "pop" | "clear" => 0,
                     _ => usize::MAX,
                 };
                 if arity != usize::MAX && arity != args.len() {
@@ -7276,15 +7303,6 @@ impl<'a> Checker<'a> {
                         writer(self)?;
                         let value = through(&place, receiver_expr.ty);
                         return Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::VecPop(Box::new(value)) });
-                    }
-                    // `v.next()`: the vector read as a materialised iterator — its
-                    // first element, with the rest left in the vector for the next
-                    // call. rustc's `Iterator::next` on the adapters these build is
-                    // the same value: an adapter's cursor is where the rest lives.
-                    "next" => {
-                        writer(self)?;
-                        let value = through(&place, receiver_expr.ty);
-                        return Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::VecNext(Box::new(value)) });
                     }
                     "clear" => {
                         writer(self)?;
@@ -7548,7 +7566,6 @@ impl<'a> Checker<'a> {
                 // `FnOnce(&T) -> bool`, and a closure written in place is checked
                 // against exactly that.
                 if let ("filter", 1) = (name, args.len()) {
-                    let elem_ty = elem.ty();
                     let seen = match elem {
                         ElemTy::Adt(def) => Ty::Ref { def, mutable: false },
                         other => Ty::PrimRef { elem: other, mutable: false },
@@ -7641,6 +7658,10 @@ impl<'a> Checker<'a> {
                         span,
                         kind: TExprKind::OptionUnwrapOrElse { option: Box::new(receiver_expr), closure: Box::new(closure) },
                     });
+                }
+                if UNIMPLEMENTED_OPTION_METHODS.contains(&name) {
+                    refusal(self.diags, span, &format!("an `Option` method this build does not implement (`{name}`)"));
+                    return Err(());
                 }
             }
             // `Option<&T>`: what `get` returns. `unwrap_or` reads the payload or

@@ -1366,6 +1366,26 @@ because they are runtime behaviour this layer deliberately does not implement:
     an item is a copy a write would not reach the sequence through, the second
     because a pair is a tuple, which this build has no type for. `zip`, `flat_map`,
     `fold`, `any`, `all`, `find` and `position` are not implemented.
+- **`Option`'s adapters, and `iter::once`, answer with vectors.** `o.filter(f)`
+  answers an `Option`, `o.into_iter()` the vector of nought or one, `iter::once(x)`
+  the vector of one, and `v.chain(w)` a third vector holding `v`'s elements and
+  then `w`'s — `w` is a vector, an array, a slice or an `Option`, since that is
+  what `IntoIterator` would have taken. The values and their order are rustc's;
+  the allocations are not. rustc's `option::IntoIter`, `Chain` and `Once` are
+  adapters that allocate nothing, and each of these is a buffer: `once` allocates
+  for its one element, `chain` moves both sides into a new buffer and releases
+  both, `into_iter` allocates only when the option has a payload. A program that
+  observes what it allocated would see the difference; `p50_iter_adapters` prints
+  only values and order, which are the same. `next` on such a vector *is* the
+  cursor step — the head comes out and every element after it moves down one, so
+  what is left is what rustc's adapter would still have to yield — and the move is
+  a backend step rather than a loop of index writes, because a write releases what
+  the slot held and for an element that owns a buffer that buffer belongs to its
+  neighbour once it has moved. The rest of the family is refused by name with
+  `BUSTY002` (`map`, `and_then`, `or_else`, `filter_map`, `take`, `zip` and the
+  rest of `UNIMPLEMENTED_OPTION_METHODS`), and `iter::empty`/`iter::repeat` are
+  not declared at all: the module carries `once`, which is what the commands this
+  build runs are built out of.
 - **`cfg!` is decided from this compiler's own table, not from rustc's release.**
   It is folded against the same `CfgSet` a `#[cfg]` attribute is judged by, so an
   item and an expression cannot disagree about one build, and the set is
