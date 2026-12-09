@@ -2,7 +2,7 @@
   "tool": "floor_peak.py",
   "label": "bustc-debug-empty",
   "compiler": "compiler/target/debug/bustc",
-  "case": "/tmp/empty-b128.rs",
+  "case": "e2.rs",
   "argv": [
     "--edition",
     "2024",
@@ -10,23 +10,23 @@
     "floor_probe",
     "--crate-type",
     "lib",
-    "/tmp/empty-b128.rs",
+    "/tmp/e2.rs",
     "-o",
-    "/tmp/floor-peak-a29wt7px/out.rlib"
+    "/tmp/floor-peak-qg_i2ifq/out.rlib"
   ],
   "exit": 0,
-  "wall_ms": 604.7,
-  "samples": 124,
+  "wall_ms": 477.2,
+  "samples": 111,
   "thread_peak": 2,
-  "peak_rss_kb": 15048,
-  "peak_pss_kb": 13088,
-  "peak_private_dirty_kb": 6676,
-  "peak_anonymous_kb": 6676,
-  "ru_maxrss_kb_unusable": 14964,
+  "peak_rss_kb": 15088,
+  "peak_pss_kb": 13128,
+  "peak_private_dirty_kb": 6680,
+  "peak_anonymous_kb": 6680,
+  "ru_maxrss_kb_unusable": 15044,
   "buckets": {
     "compiler/target/debug/bustc": {
-      "rss_kb": 6708,
-      "pss_kb": 6708,
+      "rss_kb": 6744,
+      "pss_kb": 6744,
       "private_dirty_kb": 308,
       "shared_clean_kb": 0,
       "regions": 4,
@@ -39,14 +39,14 @@
       "pss_kb": 6292,
       "private_dirty_kb": 6292,
       "shared_clean_kb": 0,
-      "regions": 13,
+      "regions": 14,
       "files": []
     },
     "/usr/lib/libc.so.6": {
-      "rss_kb": 1512,
+      "rss_kb": 1448,
       "pss_kb": 31,
       "private_dirty_kb": 24,
-      "shared_clean_kb": 1488,
+      "shared_clean_kb": 1424,
       "regions": 5,
       "files": [
         "libc.so.6"
@@ -131,5 +131,8 @@
       "files": []
     }
   },
-  "note": "peak_rss_kb is smaps_rollup.Rss of the child alone; ru_maxrss is recorded and not used"
+  "note": "peak_rss_kb is smaps_rollup.Rss of the child alone; ru_maxrss is recorded and not used",
+  "walk_rss_kb": 15020,
+  "walk_pss_kb": 13120,
+  "walk_over_rollup_pct": -0.5
 }

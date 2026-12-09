@@ -25,7 +25,7 @@ there measures Python. The sampler skips samples until `/proc/<pid>/exe` names
 something other than the interpreter.
 
 One JSON object on stdout; `--out` writes the same object. Exit 0 measured, 2 for bad
-input or a missing compiler.
+input, a missing compiler, a compile that failed, or one too short to sample at all.
 
   ./scripts/floor_peak.py --compiler rustc --case /tmp/empty.rs --out /tmp/rc-empty.json
   ./scripts/floor_peak.py --compiler compiler/target/release/bustc --case bench/hello/main.rs \
@@ -42,6 +42,14 @@ import time
 
 SAMPLE_S = 0.002
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _portable(path):
+    """A committed artifact must not carry this host's home directory."""
+    for prefix in (ROOT + "/", os.path.expanduser("~") + "/", tempfile.gettempdir() + "/"):
+        if path.startswith(prefix):
+            return path[len(prefix):]
+    return path
 
 
 def parse_kb(line):
@@ -182,6 +190,17 @@ def compose(best):
     return out
 
 
+def walk_totals(buckets):
+    """The walk's own sum, and how far it sits from the rollup peak.
+
+    A region walk is not atomic: pages can move between the walk and the rollup read,
+    so the buckets sum above or below the peak (measured: +6.3% one run, -1% another).
+    Composing must therefore be read as shares of the *walk*, not of the peak.
+    """
+    return {"walk_rss_kb": sum(v["rss_kb"] for v in buckets.values()),
+            "walk_pss_kb": sum(v["pss_kb"] for v in buckets.values())}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--compiler", required=True, help="rustc, or a path to a bustc binary")
@@ -222,9 +241,16 @@ def main():
                "buckets": compose(best) if best else {},
                "note": "peak_rss_kb is smaps_rollup.Rss of the child alone; ru_maxrss is "
                        "recorded and not used"}
+    payload.update(walk_totals(payload["buckets"]) if payload["buckets"] else
+                   {"walk_rss_kb": None, "walk_pss_kb": None})
+    if payload["walk_rss_kb"] and payload["peak_rss_kb"]:
+        payload["walk_over_rollup_pct"] = round(
+            100.0 * (payload["walk_rss_kb"] - payload["peak_rss_kb"]) / payload["peak_rss_kb"], 1)
     for bucket in payload["buckets"].values():
-        bucket["files"] = [f.replace(ROOT + "/", "") for f in bucket["files"]]
-    payload["buckets"] = {k.replace(ROOT + "/", ""): v for k, v in payload["buckets"].items()}
+        bucket["files"] = [_portable(f) for f in bucket["files"]]
+    payload["buckets"] = {_portable(k): v for k, v in payload["buckets"].items()}
+    payload["compiler"] = _portable(payload["compiler"])
+    payload["case"] = _portable(payload["case"])
     with open(out, "w") as f:
         json.dump(payload, f, indent=2)
     if args.text:
@@ -240,6 +266,12 @@ def main():
     else:
         print(json.dumps({k: payload[k] for k in ("label", "peak_rss_kb", "peak_pss_kb",
                                                   "samples", "thread_peak")}))
+    if payload["exit"] != 0 or not payload["peak_rss_kb"]:
+        # A compile that failed, or one too short to sample, is not a floor.
+        sys.stderr.write(json.dumps({"error": "no peak measured", "label": label,
+                                     "exit": payload["exit"],
+                                     "samples": payload["samples"]}) + "\n")
+        return 2
     return 0
 
 

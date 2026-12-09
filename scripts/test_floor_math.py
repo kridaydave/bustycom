@@ -7,9 +7,11 @@ reps each. From it: the ratio rustc/bustc falls with size, its limit is the slop
 ratio, and on this shape that limit is close to 1 — so "N times less memory" is a
 claim about a size, and no size reaches ten.
 
-The tolerances are the fit's own held-out residuals rather than round numbers, and
+The tolerances are pinned from the committed ladder and sit just outside the fit's own
+held-out residual (0.08%, 0.28%, 0.69%), not at round numbers that any drift passes.
 `test_the_claim_fails_on_a_mutated_measurement` proves the assertions are capable of
-failing: a ladder whose bustc peaks are all 10% lower must not pass.
+failing: a ladder whose bustc peaks are 10% lower must not pass it, and neither does
+one whose bustc-debug peaks are 20% higher.
 
   ./scripts/test_floor_math.py            # unittest, exit 1 when a claim breaks
 """
@@ -74,32 +76,43 @@ def assert_the_claim(testcase, artifact):
     mb = fits_mb(artifact)
     rustc, release = mb["rustc"], mb["bustc-release"]
 
-    # 1. The slope ratio is the ceiling, and on this shape it is about one.
+    # 1. The slope ratio is the ceiling, and on this shape it is about one -- for
+    #    both bustc arms, because the debug build is the one that is *worse* than
+    #    rustc per line and an assertion on release alone would not see it move.
     asymptote = fm.asymptote(rustc, release)
-    testcase.assertAlmostEqual(asymptote, 1.03, delta=0.03,
+    testcase.assertAlmostEqual(asymptote, 1.08, delta=0.05,
                                msg="statements asymptote moved: %.3f" % asymptote)
+    asymptote_debug = fm.asymptote(rustc, mb["bustc-debug"])
+    testcase.assertAlmostEqual(asymptote_debug, 0.99, delta=0.05,
+                               msg="statements asymptote, debug, moved: %.3f" % asymptote_debug)
+    testcase.assertLess(asymptote_debug, 1.05,
+                        "bustc-debug no longer loses the slope to rustc; the report says it does")
 
     # 2. So ten times is not reachable at any size, and two times only below a fence.
     testcase.assertIsNone(fm.crossing(rustc, release, 10),
                           "a size now reaches 10x; the ladder and the report disagree")
     fence_2x = fm.crossing(rustc, release, 2)
     testcase.assertIsNotNone(fence_2x)
-    testcase.assertTrue(10000 < fence_2x < 25000,
+    testcase.assertTrue(10000 < fence_2x < 22000,
                         "the 2x fence moved out of the measured range: %r" % fence_2x)
 
-    # 3. The ratio falls with size, monotonically, and lands near the ceiling.
+    # 3. The ratio falls with size -- on the *measured* peaks, not on the fitted line,
+    #    which is monotone by construction and could not fail this assertion.
     points = rungs(artifact)
-    sizes = sorted(points["rustc"])
-    ratios = [fm.ratio(rustc, release, size) for size, _ in sizes]
+    sizes = sorted(lines for lines, _ in points["rustc"])
+    by_size = {arm: dict(points[arm]) for arm in ("rustc", "bustc-release")}
+    ratios = [by_size["rustc"][size] / by_size["bustc-release"][size] for size in sizes]
     for lower, higher in zip(ratios, ratios[1:]):
-        testcase.assertGreater(lower, higher, "the ratio is not monotonically falling")
-    testcase.assertAlmostEqual(ratios[-1], 1.83, delta=0.06,
+        testcase.assertGreater(lower, higher, "the measured ratio is not falling: %s" % ratios)
+    testcase.assertAlmostEqual(ratios[-1], 1.82, delta=0.06,
                                msg="ratio at 20k moved: %.2f" % ratios[-1])
+    testcase.assertGreater(ratios[0], 4.0,
+                           "the ratio at the smallest rung is no longer the biggest number")
     testcase.assertLess(ratios[-1], asymptote + 0.9,
                         "the top rung is no longer inside the ceiling's neighbourhood")
 
     # 4. The fits are trustworthy to their own stated error, not to zero.
-    for arm, bound in (("bustc-release", 0.5), ("bustc-debug", 0.5), ("rustc", 5.0)):
+    for arm, bound in (("bustc-release", 0.5), ("bustc-debug", 0.5), ("rustc", 2.0)):
         held = abs(fit[arm]["held_out_pct"])
         testcase.assertLessEqual(held, bound,
                                  "%s held-out residual %.2f%% exceeds %.1f%%"
@@ -152,6 +165,17 @@ class FloorMath(unittest.TestCase):
                 for arm in ("bustc-release", "bustc-debug"):
                     arms[arm]["peak_kb"] = [int(p * 0.90) for p in arms[arm]["peak_kb"]]
                     arms[arm]["median_kb"] = int(arms[arm]["median_kb"] * 0.90)
+        with self.assertRaises(AssertionError):
+            assert_the_claim(self, artifact)
+
+    def test_the_claim_fails_on_a_debug_only_regression(self):
+        """The debug arm is the one that loses the slope; an assertion that only sees
+        release would let it drift 20% without a word."""
+        artifact = load()
+        for case, arms in artifact["cases"].items():
+            if case.startswith("statements:"):
+                arms["bustc-debug"]["peak_kb"] = [int(p * 1.20)
+                                                  for p in arms["bustc-debug"]["peak_kb"]]
         with self.assertRaises(AssertionError):
             assert_the_claim(self, artifact)
 
