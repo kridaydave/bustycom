@@ -212,10 +212,15 @@ plus payload slots):
     expression node: 8.06 + 4x1.2 (edges) + payloads            ≈ 16 B
     whole tree: 2,000 x 16 + 10,503 x 16 = 200 kB, i.e. ~96 kB per 1k lines
 
-That is **13.2x** on the boxed 1,263.7 kB per 1k lines — the target the census set —
-and it is an estimate (labelled as one), not a measurement: what the branch actually
-measures is in `reports/BUST-129.md`, along with what a run that stops at the parse
-boundary held.
+That is **13.2x** on the boxed 1,263.7 kB per 1k lines — the target the census set — and
+it is an estimate. The measurement is 18.10 B/node and 11.59x, and the 2.1 B of
+difference is the part of a node the estimate had no row for: **a node carries more than
+one span**. A `let`, a method, a field, a call and an assignment place each carry a
+second span — the one an "unknown name" or "cannot assign" diagnostic points at — and
+the first build that omitted them round-tripped into the wrong tree and was caught by
+the round-trip test. With them the tree is lossless at 18.10 B per node; without them it
+was 16.39 and wrong. That is the honest cost of the rung: 1.7 B per node for
+diagnostics that point at the name rather than at the whole expression.
 
 Implementation: `compiler/crates/busty-syntax/src/arena.rs`, the `BUSTY_AST_ARENA`
 mode that builds a body both ways, and `scripts/ast_arena.py`.
