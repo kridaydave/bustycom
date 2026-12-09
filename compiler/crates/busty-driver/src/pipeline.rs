@@ -1825,6 +1825,11 @@ is no point between them to stop at; the boundaries are {}.",
         if inv.test && !append_test_harness(s, &mut parsed.items) {
             return finish(s, inv, input_path.as_deref());
         }
+        // The token streams are what a `macro_rules!` matcher reads, and expansion
+        // is over: nothing below this line looks at an item's source again, so the
+        // copy of the crate held as token trees goes back here rather than at the
+        // end of the compile. It is the largest thing the parsed list holds.
+        busty_syntax::drop_tokens(&mut parsed.items);
         // 4. Lower into the flat store. One item, one row; the store's arenas are
         //    the budget, and nothing here is kept per file.
         s.trace.push(Phase::Lower);
