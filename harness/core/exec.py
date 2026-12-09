@@ -1,15 +1,25 @@
 """One measured process run.
 
 fork + execvpe + wait4, so wall time, CPU, and max RSS come from the same
-sample. A background thread polls /proc for tree-wide RSS and PSS when asked,
-eagerly for the first 20 ms and every 10 ms after that.
+sample. A background thread polls /proc for the child's own `VmHWM` from exec to
+exit, and another polls the whole tree's RSS and PSS when asked, eagerly for the
+first 20 ms and every 10 ms after that.
 
-Three peaks, three meanings:
-  maxrss_kb     the exact per-process high-water mark from wait4 (ru_maxrss)
-  tree_rss_kb   the sum of VmRSS over the process tree, sampled at 10 ms: shared
-                pages count once per process, so a parallel build is overstated
-  tree_pss_kb   the sum of Pss from smaps_rollup over the tree, sampled: shared
-                pages are split by mapping, so it does not overstate a build
+Four peaks, four meanings — and two of them are not "the process peak":
+  process_hwm_kb  the child's own `VmHWM` from /proc, sampled every 2 ms from the
+                  moment /proc/<pid>/exe names the program until it exits. This is
+                  the compiler's own peak, and it is the number to quote.
+  maxrss_kb       `wait4`'s `ru_maxrss`. The kernel initialises it at `fork` to
+                  the *caller's* resident set and `exec` does not reset it, so it
+                  is the parent's size at fork or the child's peak, whichever is
+                  larger: `/bin/true` forked from a 214 MB harness reports
+                  210,492 kB. Kept under its own name because it is the whole
+                  reaped-tree figure a build question wants, and because it is
+                  what caught this defect.
+  tree_rss_kb     the sum of VmRSS over the process tree, sampled at 10 ms: shared
+                  pages count once per process, so a parallel build is overstated
+  tree_pss_kb     the sum of Pss from smaps_rollup over the tree, sampled: shared
+                  pages are split by mapping, so it does not overstate a build
 
 A process shorter than one poll interval cannot be sampled at all. The sampler
 polls eagerly (1 ms for the first 20 ms, then 10 ms), and when even that misses
@@ -28,6 +38,7 @@ never subtracted from a peak.
 """
 
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -49,6 +60,22 @@ _pss = smp._PSS
 tree_rss_kb = smp.tree_rss_kb
 tree_pss_kb = smp.tree_pss_kb
 _Sampler = smp.TreeSampler
+_HwmSampler = smp.HwmSampler
+_hwm_kb = smp.hwm_kb
+
+
+def _program_path(cmd, cwd, env) -> str:
+    """The file `execvpe` will exec, resolved the way the child would see it.
+
+    Only a name is needed — the sampler compares it with /proc/<pid>/exe to know
+    the exec has happened — so a name that cannot be resolved is "" and the
+    sampler falls back to "any program that is not the parent's own".
+    """
+    program = cmd[0]
+    if os.sep in program:
+        return os.path.realpath(os.path.join(cwd, program))
+    found = shutil.which(program, path=env.get("PATH", ""))
+    return os.path.realpath(found) if found else ""
 
 
 def run(cmd, cwd=".", env=None, timeout=900, monitor_tree=False, stdin_text="",
@@ -63,6 +90,10 @@ def run(cmd, cwd=".", env=None, timeout=900, monitor_tree=False, stdin_text="",
     if stamp_rows:
         srd, swr = os.pipe()
     start = time.perf_counter_ns()
+    # The floor `ru_maxrss` will carry, recorded so a row can show whose size it
+    # is. Read before the fork, because that is when the kernel takes it.
+    parent_rss = _rss_kb(os.getpid())
+    expect = _program_path(cmd, cwd, env)
     pid = os.fork()
     if pid == 0:  # child
         try:
@@ -120,6 +151,10 @@ def run(cmd, cwd=".", env=None, timeout=900, monitor_tree=False, stdin_text="",
         stamp_thread = threading.Thread(target=_drain, daemon=True)
         stamp_thread.start()
 
+    # The compiler's own peak costs one /proc read every 2 ms and is the number a
+    # memory row quotes; it is always taken, tree monitor or not.
+    hwm = _HwmSampler(pid, expect or None, os.path.basename(cmd[0]), read=_hwm_kb)
+    hwm.start()
     sampler = None
     if monitor_tree:
         # The readers are handed over, not looked up inside the sampler, so a
@@ -130,8 +165,13 @@ def run(cmd, cwd=".", env=None, timeout=900, monitor_tree=False, stdin_text="",
     status = ru = None
     timed_out = False
     while True:
-        wpid, status, ru = os.wait4(pid, os.WNOHANG)
-        if wpid == pid:
+        # `WNOWAIT` looks at the exit without reaping it, so the last `VmHWM`
+        # reading still finds /proc/<pid> — a reaped child's peak can no longer
+        # be read at all, and the tail of a build is where the peak usually is.
+        exited = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+        if exited:
+            hwm.sample()
+            _, status, ru = os.wait4(pid, 0)
             break
         if (time.perf_counter_ns() - start) / 1e9 > timeout:
             timed_out = True
@@ -143,6 +183,8 @@ def run(cmd, cwd=".", env=None, timeout=900, monitor_tree=False, stdin_text="",
             break
         time.sleep(0.005)
     wall_ms = (time.perf_counter_ns() - start) / 1e6
+    hwm.stop.set()
+    hwm.join()
     if stamp_thread:
         # The child's exit closes the pipe's write end, so this is the last row.
         stamp_thread.join(timeout=5)
@@ -176,10 +218,17 @@ def run(cmd, cwd=".", env=None, timeout=900, monitor_tree=False, stdin_text="",
         "user_ms": round(ru.ru_utime * 1000, 4) if ru else None,
         "sys_ms": round(ru.ru_stime * 1000, 4) if ru else None,
         "cpu_ms": round((ru.ru_utime + ru.ru_stime) * 1000, 4) if ru else None,
-        # Exact per-process peak, straight from the kernel's accounting. `fork`
-        # hands the child the parent's resident set, so this carries the parent's
-        # RSS at fork as a floor; `/bin/true` through this same path is that floor.
+        # The child's own peak, sampled from exec to exit. This is the number to
+        # quote for "how much memory did this process use"; null when the process
+        # exited before the exec gate opened, never zero.
+        "process_hwm_kb": hwm.peak if hwm.samples else None,
+        "hwm_samples": hwm.samples,
+        "hwm_peak_at_s": hwm.peak_at_s if hwm.samples else None,
+        # `wait4`'s figure. Its floor is the *parent's* resident set at fork
+        # (`exec` does not reset it), recorded here so a row shows whose size the
+        # number is: `/bin/true` from a 214 MB harness reads 210,492 kB.
         "maxrss_kb": maxrss,
+        "maxrss_includes_parent_kb": parent_rss,
         # Sampled tree peaks; RSS double counts shared pages, PSS does not.
         "tree_rss_kb": tree_rss,
         # A peak the sampler never observed is null, not zero: a number the
@@ -199,7 +248,12 @@ def run(cmd, cwd=".", env=None, timeout=900, monitor_tree=False, stdin_text="",
         rec["rss_samples"] = sampler.tree_samples
         rec["rss_interval_s"] = round(sampler.interval_s, 4)
         rec["rss_peak_at_s"] = sampler.peak_at_s
-        rec["rss_gap"] = smp.gap(tree_rss, maxrss)
+        # The GAP's floor is the process's *own* peak: a parent-inclusive floor
+        # hides memory, because anything the child holds below the harness's size
+        # stops counting as outside the process. Rows carry which floor was used.
+        floor = hwm.peak if hwm.samples else maxrss
+        rec["rss_gap"] = smp.gap(tree_rss, floor)
+        rec["rss_gap_basis"] = "process_hwm_kb" if hwm.samples else "maxrss_kb"
         if series_path:
             try:
                 sampler.write_series(series_path)
@@ -227,7 +281,7 @@ def run(cmd, cwd=".", env=None, timeout=900, monitor_tree=False, stdin_text="",
             rec["tree_pss_unmeasured"] = (
                 f"the process tree exited inside one poll interval "
                 f"({wall_ms:.1f} ms wall), so no Pss sample landed; "
-                f"ru_maxrss is the exact peak")
+                f"process_hwm_kb is the process's own peak")
     rec["stdout"] = slurp(out_file)
     rec["stderr"] = slurp(err_file)
     return finish(rec, capture_head, stderr_keep_path)

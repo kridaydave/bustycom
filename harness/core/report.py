@@ -46,7 +46,7 @@ def write_report(run, summary: dict, plan) -> str:
         lines.append("")
 
     lines += ["## numbers", "",
-              "| group | variant | n | median | p25–p75 | range | maxrss MB | tree pss MB | out | drift |",
+              "| group | variant | n | median | p25–p75 | range | peak MB | tree pss MB | out | drift |",
               "|---|---|---:|---:|---|---|---:|---:|---:|---:|"]
     for group in sorted(summary):
         if group == "vs_baseline":
@@ -63,8 +63,10 @@ def write_report(run, summary: dict, plan) -> str:
                 drift=_pct(e.get("drift_pct")) if e.get("n", 0) >= 5 else "-",
             ))
     lines += ["",
-              "maxrss is the exact per-process high-water mark; tree pss is the sampled",
-              "process-tree peak, shared pages split by mapping. No peak is a mean.", ""]
+              "peak is the process's own VmHWM, sampled from exec to exit; tree pss is the",
+              "sampled process-tree peak, shared pages split by mapping. No peak is a mean.",
+              "`maxrss_mb` in the JSON is the same question through `wait4`, and carries this",
+              "harness's own resident set as its floor.", ""]
 
     sized = [(g, v, e) for g in sorted(summary) if g != "vs_baseline"
              for v, e in sorted(summary[g].items()) if e.get("sizes")]

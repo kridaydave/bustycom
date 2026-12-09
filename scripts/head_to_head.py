@@ -28,11 +28,16 @@ Inputs come in two classes:
 
 Per arm and rep:
 
-  process peak   `wait4` ru_maxrss, kB. The exact high-water mark of the compiler
-                 process, from the instrument every peak here is read from.
+  process peak   the compiler process's own `VmHWM`, kB, sampled every 2 ms from
+                 the moment `/proc/<pid>/exe` names it until it exits. The
+                 `wait4` ru_maxrss that used to be this column is carried beside
+                 it as `process_maxrss_kb`, because it is not the child's peak:
+                 the kernel initialises it at `fork` to the *caller's* resident
+                 set and `exec` does not reset it, so a harness that is 20 MB
+                 heavy reads 20 MB as its child's floor.
   tree peak      the sum of VmRSS over the compiler's process tree, 10 ms
                  sampler. It counts a backend the compiler spawns; on a single
-                 process it reads at or just under ru_maxrss.
+                 process it reads at or just under the process peak.
   tree PSS       the same tree, Pss, so a shared page is not counted per process.
   wall           recorded on every row and never gated: a shared runner cannot
                  claim it, and RSS and byte counts survive one.
@@ -308,10 +313,18 @@ def _run_arm(compiler, entry, index, out_dir, timeout):
         os.remove(path)
     rec = ex.run(argv_for(compiler, entry, path), cwd=COMPILER_DIR, timeout=timeout,
                  monitor_tree=True, rss_interval_s=SAMPLE_INTERVAL_S, capture_head=CAPTURE)
+    # The process peak is the child's own `VmHWM`, not `ru_maxrss`: that figure
+    # carries this harness's resident set at fork as a floor. The floor is kept
+    # on the row so a reader can see how much of it was the harness.
+    hwm = rec.get("process_hwm_kb")
     return {
         "exit": rec.get("exit"),
         "timed_out": bool(rec.get("timed_out")),
-        "process_peak_kb": rec.get("maxrss_kb"),
+        "process_peak_kb": hwm if hwm else rec.get("maxrss_kb"),
+        "process_hwm_kb": hwm,
+        "process_maxrss_kb": rec.get("maxrss_kb"),
+        "process_peak_basis": "process_hwm_kb" if hwm else "maxrss_kb",
+        "hwm_samples": rec.get("hwm_samples"),
         "tree_peak_kb": rec.get("tree_rss_kb"),
         "tree_pss_kb": rec.get("tree_pss_kb"),
         "tree_samples": rec.get("tree_samples"),
@@ -372,6 +385,11 @@ def _arm_summary(runs):
         "median_mb": _mb(_median(peaks)),
         "process_peak_kb": process,
         "process_median_mb": _mb(_median(process)),
+        # Both the child's own peak and the parent-inclusive `ru_maxrss`, so a
+        # reader can see which one the row is and how big the harness was.
+        "process_hwm_kb": [r.get("process_hwm_kb") for r in kept],
+        "process_maxrss_kb": [r.get("process_maxrss_kb") for r in kept],
+        "process_peak_basis": sorted({r.get("process_peak_basis") or "maxrss_kb" for r in kept}),
         "tree_peak_kb": tree,
         "tree_median_mb": _mb(_median(tree)),
         "spread_kb": (max(peaks) - min(peaks)) if len(peaks) > 1 else 0,
@@ -465,8 +483,12 @@ def attribution(entry, bustc, out_dir, timeout):
     cmd = argv_for(bustc, entry, out_path) + ["--print=busty-memory"]
     rec = ex.run(cmd, cwd=COMPILER_DIR, timeout=timeout, env=env, monitor_tree=True,
                  rss_interval_s=SAMPLE_INTERVAL_S, capture_head=CAPTURE)
-    payload = {"exit": rec.get("exit"), "peak_kb": rec.get("maxrss_kb"),
-               "peak_mb": _mb(rec.get("maxrss_kb")), "wall_ms": rec.get("wall_ms"),
+    # The peak this run is read against is the compiler's own `VmHWM`; the
+    # `ru_maxrss` figure sits beside it, because it carries the harness's size.
+    peak_kb = rec.get("process_hwm_kb") or rec.get("maxrss_kb")
+    payload = {"exit": rec.get("exit"), "peak_kb": peak_kb,
+               "peak_mb": _mb(peak_kb), "peak_basis": rec.get("process_hwm_kb") and "process_hwm_kb" or "maxrss_kb",
+               "maxrss_kb": rec.get("maxrss_kb"), "wall_ms": rec.get("wall_ms"),
                "phase_path": (os.path.relpath(stamps, os.path.dirname(out_dir))
                               if os.path.exists(stamps) else None),
                "instrument": "one extra run: BUSTY_PHASE_STAMPS + --print=busty-memory, "
@@ -486,8 +508,8 @@ def attribution(entry, bustc, out_dir, timeout):
         if ranked:
             payload["peak_phase"] = ranked[0]["phase"]
             payload["peak_phase_kb"] = ranked[0]["vm_hwm_kb"]
-            if rec.get("maxrss_kb"):
-                payload["peak_phase_share"] = round(ranked[0]["vm_hwm_kb"] / rec["maxrss_kb"], 3)
+            if peak_kb:
+                payload["peak_phase_share"] = round(ranked[0]["vm_hwm_kb"] / peak_kb, 3)
         payload["prelude_rows"] = table.get("prelude_rows")
     arenas = {}
     for line in (rec.get("stdout_head") or "").splitlines():
@@ -499,8 +521,8 @@ def attribution(entry, bustc, out_dir, timeout):
         payload["arenas_bytes"] = arenas
         payload["arenas_bytes_total"] = total
         payload["arenas_mb"] = round(total / 1e6, 3)
-        if rec.get("maxrss_kb"):
-            payload["arenas_share_of_peak"] = round(total / 1000.0 / rec["maxrss_kb"], 3)
+        if peak_kb:
+            payload["arenas_share_of_peak"] = round(total / 1000.0 / peak_kb, 3)
     return payload
 
 

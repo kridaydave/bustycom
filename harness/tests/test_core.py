@@ -154,6 +154,33 @@ class PeaksTest(unittest.TestCase):
         self.assertGreater(rec["tree_pss_kb"], 0)
         self.assertGreater(rec["pss_samples"], 0)
 
+    def test_the_process_peak_is_the_child_and_not_the_harness(self):
+        """The reading that decided a whole report, pinned.
+
+        `wait4`'s `ru_maxrss` is initialised at `fork` to the *caller's* resident
+        set and `exec` does not reset it, so a small child spawned from a large
+        parent reports the parent: `/bin/true` from a 214 MB harness reads
+        210,492 kB. A 3 MB child spawned from a 40 MB parent is the same
+        experiment at a size a test can pay for: the child's own peak must read
+        as the child, `maxrss_kb` must carry the parent, and the row must say how
+        big that parent was.
+        """
+        ballast = bytearray(40 * 1024 * 1024)
+        for offset in range(0, len(ballast), 4096):
+            ballast[offset] = 1
+        rec = ex.run(["/bin/sh", "-c", "sleep 0.05"])
+        self.assertEqual(rec["exit"], 0)
+        hwm, maxrss = rec["process_hwm_kb"], rec["maxrss_kb"]
+        self.assertIsNotNone(hwm, "the child was alive for tens of ms; it must be sampled")
+        self.assertGreater(rec["hwm_samples"], 3)
+        # The parent-inclusive figure carries this process's own size, which the
+        # ballast has just made large; the child's own peak does not.
+        self.assertGreater(rec["maxrss_includes_parent_kb"], 40 * 1024)
+        self.assertGreater(maxrss, 30 * 1024)
+        self.assertLess(hwm, 10 * 1024)
+        self.assertLess(hwm, maxrss - 20 * 1024)
+        del ballast
+
     def test_a_one_to_three_ms_process_is_measured_or_unmeasured_never_zero(self):
         # /bin/true lives 1-3 ms, inside what used to be one 20 ms poll interval.
         # The eager sampler usually catches it; when it does not, the row carries
@@ -258,10 +285,15 @@ class PeaksTest(unittest.TestCase):
         result, meta, rows = run_plan({"name": "p", "defaults": {"reps": 2}, "cases": [
             {"group": "g", "variant": "sleep", "run": ["/bin/sh", "-c", "sleep 0.02"]}]}, tmp)
         self.assertEqual(result.status, "completed")
-        self.assertEqual(set(meta["peaks"]), {"maxrss_kb", "tree_rss_kb", "tree_pss_kb"})
+        self.assertEqual(set(meta["peaks"]),
+                         {"process_hwm_kb", "maxrss_kb", "tree_rss_kb", "tree_pss_kb"})
         entry = result.summary["g"]["sleep"]
         self.assertGreater(entry["tree_pss_mb"]["median"], 0)
+        # `rss_mb` is the process's own peak; the parent-inclusive `ru_maxrss` is
+        # a separate column, so the two can never be read as one number.
         self.assertGreater(entry["rss_mb"]["median"], 0)
+        self.assertGreater(entry["maxrss_mb"]["median"], 0)
+        self.assertLessEqual(entry["rss_mb"]["median"], entry["maxrss_mb"]["median"] + 1)
 
 
 class ArtifactsTest(unittest.TestCase):
