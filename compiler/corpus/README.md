@@ -118,6 +118,7 @@ comparison. Neither is a discovery.
 | `p54_str_order` | `&str` ordered by bytes: a difference inside the shorter string decides, a tie there is the shorter one first, empty against non-empty, a pair differing only past the shorter length, the whole `< <= > >=` family on equal strings, and the same order through `#[derive(PartialOrd, Ord)]` on a `&str` field |
 | `p54_array_of_instantiation` | an array whose element is a written instantiation: `[MaybeUninit::<u8>::uninit(); 4]` and `[MaybeUninit::<u16>::uninit(); 3]` with a payload read back at the element's own width, and a repeat over a `Copy` struct |
 | `p56_repr_usize` | `#[repr(usize)]` on two fieldless enums: the discriminant read through a `match`, an `as usize` cast of a variant, and an `as i64` cast of one whose discriminants start at zero |
+| `p49_build_script_glue` | `env::var` answering `Result<String, VarError>` with `VarError`'s `Display`, `Debug` and `==`, `String::split(char)` walked by a `for` loop and read segment by segment, a `const` declared inside a block, a function whose body ends in `process::exit` so the block types `!`, and `Option::unwrap_or_else` with a closure that answers the payload's type where the option is empty |
 
 <!-- /corpus:programs -->
 
@@ -1073,6 +1074,20 @@ because they are runtime behaviour this layer deliberately does not implement:
     time (they do not: it runs them one after the other). Two of these rigs
     running at once on one host would share that directory.
 
+- **`!` is nameable, and a block that cannot return has it.** `process::exit`
+  answers `!`, so `fn f() -> String { if c { return s } process::exit(1); }` types —
+  that is how a build script ends most of its functions — and so does
+  `let n: i64 = if c { 5 } else { process::exit(2) };`. A `!`-typed expression
+  coerces to whatever the position expects, which is rustc's rule; `p49_build_script_glue`
+  prints through both shapes and `conformance/corpus/process/env_var.rs` exits
+  through one. Before this, a body ending in `process::exit` was `E0308 expected
+  String, found ()` for a program rustc builds.
+- **A `const` declared inside a block is a typed `let`.** rustc folds the value at
+  compile time; this build reads it where it is written, which differs only in
+  *when* the value is computed, and a constant expression has nothing to compute
+  twice. Every other item written in a block is still refused by name. A `const`
+  in a block needs its type annotation, which rustc requires too.
+
 - **`std::process`, and the one thing it needs to say about safety.** A build
   script's characteristic program is: spawn `$RUSTC --version`, read stdout, split
   it on dots, parse a number out of it, print `cargo:rustc-cfg` lines. `p38_build_script`
@@ -1080,9 +1095,11 @@ because they are runtime behaviour this layer deliberately does not implement:
   are its pieces, each built twice and compared byte for byte. What the surface is:
   `Command::{new, arg, args, env, output}`, `Output::{status, stdout, stderr}`,
   `ExitStatus::{code, success}`, `str::split(char)` returning a `Split` whose
-  `next()` answers `Option<&str>`, `str::parse` for the ten integer widths, `?` on
-  an `Option`, `Option<T> == Option<T>` where `T` is a number, a `bool`, a
-  `char` or a `&str`, `Option::unwrap`, and `Result::ok`.
+  `next()` answers `Option<&str>` and which a `for` loop walks, `str::parse` for the
+  ten integer widths, `?` on an `Option`, `Option<T> == Option<T>` where `T` is a
+  number, a `bool`, a `char` or a `&str`, `Option::{unwrap, unwrap_or,
+  unwrap_or_else}`, `Result::ok`, and `process::exit` typed `!` — a body may end
+  with it and still answer a value (`p49_build_script_glue`'s `fail`).
 
   **What a spawned process inherits, and what this build can and cannot say about
   it.** `output()` runs the child with `execvp` after a `fork`: it inherits the
@@ -1130,7 +1147,11 @@ because they are runtime behaviour this layer deliberately does not implement:
   - **`str::split` takes one ASCII byte as its separator**, written as a literal:
     a wider `char` or a separator computed at run time is refused by name
     (`refusals/split_wide_separator.rs`), because the walk compares one byte per
-    step and answering the wrong segments would be worse than refusing.
+    step and answering the wrong segments would be worse than refusing. It is a
+    method on `&str` *and* on a `String` that is a place (the view, which is what
+    rustc's `Deref` gives it), read either with `next()` or as a `for` head —
+    `for part in text.split('.')` is a loop over `Split`, bound to `&str`
+    (`p49_build_script_glue`).
   - **`str::parse` takes its width from the expectation**, the way an unsuffixed
     literal does, so `let n: u32 = s.parse().unwrap()` and `fn f() -> Option<u32>`
     both work and `"1".parse::<u32>()` is refused (`refusals/parse_turbofish.rs`).
@@ -1143,11 +1164,17 @@ because they are runtime behaviour this layer deliberately does not implement:
     than a name. A leading `+` or `-` is read, a `-` on an unsigned width is an `Err`, and the
     digits are checked against the width's own limit, so `"4294967296".parse::<u32>`
     is `Err` and `"4294967295"` is not.
-  - **`env::var_os` answers an `OsString`, and `env::var` a `String`.** "Not set"
-    is told apart from "set to nothing", which is the one thing `var` cannot say.
-    A value that is not UTF-8 is read as its bytes into an `OsString` rather than
-    refused, and `to_str` on it — which is always `Some` here, see the path
-    divergence below — is how a program reads one.
+  - **`env::var` answers rustc's `Result<String, VarError>`.** Both variants are
+    rustc's, spelled `NotPresent` and `NotUnicode`, with `Display`
+    (`environment variable not found`), `Debug` (`NotPresent`), `PartialEq` and
+    `Clone`; `p49_build_script_glue` and `conformance/corpus/process/env_var.rs`
+    print all of them. One divergence, and `var` cannot reach it: every
+    `OsString` here is UTF-8, so `NotUnicode` is never answered, and a payload
+    cannot be bound through a `&` — which is what an enum's trait impls get — so
+    those four impls render that variant's payload as `..`. A program that writes
+    `VarError::NotUnicode(..)` by hand sees it; one that calls `var` cannot.
+    `env::var_os` is unchanged: `Option<OsString>`, "not set" told apart from "set
+    to nothing", and `to_str` always `Some` (see the path divergence below).
 
 - **Strings are built in, and bounded.** `String` is a type of this compiler's own,
   laid out as the three words a `Vec<u8>` is — a buffer, a length and a capacity —
