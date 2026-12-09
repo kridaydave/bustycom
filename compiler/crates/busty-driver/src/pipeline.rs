@@ -1730,6 +1730,10 @@ is no point between them to stop at; the boundaries are {}.",
         s.stamps.stamp(Phase::Parse, &s.store, &s.preludes());
         return finish(s, inv, input_path.as_deref());
     }
+    // Every file the crate's `mod name;` items named is in the tree by now, so
+    // this is the first reading of the parsed rows that describes the whole crate
+    // rather than its root.
+    accounted_ast(s, &parsed.items);
     // The standard library's surface is a module of the crate: the same Rust, read
     // by the same front end, so a program's `use std::fs::File` resolves like any
     // other path. It goes in front of the crate root's items, because a program

@@ -19,13 +19,17 @@
 //! the difference is a reading rather than an inference.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 
 /// The counter the driver installs as its global allocator.
 pub struct Counting;
 
 static ON: AtomicBool = AtomicBool::new(false);
-static LIVE: AtomicUsize = AtomicUsize::new(0);
+/// Signed, because counting starts part-way through a process: a block allocated
+/// before [`enable`] and freed after it is subtracted without ever having been
+/// added, and the total is read as zero until the two sides balance. A test
+/// binary — one process, many compiles — is where that happens on purpose.
+static LIVE: AtomicIsize = AtomicIsize::new(0);
 /// The high-water mark since the last [`reset_peak`]: one phase's own peak.
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 /// The high-water mark since [`enable`]: never reset, so the number a run prints
@@ -33,17 +37,20 @@ static PEAK: AtomicUsize = AtomicUsize::new(0);
 static PEAK_TOTAL: AtomicUsize = AtomicUsize::new(0);
 
 fn grow(bytes: usize) {
-    let live = LIVE.fetch_add(bytes, Ordering::Relaxed) + bytes;
+    let live = LIVE.fetch_add(bytes as isize, Ordering::Relaxed).wrapping_add(bytes as isize);
     // A racing pair can leave `peak` a little low, never high: `fetch_max` is a
     // single read-modify-write, so the worst case is that one thread's larger
     // reading loses to another's. This compiler allocates on one thread; the
     // counter is atomic because the allocator is called from any of them.
-    PEAK.fetch_max(live, Ordering::Relaxed);
-    PEAK_TOTAL.fetch_max(live, Ordering::Relaxed);
+    if live > 0 {
+        let live = live as usize;
+        PEAK.fetch_max(live, Ordering::Relaxed);
+        PEAK_TOTAL.fetch_max(live, Ordering::Relaxed);
+    }
 }
 
 fn shrink(bytes: usize) {
-    LIVE.fetch_sub(bytes, Ordering::Relaxed);
+    LIVE.fetch_sub(bytes as isize, Ordering::Relaxed);
 }
 
 unsafe impl GlobalAlloc for Counting {
@@ -95,9 +102,10 @@ pub fn enabled() -> bool {
     ON.load(Ordering::Relaxed)
 }
 
-/// Bytes handed out and not yet returned.
+/// Bytes handed out and not yet returned, or zero while the two sides of the
+/// counter have not balanced yet (see [`LIVE`]).
 pub fn live() -> u64 {
-    LIVE.load(Ordering::Relaxed) as u64
+    LIVE.load(Ordering::Relaxed).max(0) as u64
 }
 
 /// The high-water mark of [`live`] since the last [`reset_peak`].
@@ -114,6 +122,13 @@ pub fn peak_total() -> u64 {
 /// the most it held on top of what it inherited.
 pub fn reset_peak() {
     PEAK.store(live() as usize, Ordering::Relaxed);
+}
+
+/// Zero both counters. A test binary that runs many compiles in one process calls
+/// this between them; a compiler process never needs it, because it is one run.
+pub fn reset() {
+    LIVE.store(0, Ordering::Relaxed);
+    reset_peak();
 }
 
 /// The two structure rows a boundary reads beside the heap: what the parsed item
