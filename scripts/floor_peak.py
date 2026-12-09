@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""What a compiler's floor is made of, read from outside through `/proc/<pid>/smaps`.
+
+A peak is one number; a floor is a composition. This runs one compile of a chosen
+input, samples the compiler's own mappings every 2 ms, and reports the sample with
+the largest total resident set broken down by mapping: its own text, a shared library
+or mmap'd metadata by path, anonymous heap, thread stacks.
+
+Two things about the instruments, both learned the hard way, and both of which make a
+reading that looks like a measurement:
+
+  `ru_maxrss` is not a floor. The kernel's high-water mark is inherited across fork
+  and `exec` does not clear it, so `/bin/true` launched from a 214 MB parent reports
+  `ru_maxrss` of about 210 MB while its own `VmHWM` is 2.3 MB. Every total here is the
+  child's own `smaps_rollup.Rss`, cross-checked against `VmHWM` elsewhere.
+
+  `smaps` is a walk, not a snapshot. A mapping that changes while the file is being
+  read can be listed twice; summing regions once gave 16.4 MB for a compile whose
+  `smaps_rollup.Rss` and `VmHWM` both said 11.8 MB. Peaks come from `smaps_rollup`;
+  the regions are only used to compose, and they are deduplicated by start address.
+
+Sampling also has to wait for the child to stop being the parent: between `fork` and
+`exec` the child still carries the sampler's own address space, so a sample taken
+there measures Python. The sampler skips samples until `/proc/<pid>/exe` names
+something other than the interpreter.
+
+One JSON object on stdout; `--out` writes the same object. Exit 0 measured, 2 for bad
+input or a missing compiler.
+
+  ./scripts/floor_peak.py --compiler rustc --case /tmp/empty.rs --out /tmp/rc-empty.json
+  ./scripts/floor_peak.py --compiler compiler/target/release/bustc --case bench/hello/main.rs \
+      --crate-type bin --edition 2021 --label bustc-hello
+"""
+
+import argparse
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+
+SAMPLE_S = 0.002
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def parse_kb(line):
+    try:
+        return int(line.split(":", 1)[1].split()[0])
+    except (IndexError, ValueError):
+        return 0
+
+
+def read_regions(pid):
+    """Every mapping with its Rss/Pss. Composition only -- see the module docstring."""
+    try:
+        with open("/proc/%d/smaps" % pid) as f:
+            text = f.read()
+    except OSError:
+        return None
+    regions, cur = [], None
+    for line in text.splitlines():
+        if line and line[0] in "0123456789abcdef" and "-" in line.split()[0]:
+            parts = line.split()
+            path = parts[5] if len(parts) > 5 else ""
+            if path.startswith("["):
+                path = path.split("]")[0] + "]"
+            cur = {"region": " ".join(parts[:2]), "path": path, "rss": 0, "pss": 0,
+                   "private_dirty": 0, "shared_clean": 0, "size": 0}
+            regions.append(cur)
+        elif cur is not None:
+            if line.startswith("Rss:"):
+                cur["rss"] = parse_kb(line)
+            elif line.startswith("Pss:"):
+                cur["pss"] = parse_kb(line)
+            elif line.startswith("Private_Dirty:"):
+                cur["private_dirty"] = parse_kb(line)
+            elif line.startswith("Shared_Clean:"):
+                cur["shared_clean"] = parse_kb(line)
+            elif line.startswith("Size:"):
+                cur["size"] = parse_kb(line)
+    return regions
+
+
+def read_rollup(pid):
+    """The kernel's own aggregate, not a sum over a walk that a concurrent mmap can repeat."""
+    out = {}
+    try:
+        with open("/proc/%d/smaps_rollup" % pid) as f:
+            for line in f:
+                key = line.split(":")[0]
+                if key in ("Rss", "Pss", "Private_Dirty", "Private_Clean", "Shared_Clean",
+                           "Anonymous"):
+                    out[key] = parse_kb(line)
+    except OSError:
+        return None
+    return out
+
+
+def thread_count(pid):
+    try:
+        with open("/proc/%d/status" % pid) as f:
+            for line in f:
+                if line.startswith("Threads:"):
+                    return int(line.split()[1])
+    except OSError:
+        pass
+    return None
+
+
+def sample_compile(argv, cwd, timeout):
+    exe_parent = os.path.realpath(sys.executable)
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.chdir(cwd)
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, 1)
+            os.dup2(devnull, 2)
+            os.execvp(argv[0], argv)
+        finally:
+            os._exit(127)
+    samples, threads, start, status = [], 0, time.perf_counter(), None
+    while True:
+        wpid, status, ru = os.wait4(pid, os.WNOHANG)
+        if wpid == pid:
+            break
+        try:
+            if os.path.realpath("/proc/%d/exe" % pid) == exe_parent:
+                time.sleep(SAMPLE_S)
+                continue
+        except OSError:
+            pass
+        regions, rollup = read_regions(pid), read_rollup(pid)
+        if regions and rollup:
+            n = thread_count(pid)
+            threads = max(threads, n or 0)
+            samples.append({"t": round(time.perf_counter() - start, 4), "threads": n,
+                            "regions": regions, "rollup": rollup})
+        if time.perf_counter() - start > timeout:
+            os.kill(pid, 9)
+        time.sleep(SAMPLE_S)
+    wall = time.perf_counter() - start
+    best = max(samples, key=lambda s: s["rollup"]["Rss"]) if samples else None
+    return {"exit": os.waitstatus_to_exitcode(status) if status is not None else None,
+            "wall_ms": round(wall * 1000, 1), "samples": len(samples), "thread_peak": threads,
+            # recorded, never used as a peak: see the module docstring
+            "ru_maxrss_kb_unusable": ru.ru_maxrss if ru else None, "best": best}
+
+
+def compose(best):
+    """Bucket the peak sample by mapping kind, deduplicated by start address."""
+    uniq = {}
+    for r in best["regions"]:
+        key = r["region"].split("-")[0]
+        if key not in uniq or r["rss"] > uniq[key]["rss"]:
+            uniq[key] = r
+    buckets = {}
+    for r in uniq.values():
+        path = r["path"]
+        if path == "":
+            key = "anonymous"
+        elif path.startswith("[stack"):
+            key = "thread stacks"
+        elif path.startswith("["):
+            key = "special " + path.strip("[]").split(":")[0]
+        elif "/rustlib/" in path:
+            key = "sysroot metadata (mmap'd, shared)"
+        else:
+            key = path
+        b = buckets.setdefault(key, {"rss_kb": 0, "pss_kb": 0, "private_dirty_kb": 0,
+                                     "shared_clean_kb": 0, "regions": 0, "files": set()})
+        for field in ("rss", "pss", "private_dirty", "shared_clean"):
+            b[field + "_kb"] += r[field]
+        b["regions"] += 1
+        if path and not path.startswith("["):
+            b["files"].add(os.path.basename(path))
+    out = {}
+    for key, v in sorted(buckets.items(), key=lambda kv: -kv[1]["rss_kb"]):
+        v["files"] = sorted(v["files"])[:4]
+        out[key] = v
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--compiler", required=True, help="rustc, or a path to a bustc binary")
+    ap.add_argument("--case", required=True, help="source file to compile")
+    ap.add_argument("--label", default=None)
+    ap.add_argument("--out", default=None)
+    ap.add_argument("--crate-type", default="lib")
+    ap.add_argument("--edition", default="2024")
+    ap.add_argument("--timeout", type=int, default=600)
+    ap.add_argument("--text", action="store_true")
+    args = ap.parse_args()
+
+    compiler = os.path.abspath(shutil.which(args.compiler) or args.compiler)
+    if not os.path.exists(compiler):
+        sys.stderr.write(json.dumps({"error": "no such compiler: %s" % args.compiler}) + "\n")
+        return 2
+    if not os.path.exists(args.case):
+        sys.stderr.write(json.dumps({"error": "no such input: %s" % args.case}) + "\n")
+        return 2
+    out = os.path.abspath(args.out or os.path.join(os.getcwd(), "floor-peak.json"))
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    label = args.label or "%s-%s" % (os.path.basename(compiler),
+                                     os.path.basename(args.case).replace(".rs", ""))
+    argv = [compiler, "--edition", args.edition, "--crate-name",
+            "floor_probe", "--crate-type", args.crate_type, os.path.abspath(args.case),
+            "-o", os.path.join(tempfile.mkdtemp(prefix="floor-peak-"), "out.rlib")]
+    rec = sample_compile(argv, os.path.dirname(out), args.timeout)
+    best = rec["best"]
+    payload = {"tool": "floor_peak.py", "label": label, "compiler": args.compiler,
+               "case": args.case, "argv": argv[1:], "exit": rec["exit"],
+               "wall_ms": rec["wall_ms"], "samples": rec["samples"],
+               "thread_peak": rec["thread_peak"],
+               "peak_rss_kb": best["rollup"]["Rss"] if best else None,
+               "peak_pss_kb": best["rollup"].get("Pss") if best else None,
+               "peak_private_dirty_kb": best["rollup"].get("Private_Dirty") if best else None,
+               "peak_anonymous_kb": best["rollup"].get("Anonymous") if best else None,
+               "ru_maxrss_kb_unusable": rec["ru_maxrss_kb_unusable"],
+               "buckets": compose(best) if best else {},
+               "note": "peak_rss_kb is smaps_rollup.Rss of the child alone; ru_maxrss is "
+                       "recorded and not used"}
+    for bucket in payload["buckets"].values():
+        bucket["files"] = [f.replace(ROOT + "/", "") for f in bucket["files"]]
+    payload["buckets"] = {k.replace(ROOT + "/", ""): v for k, v in payload["buckets"].items()}
+    with open(out, "w") as f:
+        json.dump(payload, f, indent=2)
+    if args.text:
+        print("%s: peak %.1f MB RSS / %.1f MB PSS in %d samples, %s threads"
+              % (label, (payload["peak_rss_kb"] or 0) / 1024.0,
+                 (payload["peak_pss_kb"] or 0) / 1024.0, payload["samples"],
+                 payload["thread_peak"]))
+        for key, v in payload["buckets"].items():
+            if v["rss_kb"] < 1024:
+                continue
+            print("  %-46s %7.1f MB  %s" % (key[-46:], v["rss_kb"] / 1024.0,
+                                            ",".join(v["files"])[:60]))
+    else:
+        print(json.dumps({k: payload[k] for k in ("label", "peak_rss_kb", "peak_pss_kb",
+                                                  "samples", "thread_peak")}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

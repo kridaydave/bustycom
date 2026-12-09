@@ -1,0 +1,135 @@
+{
+  "tool": "floor_peak.py",
+  "label": "bustc-debug-empty",
+  "compiler": "compiler/target/debug/bustc",
+  "case": "/tmp/empty-b128.rs",
+  "argv": [
+    "--edition",
+    "2024",
+    "--crate-name",
+    "floor_probe",
+    "--crate-type",
+    "lib",
+    "/tmp/empty-b128.rs",
+    "-o",
+    "/tmp/floor-peak-a29wt7px/out.rlib"
+  ],
+  "exit": 0,
+  "wall_ms": 604.7,
+  "samples": 124,
+  "thread_peak": 2,
+  "peak_rss_kb": 15048,
+  "peak_pss_kb": 13088,
+  "peak_private_dirty_kb": 6676,
+  "peak_anonymous_kb": 6676,
+  "ru_maxrss_kb_unusable": 14964,
+  "buckets": {
+    "compiler/target/debug/bustc": {
+      "rss_kb": 6708,
+      "pss_kb": 6708,
+      "private_dirty_kb": 308,
+      "shared_clean_kb": 0,
+      "regions": 4,
+      "files": [
+        "bustc"
+      ]
+    },
+    "anonymous": {
+      "rss_kb": 6292,
+      "pss_kb": 6292,
+      "private_dirty_kb": 6292,
+      "shared_clean_kb": 0,
+      "regions": 13,
+      "files": []
+    },
+    "/usr/lib/libc.so.6": {
+      "rss_kb": 1512,
+      "pss_kb": 31,
+      "private_dirty_kb": 24,
+      "shared_clean_kb": 1488,
+      "regions": 5,
+      "files": [
+        "libc.so.6"
+      ]
+    },
+    "/usr/lib/ld-linux-x86-64.so.2": {
+      "rss_kb": 256,
+      "pss_kb": 13,
+      "private_dirty_kb": 12,
+      "shared_clean_kb": 244,
+      "regions": 5,
+      "files": [
+        "ld-linux-x86-64.so.2"
+      ]
+    },
+    "/etc/ld.so.cache": {
+      "rss_kb": 132,
+      "pss_kb": 0,
+      "private_dirty_kb": 0,
+      "shared_clean_kb": 132,
+      "regions": 1,
+      "files": [
+        "ld.so.cache"
+      ]
+    },
+    "/usr/lib/libgcc_s.so.1": {
+      "rss_kb": 104,
+      "pss_kb": 8,
+      "private_dirty_kb": 8,
+      "shared_clean_kb": 96,
+      "regions": 5,
+      "files": [
+        "libgcc_s.so.1"
+      ]
+    },
+    "thread stacks": {
+      "rss_kb": 24,
+      "pss_kb": 24,
+      "private_dirty_kb": 24,
+      "shared_clean_kb": 0,
+      "regions": 1,
+      "files": []
+    },
+    "special heap": {
+      "rss_kb": 8,
+      "pss_kb": 8,
+      "private_dirty_kb": 8,
+      "shared_clean_kb": 0,
+      "regions": 1,
+      "files": []
+    },
+    "special vdso": {
+      "rss_kb": 8,
+      "pss_kb": 0,
+      "private_dirty_kb": 0,
+      "shared_clean_kb": 8,
+      "regions": 1,
+      "files": []
+    },
+    "special vvar": {
+      "rss_kb": 4,
+      "pss_kb": 0,
+      "private_dirty_kb": 0,
+      "shared_clean_kb": 4,
+      "regions": 1,
+      "files": []
+    },
+    "special vvar_vclock": {
+      "rss_kb": 0,
+      "pss_kb": 0,
+      "private_dirty_kb": 0,
+      "shared_clean_kb": 0,
+      "regions": 1,
+      "files": []
+    },
+    "special vsyscall": {
+      "rss_kb": 0,
+      "pss_kb": 0,
+      "private_dirty_kb": 0,
+      "shared_clean_kb": 0,
+      "regions": 1,
+      "files": []
+    }
+  },
+  "note": "peak_rss_kb is smaps_rollup.Rss of the child alone; ru_maxrss is recorded and not used"
+}
