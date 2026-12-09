@@ -540,9 +540,11 @@ pub enum BoundTree {
     /// dropped: they are what the bound asks of a type, and a bound read without
     /// them accepts more than the source wrote.
     Assoc { name: String, bindings: Vec<(String, TySrc)> },
-    /// A bound this compiler does not implement — a lifetime other than
-    /// `'static`, a `?Sized` relaxation, a higher-ranked bound — carried so the
-    /// refusal names it.
+    /// `T: 'a`: a bound on how long a borrow lives. This build erases lifetimes, so
+    /// the bound constrains nothing here and is accepted without a diagnosis.
+    Lifetime(String),
+    /// A bound this compiler does not implement — a `?Sized` relaxation, a
+    /// higher-ranked bound — carried so the refusal names it.
     Unsupported(String),
 }
 
@@ -561,9 +563,6 @@ pub enum WhereTarget {
     Param(String),
     /// `where Self: Sized`.
     SelfType,
-    /// `where for<'a> F: Fn(&'a str)`: a higher-ranked predicate, carried as its
-    /// source text so the refusal names the shape.
-    HigherRanked(String),
     /// `where Vec<T>: Clone`, `where I::Item: Debug`, a lifetime predicate: a
     /// subject this build does not fold, carried as its source text.
     Other(String),
@@ -2300,6 +2299,7 @@ fn bound_tree(bound: &syn::TypeParamBound) -> BoundTree {
                     let bindings: Option<Vec<(String, TySrc)>> = arguments
                         .args
                         .iter()
+                        .filter(|argument| !matches!(argument, syn::GenericArgument::Lifetime(_)))
                         .map(|argument| match argument {
                             syn::GenericArgument::AssocType(binding) => {
                                 Some((binding.ident.to_string(), ty_src(&binding.ty)))
@@ -2316,17 +2316,19 @@ fn bound_tree(bound: &syn::TypeParamBound) -> BoundTree {
             }
         }
         syn::TypeParamBound::Lifetime(lifetime) if lifetime.ident == "static" => BoundTree::Static,
-        syn::TypeParamBound::Lifetime(lifetime) => {
-            BoundTree::Unsupported(format!("the lifetime bound `{}`", quote::quote!(#lifetime)))
-        }
+        // `T: 'a`: every lifetime is erased here, so the bound says nothing this
+        // build can check. It is carried by name so a reader of the tree can see it
+        // was written, and no phase refuses it.
+        syn::TypeParamBound::Lifetime(lifetime) => BoundTree::Lifetime(quote::quote!(#lifetime).to_string()),
         other => BoundTree::Unsupported(quote::quote!(#other).to_string()),
     }
 }
 
-/// One generic parameter list, mapped. A lifetime parameter, a const-generic
-/// parameter or a bound this build does not resolve is carried as a name for the
-/// refusal rather than dropped: a dropped parameter is a type variable every
-/// later phase would mistake for a missing type.
+/// One generic parameter list, mapped. A lifetime parameter is erased here, because
+/// the language's use of it is a borrow-checking promise this build does not check;
+/// a const-generic parameter or a bound this build does not resolve is carried as a
+/// name for the refusal rather than dropped: a dropped parameter is a type variable
+/// every later phase would mistake for a missing type.
 #[cfg(feature = "syn-frontend")]
 fn generics_tree<S: SpanSource>(generics: &syn::Generics, lines: &S, file: FileId) -> GenericsTree {
     let mut params = Vec::new();
@@ -2341,10 +2343,13 @@ fn generics_tree<S: SpanSource>(generics: &syn::Generics, lines: &S, file: FileI
                     bounds,
                 });
             }
-            syn::GenericParam::Lifetime(lifetime) => {
-                let text = format!("the lifetime parameter `{}`", quote::quote!(#lifetime));
-                unsupported.get_or_insert(text);
-            }
+            // A lifetime parameter is a generic parameter this build accepts and
+            // then erases: it constrains how long a borrow lives, and this build
+            // has no borrow checker to consult, so `struct S<'a> { r: &'a str }` and
+            // `struct S { r: &str }` are one type here. It is not carried as an
+            // `unsupported` name, because there is nothing left for a later phase to
+            // have to drop: the parameter list is what survives erasure.
+            syn::GenericParam::Lifetime(_) => {}
             syn::GenericParam::Const(constant) => {
                 let text = format!("the const parameter `{}`", quote::quote!(#constant));
                 unsupported.get_or_insert(text);
@@ -2369,13 +2374,14 @@ fn where_preds_tree<S: SpanSource>(
     clause
         .predicates
         .iter()
+        // `where 'a: 'b` constrains borrows alone, and this build erases them: the
+        // predicate decides nothing here, so it is dropped rather than carried as a
+        // subject no phase could fold.
+        .filter(|predicate| !matches!(predicate, syn::WherePredicate::Lifetime(_)))
         .map(|predicate| match predicate {
             syn::WherePredicate::Type(predicate) => {
                 let bounds = predicate.bounds.iter().map(bound_tree).collect();
                 let target = match &predicate.bounded_ty {
-                    // `for<'a> F: Fn(&'a str)`: the binder scopes the predicate, and
-                    // this build tracks no lifetimes.
-                    _ if predicate.lifetimes.is_some() => WhereTarget::HigherRanked(quote::quote!(#predicate).to_string()),
                     // A bare name: a parameter of the item, `Self`, or a type the
                     // clause names outright. Whether it is one of the item's
                     // parameters is a fact about the item — a method's clause may
@@ -2397,6 +2403,11 @@ fn where_preds_tree<S: SpanSource>(
                     bounds,
                 }
             }
+            // `for<'a> F: Fn(&'a str)` writes a binder over the predicate rather
+            // than on its subject: the binder is erased with every other lifetime
+            // and the predicate is read as it would be written without it. A
+            // lifetime predicate (`where 'a: 'b`) constrains borrows alone, so it
+            // is erased whole.
             other => WherePredTree {
                 span: lines.span_of(other.span(), file),
                 target: WhereTarget::Other(quote::quote!(#other).to_string()),
@@ -2841,10 +2852,15 @@ fn ty_src(ty: &syn::Type) -> TySrc {
                     for argument in &arguments.args {
                         match argument {
                             syn::GenericArgument::Type(ty) => args.push(ty_src(ty)),
+                            // `Metadata<'static>` is `Metadata`: a lifetime argument
+                            // names how long a borrow in the type lives, and this
+                            // build erases lifetimes, so it is dropped here rather
+                            // than counted as an argument of the type.
+                            syn::GenericArgument::Lifetime(_) => {}
                             _other => {
-                                // A lifetime, an associated-type binding or a const
-                                // argument: a type this build does not have, carried
-                                // whole so the refusal quotes it.
+                                // An associated-type binding or a const argument: a
+                                // type this build does not have, carried whole so the
+                                // refusal quotes it.
                                 return TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty)));
                             }
                         }
@@ -3460,6 +3476,7 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                 for arg in &written.args {
                     match arg {
                         syn::GenericArgument::Type(ty) => type_args.push(ty_src(ty)),
+                        syn::GenericArgument::Lifetime(_) => {}
                         other => {
                             return ExprTree {
                                 span,
@@ -3659,9 +3676,13 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                             for argument in &arguments.args {
                                 match argument {
                                     syn::GenericArgument::Type(ty) => type_args.push(ty_src(ty)),
-                                    // A lifetime or a const argument is not a type
-                                    // this build has: refused by name, because
-                                    // dropping it would call the wrong function.
+                                    // `f::<'a, i64>` names one function: the lifetime
+                                    // is erased and the type arguments are the ones
+                                    // that decide which.
+                                    syn::GenericArgument::Lifetime(_) => {}
+                                    // A const argument is not a type this build has:
+                                    // refused by name, because dropping it would call
+                                    // the wrong function.
                                     _other => {
                                         return ExprTree {
                                             span,

@@ -849,8 +849,10 @@ receivers, associated functions, method-call syntax, and the arity and type
 checking a call gets; and **references to a declared type** (`&T`, `&mut T`) in a
 signature, a receiver and a borrow expression, which is the far end of recursion
 this build can carry: a type that contains itself with no indirection has no size
-and is `E0072`, and a reference *field* needs a lifetime parameter, which is a
-generics feature above this layer and is `E0106` by name.
+and is `E0072`. A reference *field* is accepted, and the lifetime rustc wants
+written on it is erased rather than checked — the borrow checker is the feature
+above this layer, and `&'a T` and `&T` are one type here. A slice *field* is still
+`E0106` by name, because a slice is a fat pointer with no storage in this layer.
 
 A **pattern** may also be a slice — `[]`, `[a, b]`, `[a, b, ..]` with the rest
 trailing — which is one length test, a test the pattern's own type already answers
