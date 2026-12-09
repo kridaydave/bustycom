@@ -20,6 +20,7 @@
 //! in. A phase's budget is therefore something the compiler can be asked for, not
 //! only something the document claims.
 
+pub mod accounting;
 pub mod cli;
 pub mod derive;
 pub mod macros;

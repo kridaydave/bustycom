@@ -66,8 +66,13 @@ fn run(binary: &Path) -> std::process::Output {
 }
 
 /// The stamps a run wrote, as `(phase, vm_hwm_kb)` pairs.
+/// The phase stamps in an artifact, and only them: the `heap` array beside them
+/// names a phase per boundary too, and a reader that took every `"phase"` line in
+/// the file would see each boundary twice.
 fn stamps(text: &str) -> Vec<(String, u64)> {
-    text.lines()
+    let (stamps, _) = text.split_once("\"heap\": [").unwrap_or((text, ""));
+    stamps
+        .lines()
         .filter_map(|line| line.split("\"phase\": \"").nth(1))
         .map(|rest| {
             let phase = rest.split('"').next().unwrap_or("").to_owned();

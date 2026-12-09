@@ -1063,6 +1063,90 @@ pub struct BodyTree {
     pub tail: Option<Box<ExprTree>>,
 }
 
+impl BodyTree {
+    /// What this tree's own storage costs, in the capacity basis the budget uses —
+    /// a **lower bound**, and labelled as one.
+    ///
+    /// A `StmtTree` carries its expression inline, so the statement vector's
+    /// capacity counts every statement row. What it does not follow is a `Vec` or a
+    /// `Box` nested *inside* an expression (a call's arguments, a block's
+    /// statements), so the real figure is at or above this one.
+    pub fn capacity_bytes(&self) -> u64 {
+        busty_span::vec_capacity_bytes(&self.stmts)
+            + self.tail.as_ref().map(|tail| std::mem::size_of_val(&**tail) as u64).unwrap_or(0)
+    }
+}
+
+/// Inline bytes of the token streams this item list still holds: the whole crate's
+/// source, kept as token trees.
+///
+/// Every item parsed from a file keeps its own `to_token_stream()`, because a
+/// `macro_rules!` matcher reads token trees and nothing reads source text. That is
+/// a second copy of the crate — one token tree per token, each of them wider than
+/// the token it spells — held from the parse until the item list is dropped. This
+/// prices it on the same basis as [`body_bytes`]: one `size_of` per token tree and
+/// per group, with the payload a `Literal` or an `Ident` owns left out, so it is a
+/// **lower bound**.
+pub fn token_bytes(items: &[ItemTree]) -> u64 {
+    let mut total = 0;
+    for item in items {
+        total += stream_bytes(&item.tokens);
+        if let ItemData::Mod(tree) = &item.data {
+            if let Some(inner) = &tree.items {
+                total += token_bytes(inner);
+            }
+        }
+    }
+    total
+}
+
+fn stream_bytes(stream: &proc_macro2::TokenStream) -> u64 {
+    let mut total = 0;
+    for tree in stream.clone() {
+        total += std::mem::size_of::<proc_macro2::TokenTree>() as u64;
+        if let proc_macro2::TokenTree::Group(group) = tree {
+            // The group's own vector of inner streams is a heap allocation this
+            // walk does not follow; the trees inside it are counted.
+            total += stream_bytes(&group.stream());
+        }
+    }
+    total
+}
+
+/// Capacity bytes of every statement tree this item list still holds, bodies in
+/// inline modules included.
+///
+/// This is the row that says whether the parsed tree is still resident: lowering
+/// is what turns these trees into the body table, so a run that copies them and
+/// keeps the originals holds this twice, and a run that moves them holds it once
+/// until each body is checked. A module-level `const`'s initialiser is an
+/// expression, not a body, and is left out rather than priced by a subtler rule.
+pub fn body_bytes(items: &[ItemTree]) -> u64 {
+    let mut total = 0;
+    for item in items {
+        match &item.data {
+            ItemData::Fn(f) => total += f.body.capacity_bytes(),
+            ItemData::Impl(tree) => {
+                for method in &tree.methods {
+                    total += method.body.capacity_bytes();
+                }
+            }
+            ItemData::Trait(tree) => {
+                for method in &tree.methods {
+                    total += method.f.body.capacity_bytes();
+                }
+            }
+            ItemData::Mod(tree) => {
+                if let Some(inner) = &tree.items {
+                    total += body_bytes(inner);
+                }
+            }
+            _ => {}
+        }
+    }
+    total
+}
+
 /// One statement of a body, before expansion.
 #[derive(Clone, Debug)]
 pub struct StmtTree {
