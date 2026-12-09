@@ -2821,6 +2821,21 @@ impl<'a> Checker<'a> {
             return Ok(());
         }
         self.read_initialized(local, span)?;
+        // A `const` is a value, not a binding: every read of it is a copy of the
+        // constant, so two reads are two values and the second is not a use of a
+        // moved binding — rustc copies the constant at each use for the same reason.
+        // Nothing this build accepts can own memory (`not_constant` refuses an
+        // initialiser that allocates or runs code, and `Vec::new()` builds an empty
+        // vector), so a copy shares no buffer with the constant or with another copy.
+        if self
+            .const_locals
+            .iter()
+            .find(|(_, constant)| *constant == local)
+            .and_then(|(def, _)| self.res.value_item(*def))
+            .is_some_and(|item| !item.is_static)
+        {
+            return Ok(());
+        }
         let ty = self.representative(self.locals[local as usize].ty);
         let moved = match ty {
             // An applied type is a struct or an enum too: `Wrap { v: 1 }.bump()`
