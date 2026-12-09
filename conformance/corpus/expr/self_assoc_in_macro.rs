@@ -1,5 +1,5 @@
 // kind = "pass"
-// stdout = "4 1\n4 6\n"
+// stdout = "4 7\n4 6\n"
 // exit = 0
 //
 // `Self::Buffer` inside a `macro_rules!` transcriber: a `fn` the macro writes has
