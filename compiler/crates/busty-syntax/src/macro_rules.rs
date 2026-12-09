@@ -1531,7 +1531,11 @@ impl Renamer {
                                 let item = &inside[cursor];
                                 if let Transcriber::Token(TokenTree::Ident(word)) = item {
                                     let colon = matches!(inside.get(cursor + 1), Some(Transcriber::Token(TokenTree::Punct(p))) if p.as_char() == ':');
-                                    if colon && word != "mut" && word != "self" {
+                                    // `Self::Buffer` opens a path, not a parameter: a
+                                    // `::` is two colons, so the name before it names a
+                                    // type the impl already has and keeps its spelling.
+                                    let path = matches!(inside.get(cursor + 2), Some(Transcriber::Token(TokenTree::Punct(p))) if p.as_char() == ':');
+                                    if colon && !path && word != "mut" && word != "self" {
                                         let fresh = self.name(word);
                                         scope.push((word.to_string(), fresh.to_string()));
                                         params.push(Transcriber::Token(TokenTree::Ident(fresh)));
@@ -1771,6 +1775,22 @@ mod tests {
         assert_eq!(
             expand("macro_rules! m { () => {{ let x = P { n: 5 }; x.n }} }", "").unwrap(),
             "{ let x__macro0_1 = P { n : 5 } ; x__macro0_1 . n }"
+        );
+    }
+
+    #[test]
+    fn a_function_parameters_name_is_renamed_and_its_self_path_is_not() {
+        // The name a `fn` in a transcriber declares is the macro's own, and so is the
+        // receiver's. `&mut Self::Buffer` is neither: `Self` opens a path, and the
+        // `::` after it is what tells the walk that this colon does not introduce a
+        // parameter's type.
+        assert_eq!(
+            expand(
+                "macro_rules! m { ($t:ty) => { impl S for $t { fn write(self, buf: &mut Self::Buffer) {} } } }",
+                "u8"
+            )
+            .unwrap(),
+            "impl S for u8 { fn write (self , buf__macro0_1 : & mut Self :: Buffer) { } }"
         );
     }
 
