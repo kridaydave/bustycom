@@ -12,6 +12,16 @@ use std::process::ExitCode;
 /// bound, and this is the margin behind them.
 const COMPILE_STACK: usize = 64 * 1024 * 1024;
 
+/// The process's allocator, wrapped so a run asked to be measured can be asked
+/// how many bytes it is holding at any boundary. Installed here rather than in the
+/// library, because a binary can have exactly one global allocator and a profiling
+/// build has its own to put underneath (`Counting<dhat::Alloc>`). Disabled, the
+/// wrapper is the system allocator plus one relaxed load per allocation.
+#[global_allocator]
+static ALLOCATOR: busty_driver::accounting::Counting<std::alloc::System> =
+    busty_driver::accounting::Counting { inner: std::alloc::System };
+
+
 fn main() -> ExitCode {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let worker = std::thread::Builder::new().name("bustc".to_owned()).stack_size(COMPILE_STACK).spawn(move || {

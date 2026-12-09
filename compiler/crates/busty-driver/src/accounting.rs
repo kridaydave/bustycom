@@ -18,11 +18,19 @@
 //! Those are in `VmHWM` and not in `live`, and the two are printed side by side so
 //! the difference is a reading rather than an inference.
 
-use std::alloc::{GlobalAlloc, Layout, System};
+use std::alloc::{GlobalAlloc, Layout};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 
-/// The counter the driver installs as its global allocator.
-pub struct Counting;
+/// A global allocator that counts what it hands out.
+///
+/// Generic over the allocator it wraps, because a profiling build has one of its
+/// own to put underneath: `bustc-prof` installs `Counting<dhat::Alloc>` and gets
+/// the same rows with dhat's attribution behind them. Two `#[global_allocator]`
+/// declarations cannot coexist in one binary, so this type never declares itself
+/// one — each binary that wants the rows installs it.
+pub struct Counting<A> {
+    pub inner: A,
+}
 
 static ON: AtomicBool = AtomicBool::new(false);
 /// Signed, because counting starts part-way through a process: a block allocated
@@ -53,9 +61,9 @@ fn shrink(bytes: usize) {
     LIVE.fetch_sub(bytes as isize, Ordering::Relaxed);
 }
 
-unsafe impl GlobalAlloc for Counting {
+unsafe impl<A: GlobalAlloc> GlobalAlloc for Counting<A> {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let ptr = unsafe { System.alloc(layout) };
+        let ptr = unsafe { self.inner.alloc(layout) };
         if !ptr.is_null() && ON.load(Ordering::Relaxed) {
             grow(layout.size());
         }
@@ -63,7 +71,7 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let ptr = unsafe { System.alloc_zeroed(layout) };
+        let ptr = unsafe { self.inner.alloc_zeroed(layout) };
         if !ptr.is_null() && ON.load(Ordering::Relaxed) {
             grow(layout.size());
         }
@@ -74,14 +82,14 @@ unsafe impl GlobalAlloc for Counting {
         if ON.load(Ordering::Relaxed) {
             shrink(layout.size());
         }
-        unsafe { System.dealloc(ptr, layout) }
+        unsafe { self.inner.dealloc(ptr, layout) }
     }
 
     // The delta, not the old and new sizes: a realloc that grows by a page is one
     // page of new residency, and `System.realloc` may move the block without the
     // counter ever seeing a `dealloc`.
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        let moved = unsafe { System.realloc(ptr, layout, new_size) };
+        let moved = unsafe { self.inner.realloc(ptr, layout, new_size) };
         if !moved.is_null() && ON.load(Ordering::Relaxed) {
             match new_size.cmp(&layout.size()) {
                 std::cmp::Ordering::Greater => grow(new_size - layout.size()),
@@ -191,23 +199,24 @@ pub fn boundary(phase: &'static str) -> Reading {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::alloc::System;
 
-    /// The counter follows an allocation through its life. The assertions are
-    /// written so that another test allocating on another thread — every test in
-    /// this crate shares one process — can only make them truer: only growth is
-    /// asserted, and the block is large enough that a concurrent allocation would
-    /// have to be larger still to hide it.
+    /// The wrapper follows one allocation through its life. It is driven through
+    /// the trait rather than through a process-wide allocator, because this crate
+    /// deliberately declares none: a test binary and a profiling binary each own
+    /// their global allocator, and this test is about the wrapper's arithmetic.
     #[test]
-    fn the_counter_counts_live_bytes_and_keeps_the_peak() {
-        const BLOCK: usize = 8 << 20;
+    fn the_counter_follows_an_allocation_through_its_life() {
+        let counting = Counting { inner: System };
+        let layout = Layout::from_size_align(4096, 8).unwrap();
         enable();
         let before = live();
-        let block = vec![0u8; BLOCK];
-        let held = live();
-        assert!(held >= before + BLOCK as u64, "a live block is counted: {held} against {before}");
-        assert!(peak() >= held, "the peak keeps it while it is live");
-        assert!(peak_total() >= held, "the whole-run peak keeps it too");
-        drop(block);
-        assert!(live() < held, "the drop gives the bytes back: {} against {held}", live());
+        let ptr = unsafe { counting.alloc(layout) };
+        assert!(!ptr.is_null(), "the wrapper returned a block");
+        assert!(live() >= before + 4096, "the block is counted while it is live");
+        assert!(peak() >= live(), "the peak keeps it");
+        assert!(peak_total() >= live(), "the whole-run peak keeps it too");
+        unsafe { counting.dealloc(ptr, layout) };
+        assert!(live() < before + 4096, "the drop gives the bytes back");
     }
 }

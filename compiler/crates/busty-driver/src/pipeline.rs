@@ -5349,15 +5349,33 @@ mod tests {
         let inv = inv_for(&path, "--emit=link");
         let mut s = session_with(&inv);
         let stamp_path = std::env::temp_dir().join(format!("bustc-stamps-{}.json", std::process::id()));
-        s.stamps = PhaseStamps { stamps: Vec::new(), path: Some(stamp_path.clone()), stop: None, prelude_rows: None };
+        s.stamps = PhaseStamps { stamps: Vec::new(), path: Some(stamp_path.clone()), stop: None, prelude_rows: None, heap: Vec::new() };
         assert_eq!(compile(&inv, &mut s), Status::Success);
         let text = std::fs::read_to_string(&stamp_path).expect("the run wrote its stamps");
         let _ = std::fs::remove_file(&stamp_path);
-        let phases: Vec<&str> = text
+        // Two arrays carry a phase name: the stamps, and the heap readings taken
+        // at the same boundaries. The order is asserted on the stamps, and the
+        // heap array is checked against them below.
+        let (stamps_text, heap_text) = text
+            .split_once("\"heap\": [")
+            .expect("the run wrote a heap array beside its stamps");
+        let phases: Vec<&str> = stamps_text
             .lines()
             .filter_map(|line| line.split("\"phase\": \"").nth(1))
             .map(|rest| rest.split('"').next().unwrap())
             .collect();
+        let heap: Vec<&str> = heap_text
+            .lines()
+            .filter_map(|line| line.split("\"phase\": \"").nth(1))
+            .map(|rest| rest.split('"').next().unwrap())
+            .collect();
+        assert_eq!(heap, phases, "one heap reading per boundary, in the same order");
+        assert!(
+            heap_text.lines().filter(|line| line.contains("\"live\": ")).all(|line| {
+                !line.contains("\"live\": 0,") || line.contains("\"peak\": 0")
+            }),
+            "a boundary's live reading is not a placeholder"
+        );
         let documented: Vec<&str> = PHASE_ORDER.iter().map(|p| p.name()).collect();
         assert_eq!(phases, documented, "every phase stamped once, in the documented order");
         for phase in &s.stamps.stamps {

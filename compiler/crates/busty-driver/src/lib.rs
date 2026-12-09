@@ -28,12 +28,6 @@ pub mod pipeline;
 pub mod prelude;
 
 pub use cli::{CrateType, Edition, EmitSet, Invocation, Print};
-
-/// The process's allocator, wrapped so a run asked to be measured can be asked
-/// how many bytes it is holding at any boundary. Disabled, it is `System` plus one
-/// relaxed load per allocation.
-#[global_allocator]
-static ALLOCATOR: accounting::Counting = accounting::Counting;
 pub use pipeline::{Phase, Session, PHASE_ORDER};
 
 /// The exit status rustc's callers expect: 0 for a build that finished, 1 for a
