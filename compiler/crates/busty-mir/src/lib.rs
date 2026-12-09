@@ -455,6 +455,7 @@ pub fn build(store: &Store, res: &Resolution, checked: &CheckedBody, body: BodyI
         },
         current: 0,
         open: true,
+        at: None,
         loops: Vec::new(),
         scopes: vec![Scope { locals: checked.params.iter().map(|local| Local(*local)).collect() }],
         flags: vec![None; checked.locals.len()],
@@ -474,7 +475,26 @@ pub fn build(store: &Store, res: &Resolution, checked: &CheckedBody, body: BodyI
             }
         }
     }
-    let value = builder.lower_scoped_block(&checked.block, None, false).ok().flatten();
+    let value = match builder.lower_scoped_block(&checked.block, None, false) {
+        Ok(value) => value,
+        // A body that lowers only part way is not a shorter body: the statements
+        // after the one that failed would never run, and a binary built from the
+        // part that did would print less and exit 0. The failure is this
+        // compiler's own and says so, naming the item and the expression.
+        Err(()) => {
+            let at = builder.at.unwrap_or(busty_span::Span::DUMMY);
+            diags.error(
+                busty_diag::Code::NOT_BUILT,
+                at,
+                format!(
+                    "the body of def {} cannot be lowered past this expression, which has no MIR: \
+                     emitting the statements lowered so far would compile a shorter function than the source",
+                    checked.owner
+                ),
+            );
+            return None;
+        }
+    };
     if builder.open {
         // The end of the body: its locals and then its parameters go, in one
         // reverse-declaration walk.
@@ -569,6 +589,10 @@ struct Builder<'a> {
     mir: MirBody,
     current: Bb,
     open: bool,
+    /// The span of the expression lowering entered most recently. A body that
+    /// cannot be lowered says where it stopped, and the innermost expression is
+    /// the one that has no MIR.
+    at: Option<busty_span::Span>,
     loops: Vec<LoopTarget>,
     /// The locals each open block declares, outermost first. A block's locals are
     /// dropped when it ends, innermost and reverse declaration order, which is the
@@ -1142,6 +1166,7 @@ impl Builder<'_> {
     /// Lower one expression to an operand. Control-flow expressions are lowered
     /// into a temporary and returned as a copy of it.
     fn lower_expr(&mut self, expr: &TExpr) -> Result<Operand, ()> {
+        self.at = Some(expr.span);
         match &expr.kind {
             TExprKind::Int(value) => Ok(Operand::Int(*value, expr.ty)),
             TExprKind::Unit => Ok(Operand::Unit),
@@ -3290,5 +3315,105 @@ pub struct BorrowState {
 impl Footprint for BorrowState {
     fn resident_bytes(&self) -> u64 {
         busty_span::vec_capacity_bytes(&self.loans)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use busty_diag::Code;
+    use busty_span::Span;
+    use busty_typeck::LocalDecl;
+
+    /// A crate with nothing in it: these bodies are lowered without one, and the
+    /// resolution they are lowered against names no items.
+    fn empty_crate() -> (Store, Resolution) {
+        let mut store = Store::new();
+        let mut diags = Diags::new();
+        let file = busty_syntax::ParsedFile { file: busty_span::FileId(0), items: Vec::new(), attrs: Vec::new() };
+        let res = busty_resolve::register(&mut store, &[file], &Default::default(), &mut diags);
+        assert!(!diags.has_errors(), "an empty crate resolves without diagnostics: {:?}", diags.items());
+        (store, res)
+    }
+
+    fn local(name: &str, ty: Ty) -> LocalDecl {
+        LocalDecl {
+            name: name.to_owned(),
+            ty,
+            mutable: false,
+            param: false,
+            span: Span::DUMMY,
+            scope: 0,
+            moved: false,
+            init: true,
+            assigned: true,
+            untyped: false,
+        }
+    }
+
+    /// `fn f() -> () { text.constant(); }` where `text: str` and `constant` takes
+    /// `&self`: the shape TBE-242's probe found, which the checker types and the
+    /// lowerer has no MIR for. A method reached through a reference to an
+    /// unsized `str` is not a shape this build lowers, and the point of the test
+    /// is that the body says so instead of lowering the part before it.
+    fn body_with_an_unsupported_statement() -> CheckedBody {
+        let receiver = TExpr { ty: Ty::Str, span: Span::DUMMY, kind: TExprKind::Local(0) };
+        let call = TExpr {
+            ty: Ty::Int(IntTy::U64),
+            span: Span::DUMMY,
+            kind: TExprKind::MethodCall {
+                callee: 1,
+                inst: Vec::new(),
+                receiver: Box::new(receiver),
+                autoref: Some(false),
+                args: Vec::new(),
+            },
+        };
+        body(Some(TStmt::Expr(call)))
+    }
+
+    fn body(stmt: Option<TStmt>) -> CheckedBody {
+        CheckedBody {
+            owner: 0,
+            body: 0,
+            ty: Ty::Unit,
+            sig: busty_store::FnSig { params: Vec::new(), ret: Ty::Unit },
+            locals: vec![local("text", Ty::Str), local("t0", Ty::Int(IntTy::U64))],
+            params: Vec::new(),
+            block: TBlock { stmts: stmt.into_iter().collect(), tail: None, ty: Ty::Unit, diverges: false },
+            closure: None,
+            generic: Vec::new(),
+            closures: Vec::new(),
+        }
+    }
+
+    /// A statement the lowerer cannot lower is a refusal naming the item, never a
+    /// body that stops part way: the statements after it would never run, and a
+    /// binary built from the part that lowered prints less and exits 0.
+    #[test]
+    fn a_body_that_cannot_be_lowered_is_refused_by_name() {
+        let (store, res) = empty_crate();
+        let checked = body_with_an_unsupported_statement();
+        let mut diags = Diags::new();
+        let built = build(&store, &res, &checked, checked.body, &mut diags);
+        assert!(built.is_none(), "a body that cannot be lowered produced MIR anyway");
+        let errors: Vec<&busty_diag::Diagnostic> =
+            diags.items().iter().filter(|d| d.code == Some(Code::NOT_BUILT)).collect();
+        assert_eq!(errors.len(), 1, "expected one BUSTY001, got {:?}", diags.items());
+        let message = &errors[0].message;
+        assert!(message.contains("def 0"), "the refusal does not name the item: {message}");
+        assert!(message.contains("shorter function"), "the refusal does not say what it avoids: {message}");
+    }
+
+    /// The same body without the statement lowers: the refusal above is the
+    /// statement's, not an artefact of the fabricated body.
+    #[test]
+    fn a_body_that_lowers_is_built() {
+        let (store, res) = empty_crate();
+        let checked = body(None);
+        let mut diags = Diags::new();
+        let built = build(&store, &res, &checked, checked.body, &mut diags);
+        assert!(built.is_some(), "a body of one unit statement did not lower: {:?}", diags.items());
+        assert_eq!(diags.errors(), 0);
     }
 }
