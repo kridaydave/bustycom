@@ -86,7 +86,10 @@ pub fn run<I: IntoIterator<Item = std::ffi::OsString>>(args: I) -> Status {
         print!("{}", inv.verbose_version());
         return Status::Success;
     }
-    if !inv.prints.is_empty() && !Session::is_print_memory(&inv) {
+    if !inv.prints.is_empty()
+        && !Session::is_print_memory(&inv)
+        && !Session::is_print_ast_census(&inv)
+    {
         // Cargo's target-specific probe passes five of these in one invocation and
         // reads the answers positionally, one block after another with no blank
         // line between them — the shape rustc prints.
@@ -123,6 +126,7 @@ pub fn run<I: IntoIterator<Item = std::ffi::OsString>>(args: I) -> Status {
                     out.push('\n');
                 }
                 Print::Memory => {}
+                Print::AstCensus => {}
             }
         }
         print!("{out}");
@@ -136,6 +140,12 @@ pub fn run<I: IntoIterator<Item = std::ffi::OsString>>(args: I) -> Status {
     // moment this build did not have.
     if Session::is_print_memory(&inv) && !session.refused_stop() {
         session.print_memory();
+    }
+    // The census is a count of the tree this run built, so it is printed only when
+    // the run built one: a refusal before the parse has nothing to count and says
+    // so with no rows rather than with the prelude's.
+    if Session::is_print_ast_census(&inv) {
+        session.print_ast_census();
     }
     session.emit(std::io::stderr()).unwrap_or(());
     let _ = std::io::stderr().flush();

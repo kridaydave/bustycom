@@ -979,6 +979,29 @@ jobs:
         env:
           PHASE_SHAPES: items,statements,instantiations
 
+      - name: Count the parsed tree's nodes and price one node
+        # The boundary table says where in the compile the memory is made; this
+        # says what the thing holding it costs per node. `bustc
+        # --print=busty-ast-census` counts every node as the parser builds it, so a
+        # row is one compile of one generated crate and nothing here is inferred.
+        # Both builds are asked: the node width is a property of the tree type, not
+        # of the profile, and a row that differed between them would mean the
+        # census was counting the wrong thing.
+        #
+        # Nothing is gated on a size. The gate is that every shape produced a
+        # census in every profile (exit 2 otherwise), so an empty table can never
+        # read as a cheap tree.
+        run: |
+          set -o pipefail
+          mkdir -p memory/ast-census
+          ./scripts/ast_census.py --shapes "$CENSUS_SHAPES" --size 5k \
+            --bustc compiler/target/debug/bustc \
+            --release compiler/target/release/bustc \
+            --out memory/ast-census --text | tee memory/ast-census/stdout.txt
+          cat memory/ast-census/summary.md >> "$GITHUB_STEP_SUMMARY"
+        env:
+          CENSUS_SHAPES: items,statements,types,instantiations
+
       - name: Generate the tiers, measure the peaks, gate them
         # Peak RSS and byte counts only. Wall is recorded and never gated: a
         # shared runner cannot claim it. A tenth of every hello and mid peak is

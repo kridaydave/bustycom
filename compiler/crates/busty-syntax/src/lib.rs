@@ -32,6 +32,7 @@ use busty_span::{FileId, Footprint, Span};
 use busty_store::{FieldName, FloatTy, IntTy};
 use proc_macro2::TokenStream;
 
+pub mod census;
 pub mod macro_rules;
 
 /// What one item contributes before lowering: where it is, what sort of item it
@@ -3075,6 +3076,7 @@ fn block_tree<S: SpanSource>(block: &syn::Block, lines: &S, file: FileId) -> Bod
     });
     let built = block_tree_at(block, lines, file, depth);
     BLOCK_DEPTH.with(|open| open.set(open.get().saturating_sub(1)));
+    census::record_body();
     built
 }
 
@@ -3102,6 +3104,13 @@ fn block_tree_at<S: SpanSource>(block: &syn::Block, lines: &S, file: FileId, dep
 
 #[cfg(feature = "syn-frontend")]
 fn stmt_tree<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> StmtTree {
+    let built = stmt_tree_inner(s, lines, file);
+    census::record_stmt(&built.form);
+    built
+}
+
+#[cfg(feature = "syn-frontend")]
+fn stmt_tree_inner<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> StmtTree {
     use syn::spanned::Spanned;
     let attributed = match s {
         syn::Stmt::Macro(m) => !m.attrs.is_empty(),
@@ -3330,6 +3339,7 @@ fn expr_tree<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> ExprTr
         false => expr_tree_at(expr, lines, file),
     };
     EXPR_DEPTH.with(|open| open.set(open.get().saturating_sub(1)));
+    census::record_expr(&built.kind);
     built
 }
 

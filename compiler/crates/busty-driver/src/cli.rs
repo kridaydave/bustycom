@@ -199,6 +199,9 @@ pub enum Print {
     /// This compiler's own: the resident bytes of every crate-wide structure the
     /// budget table names. Not a rustc flag; cargo never passes it.
     Memory,
+    /// This compiler's own: what the parsed tree costs, counted where it is built
+    /// — nodes by class, inline bytes per node, spans and boxes. Not a rustc flag.
+    AstCensus,
 }
 
 #[derive(Clone, Debug)]
@@ -563,6 +566,7 @@ pub fn parse_args<I: IntoIterator<Item = OsString>>(args: I) -> Result<Invocatio
                     "split-debuginfo" => Print::SplitDebugInfo,
                     "crate-name" => Print::CrateName,
                     "busty-memory" => Print::Memory,
+                    "busty-ast-census" => Print::AstCensus,
                     other => {
                         return Err(usage(format!(
                             "`--print={other}` is not implemented (cargo's probe passes file-names, sysroot, \
