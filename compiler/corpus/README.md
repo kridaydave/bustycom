@@ -1496,13 +1496,20 @@ Three more differences are semantic rather than a refusal:
   here, so a crate writing its own sink writes all fourteen), and `Hash` has no
   impl for `str`/`&str` because an `impl` whose `Self` is unsized is refused — that
   gap is what stops `semver`'s `self.as_str().hash(state)` and is its own ticket.
-- **`PartialOrd` is `lt`/`le`/`gt`/`ge`, not `partial_cmp`.** rustc's
-  `partial_cmp` answers `Option<Ordering>`, and an `Option` payload here is a
-  scalar, a reference or a `bool` — not an `Ordering`. A derived `PartialOrd`
-  therefore writes the four comparisons, and a `#[derive(PartialOrd)]` with a
-  field this build has no order for (an `f64`, which rustc orders as `None` for
-  `NaN`) is refused by name rather than answered `Equal`. `<`, `<=`, `>` and `>=`
-  on the derived type call those four, which is what `p40_derives` reads.
+- **`PartialOrd`'s operators are `lt`/`le`/`gt`/`ge`, not `partial_cmp`.** The
+  trait's method set is one of two alternatives and an impl complete in either is
+  not `E0046`: a derived impl writes the four comparisons, and rustc's shape —
+  `fn partial_cmp(&self, other: &Self) -> Option<Ordering>` and nothing else — is
+  accepted too, which is what a hand-written impl in a real crate looks like. What
+  an `Option<Ordering>` supports is `Some(..)`/`None` construction and
+  `is_some`/`is_none`; a pattern that destructures its payload is a nested pattern
+  and is refused. `<`, `<=`, `>`, `>=` lower to the four, so an impl that writes
+  only `partial_cmp` compiles and an operator on that type is refused with
+  `E0277` until that lowering goes through `partial_cmp` — its own ticket. A
+  `#[derive(PartialOrd)]` with a field this build has no order for (an `f64`,
+  which rustc orders as `None` for `NaN`) is refused by name rather than answered
+  `Equal`, and `<`, `<=`, `>` and `>=` on the derived type call those four, which
+  is what `p40_derives` reads.
 - **A `Copy` value whose type argument is not settled is moved.** `let w =
   Wrapper { inner: 41 };` leaves the argument a checker variable, and copying a
   value whose bound is not yet known is how two `&mut`s or two `String`s come to
