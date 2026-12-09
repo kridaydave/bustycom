@@ -136,14 +136,47 @@ jobs:
         # that (latest #105, run 48137011970: `build` wrote it under `/runner3`,
         # `selftest` ran on `runner1`). An artifact is named for the run and the
         # attempt, so a re-run cannot pick up its predecessor's binaries.
+        #
+        # Read the archive back into a file, never down a pipe into a consumer
+        # that can close it early. `tar -tf "$handoff" | grep -qx .../debug/bustc`
+        # failed twice with `tar: stdout: write error` and then `the handoff
+        # carries no bustc` (runs 48181911981 and 48193480027) while the archive
+        # was whole — 423M, 408 entries and 427M, 407 entries, counted by the
+        # line above it. `grep -q` exits at the match, so `tar`'s next write goes
+        # to a dead pipe and becomes an error (SIGPIPE, or `write error` where
+        # the runner starts steps with SIGPIPE ignored), which `-o pipefail`
+        # turns into a red step. That race is the intermittency: with
+        # `debug/bustc` as the archive's first member and a payload behind it,
+        # the same three lines fail about half the time.
         shell: bash
         run: |
           target="${BUSTY_TARGET_ROOT:-$PWD/compiler/target}"
           handoff="$RUNNER_TEMP/busty-build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.tar"
+          listing="$RUNNER_TEMP/busty-build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.list"
+          tree_entries=$(find "$target" -mindepth 1 | wc -l)
           tar -cf "$handoff" -C "$(dirname "$target")" "$(basename "$target")"
-          echo "handoff: $(du -h "$handoff" | cut -f1), $(tar -tf "$handoff" | wc -l) entries"
-          tar -tf "$handoff" | grep -qx "$(basename "$target")/debug/bustc" \
+          # A partial archive has to read as partial: `tar -t` exits non-zero on a
+          # truncated one (`Unexpected EOF in archive`) and zero only after it has
+          # consumed the whole file. The count then says the archive holds every
+          # path the tree holds, rather than only that it holds many.
+          status=0
+          tar -tf "$handoff" > "$listing" || status=$?
+          entries=$(wc -l < "$listing")
+          if [ "$status" -ne 0 ]; then
+            echo "::error::the handoff at $handoff is truncated or unreadable: tar -t exited $status after $entries of $((tree_entries + 1)) entries"
+            exit 2
+          fi
+          if [ "$entries" -ne "$((tree_entries + 1))" ]; then
+            echo "::error::the handoff lists $entries entries; $target holds $tree_entries, plus its own root"
+            exit 2
+          fi
+          grep -qx "$(basename "$target")/debug/bustc" "$listing" \
             || { echo '::error::the handoff carries no bustc'; exit 2; }
+          echo "handoff: $(du -h "$handoff" | cut -f1), $entries entries, sha256 $(sha256sum "$handoff" | cut -d' ' -f1)"
+          # What the 400M is: the honest answer to "could the archive be smaller"
+          # is this line, not a guess, and it belongs beside the size.
+          echo "handoff composition (target/debug/*):"
+          du -sh "$target"/debug/* 2>/dev/null | sort -h | tail -6 || true
           echo "BUSTY_BUILD_TAR=$handoff" >> "$GITHUB_ENV"
 
       - name: Keep the build for the gate that runs it
@@ -502,7 +535,11 @@ jobs:
           # tree, a hosted one calls it `target`; either way the gate wants it at
           # `compiler/target`, and the `bustc` test below is what makes that true.
           if [ ! -x compiler/target/debug/bustc ]; then
-            member="$(tar -tf "$handoff" | head -1 | cut -d/ -f1)"
+            # `awk`, not `head -1`: `head` closes the pipe at the first line and
+            # `tar` then dies of SIGPIPE, which `-o pipefail` reports as a failed
+            # assignment — the same defect `build`'s packaging step had (runs
+            # 48181911981 and 48193480027). `awk` without `exit` reads to the end.
+            member="$(tar -tf "$handoff" | awk -F/ 'NR == 1 { print $1 }')"
             rm -rf compiler/target
             mv "compiler/$member" compiler/target
           fi
