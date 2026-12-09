@@ -297,6 +297,13 @@ borrow's shape — a reference to a struct, or to a number — is decided where 
 passing a literal (`&0`, `&false`) is already accepted, because the literal's type
 is its own.
 
+**A byte-string literal is `&[u8; N]`.** `b"…"`, its raw form `br#"…"#`, and `b'x'`
+as a `u8` are source this build reads: the bytes are an array value and the literal
+is a reference to a slot holding it, so an index, a length and a range are the
+array's, and `*b"…"` is the array itself — the shape a `const` byte table is
+written in (`const LUT: [u8; 200] = *b"…";`). What is still refused is `&*b"…"`,
+which is a borrow of a temporary and not a byte literal's own rule.
+
 **A reference to a container or an array is read through.** `&T` and `&mut T` for a
 pointee the checker already knows — a `Vec`, a `String`, an `Option`, an array — are
 one word holding the referent's address, and the referent decides what an index, a
