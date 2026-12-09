@@ -2953,6 +2953,27 @@ impl<'a> Checker<'a> {
     /// The instantiation a template and a tuple of arguments name, or `None` with
     /// the reason reported: an infinite type (`E0072`), a chain that never ends, or
     /// an argument that breaks one of the template's bounds (`E0277`).
+    /// The type a written type-argument list instantiates: the arguments on a
+    /// type in a call path are that type's, and the call is reached through the
+    /// instantiation. A count that is not the type's parameters is rustc's
+    /// `E0107`, and an argument that does not read as a type is its own refusal.
+    fn written_type_args(&mut self, def: DefId, name: &str, type_args: &[TySrc], span: Span) -> Option<Ty> {
+        let expected = self.res.params(def).len();
+        if expected != type_args.len() {
+            self.diags.error(
+                Code::GENERIC_ARGS,
+                span,
+                format!("wrong number of type arguments for `{name}`: expected {expected}, found {}", type_args.len()),
+            );
+            return None;
+        }
+        let mut concrete = Vec::with_capacity(type_args.len());
+        for argument in type_args {
+            concrete.push(self.ty_of(argument, span)?);
+        }
+        self.instantiate_checked(def, &concrete, span).map(Ty::Adt)
+    }
+
     fn instantiate_checked(&mut self, template: DefId, args: &[Ty], span: Span) -> Option<DefId> {
         for (arg, bound) in self.res.broken_bounds(template, args) {
             let trait_name = self.res.trait_name(self.store, bound);
@@ -5043,13 +5064,28 @@ impl<'a> Checker<'a> {
                 }
             }
             if let Some(def) = self.try_type_path(qualifier, callee_span) {
-                if !type_args_ok(self, callee_span) {
-                    return Err(());
-                }
                 if let Some(variant) = self.variant_of(def, item) {
+                    if !type_args_ok(self, callee_span) {
+                        return Err(());
+                    }
                     return self.check_variant_ctor(def, Vec::new(), variant, args, hint, span);
                 }
-                return self.check_assoc_on(Ty::Adt(def), &qualifier.join("::"), item, callee_span, args, hint, span);
+                // A list written on the type is the type's own: `MaybeUninit::<u8>::uninit(…)`
+                // is `<MaybeUninit<u8>>::uninit`, so the function resolves on that
+                // instantiation rather than on the open type.
+                let self_ty = match type_args.is_empty() {
+                    true => {
+                        if !type_args_ok(self, callee_span) {
+                            return Err(());
+                        }
+                        Ty::Adt(def)
+                    }
+                    false => match self.written_type_args(def, &qualifier.join("::"), type_args, callee_span) {
+                        Some(ty) => ty,
+                        None => return Err(()),
+                    },
+                };
+                return self.check_assoc_on(self_ty, &qualifier.join("::"), item, callee_span, args, hint, span);
             }
             // Not a qualifier over a type: the whole path may name a tuple struct's
             // constructor (`shapes::Point(…)`) — the same shape as a bare `P(…)`,
