@@ -1602,6 +1602,7 @@ impl Builder<'_> {
             }
             TExprKind::ForSlice { var, slice, by_ref, body } => self.lower_for_slice(*var, slice, *by_ref, body),
             TExprKind::ForChars { var, string, body } => self.lower_for_chars(*var, string, body),
+            TExprKind::ForSplit { var, split, body } => self.lower_for_split(*var, split, body),
             TExprKind::ForReadDir { var, iter, result, ok, err, body } => {
                 self.lower_for_read_dir(*var, iter, *result, *ok, *err, body)
             }
@@ -1727,6 +1728,37 @@ impl Builder<'_> {
                 let default = self.lower_expr(default)?;
                 let dest = self.temp(expr.ty);
                 self.assign(dest, Rvalue::OptionUnwrapOr { option, default });
+                Ok(Operand::Copy(dest))
+            }
+            // The closure is built where the argument is written — rustc evaluates
+            // it before the call decides which arm to take — and called only where
+            // there is no payload.
+            TExprKind::OptionUnwrapOrElse { option, closure } => {
+                let value = self.lower_expr(option)?;
+                let held = self.temp(option.ty);
+                self.assign(held, Rvalue::Use(value));
+                let callee = self.lower_expr(closure)?;
+                let callee_ty = closure.ty;
+                let some_bb = self.new_block();
+                let none_bb = self.new_block();
+                let join = self.new_block();
+                let dest = self.temp(expr.ty);
+                let tag = self.temp(Ty::Bool);
+                self.assign(tag, Rvalue::OptionTag { value: Operand::Copy(held), negated: false });
+                self.terminate(Terminator::Switch { cond: Operand::Copy(tag), then_bb: some_bb, else_bb: none_bb });
+                self.switch_to(some_bb);
+                self.assign(dest, Rvalue::OptionPayload(Operand::Copy(held)));
+                self.terminate(Terminator::Goto(join));
+                self.switch_to(none_bb);
+                let callee = match callee_ty {
+                    Ty::FnItem(def) => Callee::Func(def),
+                    Ty::FnPtr(_) => Callee::Ptr(callee),
+                    Ty::Closure(_) => Callee::Closure(callee),
+                    _ => return Err(()),
+                };
+                self.assign(dest, Rvalue::Call { callee, args: Vec::new() });
+                self.terminate(Terminator::Goto(join));
+                self.switch_to(join);
                 Ok(Operand::Copy(dest))
             }
             TExprKind::StrSplit { value, sep } => {
@@ -2842,6 +2874,47 @@ impl Builder<'_> {
             Rvalue::StrCharStep { base: string_place, at: Operand::Copy(at), next: at },
         );
         self.assign(Local(var), Rvalue::Use(Operand::Copy(scalar)));
+        self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() });
+        self.lower_block(body, None)?;
+        self.loops.pop();
+        if self.open {
+            self.terminate(Terminator::Goto(step));
+        }
+        self.switch_to(step);
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(exit);
+        Ok(Operand::Unit)
+    }
+
+    /// `for part in text.split(c)`: one `Split::next` per turn, borrowed as the
+    /// `&mut Split` that call takes, and the turn is over when it answers `None`.
+    fn lower_for_split(&mut self, var: busty_typeck::LocalId, split: &TExpr, body: &TBlock) -> Result<Operand, ()> {
+        let value = self.lower_expr(split)?;
+        let iter_local = self.temp(split.ty);
+        self.assign(iter_local, Rvalue::Use(value));
+        let part_ty = Ty::Option { elem: busty_store::ElemTy::Str };
+        let head = self.new_block();
+        let body_bb = self.new_block();
+        let step = self.new_block();
+        let exit = self.new_block();
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(head);
+        let Ty::Adt(split_def) = split.ty else { return Err(()) };
+        let borrowed_ty = Ty::Ref { def: split_def, mutable: true };
+        let borrowed = self.temp(borrowed_ty);
+        self.assign(borrowed, Rvalue::Borrow(Place { local: iter_local, projections: Vec::new() }));
+        let part = self.temp(part_ty);
+        self.assign(
+            part,
+            Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::SplitNext), args: vec![Operand::Copy(borrowed)] },
+        );
+        let more = self.temp(Ty::Bool);
+        self.assign(more, Rvalue::OptionTag { value: Operand::Copy(part), negated: false });
+        self.terminate(Terminator::Switch { cond: Operand::Copy(more), then_bb: body_bb, else_bb: exit });
+        self.switch_to(body_bb);
+        let piece = self.temp(Ty::Str);
+        self.assign(piece, Rvalue::OptionPayload(Operand::Copy(part)));
+        self.assign(Local(var), Rvalue::Use(Operand::Copy(piece)));
         self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() });
         self.lower_block(body, None)?;
         self.loops.pop();

@@ -338,6 +338,9 @@ pub enum TExprKind {
     /// binding holds, which the checker built because the backend cannot
     /// instantiate a type.
     ForReadDir { var: LocalId, iter: Box<TExpr>, result: Ty, ok: u32, err: u32, body: TBlock },
+    /// `for part in text.split(c)`: each turn's `Split::next`, answered as the
+    /// `Option<&str>` it is and bound as a `&str`.
+    ForSplit { var: LocalId, split: Box<TExpr>, body: TBlock },
     /// `for c in s.chars()`: the Unicode scalar values of a `&str`, decoded one at
     /// a time. There is no `Iterator` trait in this build and no adapter chain, so
     /// `chars` is a `for` shape of its own rather than a value: a `chars()` outside
@@ -366,6 +369,9 @@ pub enum TExprKind {
     None { elem: ElemTy },
     /// `o.unwrap_or(default)`: the payload, or the default when the tag is unset.
     OptionUnwrapOr { option: Box<TExpr>, default: Box<TExpr> },
+    /// `o.unwrap_or_else(f)`: the payload, or `f()`. The closure is built where
+    /// the call is written and run only where there is no payload.
+    OptionUnwrapOrElse { option: Box<TExpr>, closure: Box<TExpr> },
     /// `o.is_some()` / `o.is_none()`: the tag of the `Option` a `pop` returned.
     OptionTag { value: Box<TExpr>, negated: bool },
     /// `s.split(c)`: the iterator whose `next` answers the segments between
@@ -919,6 +925,10 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(iter);
             shift_block(body);
         }
+        TExprKind::ForSplit { split, body, .. } => {
+            shift_expr(split);
+            shift_block(body);
+        }
         TExprKind::MakeSlice { place, .. } => shift_place(place),
         TExprKind::SliceRange { base, start, end, .. } => {
             shift_place(base);
@@ -1017,6 +1027,10 @@ fn shift_expr(expr: &mut TExpr) {
         TExprKind::OptionUnwrapOr { option, default } => {
             shift_expr(option);
             shift_expr(default);
+        }
+        TExprKind::OptionUnwrapOrElse { option, closure } => {
+            shift_expr(option);
+            shift_expr(closure);
         }
         TExprKind::Int(_)
         | TExprKind::Float(_)
@@ -3059,6 +3073,29 @@ impl<'a> Checker<'a> {
     }
 
 
+    /// `text.split(sep)` over a `&str`, which a `String` reaches through its own
+    /// view: the answer is the prelude's `Split`, and the separator has to be one
+    /// ASCII byte.
+    fn str_split(&mut self, receiver: TExpr, sep: &ExprTree, span: Span) -> Result<TExpr, ()> {
+        let Some(prelude) = self.store.prelude else { return Err(()) };
+        let sep = self.check_expr(sep, Some(Ty::Char))?;
+        let sep = self.coerce(span, Ty::Char, sep)?;
+        // The walk compares one byte at a time, so the separator has to be one
+        // byte: a wider `char` would need the scan to compare a sequence and this
+        // build would answer the wrong segments. A literal below 0x80 is the whole
+        // surface, and the corpus README names the bound.
+        if !matches!(sep.kind, TExprKind::Char(value) if value < 0x80) {
+            refusal(self.diags, span, "a `split` separator that is not an ASCII character literal");
+            return Err(());
+        }
+        Ok(TExpr {
+            ty: Ty::Adt(prelude.split),
+            span,
+            kind: TExprKind::StrSplit { value: Box::new(receiver), sep: Box::new(sep) },
+        })
+    }
+
+
     fn adt(&self, def: DefId) -> Option<AdtDef> {
         self.res.adt(def).cloned()
     }
@@ -3677,6 +3714,7 @@ impl<'a> Checker<'a> {
     fn ty_of(&mut self, ty: &TySrc, span: Span) -> Option<Ty> {
         match ty {
             TySrc::Unit => Some(Ty::Unit),
+            TySrc::Never => Some(Ty::Never),
             TySrc::Tuple(elements) => {
                 let mut members = Vec::with_capacity(elements.len());
                 for element in elements {
@@ -7217,23 +7255,7 @@ impl<'a> Checker<'a> {
                     return Err(());
                 }
                 if let ("split", 1) = (name, args.len()) {
-                    let Some(prelude) = self.store.prelude else { return Err(()) };
-                    let sep = self.check_expr(&args[0], Some(Ty::Char))?;
-                    let sep = self.coerce(span, Ty::Char, sep)?;
-                    // The walk compares one byte at a time, so the separator has
-                    // to be one byte: a wider `char` would need the scan to compare
-                    // a sequence and this build would answer the wrong segments.
-                    // A literal below 0x80 is the whole surface, and the corpus
-                    // README names the bound.
-                    if !matches!(sep.kind, TExprKind::Char(value) if value < 0x80) {
-                        refusal(self.diags, span, "a `split` separator that is not an ASCII character literal");
-                        return Err(());
-                    }
-                    return Ok(TExpr {
-                        ty: Ty::Adt(prelude.split),
-                        span,
-                        kind: TExprKind::StrSplit { value: Box::new(receiver_expr), sep: Box::new(sep) },
-                    });
+                    return self.str_split(receiver_expr, &args[0], span);
                 }
                 if let ("parse", 0) = (name, args.len()) {
                     let Some(prelude) = self.store.prelude else { return Err(()) };
@@ -7324,6 +7346,22 @@ impl<'a> Checker<'a> {
                             kind: TExprKind::Binary(BinOp::Eq, Box::new(len), Box::new(zero)),
                         });
                     }
+                    ("split", 1) => {
+                        let Some(place) = view_of(&receiver_expr) else {
+                            refusal(
+                                self.diags,
+                                span,
+                                "`split` on a `String` that is not a place (the view would outlive the string)",
+                            );
+                            return Err(());
+                        };
+                        let view = TExpr {
+                            ty: Ty::Str,
+                            span: receiver_expr.span,
+                            kind: TExprKind::StringView { base: place, bytes: false },
+                        };
+                        return self.str_split(view, &args[0], span);
+                    }
                     ("as_str", 0) | ("as_bytes", 0) => {
                         let Some(place) = view_of(&receiver_expr) else {
                             refusal(
@@ -7406,6 +7444,50 @@ impl<'a> Checker<'a> {
                         ty: elem_ty,
                         span,
                         kind: TExprKind::OptionUnwrapOr { option: Box::new(receiver_expr), default: Box::new(default) },
+                    });
+                }
+                // `o.unwrap_or_else(|| ..)`: the closure answers the payload's type,
+                // and a closure whose body cannot return is the other way to write it
+                // — `|| process::exit(1)` answers nothing at all.
+                if let ("unwrap_or_else", 1) = (name, args.len()) {
+                    let elem_ty = elem.ty();
+                    // A closure written in place is checked against the signature
+                    // rustc's bound gives it, which is where its return type comes
+                    // from; a named one keeps its own and is unified below.
+                    let hint = FnSig { params: Vec::new(), ret: elem_ty };
+                    let closure = match &args[0].kind {
+                        ExprKind::Closure { params, body, by_move, ret } => {
+                            self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
+                        }
+                        _ => self.check_expr(&args[0], None)?,
+                    };
+                    let Some(sig) = self.callable_sig(closure.ty) else {
+                        self.diags.error(
+                            Code::NOT_CALLABLE,
+                            span,
+                            format!("expected a closure, found `{}`", self.shown(closure.ty)),
+                        );
+                        return Err(());
+                    };
+                    if !sig.params.is_empty() {
+                        self.diags.error(
+                            Code::CLOSURE_WRONG_ARG_COUNT,
+                            span,
+                            format!(
+                                "this function takes {} argument{} but 0 were supplied",
+                                sig.params.len(),
+                                if sig.params.len() == 1 { "" } else { "s" }
+                            ),
+                        );
+                        return Err(());
+                    }
+                    if !self.expr_diverges(&closure) {
+                        self.expect(span, elem_ty, Some(sig.ret))?;
+                    }
+                    return Ok(TExpr {
+                        ty: elem_ty,
+                        span,
+                        kind: TExprKind::OptionUnwrapOrElse { option: Box::new(receiver_expr), closure: Box::new(closure) },
                     });
                 }
             }
@@ -8522,6 +8604,9 @@ impl<'a> Checker<'a> {
                 // binding and the buffer goes back to the allocator when the loop
                 // ends. Reading `v` here is what moves it, so a later use of it is
                 // rustc's E0382.
+                } else if matches!(self.representative(slice.ty), Ty::Adt(def) if Some(def) == self.store.prelude.map(|p| p.split)) {
+                    let var = self.open_loop_binding(binding, Ty::Str, span, false);
+                    TExprKind::ForSplit { var, split: Box::new(slice), body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
                 } else if let Ty::Vec { elem } = self.representative(slice.ty) {
                     let var = self.open_loop_binding(binding, elem.ty(), span, false);
                     TExprKind::ForVec { var, vec: Box::new(slice), body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
@@ -8624,6 +8709,10 @@ impl<'a> Checker<'a> {
             | TExprKind::ForVec { body, var, .. }
             | TExprKind::ForChars { body, var, .. }
             | TExprKind::ForReadDir { body, var, .. } => {
+                *body = checked;
+                rebound.push(*var);
+            }
+            TExprKind::ForSplit { body, var, .. } => {
                 *body = checked;
                 rebound.push(*var);
             }
@@ -14609,6 +14698,10 @@ impl Finalize<'_> {
                 *result = self.resolve(*result);
                 self.block(body);
             }
+            TExprKind::ForSplit { split, body, .. } => {
+                self.expr(split, false);
+                self.block(body);
+            }
             TExprKind::VecNew { capacity, .. } => {
                 if let Some(capacity) = capacity.as_mut() {
                     self.expr(capacity, false);
@@ -14647,6 +14740,10 @@ impl Finalize<'_> {
             TExprKind::OptionUnwrapOr { option, default } => {
                 self.expr(option, false);
                 self.expr(default, false);
+            }
+            TExprKind::OptionUnwrapOrElse { option, closure } => {
+                self.expr(option, false);
+                self.expr(closure, false);
             }
             TExprKind::ForVec { vec, body, .. } => {
                 self.expr(vec, false);

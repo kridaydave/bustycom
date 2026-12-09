@@ -6729,6 +6729,10 @@ fn ty_of(
 ) -> Option<Ty> {
     match ty {
         TySrc::Unit => Some(Ty::Unit),
+        // `!` is a value no expression produces: a body ending in `process::exit`
+        // has this type, and the block it ends is `!`, so an `if` whose other arm
+        // answers a `String` still types.
+        TySrc::Never => Some(Ty::Never),
         TySrc::Int(int) => Some(Ty::Int(*int)),
         TySrc::Float(float) => Some(Ty::Float(*float)),
         TySrc::Bool => Some(Ty::Bool),

@@ -19,8 +19,9 @@ Five scenarios, each a crate tree written to a scratch directory:
   the env value, so a run that prints is a run where both were honoured.
 - `out-dir`: `build.rs` reads `OUT_DIR` and prints the path back as a
   `cargo:rustc-env`; the check asserts the crate prints a directory that exists.
-  This scenario is bustc-only: the prelude borrows the environment (`&str`), and
-  rustc's `env::var` returns `String`, so the script is not portable by design.
+  The script matches on `env::var`'s `Result`, which is rustc's signature, but the
+  path it prints is each compiler's own target directory, so the two runs have
+  nothing to compare byte for byte: this scenario is bustc-only by construction.
 - `tests`: `cargo test --lib` on a crate with three passing tests, one of them in
   a nested module.
 
@@ -141,8 +142,10 @@ def scenario_out_dir(work):
     write(
         os.path.join(work, "build.rs"),
         "fn main() {\n"
-        "    let out = std::env::var(\"OUT_DIR\");\n"
-        "    println!(\"cargo:rustc-env=OUT_DIR_SEEN={}\", out);\n"
+        "    match std::env::var(\"OUT_DIR\") {\n"
+        "        Ok(dir) => println!(\"cargo:rustc-env=OUT_DIR_SEEN={}\", dir),\n"
+        "        Err(_) => println!(\"cargo:rustc-env=OUT_DIR_SEEN=missing\"),\n"
+        "    }\n"
         "}\n",
     )
     write(

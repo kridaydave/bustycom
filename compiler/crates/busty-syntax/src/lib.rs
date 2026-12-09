@@ -769,6 +769,9 @@ pub struct AssocTypeTree {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum TySrc {
     Unit,
+    /// `!`: the type of a value that is never produced, which is what a function
+    /// that ends the process answers.
+    Never,
     Int(IntTy),
     Float(FloatTy),
     Bool,
@@ -825,6 +828,7 @@ impl TySrc {
     pub fn describe(&self) -> String {
         match self {
             TySrc::Unit => "the unit type `()`".to_owned(),
+            TySrc::Never => "the never type `!`".to_owned(),
             TySrc::Int(int) => format!("the type `{}`", int.name()),
             TySrc::Float(float) => format!("the type `{}`", float.name()),
             TySrc::Bool => "the type `bool`".to_owned(),
@@ -955,6 +959,7 @@ impl TySrc {
     pub fn spelling(&self) -> String {
         match self {
             TySrc::Unit => "()".to_owned(),
+            TySrc::Never => "!".to_owned(),
             TySrc::Int(int) => int.name().to_owned(),
             TySrc::Float(float) => float.name().to_owned(),
             TySrc::Bool => "bool".to_owned(),
@@ -2921,6 +2926,7 @@ fn len_expr(expr: &syn::Expr) -> Option<ExprTree> {
 #[cfg(feature = "syn-frontend")]
 fn ty_src(ty: &syn::Type) -> TySrc {
     match ty {
+        syn::Type::Never(_) => TySrc::Never,
         // `<T as Trait>::Item`: a qualified path naming an associated type.
         syn::Type::Path(path) if path.qself.is_some() => {
             let qself = path.qself.as_ref().expect("a qualified path");
@@ -3300,6 +3306,20 @@ fn stmt_tree<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> StmtTree 
         syn::Stmt::Item(syn::Item::Use(u)) if u.attrs.is_empty() => StmtTree {
             span,
             form: StmtForm::Use(use_tree(u, Attrs::default(), lines, file).leaves),
+        },
+        // A `const` declared in a block is a name with one typed value, which is a
+        // `let` with an annotation: rustc folds it at compile time and this build
+        // reads it where it is written. The two differ only in when the value is
+        // computed, and a constant expression has nothing to compute twice.
+        syn::Stmt::Item(syn::Item::Const(c)) if c.attrs.is_empty() => StmtTree {
+            span,
+            form: StmtForm::Let {
+                name: c.ident.to_string(),
+                name_span: lines.span_of(c.ident.span(), file),
+                mutable: false,
+                ty: Some(ty_src(&c.ty)),
+                init: Some(expr_tree(&c.expr, lines, file)),
+            },
         },
         syn::Stmt::Item(_) => StmtTree { span, form: StmtForm::Unsupported("a nested item".to_owned()) },
         syn::Stmt::Expr(expr, _) => StmtTree { span, form: StmtForm::Expr(expr_tree(expr, lines, file)) },
