@@ -1382,6 +1382,14 @@ pub struct Session {
     /// only recorded for such a run: an unmeasured run says nothing about what it
     /// held rather than saying zero.
     pub accounting: bool,
+    /// What the parse calls retained, measured by the allocator: the live total
+    /// after each `parse_file` minus the live total before it, summed. This is the
+    /// parsed tree at its real size — boxed children, `Vec` payloads and every
+    /// `String` inside it — where [`busty_syntax::body_bytes`] prices inline
+    /// storage only. The two rows are printed side by side because neither is the
+    /// other: the capacity row is a lower bound on the statement trees, and this one
+    /// is exact but is the whole item list.
+    pub tree_live: u64,
 }
 
 /// One lowered body: the statement tree the item pass reads, and the names its
@@ -1403,6 +1411,18 @@ impl LoweredBody {
 }
 
 impl Session {
+    /// Charge one parse call's retention to the tree row.
+    ///
+    /// `before` is [`crate::accounting::live`] taken immediately before the call;
+    /// nothing else allocates in between, so the difference is what the call kept
+    /// rather than what it touched. A parse that refused keeps nothing and adds
+    /// nothing.
+    fn account_parse(&mut self, before: u64) {
+        if self.accounting {
+            self.tree_live += crate::accounting::live().saturating_sub(before);
+        }
+    }
+
     /// The synthesised sources this crate carries, beside its own: the `core`
     /// floor and the std prelude. Their rows are the compiler's, not the program's.
     fn preludes(&self) -> Vec<busty_span::FileId> {
@@ -1439,6 +1459,7 @@ impl Session {
             stop_after: None,
             stopped: false,
             accounting: false,
+            tree_live: 0,
         }
     }
 
@@ -1684,10 +1705,12 @@ is no point between them to stop at; the boundaries are {}.",
     //    file's items are spliced into the module that declared it, so one tree
     //    stands for the whole crate and every later phase walks one shape.
     s.trace.push(Phase::Parse);
+    let before_parse = crate::accounting::live();
     let Some(mut parsed) = s.frontend.parse_file(file, &text, &mut s.diags) else {
         s.stamps.stamp(Phase::Parse, &s.store, &s.preludes());
         return finish(s, inv, input_path.as_deref());
     };
+    s.account_parse(before_parse);
     accounted_ast(s, &parsed.items);
     // The crate's own `core`/`std` floor, shipped as source and parsed beside the
     // crate root. It is what `use core::fmt::…` resolves against: this build reads
@@ -1696,7 +1719,10 @@ is no point between them to stop at; the boundaries are {}.",
     // registering it by hand keeps one registration path for every item.
     if let Some(prelude_file) = s.sources.add("<core>".to_owned(), CORE_PRELUDE.to_owned()) {
         s.core_file = Some(prelude_file);
-        match s.frontend.parse_file(prelude_file, CORE_PRELUDE, &mut s.diags) {
+        let before_prelude = crate::accounting::live();
+        let parsed_prelude = s.frontend.parse_file(prelude_file, CORE_PRELUDE, &mut s.diags);
+        s.account_parse(before_prelude);
+        match parsed_prelude {
             Some(prelude) => {
                 s.core_file = Some(prelude_file);
                 // In front of the crate's own items, for the same reason the `std`
@@ -3839,7 +3865,10 @@ fn load_module(
         return None;
     };
     let text = s.sources.get(file).map(|f| f.src.clone()).unwrap_or_default();
-    let parsed = s.frontend.parse_file(file, &text, &mut s.diags)?;
+    let before_parse = crate::accounting::live();
+    let parsed_now = s.frontend.parse_file(file, &text, &mut s.diags);
+    s.account_parse(before_parse);
+    let parsed = parsed_now?;
     if !apply_inner_attrs(s, file, &parsed.attrs, &format!(" in the file of module `{}`", tree.name)) {
         return None;
     }
@@ -4089,6 +4118,7 @@ impl Session {
         if self.accounting {
             let (ast, tokens, resolution) = crate::accounting::rows();
             println!("ast {ast}");
+            println!("ast_live {}", self.tree_live);
             println!("tokens {tokens}");
             println!("resolution {resolution}");
             println!("live_heap {}", crate::accounting::live());
