@@ -816,6 +816,30 @@ jobs:
           HEAD_TIERS: ${{ inputs.tiers || '10k,100k' }}
           PORTABLE_RUNGS: 2k,20k
 
+      - name: Scale the ratio, and say which side grows with the input
+        # The question the head-to-head above leaves open: the ratio was 4.41x at
+        # 2k lines and 2.63x at 20k on one shape, so it moves with size. This
+        # ladder adds rungs and, per rung, one extra bustc run asked for
+        # `BUSTY_PHASE_STAMPS` and `--print=busty-memory`: the phase boundary whose
+        # `VmHWM` is the peak, and the capacity bytes of the crate-wide arenas.
+        # `head_to_head.py` then fits each arm's peak against lines (kB per 1k
+        # lines, intercept, held-out residual on the largest rung) and prints the
+        # marginal slope between the ends. Nothing here is gated on a ratio: the
+        # gate is that every rung measured, exit 2 otherwise. The tiers are
+        # skipped on purpose — bustc refuses them (BUSTY002) — so this measures
+        # the shape both compilers accept and says so in the step summary.
+        #
+        # Wall is not gated and not the subject: bustc is a debug build and is
+        # ~80x slower than rustc here, which is why the ladder stops at 50k.
+        run: |
+          set -o pipefail
+          ./scripts/head_to_head.py --tiers "" --portable "$SCALING_RUNGS" \
+            --reps 2 --warmup 1 --attribution --out memory/scaling --text \
+            | tee memory/scaling/stdout.txt
+          cat memory/scaling/summary.md >> "$GITHUB_STEP_SUMMARY"
+        env:
+          SCALING_RUNGS: 2k,10k,20k,50k
+
       - name: Generate the tiers, measure the peaks, gate them
         # Peak RSS and byte counts only. Wall is recorded and never gated: a
         # shared runner cannot claim it. A tenth of every hello and mid peak is
