@@ -6947,6 +6947,35 @@ impl<'a> Checker<'a> {
                     // the cell it answers, so its index is the width to watch.
                     let width = self.vars.len() as u32;
                     let payload = self.fresh_var(false);
+                    // A turbofish names the width instead of leaving it to the
+                    // place the result goes: `"12".parse::<u128>()`. The written
+                    // type has to be an integer, because that is what a width is.
+                    if !type_args.is_empty() {
+                        if type_args.len() != 1 {
+                            self.diags.error(
+                                Code::GENERIC_ARGS,
+                                span,
+                                format!(
+                                    "method takes 1 generic argument but {} generic arguments were supplied",
+                                    type_args.len()
+                                ),
+                            );
+                            return Err(());
+                        }
+                        let Some(written) = self.ty_of(&type_args[0], span) else { return Err(()) };
+                        if !matches!(self.representative(written), Ty::Int(_)) {
+                            self.diags.error(
+                                Code::TYPE_MISMATCH,
+                                span,
+                                format!(
+                                    "mismatched types: `parse` reads an integer, and the type argument is `{}`",
+                                    self.shown(written)
+                                ),
+                            );
+                            return Err(());
+                        }
+                        let _ = self.unify(payload, written);
+                    }
                     let error = Ty::Adt(prelude.parse_error);
                     let result = self.res.app(prelude.result, vec![payload, error]);
                     return Ok(TExpr {

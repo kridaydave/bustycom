@@ -139,9 +139,9 @@ different surface. None of those is exercised here. The divergences that *are* n
   A `where` clause is still refused by name, so a bound has to sit in the
   parameter list (`fn pair<U: Size>(…)`), not beside it.
 - **A prelude type declared without a layout is refused by name.** `MaybeUninit`
-  is declared by the synthesised prelude but carries no layout row, so a field of
-  it is `BUSTY001 … it is declared without a layout this build can build` rather
-  than an anonymous "a generic item". That is itoa's `bytes:
+  is declared by the synthesised prelude but carries no layout row, so an
+  instantiation of it is `BUSTY002 … a type declared without a layout this build
+  can build` rather than an anonymous "a generic item". That is itoa's `bytes:
   [MaybeUninit<u8>; 40]` field, and the refusal names the type that is missing.
 
 ## What the arithmetic and data layer does not do

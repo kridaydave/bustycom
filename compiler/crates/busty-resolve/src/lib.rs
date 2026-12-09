@@ -6851,16 +6851,24 @@ pub fn report_instantiation_failure(store: &Store, res: &mut Resolution, templat
             .map(str::to_owned)
             .unwrap_or_else(|| "a generic item".to_owned()),
     };
-    // Say what is missing, not only what was asked for: an instantiation is built
-    // from a layout or a signature, and a name registered without either is the
-    // fact a reader needs.
-    let missing = match store.defs.get(template as usize).map(|row| row.kind) {
-        Some(busty_store::def_kind::STRUCT) | Some(busty_store::def_kind::ENUM) if res.adt(template).is_none() => {
-            "it is declared without a layout this build can build"
-        }
-        _ => "the definition is not a function or a type this build instantiates",
+    // Say what is missing, not only what was asked for, and say it under the code
+    // for a surface this build does not have: a type declared without a layout is a
+    // construct missing from the language, not an invariant this compiler broke.
+    // The rest of this function's fallbacks are the compiler's own disagreement and
+    // stay `BUSTY001`.
+    let declared_without_layout = match store.defs.get(template as usize).map(|row| row.kind) {
+        Some(busty_store::def_kind::STRUCT) | Some(busty_store::def_kind::ENUM) => res.adt(template).is_none(),
+        _ => false,
     };
-    diags.error(Code::NOT_BUILT, span, format!("the instantiation of `{named}` could not be built: {missing}"));
+    if declared_without_layout {
+        refusal(diags, span, &format!("an instantiation of `{named}`, a type declared without a layout this build can build"));
+        return;
+    }
+    diags.error(
+        Code::NOT_BUILT,
+        span,
+        format!("the instantiation of `{named}` could not be built: the definition is not a function or a type this build instantiates"),
+    );
 }
 
 /// The elements an aggregate lays out: every array in its fields, and every array
