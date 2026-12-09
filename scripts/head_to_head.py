@@ -43,9 +43,10 @@ together instead of charging one of them. The ratio is the median of the paired
 per-rep ratios with the observed range beside it.
 
 A ratio is only reported when it clears the instrument's noise. The floor is the
-wider arm's run-to-run spread (1.4826 x MAD, the statistic `stats.compare` calls
-`noise_floor_abs`) carried into ratio space against the bustc median; a ratio at
-or below `1 + floor/bustc` is refused and the row says so instead of quoting it.
+larger of the two arms' run-to-run spread (1.4826 x MAD, the statistic
+`stats.compare` calls `noise_floor_abs`) and their full observed ranges, carried
+into ratio space against the bustc median; a ratio at or below `1 + floor/bustc`
+is refused and the row says so instead of quoting it.
 `noise.level` and `can_claim_differences` are read from the host before and after
 the sweep and recorded as `busty` records them.
 
@@ -394,7 +395,15 @@ def ratio_of(rustc_peaks, bustc_peaks):
                 "refused": "fewer than two paired reps, so no ratio is claimable"}
     ratios = sorted(r / b for r, b in pairs)
     diffs = [r - b for r, b in pairs]
-    floor_kb = max(_mad_scaled([r for r, _ in pairs]), _mad_scaled([b for _, b in pairs]))
+    # The floor is the larger of the two arms' MAD estimates and their full
+    # observed ranges. Three reps can agree closely enough that the MAD is zero,
+    # and a zero floor would let a ratio with no spread evidence claim anything;
+    # the range is the coarser estimate that does not collapse to zero.
+    def _spread(vals):
+        vals = [v for v in vals if v]
+        return (max(vals) - min(vals)) if len(vals) > 1 else 0.0
+    arms = ([r for r, _ in pairs], [b for _, b in pairs])
+    floor_kb = max([_mad_scaled(a) for a in arms] + [_spread(a) for a in arms])
     b_median = statistics.median([b for _, b in pairs])
     ratio_floor = 1.0 + floor_kb / b_median if b_median else None
     med = statistics.median(ratios)
