@@ -490,16 +490,92 @@ pub mod std {
             NotADirectory,
             InvalidInput,
             Other,
+            /// `ENOTEMPTY`: `rmdir` on a directory that still holds entries.
+            DirectoryNotEmpty,
+        }
+
+        impl PartialEq for ErrorKind {
+            pub fn eq(&self, other: &ErrorKind) -> bool {
+                self.code() == other.code()
+            }
+        }
+
+        impl Eq for ErrorKind {}
+
+        impl ErrorKind {
+            /// The variant's own tag, which is what equality and the `error` code
+            /// in an [`Error`] both carry.
+            fn code(&self) -> u8 {
+                match self {
+                    ErrorKind::NotFound => 0,
+                    ErrorKind::PermissionDenied => 1,
+                    ErrorKind::AlreadyExists => 2,
+                    ErrorKind::IsADirectory => 3,
+                    ErrorKind::NotADirectory => 4,
+                    ErrorKind::InvalidInput => 5,
+                    ErrorKind::Other => 6,
+                    ErrorKind::DirectoryNotEmpty => 7,
+                }
+            }
         }
 
         pub struct Error {
+            /// The kind's own code, which is `ErrorKind`'s tag.
             code: u8,
+            /// The `errno` the failing call left, or `0` for an error this build
+            /// makes itself (a failed `parse`, which has no OS call behind it).
+            raw: i32,
         }
 
         impl Error {
             pub fn kind(&self) -> ErrorKind {
                 loop {}
             }
+
+            /// rustc's `raw_os_error`: the `errno` for an error a kernel call
+            /// produced, and `None` for one this build synthesised.
+            pub fn raw_os_error(&self) -> Option<i32> {
+                match self.raw == 0 {
+                    true => None,
+                    false => Some(self.raw),
+                }
+            }
+        }
+
+        /// rustc's rendering: the C library's text for the `errno`, then the
+        /// number — `No such file or directory (os error 2)`. An error this build
+        /// synthesised has no `errno` (a failed `parse`), and prints the kind's
+        /// name where rustc prints that operation's own message.
+        impl Display for Error {
+            pub fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+                match self.raw == 0 {
+                    true => f.write_str(kind_name(self.kind())),
+                    false => {
+                        f.write_str(__busty_strerror(self.raw));
+                        f.write_str(" (os error ");
+                        f.write_int(self.raw as i64);
+                        f.write_str(")");
+                    }
+                }
+                crate::core::fmt::Result::Ok(())
+            }
+        }
+
+        fn kind_name(kind: ErrorKind) -> &'static str {
+            match kind {
+                ErrorKind::NotFound => "entity not found",
+                ErrorKind::PermissionDenied => "permission denied",
+                ErrorKind::AlreadyExists => "entity already exists",
+                ErrorKind::IsADirectory => "is a directory",
+                ErrorKind::NotADirectory => "not a directory",
+                ErrorKind::InvalidInput => "invalid input parameter",
+                ErrorKind::Other => "uncategorized error",
+                ErrorKind::DirectoryNotEmpty => "directory not empty",
+            }
+        }
+
+        fn __busty_strerror(raw: i32) -> &'static str {
+            loop {}
         }
 
         pub enum SeekFrom {
@@ -610,8 +686,51 @@ pub mod std {
             loop {}
         }
 
+        pub fn create_dir(path: &str) -> Result<(), Error> {
+            loop {}
+        }
+
         pub fn create_dir_all(path: &str) -> Result<(), Error> {
             loop {}
+        }
+
+        /// `std::fs::remove_dir`: one `rmdir`, which fails on a directory that
+        /// still holds entries — rustc's own contract, and why `remove_dir_all`
+        /// below empties it first.
+        pub fn remove_dir(path: &str) -> Result<(), Error> {
+            loop {}
+        }
+
+        /// `std::fs::remove_dir_all`: every child removed first, then the
+        /// directory itself. A missing path is `NotFound` and not a success, which
+        /// is rustc's answer; rustc keeps removing after a failure and reports the
+        /// first error, and this one stops at that error instead, which can only
+        /// leave more behind, never less.
+        pub fn remove_dir_all(path: &str) -> Result<(), Error> {
+            let entries = match read_dir(path) {
+                Result::Ok(entries) => entries,
+                Result::Err(err) => return Result::Err(err),
+            };
+            for entry in entries {
+                let entry = match entry {
+                    Result::Ok(entry) => entry,
+                    Result::Err(err) => return Result::Err(err),
+                };
+                let child = crate::std::path::Path::new(path).join(entry.file_name());
+                let text = match child.to_str() {
+                    Option::Some(text) => text,
+                    Option::None => path,
+                };
+                let outcome = match child.is_dir() {
+                    true => remove_dir_all(text),
+                    false => remove_file(text),
+                };
+                match outcome {
+                    Result::Ok(_) => {}
+                    Result::Err(err) => return Result::Err(err),
+                }
+            }
+            remove_dir(path)
         }
 
         pub fn remove_file(path: &str) -> Result<(), Error> {
@@ -842,6 +961,15 @@ pub mod std {
                 Path { s: String::from(self.s.as_str()) }
             }
 
+            /// rustc's rule, which this build copies byte for byte: the file
+            /// name's extension is replaced, a path with no file name (`/`, `..`,
+            /// `.`, the empty path) is answered unchanged, the separators after
+            /// the last component are dropped, and an empty `extension` takes the
+            /// dot with it (`foo.rs` → `foo`).
+            pub fn with_extension(&self, extension: &str) -> PathBuf {
+                PathBuf { s: with_extension(self.s.as_str(), extension) }
+            }
+
             pub fn to_str(&self) -> Option<&str> {
                 Some(self.s.as_str())
             }
@@ -900,6 +1028,11 @@ pub mod std {
 
             pub fn display(&self) -> Path {
                 Path { s: String::from(self.s.as_str()) }
+            }
+
+            /// See [`Path::with_extension`]: the same rule over the same text.
+            pub fn with_extension(&self, extension: &str) -> PathBuf {
+                PathBuf { s: with_extension(self.s.as_str(), extension) }
             }
 
             pub fn to_str(&self) -> Option<&str> {
@@ -1079,6 +1212,36 @@ pub mod std {
                     }
                 },
             }
+        }
+
+        /// `text` with the last component's extension replaced, which is
+        /// `Path::with_extension`. A path whose last component is not a file name
+        /// (`/`, `..`, `.`, the empty path) has no extension to replace and is
+        /// answered as written; otherwise everything up to the component, its
+        /// stem, and `.` + `extension` when that is not empty — the separators
+        /// after the component are dropped, so `foo/` becomes `foo.rs`.
+        fn with_extension(text: &str, extension: &str) -> String {
+            let part = match last_component(text) {
+                Some(part) => part,
+                None => return String::from(text),
+            };
+            if part.kind != 0 {
+                return String::from(text);
+            }
+            let stem_end = match dot_in(text, part.start, part.end) {
+                Some(dot) => dot,
+                None => part.end,
+            };
+            let mut out = String::new();
+            let prefix = segment(text, 0, part.start);
+            out.push_str(prefix.as_str());
+            let stem = segment(text, part.start, stem_end);
+            out.push_str(stem.as_str());
+            if extension.as_bytes().len() > 0 {
+                out.push('.');
+                out.push_str(extension);
+            }
+            out
         }
 
         /// The last `.` inside `text[start..end]`, or `None` when there is none or
@@ -1388,6 +1551,9 @@ pub fn classify(store: &mut busty_store::Store, res: &busty_resolve::Resolution,
     let seek_from = item(io, "SeekFrom", true);
     let utf8_error = item(io, "Utf8Error", true);
     let fs_metadata = item(fs, "metadata", false);
+    let fs_create_dir = item(fs, "create_dir", false);
+    let fs_remove_dir = item(fs, "remove_dir", false);
+    let str_error = item(io, "__busty_strerror", false);
     let fs_create_dir_all = item(fs, "create_dir_all", false);
     let fs_remove_file = item(fs, "remove_file", false);
     let fs_write = item(fs, "write", false);
@@ -1477,6 +1643,9 @@ pub fn classify(store: &mut busty_store::Store, res: &busty_resolve::Resolution,
     ];
     let mut intrinsics: Vec<(busty_store::DefId, u8)> = vec![
         (fs_metadata, Intrinsic::FsMetadata.code()),
+        (fs_create_dir, Intrinsic::FsCreateDir.code()),
+        (fs_remove_dir, Intrinsic::FsRemoveDir.code()),
+        (str_error, Intrinsic::StrError.code()),
         (fs_create_dir_all, Intrinsic::FsCreateDirAll.code()),
         (fs_remove_file, Intrinsic::FsRemoveFile.code()),
         (fs_write, Intrinsic::FsWrite.code()),

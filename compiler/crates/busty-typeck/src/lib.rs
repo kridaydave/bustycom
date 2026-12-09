@@ -70,14 +70,13 @@ const UNIMPLEMENTED_COMMAND_METHODS: [&str; 5] = [
 /// the reader no such method exists on a type that has it in rustc's library: a
 /// call to one is `BUSTY002`, "not built yet", which is what a build system reads
 /// as a gap rather than a mistake.
-const UNIMPLEMENTED_TEXT_METHODS: [&str; 20] = [
+const UNIMPLEMENTED_TEXT_METHODS: [&str; 19] = [
     "as_os_str",
     "to_path_buf",
     "components",
     "iter",
     "ancestors",
     "file_stem",
-    "with_extension",
     "set_extension",
     "with_file_name",
     "push",
@@ -8321,14 +8320,29 @@ impl<'a> Checker<'a> {
         let exit_inits = info.and_then(|info| info.break_inits);
         self.scopes.pop();
         let checked = checked?;
+        let mut rebound: Vec<LocalId> = Vec::new();
         match &mut kind {
-            TExprKind::ForRange { body, .. }
-            | TExprKind::ForSlice { body, .. }
-            | TExprKind::ForMap { body, .. }
-            | TExprKind::ForVec { body, .. }
-            | TExprKind::ForChars { body, .. }
-            | TExprKind::ForReadDir { body, .. } => *body = checked,
+            TExprKind::ForRange { body, var, .. }
+            | TExprKind::ForSlice { body, var, .. }
+            | TExprKind::ForVec { body, var, .. }
+            | TExprKind::ForChars { body, var, .. }
+            | TExprKind::ForReadDir { body, var, .. } => {
+                *body = checked;
+                rebound.push(*var);
+            }
+            TExprKind::ForMap { body, key_var, value_var, .. } => {
+                *body = checked;
+                rebound.extend([*key_var, *value_var]);
+            }
             _ => unreachable!("check_for builds a for loop"),
+        }
+        // A `for` loop binds its variable afresh on every turn, so a body that
+        // moves it has carried nothing across the back edge: `for e in v { take(e) }`
+        // is a move per element, not a use after a move.
+        for local in rebound {
+            if let Some(decl) = self.locals.get_mut(local as usize) {
+                decl.moved = false;
+            }
         }
         self.moved_across_back_edge(&before, span)?;
         self.restore_move_flags(&before);

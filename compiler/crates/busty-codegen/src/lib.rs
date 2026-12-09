@@ -2297,6 +2297,10 @@ impl LlvmBackend {
                             // beside the module, not calls.
                             Callee::Intrinsic(
                                 intrinsic @ (Intrinsic::FsMetadata
+                                | Intrinsic::FsCreateDir
+                                | Intrinsic::FsRemoveDir
+                                | Intrinsic::StrError
+                                | Intrinsic::Errno
                                 | Intrinsic::FsCreateDirAll
                                 | Intrinsic::FsRemoveFile
                                 | Intrinsic::FsWrite
@@ -4386,9 +4390,11 @@ fn libc_declaration(name: &str) -> &'static str {
         "stat" => "declare i32 @stat(ptr noundef, ptr noundef)\n",
         "mkdir" => "declare i32 @mkdir(ptr noundef, i32 noundef)\n",
         "unlink" => "declare i32 @unlink(ptr noundef)\n",
+        "rmdir" => "declare i32 @rmdir(ptr noundef)\n",
         "opendir" => "declare ptr @opendir(ptr noundef)\n",
         "readdir" => "declare ptr @readdir(ptr noundef)\n",
         "strlen" => "declare i64 @strlen(ptr noundef)\n",
+        "strerror" => "declare ptr @strerror(i32 noundef)\n",
         "exit" => "declare void @exit(i32)\n",
         "getenv" => "declare ptr @getenv(ptr noundef)\n",
         "memcmp" => "declare i32 @memcmp(ptr noundef, ptr noundef, i64 noundef)\n",

@@ -85,6 +85,10 @@ pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
         ],
         Intrinsic::ExitStatusCode | Intrinsic::ExitStatusSuccess => &[],
         Intrinsic::PathExists | Intrinsic::PathIsDir | Intrinsic::PathIsFile => &["stat"],
+        Intrinsic::FsCreateDir => &["mkdir"],
+        Intrinsic::FsRemoveDir => &["rmdir"],
+        Intrinsic::StrError => &["strerror", "strlen"],
+        Intrinsic::Errno => &["__errno_location"],
         Intrinsic::CommandStdin | Intrinsic::CommandStdout | Intrinsic::CommandStderr | Intrinsic::CommandEnvRemove => &[],
         Intrinsic::CommandStatus => &[
             "malloc",
@@ -1251,6 +1255,57 @@ pub fn emit(
             ir.push_str("  call void @exit(i32 101)\n  unreachable\n");
             Ok(())
         }
+        // `fs::create_dir`: one `mkdir` — an existing directory is a failure, which
+        // is rustc's contract for `create_dir` and the opposite of `create_dir_all`'s.
+        Intrinsic::FsCreateDir => {
+            let (path, _) = c_path(item, args, 0, temps, ir)?;
+            let status = temps.next();
+            ir.push_str(&format!("  %{status} = call i32 @mkdir(ptr {path}, i32 {DIR_MODE})\n"));
+            let ok = temps.next();
+            ir.push_str(&format!("  %{ok} = icmp eq i32 %{status}, 0\n"));
+            let result = temps.next();
+            ir.push_str(&format!("  %{result} = select i1 %{ok}, i64 0, i64 -1\n"));
+            store_raw(item, dest, dest_ty, &result, ir);
+            Ok(())
+        }
+        // `fs::remove_dir`: one `rmdir`, and the kernel refuses a directory that
+        // still holds entries — which is what `remove_dir_all` empties first.
+        Intrinsic::FsRemoveDir => {
+            let (path, _) = c_path(item, args, 0, temps, ir)?;
+            let status = temps.next();
+            ir.push_str(&format!("  %{status} = call i32 @rmdir(ptr {path})\n"));
+            let ok = temps.next();
+            ir.push_str(&format!("  %{ok} = icmp eq i32 %{status}, 0\n"));
+            let result = temps.next();
+            ir.push_str(&format!("  %{result} = select i1 %{ok}, i64 0, i64 -1\n"));
+            store_raw(item, dest, dest_ty, &result, ir);
+            Ok(())
+        }
+        // The number the failing call left in `errno`, beside the kind
+        // `OsErrorKind` maps it to: `io::Error::raw_os_error` reads it.
+        Intrinsic::Errno => {
+            let buffers = temps.next();
+            ir.push_str(&format!("  %{buffers} = call ptr @__errno_location()\n"));
+            let code = temps.next();
+            ir.push_str(&format!("  %{code} = load i32, ptr %{buffers}\n"));
+            ir.push_str(&format!("  store i32 %{code}, ptr %l{}\n", dest.0));
+            Ok(())
+        }
+        // The C library's text for an `errno`, which is the `message:` an
+        // `io::Error`'s `Display` prints.
+        Intrinsic::StrError => {
+            let (raw, _) = value_of(item, &args.first().cloned().unwrap_or(Operand::Unit), temps, ir)?;
+            let text = temps.next();
+            ir.push_str(&format!("  %{text} = call ptr @strerror(i32 {raw})\n"));
+            let len = temps.next();
+            ir.push_str(&format!("  %{len} = call i64 @strlen(ptr %{text})\n"));
+            let data = temps.next();
+            ir.push_str(&format!("  %{data} = insertvalue {{ ptr, i64 }} zeroinitializer, ptr %{text}, 0\n"));
+            let full = temps.next();
+            ir.push_str(&format!("  %{full} = insertvalue {{ ptr, i64 }} %{data}, i64 %{len}, 1\n"));
+            store_raw(item, dest, dest_ty, &full, ir);
+            Ok(())
+        }
         Intrinsic::ExitStatusCode => {
             let opt = item.llvm(dest_ty);
             let (exited, code) = exit_status_words(item, args, temps, ir)?;
@@ -1279,7 +1334,7 @@ pub fn emit(
 /// per kind the prelude declares, in the order it declares them.
 fn kind_of_errno(code: &str, temps: &mut TempCounter, ir: &mut String, pad: &str) -> String {
     let mut current = "6".to_owned();
-    for (errno, kind) in [(17, "2"), (13, "1"), (2, "0"), (21, "3"), (20, "4"), (22, "5")] {
+    for (errno, kind) in [(17, "2"), (13, "1"), (2, "0"), (21, "3"), (20, "4"), (22, "5"), (39, "7")] {
         let hit = temps.next();
         ir.push_str(&format!("{pad}%{hit} = icmp eq i32 %{code}, {errno}\n"));
         let selected = temps.next();

@@ -4,9 +4,10 @@
 //! The path table is the edge cases rustc's `Components` answers differently from
 //! a naive scan — trailing separators, a `.` component that is not a component, a
 //! root that has no parent, a file name that is only dots, an extension that is
-//! the text after the last one. Every line is compared with `rustc`'s own output
-//! by `corpus_diff`, which is what makes the table a claim about behaviour rather
-//! than about acceptance.
+//! the text after the last one. `with_extension` is the same table again, once
+//! with an extension to add and once with an empty one that takes the dot away.
+//! Every line is compared with `rustc`'s own output by `corpus_diff`, which is
+//! what makes the table a claim about behaviour rather than about acceptance.
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -45,6 +46,10 @@ fn row(source: &str) {
     println!("join={}", path.join("tail").display());
     println!("joinabs={}", path.join("/abs").display());
     println!("joinempty={}", path.join("").display());
+    println!("wext={}", path.with_extension("rs").display());
+    println!("wextempty={}", path.with_extension("").display());
+    println!("wext={}", path.with_extension("rs").display());
+    println!("wextempty={}", path.with_extension("").display());
 }
 
 fn main() {

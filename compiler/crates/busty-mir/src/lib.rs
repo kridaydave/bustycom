@@ -2471,8 +2471,13 @@ impl Builder<'_> {
         self.switch_to(failed_bb);
         let kind = self.temp(Ty::Int(IntTy::U8));
         self.assign(kind, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::OsErrorKind), args: Vec::new() });
+        let raw = self.temp(Ty::Int(IntTy::I32));
+        self.assign(raw, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::Errno), args: Vec::new() });
         let error = self.temp(Ty::Adt(prelude.error));
-        self.assign(error, Rvalue::Aggregate { variant: None, fields: vec![Operand::Copy(kind)] });
+        self.assign(
+            error,
+            Rvalue::Aggregate { variant: None, fields: vec![Operand::Copy(kind), Operand::Copy(raw)] },
+        );
         self.assign(
             Local(var),
             Rvalue::Aggregate { variant: Some(err), fields: vec![Operand::Copy(error)] },
@@ -2676,15 +2681,20 @@ impl Builder<'_> {
                 (error_ty, vec![Operand::Copy(valid)])
             }
             // A `parse` failure carries no `errno`: the kind byte says only that
-            // the digits were not a number of this width.
-            Intrinsic::StrParseInt => (error_ty, vec![Operand::Int(1, Ty::Int(IntTy::U8))]),
+            // the digits were not a number of this width, and `raw_os_error` is
+            // `None` — the `0` this build stores instead of an errno.
+            Intrinsic::StrParseInt => {
+                (error_ty, vec![Operand::Int(1, Ty::Int(IntTy::U8)), Operand::Int(0, Ty::Int(IntTy::I32))])
+            }
             _ => {
                 let kind = self.temp(Ty::Int(IntTy::U8));
                 self.assign(
                     kind,
                     Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::OsErrorKind), args: Vec::new() },
                 );
-                (Ty::Adt(prelude.error), vec![Operand::Copy(kind)])
+                let raw = self.temp(Ty::Int(IntTy::I32));
+                self.assign(raw, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::Errno), args: Vec::new() });
+                (Ty::Adt(prelude.error), vec![Operand::Copy(kind), Operand::Copy(raw)])
             }
         };
         let error = self.temp(error_ty);
