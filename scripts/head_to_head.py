@@ -91,6 +91,10 @@ from harness.core import exec as ex  # noqa: E402
 from harness.core import fixture, host, util  # noqa: E402
 
 BUSTC = os.path.join(ROOT, "compiler", "target", "debug", "bustc")
+# The cargo profile the measured binary was built with, read off its path: a
+# release build's peak is not a debug build's, and a payload that called both
+# "debug" would let two slopes be read as one number.
+PROFILE_PATH = re.compile(r"[\\/]target[\\/](debug|release)[\\/]")
 COMPILER_DIR = os.path.join(ROOT, "compiler")
 DEFAULT_TIERS = "10k,100k"
 DEFAULT_PORTABLE = "2k,20k"
@@ -894,8 +898,7 @@ def main(argv=None):
         "measured": summary["claimable"],
         "bustc": {"path": os.path.abspath(args.bustc),
                   "sha256": _sha256_file(os.path.abspath(args.bustc)),
-                  "profile": "debug" if os.path.abspath(args.bustc).startswith(COMPILER_DIR)
-                             else None},
+                  "profile": profile_of(args.bustc)},
         "rustc": _rustc_version(),
         "host": {"hostname": info.get("hostname"),
                  "cpu": info.get("cpu", {}).get("Model name"),
@@ -919,6 +922,12 @@ def main(argv=None):
                       "summary": os.path.join(args.out, "summary.md")},
     }
     finish(payload, 0 if not problems else 2)
+
+
+def profile_of(path):
+    """`debug`, `release`, or None for a binary this repository did not build."""
+    match = PROFILE_PATH.search(os.path.abspath(path))
+    return match.group(1) if match else None
 
 
 def _sha256_file(path):

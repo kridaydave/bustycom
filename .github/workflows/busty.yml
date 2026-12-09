@@ -901,6 +901,46 @@ jobs:
           cat memory/shapes/summary.md >> "$GITHUB_STEP_SUMMARY"
         env:
           SHAPE_SIZES: 5k,10k
+      - name: Build the compiler the way it would ship
+        # Every ratio above came from a debug `bustc`, and that is not the compiler
+        # anyone would run: an optimised build inlines, keeps fewer temporaries and
+        # lays out far less code, and whether that raises or lowers peak RSS is an
+        # empirical question. Built from `compiler/` for the same reason as the
+        # debug arm: `rust-toolchain.toml` there pins the rustc the macro host
+        # speaks. A release build of this slice is about a minute, and the release
+        # arm it feeds is faster per rung than the debug one it is compared with.
+        run: (cd compiler && cargo build --release -p busty-driver --bin bustc)
+
+      - name: Scale the ratio again, from a release build
+        # The same ladder, the same rungs, the same reps, on the same host in the
+        # same job -- only the build profile moves. Both slopes are published; the
+        # release one is never substituted for the debug one, because the debug
+        # rows are what every earlier number in this repository was measured
+        # against. `head_to_head.py` reads the profile off the binary's path, so
+        # this artifact says `release` and the other says `debug`.
+        run: |
+          set -o pipefail
+          mkdir -p memory/scaling-release
+          ./scripts/head_to_head.py --tiers "" --portable "$SCALING_RUNGS" \
+            --reps 2 --warmup 1 --attribution --out memory/scaling-release --text \
+            --bustc compiler/target/release/bustc \
+            | tee memory/scaling-release/stdout.txt
+          cat memory/scaling-release/summary.md >> "$GITHUB_STEP_SUMMARY"
+        env:
+          SCALING_RUNGS: 2k,10k,20k,50k
+
+      - name: Put the two profiles' slopes side by side
+        # Arithmetic over the two artifacts this job just wrote, not a third
+        # measurement. It exits 4 when an artifact is missing and 2 when one
+        # carries no claimable slope or no build profile, so a release arm that
+        # did not run can never be read as a release arm that agreed.
+        run: |
+          set -o pipefail
+          mkdir -p memory/profiles
+          ./scripts/slope_profiles.py --debug memory/scaling \
+            --release memory/scaling-release --out memory/profiles --text \
+            | tee memory/profiles/stdout.txt
+          cat memory/profiles/summary.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Read the arenas at each boundary the pipeline has
         # The shape study above says which input dimension carries the slope; this
