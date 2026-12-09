@@ -7771,6 +7771,21 @@ impl<'a> Checker<'a> {
         false
     }
 
+    /// The array a byte-string literal is: its bytes as a `[u8; N]` value. An empty
+    /// `b""` is `[u8; 0]`, which no inference could give an element type, so the
+    /// array is built here rather than through the literal's own check.
+    fn byte_string_value(&mut self, bytes: &[u8], span: Span) -> Result<TExpr, ()> {
+        let ty = Ty::Array { elem: ElemTy::Int(IntTy::U8), len: bytes.len() as u64 };
+        if bytes.is_empty() {
+            return Ok(TExpr { ty, span, kind: TExprKind::Array(Vec::new()) });
+        }
+        let literals: Vec<ExprTree> = bytes
+            .iter()
+            .map(|byte| ExprTree { span, kind: ExprKind::Int { value: *byte as i128, suffix: Some(IntTy::U8) } })
+            .collect();
+        self.check_expr(&ExprTree { span, kind: ExprKind::Array { elements: literals } }, Some(ty))
+    }
+
     /// `[a, b, c]`: every element against the first (and against the expected
     /// array's element, when there is one).
     fn check_array_literal(&mut self, elements: &[ExprTree], expected: Option<Ty>, span: Span) -> Result<(Ty, TExprKind), ()> {
@@ -11968,6 +11983,16 @@ impl<'a> Checker<'a> {
             // A literal is a `&str`: the two words a `&[u8]` slice is, read as text.
             // `coerce` and `expect` both accept it where the bytes are wanted.
             ExprKind::Str(text) => (Ty::Str, TExprKind::Str(text.clone())),
+            // `b"…"` is `&[u8; N]`: the bytes are an array value and the value is a
+            // reference to a slot holding it, which is the same place a borrowed
+            // literal gets (`&0`). `*b"…"` then reads the array through that
+            // reference, and every surface that already knows a `&[u8; N]` — an
+            // index, a length, a range — takes it as it is.
+            ExprKind::ByteStr(bytes) => {
+                let array = self.byte_string_value(bytes, span)?;
+                let pointee = self.store.intern_pointee(array.ty);
+                (Ty::RefTo { pointee, mutable: false }, TExprKind::TempRef { value: Box::new(array), mutable: false })
+            }
             ExprKind::Unit => (Ty::Unit, TExprKind::Unit),
             // `<T as Trait>::N`: an associated constant named through the trait
             // that declares it, which is how a crate disambiguates one.
@@ -12790,6 +12815,14 @@ impl<'a> Checker<'a> {
             // type work, and the read itself is a copy out of that place — or a
             // move, when the place is a box's pointee and the value is not `Copy`.
             ExprKind::Unary(UnOp::Deref, inner) => {
+                // `*b"…"` is the array the literal is. A byte string is a reference
+                // to its own bytes and `[u8; N]` copies, so the star is the value —
+                // which is how a `const` reads a byte table it holds.
+                if let ExprKind::ByteStr(bytes) = &inner.kind {
+                    let value = self.byte_string_value(bytes, span)?;
+                    let ty = self.expect(span, value.ty, expected)?;
+                    return Ok(TExpr { ty, ..value });
+                }
                 // A `*` over a raw pointer, or over a reference to a number, is not
                 // a place walk at all: a raw pointer is no place, and its read is
                 // the one an `unsafe` block exists to permit. The pointer's own
@@ -14622,6 +14655,8 @@ impl Names for ExprTree {
             ExprKind::Path { segments, .. } => out.push(segments.join("::")),
             // A panic's message is static text: it names no name to collect, and a
             // qualified path names a type and an item rather than a local.
+            // A byte-string literal names nothing: its bytes are the value.
+            ExprKind::ByteStr(_) => {}
             ExprKind::Panic { .. }
             | ExprKind::QualifiedPath { .. }
             | ExprKind::Path { .. }
