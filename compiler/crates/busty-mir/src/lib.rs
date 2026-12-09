@@ -675,6 +675,23 @@ impl Builder<'_> {
         let mut pending: Vec<PendingDrop> = Vec::new();
         let formatter = match target {
             TFmtTarget::Writer(writer) => self.lower_expr(writer)?,
+            // A `String` writer and a `format!` sink are the same buffer: the text
+            // is written into a sink of its own, and where the sink's string goes is
+            // the only difference — out to the caller, or appended to the string
+            // the macro was handed.
+            TFmtTarget::StringWriter { formatter, .. } => {
+                let handle = self.temp(Ty::Int(IntTy::I64));
+                self.assign(handle, Rvalue::Call {
+                    callee: Callee::Intrinsic(Intrinsic::Open),
+                    args: vec![Operand::Int(0, Ty::Int(IntTy::I64))],
+                });
+                let value = self.temp(*formatter);
+                self.assign(value, Rvalue::Aggregate { variant: None, fields: vec![Operand::Copy(handle)] });
+                let Ty::Adt(def) = formatter else { return Err(()) };
+                let reference = self.temp(Ty::Ref { def: *def, mutable: true });
+                self.assign(reference, Rvalue::Borrow(Place { local: value, projections: Vec::new() }));
+                Operand::Copy(reference)
+            }
             TFmtTarget::Sink { kind, formatter, .. } => {
                 let handle = self.temp(Ty::Int(IntTy::I64));
                 self.assign(handle, Rvalue::Call {
@@ -780,6 +797,23 @@ impl Builder<'_> {
         }
         let result = match target {
             TFmtTarget::Writer(_) => Operand::Unit,
+            // `write!` into a `String`: the sink's text is this build's `String`,
+            // its bytes are appended to the place behind the borrow, and the
+            // temporary that carried them goes back to the allocator.
+            TFmtTarget::StringWriter { base, .. } => {
+                let text = self.temp(Ty::String);
+                self.assign(
+                    text,
+                    Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::TakeString), args: vec![formatter] },
+                );
+                let view = self.temp(Ty::Str);
+                self.assign(view, Rvalue::StringView(Place { local: text, projections: Vec::new() }));
+                let place = self.place(base);
+                let sink = self.temp(Ty::Unit);
+                self.assign(sink, Rvalue::StrPush { base: place, value: Operand::Copy(view) });
+                self.emit(Statement::DropVec { base: Place { local: text, projections: Vec::new() } });
+                Operand::Unit
+            }
             // `format!`: the sink's buffer becomes this build's `String`, which is
             // the type rustc's `format!` answers.
             TFmtTarget::Sink { kind: 0, .. } => {

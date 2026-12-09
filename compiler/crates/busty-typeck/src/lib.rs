@@ -502,6 +502,12 @@ pub enum TFmtTarget {
     Sink { kind: i64, formatter: Ty, panic: bool },
     /// `&mut Formatter`, already checked.
     Writer(Box<TExpr>),
+    /// `write!`/`writeln!` into this build's `String`: rustc's `fmt::Write for
+    /// String`, whose `write_str` appends to the buffer. The pieces are written
+    /// into a sink of their own and its text is appended to `base`, which is the
+    /// place behind the borrow — `writeln!(&mut s, …)` passes a `&mut String` and
+    /// the String is what grows.
+    StringWriter { base: TPlace, formatter: Ty },
 }
 
 /// One instruction in a formatting expression.
@@ -12740,19 +12746,23 @@ impl<'a> Checker<'a> {
                     }
                     // `&s` on a `String`: rustc's type is `&String`, and the
                     // places that name it are its `Deref` target — a `&str`. This
-                    // build has no reference to a built-in string type, so the
-                    // borrow is read as the view, which is what every caller does
-                    // with one. A `&mut String` would be a place behind a pointer
-                    // and is refused by name rather than given a write it cannot
-                    // carry.
+                    // build has no reference to a built-in string type, so a
+                    // *shared* borrow is read as the view, which is what every
+                    // caller does with one and what the corpus pins.
+                    //
+                    // A `&mut String` cannot be a view: `writeln!(&mut s, …)` writes
+                    // through it, and a view carries no capacity to grow. It is a
+                    // pointer to the three words instead — `Ty::RefTo` over
+                    // `Ty::String`, the same shape `&Option<T>` and `&v` of a
+                    // declared struct already have, so the place walk, the write
+                    // check and the method dispatch that read a `Deref` projection
+                    // all reach the `String` through it.
                     Ty::String => {
                         if *mutable {
-                            refusal(
-                                self.diags,
-                                span,
-                                "a `&mut String` (this build has no reference to a `String`; `as_str` reads one)",
-                            );
-                            return Err(());
+                            self.check_place_can_write(&place, span, false)?;
+                            let ty = Ty::RefTo { pointee: self.store.intern_pointee(Ty::String), mutable: true };
+                            let ty = self.expect(span, ty, expected)?;
+                            return Ok(TExpr { ty, span, kind: TExprKind::Borrow { place, mutable: true } });
                         }
                         let ty = self.expect(span, Ty::Str, expected)?;
                         return Ok(TExpr { ty, span, kind: TExprKind::StringView { base: place, bytes: false } });
@@ -13490,28 +13500,55 @@ impl<'a> Checker<'a> {
                     ),
                     FmtTarget::Writer(writer) => {
                         let writer = self.check_expr(writer, None)?;
-                        let usable = matches!(
-                            self.representative(writer.ty),
-                            Ty::Ref { def, mutable: true } if def == formatter
-                        );
-                        if !usable {
-                            self.diags.error(
-                                Code::TYPE_MISMATCH,
-                                writer.span,
-                                format!(
-                                    "mismatched types: `write!` writes through a `&mut Formatter`, and this is `{}`",
-                                    self.shown(writer.ty)
-                                ),
+                        // `writeln!(&mut s, …)` on this build's `String`: rustc
+                        // reaches it through `fmt::Write for String`, whose
+                        // `write_str` appends to the buffer. The borrow has to be
+                        // a place this macro can write through, so it is the
+                        // `Borrow` of one and nothing else — a `&mut String` a
+                        // binding holds would need a projection this build does not
+                        // carry into a macro's writer.
+                        let string_write = match self.representative(writer.ty) {
+                            Ty::RefTo { pointee, mutable: true }
+                                if self.store.pointee_of(pointee) == Some(Ty::String) =>
+                            {
+                                Some(())
+                            }
+                            _ => None,
+                        };
+                        if string_write.is_some() {
+                            let TExprKind::Borrow { place, .. } = &writer.kind else {
+                                refusal(
+                                    self.diags,
+                                    writer.span,
+                                    "a `write!` through a `&mut String` that is not a borrow of a place",
+                                );
+                                return Err(());
+                            };
+                            let base = place.clone();
+                            (Ty::Unit, TFmtTarget::StringWriter { base, formatter: Ty::Adt(formatter) })
+                        } else {
+                            let usable = matches!(
+                                self.representative(writer.ty),
+                                Ty::Ref { def, mutable: true } if def == formatter
                             );
-                            return Err(());
+                            if !usable {
+                                self.diags.error(
+                                    Code::TYPE_MISMATCH,
+                                    writer.span,
+                                    format!(
+                                        "mismatched types: `write!` writes through a `&mut Formatter`, and this is `{}`",
+                                        self.shown(writer.ty)
+                                    ),
+                                );
+                                return Err(());
+                            }
+                            // `write!` yields `()` in this build: a write into a
+                            // memory buffer or a file descriptor cannot fail here,
+                            // and the surface it stands for (`fmt::Result`) is
+                            // returned by the `fmt` methods themselves. `compiler/
+                            // corpus/README.md` names this divergence.
+                            (Ty::Unit, TFmtTarget::Writer(Box::new(writer)))
                         }
-                        // `write!` yields `()` in this build: a write into a memory
-                        // buffer or a file descriptor cannot fail here, and the
-                        // surface it stands for (`fmt::Result`) is returned by the
-                        // `fmt` methods themselves, which a body ends with
-                        // `Result::Ok(())`. `compiler/corpus/README.md` names this
-                        // divergence.
-                        (Ty::Unit, TFmtTarget::Writer(Box::new(writer)))
                     }
                 };
                 (out, TExprKind::Fmt { target, parts })
