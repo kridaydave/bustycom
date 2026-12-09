@@ -1974,6 +1974,18 @@ is no point between them to stop at; the boundaries are {}.",
         }
     }
 
+    // Nothing below this line reads the parsed item list. Registration has taken
+    // every signature and impl header into the resolver, lowering has taken every
+    // body into the body table, and the two walks above were the last readers of
+    // the item shapes themselves — so the list, with every name, attribute, type
+    // source and module it holds, goes back here rather than at the end of the
+    // compile. It is dead weight through the whole item pass otherwise, and the
+    // item pass is where the peak is.
+    drop(parsed);
+    if s.accounting {
+        crate::accounting::set_tree_rows(0, 0);
+    }
+
     // 7. The per-item pass: check → MIR → borrowck → mono → codegen → drop.
     let mut objects: Vec<Object> = Vec::new();
     let mut instances = InstanceIndex::default();
