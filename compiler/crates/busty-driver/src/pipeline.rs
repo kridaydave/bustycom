@@ -2133,10 +2133,24 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     if inv.emit.link {
         s.trace.push(Phase::Link);
         if objects.is_empty() {
-            // Nothing was emitted, so there is nothing for the linker to do; a
-            // library is exactly that, and a binary that got here has already been
-            // refused for having no main. No stamp: a phase that did not run is not
-            // a reading, and an empty crate is the one path that reaches this.
+            // A crate whose items are all macros emits no object, and rustc archives
+            // an `.rlib` for it anyway: cargo passes a dependent that archive by
+            // `--extern`, so a missing one is a file nothing can link. An `ar`
+            // archive with no members is still an archive, and rustc writes exactly
+            // that, so this writes it too rather than skipping the phase.
+            match inv.crate_types.contains(&CrateType::Bin) {
+                // A binary that got here has already been refused for having no
+                // `main`: there is nothing to link and nothing to write.
+                true => return finish(s, inv, input_path.as_deref()),
+                false => {}
+            }
+            let stem = format!("{}{}", inv.crate_name, inv.codegen.extra_filename);
+            let out = inv.output.clone().unwrap_or_else(|| Path::new(&inv.out_dir).join(format!("lib{stem}.rlib")));
+            if let Err(message) = s.linker.archive(&objects, &out) {
+                s.diags.error(Code::UNSUPPORTED, Span::DUMMY, format!("linking failed: {message}"));
+                return finish(s, inv, input_path.as_deref());
+            }
+            s.stamps.stamp(Phase::Link, &s.store, &s.preludes());
             return finish(s, inv, input_path.as_deref());
         }
         let stem = format!("{}{}", inv.crate_name, inv.codegen.extra_filename);

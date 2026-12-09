@@ -629,6 +629,63 @@ fn a_library_lands_under_the_name_the_probe_promised() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A library whose items are all macros emits no object, and rustc archives an
+/// `.rlib` for it anyway: cargo hands a dependent that archive by `--extern`, so a
+/// crate that compiled to nothing but a `.rmeta` is a dependency nothing can link.
+/// `cfg-if 1.0.0` is the crate that found this — it compiles to zero errors here and
+/// wrote no rlib at all, which cargo reads as a build that produced no artifact.
+#[test]
+fn a_macro_only_library_still_archives_an_rlib() {
+    let dir = scratch("macro-only-rlib");
+    let source = dir.join("src/lib.rs");
+    std::fs::write(
+        &source,
+        "#[macro_export]\nmacro_rules! pick {\n    ($yes:expr) => { $yes };\n}\n",
+    )
+    .expect("a source file");
+
+    let probe = Command::new(bustc())
+        .current_dir(&dir)
+        .args(["--print=file-names", "--crate-name", "demo", "--crate-type", "lib"])
+        .arg("src/lib.rs")
+        .output()
+        .expect("the probe runs");
+
+    let names = String::from_utf8_lossy(&probe.stdout);
+    let promised = names.lines().find(|line| line.ends_with(".rlib")).expect("the probe names an rlib").to_owned();
+    assert_eq!(promised, "libdemo.rlib", "the probe names the archive");
+
+    let built = Command::new(bustc())
+        .current_dir(&dir)
+        .args(["--crate-name", "demo", "--edition=2024", "--crate-type", "lib", "--emit=link,metadata"])
+        .args(["--out-dir", "out"])
+        .arg("src/lib.rs")
+        .output()
+        .expect("bustc runs");
+    assert_eq!(built.status.code(), Some(0), "{}", String::from_utf8_lossy(&built.stderr));
+
+    let artifact = dir.join("out").join(&promised);
+    assert!(artifact.exists(), "the probe promised {promised} and the build wrote {:?}", list(&dir.join("out")));
+    let metadata = dir.join("out").join("libdemo.rmeta");
+    assert!(metadata.exists(), "the metadata is written beside it: {:?}", list(&dir.join("out")));
+
+    // The archive is real: `ar` reads it and there is nothing in it, because the
+    // crate has no item that emits an object.
+    let listed = Command::new(std::env::var("AR").unwrap_or_else(|_| "ar".to_owned()))
+        .arg("t")
+        .arg(&artifact)
+        .output()
+        .expect("ar runs");
+    assert!(listed.status.success(), "{}", String::from_utf8_lossy(&listed.stderr));
+    assert!(
+        String::from_utf8_lossy(&listed.stdout).trim().is_empty(),
+        "a macro-only crate has no object to archive: {:?}",
+        String::from_utf8_lossy(&listed.stdout)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The entries of one directory, for a failure message that says what was written
 /// instead of only that something is missing.
 fn list(dir: &Path) -> Vec<String> {
