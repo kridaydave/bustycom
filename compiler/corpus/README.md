@@ -1503,6 +1503,21 @@ in `refusals.tsv` that a real rustc build re-checks.
   process with the caller's status without unwinding, which is rustc's contract,
   and there is nothing buffered to lose because every print writes its sink out
   when the statement ends.
+- **`if let` is the `match` it means.** `if let PAT = EXPR { A } else { B }` is
+  lowered to `match EXPR { PAT => A, _ => B }` (and `while let` to a `loop` whose
+  clause `break`s), so everything a `match` does is what an `if let` does: the
+  scrutinee is read once, a payload a pattern binds moves out of it, the bindings
+  are dropped where the arm ends, and a scrutinee type the pattern cannot fit is
+  the pattern's own `E0308`. A let-chain carries the `else` to every clause, which
+  is rustc's lowering too, so only the copy that the failing clause reaches runs.
+  What follows from the `match` is this build's type inference and not rustc's: an
+  `Option` written as a bare `Some(1)` takes its payload's type from the place it
+  is used, and an `if let`/`match` scrutinee is no such place, so
+  `if let Some(x) = Some(1) { … }` is `E0282` here where rustc infers `i64` from
+  the pattern — give the scrutinee a binding or an annotation. An irrefutable
+  pattern compiles, which is what rustc does after its `irrefutable_let_patterns`
+  warning. A `||` in a chain (`if let A = x || y`) is refused by name, as rustc
+  refuses the shape itself.
 
 ## Adding a case
 
