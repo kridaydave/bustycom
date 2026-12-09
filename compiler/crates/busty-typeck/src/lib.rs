@@ -5414,6 +5414,20 @@ impl<'a> Checker<'a> {
             return Err(());
         }
         let value = self.check_expr(&args[0], None)?;
+        // A vector of an element that only integer or float fallback would settle is
+        // a type this backend cannot lay out, and the failure would name the backend
+        // rather than the program. rustc accepts `iter::once(7)` and settles the
+        // element at `i32`; a build script's elements are prose (`OsString`, `&str`),
+        // so the fallback-only shape is refused by name with the spelling that works
+        // rather than left to codegen.
+        if matches!(self.representative(value.ty), Ty::IntVar(_) | Ty::FloatVar(_)) {
+            refusal(
+                self.diags,
+                span,
+                "an `iter::once` whose element type is only settled by fallback (write the type: `iter::once(7i32)`)",
+            );
+            return Err(());
+        }
         let Some(elem) = ElemTy::of(self.representative(value.ty)) else {
             refusal(self.diags, span, &format!("`iter::once` of a `{}`", self.shown(value.ty)));
             return Err(());

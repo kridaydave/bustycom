@@ -1385,7 +1385,10 @@ because they are runtime behaviour this layer deliberately does not implement:
   `BUSTY002` (`map`, `and_then`, `or_else`, `filter_map`, `take`, `zip` and the
   rest of `UNIMPLEMENTED_OPTION_METHODS`), and `iter::empty`/`iter::repeat` are
   not declared at all: the module carries `once`, which is what the commands this
-  build runs are built out of.
+  build runs are built out of. An `iter::once` whose element only integer fallback
+  would settle — `iter::once(7)` — is refused by name with the spelling that works,
+  because a `Vec` of an open integer is not a type this backend can lay out and the
+  failure would otherwise name the backend rather than the program.
 - **`cfg!` is decided from this compiler's own table, not from rustc's release.**
   It is folded against the same `CfgSet` a `#[cfg]` attribute is judged by, so an
   item and an expression cannot disagree about one build, and the set is
