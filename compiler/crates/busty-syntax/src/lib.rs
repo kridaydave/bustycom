@@ -5960,15 +5960,17 @@ mod tests {
             TySrc::Array { len: ArrayLen::Expr(expr), .. } => assert_eq!(len_expr_spelling(expr), "LEN", "{:?}", g.ret),
             other => panic!("a carried length, got {other:?}"),
         }
-        // A length that is neither is still carried by name: a call is not a
-        // constant this build evaluates.
+        // A length that is a call is carried like any other shape the front end
+        // cannot decide: registration is the phase that knows whether the callee is
+        // a `const fn` it can evaluate, and it refuses one it cannot by name. The
+        // parser refusing it here instead was the front end deciding a question it
+        // does not have the constant store to answer.
         let three = parsed("fn f() -> [u8; count()] { }\n");
         let h = fn_of(&three);
-        assert!(
-            matches!(&h.ret, TySrc::Unsupported(text) if text.contains("an array length that is not an integer literal")),
-            "{:?}",
-            h.ret
-        );
+        match &h.ret {
+            TySrc::Array { len: ArrayLen::Expr(expr), .. } => assert_eq!(len_expr_spelling(expr), "count()", "{:?}", h.ret),
+            other => panic!("a carried length, got {other:?}"),
+        }
     }
 
     #[test]
