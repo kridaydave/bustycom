@@ -2865,7 +2865,14 @@ fn ty_src(ty: &syn::Type) -> TySrc {
                             }
                         }
                     }
-                    Some(args)
+                    // `Metadata<'a>` is `Metadata` once the lifetime is erased:
+                    // an argument list that held only lifetimes names no argument at
+                    // all, so the type is the bare name rather than a name applied to
+                    // nothing.
+                    match args.is_empty() {
+                        true => None,
+                        false => Some(args),
+                    }
                 }
                 _ => return TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
             };

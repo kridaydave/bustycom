@@ -58,7 +58,7 @@ pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
         Intrinsic::EnvVar => &["getenv", "strlen"],
         Intrinsic::EnvVarOs => &["getenv", "strlen"],
         Intrinsic::SplitNext => &[],
-        Intrinsic::StrEq => &["memcmp"],
+        Intrinsic::StrEq | Intrinsic::StrCmp => &["memcmp"],
         Intrinsic::StrParseInt => &[],
         // The child is one `fork` and one `execvp` behind two `pipe`s, and both
         // streams are drained by `poll` before it is reaped.
@@ -904,6 +904,40 @@ pub fn emit(
             store_raw(item, dest, dest_ty, &format!("%{equal}"), ir);
             ir.push_str(&format!("  br label %{join}\n"));
             ir.push_str(&format!("{join}:\n"));
+            Ok(())
+        }
+        Intrinsic::StrCmp => {
+            // The order two strings stand in, byte for byte: `memcmp` over the
+            // shorter of the two decides when they differ inside it, and otherwise
+            // the shorter one is the lesser — rustc's `str`, whose `Ord` compares
+            // bytes and then length.
+            let (left, left_len) = words(item, &args.first().cloned().unwrap_or(Operand::Unit), temps, ir)?;
+            let (right, right_len) = words(item, &args.get(1).cloned().unwrap_or(Operand::Unit), temps, ir)?;
+            let short = temps.next();
+            ir.push_str(&format!("  %{short} = call i64 @llvm.umin.i64(i64 {left_len}, i64 {right_len})\n"));
+            let order = temps.next();
+            ir.push_str(&format!("  %{order} = call i32 @memcmp(ptr {left}, ptr {right}, i64 %{short})\n"));
+            // `-1`, `0`, `1`: the sign of `memcmp` where it decided, and the sign
+            // of the length difference where every byte it read was equal.
+            let above = temps.next();
+            ir.push_str(&format!("  %{above} = icmp sgt i32 %{order}, 0\n"));
+            let below = temps.next();
+            ir.push_str(&format!("  %{below} = icmp slt i32 %{order}, 0\n"));
+            let byte_order = temps.next();
+            ir.push_str(&format!("  %{byte_order} = select i1 %{above}, i64 1, i64 -1\n"));
+            let decided = temps.next();
+            ir.push_str(&format!("  %{decided} = icmp ne i32 %{order}, 0\n"));
+            let longer = temps.next();
+            ir.push_str(&format!("  %{longer} = icmp sgt i64 {left_len}, {right_len}\n"));
+            let shorter = temps.next();
+            ir.push_str(&format!("  %{shorter} = icmp slt i64 {left_len}, {right_len}\n"));
+            let len_above = temps.next();
+            ir.push_str(&format!("  %{len_above} = select i1 %{longer}, i64 1, i64 0\n"));
+            let len_below = temps.next();
+            ir.push_str(&format!("  %{len_below} = select i1 %{shorter}, i64 -1, i64 %{len_above}\n"));
+            let answer = temps.next();
+            ir.push_str(&format!("  %{answer} = select i1 %{decided}, i64 %{byte_order}, i64 %{len_below}\n"));
+            store_raw(item, dest, dest_ty, &format!("%{answer}"), ir);
             Ok(())
         }
         Intrinsic::StrParseInt => {

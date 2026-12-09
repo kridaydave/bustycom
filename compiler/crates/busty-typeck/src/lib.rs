@@ -4155,11 +4155,23 @@ impl<'a> Checker<'a> {
                     };
                     Some(Ok((Ty::Bool, kind)))
                 }
-                // An ordering of two `&str`s is not an operator this build
-                // lowers, and answering one would be a program it never checked.
+                // An ordering is the order two strings stand in, decided by
+                // `memcmp` over the shorter of them and then by length — rustc's
+                // `str`, which compares bytes. The intrinsic answers `-1`, `0` or
+                // `1`, so the operator is the same integer comparison the machine
+                // would make, against zero.
                 _ => {
-                    refusal(self.diags, span, "an ordering comparison (`<`, `<=`, `>`, `>=`) between two `&str`s");
-                    Some(Err(()))
+                    let order = TExpr {
+                        ty: Ty::Int(IntTy::I64),
+                        span,
+                        kind: TExprKind::Intrinsic {
+                            id: busty_resolve::Intrinsic::StrCmp,
+                            receiver: None,
+                            args: vec![left.value(Ty::Str, span), right.value(Ty::Str, span)],
+                        },
+                    };
+                    let zero = TExpr { ty: Ty::Int(IntTy::I64), span, kind: TExprKind::Int(0) };
+                    Some(Ok((Ty::Bool, TExprKind::Binary(op, Box::new(order), Box::new(zero)))))
                 }
             };
         }
