@@ -40,6 +40,38 @@ pub mod std {
     pub use crate::core::cmp;
     pub use crate::core::hash;
     pub use crate::core::marker;
+    pub use crate::core::iter;
+    pub use crate::core::ptr;
+
+    /// `std::panic::Location`: where a caller stood. rustc fills the fields from
+    /// the call site; this build carries the same three parts and never fills them,
+    /// because a panic here records no caller — the divergence `#[track_caller]`
+    /// already carries ("this build's panics carry no caller location").
+    pub mod panic {
+        pub struct Location<'a> {
+            file: &'a str,
+            line: u32,
+            column: u32,
+        }
+
+        impl<'a> Location<'a> {
+            pub fn caller() -> &'a Location<'a> {
+                loop {}
+            }
+
+            pub fn file(&self) -> &'a str {
+                self.file
+            }
+
+            pub fn line(&self) -> u32 {
+                self.line
+            }
+
+            pub fn column(&self) -> u32 {
+                self.column
+            }
+        }
+    }
 
     // The error trait, reachable where rustc puts it.
     pub mod error {
@@ -1280,6 +1312,10 @@ pub mod std {
     }
 
     pub mod str {
+        // The trait `str::FromStr` is the floor's; `String` implements it, and a
+        // crate that imports the trait by name is how it reaches `parse`.
+        pub use crate::core::str::{FromStr, ParseError};
+
         use crate::std::io::Utf8Error;
         use crate::std::result::Result;
 
