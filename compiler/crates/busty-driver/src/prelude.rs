@@ -54,23 +54,13 @@ pub mod std {
             column: u32,
         }
 
-        impl<'a> Location<'a> {
-            pub fn caller() -> &'a Location<'a> {
-                loop {}
-            }
-
-            pub fn file(&self) -> &'a str {
-                self.file
-            }
-
-            pub fn line(&self) -> u32 {
-                self.line
-            }
-
-            pub fn column(&self) -> u32 {
-                self.column
-            }
-        }
+        // No `caller()` and no accessors: every one of them returns a reference,
+        // and a function returning a reference is refused by name in this build. The
+        // prelude is spliced into every crate, so declaring one here would refuse
+        // every program rather than the one that asked. A crate can name the type
+        // and pass one around; calling `Location::caller()` is refused where it is
+        // written, which is a wall named at the call rather than a prelude that
+        // stops everything.
     }
 
     // The error trait, reachable where rustc puts it.
