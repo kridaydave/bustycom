@@ -1713,6 +1713,21 @@ is no point between them to stop at; the boundaries are {}.",
         );
         return finish(s, inv, None);
     }
+    // `BUSTY_AST_ARENA=replace` builds bodies as flat nodes instead of the boxed
+    // tree, and no phase after the parse has been converted to read them. A run
+    // that did not stop at that boundary would compile empty bodies silently, so
+    // the mode is refused rather than honoured with a wrong program.
+    if matches!(busty_syntax::arena_mode(), busty_syntax::ArenaMode::Replace)
+        && s.stop_after != Some(StopBoundary::Parse)
+    {
+        s.diags.error(
+            Code::UNSUPPORTED,
+            Span::DUMMY,
+            "BUSTY_AST_ARENA=replace builds flat bodies that no later phase reads yet: it is only \
+legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty bodies",
+        );
+        return finish(s, inv, None);
+    }
     // A proc-macro `--extern` is a dylib this build loads and expands (it reads no
     // metadata, exactly as rustc reads none for one). Every other extern is a
     // crate this compiler compiled itself, so its `.rmeta` beside the `.rlib` is
@@ -1773,6 +1788,9 @@ is no point between them to stop at; the boundaries are {}.",
     //    stands for the whole crate and every later phase walks one shape.
     s.trace.push(Phase::Parse);
     let before_parse = crate::accounting::live();
+    // The tree census counts what this crate builds, so it starts from nothing:
+    // a session that parses twice would otherwise publish the sum of both trees.
+    busty_syntax::census::reset();
     let Some(mut parsed) = s.frontend.parse_file(file, &text, &mut s.diags) else {
         s.stamps.stamp(Phase::Parse, &s.store, &s.preludes());
         return finish(s, inv, input_path.as_deref());
@@ -1787,7 +1805,14 @@ is no point between them to stop at; the boundaries are {}.",
     if let Some(prelude_file) = s.sources.add("<core>".to_owned(), CORE_PRELUDE.to_owned()) {
         s.core_file = Some(prelude_file);
         let before_prelude = crate::accounting::live();
+        // The prelude is this compiler's own source, not the crate's: the census
+        // covers the crate's tree, so it stops for the prelude's parse. `resume`
+        // sits immediately after the parse rather than in the `Some` arm below, so
+        // a prelude that fails to parse cannot leave the census paused for the rest
+        // of the compile and halve every count after it.
+        busty_syntax::census::pause();
         let parsed_prelude = s.frontend.parse_file(prelude_file, CORE_PRELUDE, &mut s.diags);
+        busty_syntax::census::resume();
         s.account_parse(before_prelude);
         match parsed_prelude {
             Some(prelude) => {
@@ -1832,7 +1857,12 @@ is no point between them to stop at; the boundaries are {}.",
     // other path. It goes in front of the crate root's items, because a program
     // that named a `mod std` of its own would otherwise shadow it.
     let Session { sources, frontend, diags, .. } = s;
-    match crate::prelude::splice(sources, &**frontend, diags, &mut parsed.items) {
+    // The standard surface is this compiler's source too, so it is outside the
+    // census for the same reason the prelude is: the rows are about the crate.
+    busty_syntax::census::pause();
+    let spliced = crate::prelude::splice(sources, &**frontend, diags, &mut parsed.items);
+    busty_syntax::census::resume();
+    match spliced {
         Some(file) => s.prelude_file = Some(file),
         None => {
             s.stamps.stamp(Phase::Parse, &s.store, &s.preludes());
@@ -4195,6 +4225,73 @@ impl Session {
 
     pub fn is_print_memory(inv: &Invocation) -> bool {
         inv.prints.contains(&Print::Memory)
+    }
+
+    /// What the parsed tree costs, as one JSON object: the nodes by class, the
+    /// inline bytes per node, and the share of a node that is its span.
+    ///
+    /// The numbers are the tree's own storage — one `size_of` per node — plus the
+    /// heap payload the nodes own. Nothing here is an inferred constant: a class
+    /// row exists because a node of that class was built, so an empty census is a
+    /// crate with no bodies rather than a measurement that did not run.
+    pub fn print_ast_census(&self) {
+        let census = busty_syntax::census::snapshot();
+        let sizes = busty_syntax::census::sizes();
+        let classes: Vec<String> = census
+            .classes
+            .iter()
+            .map(|(name, class)| {
+                format!(
+                    "{{\"class\":\"{}\",\"nodes\":{},\"inline_bytes\":{},\"span_bytes\":{},\"boxes\":{}}}",
+                    name, class.nodes, class.inline_bytes, class.span_bytes, class.boxes
+                )
+            })
+            .collect();
+        let sizes: Vec<String> = sizes
+            .iter()
+            .map(|(name, bytes)| format!("\"{name}\":{bytes}"))
+            .collect();
+        // The flat representation, built from the same bodies in the same compile:
+        // its node count and bytes, the tables they sit in, and the bodies the
+        // subset could not express — a coverage denominator beside the number.
+        let arena_rows: Vec<String> = census
+            .arena
+            .rows
+            .iter()
+            .map(|(row, bytes)| format!("\"{row}\":{bytes}"))
+            .collect();
+        let refusals: Vec<String> = census
+            .arena
+            .refusals
+            .iter()
+            .map(|(why, count)| format!("{{\"why\":{},\"bodies\":{}}}", json_string(why), count))
+            .collect();
+        println!(
+            "{{\"bodies\":{},\"nodes\":{},\"stmt_nodes\":{},\"expr_nodes\":{},\"inline_bytes\":{},\"span_bytes\":{},\"boxes\":{},\"heap_bytes\":{},\"bytes_per_node\":{:.2},\"sizes\":{{{}}},\"classes\":[{}],\"arena\":{{\"bodies\":{},\"statements\":{},\"nodes\":{},\"bytes\":{},\"bytes_per_node\":{:.2},\"refused_bodies\":{},\"rows\":{{{}}},\"refusals\":[{}]}}}}",
+            census.bodies,
+            census.nodes(),
+            census.stmts.nodes,
+            census.expr.nodes,
+            census.inline_bytes(),
+            census.span_bytes(),
+            census.boxes(),
+            census.heap_bytes,
+            census.bytes_per_node(),
+            sizes.join(","),
+            classes.join(","),
+            census.arena.bodies,
+            census.arena.statements,
+            census.arena.nodes,
+            census.arena.bytes,
+            census.arena.bytes_per_node(),
+            census.arena.refused_bodies,
+            arena_rows.join(","),
+            refusals.join(",")
+        );
+    }
+
+    pub fn is_print_ast_census(inv: &Invocation) -> bool {
+        inv.prints.contains(&Print::AstCensus)
     }
 }
 
