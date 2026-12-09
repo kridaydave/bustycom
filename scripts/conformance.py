@@ -115,6 +115,17 @@ SURFACE_CODE = "BUSTY002"
 # a slow case has to be able to raise its own limit rather than being unrecordable. A
 # limit that does not parse is an error with a message, not a traceback at import:
 # `5m` and an empty export are the two shapes an operator actually types.
+#
+# A build that exceeds the limit is attempted again, once, before it is called a
+# timeout. The box this runs on is shared with whatever else the crew is building, so
+# a single attempt converts contention into a red case, and a red case blocks the gate
+# for every branch at once — which is exactly what happened when one case's build
+# crossed 180 s while four other jobs held the cores. A retry is chosen over a budget
+# that reads the host load because a load average is a snapshot of the minute before
+# the build starts and says nothing about the 180 s it will spend running: the retry
+# observes the failure it is reacting to, costs nothing when the host is quiet, and
+# keeps one deterministic limit so a case's verdict does not depend on when it began.
+BUILD_ATTEMPTS = 2
 def _seconds(name, default):
     raw = os.environ.get(name)
     if raw is None:
@@ -125,6 +136,19 @@ def _seconds(name, default):
         raise NoSubject("%s=%r is not a number of seconds" % (name, raw))
     if value < 1:
         raise NoSubject("%s=%r is not a positive number of seconds" % (name, raw))
+    return value
+
+
+def _count(name, default):
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise NoSubject("%s=%r is not a whole number of attempts" % (name, raw))
+    if value < 1:
+        raise NoSubject("%s=%r is not at least one attempt" % (name, raw))
     return value
 
 
@@ -603,18 +627,24 @@ def build(crate_dir, name, rustc=None, timeout=None):
     """
     if timeout is None:
         timeout = _seconds("CONFORMANCE_BUILD_TIMEOUT_S", 180)
+    attempts = _count("CONFORMANCE_BUILD_ATTEMPTS", BUILD_ATTEMPTS)
     env = base_env(os.path.join(crate_dir, "target-" + ("busty" if rustc else "rustc")))
     if rustc:
         env["RUSTC"] = rustc
-    try:
-        proc = subprocess.run(
-            ["cargo", "build", "--message-format=json", "--offline",
-             "--manifest-path", os.path.join(crate_dir, "Cargo.toml")],
-            cwd=crate_dir, env=env, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return {"status": "timeout", "code": None, "executable": None, "detail": "cargo build did not finish in %ds" % timeout}
-    except OSError as e:
-        return {"status": "unavailable", "code": None, "executable": None, "detail": str(e)}
+    for attempt in range(1, attempts + 1):
+        try:
+            proc = subprocess.run(
+                ["cargo", "build", "--message-format=json", "--offline",
+                 "--manifest-path", os.path.join(crate_dir, "Cargo.toml")],
+                cwd=crate_dir, env=env, capture_output=True, text=True, timeout=timeout)
+            break
+        except subprocess.TimeoutExpired:
+            continue
+        except OSError as e:
+            return {"status": "unavailable", "code": None, "executable": None, "detail": str(e)}
+    else:
+        return {"status": "timeout", "code": None, "executable": None,
+                "detail": "cargo build did not finish in %ds on %d attempt(s)" % (timeout, attempts)}
 
     codes, first_line, executable = [], "", None
     for line in proc.stdout.splitlines():
@@ -1074,6 +1104,7 @@ def measure(corpus=CORPUS, bustc=BUSTC):
     # Both limits are read before anything is staged, so a typo in one costs nothing
     # rather than 62 cargo invocations before the message arrives.
     _seconds("CONFORMANCE_BUILD_TIMEOUT_S", 180)
+    _count("CONFORMANCE_BUILD_ATTEMPTS", BUILD_ATTEMPTS)
     _seconds("CONFORMANCE_RUN_TIMEOUT_S", 20)
     # The corpus is read before the compiler is looked for: an empty corpus is the
     # failure the rules name first, and it must be reported as that even on a
