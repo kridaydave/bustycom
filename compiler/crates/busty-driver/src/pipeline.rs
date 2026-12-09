@@ -1898,6 +1898,9 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         s.stamps.stamp(Phase::Expand, &s.store, &s.preludes());
         return stop_at(s, inv, Phase::Expand, input_path.as_deref());
     }
+    // Taken inside the block below, from the last point at which the parsed trees
+    // still hold their `const fn` bodies; read after it, while signatures register.
+    let const_fns;
     {
         // Every body, in every module: an `impl` block's functions are bodies like
         // any other, and a macro in one has to be expanded or refused before a
@@ -1922,10 +1925,14 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         if inv.test && !append_test_harness(s, &mut parsed.items) {
             return finish(s, inv, input_path.as_deref());
         }
+        // The `const fn` bodies are read while signatures register, and lowering
+        // moves every body out of the parsed tree first: the table is taken here,
+        // from the last point at which the trees still hold their bodies.
+        const_fns = busty_resolve::const_fns(&parsed.items);
         // 4. Lower into the flat store. One item, one row; the store's arenas are
         //    the budget, and nothing here is kept per file.
         s.trace.push(Phase::Lower);
-        lower(s, &parsed.items);
+        lower(s, &mut parsed.items);
         accounted_ast(s, &parsed.items);
     }
     s.stamps.stamp(Phase::Lower, &s.store, &s.preludes());
@@ -1935,7 +1942,8 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
 
     // 5. Register every signature and impl header before a single body is checked.
     s.trace.push(Phase::Resolve);
-    let mut resolution = busty_resolve::register(&mut s.store, std::slice::from_ref(&parsed), &externs, &mut s.diags);
+    let mut resolution =
+        busty_resolve::register(&mut s.store, std::slice::from_ref(&parsed), const_fns, &externs, &mut s.diags);
     // A `--test` build's entry point is the generated harness, not the crate's
     // `main`: the crate's function stays callable, and the harness gets the `main`
     // symbol. Registration found the crate's `main` first, so it is replaced here.
@@ -3532,17 +3540,28 @@ fn refuse_item(item: &ItemTree) -> Option<(Span, String)> {
 /// the measured 201.1 kB per body is a statement about: a body's tree exists for
 /// one item, and is dropped when that item's object does.
 ///
+/// **The tree is moved, not copied.** A body's tree is taken out of the parsed
+/// item list here and put in [`Session::bodies`], where the item pass takes it in
+/// turn; a lowering that cloned it instead left the whole AST resident twice,
+/// once in the parsed list and once in the body table, for every item that had not
+/// been checked yet. Nothing after this point reads a body out of the parsed tree
+/// — registration reads signatures, the `const fn` table was taken from the trees
+/// before this step, and the item pass reads the body table — so an empty tree left
+/// behind is the invariant rather than a loss. A body that is
+/// still in the parsed list when the compile ends is what
+/// `scripts/retention_probe.py`'s `ast` row measures.
+///
 /// The order is registration's: a module's own row, then its items. Registration
 /// pairs a signature with the def this walk wrote, so the two must agree.
-fn lower(s: &mut Session, items: &[ItemTree]) {
+fn lower(s: &mut Session, items: &mut [ItemTree]) {
     // A prelude's bodies are lowered like any other item's, because some of them
     // are real programs: `std::sync`'s `Arc::clone` is an atomic add, and
     // `Option::is_none` is a `match`. What keeps a stub out of the output is the
     // work list, not this step: a body no crate reaches is never checked, never
     // emitted, and is exempt from the "lowered and never emitted" check by the same
     // schedule.
-    for item in items {
-        match &item.data {
+    for item in items.iter_mut() {
+        match &mut item.data {
             ItemData::Fn(f) => {
                 let name = s.store.intern_str(&f.name);
                 let def = s.store.add_def(DefRow {
@@ -3563,7 +3582,7 @@ fn lower(s: &mut Session, items: &[ItemTree]) {
                         span: param.span,
                     })
                     .collect();
-                lower_body(s, def, Some(f.body.clone()), params);
+                lower_body(s, def, Some(std::mem::take(&mut f.body)), params);
             }
             ItemData::Trait(tree) => {
                 // A trait declares names and promises bodies it has none of: the
@@ -3592,7 +3611,7 @@ fn lower(s: &mut Session, items: &[ItemTree]) {
                     parent: 0,
                 });
                 s.store.push_hir(HirNode { kind: hir_kind::OTHER_ITEM, span: item.span, def });
-                for method in &tree.methods {
+                for method in &mut tree.methods {
                     let name = s.store.intern_str(&method.name);
                     let method_def = s.store.add_def(DefRow {
                         span_lo: method.name_span.lo,
@@ -3619,7 +3638,7 @@ fn lower(s: &mut Session, items: &[ItemTree]) {
                         mutable: param.mutable,
                         span: param.span,
                     }));
-                    let body = Some(method.body.clone());
+                    let body = Some(std::mem::take(&mut method.body));
                     lower_body(s, method_def, body, params);
                 }
             }
@@ -3660,7 +3679,7 @@ fn lower(s: &mut Session, items: &[ItemTree]) {
                     parent: 0,
                 });
                 s.store.push_hir(HirNode { kind: hir_kind::OTHER_ITEM, span: item.span, def });
-                if let Some(nested) = &tree.items {
+                if let Some(nested) = &mut tree.items {
                     lower(s, nested);
                 }
             }
@@ -5395,6 +5414,27 @@ mod tests {
         assert_eq!(compile(&inv, &mut s), Status::Failure);
         assert_eq!(first_error(&s).code, Some(Code::RECURSIVE_TYPE));
         assert!(first_error(&s).message.contains("recursive type `Node`"), "{}", first_error(&s).message);
+    }
+
+    /// Lowering moves each body's tree into the body table. The invariant is the
+    /// empty tree it leaves behind: a copy left in the parsed list is the whole
+    /// AST resident twice until codegen, which is the retention this pins.
+    #[test]
+    fn lowering_moves_each_body_out_of_the_parsed_tree() {
+        let path = write_crate("fn main() { println!(\"x\"); }\nfn twice(x: u64) -> u64 { x * 2 }\n");
+        let inv = inv_for(&path, "--emit=metadata");
+        let mut s = session_with(&inv);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let file = s.sources.add(path.display().to_string(), text.clone()).unwrap();
+        let mut parsed = s.frontend.parse_file(file, &text, &mut s.diags).expect("the crate parses");
+        assert!(busty_syntax::body_bytes(&parsed.items) > 0, "the parser builds the bodies");
+        lower(&mut s, &mut parsed.items);
+        assert_eq!(busty_syntax::body_bytes(&parsed.items), 0, "every body's tree moved to the body table");
+        assert_eq!(s.bodies.len(), 2, "and the table holds both");
+        assert!(
+            s.bodies.iter().flatten().all(|body| body.ast.capacity_bytes() > 0),
+            "and each one's statements moved with it, not just its parameters"
+        );
     }
 
     /// The budget rows the document publishes are rows this session can be asked
