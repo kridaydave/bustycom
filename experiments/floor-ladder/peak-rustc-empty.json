@@ -2,7 +2,7 @@
   "tool": "floor_peak.py",
   "label": "rustc-empty",
   "compiler": "rustc",
-  "case": "/tmp/empty-b128.rs",
+  "case": "e2.rs",
   "argv": [
     "--edition",
     "2024",
@@ -10,60 +10,47 @@
     "floor_probe",
     "--crate-type",
     "lib",
-    "/tmp/empty-b128.rs",
+    "/tmp/e2.rs",
     "-o",
-    "/tmp/floor-peak-klibvt54/out.rlib"
+    "/tmp/floor-peak-liqbwzny/out.rlib"
   ],
   "exit": 0,
-  "wall_ms": 62.8,
-  "samples": 8,
-  "thread_peak": 5,
-  "peak_rss_kb": 55936,
-  "peak_pss_kb": 32220,
-  "peak_private_dirty_kb": 9748,
-  "peak_anonymous_kb": 9748,
-  "ru_maxrss_kb_unusable": 60640,
+  "wall_ms": 80.9,
+  "samples": 10,
+  "thread_peak": 6,
+  "peak_rss_kb": 54920,
+  "peak_pss_kb": 52499,
+  "peak_private_dirty_kb": 10100,
+  "peak_anonymous_kb": 10100,
+  "ru_maxrss_kb_unusable": 58192,
   "buckets": {
-    "/home/kriday/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/librustc_driver-4f6ebaf8368ebbbd.so": {
-      "rss_kb": 26700,
-      "pss_kb": 14956,
+    ".rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/librustc_driver-4f6ebaf8368ebbbd.so": {
+      "rss_kb": 26680,
+      "pss_kb": 26680,
       "private_dirty_kb": 2316,
-      "shared_clean_kb": 23488,
+      "shared_clean_kb": 0,
       "regions": 6,
       "files": [
         "librustc_driver-4f6ebaf8368ebbbd.so"
       ]
     },
-    "/home/kriday/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/libLLVM.so.23.1-rust-1.100.1-stable": {
-      "rss_kb": 17852,
-      "pss_kb": 9518,
+    ".rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/libLLVM.so.23.1-rust-1.100.1-stable": {
+      "rss_kb": 17832,
+      "pss_kb": 17832,
       "private_dirty_kb": 1120,
-      "shared_clean_kb": 16668,
+      "shared_clean_kb": 0,
       "regions": 6,
       "files": [
         "libLLVM.so.23.1-rust-1.100.1-stable"
       ]
     },
     "anonymous": {
-      "rss_kb": 6092,
-      "pss_kb": 6092,
-      "private_dirty_kb": 6092,
+      "rss_kb": 6476,
+      "pss_kb": 6476,
+      "private_dirty_kb": 6476,
       "shared_clean_kb": 0,
-      "regions": 30,
+      "regions": 31,
       "files": []
-    },
-    "sysroot metadata (mmap'd, shared)": {
-      "rss_kb": 5584,
-      "pss_kb": 5584,
-      "private_dirty_kb": 0,
-      "shared_clean_kb": 0,
-      "regions": 11,
-      "files": [
-        "libaddr2line-8a038b7c45db2de3.rmeta",
-        "liballoc-9bca7f26d7d58ece.rmeta",
-        "libcompiler_builtins-71eea97a2e2810b5.rmeta",
-        "libcore-66dcf66899dde14b.rmeta"
-      ]
     },
     "/usr/lib/libc.so.6": {
       "rss_kb": 1512,
@@ -75,21 +62,21 @@
         "libc.so.6"
       ]
     },
-    "/home/kriday/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/rustc": {
+    ".rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/rustc": {
       "rss_kb": 516,
-      "pss_kb": 274,
+      "pss_kb": 512,
       "private_dirty_kb": 28,
-      "shared_clean_kb": 480,
+      "shared_clean_kb": 8,
       "regions": 4,
       "files": [
         "rustc"
       ]
     },
     "/usr/lib/libm.so.6": {
-      "rss_kb": 448,
-      "pss_kb": 12,
+      "rss_kb": 332,
+      "pss_kb": 11,
       "private_dirty_kb": 8,
-      "shared_clean_kb": 440,
+      "shared_clean_kb": 324,
       "regions": 5,
       "files": [
         "libm.so.6"
@@ -189,7 +176,7 @@
       "regions": 1,
       "files": []
     },
-    "/tmp/floor-peak-klibvt54/rmetaU0BnEc/full.rmeta": {
+    "floor-peak-liqbwzny/rmeta8Kea6L/full.rmeta": {
       "rss_kb": 0,
       "pss_kb": 0,
       "private_dirty_kb": 0,
@@ -216,5 +203,8 @@
       "files": []
     }
   },
-  "note": "peak_rss_kb is smaps_rollup.Rss of the child alone; ru_maxrss is recorded and not used"
+  "note": "peak_rss_kb is smaps_rollup.Rss of the child alone; ru_maxrss is recorded and not used",
+  "walk_rss_kb": 54092,
+  "walk_pss_kb": 51663,
+  "walk_over_rollup_pct": -1.5
 }

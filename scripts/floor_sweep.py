@@ -22,8 +22,8 @@ probe reports its own sample count and `scripts/floor_peak.py` is the instrument
 a floor that needs decomposing.
 
 One JSON object on stdout; `<out>/floor-sweep.json` is the same object. Exit 0 when
-every rung measured, 2 for bad input or a missing binary, 3 when the wall budget ran
-out.
+every rung measured, 2 for bad input, a missing binary or an empty plan, 3 when the
+wall budget ran out, 4 when the run finished and measured nothing.
 
   ./scripts/floor_sweep.py --out /tmp/fl --rungs 2k,5k,10k,20k --text
   ./scripts/floor_sweep.py --out /tmp/fl --arms rustc,bustc-release --probe
@@ -133,7 +133,11 @@ def sweep(plan, out_dir, timeout, deadline):
 
 
 def aggregate(rows):
-    """Per (case, arm): the peaks, their median, and the reps that exited 0."""
+    """Per (case, arm): the median over the reps that exited 0, and both denominators.
+
+    A failed rep is not a measurement, so it leaves the median rather than dragging it;
+    it stays in `exits` so the row can be read as "2 of 3" rather than as a clean 3.
+    """
     by = {}
     for r in rows:
         if r.get("warm"):
@@ -141,11 +145,18 @@ def aggregate(rows):
         by.setdefault((r["case"], r["arm"]), []).append(r)
     summary = {}
     for (case, arm), rs in sorted(by.items()):
-        peaks = [r["tree_peak_kb"] or r["maxrss_kb"] for r in rs]
+        kept = [r for r in rs if r["exit"] == 0]
+        # The tree peak is the child's own pages. `maxrss_kb` is not a substitute at any
+        # size: it carries the parent's resident set at fork and `exec` does not clear it.
+        peaks = [r["tree_peak_kb"] for r in kept if r["tree_peak_kb"]]
+        no_peak = [r for r in kept if not r["tree_peak_kb"]]
         cpu = [r["cpu_ms"] for r in rs if r["cpu_ms"]]
         summary.setdefault(case, {})[arm] = {
-            "lines": rs[0]["lines"], "exits": [r["exit"] for r in rs], "peak_kb": peaks,
-            "median_kb": statistics.median(peaks),
+            "lines": rs[0]["lines"], "exits": [r["exit"] for r in rs],
+            "reps_ok": len(kept), "reps": len(rs), "peak_kb": peaks,
+            "peak_source": "tree VmRSS" if peaks else None,
+            "reps_without_peak": len(no_peak),
+            "median_kb": statistics.median(peaks) if peaks else None,
             "spread_kb": (max(peaks) - min(peaks)) if len(peaks) > 1 else 0,
             "tree_pss_kb": [r["tree_pss_kb"] for r in rs],
             "wall_ms": [r["wall_ms"] for r in rs],
@@ -155,16 +166,25 @@ def aggregate(rows):
 
 
 def ladder_fits(summary, rungs, arms):
-    """`floor + slope*lines` per arm over the rungs whose reps all exited 0."""
+    """`floor + slope*lines` per arm, one point per rung that had a successful rep.
+
+    The rule is the one `test_floor_math.py` applies to the same artifact: a failed rep
+    leaves the median, a rung with no successful rep is not a point, and a rung whose
+    reps failed is counted in `rungs_used` / `rungs` rather than silently dropped.
+    """
     fits = {}
     for arm in arms:
-        points = []
+        points, used = [], 0
         for rung in rungs:
-            s = summary.get(rung["name"], {}).get(arm)
-            if s and all(e == 0 for e in s["exits"]):
-                points.append((s["lines"], s["median_kb"]))
+            row = summary.get(rung["name"], {}).get(arm)
+            if not row or not row["peak_kb"]:
+                continue
+            points.append((row["lines"], row["median_kb"]))
+            used += 1
         if len(points) >= 2:
             fits[arm] = fm.fit(points)
+            fits[arm]["rungs_used"] = used
+            fits[arm]["rungs"] = len(rungs)
     return fits
 
 
@@ -184,7 +204,8 @@ def main():
     arms = [a.strip() for a in args.arms.split(",") if a.strip()]
     unknown = [a for a in arms if a != "rustc" and a not in BUSTC]
     if unknown:
-        raise SystemExit(json.dumps({"error": "no such arm: %s" % ", ".join(unknown)}))
+        sys.stderr.write(json.dumps({"error": "no such arm: %s" % ", ".join(unknown)}) + "\n")
+        return 2
     missing = [a for a in arms if not arm_present(a)]
     if missing:
         sys.stderr.write(json.dumps({"error": "no binary for %s" % ", ".join(missing),
@@ -198,10 +219,17 @@ def main():
     started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
     rungs = []
-    for spec in [s.strip() for s in args.rungs.split(",") if s.strip()]:
+    specs = [s.strip() for s in args.rungs.split(",") if s.strip()]
+    if not specs and not args.probe:
+        sys.stderr.write(json.dumps({"error": "the plan is empty: no rungs and no probes",
+                                     "hint": "--rungs 2k,5k,10k,20k, or --probe"}) + "\n")
+        return 2
+    for spec in specs:
         want = h2h.lines_of(spec)
         if not want:
-            raise SystemExit(json.dumps({"error": "rung %r is not a line count (2k, 2000)" % spec}))
+            sys.stderr.write(json.dumps({"error": "rung %r is not a line count (2k, 2000)"
+                                         % spec}) + "\n")
+            return 2
         rungs.append(_statements_crate(os.path.join(out, "crates", "st", spec), want,
                                        "statements:%s" % spec))
     probes = []
@@ -221,7 +249,15 @@ def main():
             break
 
     summary = aggregate(rows)
+    measured = sum(1 for case in summary.values() for arm in case.values()
+                   if arm["peak_kb"])
+    if measured == 0:
+        # A run that measured nothing is not a measurement, whatever the exit path was.
+        outcome = "nothing_measured"
     payload = {"tool": "floor_sweep.py", "started": started, "outcome": outcome,
+               "measured_rows": measured,
+               "head": subprocess.run(["git", "-C", ROOT, "rev-parse", "--short", "HEAD"],
+                                      capture_output=True, text=True).stdout.strip(),
                "host": subprocess.run(["hostname"], capture_output=True, text=True).stdout.strip(),
                "nproc": os.cpu_count(), "kernel": os.uname().release,
                "arms": {a: ("rustc" if a == "rustc" else
@@ -258,6 +294,8 @@ def main():
     else:
         print(json.dumps({k: payload[k] for k in ("outcome", "started", "load_first",
                                                   "load_last")}, indent=2))
+    if outcome == "nothing_measured":
+        return 4
     return 0 if outcome == "measured" else 3
 
 

@@ -2,7 +2,7 @@
   "tool": "floor_peak.py",
   "label": "bustc-release-empty",
   "compiler": "compiler/target/release/bustc",
-  "case": "/tmp/empty-b128.rs",
+  "case": "e2.rs",
   "argv": [
     "--edition",
     "2024",
@@ -10,19 +10,19 @@
     "floor_probe",
     "--crate-type",
     "lib",
-    "/tmp/empty-b128.rs",
+    "/tmp/e2.rs",
     "-o",
-    "/tmp/floor-peak-ef4ve5rg/out.rlib"
+    "/tmp/floor-peak-t5e15r0j/out.rlib"
   ],
   "exit": 0,
-  "wall_ms": 89.8,
-  "samples": 22,
+  "wall_ms": 136.9,
+  "samples": 26,
   "thread_peak": 2,
-  "peak_rss_kb": 11840,
-  "peak_pss_kb": 9880,
+  "peak_rss_kb": 11856,
+  "peak_pss_kb": 9895,
   "peak_private_dirty_kb": 6104,
   "peak_anonymous_kb": 6104,
-  "ru_maxrss_kb_unusable": 11920,
+  "ru_maxrss_kb_unusable": 11808,
   "buckets": {
     "anonymous": {
       "rss_kb": 5964,
@@ -33,8 +33,8 @@
       "files": []
     },
     "compiler/target/release/bustc": {
-      "rss_kb": 3828,
-      "pss_kb": 3828,
+      "rss_kb": 3844,
+      "pss_kb": 3844,
       "private_dirty_kb": 64,
       "shared_clean_kb": 0,
       "regions": 4,
@@ -131,5 +131,8 @@
       "files": []
     }
   },
-  "note": "peak_rss_kb is smaps_rollup.Rss of the child alone; ru_maxrss is recorded and not used"
+  "note": "peak_rss_kb is smaps_rollup.Rss of the child alone; ru_maxrss is recorded and not used",
+  "walk_rss_kb": 11856,
+  "walk_pss_kb": 9892,
+  "walk_over_rollup_pct": 0.0
 }

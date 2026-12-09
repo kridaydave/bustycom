@@ -4,15 +4,20 @@
 # ~6 minutes on four cores: four rungs x three arms x (1 warm-up + 3 reps), plus one
 # empty-crate compile per arm. Takes the crew's heavy lock when it exists, because a
 # ladder measured beside another build is a ladder measured through a noisy host.
+#
+# The assertions run against the ladder this script just took, not against the
+# committed one, and the committed one is then diffed against it: a re-run is a
+# different session, and a moved asymptote is a moved claim.
 set -eu
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$ROOT"
 OUT=${1:-/tmp/floor-ladder}
 LOCK=/tmp/capy-heavy.lock
+COMMITTED=./experiments/floor-ladder/floor-sweep.json
 
 mkdir -p "$OUT"
 run () {
-    if [ -w "$LOCK" ] || [ -e "$LOCK" ]; then
+    if [ -e "$LOCK" ]; then
         flock -w 1800 "$LOCK" "$@"
     else
         "$@"
@@ -36,6 +41,9 @@ for pair in "rustc:rustc" "bustc-release:compiler/target/release/bustc" \
         --label "$label-empty" --out "$OUT/peak-$label-empty.json" --text
 done
 
-echo "== the claim"
-python3 ./scripts/test_floor_math.py -v
+echo "== the claim, against the fresh ladder"
+FLOOR_ARTIFACT="$OUT/floor-sweep.json" python3 ./scripts/test_floor_math.py -v
+
+echo "== drift against the committed ladder"
+python3 ./scripts/floor_drift.py "$OUT/floor-sweep.json" "$COMMITTED"
 echo "== artifact: $OUT/floor-sweep.json"
