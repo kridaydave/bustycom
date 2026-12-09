@@ -40,7 +40,11 @@ use busty_span::{Footprint, Span};
 use busty_store::{
     def_sig, AdtDef, AdtKind, CallKind, Capture, DefId, ElemTy, FieldName, FloatTy, FnSig, IntTy, Store, Ty,
 };
-use busty_syntax::{ArmTree, BinOp, BodyTree, ExprKind, ExprTree, FmtPiece, FmtTarget, PatTree, StmtForm, StmtTree, TySrc, UnOp, Vis};
+use busty_syntax::{
+    AssignExpr, ArmTree, BinOp, BodyTree, CallExpr, CastExpr, ClosureExpr, ExprKind, ExprTree, FieldExpr, FmtExpr,
+    FmtPiece, FmtTarget, ForExpr, IfExpr, LetPatStmt, LetStmt, LoopExpr, MacroExpr, MatchExpr, MethodCallExpr, PatTree,
+    PathExpr, QualifiedPathExpr, StmtForm, StmtTree, StructLitExpr, TySrc, UnOp, Vis, WhileExpr,
+};
 
 pub use busty_store::BodyId;
 
@@ -3287,13 +3291,20 @@ impl<'a> Checker<'a> {
             // A name this body does not declare but the body around it does is a
             // capture, and a capture is a place: `p.x` inside a closure reads a
             // field rather than moving the whole struct.
-            ExprKind::Path { segments, .. } if segments.len() == 1 => {
+            ExprKind::Path(payload) if payload.segments.len() == 1 => {
+                let segments = &payload.segments;
                 self.lookup_local(&segments[0]).is_some() || self.captured_name(&segments[0])
             }
             // `tables::TABLE` names a constant materialised into this body, which
             // is a local of it.
-            ExprKind::Path { segments, .. } => self.qualified_consts.iter().any(|(seen, _)| seen == segments),
-            ExprKind::Field { base, .. } => self.is_place(base),
+            ExprKind::Path(payload) => {
+                let PathExpr { segments, .. } = &**payload;
+self.qualified_consts.iter().any(|(seen, _)| seen == segments)
+            },
+            ExprKind::Field(payload) => {
+                let FieldExpr { base, .. } = &**payload;
+self.is_place(base)
+            },
             ExprKind::Unary(UnOp::Deref, inner) => self.is_place(inner),
             _ => false,
         }
@@ -3511,7 +3522,9 @@ impl<'a> Checker<'a> {
                 );
                 Err(())
             }
-            StmtForm::Let { name, mutable, ty, init, .. } => {
+            StmtForm::Let(payload) => {
+                let LetStmt { name, mutable, ty, init, .. } = &**payload;
+{
                 let declared = match ty {
                     None => None,
                     Some(ty) => match self.ty_of(ty, stmt.span) {
@@ -3571,7 +3584,10 @@ impl<'a> Checker<'a> {
                 });
                 Ok(TStmt::Let { local: (self.locals.len() - 1) as LocalId, init: Some(init) })
             }
-            StmtForm::LetPat { pattern, init, otherwise } => {
+            }
+            StmtForm::LetPat(payload) => {
+                let LetPatStmt { pattern, init, otherwise } = &**payload;
+{
                 // `let _ = expr;` binds nothing, and rustc's wildcard moves
                 // nothing either: the value a temporary holds is dropped where the
                 // statement ends, and a *place* is left untouched and usable. The
@@ -3702,6 +3718,7 @@ impl<'a> Checker<'a> {
                     }
                 };
                 Ok(TStmt::LetPat { pattern: checked, init, otherwise })
+            }
             }
             StmtForm::Expr(expr) => Ok(TStmt::Expr(self.check_expr(expr, None)?)),
             StmtForm::Unsupported(what) => {
@@ -5075,7 +5092,10 @@ impl<'a> Checker<'a> {
         // function of this crate a direct call.
         if let [name] = callee {
             if self.lookup_local(name).is_some() || self.captured_name(name) {
-                let callee_expr = ExprTree { span: callee_span, kind: ExprKind::Path { segments: callee.to_vec(), span: callee_span } };
+                let callee_expr = ExprTree {
+                    span: callee_span,
+                    kind: ExprKind::Path(Box::new(PathExpr { segments: callee.to_vec(), span: callee_span })),
+                };
                 // The callee is checked here rather than through `check_expr`, so a
                 // local that is both a value and a type name still calls its value.
                 if !type_args_ok(self, callee_span) {
@@ -5579,7 +5599,8 @@ impl<'a> Checker<'a> {
             let saved = self.temp_ref_ok;
             self.temp_ref_ok = true;
             let found = match (&arg.kind, hints.get(index).and_then(|hint| hint.as_ref())) {
-                (ExprKind::Closure { params, body, by_move, ret }, Some(hint)) => {
+                (ExprKind::Closure(payload), Some(hint)) => {
+                    let ClosureExpr { params, body, by_move, ret } = &**payload;
                     let closure = self.check_closure(arg.span, params, body, *by_move, ret, Some(hint));
                     match closure {
                         Ok(closure) => {
@@ -6909,7 +6930,8 @@ impl<'a> Checker<'a> {
     /// formatted twice. A bare local is read without a move; everything else is
     /// checked as an ordinary expression.
     fn check_format_arg(&mut self, expr: &ExprTree) -> Result<TExpr, ()> {
-        if let ExprKind::Path { segments, .. } = &expr.kind {
+        if let ExprKind::Path(payload) = &expr.kind {
+            let segments = &payload.segments;
             if segments.len() == 1 {
                 if let Some(local) = self.lookup_local(&segments[0]) {
                     // The argument is borrowed, not moved — but a binding that gave
@@ -6981,7 +7003,7 @@ impl<'a> Checker<'a> {
         // the method is not chosen yet. A receiver that is a bare local keeps its
         // identity so the move can be recorded once the receiver kind is known.
         let (mut receiver_expr, mut receiver_local) = match &receiver.kind {
-            ExprKind::Path { segments, .. } if segments.len() == 1 => match self.lookup_local(&segments[0]) {
+            ExprKind::Path(payload) if payload.segments.len() == 1 => match self.lookup_local(&payload.segments[0]) {
                 Some(local) => (
                     TExpr { ty: self.locals[local as usize].ty, span: receiver.span, kind: TExprKind::Local(local) },
                     Some(local),
@@ -8123,7 +8145,10 @@ impl<'a> Checker<'a> {
         }
         let literals: Vec<ExprTree> = bytes
             .iter()
-            .map(|byte| ExprTree { span, kind: ExprKind::Int { value: *byte as i128, suffix: Some(IntTy::U8) } })
+            .map(|byte| ExprTree {
+                span,
+                kind: ExprKind::Int { value: (*byte as i128).into(), suffix: Some(IntTy::U8) },
+            })
             .collect();
         self.check_expr(&ExprTree { span, kind: ExprKind::Array { elements: literals } }, Some(ty))
     }
@@ -8544,9 +8569,10 @@ impl<'a> Checker<'a> {
             // `s.chars()` and `s.bytes()`: the two iterators a `&str` has here,
             // read as loop shapes rather than as values because this build has no
             // `Iterator` trait to carry one.
-            ExprKind::MethodCall { receiver, name, args, .. }
-                if args.is_empty() && (name == "chars" || name == "bytes") =>
+            ExprKind::MethodCall(payload)
+                if payload.args.is_empty() && (payload.name == "chars" || payload.name == "bytes") =>
             {
+                let MethodCallExpr { receiver, name, args, .. } = &**payload;
                 // `a_string.chars()`: rustc reaches the `str` methods through
                 // `Deref`, and this build reads the same two words off the string.
                 // A `String` is read, never moved: the loop looks at its buffer, so
@@ -8897,7 +8923,7 @@ impl<'a> Checker<'a> {
         // The call's own kind decides whether reading the callee moves it: a `Fn` or
         // `FnMut` call borrows the closure, and only a `FnOnce` one consumes it.
         let local = match &callee.kind {
-            ExprKind::Path { segments, .. } if segments.len() == 1 => self.lookup_local(&segments[0]),
+            ExprKind::Path(payload) if payload.segments.len() == 1 => self.lookup_local(&payload.segments[0]),
             _ => None,
         };
         let instantiated = local.and_then(|local| match self.representative(self.locals[local as usize].ty) {
@@ -8983,7 +9009,8 @@ impl<'a> Checker<'a> {
         // says E0596 when the binding is not `mut`. A `FnOnce` one is consumed instead,
         // and reading the callee already moved it.
         if declared_kind == Some(CallKind::FnMut) {
-            if let ExprKind::Path { segments, .. } = &callee.kind {
+            if let ExprKind::Path(payload) = &callee.kind {
+                let segments = &payload.segments;
                 if let Some(name) = segments.first().filter(|_| segments.len() == 1) {
                     if let Some(local) = self.lookup_local(name) {
                         if !self.locals[local as usize].mutable {
@@ -9913,14 +9940,16 @@ impl<'a> Checker<'a> {
     }
 
     fn check_place(&mut self, expr: &ExprTree) -> Result<(TPlace, Ty), ()> {
-        if let ExprKind::Path { segments, .. } = &expr.kind {
+        if let ExprKind::Path(payload) = &expr.kind {
+            let segments = &payload.segments;
             if let Some((_, local)) = self.qualified_consts.iter().find(|(seen, _)| seen == segments) {
                 let ty = self.locals[*local as usize].ty;
                 return Ok((TPlace { local: *local, projections: Vec::new() }, ty));
             }
         }
         match &expr.kind {
-            ExprKind::Path { segments, .. } if segments.len() == 1 => {
+            ExprKind::Path(payload) if payload.segments.len() == 1 => {
+                let segments = &payload.segments;
                 let local = self.local_of(&segments[0], expr.span)?;
                 self.use_place(local, expr.span)?;
                 let ty = self.locals[local as usize].ty;
@@ -9965,7 +9994,9 @@ impl<'a> Checker<'a> {
                 place.projections.push(TProjection::Deref);
                 Ok((place, target))
             }
-            ExprKind::Field { base, field, field_span } => {
+            ExprKind::Field(payload) => {
+                let FieldExpr { base, field, field_span } = &**payload;
+{
                 let (mut place, base_ty) = self.check_place(base)?;
                 let mut base_ty = self.representative(base_ty);
                 base_ty = match base_ty {
@@ -9994,6 +10025,7 @@ impl<'a> Checker<'a> {
                 let (llvm, ty) = self.field_of(base_ty, field, *field_span)?;
                 place.projections.push(TProjection::Field(llvm));
                 Ok((place, ty))
+            }
             }
             _ => {
                 self.diags.error(
@@ -10758,9 +10790,10 @@ impl<'a> Checker<'a> {
                 // literal pattern leaves it open, the way rustc does, so
                 // `let n = 3; match n { 0 => .. }` and a later `take(n)` taking an
                 // `i64` both hold. The range check waits for the type to resolve.
-                (ExprKind::Int { value, .. }, Ty::IntVar(_)) => Ok(TPat::Int { value: *value, span: literal.span }),
+                (ExprKind::Int { value, .. }, Ty::IntVar(_)) => Ok(TPat::Int { value: value.get(), span: literal.span }),
                 (ExprKind::Int { value, .. }, Ty::Int(int)) => {
-                    if *value < int.min() || *value > int.max() {
+                    let value = value.get();
+                    if value < int.min() || value > int.max() {
                         self.diags.error(
                             Code::LITERAL_OUT_OF_RANGE,
                             literal.span,
@@ -10768,7 +10801,7 @@ impl<'a> Checker<'a> {
                         );
                         return Err(());
                     }
-                    Ok(TPat::Int { value: *value, span: literal.span })
+                    Ok(TPat::Int { value, span: literal.span })
                 }
                 (ExprKind::Bool(value), Ty::Bool) => Ok(TPat::Bool(*value)),
                 // rustc words a literal pattern against the wrong type as a
@@ -12100,7 +12133,8 @@ impl<'a> Checker<'a> {
             self.unsafe_depth -= 1;
             return checked;
         }
-        if let ExprKind::Call { callee, callee_span, type_args, args } = &expr.kind {
+        if let ExprKind::Call(payload) = &expr.kind {
+            let CallExpr { callee, callee_span, type_args, args } = &**payload;
             // A built-in constructor has no item whose instantiation the written
             // arguments could settle, so they are refused by name rather than
             // dropped: `Some::<u64>(3u8)` and `Vec::new::<u64>()` compiled here and
@@ -12165,7 +12199,8 @@ impl<'a> Checker<'a> {
             let ty = self.expect(span, call.ty, expected)?;
             return Ok(TExpr { ty, ..call });
         }
-        if let ExprKind::Closure { params, body, by_move, ret } = &expr.kind {
+        if let ExprKind::Closure(payload) = &expr.kind {
+            let ClosureExpr { params, body, by_move, ret } = &**payload;
             // The signature a closure is checked against when one is known: a
             // `fn(..)` annotation, or the `Fn(..)` bound of the parameter it is
             // passed to.
@@ -12183,12 +12218,14 @@ impl<'a> Checker<'a> {
             let ty = self.expect(span, call.ty, expected)?;
             return Ok(TExpr { ty, ..call });
         }
-        if let ExprKind::MethodCall { receiver, name, name_span, type_args, args } = &expr.kind {
+        if let ExprKind::MethodCall(payload) = &expr.kind {
+            let MethodCallExpr { receiver, name, name_span, type_args, args } = &**payload;
             let call = self.check_method_call(receiver, name, *name_span, type_args, args, span, expected)?;
             let ty = self.expect(span, call.ty, expected)?;
             return Ok(TExpr { ty, ..call });
         }
-        if let ExprKind::Match { scrutinee, arms } = &expr.kind {
+        if let ExprKind::Match(payload) = &expr.kind {
+            let MatchExpr { scrutinee, arms } = &**payload;
             let (ty, kind) = self.check_match(scrutinee, arms, span, expected)?;
             let ty = self.expect(span, ty, expected)?;
             return Ok(TExpr { ty, span, kind });
@@ -12197,7 +12234,10 @@ impl<'a> Checker<'a> {
         // value of that type has, and it happens before the types are compared.
         if let (ExprKind::Path { .. }, Some(Ty::FnPtr(_))) = (&expr.kind, expected.map(|ty| self.representative(ty))) {
             if let Some(def) = match &expr.kind {
-                ExprKind::Path { segments, .. } => self.function_item_of(segments),
+                ExprKind::Path(payload) => {
+                    let PathExpr { segments, .. } = &**payload;
+self.function_item_of(segments)
+                },
                 _ => None,
             } {
                 let item = TExpr { ty: Ty::FnItem(def), span, kind: TExprKind::FnItem(def) };
@@ -12206,8 +12246,9 @@ impl<'a> Checker<'a> {
             }
         }
         let (ty, kind) = match &expr.kind {
-            ExprKind::Call { .. } | ExprKind::Closure { .. } => unreachable!("handled above"),
-            ExprKind::MethodCall { .. } | ExprKind::Match { .. } => unreachable!("handled above"),
+            ExprKind::Call(_) | ExprKind::Closure(_) | ExprKind::MethodCall(_) | ExprKind::Match(_) => {
+                unreachable!("handled above")
+            }
             // `unsafe { … }` is checked before this match: the block adds nothing
             // to the value. A `*` over a raw pointer or a reference to a number is
             // read there too, and every other `*` is the arm below.
@@ -12217,7 +12258,7 @@ impl<'a> Checker<'a> {
                     Some(suffix) => Ty::Int(*suffix),
                     None => self.fresh_var(false),
                 };
-                (ty, TExprKind::Int(*value))
+                (ty, TExprKind::Int(value.get()))
             }
             ExprKind::Float { value, suffix } => {
                 let ty = match suffix {
@@ -12228,7 +12269,9 @@ impl<'a> Checker<'a> {
             }
             ExprKind::Bool(value) => (Ty::Bool, TExprKind::Bool(*value)),
             ExprKind::Char(value) => (Ty::Char, TExprKind::Char(*value)),
-            ExprKind::Cast { value, ty: to_src } => {
+            ExprKind::Cast(payload) => {
+                let CastExpr { value, ty: to_src } = &**payload;
+{
                 let value = self.check_expr(value, None)?;
                 // A literal cast has no other evidence for its own type, so it
                 // settles on rustc's fallback before the conversion is judged.
@@ -12270,6 +12313,7 @@ impl<'a> Checker<'a> {
                     return Err(());
                 }
                 (to, TExprKind::Cast { value: Box::new(value), to })
+            }
             }
             ExprKind::DerefAssign { place, value } => {
                 // `*b = v` over a box is a store one projection into the box's own
@@ -12368,7 +12412,9 @@ impl<'a> Checker<'a> {
             ExprKind::Unit => (Ty::Unit, TExprKind::Unit),
             // `<T as Trait>::N`: an associated constant named through the trait
             // that declares it, which is how a crate disambiguates one.
-            ExprKind::QualifiedPath { self_ty: inner, trait_path, name, .. } => {
+            ExprKind::QualifiedPath(payload) => {
+                let QualifiedPathExpr { self_ty: inner, trait_path, name, .. } = &**payload;
+{
                 let base = self.ty_of(inner, span).ok_or(())?;
                 let Some(trait_def) = self.res.trait_path(self.store, self.module, &trait_path.join("::")) else {
                     self.diags.error(
@@ -12395,6 +12441,7 @@ impl<'a> Checker<'a> {
                 };
                 (found.ty, found.kind)
             }
+            }
             // `(a, b)`: each element checked against nothing in particular, then
             // the tuple type interned from what they settled on. `()` is its own
             // arm above, so the elements here are never empty.
@@ -12417,7 +12464,9 @@ impl<'a> Checker<'a> {
                 }
                 (Ty::Tuple(self.store.intern_tuple(&members)), TExprKind::Tuple(checked))
             }
-            ExprKind::Path { segments, .. } => {
+            ExprKind::Path(payload) => {
+                let PathExpr { segments, .. } = &**payload;
+{
                 // `None` is the built-in option's other constructor, and its
                 // payload's type is the expected one's.
                 if segments.len() == 1
@@ -12725,7 +12774,10 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
-            ExprKind::Field { base, field, field_span } => {
+            }
+            ExprKind::Field(payload) => {
+                let FieldExpr { base, field, field_span } = &**payload;
+{
                 if self.is_place(expr) {
                     let (place, ty) = self.check_place(expr)?;
                     // Reading a field whose type owns something is a *partial
@@ -12774,6 +12826,7 @@ impl<'a> Checker<'a> {
                     }
                     (ty, TExprKind::ReadField { base: Box::new(base), deref, index })
                 }
+            }
             }
             ExprKind::Ref { mutable, inner } => {
                 // `&a[i..j]` is a subslice, not a borrow of a place: the range is
@@ -12948,10 +13001,11 @@ impl<'a> Checker<'a> {
             ExprKind::Array { elements } => self.check_array_literal(elements, expected, span)?,
             ExprKind::Repeat { value, len, len_span } => {
                 let count = match &len.kind {
-                    ExprKind::Int { value: count, suffix: None } => *count,
+                    ExprKind::Int { value: count, suffix: None } => count.get(),
                     // `[v; Self::N]`, `[v; Prim::N]`, `[v; I::N]`: a length the
                     // impls settle, read exactly as an array type's is.
-                    ExprKind::Path { segments, .. } if segments.len() == 2 => {
+                    ExprKind::Path(payload) if payload.segments.len() == 2 => {
+                        let segments = &payload.segments;
                         let (head, name) = (&segments[0], &segments[1]);
                         // A parameter's constant is refused at the definition, as
                         // rustc refuses it, whatever the instantiation would make
@@ -13074,8 +13128,11 @@ impl<'a> Checker<'a> {
                 let index = self.check_expr(index, Some(Ty::Int(IntTy::Usize)))?;
                 (elem.ty(), TExprKind::Index { base, index: Box::new(index) })
             }
-            ExprKind::For { binding, second, iter, body } => {
+            ExprKind::For(payload) => {
+                let ForExpr { binding, second, iter, body } = &**payload;
+{
                 return self.check_for(binding, second, iter, body, span)
+            }
             }
             ExprKind::IndexAssign { base, index, value } => {
                 if matches!(index.kind, ExprKind::Range { .. }) {
@@ -13088,7 +13145,9 @@ impl<'a> Checker<'a> {
                 let value = self.check_expr(value, Some(elem.ty()))?;
                 (Ty::Unit, TExprKind::IndexAssign { base, index: Box::new(index), value: Box::new(value) })
             }
-            ExprKind::StructLit { path, fields, .. } => {
+            ExprKind::StructLit(payload) => {
+                let StructLitExpr { path, fields, .. } = &**payload;
+{
                 let (def, variant) = self.struct_lit_target(path, span)?;
                 let Some(adt) = self.res.adt(def).cloned() else { return Err(()) };
                 let Some(variant_def) = adt.variants.get(variant as usize).cloned() else { return Err(()) };
@@ -13172,6 +13231,7 @@ impl<'a> Checker<'a> {
                     AdtKind::Enum => Some(variant),
                 };
                 (self.res.app(def, inst.clone()), TExprKind::Struct { def, inst, variant: variant_kind, fields: checked })
+            }
             }
             // `*place`: reading what the place points at. The place walk does the
             // type work, and the read itself is a copy out of that place — or a
@@ -13308,7 +13368,9 @@ impl<'a> Checker<'a> {
             ExprKind::Binary(op, left, right) => {
                 self.check_binary(*op, left, right, span, expected)?
             }
-            ExprKind::Assign { place, value } => {
+            ExprKind::Assign(payload) => {
+                let AssignExpr { place, value } = &**payload;
+{
                 // A binding declared with no type gets it from its first
                 // assignment: `let x;` and then `x = compute();` is how a build
                 // script writes a value it fills in on every branch. The value is
@@ -13366,7 +13428,10 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
-            ExprKind::If { cond, then, otherwise } => {
+            }
+            ExprKind::If(payload) => {
+                let IfExpr { cond, then, otherwise } = &**payload;
+{
                 let cond = self.check_expr(cond, Some(Ty::Bool))?;
                 // A value moved in one arm is moved after the `if` unless the other
                 // arm moves it too — no: it is moved if *either* arm moves it, so
@@ -13437,7 +13502,10 @@ impl<'a> Checker<'a> {
                 };
                 (ty, TExprKind::If { cond: Box::new(cond), then: then_block, otherwise: else_expr.map(Box::new) })
             }
-            ExprKind::While { cond, body } => {
+            }
+            ExprKind::While(payload) => {
+                let WhileExpr { cond, body } = &**payload;
+{
                 let cond = self.check_expr(cond, Some(Ty::Bool))?;
                 let before = self.move_flags();
                 let before_inits = self.init_flags();
@@ -13466,7 +13534,10 @@ impl<'a> Checker<'a> {
                 }
                 (Ty::Unit, TExprKind::While { cond: Box::new(cond), body })
             }
-            ExprKind::Loop { body } => {
+            }
+            ExprKind::Loop(payload) => {
+                let LoopExpr { body } = &**payload;
+{
                 let before = self.move_flags();
                 let before_inits = self.init_flags();
                 self.loops.push(LoopInfo { broken: false, break_flags: None, break_inits: None });
@@ -13499,6 +13570,7 @@ impl<'a> Checker<'a> {
                     false => Ty::Never,
                 };
                 (ty, TExprKind::Loop { body })
+            }
             }
             ExprKind::Block(body) => {
                 let block = self.check_block(body, expected, span)?;
@@ -13580,7 +13652,9 @@ impl<'a> Checker<'a> {
                 }
                 (Ty::Never, TExprKind::Continue)
             }
-            ExprKind::Fmt { target, pieces } => {
+            ExprKind::Fmt(payload) => {
+                let FmtExpr { target, pieces } = &**payload;
+{
                 let fallback = &self.res.builtins;
                 let Some(formatter) = fallback.formatter else {
                     refusal(self.diags, span, "a formatting macro, and this crate was built without its `core::fmt` floor");
@@ -13651,17 +13725,21 @@ impl<'a> Checker<'a> {
                 };
                 (out, TExprKind::Fmt { target, parts })
             }
+            }
             // A panic never returns, and it is typed the way rustc types it:
             // `panic!("x")` is `!`, so `fn f() -> u8 { panic!("x") }` is a body
             // whose tail never comes back. The formatted spelling lowers through
             // the formatter and is `!` for the same reason; `()` here made the two
             // spellings disagree about the same macro.
             ExprKind::Panic { message } => (Ty::Never, TExprKind::Panic { message: message.clone() }),
-            ExprKind::Macro { path, .. } => {
+            ExprKind::Macro(payload) => {
+                let MacroExpr { path, .. } = &**payload;
+{
                 // Expansion owns macros: one that reached the checker is this
                 // compiler's own bug, not a construct.
                 self.diags.not_built(span, &format!("the macro `{}!`", path.join("::")));
                 return Err(());
+            }
             }
             ExprKind::Unsupported(what) => {
                 refusal(self.diags, span, what);
@@ -14933,8 +15011,8 @@ impl Finalize<'_> {
 /// tree does not carry.
 fn reaches_index(expr: &ExprTree) -> bool {
     let mut cursor = expr;
-    while let ExprKind::Field { base, .. } = &cursor.kind {
-        cursor = base;
+    while let ExprKind::Field(payload) = &cursor.kind {
+        cursor = &payload.base;
     }
     matches!(cursor.kind, ExprKind::Index { .. })
 }
@@ -15019,16 +15097,22 @@ impl Names for BodyTree {
 impl Names for StmtTree {
     fn collect(&self, out: &mut Vec<String>) {
         match &self.form {
-            StmtForm::Let { init, .. } => {
+            StmtForm::Let(payload) => {
+                let LetStmt { init, .. } = &**payload;
+{
                 if let Some(init) = init {
                     init.collect(out);
                 }
             }
-            StmtForm::LetPat { init, otherwise, .. } => {
+            }
+            StmtForm::LetPat(payload) => {
+                let LetPatStmt { init, otherwise, .. } = &**payload;
+{
                 init.collect(out);
                 if let Some(otherwise) = otherwise {
                     otherwise.collect(out);
                 }
+            }
             }
             StmtForm::Expr(expr) => expr.collect(out),
             StmtForm::Use(leaves) => {
@@ -15047,10 +15131,13 @@ impl Names for StmtTree {
 impl Names for ExprTree {
     fn collect(&self, out: &mut Vec<String>) {
         match &self.kind {
-            ExprKind::Path { segments, .. } if segments.len() == 1 => out.push(segments[0].clone()),
+            ExprKind::Path(payload) if payload.segments.len() == 1 => out.push(payload.segments[0].clone()),
             // A qualified path may name another module's constant; the join keeps
             // it apart from the bare names.
-            ExprKind::Path { segments, .. } => out.push(segments.join("::")),
+            ExprKind::Path(payload) => {
+                let PathExpr { segments, .. } = &**payload;
+out.push(segments.join("::"))
+            },
             // A panic's message is static text: it names no name to collect, and a
             // qualified path names a type and an item rather than a local.
             // A byte-string literal names nothing: its bytes are the value.
@@ -15082,9 +15169,18 @@ impl Names for ExprTree {
                 left.collect(out);
                 right.collect(out);
             }
-            ExprKind::Call { args, .. } => args.iter().for_each(|arg| arg.collect(out)),
-            ExprKind::Field { base, .. } => base.collect(out),
-            ExprKind::StructLit { fields, .. } => fields.iter().for_each(|(_, value, _)| value.collect(out)),
+            ExprKind::Call(payload) => {
+                let CallExpr { args, .. } = &**payload;
+args.iter().for_each(|arg| arg.collect(out))
+            },
+            ExprKind::Field(payload) => {
+                let FieldExpr { base, .. } = &**payload;
+base.collect(out)
+            },
+            ExprKind::StructLit(payload) => {
+                let StructLitExpr { fields, .. } = &**payload;
+fields.iter().for_each(|(_, value, _)| value.collect(out))
+            },
             ExprKind::Array { elements } | ExprKind::Tuple(elements) => {
                 elements.iter().for_each(|element| element.collect(out))
             }
@@ -15100,21 +15196,35 @@ impl Names for ExprTree {
             }
             // An `unsafe` block is a scope: the names it uses are its body's.
             ExprKind::Unsafe(inner) => inner.collect(out),
-            ExprKind::Cast { value, .. } => value.collect(out),
+            ExprKind::Cast(payload) => {
+                let CastExpr { value, .. } = &**payload;
+value.collect(out)
+            },
             ExprKind::DerefAssign { place, value } => {
                 place.collect(out);
                 value.collect(out);
             }
-            ExprKind::For { iter, body, .. } => {
+            ExprKind::For(payload) => {
+                let ForExpr { iter, body, .. } = &**payload;
+{
                 iter.collect(out);
                 body.collect(out);
             }
-            ExprKind::MethodCall { receiver, args, .. } => {
+            }
+            ExprKind::MethodCall(payload) => {
+                let MethodCallExpr { receiver, name, args, .. } = &**payload;
+{
                 receiver.collect(out);
                 args.iter().for_each(|arg| arg.collect(out));
             }
-            ExprKind::Closure { body, .. } => body.collect(out),
-            ExprKind::Match { scrutinee, arms } => {
+            }
+            ExprKind::Closure(payload) => {
+                let ClosureExpr { body, .. } = &**payload;
+body.collect(out)
+            },
+            ExprKind::Match(payload) => {
+                let MatchExpr { scrutinee, arms } = &**payload;
+{
                 scrutinee.collect(out);
                 for arm in arms {
                     if let Some(guard) = &arm.guard {
@@ -15123,33 +15233,50 @@ impl Names for ExprTree {
                     arm.body.collect(out);
                 }
             }
-            ExprKind::If { cond, then, otherwise } => {
+            }
+            ExprKind::If(payload) => {
+                let IfExpr { cond, then, otherwise } = &**payload;
+{
                 cond.collect(out);
                 then.collect(out);
                 if let Some(otherwise) = otherwise {
                     otherwise.collect(out);
                 }
             }
-            ExprKind::While { cond, body } => {
+            }
+            ExprKind::While(payload) => {
+                let WhileExpr { cond, body } = &**payload;
+{
                 cond.collect(out);
                 body.collect(out);
             }
-            ExprKind::Loop { body } | ExprKind::Block(body) => body.collect(out),
+            }
+            ExprKind::Loop(payload) => payload.body.collect(out),
+            ExprKind::Block(body) => body.collect(out),
             ExprKind::Return(value) => {
                 if let Some(value) = value {
                     value.collect(out);
                 }
             }
             ExprKind::Try(value) => value.collect(out),
-            ExprKind::Assign { value, .. } => value.collect(out),
-            ExprKind::Macro { args, .. } => args.iter().for_each(|arg| arg.collect(out)),
+            ExprKind::Assign(payload) => {
+                let AssignExpr { value, .. } = &**payload;
+value.collect(out)
+            },
+            ExprKind::Macro(payload) => {
+                let MacroExpr { args, .. } = &**payload;
+args.iter().for_each(|arg| arg.collect(out))
+            },
             // `println!`/`format!` after expansion: one expression per argument.
-            ExprKind::Fmt { pieces, .. } => {
+            ExprKind::Fmt(payload) => {
+                let FmtExpr { pieces, .. } = &**payload;
+{
                 for piece in pieces {
                     if let busty_syntax::FmtPiece::Arg { expr, .. } = piece {
                         expr.collect(out);
                     }
                 }
+            }
             }
             ExprKind::Unit => {}
         }
@@ -15167,9 +15294,18 @@ fn borrowed_pointee(ty: Ty) -> Option<DefId> {
 /// is not a plain path.
 fn field_text(base: &ExprTree, field: &FieldName) -> String {
     let base_text = match &base.kind {
-        ExprKind::Path { segments, .. } => segments.join("::"),
-        ExprKind::StructLit { path, .. } => path.join("::"),
-        ExprKind::Call { callee, .. } => format!("{}()", callee.join("::")),
+        ExprKind::Path(payload) => {
+            let PathExpr { segments, .. } = &**payload;
+segments.join("::")
+        },
+        ExprKind::StructLit(payload) => {
+            let StructLitExpr { path, .. } = &**payload;
+path.join("::")
+        },
+        ExprKind::Call(payload) => {
+            let CallExpr { callee, .. } = &**payload;
+format!("{}()", callee.join("::"))
+        },
         _ => "…".to_owned(),
     };
     format!("{base_text}.{}", field.describe())

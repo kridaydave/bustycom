@@ -928,24 +928,26 @@ impl Eq for ArrayLen {}
 fn len_expr_spelling(expr: &ExprTree) -> String {
     match &expr.kind {
         ExprKind::Int { value, suffix } => match suffix {
-            Some(int) => format!("{}{}", value, int.name()),
+            Some(int) => format!("{}{}", value.get(), int.name()),
             None => value.to_string(),
         },
         ExprKind::Bool(value) => value.to_string(),
-        ExprKind::Path { segments, .. } => segments.join("::"),
+        ExprKind::Path(path) => path.segments.join("::"),
         ExprKind::Unary(op, inner) => format!("{}{}", op.symbol(), len_expr_spelling(inner)),
         ExprKind::Binary(op, left, right) => {
             format!("{} {} {}", len_expr_spelling(left), op.symbol(), len_expr_spelling(right))
         }
-        ExprKind::Cast { value, ty } => format!("{} as {}", len_expr_spelling(value), ty.spelling()),
+        ExprKind::Cast(cast) => {
+            format!("{} as {}", len_expr_spelling(&cast.value), cast.ty.spelling())
+        }
         // A call names the function the source called: the turbofish only when the
         // source wrote one, so `count()` does not print as `count::<>()`.
-        ExprKind::Call { callee, type_args, .. } => {
-            let name = callee.join("::");
-            match type_args.is_empty() {
+        ExprKind::Call(call) => {
+            let name = call.callee.join("::");
+            match call.type_args.is_empty() {
                 true => format!("{name}()"),
                 false => {
-                    let args: Vec<String> = type_args.iter().map(TySrc::spelling).collect();
+                    let args: Vec<String> = call.type_args.iter().map(TySrc::spelling).collect();
                     format!("{name}::<{}>()", args.join(", "))
                 }
             }
@@ -1165,13 +1167,13 @@ pub struct StmtTree {
 pub enum StmtForm {
     /// `let [mut] name [: ty] [= init];`. `init` is `None` for `let x;`, whose
     /// value an assignment in a later statement supplies.
-    Let { name: String, name_span: Span, mutable: bool, ty: Option<TySrc>, init: Option<ExprTree> },
+    Let(Box<LetStmt>),
     /// A `let` whose binding is a pattern rather than one name: `let [a, b] = …;`,
     /// or a refutable one with an `else` clause (`let Some(x) = … else { … };`).
     /// The checker decides which of those it is: a pattern that does not cover
     /// every value without an `else` is rustc's `E0005` rather than this layer's
     /// refusal.
-    LetPat { pattern: PatTree, init: ExprTree, otherwise: Option<ExprTree> },
+    LetPat(Box<LetPatStmt>),
     /// A `use` written inside a block, flattened to one leaf per path it brings
     /// in. Its names belong to the block, not to the module: rustc hoists them to
     /// the whole block, and they go out of scope with it.
@@ -1183,6 +1185,24 @@ pub enum StmtForm {
     Unsupported(String),
 }
 
+/// [`StmtForm::Let`]: `let [mut] name [: ty] [= init];`.
+#[derive(Clone, Debug)]
+pub struct LetStmt {
+    pub name: String,
+    pub name_span: Span,
+    pub mutable: bool,
+    pub ty: Option<TySrc>,
+    pub init: Option<ExprTree>,
+}
+
+/// [`StmtForm::LetPat`]: a `let` whose binding is a pattern rather than one name.
+#[derive(Clone, Debug)]
+pub struct LetPatStmt {
+    pub pattern: PatTree,
+    pub init: ExprTree,
+    pub otherwise: Option<ExprTree>,
+}
+
 /// One expression, with the span of the source it came from.
 #[derive(Clone, Debug)]
 pub struct ExprTree {
@@ -1190,9 +1210,51 @@ pub struct ExprTree {
     pub kind: ExprKind,
 }
 
+/// An integer literal's value, as two 64-bit words.
+///
+/// An inline `i128` aligns to 16 bytes, and an enum is as wide as its widest
+/// variant: one `i128` variant made every expression node 160 B and every
+/// statement node 496 B, of which the literal is 16 B once per literal. Two
+/// words hold the same value at 8-byte alignment, so the whole node fits in
+/// the pointer width it shares with every other variant.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct IntValue {
+    hi: u64,
+    lo: u64,
+}
+
+impl IntValue {
+    pub const fn from_i128(value: i128) -> IntValue {
+        let bits = value as u128;
+        IntValue { hi: (bits >> 64) as u64, lo: bits as u64 }
+    }
+
+    pub const fn get(self) -> i128 {
+        (((self.hi as u128) << 64) | self.lo as u128) as i128
+    }
+}
+
+impl std::fmt::Debug for IntValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+impl std::fmt::Display for IntValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.get())
+    }
+}
+
+impl From<i128> for IntValue {
+    fn from(value: i128) -> IntValue {
+        IntValue::from_i128(value)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum ExprKind {
-    Int { value: i128, suffix: Option<IntTy> },
+    Int { value: IntValue, suffix: Option<IntTy> },
     Float { value: f64, suffix: Option<FloatTy> },
     Bool(bool),
     /// `'a'`, `'\u{80}'`: a Unicode scalar value as its own type.
@@ -1213,23 +1275,23 @@ pub enum ExprKind {
     /// A path: a local (`x`), an item (`helper`, `Point::new`), or a unit struct
     /// or variant (`Point`, `Color::Red`). One segment is a bare name; two are
     /// `Type::item`, which is the only qualified form this layer has.
-    Path { segments: Vec<String>, span: Span },
+    Path(Box<PathExpr>),
     /// `<T as Trait>::N`: an associated constant named through the trait that
     /// declares it, which is how a crate reads a constant a generic bound
     /// promises (`const M: usize = <u64 as Integer>::MAX_STR_LEN;`).
-    QualifiedPath { self_ty: TySrc, trait_path: Vec<String>, name: String, span: Span },
+    QualifiedPath(Box<QualifiedPathExpr>),
     Unary(UnOp, Box<ExprTree>),
     Binary(BinOp, Box<ExprTree>, Box<ExprTree>),
     /// `f(args)`, and `f::<T>(args)` when the caller names the type arguments
     /// itself. `type_args` is what the turbofish wrote: a crate that needs one
     /// specific instantiation of a generic it cannot infer from the arguments —
     /// `size_of::<[u8; 24]>()`, `f::<u8>()` — has no other way to say so.
-    Call { callee: Vec<String>, callee_span: Span, type_args: Vec<TySrc>, args: Vec<ExprTree> },
+    Call(Box<CallExpr>),
     /// `base.field`. `base` may be a field access itself: `p.inner.x` reads the
     /// inner struct by value first, which is what this build's copy semantics say.
-    Field { base: Box<ExprTree>, field: FieldName, field_span: Span },
+    Field(Box<FieldExpr>),
     /// `Point { x: 1, y: 2 }`, `Color::Rgb { r: 1, g: 2, b: 3 }`.
-    StructLit { path: Vec<String>, path_span: Span, fields: Vec<(FieldName, ExprTree, Span)> },
+    StructLit(Box<StructLitExpr>),
     /// `&place` / `&mut place`. The operand must be a place; a borrow of a
     /// temporary is refused by name rather than given a lifetime it does not have.
     Ref { mutable: bool, inner: Box<ExprTree> },
@@ -1257,33 +1319,28 @@ pub enum ExprKind {
     /// `value as T`. The checker only admits the conversions it lowers: between
     /// numbers, from a number to a pointer, from a pointer to a number, and
     /// between pointers.
-    Cast { value: Box<ExprTree>, ty: TySrc },
+    Cast(Box<CastExpr>),
     /// `a..b`, `a..=b`, `a..`, `..b`, `..`. A range is not a value here: it is
     /// read where it means something, by a `for` loop or an index.
     Range { start: Option<Box<ExprTree>>, end: Option<Box<ExprTree>>, inclusive: bool },
     /// `for pattern in iter { body }`. The pattern is a binding `i`/`mut i`, or
     /// `_` for an element the body ignores — or, over a `HashMap`, the pair
     /// `(k, v)` both bindings of which are simple names.
-    For {
-        binding: Option<(String, Span, bool)>,
-        second: Option<(String, Span, bool)>,
-        iter: Box<ExprTree>,
-        body: BodyTree,
-    },
+    For(Box<ForExpr>),
     /// `receiver.name(args…)`, and `receiver.name::<T>(args…)` when the turbofish
     /// names the method's own parameters.
-    MethodCall { receiver: Box<ExprTree>, name: String, name_span: Span, type_args: Vec<TySrc>, args: Vec<ExprTree> },
+    MethodCall(Box<MethodCallExpr>),
     /// `|x: i64| x + 1`, `move || n`. `by_move` is the `move` keyword: the
     /// captures are then moved into the environment instead of borrowed for it.
-    Closure { params: Vec<ClosureParamTree>, body: Box<ExprTree>, by_move: bool, ret: Option<TySrc> },
+    Closure(Box<ClosureExpr>),
     /// `match scrutinee { pattern => body, … }`.
-    Match { scrutinee: Box<ExprTree>, arms: Vec<ArmTree> },
+    Match(Box<MatchExpr>),
     /// `cond { then } else { … }`. An `else if` is an `If` in the `otherwise`
     /// slot; a block is a `Block`.
-    If { cond: Box<ExprTree>, then: BodyTree, otherwise: Option<Box<ExprTree>> },
-    While { cond: Box<ExprTree>, body: BodyTree },
-    Loop { body: BodyTree },
-    Block(BodyTree),
+    If(Box<IfExpr>),
+    While(Box<WhileExpr>),
+    Loop(Box<LoopExpr>),
+    Block(Box<BodyTree>),
     Return(Option<Box<ExprTree>>),
     Break,
     Continue,
@@ -1294,40 +1351,17 @@ pub enum ExprKind {
     /// `place = value`. A place is a local with a chain of field projections;
     /// `*p = …` needs a dereference this layer does not write, and is refused at
     /// the parser.
-    Assign { place: PlaceTree, value: Box<ExprTree> },
+    Assign(Box<AssignExpr>),
     /// A macro invocation as written, with its tokens parsed as far as they can
     /// be: a leading string literal is the format, the rest are arguments.
     ///
     /// `leading_colon` is carried because `::println!` is a different path from
     /// `println!`: keeping only the segments made the two one path, and the
     /// absolute one compiled where rustc says E0433.
-    Macro {
-        path: Vec<String>,
-        leading_colon: bool,
-        format: Option<String>,
-        /// The leading expression of a writer macro: `write!(f, "…")` carries `f`
-        /// here, because the string after it is the format and the two are not
-        /// interchangeable.
-        first: Option<Box<ExprTree>>,
-        args: Vec<ExprTree>,
-        /// The invocation's own tokens, kept because a `macro_rules!` matcher
-        /// matches token trees and the parsed arguments cannot stand in for them:
-        /// `my_macro!(a b)` has no expression list at all.
-        tokens: TokenStream,
-        /// Why the arguments are not a comma-separated list of expressions, when
-        /// they are not: `println!` is the one macro here whose grammar this front
-        /// end reads, and it says so with this text.
-        arguments_error: Option<String>,
-        /// Whether these tokens were parsed out of a `macro_rules!` expansion. An
-        /// inline format argument in them is written in the transcriber, where
-        /// rustc's hygiene puts it in the macro's own syntax context, invisible to
-        /// the caller's locals; this build has no contexts, so it refuses that
-        /// shape instead of resolving a name rustc would not.
-        from_expansion: bool,
-    },
+    Macro(Box<MacroExpr>),
     /// A formatting macro after expansion: where it writes, and the literal text
     /// and checked arguments, in order.
-    Fmt { target: FmtTarget, pieces: Vec<FmtPiece> },
+    Fmt(Box<FmtExpr>),
     /// A panic after expansion: `panic!("…")`, and the failing branch of an
     /// `assert!`/`assert_eq!`/`debug_assert*`. The program writes the message to
     /// stderr, unwinds through the frames' drop glue and ends with rustc's panic
@@ -1340,6 +1374,162 @@ pub enum ExprKind {
     /// shape rather than a named refusal so the checker can report rustc's own
     /// `E0070` for it.
     NotAValue,
+}
+
+// The payloads of the shapes whose fields do not fit in one expression node's
+// remaining bytes. Each is reached through a `Box` in [`ExprKind`] for the reason
+// [`IntValue`] exists: an enum is as wide as its widest variant, so a `Vec`, a
+// `String` or a body kept inline in one shape is paid for by every node of every
+// other shape. The shapes themselves are unchanged — a box is where the payload
+// lives, not what it means — and `size_of::<ExprTree>()` is pinned by a test in
+// `census.rs`.
+
+/// [`ExprKind::Path`]: the segments of a path, and the span the whole path covers.
+#[derive(Clone, Debug)]
+pub struct PathExpr {
+    pub segments: Vec<String>,
+    pub span: Span,
+}
+
+/// [`ExprKind::QualifiedPath`]: `<T as Trait>::N`.
+#[derive(Clone, Debug)]
+pub struct QualifiedPathExpr {
+    pub self_ty: TySrc,
+    pub trait_path: Vec<String>,
+    pub name: String,
+    pub span: Span,
+}
+
+/// [`ExprKind::Call`]: `f(args)`, and `f::<T>(args)` when the caller names the
+/// type arguments itself.
+#[derive(Clone, Debug)]
+pub struct CallExpr {
+    pub callee: Vec<String>,
+    pub callee_span: Span,
+    pub type_args: Vec<TySrc>,
+    pub args: Vec<ExprTree>,
+}
+
+/// [`ExprKind::Field`]: `base.field`.
+#[derive(Clone, Debug)]
+pub struct FieldExpr {
+    pub base: Box<ExprTree>,
+    pub field: FieldName,
+    pub field_span: Span,
+}
+
+/// [`ExprKind::StructLit`]: `Point { x: 1, y: 2 }`.
+#[derive(Clone, Debug)]
+pub struct StructLitExpr {
+    pub path: Vec<String>,
+    pub path_span: Span,
+    pub fields: Vec<(FieldName, ExprTree, Span)>,
+}
+
+/// [`ExprKind::Cast`]: `value as T`.
+#[derive(Clone, Debug)]
+pub struct CastExpr {
+    pub value: Box<ExprTree>,
+    pub ty: TySrc,
+}
+
+/// [`ExprKind::For`]: `for pattern in iter { body }`.
+#[derive(Clone, Debug)]
+pub struct ForExpr {
+    pub binding: Option<(String, Span, bool)>,
+    pub second: Option<(String, Span, bool)>,
+    pub iter: Box<ExprTree>,
+    pub body: BodyTree,
+}
+
+/// [`ExprKind::MethodCall`]: `receiver.name(args…)`.
+#[derive(Clone, Debug)]
+pub struct MethodCallExpr {
+    pub receiver: Box<ExprTree>,
+    pub name: String,
+    pub name_span: Span,
+    pub type_args: Vec<TySrc>,
+    pub args: Vec<ExprTree>,
+}
+
+/// [`ExprKind::Closure`]: `|x: i64| x + 1`, `move || n`.
+#[derive(Clone, Debug)]
+pub struct ClosureExpr {
+    pub params: Vec<ClosureParamTree>,
+    pub body: Box<ExprTree>,
+    pub by_move: bool,
+    pub ret: Option<TySrc>,
+}
+
+/// [`ExprKind::Match`]: `match scrutinee { pattern => body, … }`.
+#[derive(Clone, Debug)]
+pub struct MatchExpr {
+    pub scrutinee: Box<ExprTree>,
+    pub arms: Vec<ArmTree>,
+}
+
+/// [`ExprKind::If`]: `cond { then } else { … }`.
+#[derive(Clone, Debug)]
+pub struct IfExpr {
+    pub cond: Box<ExprTree>,
+    pub then: BodyTree,
+    pub otherwise: Option<Box<ExprTree>>,
+}
+
+/// [`ExprKind::While`]: `while cond { body }`.
+#[derive(Clone, Debug)]
+pub struct WhileExpr {
+    pub cond: Box<ExprTree>,
+    pub body: BodyTree,
+}
+
+/// [`ExprKind::Loop`]: `loop { body }`.
+#[derive(Clone, Debug)]
+pub struct LoopExpr {
+    pub body: BodyTree,
+}
+
+/// [`ExprKind::Assign`]: `place = value`.
+#[derive(Clone, Debug)]
+pub struct AssignExpr {
+    pub place: PlaceTree,
+    pub value: Box<ExprTree>,
+}
+
+/// [`ExprKind::Macro`]: a macro invocation as written, with its tokens parsed as
+/// far as they can be.
+#[derive(Clone, Debug)]
+pub struct MacroExpr {
+    pub path: Vec<String>,
+    pub leading_colon: bool,
+    pub format: Option<String>,
+    /// The leading expression of a writer macro: `write!(f, "…")` carries `f`
+    /// here, because the string after it is the format and the two are not
+    /// interchangeable.
+    pub first: Option<Box<ExprTree>>,
+    pub args: Vec<ExprTree>,
+    /// The invocation's own tokens, kept because a `macro_rules!` matcher matches
+    /// token trees and the parsed arguments cannot stand in for them:
+    /// `my_macro!(a b)` has no expression list at all.
+    pub tokens: TokenStream,
+    /// Why the arguments are not a comma-separated list of expressions, when they
+    /// are not: `println!` is the one macro here whose grammar this front end
+    /// reads, and it says so with this text.
+    pub arguments_error: Option<String>,
+    /// Whether these tokens were parsed out of a `macro_rules!` expansion. An
+    /// inline format argument in them is written in the transcriber, where rustc's
+    /// hygiene puts it in the macro's own syntax context, invisible to the
+    /// caller's locals; this build has no contexts, so it refuses that shape
+    /// instead of resolving a name rustc would not.
+    pub from_expansion: bool,
+}
+
+/// [`ExprKind::Fmt`]: a formatting macro after expansion, where it writes and the
+/// literal text and checked arguments in order.
+#[derive(Clone, Debug)]
+pub struct FmtExpr {
+    pub target: FmtTarget,
+    pub pieces: Vec<FmtPiece>,
 }
 
 /// Where a formatting macro writes, and what value the macro produces.
@@ -2919,7 +3109,7 @@ fn len_expr(expr: &syn::Expr) -> Option<ExprTree> {
     let kind = match expr {
         syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(int), .. }) => {
             let (value, suffix) = int_suffix_and_value(int)?;
-            ExprKind::Int { value, suffix }
+            ExprKind::Int { value: value.into(), suffix }
         }
         syn::Expr::Paren(paren) => return len_expr(&paren.expr),
         syn::Expr::Group(group) => return len_expr(&group.expr),
@@ -2928,7 +3118,7 @@ fn len_expr(expr: &syn::Expr) -> Option<ExprTree> {
             if path.path.segments.iter().any(|segment| !matches!(segment.arguments, syn::PathArguments::None)) {
                 return None;
             }
-            ExprKind::Path { segments, span }
+            ExprKind::Path(Box::new(PathExpr { segments, span }))
         }
         syn::Expr::Unary(unary) => {
             let op = match unary.op {
@@ -2942,7 +3132,10 @@ fn len_expr(expr: &syn::Expr) -> Option<ExprTree> {
             let op = binop(binary.op.clone())?;
             ExprKind::Binary(op, Box::new(len_expr(&binary.left)?), Box::new(len_expr(&binary.right)?))
         }
-        syn::Expr::Cast(cast) => ExprKind::Cast { value: Box::new(len_expr(&cast.expr)?), ty: ty_src(&cast.ty) },
+        syn::Expr::Cast(cast) => ExprKind::Cast(Box::new(CastExpr {
+            value: Box::new(len_expr(&cast.expr)?),
+            ty: ty_src(&cast.ty),
+        })),
         syn::Expr::Call(call) => {
             let syn::Expr::Path(callee) = call.func.as_ref() else { return None };
             if callee.qself.is_some() || callee.path.leading_colon.is_some() {
@@ -2976,7 +3169,15 @@ fn len_expr(expr: &syn::Expr) -> Option<ExprTree> {
                 if !call.args.is_empty() || type_args.len() != 1 {
                     return None;
                 }
-                return Some(ExprTree { span, kind: ExprKind::Call { callee: segments, callee_span: span, type_args, args: Vec::new() } });
+                return Some(ExprTree {
+                    span,
+                    kind: ExprKind::Call(Box::new(CallExpr {
+                        callee: segments,
+                        callee_span: span,
+                        type_args,
+                        args: Vec::new(),
+                    })),
+                });
             }
             // A call to a `const fn` of this crate: the length is folded from the
             // callee's body at registration, and a call that body cannot answer is
@@ -2988,7 +3189,12 @@ fn len_expr(expr: &syn::Expr) -> Option<ExprTree> {
             for arg in &call.args {
                 args.push(len_expr(arg)?);
             }
-            ExprKind::Call { callee: segments, callee_span: span, type_args: Vec::new(), args }
+            ExprKind::Call(Box::new(CallExpr {
+                callee: segments,
+                callee_span: span,
+                type_args: Vec::new(),
+                args,
+            }))
         }
         _ => return None,
     };
@@ -3372,7 +3578,10 @@ fn stmt_tree_inner<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> Stm
             match (&local.init, single, annotated) {
                 // `let x;` — the binding a later assignment in the block fills in.
                 (None, Some((name, name_span, mutable)), ty) => {
-                    StmtTree { span, form: StmtForm::Let { name, name_span, mutable, ty, init: None } }
+                    StmtTree {
+                        span,
+                        form: StmtForm::Let(Box::new(LetStmt { name, name_span, mutable, ty, init: None })),
+                    }
                 }
                 // A pattern with no initializer has no place to store into, so it
                 // keeps the named refusal a binding pattern always had.
@@ -3382,7 +3591,13 @@ fn stmt_tree_inner<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> Stm
                 },
                 (Some(init), Some((name, name_span, mutable)), ty) if init.diverge.is_none() => StmtTree {
                     span,
-                    form: StmtForm::Let { name, name_span, mutable, ty, init: Some(expr_tree(&init.expr, lines, file)) },
+                    form: StmtForm::Let(Box::new(LetStmt {
+                        name,
+                        name_span,
+                        mutable,
+                        ty,
+                        init: Some(expr_tree(&init.expr, lines, file)),
+                    })),
                 },
                 // A pattern binding, or any binding with an `else` clause: the
                 // shape and the refutability are the checker's question, so both
@@ -3393,11 +3608,11 @@ fn stmt_tree_inner<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> Stm
                 },
                 (Some(init), _, None) => StmtTree {
                     span,
-                    form: StmtForm::LetPat {
+                    form: StmtForm::LetPat(Box::new(LetPatStmt {
                         pattern: pat_tree(pat, lines, file),
                         init: expr_tree(&init.expr, lines, file),
                         otherwise: init.diverge.as_ref().map(|(_, block)| expr_tree(block, lines, file)),
-                    },
+                    })),
                 },
             }
         }
@@ -3453,7 +3668,7 @@ fn macro_expr<S: SpanSource>(mac: &syn::Macro, lines: &S, file: FileId) -> ExprK
         // expressions at all. Expansion refuses with this message when the
         // builtin `println!` is what the path names.
         Err(err) => {
-            return ExprKind::Macro {
+            return ExprKind::Macro(Box::new(MacroExpr {
                 path,
                 leading_colon,
                 format: None,
@@ -3462,7 +3677,7 @@ fn macro_expr<S: SpanSource>(mac: &syn::Macro, lines: &S, file: FileId) -> ExprK
                 arguments_error: Some(err.to_string()),
                 tokens: mac.tokens.clone(),
                 from_expansion: EXPANSION_DEPTH.with(|open| open.get()) > 0,
-            };
+            }));
         }
     };
     let exprs: Vec<syn::Expr> = parsed.into_iter().collect();
@@ -3484,7 +3699,7 @@ fn macro_expr<S: SpanSource>(mac: &syn::Macro, lines: &S, file: FileId) -> ExprK
     // A format string the transcriber wrote is in the macro's syntax context; one
     // a call site handed in through a fragment keeps the call site's.
     let from_expansion = format.as_deref().is_some_and(written_in_transcriber);
-    ExprKind::Macro {
+    ExprKind::Macro(Box::new(MacroExpr {
         path,
         leading_colon,
         format,
@@ -3493,7 +3708,7 @@ fn macro_expr<S: SpanSource>(mac: &syn::Macro, lines: &S, file: FileId) -> ExprK
         arguments_error: None,
         tokens: mac.tokens.clone(),
         from_expansion,
-    }
+    }))
 }
 
 /// How deep an expression may nest before this build refuses it.
@@ -3611,7 +3826,7 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
         syn::Expr::Group(group) => return expr_tree(&group.expr, lines, file),
         syn::Expr::Lit(lit) => match &lit.lit {
             syn::Lit::Int(int) => match int_suffix_and_value(int) {
-                Some((value, suffix)) => ExprKind::Int { value, suffix },
+                Some((value, suffix)) => ExprKind::Int { value: value.into(), suffix },
                 None => ExprKind::Unsupported(format!("the integer literal `{}`", int.to_token_stream())),
             },
             syn::Lit::Float(float) => match float_suffix_and_value(float) {
@@ -3626,7 +3841,7 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             syn::Lit::ByteStr(text) => ExprKind::ByteStr(text.value()),
             // `b'x'` is a `u8` the program wrote as a byte, so it is an integer
             // literal of that suffix rather than a `char`.
-            syn::Lit::Byte(byte) => ExprKind::Int { value: byte.value() as i128, suffix: Some(IntTy::U8) },
+            syn::Lit::Byte(byte) => ExprKind::Int { value: (byte.value() as i128).into(), suffix: Some(IntTy::U8) },
             other => ExprKind::Unsupported(format!("the literal `{}`", other.to_token_stream())),
         },
         syn::Expr::Path(path) if path.qself.is_none() => {
@@ -3641,14 +3856,14 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             let segments = path_segments(&path.path);
             match segments.is_empty() {
                 true => ExprKind::Unsupported(format!("the path `{}`", quote::quote!(#path))),
-                false => ExprKind::Path { segments, span },
+                false => ExprKind::Path(Box::new(PathExpr { segments, span })),
             }
         }
         syn::Expr::Path(path) => match array_len_path(path) {
             // `<T as Trait>::N`: an associated constant read through a trait, the
             // same shape an array length may write.
             Some(ArrayLen::Assoc { self_ty, trait_path: Some(trait_path), name }) => {
-                ExprKind::QualifiedPath { self_ty: *self_ty, trait_path, name, span }
+                ExprKind::QualifiedPath(Box::new(QualifiedPathExpr { self_ty: *self_ty, trait_path, name, span }))
             }
             _ => ExprKind::Unsupported(format!("the path `{}`", quote::quote!(#path))),
         },
@@ -3657,11 +3872,11 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                 syn::Member::Named(ident) => FieldName::Named(ident.to_string()),
                 syn::Member::Unnamed(index) => FieldName::Index(index.index),
             };
-            ExprKind::Field {
+            ExprKind::Field(Box::new(FieldExpr {
                 base: Box::new(expr_tree(&field.base, lines, file)),
                 field: field_name,
                 field_span: lines.span_of(field.member.span(), file),
-            }
+            }))
         }
         syn::Expr::Struct(literal) => {
             for segment in literal.path.segments.iter() {
@@ -3690,7 +3905,7 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                     lines.span_of(field.span(), file),
                 ));
             }
-            ExprKind::StructLit { path: segments, path_span: span, fields }
+            ExprKind::StructLit(Box::new(StructLitExpr { path: segments, path_span: span, fields }))
         }
         syn::Expr::Try(try_expr) => ExprKind::Try(Box::new(expr_tree(&try_expr.expr, lines, file))),
         // `()` is the unit value, which this build has and a tuple of one or more
@@ -3722,13 +3937,13 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                     }
                 }
             }
-            ExprKind::MethodCall {
+            ExprKind::MethodCall(Box::new(MethodCallExpr {
                 receiver: Box::new(expr_tree(&call.receiver, lines, file)),
                 name: call.method.to_string(),
                 name_span: lines.span_of(call.method.span(), file),
                 type_args,
                 args: call.args.iter().map(|arg| expr_tree(arg, lines, file)).collect(),
-            }
+            }))
         }
         syn::Expr::Closure(closure) => {
             // A closure qualifier this build does not carry changes what the
@@ -3773,12 +3988,12 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                 syn::ReturnType::Default => None,
                 syn::ReturnType::Type(_, ty) => Some(ty_src(ty)),
             };
-            ExprKind::Closure {
+            ExprKind::Closure(Box::new(ClosureExpr {
                 params,
                 body: Box::new(expr_tree(&closure.body, lines, file)),
                 by_move: closure.capture.is_some(),
                 ret,
-            }
+            }))
         }
         syn::Expr::Match(found) => {
             let scrutinee = expr_tree(&found.expr, lines, file);
@@ -3800,7 +4015,7 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                     span: lines.span_of(arm.span(), file),
                 });
             }
-            ExprKind::Match { scrutinee: Box::new(scrutinee), arms }
+            ExprKind::Match(Box::new(MatchExpr { scrutinee: Box::new(scrutinee), arms }))
         }
         syn::Expr::Unary(unary) => {
             let unop = match unary.op {
@@ -3825,10 +4040,10 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             lines,
             file,
         ))),
-        syn::Expr::Cast(cast) => ExprKind::Cast {
+        syn::Expr::Cast(cast) => ExprKind::Cast(Box::new(CastExpr {
             value: Box::new(expr_tree(&cast.expr, lines, file)),
             ty: ty_src(&cast.ty),
-        },
+        })),
         syn::Expr::Binary(binary) => {
             let Some(op) = binop(binary.op) else {
                 return ExprTree {
@@ -3944,12 +4159,12 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                     };
                 }
             };
-            ExprKind::Call {
+            ExprKind::Call(Box::new(CallExpr {
                 callee,
                 callee_span: lines.span_of(call.func.span(), file),
                 type_args,
                 args: call.args.iter().map(|arg| expr_tree(arg, lines, file)).collect(),
-            }
+            }))
         }
         syn::Expr::If(or_if) => {
             let then = block_tree(&or_if.then_branch, lines, file);
@@ -3959,11 +4174,11 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             };
             match condition_has_let(&or_if.cond) {
                 true => condition_tree(&or_if.cond, then, otherwise, span, lines, file),
-                false => ExprKind::If {
+                false => ExprKind::If(Box::new(IfExpr {
                     cond: Box::new(expr_tree(&or_if.cond, lines, file)),
                     then,
                     otherwise,
-                },
+                })),
             }
         }
         syn::Expr::While(whilst) => {
@@ -3984,17 +4199,17 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                 let body = block_tree(&whilst.body, lines, file);
                 let leave = Some(Box::new(ExprTree { span, kind: ExprKind::Break }));
                 let test = condition_tree(&whilst.cond, body, leave, span, lines, file);
-                ExprKind::Loop {
+                ExprKind::Loop(Box::new(LoopExpr {
                     body: BodyTree {
                         stmts: vec![StmtTree { span, form: StmtForm::Expr(ExprTree { span, kind: test }) }],
                         tail: None,
                     },
-                }
+                }))
             } else {
-                ExprKind::While {
+                ExprKind::While(Box::new(WhileExpr {
                     cond: Box::new(expr_tree(&whilst.cond, lines, file)),
                     body: block_tree(&whilst.body, lines, file),
-                }
+                }))
             }
         }
         syn::Expr::Loop(looping) => {
@@ -4005,9 +4220,9 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                     kind: ExprKind::Unsupported(format!("a labelled loop (`{written}: loop …`)")),
                 };
             }
-            ExprKind::Loop { body: block_tree(&looping.body, lines, file) }
+            ExprKind::Loop(Box::new(LoopExpr { body: block_tree(&looping.body, lines, file) }))
         }
-        syn::Expr::Block(block) => ExprKind::Block(block_tree(&block.block, lines, file)),
+        syn::Expr::Block(block) => ExprKind::Block(Box::new(block_tree(&block.block, lines, file))),
         syn::Expr::Return(ret) => ExprKind::Return(ret.expr.as_ref().map(|e| Box::new(expr_tree(e, lines, file)))),
         syn::Expr::Break(broken) => match (&broken.label, &broken.expr) {
             (Some(label), _) => {
@@ -4040,7 +4255,7 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                 value: Box::new(expr_tree(value, lines, file)),
             },
             _ => match place_tree(&assign.left, lines, file) {
-                Some(place) => ExprKind::Assign { place, value: Box::new(expr_tree(&assign.right, lines, file)) },
+                Some(place) => ExprKind::Assign(Box::new(AssignExpr { place, value: Box::new(expr_tree(&assign.right, lines, file)) })),
                 // A field of a temporary is a place rustc writes and discards; this
                 // build has no place for a temporary, so the shape is refused by name
                 // rather than mistaken for an invalid left-hand side.
@@ -4131,12 +4346,12 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                     };
                 }
             };
-            ExprKind::For {
+            ExprKind::For(Box::new(ForExpr {
                 binding,
                 second,
                 iter: Box::new(expr_tree(&for_loop.expr, lines, file)),
                 body: block_tree(&for_loop.body, lines, file),
-            }
+            }))
         }
         // `()` is a value, and a tuple with elements is one too.
         syn::Expr::Tuple(tuple) if tuple.elems.is_empty() => ExprKind::Unit,
@@ -4188,9 +4403,9 @@ fn condition_tree<S: SpanSource>(
     match cond {
         syn::Expr::Paren(paren) => condition_tree(&paren.expr, then, otherwise, span, lines, file),
         syn::Expr::Let(let_expr) => {
-            let taken = ExprTree { span, kind: ExprKind::Block(then) };
+            let taken = ExprTree { span, kind: ExprKind::Block(Box::new(then)) };
             let untaken = otherwise.unwrap_or_else(|| Box::new(ExprTree { span, kind: ExprKind::Unit }));
-            ExprKind::Match {
+            ExprKind::Match(Box::new(MatchExpr {
                 scrutinee: Box::new(expr_tree(&let_expr.expr, lines, file)),
                 arms: vec![
                     ArmTree {
@@ -4201,7 +4416,7 @@ fn condition_tree<S: SpanSource>(
                     },
                     ArmTree { pattern: PatTree::Wild, guard: None, body: *untaken, span },
                 ],
-            }
+            }))
         }
         syn::Expr::Binary(binary) if matches!(binary.op, syn::BinOp::And(_)) => {
             let taken = condition_tree(&binary.right, then, otherwise.clone(), span, lines, file);
@@ -4214,11 +4429,11 @@ fn condition_tree<S: SpanSource>(
         // A `let` anywhere else in a condition (`!let …`, `let … || …`, the left
         // side of `==`) is not a chain rustc reads either, and the plain lowering
         // refuses it by name when it meets the `let` expression itself.
-        other => ExprKind::If {
+        other => ExprKind::If(Box::new(IfExpr {
             cond: Box::new(expr_tree(other, lines, file)),
             then,
             otherwise,
-        },
+        })),
     }
 }
 
@@ -4333,7 +4548,9 @@ fn pat_tree<S: SpanSource>(pat: &syn::Pat, lines: &S, file: FileId) -> PatTree {
             let span = lines.span_of(literal.lit.span(), file);
             match &literal.lit {
                 syn::Lit::Int(int) => match int_suffix_and_value(int) {
-                    Some((value, suffix)) => PatTree::Literal(ExprTree { span, kind: ExprKind::Int { value, suffix } }),
+                    Some((value, suffix)) => {
+                        PatTree::Literal(ExprTree { span, kind: ExprKind::Int { value: value.into(), suffix } })
+                    }
                     None => PatTree::Unsupported {
                         what: format!("the integer literal `{}`", int.to_token_stream()),
                         span,
@@ -4861,7 +5078,8 @@ impl BuiltinExpansion {
     fn expr(&mut self, expr: &ExprTree, diags: &mut Diags, failed: &mut bool, depth: usize) -> ExprTree {
         let keep = |kind: ExprKind| ExprTree { span: expr.span, kind };
         match &expr.kind {
-            ExprKind::Macro { path, leading_colon, format, first, args, tokens, arguments_error, from_expansion } => {
+            ExprKind::Macro(payload) => {
+                let MacroExpr { path, leading_colon, format, first, args, tokens, arguments_error, from_expansion } = &**payload;
                 if !*leading_colon && path.len() == 1 {
                     if let Some(definition) = self.definition(&path[0], expr.span).cloned() {
                         return match self.expand_expression(&path[0], &definition, tokens.clone(), expr.span, diags, depth) {
@@ -4922,64 +5140,93 @@ impl BuiltinExpansion {
                 Box::new(self.expr(left, diags, failed, depth)),
                 Box::new(self.expr(right, diags, failed, depth)),
             )),
-            ExprKind::Call { callee, callee_span, type_args, args } => keep(ExprKind::Call {
+            ExprKind::Call(payload) => {
+                let CallExpr { callee, callee_span, type_args, args } = &**payload;
+                keep(ExprKind::Call(Box::new(CallExpr {
                 callee: callee.clone(),
                 callee_span: *callee_span,
                 type_args: type_args.clone(),
                 args: args.iter().map(|arg| self.expr(arg, diags, failed, depth)).collect(),
-            }),
+            })))
+            }
             // A closure's body is expanded like the block it is, and its
             // parameters stay as written: expansion does not name them.
-            ExprKind::Closure { params, body, by_move, ret } => keep(ExprKind::Closure {
+            ExprKind::Closure(payload) => {
+                let ClosureExpr { params, body, by_move, ret } = &**payload;
+                keep(ExprKind::Closure(Box::new(ClosureExpr {
                 params: params.clone(),
                 body: Box::new(self.expr(body, diags, failed, depth)),
                 by_move: *by_move,
                 ret: ret.clone(),
-            }),
-            ExprKind::If { cond, then, otherwise } => keep(ExprKind::If {
+            })))
+            }
+            ExprKind::If(payload) => {
+                let IfExpr { cond, then, otherwise } = &**payload;
+                keep(ExprKind::If(Box::new(IfExpr {
                 cond: Box::new(self.expr(cond, diags, failed, depth)),
                 then: self.block(then, diags, failed, depth),
                 otherwise: otherwise.as_ref().map(|branch| Box::new(self.expr(branch, diags, failed, depth))),
-            }),
-            ExprKind::While { cond, body } => keep(ExprKind::While {
+            })))
+            }
+            ExprKind::While(payload) => {
+                let WhileExpr { cond, body } = &**payload;
+                keep(ExprKind::While(Box::new(WhileExpr {
                 cond: Box::new(self.expr(cond, diags, failed, depth)),
                 body: self.block(body, diags, failed, depth),
-            }),
-            ExprKind::Loop { body } => keep(ExprKind::Loop { body: self.block(body, diags, failed, depth) }),
-            ExprKind::Block(body) => keep(ExprKind::Block(self.block(body, diags, failed, depth))),
+            })))
+            }
+            ExprKind::Loop(payload) => {
+                let LoopExpr { body } = &**payload;
+                keep(ExprKind::Loop(Box::new(LoopExpr { body: self.block(body, diags, failed, depth) })))
+            }
+            ExprKind::Block(body) => keep(ExprKind::Block(Box::new(self.block(body, diags, failed, depth)))),
             ExprKind::Return(value) => {
                 keep(ExprKind::Return(value.as_ref().map(|v| Box::new(self.expr(v, diags, failed, depth)))))
             }
-            ExprKind::Assign { place, value } => keep(ExprKind::Assign {
+            ExprKind::Assign(payload) => {
+                let AssignExpr { place, value } = &**payload;
+                keep(ExprKind::Assign(Box::new(AssignExpr {
                 place: place.clone(),
                 value: Box::new(self.expr(value, diags, failed, depth)),
-            }),
-            ExprKind::Field { base, field, field_span } => keep(ExprKind::Field {
+            })))
+            }
+            ExprKind::Field(payload) => {
+                let FieldExpr { base, field, field_span } = &**payload;
+                keep(ExprKind::Field(Box::new(FieldExpr {
                 base: Box::new(self.expr(base, diags, failed, depth)),
                 field: field.clone(),
                 field_span: *field_span,
-            }),
-            ExprKind::StructLit { path, path_span, fields } => keep(ExprKind::StructLit {
+            })))
+            }
+            ExprKind::StructLit(payload) => {
+                let StructLitExpr { path, path_span, fields } = &**payload;
+                keep(ExprKind::StructLit(Box::new(StructLitExpr {
                 path: path.clone(),
                 path_span: *path_span,
                 fields: fields
                     .iter()
                     .map(|(name, expr, span)| (name.clone(), self.expr(expr, diags, failed, depth), *span))
                     .collect(),
-            }),
+            })))
+            }
             ExprKind::Str(_) | ExprKind::ByteStr(_) | ExprKind::Unit => keep(expr.kind.clone()),
             ExprKind::Try(inner) => keep(ExprKind::Try(Box::new(self.expr(inner, diags, failed, depth)))),
             ExprKind::Ref { mutable, inner } => {
                 keep(ExprKind::Ref { mutable: *mutable, inner: Box::new(self.expr(inner, diags, failed, depth)) })
             }
-            ExprKind::MethodCall { receiver, name, name_span, type_args, args } => keep(ExprKind::MethodCall {
+            ExprKind::MethodCall(payload) => {
+                let MethodCallExpr { receiver, name, name_span, type_args, args } = &**payload;
+                keep(ExprKind::MethodCall(Box::new(MethodCallExpr {
                 receiver: Box::new(self.expr(receiver, diags, failed, depth)),
                 name: name.clone(),
                 type_args: type_args.clone(),
                 name_span: *name_span,
                 args: args.iter().map(|arg| self.expr(arg, diags, failed, depth)).collect(),
-            }),
-            ExprKind::Match { scrutinee, arms } => keep(ExprKind::Match {
+            })))
+            }
+            ExprKind::Match(payload) => {
+                let MatchExpr { scrutinee, arms } = &**payload;
+                keep(ExprKind::Match(Box::new(MatchExpr {
                 scrutinee: Box::new(self.expr(scrutinee, diags, failed, depth)),
                 arms: arms
                     .iter()
@@ -4990,7 +5237,8 @@ impl BuiltinExpansion {
                         span: arm.span,
                     })
                     .collect(),
-            }),
+            })))
+            }
             // An expansion's arguments were expanded before it was built, so a
             // panic's message is already the text the program prints.
             ExprKind::Panic { .. } => keep(expr.kind.clone()),
@@ -5019,36 +5267,42 @@ impl BuiltinExpansion {
                 value: Box::new(self.expr(value, diags, failed, depth)),
             }),
             ExprKind::Unsafe(inner) => keep(ExprKind::Unsafe(Box::new(self.expr(inner, diags, failed, depth)))),
-            ExprKind::Cast { value, ty } => keep(ExprKind::Cast {
+            ExprKind::Cast(payload) => {
+                let CastExpr { value, ty } = &**payload;
+                keep(ExprKind::Cast(Box::new(CastExpr {
                 value: Box::new(self.expr(value, diags, failed, depth)),
                 ty: ty.clone(),
-            }),
+            })))
+            }
             ExprKind::Range { start, end, inclusive } => keep(ExprKind::Range {
                 start: start.as_ref().map(|bound| Box::new(self.expr(bound, diags, failed, depth))),
                 end: end.as_ref().map(|bound| Box::new(self.expr(bound, diags, failed, depth))),
                 inclusive: *inclusive,
             }),
-            ExprKind::For { binding, second, iter, body } => keep(ExprKind::For {
+            ExprKind::For(payload) => {
+                let ForExpr { binding, second, iter, body } = &**payload;
+                keep(ExprKind::For(Box::new(ForExpr {
                 binding: binding.clone(),
                 second: second.clone(),
                 iter: Box::new(self.expr(iter, diags, failed, depth)),
                 body: self.block(body, diags, failed, depth),
-            }),
+            })))
+            }
             ExprKind::Int { .. }
             | ExprKind::Float { .. }
             | ExprKind::Bool(_)
             | ExprKind::Char(_)
             | ExprKind::Str(_)
             | ExprKind::Unit
-            | ExprKind::Path { .. }
-            | ExprKind::QualifiedPath { .. }
+            | ExprKind::Path(_)
+            | ExprKind::QualifiedPath(_)
             | ExprKind::Break
             | ExprKind::Continue
             | ExprKind::Unsupported(_)
             | ExprKind::NotAValue => keep(expr.kind.clone()),
             // An expansion's arguments were expanded before it was built, so the
             // pieces a `Fmt` holds are already final.
-            ExprKind::Fmt { .. } => keep(expr.kind.clone()),
+            ExprKind::Fmt(_) => keep(expr.kind.clone()),
         }
     }
 
@@ -5097,9 +5351,10 @@ impl BuiltinExpansion {
     /// legal arm), so the tokens are parsed as a block and its statements spliced
     /// into the body rather than parsed as one expression.
     fn statement(&mut self, call: &ExprTree, diags: &mut Diags, failed: &mut bool, depth: usize) -> Vec<StmtTree> {
-        let ExprKind::Macro { path, leading_colon, tokens, .. } = &call.kind else {
+        let ExprKind::Macro(payload) = &call.kind else {
             return vec![StmtTree { span: call.span, form: StmtForm::Expr(self.expr(call, diags, failed, depth)) }];
         };
+        let MacroExpr { path, leading_colon, tokens, .. } = &**payload;
         if !*leading_colon && path.len() == 1 {
             if let Some(definition) = self.definition(&path[0], call.span).cloned() {
                 match self.expand_statements(&path[0], &definition, tokens.clone(), call.span, diags, depth) {
@@ -5162,27 +5417,30 @@ impl BuiltinExpansion {
         let mut stmts = Vec::with_capacity(body.stmts.len());
         for stmt in &body.stmts {
             match &stmt.form {
-                StmtForm::Let { name, name_span, mutable, ty, init } => stmts.push(StmtTree {
+                StmtForm::Let(payload) => stmts.push(StmtTree {
                     span: stmt.span,
-                    form: StmtForm::Let {
-                        name: name.clone(),
-                        name_span: *name_span,
-                        mutable: *mutable,
-                        ty: ty.clone(),
-                        init: init.as_ref().map(|init| self.expr(init, diags, failed, depth)),
-                    },
+                    form: StmtForm::Let(Box::new(LetStmt {
+                        name: payload.name.clone(),
+                        name_span: payload.name_span,
+                        mutable: payload.mutable,
+                        ty: payload.ty.clone(),
+                        init: payload.init.as_ref().map(|init| self.expr(init, diags, failed, depth)),
+                    })),
                 }),
-                StmtForm::LetPat { pattern, init, otherwise } => stmts.push(StmtTree {
+                StmtForm::LetPat(payload) => stmts.push(StmtTree {
                     span: stmt.span,
-                    form: StmtForm::LetPat {
-                        pattern: self.pattern(pattern, diags, failed, depth),
-                        init: self.expr(init, diags, failed, depth),
-                        otherwise: otherwise.as_ref().map(|block| self.expr(block, diags, failed, depth)),
-                    },
+                    form: StmtForm::LetPat(Box::new(LetPatStmt {
+                        pattern: self.pattern(&payload.pattern, diags, failed, depth),
+                        init: self.expr(&payload.init, diags, failed, depth),
+                        otherwise: payload
+                            .otherwise
+                            .as_ref()
+                            .map(|block| self.expr(block, diags, failed, depth)),
+                    })),
                 }),
                 // A macro call that *is* a statement: its expansion may be one
                 // statement or several, so it is spliced rather than kept whole.
-                StmtForm::Expr(call @ ExprTree { kind: ExprKind::Macro { .. }, .. }) => {
+                StmtForm::Expr(call @ ExprTree { kind: ExprKind::Macro(_), .. }) => {
                     stmts.extend(self.statement(call, diags, failed, depth))
                 }
                 StmtForm::Expr(expr) => {
@@ -5521,11 +5779,11 @@ fn expand_macro(
     if newline {
         pieces.push(FmtPiece::Lit("\n".to_owned()));
     }
-    let built = ExprKind::Fmt { target, pieces };
+    let built = ExprKind::Fmt(Box::new(FmtExpr { target, pieces }));
     if name == "format_args" {
         // The buffer `format!` produces, wrapped in the type `Display` and
         // `write!` read: `core::fmt::Arguments::new(format!(…))`.
-        return Some(ExprKind::Call {
+        return Some(ExprKind::Call(Box::new(CallExpr {
             callee: vec![
                 "core".to_owned(),
                 "fmt".to_owned(),
@@ -5535,7 +5793,7 @@ fn expand_macro(
             callee_span: span,
             type_args: Vec::new(),
             args: vec![ExprTree { span, kind: built }],
-        });
+        })));
     }
     Some(built)
 }
@@ -5731,7 +5989,7 @@ fn format_pieces(
                         }
                         ExprTree {
                             span,
-                            kind: ExprKind::Path { segments: vec![name.to_owned()], span },
+                            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], span })),
                         }
                     }
                     None => {
@@ -5995,14 +6253,14 @@ fn builtin_prelude_macro(name: &str, tokens: &proc_macro2::TokenStream, span: Sp
                 }
             };
             let panic = ExprTree { span, kind: ExprKind::Panic { message } };
-            Some(ExprKind::If {
+            Some(ExprKind::If(Box::new(IfExpr {
                 cond: Box::new(failing),
                 then: BodyTree {
                     stmts: vec![StmtTree { span, form: StmtForm::Expr(panic) }],
                     tail: None,
                 },
                 otherwise: None,
-            })
+            })))
         }
     }
 }
@@ -6011,7 +6269,7 @@ fn builtin_prelude_macro(name: &str, tokens: &proc_macro2::TokenStream, span: Sp
 #[cfg(feature = "syn-frontend")]
 fn kind_name(kind: &ExprKind) -> String {
     match kind {
-        ExprKind::Macro { path, .. } => format!("the invocation of `{}!`", path.join("::")),
+        ExprKind::Macro(payload) => format!("the invocation of `{}!`", payload.path.join("::")),
         ExprKind::Unsupported(what) => what.clone(),
         ExprKind::NotAValue => "an assignment to a non-place".to_owned(),
         _ => "this expression".to_owned(),
@@ -6174,11 +6432,12 @@ mod tests {
     }
 
     fn init_int(body: &BodyTree, index: usize) -> i128 {
-        let StmtForm::Let { init: Some(expr), .. } = &body.stmts[index].form else {
+        let StmtForm::Let(payload) = &body.stmts[index].form else {
             panic!("statement {index} is not a `let`: {:?}", body.stmts[index]);
         };
+        let LetStmt { init: Some(expr), .. } = &**payload else { panic!("a `let` with no initializer") };
         let ExprKind::Int { value, .. } = expr.kind else { panic!("the initializer is not an integer: {:?}", expr) };
-        value
+        value.get()
     }
 
     #[test]
@@ -6296,11 +6555,14 @@ mod tests {
         let f = fn_of(&parsed);
         assert_eq!(f.body.stmts.len(), 1);
         match &f.body.stmts[0].form {
-            StmtForm::Let { name, mutable, ty, init, .. } => {
-                assert_eq!(name, "x");
-                assert!(mutable);
-                assert_eq!(*ty, Some(TySrc::Int(IntTy::I32)));
-                assert!(matches!(init, Some(ExprTree { kind: ExprKind::Int { value: 1, .. }, .. })));
+            StmtForm::Let(payload) => {
+                assert_eq!(payload.name, "x");
+                assert!(payload.mutable);
+                assert_eq!(payload.ty, Some(TySrc::Int(IntTy::I32)));
+                assert!(matches!(
+                    &payload.init,
+                    Some(ExprTree { kind: ExprKind::Int { value, .. }, .. }) if value.get() == 1
+                ));
             }
             other => panic!("expected a let, got {other:?}"),
         }
@@ -6321,7 +6583,9 @@ mod tests {
         let body = body.expect("expands");
         let StmtForm::Expr(expr) = &body.stmts[0].form else { panic!("an expression statement") };
         match &expr.kind {
-            ExprKind::Fmt { target: FmtTarget::Stdout, pieces } => {
+            ExprKind::Fmt(payload) => {
+                assert!(matches!(payload.target, FmtTarget::Stdout));
+                let pieces = &payload.pieces;
                 assert!(matches!(pieces.as_slice(), [FmtPiece::Lit(text), FmtPiece::Lit(newline)] if text == "hello" && newline == "\n"));
             }
             other => panic!("expected a print, got {other:?}"),
@@ -6335,7 +6599,9 @@ mod tests {
         let body = body.expect("expands");
         let StmtForm::Expr(expr) = &body.stmts[0].form else { panic!("an expression statement") };
         match &expr.kind {
-            ExprKind::Fmt { target: FmtTarget::Stdout, pieces } => {
+            ExprKind::Fmt(payload) => {
+                assert!(matches!(payload.target, FmtTarget::Stdout));
+                let pieces = &payload.pieces;
                 let args: Vec<&ExprTree> = pieces
                     .iter()
                     .filter_map(|piece| match piece {
@@ -6357,7 +6623,8 @@ mod tests {
         let body = body.expect("expands");
         let StmtForm::Expr(expr) = &body.stmts[0].form else { panic!("an expression statement") };
         match &expr.kind {
-            ExprKind::Fmt { pieces, .. } => {
+            ExprKind::Fmt(payload) => {
+                let pieces = &payload.pieces;
                 let args: Vec<(&ExprTree, bool)> = pieces
                     .iter()
                     .filter_map(|piece| match piece {
@@ -6368,8 +6635,8 @@ mod tests {
                 assert_eq!(args.len(), 3, "one argument per placeholder, inline ones included");
                 // The inline names are paths of their own: the name is resolved by
                 // the checker, in whatever scope the macro call sits in.
-                assert!(matches!(&args[0].0.kind, ExprKind::Path { segments, .. } if segments == &["x".to_owned()]));
-                assert!(matches!(&args[1].0.kind, ExprKind::Path { segments, .. } if segments == &["y".to_owned()]));
+                assert!(matches!(&args[0].0.kind, ExprKind::Path(p) if p.segments == ["x".to_owned()]));
+                assert!(matches!(&args[1].0.kind, ExprKind::Path(p) if p.segments == ["y".to_owned()]));
                 assert!(!args[0].1, "the inline `x` is Display");
                 assert!(!args[1].1, "the positional placeholder is Display");
                 assert!(args[2].1, "the inline `y` with the debug spec is Debug");
@@ -6383,7 +6650,8 @@ mod tests {
         let parsed = parsed("fn f(s: &[i64]) { match s { [a, b, ..] => {}, [] => {} } }");
         let f = fn_of(&parsed);
         let expr = f.body.tail.as_ref().expect("the match is the body's value");
-        let ExprKind::Match { arms, .. } = &expr.kind else { panic!("a match") };
+        let ExprKind::Match(payload) = &expr.kind else { panic!("a match") };
+        let MatchExpr { arms, .. } = &**payload;
         assert!(matches!(&arms[0].pattern, PatTree::Slice { elems, rest: Some(2), .. } if elems.len() == 2));
         assert!(
             matches!(&arms[1].pattern, PatTree::Slice { elems, rest: None, .. } if elems.is_empty()),
@@ -6396,7 +6664,9 @@ mod tests {
         let parsed = parsed("fn f() { let o = 1; let Some(x) = o else { return; }; }");
         let f = fn_of(&parsed);
         match &f.body.stmts[1].form {
-            StmtForm::LetPat { pattern, otherwise: Some(otherwise), .. } => {
+            StmtForm::LetPat(payload) => {
+                let (pattern, otherwise) = (&payload.pattern, &payload.otherwise);
+                let Some(otherwise) = otherwise else { panic!("an `else` clause") };
                 assert!(
                     matches!(pattern, PatTree::Variant { path, parens: true, .. } if path == &["Some".to_owned()]),
                     "{pattern:?}"
@@ -6558,7 +6828,8 @@ mod tests {
         let body = body.expect("a smiley is not a placeholder");
         let StmtForm::Expr(expr) = &body.stmts[0].form else { panic!("an expression statement") };
         match &expr.kind {
-            ExprKind::Fmt { target: FmtTarget::Stdout, pieces } => {
+            ExprKind::Fmt(payload) if matches!(payload.target, FmtTarget::Stdout) => {
+                let pieces = &payload.pieces;
                 assert!(matches!(pieces.first(), Some(FmtPiece::Lit(text)) if text == "\u{263A}"));
             }
             other => panic!("expected a print, got {other:?}"),
@@ -6772,9 +7043,13 @@ mod tests {
         );
         assert!(!diags.has_errors(), "{:?}", diags.items());
         let body = body_of(&items, "main");
-        let StmtForm::Let { name: shadowed, .. } = &body.stmts[1].form else { panic!("the expansion's `let`: {:?}", body.stmts[1]) };
+        let StmtForm::Let(payload) = &body.stmts[1].form else {
+            panic!("the expansion's `let`: {:?}", body.stmts[1])
+        };
+        let shadowed = &payload.name;
         assert_ne!(shadowed, "x", "the transcriber's binding is renamed, not the caller's name");
-        let StmtForm::Let { name: caller, .. } = &body.stmts[0].form else { panic!("the caller's `let`") };
+        let StmtForm::Let(payload) = &body.stmts[0].form else { panic!("the caller's `let`") };
+        let caller = &payload.name;
         assert_eq!(caller, "x", "the caller's own binding keeps its name");
     }
 
@@ -6797,7 +7072,8 @@ mod tests {
         let parsed = parsed("fn main() { if let Some(x) = o { x } else { 0 }; }\n");
         let body = &fn_of(&parsed).body;
         let StmtForm::Expr(expr) = &body.stmts[0].form else { panic!("the statement: {:?}", body.stmts[0]) };
-        let ExprKind::Match { arms, .. } = &expr.kind else { panic!("`if let` lowered to {:?}", expr.kind) };
+        let ExprKind::Match(payload) = &expr.kind else { panic!("`if let` lowered to {:?}", expr.kind) };
+        let MatchExpr { arms, .. } = &**payload;
         assert_eq!(arms.len(), 2, "one pattern arm and the `_` arm");
         assert!(matches!(arms[1].pattern, PatTree::Wild), "the `else` is the wildcard arm: {:?}", arms[1]);
         assert!(matches!(arms[0].body.kind, ExprKind::Block(_)), "the then-block is the arm's body");
@@ -6810,11 +7086,12 @@ mod tests {
         let parsed = parsed("fn main() { if let Some(x) = o && x > 1 { x } else { 0 }; }\n");
         let body = &fn_of(&parsed).body;
         let StmtForm::Expr(expr) = &body.stmts[0].form else { panic!("the statement: {:?}", body.stmts[0]) };
-        let ExprKind::Match { arms, .. } = &expr.kind else { panic!("the chain lowered to {:?}", expr.kind) };
+        let ExprKind::Match(payload) = &expr.kind else { panic!("the chain lowered to {:?}", expr.kind) };
+        let MatchExpr { arms, .. } = &**payload;
         // The last clause's match sits in the first arm's block, as its tail.
         let ExprKind::Block(then) = &arms[0].body.kind else { panic!("the first arm: {:?}", arms[0]) };
         let tail = then.tail.as_ref().expect("the chained clause is the block's tail");
-        assert!(matches!(tail.kind, ExprKind::If { .. }), "the second clause is an `if` on the binding: {:?}", tail.kind);
+        assert!(matches!(tail.kind, ExprKind::If(_)), "the second clause is an `if` on the binding: {:?}", tail.kind);
         assert!(matches!(arms[1].pattern, PatTree::Wild));
     }
 
@@ -6832,7 +7109,8 @@ mod tests {
         let StmtForm::Expr(expr) = &body_of(&items, "main").stmts[0].form else { panic!("the call") };
         let ExprKind::Block(expansion) = &expr.kind else { panic!("the expansion: {:?}", expr.kind) };
         let clause = expansion.tail.as_ref().expect("the `if let` is the block's value");
-        let ExprKind::Match { arms, .. } = &clause.kind else { panic!("the `if let` lowered to {:?}", clause.kind) };
+        let ExprKind::Match(payload) = &clause.kind else { panic!("the `if let` lowered to {:?}", clause.kind) };
+        let MatchExpr { arms, .. } = &**payload;
         let PatTree::Variant { args, .. } = &arms[0].pattern else { panic!("`Some(x)`: {:?}", arms[0].pattern) };
         let PatTree::Binding { name, .. } = &args[0] else { panic!("the payload binding: {:?}", args[0]) };
         assert_eq!(name, "x", "the clause's binding keeps the name the transcriber wrote");

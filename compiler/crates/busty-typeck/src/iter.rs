@@ -37,7 +37,7 @@
 use busty_diag::Code;
 use busty_span::Span;
 use busty_store::{ElemTy, FloatTy, FnSig, IntTy, Ty};
-use busty_syntax::{BinOp, ExprKind, ExprTree};
+use busty_syntax::{BinOp, ClosureExpr, ExprKind, ExprTree, MethodCallExpr};
 
 use crate::{refusal, Checker, LocalDecl, LocalId, TBlock, TExpr, TExprKind, TPlace, TStmt};
 
@@ -235,10 +235,13 @@ impl<'a> Checker<'a> {
     /// reported here, so a chain that turns out not to be one costs nothing.
     fn chain_rooted(&self, expr: &ExprTree) -> bool {
         match &expr.kind {
-            ExprKind::MethodCall { receiver, name, .. } => match name.as_str() {
+            ExprKind::MethodCall(payload) => {
+                let MethodCallExpr { receiver, name, .. } = &**payload;
+match name.as_str() {
                 "iter" | "into_iter" | "iter_mut" | "enumerate" => self.sequence_root(receiver),
                 _ if is_adapter(name) || is_consumer(name) => self.chain_rooted(receiver),
                 _ => false,
+            }
             },
             _ => false,
         }
@@ -246,7 +249,8 @@ impl<'a> Checker<'a> {
 
     /// Whether a name's own type is a sequence — a slice, an array or a vector.
     fn sequence_root(&self, expr: &ExprTree) -> bool {
-        let ExprKind::Path { segments, .. } = &expr.kind else { return false };
+        let ExprKind::Path(payload) = &expr.kind else { return false };
+        let segments = &payload.segments;
         if segments.len() != 1 {
             return false;
         }
@@ -262,7 +266,8 @@ impl<'a> Checker<'a> {
     /// A chain read from the syntax down. `None` when the receiver is not a chain
     /// this build reads as one — the caller's cue to try the ordinary surface.
     fn chain_of(&mut self, prelude: &mut Vec<TStmt>, expr: &ExprTree) -> Result<Option<Chain>, ()> {
-        let ExprKind::MethodCall { receiver, name, name_span: span, args, .. } = &expr.kind else { return Ok(None) };
+        let ExprKind::MethodCall(payload) = &expr.kind else { return Ok(None) };
+        let MethodCallExpr { receiver, name, name_span: span, args, .. } = &**payload;
         match name.as_str() {
             "iter" | "into_iter" => {
                 self.iter_source_args(name, args, *span)?;
@@ -445,7 +450,8 @@ impl<'a> Checker<'a> {
     /// closure's parameter is: without it `|x| x * 2` would have nothing to infer
     /// from, which is why rustc's `Map` carries the same signature.
     fn iter_closure(&mut self, arg: &ExprTree, want: &FnSig, span: Span) -> Result<(TExpr, Ty), ()> {
-        if let ExprKind::Closure { params, body, by_move, ret } = &arg.kind {
+        if let ExprKind::Closure(payload) = &arg.kind {
+            let ClosureExpr { params, body, by_move, ret } = &**payload;
             if params.len() != want.params.len() {
                 let (takes, wants) = (params.len(), want.params.len());
                 self.diags.error(
