@@ -453,6 +453,12 @@ pub mod std {
     }
 
     pub mod collections {
+        // rustc keeps its default hasher here, so a program that wants one names
+        // this path; the type is this build's one `Hasher`, FNV-1a.
+        pub mod hash_map {
+            pub use crate::core::hash::Fnv as DefaultHasher;
+        }
+
         // The table is a runtime's (`hashmap_runtime.c`, beside this file): the
         // type owns one block, and every method a program calls is the compiler's
         // — `HashMap::new`, `insert`, `get`, `entry` — so no body here is reached.

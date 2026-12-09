@@ -1467,13 +1467,20 @@ not give.
 
 Three more differences are semantic rather than a refusal:
 
-- **`Hash` is derived against a concrete hasher.** rustc's `Hash::hash` is generic
-  over a `Hasher` a program implements, and this build lowers no generic method
-  parameter: `core::hash::Hasher` in the floor is one FNV-1a state and a derived
-  `hash` names it. So a hash *value* is not rustc's (rustc's is seeded per
-  process), which is why `p40_derives` derives `Hash` for coverage and
-  `tests/derive_hash.rs` checks the property instead: equal values hash equal,
-  every field is mixed, and the order is the declaration order.
+- **A hash's value is not rustc's.** `core::hash::Hasher` is a trait and
+  `Hash::hash` is generic over it, as in rustc: a crate writes
+  `fn hash<H: Hasher>(&self, state: &mut H)`, a generic function passes the sink
+  through, and `#[derive(Hash)]` mixes through the same bound (`p45_hash_hasher`).
+  What differs is the sink the floor ships — 64-bit FNV-1a, reachable where rustc
+  puts its own at `std::collections::hash_map::DefaultHasher` — against rustc's
+  SipHash-1-3 with a per-process seed, so no program in either compiler can name a
+  hash value and none does: `tests/derive_hash.rs` and `p45_hash_hasher` print the
+  property instead (equal values hash equal, every field is mixed, the order is the
+  declaration order). Two floor shapes are narrower than rustc's: every method of
+  `Hasher` is *required* (a trait method with a default body is not implemented
+  here, so a crate writing its own sink writes all fourteen), and `Hash` has no
+  impl for `str`/`&str` because an `impl` whose `Self` is unsized is refused — that
+  gap is what stops `semver`'s `self.as_str().hash(state)` and is its own ticket.
 - **`PartialOrd` is `lt`/`le`/`gt`/`ge`, not `partial_cmp`.** rustc's
   `partial_cmp` answers `Option<Ordering>`, and an `Option` payload here is a
   scalar, a reference or a `bool` — not an `Ordering`. A derived `PartialOrd`

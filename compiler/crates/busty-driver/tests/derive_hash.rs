@@ -1,12 +1,12 @@
 //! `#[derive(Hash)]` against its own promise: equal values hash equal, each field
 //! is felt, and field order is what the hash mixes.
 //!
-//! This is the one derive whose *number* cannot be compared with rustc's: rustc's
-//! `Hash::hash` is generic over a `Hasher` a program implements, and this build
-//! lowers no generic method parameter, so its sink is one concrete FNV-1a state
-//! (`core::hash::Hasher` in the floor) and a derived `hash` names it. The
-//! divergence is named in `compiler/corpus/README.md`; what is checked here is the
-//! property the derive exists for, which the hasher's identity cannot change:
+//! This is the one derive whose *number* cannot be compared with rustc's: the sink
+//! is `std::collections::hash_map::DefaultHasher`, which is 64-bit FNV-1a here and
+//! SipHash-1-3 with a per-process seed there, so no two runs of either compiler
+//! agree on a hash value. The divergence is named in `compiler/corpus/README.md`;
+//! what is checked here is the property the derive exists for, which the hasher's
+//! identity cannot change:
 //!
 //! - two values that `Eq` calls equal hash equal, including through a nested
 //!   derived type;
@@ -89,25 +89,25 @@ struct Bucket {
 }
 
 fn hash_outer(value: &Outer) -> u64 {
-    let mut state = std::hash::Hasher::new();
+    let mut state = std::collections::hash_map::DefaultHasher::new();
     value.hash(&mut state);
     state.finish()
 }
 
 fn hash_inner(value: &Inner) -> u64 {
-    let mut state = std::hash::Hasher::new();
+    let mut state = std::collections::hash_map::DefaultHasher::new();
     value.hash(&mut state);
     state.finish()
 }
 
 fn hash_kind(value: &Kind) -> u64 {
-    let mut state = std::hash::Hasher::new();
+    let mut state = std::collections::hash_map::DefaultHasher::new();
     value.hash(&mut state);
     state.finish()
 }
 
 fn hash_bucket(value: &Bucket) -> u64 {
-    let mut state = std::hash::Hasher::new();
+    let mut state = std::collections::hash_map::DefaultHasher::new();
     value.hash(&mut state);
     state.finish()
 }

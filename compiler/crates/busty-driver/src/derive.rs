@@ -1395,7 +1395,7 @@ fn hash_impl(shape: &Shape) -> Result<String, Refusal> {
         }
     }
     Ok(format!(
-        "impl{generics} Hash for {self_ty} {{\n    fn hash(&self, state: &mut core::hash::Hasher) {{\n{}\n    }}\n}}\n",
+        "impl{generics} Hash for {self_ty} {{\n    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {{\n{}\n    }}\n}}\n",
         lines.join("\n")
     ))
 }
