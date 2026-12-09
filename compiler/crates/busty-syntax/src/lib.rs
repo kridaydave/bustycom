@@ -2420,11 +2420,20 @@ fn item_tree_spans<S: SpanSource>(item: &syn::Item, spans: &S, file: FileId, cfg
     // blanket refusal the first shape had: `#[inline]` on a function and
     // `#[rustfmt::skip]` on a module are the same decision.
     let attrs = attrs_of(written_attrs(item), cfg)?;
+    let kind = kind_of(item);
     Some(ItemTree {
         span: spans.span_of(item.span(), file),
         scope: None,
-        kind: kind_of(item),
-        tokens: item.to_token_stream(),
+        kind,
+        // Only a `macro_rules!` definition and an item-level macro invocation are
+        // ever read as tokens — a matcher needs token trees, and everything else
+        // is read as the typed tree built below. Keeping `to_token_stream()` for
+        // every item held a second copy of the crate, with an identifier or
+        // literal string inside it for every name written, for no reader.
+        tokens: match kind {
+            ItemKind::MacroDef | ItemKind::MacroCall => item.to_token_stream(),
+            _ => proc_macro2::TokenStream::new(),
+        },
         attrs: attrs.clone(),
         data: match item {
             syn::Item::Fn(f) => {
