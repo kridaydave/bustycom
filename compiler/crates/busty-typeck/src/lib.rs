@@ -5722,7 +5722,66 @@ impl<'a> Checker<'a> {
         use busty_syntax::ArrayLen;
         let (self_src, trait_path, name) = match len {
             ArrayLen::Lit(value) => return Some(*value),
-            ArrayLen::Assoc { self_ty, trait_path, name } => (self_ty.as_ref(), trait_path.as_deref(), name),
+            // The same folder registration uses, so an annotation and a field type
+            // read one constant the same way.
+            ArrayLen::Expr(expr) => {
+                return match busty_resolve::array_len_value(self.store, self.res, self.module, expr) {
+                    busty_resolve::LenFold::Value(value) => Some(value),
+                    busty_resolve::LenFold::Refused(reason) => {
+                        refusal(
+                            self.diags,
+                            span,
+                            &format!(
+                                "an array length that is not an integer this build folds (`{}`; {reason})",
+                                len.describe()
+                            ),
+                        );
+                        None
+                    }
+                    // Registration read every constant before any body was checked,
+                    // so a name that is a constant and still has no value is a
+                    // constant this checker cannot read at all.
+                    busty_resolve::LenFold::Waiting => {
+                        refusal(
+                            self.diags,
+                            span,
+                            &format!(
+                                "an array length that is not an integer this build folds (`{}`): it names a `const` with no value this build reads",
+                                len.describe()
+                            ),
+                        );
+                        None
+                    }
+                };
+            }
+            ArrayLen::Assoc { self_ty, trait_path, name } => {
+                // A module-headed path is a module-level constant, read the way a
+                // constant expression is; the associated-constant reading is what a
+                // type-headed one gets.
+                if trait_path.is_none() {
+                    if let busty_syntax::TySrc::Named(head) = self_ty.as_ref() {
+                        if head != "Self" && self.res.lookup_module(self.store, self.module, head).is_some() {
+                            let segments = vec![head.clone(), name.clone()];
+                            return match busty_resolve::array_len_segments(self.store, self.res, self.module, &segments) {
+                                busty_resolve::LenFold::Value(value) => Some(value),
+                                busty_resolve::LenFold::Refused(reason) => {
+                                    refusal(
+                                        self.diags,
+                                        span,
+                                        &format!(
+                                            "an array length that is not an integer this build folds (`{}`; {reason})",
+                                            len.describe()
+                                        ),
+                                    );
+                                    None
+                                }
+                                busty_resolve::LenFold::Waiting => None,
+                            };
+                        }
+                    }
+                }
+                (self_ty.as_ref(), trait_path.as_deref(), name)
+            }
         };
         // A parameter's constant is not a value at the item's definition, and rustc
         // refuses the shape ("generic parameters may not be used in const
@@ -5754,6 +5813,25 @@ impl<'a> Checker<'a> {
             None => None,
         };
         self.assoc_const_len_of(base, trait_def, name, &len.describe(), span)
+    }
+
+    /// The value a repeat length's `Head::NAME` names when `Head` is a type: an
+    /// associated constant of `Self`, of a parameter's bound, of a primitive or of
+    /// a struct this crate declares.
+    fn repeat_assoc_len(&mut self, head: &str, name: &str, segments: &[String], len_span: Span) -> Result<i128, ()> {
+        let base = match head {
+            "Self" => self.self_ty,
+            other => self.param_ty(other).or_else(|| primitive_ty(other)),
+        }
+        .or_else(|| self.try_type_path(&segments[..1], len_span).map(Ty::Adt));
+        let Some(base) = base else {
+            self.type_path_of(&segments[..1], len_span);
+            return Err(());
+        };
+        match self.assoc_const_len_of(base, None, name, &segments.join("::"), len_span) {
+            Some(value) => Ok(value as i128),
+            None => Err(()),
+        }
     }
 
     /// The value an associated constant names, read as an array or repeat length.
@@ -9066,11 +9144,25 @@ impl<'a> Checker<'a> {
         Ok(TExpr { ty, ..checked })
     }
 
+    /// A constant's initialiser folded to the scalar its declared type names, when
+    /// it folds at all: an integer of the declared width, or a `bool`. `None` sends
+    /// the read back to the initialiser, which is where a value this build cannot
+    /// fold is refused by name.
+    fn folded_const(&mut self, ty: Ty, value: &ExprTree, module: ModuleId, span: Span) -> Option<TExpr> {
+        match (ty, busty_resolve::const_scalar_value(self.store, self.res, module, value)) {
+            (Ty::Int(int), busty_resolve::ScalarFold::Int(value)) if fits_int(int, value) => {
+                Some(TExpr { ty, span, kind: TExprKind::Int(value) })
+            }
+            (Ty::Bool, busty_resolve::ScalarFold::Bool(value)) => Some(TExpr { ty, span, kind: TExprKind::Bool(value) }),
+            _ => None,
+        }
+    }
+
     /// Materialise one constant by the def the name resolved to. `name` is what
     /// the diagnostic calls it, and what the local is called.
     fn materialize_const(&mut self, def: DefId, name: &str, scope: usize) {
         let Some(item) = self.res.value_item(def) else { return };
-        let (module, ty, value, item_span) = (item.module, item.ty, item.value.clone(), item.span);
+        let (module, ty, value, item_span, is_static) = (item.module, item.ty, item.value.clone(), item.span, item.is_static);
         if self.const_locals.iter().any(|(seen, _)| *seen == def) {
             return;
         }
@@ -9102,7 +9194,17 @@ impl<'a> Checker<'a> {
         }
         let outer_self = self.self_ty.take();
         let outer_in_const = std::mem::replace(&mut self.in_const, true);
-        let checked = self.check_expr(&value, Some(ty));
+        // A constant whose initialiser folds to a scalar is that value. `size_of`
+        // is a call, and rustc evaluates a constant's initialiser at the constant
+        // rather than running it at every read; folding it here is what makes
+        // `const TAIL: usize = 8 * (size_of::<u64>() < 8) as usize;` readable.
+        // A `static` is a place with an address, so its initialiser stays the
+        // initialiser; a `const` is the value it declares.
+        let folded = if is_static { None } else { self.folded_const(ty, &value, module, item_span) };
+        let checked = match folded {
+            Some(checked) => Ok(checked),
+            None => self.check_expr(&value, Some(ty)),
+        };
         self.in_const = outer_in_const;
         self.self_ty = outer_self;
         self.module = outer_module;
@@ -12170,24 +12272,55 @@ impl<'a> Checker<'a> {
                             );
                             return Err(());
                         }
-                        let base = match head.as_str() {
-                            "Self" => self.self_ty,
-                            other => self.param_ty(other).or_else(|| primitive_ty(other)),
-                        }
-                        .or_else(|| self.try_type_path(&segments[..1], *len_span).map(Ty::Adt));
-                        let Some(base) = base else {
-                            self.type_path_of(&segments[..1], *len_span);
-                            return Err(());
+                        // `limits::MAX` names a module-level constant, the same one
+                        // an array type's length reads through the same folder.
+                        let from_module = if head != "Self" && self.res.lookup_module(self.store, self.module, head).is_some() {
+                            Some(busty_resolve::array_len_segments(self.store, self.res, self.module, segments))
+                        } else {
+                            None
                         };
-                        match self.assoc_const_len_of(base, None, name, &segments.join("::"), *len_span) {
-                            Some(value) => value as i128,
-                            None => return Err(()),
+                        if let Some(folded) = from_module {
+                            match folded {
+                                busty_resolve::LenFold::Value(value) => value as i128,
+                                busty_resolve::LenFold::Refused(reason) => {
+                                    refusal(
+                                        self.diags,
+                                        *len_span,
+                                        &format!(
+                                            "a repeat length that is not an integer this build folds (`{}`; {reason})",
+                                            segments.join("::")
+                                        ),
+                                    );
+                                    return Err(());
+                                }
+                                busty_resolve::LenFold::Waiting => {
+                                    refusal(self.diags, *len_span, "a repeat length that names a `const` with no value this build reads");
+                                    return Err(());
+                                }
+                            }
+                        } else {
+                            self.repeat_assoc_len(head, name, segments, *len_span)?
                         }
                     }
-                    _ => {
-                        refusal(self.diags, *len_span, "a repeat length that is not an integer literal or an associated constant");
-                        return Err(());
-                    }
+                    // Any other constant expression — `[x; N]` for a module-level
+                    // `const`, `[v; 2 * 3]`, `[v; BITS / 8]` — folds by the folder an
+                    // array type's length uses, in the module the body was written in.
+                    _ => match busty_resolve::array_len_value(self.store, self.res, self.module, len) {
+                        busty_resolve::LenFold::Value(value) => value as i128,
+                        busty_resolve::LenFold::Refused(reason) => {
+                            let written = busty_syntax::ArrayLen::Expr(len.clone()).describe();
+                            refusal(
+                                self.diags,
+                                *len_span,
+                                &format!("a repeat length that is not an integer this build folds (`{written}`; {reason})"),
+                            );
+                            return Err(());
+                        }
+                        busty_resolve::LenFold::Waiting => {
+                            refusal(self.diags, *len_span, "a repeat length that names a `const` with no value this build reads");
+                            return Err(());
+                        }
+                    },
                 };
                 if count < 0 {
                     refusal(self.diags, *len_span, "a repeat length that is negative");
@@ -14088,6 +14221,22 @@ fn reaches_index(expr: &ExprTree) -> bool {
 /// control-flow statement, or a `Vec`. `None` means it is one — a literal, a
 /// constructor, an array, or arithmetic over them — which is all this build's
 /// constants can be.
+/// Whether a folded value fits `int`'s width and signedness. A value that does not
+/// is left to the initialiser's own check, which reports it where the source wrote
+/// the literal rather than at the fold.
+fn fits_int(int: busty_store::IntTy, value: i128) -> bool {
+    let bits = int.bits();
+    if int.signed() {
+        if bits >= 128 {
+            return true;
+        }
+        let bound = 1i128 << (bits - 1);
+        (-bound..bound).contains(&value)
+    } else {
+        value >= 0 && (bits >= 128 || (value as u128) < (1u128 << bits))
+    }
+}
+
 fn not_constant(expr: &TExpr) -> Option<&'static str> {
     match &expr.kind {
         TExprKind::Int(_)

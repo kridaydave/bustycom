@@ -529,8 +529,23 @@ because they are runtime behaviour this layer deliberately does not implement:
   `let a: [T; 1] = [v]` inside the body is accepted) and an array of a
   *zero-sized* struct are refused by name, because
   `Ty` carries an element without indirection and a `[N x void]` is not a type
-  anything lays out. An array's length must be an integer literal: `[T; LEN]`
-  naming a constant is refused rather than folded. It must also be at most
+  anything lays out. An array's length is an integer literal, an associated
+  constant read through its type (`[u8; Self::N]`, `[u8; i128::MAX_STR_LEN]`), or a
+  constant expression folded against the module-level `const`s registration read:
+  a `const` by its bare name, through its module or through `crate::`, integer
+  arithmetic, comparisons, `!`, unary `-`, `as` casts, and `size_of::<T>()` /
+  `align_of::<T>()` — `[u8; 8 * (PTR_BYTES < 8) as usize]` is what `semver` writes
+  to pad a struct to a word, and its `const TAIL_BYTES` is that expression over a
+  `const PTR_BYTES = mem::size_of::<NonNull<u8>>()`
+  (`p46_const_array_lengths`, `conformance/corpus/arrays/const_len_expr.rs`). The
+  same folder reads a repeat length (`[0; TAIL_BYTES]`) and materialises a
+  `const` whose initialiser folds to a scalar, which is what makes a `size_of`
+  constant readable at all. A length that does not fold is refused by name with the
+  reason: a call (`refusals/array_len_call.rs`, rustc's `E0015`), an associated
+  constant inside a larger expression
+  (`refusals/array_len_associated_in_expr.rs`, where rustc accepts `[u8; Self::N +
+  1]`), a negative value, a shift past the width, a division by zero, or a value
+  that does not fit a `usize`. It must also be at most
   65535 elements (`refusals/array_too_long.rs`, `refusals/array_too_long_by_one.rs`
   and the same bound through a type in `refusals/array_type_too_long.rs`): measured,
   `llc` crashes in X86 instruction selection at 65536 elements and not at 65535, in
