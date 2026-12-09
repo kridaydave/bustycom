@@ -477,7 +477,12 @@ impl Drop for ContextGuard<'_> {
 pub struct LlvmBackend {
     /// Probed on the first item, so a session that never reaches codegen never
     /// looks for an assembler.
+    #[cfg_attr(feature = "llvm", allow(dead_code))]
     assembler: Option<Result<Assembler, String>>,
+    /// The in-process assembler (target machine created once per build), used
+    /// only by the `llvm` feature.
+    #[cfg(feature = "llvm")]
+    inproc: Option<inprocess::Assembler>,
     pool: ContextPool,
     opt_level: u8,
     triple: String,
@@ -595,11 +600,14 @@ impl LlvmBackend {
             opt_level,
             triple: triple.into(),
             prefix: prefix.into(),
+            #[cfg(feature = "llvm")]
+            inproc: None,
         }
     }
 
     /// The assembler this build will use, probed once and remembered — a refusal
     /// names what is missing, and the probe is not repeated per item.
+    #[cfg_attr(feature = "llvm", allow(dead_code))]
     pub fn assembler(&mut self) -> Result<Assembler, String> {
         if self.assembler.is_none() {
             self.assembler = Some(Assembler::probe());
@@ -610,11 +618,26 @@ impl LlvmBackend {
 
 impl Backend for LlvmBackend {
     fn codegen_item(&mut self, item: CodegenItem<'_>) -> Result<Object, String> {
+        // Probe the child assembler before the context guard exists: the guard holds
+        // an immutable borrow of `self.pool` for its whole scope, and a method that
+        // borrows all of `*self` cannot be called while it lives.
+        #[cfg(not(feature = "llvm"))]
         let assembler = self.assembler()?;
         let Some(context) = self.pool.acquire() else {
             return Err("a second LLVM context was requested while one was live".to_owned());
         };
         let module = self.module_text(&item)?;
+        #[cfg(feature = "llvm")]
+        let result = {
+            if self.inproc.is_none() {
+                match inprocess::Assembler::new(&self.triple, self.opt_level) {
+                    Ok(assembler) => self.inproc = Some(assembler),
+                    Err(reason) => return Err(reason),
+                }
+            }
+            self.inproc.as_ref().map(|a| a.assemble(&module)).unwrap_or_else(|| Err("the in-process assembler did not start".to_owned()))
+        };
+        #[cfg(not(feature = "llvm"))]
         let result = assemble(&assembler, &module, self.opt_level, &self.triple);
         drop(context);
         result.map(|bytes| Object { name: format!("{}.o", item.symbol), bytes })
@@ -4587,6 +4610,176 @@ fn binary_op(
     Ok(format!("%{temp}"))
 }
 
+/// Assemble one module **inside this process** by linking LLVM.
+///
+/// This is the `llvm` feature's whole point: the default build shells the IR out
+/// to a child `llc`/`clang` once per module, and that child is a ~53 MB floor
+/// (measured: `llc` on an *empty* module peaks at 52.9 MB — LLVM's own
+/// initialisation, not the module) that no process-count change can remove,
+/// because exactly one assembler is resident at a time either way. The floor is
+/// per-process, so it is only removable by not forking one. This path parses the
+/// same text into the module object the child would have parsed, lowers it with
+/// the same target machine, and returns the same object bytes.
+///
+/// It is behind a feature because linking LLVM needs its development headers: the
+/// architecture's §11 choice was that `cargo test` stay green on a machine with
+/// none, and that promise is kept by keeping this path optional.
+#[cfg(feature = "llvm")]
+mod inprocess {
+    use std::ffi::{CStr, CString};
+    use std::os::raw::c_char;
+    use std::sync::Once;
+
+    use llvm_sys::prelude::{LLVMMemoryBufferRef, LLVMModuleRef};
+    use llvm_sys::target_machine::{LLVMTargetMachineRef, LLVMTargetRef};
+    use llvm_sys::{analysis, core, ir_reader, target, target_machine};
+
+    static INIT: Once = Once::new();
+
+    /// The target/asm parsers and printers are process-global tables; initialise
+    /// them once, not per module.
+    fn init() {
+        INIT.call_once(|| unsafe {
+            target::LLVM_InitializeAllTargetInfos();
+            target::LLVM_InitializeAllTargets();
+            target::LLVM_InitializeAllTargetMCs();
+            target::LLVM_InitializeAllAsmParsers();
+            target::LLVM_InitializeAllAsmPrinters();
+        });
+    }
+
+    unsafe fn take_message(msg: *mut c_char) -> Option<String> {
+        if msg.is_null() {
+            return None;
+        }
+        let text = unsafe { CStr::from_ptr(msg) }.to_string_lossy().into_owned();
+        unsafe { core::LLVMDisposeMessage(msg) };
+        Some(text)
+    }
+
+    fn codegen_level(level: u8) -> target_machine::LLVMCodeGenOptLevel {
+        use target_machine::LLVMCodeGenOptLevel::*;
+        match level {
+            0 => LLVMCodeGenLevelNone,
+            1 => LLVMCodeGenLevelLess,
+            2 => LLVMCodeGenLevelDefault,
+            _ => LLVMCodeGenLevelAggressive,
+        }
+    }
+
+    /// One target machine for the whole build. The per-module cost of building a
+    /// fresh machine is what makes an in-process assembler *raise* a many-module
+    /// crate's peak — LLVM's allocator holds the churn — so the machine is created
+    /// once, with the crate's opt level and triple, and reused for every module.
+    pub struct Assembler {
+        machine: LLVMTargetMachineRef,
+        triple: CString,
+    }
+
+    impl Assembler {
+        pub fn new(triple: &str, opt_level: u8) -> Result<Assembler, String> {
+            init();
+            let triple_c = CString::new(triple).map_err(|e| e.to_string())?;
+            // `llc` with no `-mcpu` runs the target's default CPU, which is the empty
+            // string, not `generic` — the two pick different multi-byte NOP encodings,
+            // so matching `llc` here is what keeps the object bytes identical.
+            let cpu_c = CString::new("").map_err(|e| e.to_string())?;
+            let features_c = CString::new("").map_err(|e| e.to_string())?;
+            unsafe {
+                let mut target_ref: LLVMTargetRef = std::ptr::null_mut();
+                let mut err: *mut c_char = std::ptr::null_mut();
+                if target_machine::LLVMGetTargetFromTriple(triple_c.as_ptr(), &mut target_ref, &mut err) != 0 {
+                    let message = take_message(err).unwrap_or_default();
+                    return Err(format!("no LLVM target for triple `{triple}`: {message}"));
+                }
+                let machine = target_machine::LLVMCreateTargetMachine(
+                    target_ref,
+                    triple_c.as_ptr(),
+                    cpu_c.as_ptr(),
+                    features_c.as_ptr(),
+                    codegen_level(opt_level),
+                    target_machine::LLVMRelocMode::LLVMRelocPIC,
+                    target_machine::LLVMCodeModel::LLVMCodeModelDefault,
+                );
+                if machine.is_null() {
+                    return Err(format!("could not create an LLVM target machine for `{triple}`"));
+                }
+                Ok(Assembler { machine, triple: triple_c })
+            }
+        }
+
+        /// The object bytes for one module, or the first thing LLVM refused. A
+        /// fresh `LLVMContext` per module is the cheaper feed shape (one live
+        /// context at a time, disposed before the next, as `ContextPool` enforces);
+        /// only the target machine and the process-global tables are shared.
+        pub fn assemble(&self, module_text: &str) -> Result<Vec<u8>, String> {
+            let name_c = CString::new("busty").map_err(|e| e.to_string())?;
+            unsafe {
+                let ctx = core::LLVMContextCreate();
+                let buf = core::LLVMCreateMemoryBufferWithMemoryRangeCopy(
+                    module_text.as_ptr() as *const c_char,
+                    module_text.len(),
+                    name_c.as_ptr(),
+                );
+                let mut module: LLVMModuleRef = std::ptr::null_mut();
+                let mut parse_err: *mut c_char = std::ptr::null_mut();
+                let parsed = ir_reader::LLVMParseIRInContext2(ctx, buf, &mut module, &mut parse_err);
+                core::LLVMDisposeMemoryBuffer(buf);
+                if parsed != 0 {
+                    let message = take_message(parse_err).unwrap_or_default();
+                    core::LLVMContextDispose(ctx);
+                    return Err(format!("LLVM rejected the module: {message}"));
+                }
+
+                let data_layout = target_machine::LLVMCreateTargetDataLayout(self.machine);
+                target::LLVMSetModuleDataLayout(module, data_layout);
+                target::LLVMDisposeTargetData(data_layout);
+                core::LLVMSetTarget(module, self.triple.as_ptr());
+
+                let mut verify_err: *mut c_char = std::ptr::null_mut();
+                let invalid = analysis::LLVMVerifyModule(
+                    module,
+                    analysis::LLVMVerifierFailureAction::LLVMReturnStatusAction,
+                    &mut verify_err,
+                );
+                if invalid != 0 {
+                    let message = take_message(verify_err).unwrap_or_default();
+                    core::LLVMDisposeModule(module);
+                    core::LLVMContextDispose(ctx);
+                    return Err(format!("the module did not verify: {message}"));
+                }
+
+                let mut out_buf: LLVMMemoryBufferRef = std::ptr::null_mut();
+                let mut emit_err: *mut c_char = std::ptr::null_mut();
+                let failed = target_machine::LLVMTargetMachineEmitToMemoryBuffer(
+                    self.machine,
+                    module,
+                    target_machine::LLVMCodeGenFileType::LLVMObjectFile,
+                    &mut emit_err,
+                    &mut out_buf,
+                );
+                core::LLVMDisposeModule(module);
+                let bytes = if failed != 0 {
+                    Err(format!("LLVM could not emit an object: {}", take_message(emit_err).unwrap_or_default()))
+                } else {
+                    let start = core::LLVMGetBufferStart(out_buf) as *const u8;
+                    let size = core::LLVMGetBufferSize(out_buf);
+                    let object = std::slice::from_raw_parts(start, size).to_vec();
+                    core::LLVMDisposeMemoryBuffer(out_buf);
+                    Ok(object)
+                };
+                core::LLVMContextDispose(ctx);
+                bytes
+            }
+        }
+    }
+
+    impl Drop for Assembler {
+        fn drop(&mut self) {
+            unsafe { target_machine::LLVMDisposeTargetMachine(self.machine) };
+        }
+    }
+}
 /// Assemble one module to one object with the child, in a file of its own.
 fn assemble(assembler: &Assembler, module: &str, opt_level: u8, triple: &str) -> Result<Vec<u8>, String> {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
