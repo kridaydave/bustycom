@@ -124,6 +124,12 @@ def summarise(rows, profile):
 
 
 def render(payload):
+    # The early exits (a binary that is not there, a shape that could not be
+    # counted) finish with a payload that has no `profiles`. Without this branch
+    # the traceback replaced the exit code, so a missing release binary read as a
+    # crash instead of the exit 4 that names the file it wanted.
+    if "profiles" not in payload:
+        return "### what the parsed tree costs\n\ncensus did not run: %s\n" % payload.get("error")
     lines = ["### what the parsed tree costs", ""]
     lines.append("one compile per row; `nodes` are counted as the tree is built, and "
                  "`inline kB/1k lines` is the tree's own storage per thousand source lines.")
@@ -156,6 +162,8 @@ def render(payload):
 
 
 def _text(payload):
+    if "profiles" not in payload:
+        return "census did not run: %s" % payload.get("error")
     out = []
     for profile in payload["profiles"]:
         out.append("[%s build]" % profile["profile"])
@@ -185,6 +193,16 @@ def main(argv=None):
     ap.add_argument("--text", action="store_true", help="human-readable lines")
     ap.add_argument("--compact", action="store_true", help="one JSON line")
     args = ap.parse_args(argv)
+
+    # `census_of` runs bustc with `cwd=compiler`, so a path that is relative to
+    # the repository root is checked with `isfile` and then not found by the
+    # executor: the CI step passes `compiler/target/debug/bustc` and died with
+    # `FileNotFoundError` one directory too deep. Resolve both binaries here, so
+    # the existence check and the compile look at the same file.
+    for flag in ("bustc", "release_bustc"):
+        value = getattr(args, flag)
+        if value and not os.path.isabs(value):
+            setattr(args, flag, os.path.join(ROOT, value))
 
     out_dir = os.path.join(ROOT, args.out)
     os.makedirs(out_dir, exist_ok=True)

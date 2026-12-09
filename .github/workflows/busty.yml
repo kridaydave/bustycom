@@ -1010,6 +1010,11 @@ jobs:
           else
             echo "no release bustc in this job: counting the debug build only" >&2
           fi
+          # The directory has to exist before `tee` opens its copy: the script
+          # creates it, but only after the pipe has already started. Without this
+          # line the pipeline died on `tee: ... No such file or directory` and the
+          # step failed on the tee rather than on the census.
+          mkdir -p memory/ast-census
           ./scripts/ast_census.py --shapes "$CENSUS_SHAPES" --size 5k \
             --bustc compiler/target/debug/bustc $RELEASE \
             --out memory/ast-census --text | tee memory/ast-census/stdout.txt
