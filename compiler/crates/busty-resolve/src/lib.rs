@@ -6666,6 +6666,13 @@ fn ty_of(
             // `&u8`, `&bool`, `&i64`: a pointer the pointee's own layout sizes. It
             // is the type a slice's `get` hands back and the one `unwrap_or`'s
             // default argument has.
+            // `&Self::Target` where the block bound `Target = str`: the reference is
+            // the `&str` view itself, which is this build's spelling of the type.
+            Some(Ty::Str) if !*mutable => Some(Ty::Str),
+            Some(Ty::Str) => {
+                refusal(diags, span, "a `&mut str`");
+                None
+            }
             Some(other) => match ElemTy::of(other) {
                 Some(elem) if !elem.is_open() => Some(Ty::PrimRef { elem, mutable: *mutable }),
                 // `&Vec<T>`, `&String`, `&Option<T>`, `&[u8; 4]`: a reference to a
@@ -7821,18 +7828,25 @@ fn register_impl(
                         return;
                     }
                     let scope = Scope::plain(&params, Some(self_ty));
-                    let Some(ty) = ty_of(
-                        store,
-                        res,
-                        module,
-                        &assoc.ty,
-                        &scope,
-                        "the type `Target` dereferences to",
-                        assoc.span,
-                        diags,
-                    ) else {
-                        return;
+                    // `type Target = str;` is the one place `str` names a type
+                    // without a `&` in front of it: `Deref::Target` is `?Sized` in
+                    // rustc, and `deref` answers `&str`, which is a value here. Any
+                    // other position that writes `str` stays refused by name.
+                    let ty = if matches!(&assoc.ty, TySrc::Str) {
+                        Some(Ty::Str)
+                    } else {
+                        ty_of(
+                            store,
+                            res,
+                            module,
+                            &assoc.ty,
+                            &scope,
+                            "the type `Target` dereferences to",
+                            assoc.span,
+                            diags,
+                        )
                     };
+                    let Some(ty) = ty else { return };
                     target = Some(ty);
                 }
             }
@@ -7934,6 +7948,16 @@ fn register_impl(
         if !f.generics.params.is_empty() {
             let Some(own) = generic_params(store, res, module, &f.generics, diags) else { continue };
             method_params.extend(own);
+        }
+        // A prelude `Deref`/`DerefMut` impl binds `Target` into the dereference row
+        // rather than into a user binding row, so the block's own scope names it
+        // here: `fn deref(&self) -> &Self::Target` is the signature a crate writes,
+        // and the answer is the `target` this block gave.
+        if let (Some(target), Some(def)) = (target, trait_def) {
+            let is_deref = res.trait_of(def).is_some_and(|decl| decl.prelude && matches!(decl.name.as_str(), "Deref" | "DerefMut"));
+            if is_deref && !bindings.iter().any(|(name, _)| name == "Target") {
+                bindings.push(("Target".to_owned(), target));
+            }
         }
         let method_scope = Scope { params: &method_params, self_ty: Some(self_ty), self_trait: trait_def, bindings: &bindings };
         let Some(sig) = signature_of(store, res, module, f, receiver_ty, &method_scope, span, diags) else { continue };

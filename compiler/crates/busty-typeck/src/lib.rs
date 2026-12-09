@@ -5516,6 +5516,20 @@ impl<'a> Checker<'a> {
             if let Some(view) = self.text_view(span, found.clone()) {
                 return Ok(view);
             }
+            // A type whose own `impl Deref` binds `Target = str` answers a `&str`
+            // position with its `deref` call — the coercion is the resolved row's,
+            // not a list of types this compiler knows by name. A `&T` reads through
+            // its own reference: the deref row is keyed by `T`.
+            let source = match self.representative(found.ty) {
+                Ty::Ref { def, .. } => Ty::Adt(def),
+                Ty::AppRef { app, .. } => Ty::App(app),
+                other => other,
+            };
+            if let Some((call, target)) = self.deref_call(found.clone(), source, span, false) {
+                if target == Ty::Str || self.representative(call.ty) == Ty::Str {
+                    return Ok(call);
+                }
+            }
         }
         // `&OsString` where a `&OsStr` is wanted, and `&PathBuf` where a `&Path`
         // is: rustc's `Deref` impls, which this build does not declare. All four
@@ -6706,6 +6720,24 @@ impl<'a> Checker<'a> {
         if let Some(call) = self.iter_value_call(receiver_expr.clone(), name, args, span, expected)? {
             return Ok(call);
         }
+        // A receiver whose own `impl Deref` binds `Target = str` reads through its
+        // `deref` call first: `n.len()` is `n.deref().len()`, and the string and
+        // slice methods are then the ordinary ones. The target comes from the
+        // resolved row, so a type this compiler has never heard of gets the same
+        // treatment as `String`.
+        if let Ty::Adt(def) = self.representative(receiver_expr.ty) {
+            let derefs_to_text = name != "deref"
+                && name != "deref_mut"
+                && self.res.deref_impl(Ty::Adt(def), false).is_some_and(|row| row.target == Ty::Str);
+            if derefs_to_text {
+                if let Some((call, target)) = self.deref_call(receiver_expr.clone(), Ty::Adt(def), span, false) {
+                    if target == Ty::Str || self.representative(call.ty) == Ty::Str {
+                        receiver_expr = call;
+                        receiver_local = None;
+                    }
+                }
+            }
+        }
         let mut receiver_ty = self.representative(receiver_expr.ty);
         // The receiver's own type is what the method is looked up on: a reference
         // receiver is the pointee's type, an applied type its template.
@@ -7269,13 +7301,20 @@ impl<'a> Checker<'a> {
                             let Some((call, referent)) = self.deref_call(receiver_expr.clone(), base_ty, span, mutable) else {
                                 continue;
                             };
-                            let Ty::Adt(referent) = referent else { continue };
+                            // The target the resolved `Deref` row names is what the
+                            // method is looked up on, whether that is a struct or
+                            // `str`, the one unsized target a `Deref` may bind.
+                            let search = match referent {
+                                Ty::Adt(_) => referent,
+                                Ty::Str => Ty::Str,
+                                _ => continue,
+                            };
                             // Only a dereference that actually finds the method is
                             // taken, and only one whose borrow the method's receiver
                             // fits: `Deref` is tried before `DerefMut`, a `&mut self`
                             // method needs the mutable one, and a wrapper with only
                             // the second must use it.
-                            match self.applicable_method(Ty::Adt(referent), name, span, true) {
+                            match self.applicable_method(search, name, span, true) {
                                 Lookup::Found(found, _) => {
                                     let needs_mutable = matches!(found.receiver, Some(busty_syntax::ReceiverKind::MutRef));
                                     if needs_mutable && !mutable {
@@ -7284,9 +7323,11 @@ impl<'a> Checker<'a> {
                                 }
                                 _ => continue,
                             }
-                            let Ty::Ref { mutable, .. } = call.ty else { continue };
                             receiver_expr = call;
-                            receiver_ty = Ty::Ref { def: referent, mutable };
+                            receiver_ty = match referent {
+                                Ty::Adt(def) => Ty::Ref { def, mutable },
+                                other => other,
+                            };
                             receiver_local = None;
                             through_user_deref = true;
                             continue 'lookup;
@@ -7553,7 +7594,9 @@ impl<'a> Checker<'a> {
             return None;
         };
         let shape = self.shape_of_sig(&method.sig, &inst);
-        let Ty::Ref { def, .. } = shape.ret else { return None };
+        // The call's own type is what `deref` promises — a reference to the target,
+        // which is `&str` when the target is `str` — and the row's target is what a
+        // lookup is then made on.
         let call = TExpr {
             ty: shape.ret,
             span,
@@ -7565,7 +7608,7 @@ impl<'a> Checker<'a> {
                 args: Vec::new(),
             },
         };
-        Some((call, Ty::Adt(def)))
+        Some((call, row.target))
     }
 
     /// Why an expression cannot be an array's element, for a refusal that names

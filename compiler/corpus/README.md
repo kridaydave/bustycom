@@ -448,6 +448,16 @@ because they are runtime behaviour this layer deliberately does not implement:
     busty declining the surface. A box held in a local, a parameter, or a `Box`
     that is itself a temporary base (`mkb().x`, `Box::new(P { .. }).x`) is read
     through as before.
+  - **`str` names a type without a `&` in one place: `Deref::Target`.** rustc's
+    `Deref` binds `Target: ?Sized`, so `impl Deref for T { type Target = str; }`
+    is the shape `semver` writes for its `Prerelease` and `BuildMetadata`. This
+    build reads that binding as its `&str` view, answers `&Self::Target` in the
+    `deref` signature from the block's own binding, and refuses `str` by value
+    everywhere else (`refusals/str_by_value.rs`, rustc's `E0277`):
+    `p48_deref_str_target`, `conformance/corpus/items/deref_str_target.rs`. What is
+    still refused by name: `&mut str`, and a method whose only home is the `str`
+    behind such a `Deref` (`n.len()` where `n` derefs to `str` — the `deref` call
+    itself is what a program writes, `n.deref().len()`).
   - **A reference may point at a container.** `&Vec<T>`, `&mut Vec<T>`, `&String`
     and `&Option<T>` are references whose pointee is the container this checker
     already knows: the layout is one word, a method called through one is the
