@@ -1,6 +1,6 @@
 // kind = "refuse"
 // code = "BUSTY002"
-// stdout = ""
+// stdout = "1\n"
 // exit = 0
 //
 // `MaybeUninit` is declared by the synthesised prelude without a layout this build
