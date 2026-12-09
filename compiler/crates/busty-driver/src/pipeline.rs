@@ -942,6 +942,11 @@ pub struct PhaseStamps {
     /// program's. There are two preludes — `core`'s formatting floor and this
     /// build's `std` — and they count as one library here.
     pub prelude_rows: Option<(u32, u32, u32)>,
+    /// What the allocator was holding at each boundary, taken only for a run that
+    /// asked to be measured. The capacity rows say what a structure costs; this
+    /// says what the process was carrying when the boundary was crossed, which is
+    /// the number a peak is made of.
+    pub heap: Vec<crate::accounting::Reading>,
 }
 
 impl PhaseStamps {
@@ -952,6 +957,7 @@ impl PhaseStamps {
             path: std::env::var_os("BUSTY_PHASE_STAMPS").map(PathBuf::from),
             stop: None,
             prelude_rows: None,
+            heap: Vec::new(),
         }
     }
 
@@ -975,6 +981,9 @@ impl PhaseStamps {
             self.prelude_rows = Some(prelude);
         }
         self.stamps.push(Stamp { phase, vm_hwm_kb, vm_rss_kb, counts: program });
+        if crate::accounting::enabled() {
+            self.heap.push(crate::accounting::boundary(phase.name()));
+        }
     }
 
     /// Write the run's readings as one JSON object. Called on every path out of
@@ -1023,6 +1032,22 @@ impl PhaseStamps {
                 stamp.counts.bodies
             ));
             json.push_str(if i + 1 == self.stamps.len() { "\n" } else { ",\n" });
+        }
+        json.push_str("  ],\n");
+        // The heap rows, at the same boundaries and in the same order as the
+        // stamps above. `live` is allocated-and-not-returned, `peak` is its
+        // high-water mark since the previous boundary, and `ast`/`resolution` are
+        // the capacity rows the pipeline set for that instant. Empty for a run
+        // that did not ask to be measured: a boundary with no reading says so by
+        // the row's absence rather than by a zero.
+        json.push_str("  \"heap\": [\n");
+        for (i, reading) in self.heap.iter().enumerate() {
+            json.push_str(&format!(
+                "    {{\"phase\": \"{}\", \"live\": {}, \"peak\": {}, \"ast\": {}, \"tokens\": {}, \"resolution\": {}}}",
+                reading.phase, reading.live, reading.peak, reading.ast, reading.tokens,
+                reading.resolution
+            ));
+            json.push_str(if i + 1 == self.heap.len() { "\n" } else { ",\n" });
         }
         json.push_str("  ]\n}\n");
         if let Some(parent) = path.parent() {
@@ -1352,6 +1377,11 @@ pub struct Session {
     /// boundary its build never got to reports no reading for it: the number
     /// would describe a phase the run did not enter.
     pub stopped: bool,
+    /// Whether this run was asked to be measured (`--print=busty-memory` or
+    /// `BUSTY_PHASE_STAMPS`). The rows that describe the tree and the resolver are
+    /// only recorded for such a run: an unmeasured run says nothing about what it
+    /// held rather than saying zero.
+    pub accounting: bool,
 }
 
 /// One lowered body: the statement tree the item pass reads, and the names its
@@ -1364,23 +1394,11 @@ pub struct LoweredBody {
 
 impl LoweredBody {
     /// What this body holds, as capacity bytes — a **lower bound**, and labelled
-    /// as one.
-    ///
-    /// A `StmtTree` carries its expression inline, so the statement vector's
-    /// capacity counts every statement row the crate retains from lowering until
-    /// the item pass takes the body. What this does not follow is a `Vec` or a
-    /// `Box` nested *inside* an expression (a call's arguments, a block's
-    /// statements), so the real figure is at or above this one and the row says
-    /// which it is.
+    /// as one. The tree's share is [`BodyTree::capacity_bytes`], the same formula
+    /// the parsed tree's own row is counted with, so the copy a lowering that
+    /// cloned would leave behind and the body table it writes are one basis.
     pub fn resident_bytes(&self) -> u64 {
-        busty_span::vec_capacity_bytes(&self.ast.stmts)
-            + self
-                .ast
-                .tail
-                .as_ref()
-                .map(|tail| std::mem::size_of_val(&**tail) as u64)
-                .unwrap_or(0)
-            + busty_span::vec_capacity_bytes(&self.params)
+        self.ast.capacity_bytes() + busty_span::vec_capacity_bytes(&self.params)
     }
 }
 
@@ -1420,6 +1438,7 @@ impl Session {
             stop_request: std::env::var("BUSTY_STOP_AFTER").ok(),
             stop_after: None,
             stopped: false,
+            accounting: false,
         }
     }
 
@@ -1541,6 +1560,23 @@ fn line_column(text: &str, offset: usize) -> (u32, u32) {
 /// Compile one invocation. Returns rustc's status for it.
 pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     s.error_format_hint = inv.error_format;
+    // A run asked for the memory rows or the phase stamps is asked for the heap
+    // accounting too: the capacity rows say what a structure costs, and the
+    // allocator's own counter is what says how much of the process the named
+    // structures do not explain. Both are opt-in because the counter is per
+    // allocation and the tree walks below are per node.
+    if s.stamps.wanted() || Session::is_print_memory(inv) {
+        s.accounting = true;
+        crate::accounting::enable();
+    }
+    let accounted_ast = |s: &Session, items: &[busty_syntax::ItemTree]| {
+        if s.accounting {
+            crate::accounting::set_tree_rows(
+                busty_syntax::body_bytes(items),
+                busty_syntax::token_bytes(items),
+            );
+        }
+    };
 
     // Flags that were accepted by the parser and cannot be honoured here are
     // refused before any phase runs: an artifact a build asked for and did not
@@ -1652,6 +1688,7 @@ is no point between them to stop at; the boundaries are {}.",
         s.stamps.stamp(Phase::Parse, &s.store, &s.preludes());
         return finish(s, inv, input_path.as_deref());
     };
+    accounted_ast(s, &parsed.items);
     // The crate's own `core`/`std` floor, shipped as source and parsed beside the
     // crate root. It is what `use core::fmt::…` resolves against: this build reads
     // no dependency's metadata, so the formatting traits, the `Formatter` and the
@@ -1740,6 +1777,7 @@ is no point between them to stop at; the boundaries are {}.",
         // later phase sees it. The expansion writes each body back in place, so a
         // refusal is the only thing that can stop the phase.
         let ok = expand_bodies(&mut parsed.items, &mut *s.expansion, &mut s.diags);
+        accounted_ast(s, &parsed.items);
         s.stamps.stamp(Phase::Expand, &s.store, &s.preludes());
         if !ok {
             // A body with a macro this engine cannot expand must not reach a later
@@ -1761,6 +1799,7 @@ is no point between them to stop at; the boundaries are {}.",
         //    the budget, and nothing here is kept per file.
         s.trace.push(Phase::Lower);
         lower(s, &parsed.items);
+        accounted_ast(s, &parsed.items);
     }
     s.stamps.stamp(Phase::Lower, &s.store, &s.preludes());
     if s.stop_at(StopBoundary::Lower) {
@@ -1789,6 +1828,13 @@ is no point between them to stop at; the boundaries are {}.",
     // the `for` loop and the backend all read this table rather than a name.
     if !s.diags.has_errors() && !crate::prelude::classify(&mut s.store, &resolution, &mut s.diags) {
         return stop_at(s, inv, Phase::Resolve, input_path.as_deref());
+    }
+    if s.accounting {
+        crate::accounting::set_rows(
+            busty_syntax::body_bytes(&parsed.items),
+            busty_syntax::token_bytes(&parsed.items),
+            resolution.resident_bytes(),
+        );
     }
     s.stamps.stamp(Phase::Resolve, &s.store, &s.preludes());
 
@@ -4030,6 +4076,19 @@ impl Session {
     pub fn print_memory(&self) {
         for (name, bytes) in self.memory_rows() {
             println!("{name} {bytes}");
+        }
+        // The rows a measured run has and an unmeasured one does not. `ast` is the
+        // parsed item tree's statement storage — the tree the bodies in `bodies`
+        // were lowered from — and `resolution` the resolver's tables; `live_heap`
+        // and `peak_heap` are the allocator's own reading, which counts the bytes
+        // no row above owns.
+        if self.accounting {
+            let (ast, tokens, resolution) = crate::accounting::rows();
+            println!("ast {ast}");
+            println!("tokens {tokens}");
+            println!("resolution {resolution}");
+            println!("live_heap {}", crate::accounting::live());
+            println!("peak_heap {}", crate::accounting::peak_total());
         }
     }
 

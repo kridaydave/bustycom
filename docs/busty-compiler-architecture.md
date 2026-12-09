@@ -670,6 +670,36 @@ saving yet:
 Against the bar the design is comfortable: 5.22x under 831.9 MiB, and 5.00x under
 it with the instance set at its ±2x ceiling.
 
+### What a run is holding, not only what a structure is worth
+
+The rows above price a structure from its own `Vec`s. A peak is not the sum of
+them: the trees between phases, a phase's temporaries and the allocator's slack
+are in the peak and are fields of nothing. `bustc --print=busty-memory` therefore
+prints, for a run that was asked to be measured (`--print=busty-memory` itself, or
+`BUSTY_PHASE_STAMPS`), five more rows beside `store`, `sources`, `diags` and
+`bodies`:
+
+| row | unit | what it is |
+|---|---|---|
+| `ast` | capacity bytes, a lower bound | the statement trees the parsed item list still holds — the tree `bodies` was lowered from, so a lowering that copies shows up here *and* in `bodies` |
+| `tokens` | inline bytes, a lower bound | the token streams every parsed item keeps (`to_token_stream()`), which is the crate's source held a second time as token trees — dead from the end of expansion, and a duplicate of what `sources` holds |
+| `resolution` | capacity bytes, a lower bound | the resolver's tables (`Footprint for Resolution`), read once registration has built them |
+| `live_heap` | bytes | allocated and not yet returned, counted by this driver's global allocator |
+| `peak_heap` | bytes | the high-water mark of `live_heap` over the whole compile |
+
+The same run with `BUSTY_PHASE_STAMPS=<path>` writes a `heap` array beside its
+`stamps`, one row per boundary — `live`, `peak` since the previous boundary, and
+the `ast`/`tokens`/`resolution` capacity rows as they stood at that instant — so a peak can
+be attributed to the region it happened in instead of to the end of the run. The
+gap between `live` and the capacity rows is what no structure owns and is read as
+a residual, never distributed across the rows.
+
+`ast` is the row the residency rule is written against. A body's tree is built
+once, but it is *held* from the moment lowering runs until the item that owns it is
+checked; read beside `bodies`, this row says whether lowering moved each tree into
+the body table or copied it and left the original in the parsed list. It is a row
+with a non-zero value for a region of the compile that must not have one.
+
 ## 11. The crate layout
 
 `compiler/` is its own workspace, beside the evidence: `experiments/` are
