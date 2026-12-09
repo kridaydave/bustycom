@@ -30,3 +30,8 @@ conformance-run.json
 busty_out
 # compiler scratch: a build that writes its metadata beside the crate
 *.rmeta
+
+# The distance measurement: scratch trees, target directories and its artifact
+/distance/work/
+/distance-run.json
+distance.txt

@@ -1286,3 +1286,56 @@ jobs:
             RUN=$(python3 -c 'import json; print(json.load(open("coverage.json"))["path"])')
             if [ -f "$RUN/coverage.md" ]; then cat "$RUN/coverage.md" >> "$GITHUB_STEP_SUMMARY"; fi
           fi
+
+  distance:
+    # How far bustc is from a real dependency tree, at every head. The tree is
+    # `fixtures/distance-tree` (21 pinned crates), the measurement is
+    # `scripts/tree_distance.py`, and a refusal is a row, not a red job: the gate
+    # is only that the attempt measured something. Hosted rather than the box
+    # because the reference arm compiles the tree with rustc, which is the one
+    # thing here that costs a minute.
+    runs-on: ubuntu-24.04
+    needs: build
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/rust-env
+        with:
+          shared-key: compiler
+          workspaces: compiler -> target
+          ir-assembler: true
+          cache-targets: "false"
+
+      - name: Take this run's build
+        uses: actions/download-artifact@v4
+        with:
+          name: busty-build-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/busty-build
+
+      - name: Unpack this run's build
+        shell: bash
+        run: |
+          handoff="$(ls "$RUNNER_TEMP"/busty-build/*.tar)"
+          rm -rf "$RUNNER_TEMP"/tree && mkdir -p "$RUNNER_TEMP"/tree
+          tar -xf "$handoff" -C "$RUNNER_TEMP"/tree
+          root="$(ls -d "$RUNNER_TEMP"/tree/*/ | head -1)"
+          rm -rf compiler/target
+          mv "$root" compiler/target
+          test -x compiler/target/debug/bustc || { echo '::error::the restored build carries no bustc'; exit 2; }
+          find compiler/target -exec touch {} +
+
+      - name: Measure the distance to the tree
+        run: |
+          set -o pipefail
+          ./scripts/tree_distance.py run --profile release --reps 2 --text | tee distance.txt
+          { echo '### distance to a real tree'; echo '```'; cat distance.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the record
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: busty-distance-${{ github.sha }}
+          path: |
+            distance-run.json
+            distance.txt
+          retention-days: 90
