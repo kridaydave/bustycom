@@ -746,10 +746,12 @@ because they are runtime behaviour this layer deliberately does not implement:
     `core::marker::…` or through `std::marker::…`, and `unsafe impl Send for X {}`
     binds (`p44_auto_traits`). The declaration is the whole of it — this build has
     one thread of control, so nothing can break the promise and nothing could check
-    it — and two consequences follow: the safe spelling `impl Send for X {}` is
-    rustc's `E0200` here too (`refusals/safe_impl_of_auto_trait.rs`), and the
-    opposite mistake does not run that way, because `unsafe impl Clone for X` is
-    `E0199` in rustc and accepted here where the trait is not an auto one.
+    it — and both spellings of the mistake run the way rustc's do: the safe
+    spelling `impl Send for X {}` is `E0200` (`refusals/safe_impl_of_auto_trait.rs`)
+    and `unsafe impl Clone for X` is `E0199`
+    (`refusals/unsafe_impl_of_safe_trait.rs`), because `unsafe` is a promise about
+    a trait whose invariants the compiler cannot check and no other trait makes
+    one.
   - **`'static` on an associated type is checked, not assumed.** The check walks the
     binding's fields for a reference, and stops only at a type that contains itself.
     A struct holding one is `E0277` on the binding; a binding that *is* a reference

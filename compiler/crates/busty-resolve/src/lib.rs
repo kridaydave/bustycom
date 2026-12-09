@@ -7598,7 +7598,8 @@ fn register_impl(
     // only an `unsafe impl` write it. `sync` carries the answer rather than naming
     // the trait by itself: a crate may declare a trait of its own called `Send`.
     if let Some(def) = trait_def {
-        if auto_trait(res, store, def) && !tree.unsafety {
+        let auto = auto_trait(res, store, def);
+        if auto && !tree.unsafety {
             diags.error(
                 Code::AUTO_TRAIT_UNSAFE,
                 tree.self_ty_span,
@@ -7606,6 +7607,17 @@ fn register_impl(
                     "the trait `{}` requires an `unsafe impl` declaration",
                     res.trait_name(store, def)
                 ),
+            );
+            return;
+        }
+        // The mirror of E0200: `unsafe` is a promise about a trait whose invariants
+        // the compiler cannot check (`Send`, `Sync`), and writing it for any other
+        // trait claims a contract that trait never made.
+        if !auto && tree.unsafety {
+            diags.error(
+                Code::IMPL_NOT_UNSAFE,
+                tree.self_ty_span,
+                format!("implementing the trait `{}` is not unsafe", res.trait_name(store, def)),
             );
             return;
         }
