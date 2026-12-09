@@ -39,6 +39,9 @@
 
 use std::collections::HashMap;
 
+mod const_fn;
+pub use const_fn::{ConstFn, ConstFns};
+
 use busty_diag::{Code, Diags};
 use busty_meta::MetaIndex;
 use busty_span::{FileId, Footprint, Span};
@@ -586,6 +589,10 @@ pub struct Resolution {
     /// calls. Keyed by the template, since a generic type's glue is one body.
     pub drops: Vec<(DefId, DefId)>,
     pub consts: Vec<ConstDef>,
+    /// The crate's `const fn`s by name, for the folders that evaluate a constant
+    /// initialiser: a call is a constant expression only when its body can be
+    /// evaluated, and that needs the body.
+    pub const_fns: ConstFns,
     /// Whether every `impl` has been read, so a constant's impl can no longer
     /// appear: a length written as an associated constant waits for it silently
     /// and is an error only afterwards.
@@ -4859,6 +4866,13 @@ impl<'a> Scope<'a> {
 /// truth for each function's signature, because a signature is a parsed shape and
 /// not a store row.
 pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diags: &mut Diags) -> Resolution {
+    // Every `const fn` body, before anything is registered: a constant initialiser
+    // that calls one is folded while signatures are read, so the body has to be
+    // reachable then.
+    let mut const_fns = ConstFns::default();
+    for file in files {
+        collect_const_fns(&file.items, &mut const_fns);
+    }
     let mut res = Resolution {
         builtins: Builtins::default(),
         modules: ModuleTree { modules: vec![Module {
@@ -4885,6 +4899,7 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
         derefs: Vec::new(),
         drops: Vec::new(),
         consts: Vec::new(),
+        const_fns,
         consts_settled: false,
         values: Vec::new(),
         places: Vec::new(),
@@ -6449,6 +6464,28 @@ pub fn array_len_value(
     }
 }
 
+/// Collect the crate's `const fn` bodies, recursing through modules. A name two
+/// functions share is not collected: `ConstFns::insert` drops it, because evaluating
+/// the wrong body would answer a wrong number rather than refuse.
+fn collect_const_fns(items: &[busty_syntax::ItemTree], into: &mut ConstFns) {
+    for item in items {
+        match &item.data {
+            busty_syntax::ItemData::Fn(function) if function.constness => {
+                into.insert(
+                    function.name.clone(),
+                    ConstFn { params: function.params.iter().map(|p| p.name.clone()).collect(), body: function.body.clone() },
+                );
+            }
+            busty_syntax::ItemData::Mod(module) => {
+                if let Some(nested) = &module.items {
+                    collect_const_fns(nested, into);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn len_value(
     store: &mut Store,
     res: &mut Resolution,
@@ -6480,10 +6517,20 @@ fn len_value(
             len_cast(value, ty)
         }
         Ek::Call { callee, type_args, args, .. } => {
-            if !args.is_empty() {
-                return Err(LenMiss::Refused(format!("the call `{}` takes an argument", callee.join("::"))));
+            // A call to a `const fn` of this crate is evaluated from its body: that
+            // is what `const` promises, and the arguments are folded first so a call
+            // to a call is the same question one level down.
+            if args.is_empty() {
+                return len_intrinsic(store, res, module, callee, type_args, expr.span);
             }
-            len_intrinsic(store, res, module, callee, type_args, expr.span)
+            if callee.len() == 1 {
+                let mut values = Vec::with_capacity(args.len());
+                for arg in args {
+                    values.push(len_value(store, res, module, arg, seen)?);
+                }
+                return const_fn::call(res, &callee[0], values, 0);
+            }
+            Err(LenMiss::Refused(format!("the call `{}` takes an argument", callee.join("::"))))
         }
         other => Err(LenMiss::Refused(format!("`{other:?}` is not a constant this build folds"))),
     }
@@ -8966,6 +9013,23 @@ fn const_expr(
                 ConstInit::Scalar(value) => Some(*value),
                 // An aggregate constant has no scalar for this one to fold into.
                 ConstInit::Inlined(_) => None,
+            }
+        }
+        // A call to a `const fn` of this crate: folded from the body it names, which
+        // is what makes `const X: u32 = double(21);` a value rather than a refusal.
+        ExprKind::Call { callee, args, .. } if callee.len() == 1 => {
+            let mut values = Vec::with_capacity(args.len());
+            for arg in args {
+                values.push(match const_expr(module, store, res, arg, self_ty, seen)? {
+                    ConstVal::Int(value) => LenVal::Int(value),
+                    ConstVal::Bool(value) => LenVal::Bool(value),
+                    ConstVal::Float(_) => return None,
+                });
+            }
+            match const_fn::call(res, &callee[0], values, 0) {
+                Ok(LenVal::Int(value)) => Some(ConstVal::Int(value)),
+                Ok(LenVal::Bool(value)) => Some(ConstVal::Bool(value)),
+                Err(_) => None,
             }
         }
         // `<u64 as Integer>::MAX_STR_LEN`: the trait names the constant, so the

@@ -1642,7 +1642,10 @@ pub fn check_body(
     for (bit, what) in [
         (def_sig::UNSAFE, "an `unsafe fn`"),
         (def_sig::ABI, "an `extern` function"),
-        (def_sig::CONST, "a `const fn`"),
+        // `const fn` is accepted: the body is checked and compiled like any other
+        // function's, so a call outside a constant is a real call. What `const`
+        // promises is that the same body can be evaluated where a constant is
+        // needed, and that evaluation is the const layer's job, not this check's.
         (def_sig::ASYNC, "an `async fn`"),
     ] {
         if def.sig & bit != 0 {
