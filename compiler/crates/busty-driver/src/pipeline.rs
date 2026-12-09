@@ -2340,7 +2340,15 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // Everything this body calls is a body that has to exist too: a function
         // item is compiled when it is called or when its address is taken, never
         // because it was declared.
-        for callee in busty_mir::callees(&mir) {
+        // A closure's body is a body this compilation emits, so what it calls is
+        // scheduled exactly as the outer body's callees are. Without this a method
+        // only a closure names — `Option::filter(|w| !w.is_empty())` — was
+        // referenced and never compiled, and the link failed on the symbol.
+        let mut reached: Vec<busty_store::DefId> = busty_mir::callees(&mir);
+        for (_, closure_mir) in closure_bodies.iter() {
+            reached.extend(busty_mir::callees(closure_mir));
+        }
+        for callee in reached {
             if scheduled.contains(&callee) {
                 continue;
             }

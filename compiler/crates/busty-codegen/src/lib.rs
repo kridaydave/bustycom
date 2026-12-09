@@ -811,9 +811,13 @@ impl LlvmBackend {
                         | Rvalue::VecWithCapacity { .. }
                         | Rvalue::Capacity(_)
                         | Rvalue::Pop(_)
+                        | Rvalue::PopFront(_)
                         | Rvalue::OptionTag { .. }
                 ) {
                     needs_allocator = true;
+                }
+                if matches!(rvalue, Rvalue::PopFront(_)) && !needed_libc.contains(&"llvm.memcpy") {
+                    needed_libc.push("llvm.memcpy");
                 }
                 let Rvalue::Call { callee, .. } = rvalue else { continue };
                 match callee {
@@ -954,6 +958,7 @@ impl LlvmBackend {
                     | Rvalue::VecNew { .. }
                     | Rvalue::Capacity(_)
                     | Rvalue::Pop(_)
+                    | Rvalue::PopFront(_)
                     | Rvalue::Closure { .. }
                     | Rvalue::StringNew
                     | Rvalue::StringView(_)
@@ -1783,6 +1788,49 @@ impl LlvmBackend {
                         let cap = temps.next();
                         ir.push_str(&format!("  %{cap} = load i64, ptr {cap_slot}\n"));
                         ir.push_str(&format!("  store i64 %{cap}, ptr %l{}\n", dest.0));
+                    }
+                    // `v.next()`: the first live element, with everything after it
+                    // moved down one place — the vector keeps the rest, which is
+                    // where a materialised iterator's cursor would be.
+                    Rvalue::PopFront(place) => {
+                        let (_, len_slot, _, ptr_slot) = vec_words(item, place, &mut temps, &mut ir)?;
+                        let option_ty = item.llvm(dest_ty);
+                        let Ty::Option { elem } = dest_ty else {
+                            return Err("a first element read into a value that is not an option".to_owned());
+                        };
+                        let elem_ty = item.llvm(elem.ty());
+                        let len = temps.next();
+                        ir.push_str(&format!("  %{len} = load i64, ptr {len_slot}\n"));
+                        let empty = temps.next();
+                        ir.push_str(&format!("  %{empty} = icmp eq i64 %{len}, 0\n"));
+                        let (none_bb, some_bb, join_bb) = (temps.next(), temps.next(), temps.next());
+                        ir.push_str(&format!("  br i1 %{empty}, label %{none_bb}, label %{some_bb}\n"));
+                        ir.push_str(&format!("{none_bb}:\n"));
+                        ir.push_str(&format!("  store {option_ty} zeroinitializer, ptr %l{}\n", dest.0));
+                        ir.push_str(&format!("  br label %{join_bb}\n"));
+                        ir.push_str(&format!("{some_bb}:\n"));
+                        let data = temps.next();
+                        ir.push_str(&format!("  %{data} = load ptr, ptr {ptr_slot}\n"));
+                        let value = temps.next();
+                        ir.push_str(&format!("  %{value} = load {elem_ty}, ptr %{data}\n"));
+                        let rest = temps.next();
+                        ir.push_str(&format!("  %{rest} = sub i64 %{len}, 1\n"));
+                        let size = elem_bytes(item, elem).max(1);
+                        let from = temps.next();
+                        ir.push_str(&format!("  %{from} = getelementptr inbounds {elem_ty}, ptr %{data}, i64 1\n"));
+                        let bytes = temps.next();
+                        ir.push_str(&format!("  %{bytes} = mul i64 %{rest}, {size}\n"));
+                        ir.push_str(&format!(
+                            "  call void @llvm.memcpy.p0.p0.i64(ptr %{data}, ptr %{from}, i64 %{bytes}, i1 false)\n"
+                        ));
+                        ir.push_str(&format!("  store i64 %{rest}, ptr {len_slot}\n"));
+                        let tagged = temps.next();
+                        ir.push_str(&format!("  %{tagged} = insertvalue {option_ty} undef, i1 true, 0\n"));
+                        let full = temps.next();
+                        ir.push_str(&format!("  %{full} = insertvalue {option_ty} %{tagged}, {elem_ty} %{value}, 1\n"));
+                        ir.push_str(&format!("  store {option_ty} %{full}, ptr %l{}\n", dest.0));
+                        ir.push_str(&format!("  br label %{join_bb}\n"));
+                        ir.push_str(&format!("{join_bb}:\n"));
                     }
                     Rvalue::Pop(place) => {
                         let (_, len_slot, _, ptr_slot) = vec_words(item, place, &mut temps, &mut ir)?;

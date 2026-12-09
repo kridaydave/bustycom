@@ -1384,6 +1384,23 @@ pub mod std {
         }
     }
 
+    /// `std::iter`: the one function a build script chains with. rustc's `once`
+    /// is an iterator over a single item; here it is a one-item `Vec`, which is
+    /// the model the adapters this build has are built on.
+    pub mod iter {
+        /// One value, as a vector of one — rustc's `Iterator::once` in the
+        /// materialised model this build's adapters use.
+        ///
+        /// The declared return type is the argument's own, and the body hands it
+        /// back untouched: every call is rewritten by the checker into the
+        /// one-element vector it builds, so neither is ever reached. They cannot be
+        /// written honestly, because a `Vec` of a bare type parameter is not a type
+        /// this build has.
+        pub fn once<T>(value: T) -> T {
+            value
+        }
+    }
+
     pub mod str {
         // The trait `str::FromStr` is the floor's; `String` implements it, and a
         // crate that imports the trait by name is how it reaches `parse`.
@@ -1624,13 +1641,14 @@ pub fn classify(store: &mut busty_store::Store, res: &busty_resolve::Resolution,
         diags.not_built(span, "the prelude's `std` module did not register");
         return false;
     };
-    let (Some(fs), Some(io), Some(str_mod), Some(result_mod), Some(option_mod), Some(env_mod)) = (
+    let (Some(fs), Some(io), Some(str_mod), Some(result_mod), Some(option_mod), Some(env_mod), Some(iter_mod)) = (
         module(std_mod, "fs"),
         module(std_mod, "io"),
         module(std_mod, "str"),
         module(std_mod, "result"),
         module(std_mod, "option"),
         module(std_mod, "env"),
+        module(std_mod, "iter"),
     ) else {
         diags.not_built(span, "a prelude module did not register");
         return false;
@@ -1663,6 +1681,7 @@ pub fn classify(store: &mut busty_store::Store, res: &busty_resolve::Resolution,
     let fs_create_dir = item(fs, "create_dir", false);
     let fs_remove_dir = item(fs, "remove_dir", false);
     let str_error = item(io, "__busty_strerror", false);
+    let iter_once = item(iter_mod, "once", false);
     let fs_create_dir_all = item(fs, "create_dir_all", false);
     let fs_remove_file = item(fs, "remove_file", false);
     let fs_write = item(fs, "write", false);
@@ -1795,6 +1814,7 @@ pub fn classify(store: &mut busty_store::Store, res: &busty_resolve::Resolution,
         seek_from,
         utf8_error,
         split,
+        iter_once,
         parse_error,
         command,
         output,

@@ -360,6 +360,9 @@ pub enum TExprKind {
     /// `v.pop()`: the last element, and whether there was one. The result is an
     /// `Option<T>`, which `is_some`/`is_none` reads here and nothing else does.
     VecPop(Box<TExpr>),
+    /// `v.next()`: the first element and the rest left behind, which is what a
+    /// materialised iterator's cursor step consumes.
+    VecNext(Box<TExpr>),
     /// `v.clear()`: the live elements' glue, and the length set to 0. The buffer
     /// stays, so the next `push` reuses it.
     VecClear(TPlace),
@@ -372,6 +375,15 @@ pub enum TExprKind {
     /// `o.unwrap_or_else(f)`: the payload, or `f()`. The closure is built where
     /// the call is written and run only where there is no payload.
     OptionUnwrapOrElse { option: Box<TExpr>, closure: Box<TExpr> },
+    /// `o.filter(f)`: the same `Option` when the predicate holds of its payload,
+    /// and `None` otherwise. The predicate is called only where there is a payload.
+    OptionFilter { option: Box<TExpr>, predicate: Box<TExpr> },
+    /// `o.into_iter()`: the payload as a one-item `Vec`, or an empty one.
+    OptionIntoIter { option: Box<TExpr> },
+    /// `a.chain(b)` over two vectors: `a`'s elements, then `b`'s.
+    VecChain { first: Box<TExpr>, second: Box<TExpr> },
+    /// `iter::once(v)`: a vector of one.
+    VecOnce { value: Box<TExpr> },
     /// `o.is_some()` / `o.is_none()`: the tag of the `Option` a `pop` returned.
     OptionTag { value: Box<TExpr>, negated: bool },
     /// `s.split(c)`: the iterator whose `next` answers the segments between
@@ -1032,6 +1044,17 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(option);
             shift_expr(closure);
         }
+        TExprKind::OptionFilter { option, predicate } => {
+            shift_expr(option);
+            shift_expr(predicate);
+        }
+        TExprKind::OptionIntoIter { option } => shift_expr(option),
+        TExprKind::VecChain { first, second } => {
+            shift_expr(first);
+            shift_expr(second);
+        }
+        TExprKind::VecOnce { value } => shift_expr(value),
+        TExprKind::VecNext(value) => shift_expr(value),
         TExprKind::Int(_)
         | TExprKind::Float(_)
         | TExprKind::Bool(_)
@@ -5200,6 +5223,9 @@ impl<'a> Checker<'a> {
                     refusal(self.diags, callee_span, &format!("calling `{}`, which is not a function", callee.join("::")));
                     return Err(());
                 };
+                if let Some(rw) = self.check_iter_once(def, args, span)? {
+                    return Ok(rw);
+                }
                 let (shape, checked, inst) = self.bind_generics(&sig, def, type_args, args, span)?;
                 return Ok(TExpr { ty: shape.ret, span, kind: TExprKind::Call { callee: def, inst, args: checked } });
             }
@@ -5302,6 +5328,9 @@ impl<'a> Checker<'a> {
             }
             return Err(());
         };
+        if let Some(rw) = self.check_iter_once(def, args, span)? {
+            return Ok(rw);
+        }
         let Some(sig) = self.sig_of(def) else {
             refusal(self.diags, callee_span, &format!("calling `{callee}`, which is not a function"));
             return Err(());
@@ -5339,6 +5368,30 @@ impl<'a> Checker<'a> {
             return Err(());
         }
         Ok(TExpr { ty: sig.ret, span, kind: TExprKind::Call { callee: def, inst, args: checked } })
+    }
+
+    /// `iter::once(value)`: a one-item vector, which is this build's model of
+    /// rustc's iterator over one item. The prelude's declaration is a stub, because
+    /// a body generic in `T` cannot hold a `Vec<T>` here — so the call is rewritten
+    /// into the vector it builds, whichever spelling resolved to it.
+    fn check_iter_once(&mut self, def: DefId, args: &[ExprTree], span: Span) -> Result<Option<TExpr>, ()> {
+        if self.store.prelude.map(|p| p.iter_once) != Some(def) {
+            return Ok(None);
+        }
+        if args.len() != 1 {
+            self.diags.error(
+                Code::WRONG_ARG_COUNT,
+                span,
+                format!("this function takes 1 argument but {} were supplied", args.len()),
+            );
+            return Err(());
+        }
+        let value = self.check_expr(&args[0], None)?;
+        let Some(elem) = ElemTy::of(self.representative(value.ty)) else {
+            refusal(self.diags, span, &format!("`iter::once` of a `{}`", self.shown(value.ty)));
+            return Err(());
+        };
+        Ok(Some(TExpr { ty: Ty::Vec { elem }, span, kind: TExprKind::VecOnce { value: Box::new(value) } }))
     }
 
     /// Check a call's arguments and settle its generic arguments: one open generic
@@ -7106,6 +7159,41 @@ impl<'a> Checker<'a> {
         // them and no trait provides them.
         match base_ty {
             Ty::Vec { elem } => {
+                // `a.chain(b)`: `a`'s elements, then `b`'s. rustc's is an adapter
+                // over two iterators; here both sides are vectors and the answer is
+                // a third, so the method consumes both — and a temporary needs no
+                // place, which is what lets `x.into_iter().chain(y)` read.
+                if name == "chain" && args.len() == 1 {
+                    let other = self.check_expr(&args[0], None)?;
+                    // rustc's `chain` takes any `IntoIterator`, and the one this
+                    // build's callers pass beside a vector is an `Option` — whose
+                    // materialised answer is the vector of nought or one it becomes.
+                    let second = match self.representative(other.ty) {
+                        Ty::Option { elem: held } if held == elem => TExpr {
+                            ty: Ty::Vec { elem },
+                            span: other.span,
+                            kind: TExprKind::OptionIntoIter { option: Box::new(other) },
+                        },
+                        _ => self.coerce(span, receiver_expr.ty, other)?,
+                    };
+                    if self.representative(second.ty) != self.representative(receiver_expr.ty) {
+                        self.diags.error(
+                            Code::TYPE_MISMATCH,
+                            span,
+                            format!(
+                                "mismatched types: expected `{}`, found `{}`",
+                                self.shown(receiver_expr.ty),
+                                self.shown(second.ty)
+                            ),
+                        );
+                        return Err(());
+                    }
+                    return Ok(TExpr {
+                        ty: receiver_expr.ty,
+                        span,
+                        kind: TExprKind::VecChain { first: Box::new(receiver_expr), second: Box::new(second) },
+                    });
+                }
                 // A captured vector lives in the closure's environment, not in a
                 // frame slot of its own body: the same walk the path form takes.
                 let env_local = self.closure.as_ref().map(|closure| closure.env_local);
@@ -7128,7 +7216,7 @@ impl<'a> Checker<'a> {
                 let through = |place: &TPlace, ty: Ty| TExpr { ty, span: receiver_expr.span, kind: TExprKind::Read { place: place.clone() } };
                 let arity = match name {
                     "push" => 1,
-                    "len" | "capacity" | "pop" | "clear" => 0,
+                    "len" | "capacity" | "pop" | "next" | "clear" => 0,
                     _ => usize::MAX,
                 };
                 if arity != usize::MAX && arity != args.len() {
@@ -7188,6 +7276,15 @@ impl<'a> Checker<'a> {
                         writer(self)?;
                         let value = through(&place, receiver_expr.ty);
                         return Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::VecPop(Box::new(value)) });
+                    }
+                    // `v.next()`: the vector read as a materialised iterator — its
+                    // first element, with the rest left in the vector for the next
+                    // call. rustc's `Iterator::next` on the adapters these build is
+                    // the same value: an adapter's cursor is where the rest lives.
+                    "next" => {
+                        writer(self)?;
+                        let value = through(&place, receiver_expr.ty);
+                        return Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::VecNext(Box::new(value)) });
                     }
                     "clear" => {
                         writer(self)?;
@@ -7444,6 +7541,61 @@ impl<'a> Checker<'a> {
                         ty: elem_ty,
                         span,
                         kind: TExprKind::OptionUnwrapOr { option: Box::new(receiver_expr), default: Box::new(default) },
+                    });
+                }
+                // `o.filter(|v| ..)`: the closure reads the payload by reference
+                // and answers whether to keep it. rustc's bound is
+                // `FnOnce(&T) -> bool`, and a closure written in place is checked
+                // against exactly that.
+                if let ("filter", 1) = (name, args.len()) {
+                    let elem_ty = elem.ty();
+                    let seen = match elem {
+                        ElemTy::Adt(def) => Ty::Ref { def, mutable: false },
+                        other => Ty::PrimRef { elem: other, mutable: false },
+                    };
+                    let hint = FnSig { params: vec![seen], ret: Ty::Bool };
+                    let predicate = match &args[0].kind {
+                        ExprKind::Closure { params, body, by_move, ret } => {
+                            self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
+                        }
+                        _ => self.check_expr(&args[0], None)?,
+                    };
+                    let Some(sig) = self.callable_sig(predicate.ty) else {
+                        self.diags.error(
+                            Code::NOT_CALLABLE,
+                            span,
+                            format!("expected a closure, found `{}`", self.shown(predicate.ty)),
+                        );
+                        return Err(());
+                    };
+                    if sig.params.len() != 1 {
+                        self.diags.error(
+                            Code::CLOSURE_WRONG_ARG_COUNT,
+                            span,
+                            format!(
+                                "this function takes {} argument{} but 0 were supplied",
+                                sig.params.len(),
+                                if sig.params.len() == 1 { "" } else { "s" }
+                            ),
+                        );
+                        return Err(());
+                    }
+                    if !self.expr_diverges(&predicate) {
+                        self.expect(span, seen, Some(sig.params[0]))?;
+                        self.expect(span, Ty::Bool, Some(sig.ret))?;
+                    }
+                    return Ok(TExpr {
+                        ty: Ty::Option { elem },
+                        span,
+                        kind: TExprKind::OptionFilter { option: Box::new(receiver_expr), predicate: Box::new(predicate) },
+                    });
+                }
+                // `o.into_iter()`: the payload as a one-item vector, or none.
+                if let ("into_iter", 0) = (name, args.len()) {
+                    return Ok(TExpr {
+                        ty: Ty::Vec { elem },
+                        span,
+                        kind: TExprKind::OptionIntoIter { option: Box::new(receiver_expr) },
                     });
                 }
                 // `o.unwrap_or_else(|| ..)`: the closure answers the payload's type,
@@ -14745,6 +14897,17 @@ impl Finalize<'_> {
                 self.expr(option, false);
                 self.expr(closure, false);
             }
+            TExprKind::OptionFilter { option, predicate } => {
+                self.expr(option, false);
+                self.expr(predicate, false);
+            }
+            TExprKind::OptionIntoIter { option } => self.expr(option, false),
+            TExprKind::VecChain { first, second } => {
+                self.expr(first, false);
+                self.expr(second, false);
+            }
+            TExprKind::VecOnce { value } => self.expr(value, false),
+            TExprKind::VecNext(value) => self.expr(value, false),
             TExprKind::ForVec { vec, body, .. } => {
                 self.expr(vec, false);
                 self.block(body);
