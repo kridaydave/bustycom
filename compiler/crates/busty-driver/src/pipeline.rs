@@ -917,6 +917,10 @@ fn prelude_rows(store: &Store, file: busty_span::FileId) -> Counts {
 pub struct PhaseStamps {
     pub stamps: Vec<Stamp>,
     pub path: Option<PathBuf>,
+    /// The `BUSTY_STOP_AFTER` boundary this run was asked for and whether it was
+    /// reached, written beside the readings so a stopped run can never be read as
+    /// a finished one.
+    pub stop: Option<(String, bool)>,
     /// The synthesised preludes' own `(defs, hir, bodies)`, read with the first
     /// stamp: the library's share of a store whose rows are otherwise the
     /// program's. There are two preludes — `core`'s formatting floor and this
@@ -930,6 +934,7 @@ impl PhaseStamps {
         PhaseStamps {
             stamps: Vec::new(),
             path: std::env::var_os("BUSTY_PHASE_STAMPS").map(PathBuf::from),
+            stop: None,
             prelude_rows: None,
         }
     }
@@ -983,7 +988,14 @@ impl PhaseStamps {
                 "  \"prelude_rows\": {{\"defs\": {defs}, \"hir\": {hir}, \"bodies\": {bodies}}},\n"
             ));
         }
-        json.push_str("  \"stamps\": [\n");
+        if let Some((boundary, reached)) = &self.stop {
+        json.push_str(&format!(
+            "  \"stop_after\": {}, \"stop_reached\": {},\n",
+            json_string(boundary),
+            reached
+        ));
+    }
+    json.push_str("  \"stamps\": [\n");
         for (i, stamp) in self.stamps.iter().enumerate() {
             json.push_str(&format!(
                 "    {{\"phase\": \"{}\", \"vm_hwm_kb\": {}, \"vm_rss_kb\": {}, \"defs\": {}, \"hir\": {}, \"bodies\": {}}}",
@@ -1217,6 +1229,63 @@ fn link_inputs(inv: &Invocation) -> Vec<PathBuf> {
     inputs
 }
 
+/// A boundary a `BUSTY_STOP_AFTER` run can stop at.
+///
+/// The pipeline fuses the per-item phases: typeck, MIR, borrowck, mono and codegen
+/// run per item inside one pass, and its stamps record the first item's boundaries
+/// rather than five separable regions. So the stop points are the boundaries
+/// between regions — and nothing else: a request to stop at `mir` is refused by
+/// name, because the run cannot be stopped between two phases that never separate.
+/// A stopped run writes no artifact; what it is and what it is not.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum StopBoundary {
+    Parse,
+    Expand,
+    Lower,
+    Resolve,
+    Coherence,
+    /// The end of the fused per-item pass (typeck through codegen, per item).
+    Items,
+    Link,
+}
+
+impl StopBoundary {
+    pub fn name(self) -> &'static str {
+        match self {
+            StopBoundary::Parse => "parse",
+            StopBoundary::Expand => "expand",
+            StopBoundary::Lower => "lower",
+            StopBoundary::Resolve => "resolve",
+            StopBoundary::Coherence => "coherence",
+            StopBoundary::Items => "items",
+            StopBoundary::Link => "link",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<StopBoundary> {
+        match name {
+            "parse" => Some(StopBoundary::Parse),
+            "expand" => Some(StopBoundary::Expand),
+            "lower" => Some(StopBoundary::Lower),
+            "resolve" => Some(StopBoundary::Resolve),
+            "coherence" => Some(StopBoundary::Coherence),
+            "items" => Some(StopBoundary::Items),
+            "link" => Some(StopBoundary::Link),
+            _ => None,
+        }
+    }
+
+    pub fn names() -> &'static str {
+        "parse, expand, lower, resolve, coherence, items, link"
+    }
+
+    /// Whether this boundary is a phase the pipeline runs as its own region.
+    /// The fused phases are named as such rather than mapped onto a neighbour.
+    pub fn fused_phase(name: &str) -> bool {
+        matches!(name, "typeck" | "mir" | "borrowck" | "mono" | "codegen")
+    }
+}
+
 /// The one state object the whole compilation shares, plus the two seams.
 pub struct Session {
     pub diags: Diags,
@@ -1257,6 +1326,16 @@ pub struct Session {
     /// measured per-body cost is a statement about; `None` is a body already
     /// emitted.
     pub bodies: Vec<Option<LoweredBody>>,
+    /// The boundary `BUSTY_STOP_AFTER` asked this run to stop at, as written.
+    /// Resolved against [`StopBoundary`] before any phase runs, so an unknown
+    /// name is refused rather than silently ignored.
+    pub stop_request: Option<String>,
+    /// The boundary this run stops at, once the request is known to name one.
+    pub stop_after: Option<StopBoundary>,
+    /// Whether the stop boundary was actually reached. A run asked to stop at a
+    /// boundary its build never got to reports no reading for it: the number
+    /// would describe a phase the run did not enter.
+    pub stopped: bool,
 }
 
 /// One lowered body: the statement tree the item pass reads, and the names its
@@ -1300,6 +1379,30 @@ impl Session {
             objects: 0,
             written: Vec::new(),
             bodies: Vec::new(),
+            stop_request: std::env::var("BUSTY_STOP_AFTER").ok(),
+            stop_after: None,
+            stopped: false,
+        }
+    }
+
+    /// Whether this run was asked to stop at a boundary it never reached: the
+    /// counter print and the stamps are refused for such a run, because both would
+    /// describe a moment the build never had.
+    pub fn refused_stop(&self) -> bool {
+        self.stop_after.is_some() && !self.stopped
+    }
+
+    /// Whether the caller asked this run to stop at `boundary`, marking it reached.
+    ///
+    /// Called at each boundary the pipeline has; a run that is asked to stop at a
+    /// boundary it never reaches leaves `stopped` false, and `finish` refuses the
+    /// reading rather than reporting the boundary that was reached in its place.
+    pub fn stop_at(&mut self, boundary: StopBoundary) -> bool {
+        if self.stop_after == Some(boundary) {
+            self.stopped = true;
+            true
+        } else {
+            false
         }
     }
 
@@ -1390,6 +1493,35 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     if inv.emit.llvm_ir || inv.emit.asm {
         s.diags.error(Code::UNSUPPORTED, Span::DUMMY, "--emit=llvm-ir|asm is not implemented in this build");
         return finish(s, inv, None);
+    }
+    if let Some(request) = s.stop_request.clone() {
+        match StopBoundary::from_name(&request) {
+            Some(boundary) => s.stop_after = Some(boundary),
+            None if StopBoundary::fused_phase(&request) => {
+                s.diags.error(
+                    Code::UNSUPPORTED,
+                    Span::DUMMY,
+                    format!(
+                        "BUSTY_STOP_AFTER={request}: `{request}` is not a boundary this pipeline has. \
+The per-item phases (typeck, mir, borrowck, mono, codegen) run fused inside one pass, so there \
+is no point between them to stop at; the boundaries are {}.",
+                        StopBoundary::names()
+                    ),
+                );
+                return finish(s, inv, None);
+            }
+            None => {
+                s.diags.error(
+                    Code::UNSUPPORTED,
+                    Span::DUMMY,
+                    format!(
+                        "BUSTY_STOP_AFTER={request}: no such boundary; the boundaries are {}",
+                        StopBoundary::names()
+                    ),
+                );
+                return finish(s, inv, None);
+            }
+        }
     }
     if inv.codegen.lto != "off" {
         s.diags.error(
@@ -1519,6 +1651,9 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         }
     }
     s.stamps.stamp(Phase::Parse, &s.store, &s.preludes());
+    if s.stop_at(StopBoundary::Parse) {
+        return finish(s, inv, input_path.as_deref());
+    }
 
     // 3. Expand: item-level macros, then every body's, then the derives — a proc
     //    macro produces items, and everything after this phase sees the items that
@@ -1557,6 +1692,9 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
             // code, and the build stops here.
             return stop_at(s, inv, Phase::Expand, input_path.as_deref());
         }
+        if s.stop_at(StopBoundary::Expand) {
+            return finish(s, inv, input_path.as_deref());
+        }
         // A test build gets its `main` from here, not from the crate: the harness
         // calls every `#[test]` the tree holds. It runs after expansion, because a
         // test a macro writes is as much a test as one written in the file, and
@@ -1570,6 +1708,9 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         lower(s, &parsed.items);
     }
     s.stamps.stamp(Phase::Lower, &s.store, &s.preludes());
+    if s.stop_at(StopBoundary::Lower) {
+        return finish(s, inv, input_path.as_deref());
+    }
 
     // 5. Register every signature and impl header before a single body is checked.
     s.trace.push(Phase::Resolve);
@@ -1601,6 +1742,9 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     // the build stops at the phase that refused, and says that it did.
     if s.diags.has_errors() {
         return stop_at(s, inv, Phase::Resolve, input_path.as_deref());
+    }
+    if s.stop_at(StopBoundary::Resolve) {
+        return finish(s, inv, input_path.as_deref());
     }
 
     // A binary crate without a `main` is rustc's E0601 on every artifact path,
@@ -1677,6 +1821,9 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         "the coherence index and the store disagree on how many impls are trait impls"
     );
     s.stamps.stamp(Phase::Coherence, &s.store, &s.preludes());
+    if !s.diags.has_errors() && s.stop_at(StopBoundary::Coherence) {
+        return finish(s, inv, input_path.as_deref());
+    }
 
     // 6b. Every module-level constant, read or not: rustc checks each item, and a
     //     constant whose value is not a constant expression or is of the wrong
@@ -2064,6 +2211,9 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     if s.diags.has_errors() {
         return finish(s, inv, input_path.as_deref());
     }
+    if s.stop_at(StopBoundary::Items) {
+        return finish(s, inv, input_path.as_deref());
+    }
 
     // 8. Artifacts: metadata, dep-info, and the link.
     if inv.emit.metadata {
@@ -2169,6 +2319,9 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
             return finish(s, inv, input_path.as_deref());
         }
         s.stamps.stamp(Phase::Link, &s.store, &s.preludes());
+        if s.stop_at(StopBoundary::Link) {
+            return finish(s, inv, input_path.as_deref());
+        }
     }
 
     finish(s, inv, input_path.as_deref())
@@ -3741,6 +3894,34 @@ fn stop_at(s: &mut Session, inv: &Invocation, phase: Phase, input: Option<&Path>
 }
 
 fn finish(s: &mut Session, inv: &Invocation, input: Option<&Path>) -> Status {
+    // A stop boundary the build never reached has no reading: the arenas at that
+    // moment do not exist, and reporting the last boundary reached instead would
+    // print a number for a phase this run never entered.
+    if let Some(wanted) = s.stop_after {
+        if !s.stopped {
+            // The fused per-item phases all enter the trace before the pass runs,
+            // so naming the last of them would blame a phase the failure is not
+            // about. The pass is named as one region, which is what it is.
+            let reached = match s.trace.last() {
+                Some(Phase::Typeck | Phase::Mir | Phase::BorrowCheck | Phase::Mono | Phase::Codegen) => {
+                    "the per-item pass"
+                }
+                Some(phase) => phase.name(),
+                None => "nothing",
+            };
+            s.diags.error(
+                Code::NOT_BUILT,
+                Span::DUMMY,
+                format!(
+                    "the stop boundary `{}` was not reached: the build stopped at `{}`, so no \
+reading is reported for `{}`",
+                    wanted.name(),
+                    reached,
+                    wanted.name()
+                ),
+            );
+        }
+    }
     if s.diags.has_errors() {
         // A build that did not finish leaves nothing of its own behind: the objects
         // it wrote are this run's, and a later link could otherwise find one for a
@@ -3748,6 +3929,12 @@ fn finish(s: &mut Session, inv: &Invocation, input: Option<&Path>) -> Status {
         for path in s.written.drain(..) {
             let _ = std::fs::remove_file(path);
         }
+    }
+    if s.stop_after.is_some() {
+        s.stamps.stop = Some((
+            s.stop_after.map(|b| b.name().to_owned()).unwrap_or_default(),
+            s.stopped,
+        ));
     }
     if s.stamps.wanted() {
         if let Err(e) = s.stamps.write(inv, input) {
@@ -4864,6 +5051,61 @@ mod tests {
         assert_eq!(crate_rows(&s).0, 2, "two structs, and no body");
     }
 
+    /// A run asked to stop at a boundary it has stops there and says so: the
+    /// trace ends at that region and no later phase is entered.
+    #[test]
+    fn a_stop_boundary_ends_the_run_at_that_boundary() {
+        let path = write_crate("pub fn run(x: u64) -> u64 { x }");
+        let inv = inv_for(&path, "--emit=metadata");
+        let mut s = session_with(&inv);
+        s.stop_request = Some("resolve".to_owned());
+        assert_eq!(compile(&inv, &mut s), Status::Success);
+        assert_eq!(s.trace.last(), Some(&Phase::Resolve), "the run stopped at its boundary");
+        assert!(s.stopped, "a reached stop is recorded as reached");
+        assert!(!s.refused_stop());
+    }
+
+    /// A boundary the build never reached has no reading: the run fails and names
+    /// the boundary rather than reporting the last one it did reach.
+    #[test]
+    fn a_stop_boundary_the_build_never_reached_reports_no_reading() {
+        let path = write_crate("pub fn run() -> u64 { missing_function() }");
+        let inv = inv_for(&path, "--emit=metadata");
+        let mut s = session_with(&inv);
+        s.stop_request = Some("link".to_owned());
+        assert_eq!(compile(&inv, &mut s), Status::Failure);
+        assert!(!s.stopped, "a boundary the build never reached is not recorded as reached");
+        assert!(s.refused_stop(), "and its counters are refused");
+        let said = s
+            .diags
+            .items()
+            .iter()
+            .filter(|d| d.level == busty_diag::Level::Error)
+            .map(|d| d.message.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            said.contains("the stop boundary `link` was not reached"),
+            "the refusal names the boundary: {said}"
+        );
+    }
+
+    /// The per-item phases are fused, so a request to stop between two of them is
+    /// refused by name instead of stopping at a neighbour and calling it that.
+    #[test]
+    fn a_fused_phase_is_refused_as_a_stop_boundary() {
+        let path = write_crate("pub fn run(x: u64) -> u64 { x }");
+        let inv = inv_for(&path, "--emit=metadata");
+        let mut s = session_with(&inv);
+        s.stop_request = Some("mir".to_owned());
+        assert_eq!(compile(&inv, &mut s), Status::Failure);
+        assert!(s.trace.is_empty(), "the request is refused before any phase runs");
+        let said = first_error(&s).message.clone();
+        assert!(said.contains("fused"), "the refusal names the fusion: {said}");
+        assert!(said.contains("parse, expand, lower, resolve, coherence, items, link"),
+                "and lists the boundaries that are stop points: {said}");
+    }
+
     /// A flag that asks for an artifact this build cannot write is refused, not
     /// ignored: a build that silently drops `--emit=llvm-ir` produced no file.
     #[test]
@@ -4918,7 +5160,7 @@ mod tests {
         let inv = inv_for(&path, "--emit=link");
         let mut s = session_with(&inv);
         let stamp_path = std::env::temp_dir().join(format!("bustc-stamps-{}.json", std::process::id()));
-        s.stamps = PhaseStamps { stamps: Vec::new(), path: Some(stamp_path.clone()), prelude_rows: None };
+        s.stamps = PhaseStamps { stamps: Vec::new(), path: Some(stamp_path.clone()), stop: None, prelude_rows: None };
         assert_eq!(compile(&inv, &mut s), Status::Success);
         let text = std::fs::read_to_string(&stamp_path).expect("the run wrote its stamps");
         let _ = std::fs::remove_file(&stamp_path);

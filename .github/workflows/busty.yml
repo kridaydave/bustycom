@@ -913,6 +913,32 @@ jobs:
         env:
           SHAPE_SIZES: 5k,10k
 
+      - name: Read the arenas at each boundary the pipeline has
+        # The shape study above says which input dimension carries the slope; this
+        # says where in the compile it is made. `BUSTY_STOP_AFTER=<boundary>` makes
+        # bustc finish that region and return before the next one, and
+        # `--print=busty-memory` reads the store/sources/diags counters there.
+        #
+        # Two properties are the compiler's, not this step's: a boundary the build
+        # did not reach refuses with `the stop boundary ... was not reached` and
+        # prints no counters at all, and a request for a fused phase (`mir`,
+        # `mono`, ...) is refused by name because the per-item phases never
+        # separate. So a row can only ever carry a reading for a region the build
+        # actually entered.
+        #
+        # 5k and four boundaries: each row is a whole compile, and bustc is a debug
+        # build, so the ladder's 10k sizes would cost half an hour for a table the
+        # 5k size already separates.
+        run: |
+          set -o pipefail
+          mkdir -p memory/phases
+          ./scripts/phase_peak.py --shapes "$PHASE_SHAPES" --size 5k \
+            --boundaries parse,lower,items,link --out memory/phases --text \
+            | tee memory/phases/stdout.txt
+          cat memory/phases/summary.md >> "$GITHUB_STEP_SUMMARY"
+        env:
+          PHASE_SHAPES: items,statements,instantiations
+
       - name: Generate the tiers, measure the peaks, gate them
         # Peak RSS and byte counts only. Wall is recorded and never gated: a
         # shared runner cannot claim it. A tenth of every hello and mid peak is

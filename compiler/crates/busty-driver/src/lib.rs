@@ -131,7 +131,10 @@ pub fn run<I: IntoIterator<Item = std::ffi::OsString>>(args: I) -> Status {
 
     let mut session = Session::new(&inv);
     let status = pipeline::compile(&inv, &mut session);
-    if Session::is_print_memory(&inv) {
+    // A run asked to stop at a boundary it never reached has no reading for it:
+    // printing the last boundary's counters instead would be a number for a
+    // moment this build did not have.
+    if Session::is_print_memory(&inv) && !session.refused_stop() {
         session.print_memory();
     }
     session.emit(std::io::stderr()).unwrap_or(());
