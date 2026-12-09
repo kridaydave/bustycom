@@ -859,6 +859,40 @@ impl Resolution {
                     (false, true) => format!("&mut dyn {trait_name}"),
                 }
             }
+            // A container is named by its element under this module's own spelling,
+            // so a diagnostic that ends at a field's type reads `[MaybeUninit<u8>; 40]`
+            // rather than `[{struct}; 40]`: `Ty::name` renders an element it cannot
+            // see into as `{struct}`, and a store is not needed for the ones here.
+            Ty::Array { elem, len } => format!("[{}; {len}]", self.ty_name(elem.ty())),
+            Ty::Slice { elem, mutable: false } => format!("&[{}]", self.ty_name(elem.ty())),
+            Ty::Slice { elem, mutable: true } => format!("&mut [{}]", self.ty_name(elem.ty())),
+            Ty::Vec { elem } => format!("Vec<{}>", self.ty_name(elem.ty())),
+            Ty::Option { elem } => format!("Option<{}>", self.ty_name(elem.ty())),
+            // An instantiation is named by its template and its arguments —
+            // `MaybeUninit<u8>`, not `{struct}` — because the type is the whole of
+            // what a diagnostic like `field `bytes` has type `[MaybeUninit<u8>; 40]`
+            // is telling a reader. An argument this cannot spell keeps its own
+            // spelling rather than making the whole name anonymous.
+            Ty::App(id) => match self.apps.get(id as usize) {
+                Some((def, args)) => {
+                    let name = self.adt_name(*def).unwrap_or("{struct}").to_owned();
+                    match args.is_empty() {
+                        true => name,
+                        false => {
+                            let listed: Vec<String> = args.iter().map(|arg| self.ty_name(*arg)).collect();
+                            format!("{name}<{}>", listed.join(", "))
+                        }
+                    }
+                }
+                None => "{struct}".to_owned(),
+            },
+            Ty::AppRef { app, mutable } => {
+                let pointee = self.ty_name(Ty::App(app));
+                match mutable {
+                    true => format!("&mut {pointee}"),
+                    false => format!("&{pointee}"),
+                }
+            }
             other => other.name(),
         }
     }
