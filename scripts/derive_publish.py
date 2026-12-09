@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""Land the files `derive` wrote: on master if master takes them, else in one PR.
+
+The writer is the push job, and master is a protected branch: a push made with the
+default `GITHUB_TOKEN` cannot satisfy the required checks, so `git push origin master`
+answers
+
+    remote: error: GH006: Protected branch update failed for refs/heads/master.
+    remote: - 2 of 2 required status checks are expected.
+
+Leaving that as a red job made every master run read red while the numbers on the page
+were correct, so the job now has a second, ordinary way to land them: commit them to
+`capy/derive` and open the pull request that any other change would open. The direct
+push stays the first attempt — the day the bot gets a bypass, the fallback goes
+dormant without a code change — and the fallback is idempotent: an open derive pull
+request is updated rather than joined by a second one.
+
+Two lines are never the same line: this prints `pushed to master` only when the remote
+branch is the commit it made, and `opened PR #N` / `updated PR #N` only when GitHub
+answered with that number. A run that landed nothing exits non-zero.
+
+    ./scripts/derive_publish.py --write write.json --corpus corpus.json --floors floors.json
+
+Exit 0 when the files are on master or on a branch with a pull request naming them, 2
+when neither happened.
+"""
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+
+# What the writer writes, in the three groups its reports speak for. A group's paths
+# are reverted when its step said nothing moved, because every run restamps `host` and
+# `measured_at` and `git diff` is therefore never quiet.
+FILES = ("conformance/scoreboard.json", "conformance/floor.json", "README.md",
+         "compiler/corpus/floor.tsv", "compiler/corpus/README.md")
+
+BRANCH = "capy/derive"
+SUBJECT = "chore(derived): re-measure the conformance corpus and raise the floors"
+
+
+def said(path, key, default=None):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f).get(key, default)
+    except (OSError, ValueError):
+        return default
+
+
+def groups(write="write.json", corpus="corpus.json", floors="floors.json"):
+    """Which of the three groups moved, from the reports the steps before this wrote."""
+    return [
+        (["conformance/scoreboard.json", "conformance/floor.json", "README.md"],
+         said(write, "changed", False) is True),
+        (["compiler/corpus/README.md"], said(corpus, "written") is not None),
+        (["compiler/corpus/floor.tsv"], said(floors, "raised", False) is True),
+    ]
+
+
+def shell_runner(cwd=None):
+    def run(argv):
+        done = subprocess.run(argv, cwd=cwd or ROOT, capture_output=True, text=True)
+        return done.returncode, (done.stdout or "") + (done.stderr or "")
+    return run
+
+
+def publish(run, note, subject=SUBJECT, branch=BRANCH, moved=None, run_url=None, root=None):
+    """Land the derived files and say which door they went through.
+
+    `run(argv)` returns `(returncode, output)`; `note(line)` writes one line to the
+    job summary. Both are injected so this can be tested without git, GitHub or a
+    compiler — the two paths a derived file can take are the whole of it. `root` is
+    where the files live; it defaults to this checkout and exists so a test can point
+    the fallback at a directory of its own. A test that let it write into the
+    repository emptied the committed artifacts and failed nine derived-gate tests
+    behind it, which is this argument's whole reason.
+    """
+    root = ROOT if root is None else root
+    moved = groups() if moved is None else moved
+    for paths, changed in moved:
+        if not changed:
+            run(["git", "checkout", "--"] + paths)
+    # Scoped to the five files: a working tree carrying someone else's untracked
+    # scratch is not a measurement that moved, and asking about all of it would make
+    # this commit an empty change or, worse, treat scratch as the writer's work.
+    code, out = run(["git", "status", "--porcelain", "--"] + list(FILES))
+    if code != 0:
+        note("::error::git status failed: " + out.strip()[:400])
+        return 2
+    if not out.strip():
+        note("nothing moved: master is what this run measured")
+        return 0
+
+    run(["git", "config", "user.name", "github-actions[bot]"])
+    run(["git", "config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com"])
+    code, out = run(["git", "add"] + list(FILES))
+    if code != 0:
+        note("::error::git add failed: " + out.strip()[:400])
+        return 2
+    code, out = run(["git", "commit", "-m", subject])
+    if code != 0:
+        note("::error::git commit failed: " + out.strip()[:400])
+        return 2
+    code, out = run(["git", "rev-parse", "HEAD"])
+    head = out.strip().splitlines()[-1] if out.strip() else ""
+
+    # The direct door. It stays first so a bypass, if it ever exists, needs no code
+    # change: the fallback below is what happens on the ordinary day when it does not.
+    # `HEAD:master`, not `master`: the rehearsal runs on a branch, where there is no
+    # local branch called master, and a missing refspec would be refused for the wrong
+    # reason. This asks master the real question in both cases.
+    code, out = run(["git", "push", "origin", "HEAD:master"])
+    if code == 0:
+        code, ref = run(["git", "ls-remote", "origin", "refs/heads/master"])
+        if code == 0 and ref.split("\t")[0].strip() == head:
+            note("pushed to master (%s)" % head[:9])
+            return 0
+        note("::error::the push reported success and master is not this commit "
+             "(master=%r, head=%r)" % (ref.strip().split("\t")[0] if ref.strip() else "", head))
+        return 2
+    refusal = " ".join(line for line in out.splitlines() if line.strip())[:400]
+    note("master refused the push (%s); landing it as a pull request instead" % refusal)
+
+    # The ordinary door: the same files, one branch, one pull request.
+    keep = tempfile.mkdtemp(prefix="derive-")
+    try:
+        for path in FILES:
+            code, body = run(["git", "show", "%s:%s" % (head, path)])
+            if code != 0 or not body.strip():
+                note("::error::cannot read %s at %s: %s"
+                     % (path, head[:9], body.strip()[:200] or "it came back empty"))
+                return 2
+            # An artifact read back empty or truncated would be written over a
+            # committed one and committed as that. Refuse the shape, not just the
+            # return code: a `git show` that answers with nothing is not a file.
+            if path.endswith(".json"):
+                try:
+                    json.loads(body)
+                except ValueError as exc:
+                    note("::error::%s at %s is not JSON (%s): refusing to write it" % (path, head[:9], exc))
+                    return 2
+            target = os.path.join(keep, path)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target, "w", encoding="utf-8") as f:
+                f.write(body)
+
+        code, out = run(["git", "fetch", "origin", branch])
+        exists = code == 0
+        run(["git", "checkout", "-B", branch, "origin/" + branch if exists else head])
+        for path in FILES:
+            shutil.copyfile(os.path.join(keep, path), os.path.join(root, path))
+        code, out = run(["git", "status", "--porcelain", "--"] + list(FILES))
+        if out.strip():
+            run(["git", "add"] + list(FILES))
+            code, out = run(["git", "commit", "-m", subject])
+            if code != 0:
+                note("::error::cannot add this run's files to %s: %s" % (branch, out.strip()[:300]))
+                return 2
+        code, out = run(["git", "push", "origin", branch])
+        if code != 0:
+            note("::error::cannot push %s: %s" % (branch, out.strip()[:400]))
+            return 2
+    finally:
+        shutil.rmtree(keep, ignore_errors=True)
+
+    code, out = run(["gh", "pr", "list", "--head", branch, "--state", "open",
+                     "--json", "number", "--jq", ".[0].number // empty"])
+    number = out.strip().splitlines()[-1] if out.strip() else ""
+    if code == 0 and number:
+        code, out = run(["gh", "pr", "comment", number, "--body", body_of(run_url, head)])
+        if code != 0:
+            note("::error::cannot comment on PR #%s: %s" % (number, out.strip()[:300]))
+            return 2
+        note("updated PR #%s" % number)
+        return 0
+    code, out = run(["gh", "pr", "create", "--base", "master", "--head", branch,
+                     "--title", "chore(derived): re-measure the conformance corpus and raise the floors",
+                     "--body", body_of(run_url, head)])
+    if code != 0:
+        note("::error::cannot open the derive pull request: " + out.strip()[:400])
+        return 2
+    # `gh pr create` prints the pull request's URL, and the number is in it: asking
+    # GitHub twice for something the first answer already carried is one more call that
+    # can fail after the PR exists.
+    created = [word for word in out.replace("\n", " ").split() if word.startswith("http")]
+    number = ""
+    if created:
+        number = created[-1].rstrip("/").rsplit("/", 1)[-1]
+    if not number:
+        code, out = run(["gh", "pr", "view", branch, "--json", "number", "--jq", ".number"])
+        number = out.strip() if code == 0 else ""
+    note("opened PR #%s %s" % (number or "?", created[-1] if created else ""))
+    return 0
+
+
+def body_of(run_url, head):
+    where = " (run %s)" % run_url if run_url else ""
+    return ("The `derive` job wrote these five files from its own run's artifact%s and "
+            "master refused the push: a `GITHUB_TOKEN` push cannot satisfy the required "
+            "checks. The numbers are the run's, not typed; the commit is `%s`.\n\n"
+            "Merging this is the ordinary landing of a measurement: the same five files "
+            "the writer would have pushed." % (where, head[:9]))
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--write", default="write.json")
+    ap.add_argument("--corpus", default="corpus.json")
+    ap.add_argument("--floors", default="floors.json")
+    ap.add_argument("--summary", help="a file to append the one line to (the job summary)")
+    ap.add_argument("--run-url", default=os.environ.get("DERIVE_RUN_URL"))
+    ap.add_argument("--branch", default=BRANCH)
+    args = ap.parse_args(argv)
+
+    notes = []
+
+    def note(line):
+        notes.append(line)
+        print(line)
+        if args.summary:
+            with open(args.summary, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+
+    code = publish(shell_runner(), note, branch=args.branch, run_url=args.run_url,
+                   moved=groups(args.write, args.corpus, args.floors))
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
