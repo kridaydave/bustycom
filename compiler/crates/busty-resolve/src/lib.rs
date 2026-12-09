@@ -1633,6 +1633,54 @@ impl Resolution {
         found
     }
 
+    /// Whether a trait is in scope where a call is written, which is what makes its
+    /// methods candidates for that call. rustc's rule: the trait is named at the
+    /// module the call is in — its own item there, a `use` of it, or a glob that
+    /// brought it — or it is one of the prelude's, which every module has without a
+    /// `use`. A trait imported anywhere else contributes no candidates, so
+    /// `hasher.finish()` with only `Hash` imported is `E0599` rather than a call
+    /// this build found by accident.
+    pub fn trait_in_scope(&self, store: &Store, trait_def: DefId, from: ModuleId) -> bool {
+        // The prelude's own traits: rustc puts their names in every module, so the
+        // methods on `Clone`, `From`, `Default` and the comparison traits are
+        // callable with no import. A trait the crate declares under one of those
+        // names is a different trait, and the row says which is which.
+        if let Some(declared) = self.trait_of(trait_def) {
+            if declared.builtin && prelude_trait_name(&declared.name) {
+                return true;
+            }
+            // The language's own traits — `Drop`, `Deref`, `DerefMut` — are reached
+            // by the compiler's own machinery (the one `Deref` level a method call
+            // walks is a `deref` call this compiler writes, not one the crate did),
+            // so they are candidates wherever the machinery needs them.
+            if declared.prelude {
+                return true;
+            }
+        }
+        let mut module = self.modules.get(from);
+        while let Some(row) = module {
+            if row.types.iter().any(|name| name.def == trait_def) {
+                return true;
+            }
+            module = row.parent.and_then(|parent| self.modules.get(parent));
+        }
+        false
+    }
+
+    /// The trait that provides a method of this name on `recv` and is not in scope,
+    /// for the diagnostic: rustc names it and suggests the import, and a caller
+    /// told only "no method" would look for a missing impl instead of an import.
+    pub fn out_of_scope_trait(&self, store: &Store, recv: Ty, name: &str, from: ModuleId) -> Option<DefId> {
+        let head = self.head(recv);
+        self.methods
+            .iter()
+            .filter(|method| {
+                method.trait_def.is_some() && self.head(method.self_ty) == head && method.name == name
+            })
+            .filter_map(|method| method.trait_def)
+            .find(|trait_def| !self.trait_in_scope(store, *trait_def, from))
+    }
+
     /// Whether any method of that name exists on the head of `recv`, for the
     /// diagnostics that only need to know it is missing.
     pub fn any_named(&self, recv: Ty, name: &str) -> bool {
@@ -2606,6 +2654,35 @@ pub fn builtin_trait(name: &str) -> bool {
             | "Hash"
             | "Display"
             | "Debug"
+    )
+}
+
+/// The traits rustc's prelude names, whose methods are therefore callable with no
+/// `use`. It is the 2021 prelude's traits plus `ToString`, which `std::string`
+/// provides: `Hash`, `Hasher`, `Display`, `Debug` and `Write` are *not* here, and a
+/// crate reaches their methods only by importing them.
+fn prelude_trait_name(name: &str) -> bool {
+    matches!(
+        name,
+        "Clone"
+            | "Copy"
+            | "PartialEq"
+            | "Eq"
+            | "PartialOrd"
+            | "Ord"
+            | "From"
+            | "Into"
+            | "TryFrom"
+            | "TryInto"
+            | "Default"
+            | "ToString"
+            | "ToOwned"
+            | "FromIterator"
+            | "Iterator"
+            | "IntoIterator"
+            | "Extend"
+            | "AsRef"
+            | "AsMut"
     )
 }
 

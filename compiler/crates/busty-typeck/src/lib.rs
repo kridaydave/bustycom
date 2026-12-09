@@ -6136,6 +6136,13 @@ impl<'a> Checker<'a> {
             .candidates(ty, name)
             .into_iter()
             .filter(|method| method.receiver.is_some() == needs_receiver)
+            // A trait's methods are candidates only where the trait is in scope:
+            // rustc's rule, and the reason `hasher.finish()` needs `Hasher`
+            // imported. An inherent method is always one.
+            .filter(|method| match method.trait_def {
+                Some(trait_def) => self.res.trait_in_scope(self.store, trait_def, self.module),
+                None => true,
+            })
             .collect();
         if candidates.is_empty() {
             return Lookup::Missing;
@@ -7377,11 +7384,19 @@ impl<'a> Checker<'a> {
                         );
                         return Err(());
                     }
+                    let out_of_scope = self.res.out_of_scope_trait(self.store, base_ty, name, self.module);
+                    let hint = match out_of_scope {
+                        Some(trait_def) => format!(
+                            ": the trait `{}` provides it and is not in scope here",
+                            self.res.trait_name(self.store, trait_def)
+                        ),
+                        None => String::new(),
+                    };
                     self.diags.error(
                         Code::NO_METHOD,
                         name_span,
                         format!(
-                            "no method named `{name}` found for {} in the current scope",
+                            "no method named `{name}` found for {} in the current scope{hint}",
                             self.res.type_kind_name(base_ty)
                         ),
                     );
