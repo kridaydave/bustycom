@@ -562,10 +562,13 @@ because they are runtime behaviour this layer deliberately does not implement:
   divergences follow, none of them observable in the corpus. A `&str` is the byte
   slice `&[u8]`: this build has no `str` of its own, and `Formatter::write_str`
   takes `&[u8]`, so a parameter or annotation of `&str` is the one spelling a
-  program cannot write. `write!` and `writeln!` yield `()` rather than
-  `fmt::Result`, because a write into memory or a file descriptor cannot fail
-  here; a `fmt` method still returns `fmt::Result`, and a body ends with
-  `fmt::Result::Ok(())` rather than a tail `write!`. The `fmt::Result` this
+  program cannot write. `write!` and `writeln!` answer `fmt::Result`, as rustc's
+  do — the writes this build lowers cannot fail, so the value is always
+  `Ok(())`, but its type is the one a `fmt` body returns, and `write!(f, …)?`
+  propagates it through that body. A `&mut String` is not a writer here: this
+  build has no reference to a `String`, so `writeln!(&mut s, …)` is the named
+  refusal the borrow already was rather than rustc's `String: fmt::Write`. The
+  `fmt::Result` this
   build declares is its own nominal enum, `Ok(()) | Err(Error)`, not the generic
   `core::result::Result`: a `std::io::Result` is a differently-declared type with
   a different `DefId`, and `conformance/corpus/fmt/result_nominal.rs` pins that a

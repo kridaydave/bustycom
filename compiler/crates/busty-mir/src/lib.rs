@@ -779,7 +779,21 @@ impl Builder<'_> {
             }
         }
         let result = match target {
-            TFmtTarget::Writer(_) => Operand::Unit,
+            // `write!` is `write_fmt` in rustc and answers `fmt::Result`: the writes
+            // above cannot fail here, so the value is `Ok(())`.
+            TFmtTarget::Writer(_) => {
+                let value = self.temp(expr.ty);
+                let ok = match expr.ty {
+                    Ty::Adt(def) => self
+                        .res
+                        .adt(def)
+                        .and_then(|adt| adt.variants.iter().position(|variant| variant.name == "Ok"))
+                        .unwrap_or(0) as u32,
+                    _ => 0,
+                };
+                self.assign(value, Rvalue::Aggregate { variant: Some(ok), fields: vec![Operand::Unit] });
+                Operand::Copy(value)
+            }
             // `format!`: the sink's buffer becomes this build's `String`, which is
             // the type rustc's `format!` answers.
             TFmtTarget::Sink { kind: 0, .. } => {
@@ -2409,7 +2423,21 @@ impl Builder<'_> {
         let err_slot = self.payload_slot(operand.ty, err)?;
         let Some((ret_template, ret_args)) = self.res.decompose(self.mir.ret) else { return Err(()) };
         let _ = ret_template;
-        let returned_err = ret_args.get(1).copied().unwrap_or(Ty::Unit);
+        // The body's `Err` type: the generic `Result`'s second argument, or — for a
+        // nominal `Result` like `core::fmt::Result` — the `Err` variant's own field.
+        let returned_err = match ret_args.get(1) {
+            Some(error) => *error,
+            None => {
+                let Ty::Adt(def) = self.mir.ret else { return Err(()) };
+                let field = self
+                    .res
+                    .adt(def)
+                    .and_then(|adt| adt.variants.get(err as usize))
+                    .and_then(|variant| variant.fields.first())
+                    .map(|field| field.ty);
+                field.ok_or(())?
+            }
+        };
 
         let tag = self.temp(Ty::Int(IntTy::I32));
         self.assign(tag, Rvalue::Discriminant(place.clone()));

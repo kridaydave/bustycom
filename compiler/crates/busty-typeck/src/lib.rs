@@ -8233,6 +8233,28 @@ impl<'a> Checker<'a> {
             let payload = self.expect(span, elem.ty(), None)?;
             return Ok(TExpr { ty: payload, span, kind: TExprKind::TryOption { operand: Box::new(operand) } });
         }
+        // `core::fmt::Result` is a nominal enum the floor declares itself, not the
+        // generic `Result`: it has no type arguments to decompose, and its payload
+        // and error are `()` and its own `Err` field. A `fmt` method returns it and
+        // `write!(f, …)?` carries it out, so it is answered here rather than by the
+        // generic machinery below.
+        if let Ty::Adt(def) = ty {
+            let fmt_result = self.res.builtins.result;
+            if fmt_result == Some(def) {
+                if self.representative(self.ret) != Ty::Adt(def) {
+                    refusal(self.diags, span, "the `?` operator in a body whose return type is not `core::fmt::Result`");
+                    return Err(());
+                }
+                let ok = self.variant_index(def, "Ok").unwrap_or(0);
+                let err = self.variant_index(def, "Err").unwrap_or(1);
+                let payload = self
+                    .variant_field_tys(def, &[], ok)
+                    .and_then(|fields| fields.into_iter().next())
+                    .unwrap_or(Ty::Unit);
+                let kind = TExprKind::Try { operand: Box::new(operand), ok, err };
+                return Ok(TExpr { ty: payload, span, kind });
+            }
+        }
         let Some((template, args)) = self.res.decompose(ty) else {
             not_a_result(self.diags);
             return Err(());
@@ -13505,13 +13527,17 @@ impl<'a> Checker<'a> {
                             );
                             return Err(());
                         }
-                        // `write!` yields `()` in this build: a write into a memory
-                        // buffer or a file descriptor cannot fail here, and the
-                        // surface it stands for (`fmt::Result`) is returned by the
-                        // `fmt` methods themselves, which a body ends with
-                        // `Result::Ok(())`. `compiler/corpus/README.md` names this
-                        // divergence.
-                        (Ty::Unit, TFmtTarget::Writer(Box::new(writer)))
+                        // `write!` is a `write_fmt` call in rustc, so its value is
+                        // the nominal `core::fmt::Result` — the type a `fmt` body
+                        // returns and the one `write!(f, …)?` propagates. The writes
+                        // this build lowers cannot fail, so the value is always
+                        // `Ok(())`; what matters is that its type is the same one a
+                        // `Result`-returning body has.
+                        let Some(result) = builtins.result else {
+                            refusal(self.diags, span, "a formatting macro, and this crate was built without its `core::fmt` floor");
+                            return Err(());
+                        };
+                        (Ty::Adt(result), TFmtTarget::Writer(Box::new(writer)))
                     }
                 };
                 (out, TExprKind::Fmt { target, parts })
