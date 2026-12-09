@@ -653,6 +653,19 @@ pub mod core {
             type IntoIter;
             fn into_iter(self) -> Self::IntoIter;
         }
+
+        /// One value, as a vector of one — rustc's `iter::once` in the materialised
+        /// model this build's adapters use: a build script chains it with the
+        /// `Vec`s it already has rather than over an iterator protocol.
+        ///
+        /// The declared return type is the argument's own and the body hands it back
+        /// untouched, because every call is rewritten by the checker into the
+        /// one-element vector it builds, so neither is ever reached. They cannot be
+        /// written honestly: a `Vec` of a bare type parameter is not a type this
+        /// build has.
+        pub fn once<T>(value: T) -> T {
+            value
+        }
     }
 
     // `core::hash`: the sink a `Hash` implementation mixes a value into, and the

@@ -1384,23 +1384,6 @@ pub mod std {
         }
     }
 
-    /// `std::iter`: the one function a build script chains with. rustc's `once`
-    /// is an iterator over a single item; here it is a one-item `Vec`, which is
-    /// the model the adapters this build has are built on.
-    pub mod iter {
-        /// One value, as a vector of one — rustc's `Iterator::once` in the
-        /// materialised model this build's adapters use.
-        ///
-        /// The declared return type is the argument's own, and the body hands it
-        /// back untouched: every call is rewritten by the checker into the
-        /// one-element vector it builds, so neither is ever reached. They cannot be
-        /// written honestly, because a `Vec` of a bare type parameter is not a type
-        /// this build has.
-        pub fn once<T>(value: T) -> T {
-            value
-        }
-    }
-
     pub mod str {
         // The trait `str::FromStr` is the floor's; `String` implements it, and a
         // crate that imports the trait by name is how it reaches `parse`.
