@@ -205,8 +205,41 @@ pub mod core {
             pub handle: i64,
         }
 
-        pub struct String {
+        /// The formatter's own heap buffer, as `Formatter::take` hands it back: a
+        /// handle rustc has no type for. It is named `Buffer` rather than `String`
+        /// so that `String` inside `core::fmt` is the language's own type, which is
+        /// what `Arguments` holds.
+        pub struct Buffer {
             pub handle: i64,
+        }
+
+        /// `core::fmt::Arguments`: what `format_args!` produced, already formatted.
+        ///
+        /// rustc's `Arguments` borrows the pieces of the call that built it and
+        /// cannot outlive it. This one owns its text, so a program that returns an
+        /// `Arguments` from a function compiles here where rustc's borrow checker
+        /// refuses it: the divergence is named in `compiler/corpus/README.md`.
+        pub struct Arguments<'a> {
+            pub text: String,
+        }
+
+        impl<'a> Clone for Arguments<'a> {
+            fn clone(&self) -> Arguments<'a> {
+                Arguments { text: String::from(self.text.as_str()) }
+            }
+        }
+
+        impl<'a> Arguments<'a> {
+            pub fn new(text: String) -> Arguments<'a> {
+                Arguments { text }
+            }
+        }
+
+        impl<'a> Display for Arguments<'a> {
+            fn fmt(&self, f: &mut Formatter) -> Result {
+                f.write_str(self.text.as_bytes());
+                Result::Ok(())
+            }
         }
 
         pub trait Display {
@@ -268,7 +301,7 @@ pub mod core {
             pub fn write_str_debug(&mut self, s: &[u8]) {
                 loop {}
             }
-            pub fn take(&mut self) -> String {
+            pub fn take(&mut self) -> Buffer {
                 loop {}
             }
 

@@ -104,6 +104,25 @@ The comparison is only honest if the divergences are named. These are real
 differences between this compiler and rustc that the corpus does not exercise,
 because they are runtime behaviour this layer deliberately does not implement:
 
+- **`format_args!` formats eagerly, and its value owns the text.** rustc's
+  `core::fmt::Arguments` is a list of pieces borrowed from the arguments of the call
+  that built it, so it cannot outlive that call: returning one is a lifetime error.
+  This build's `Arguments` holds the formatted `String`, so it can outlive the call
+  and can be stored in a struct — `p55_format_args` clones one, prints it through a
+  `Display` impl and moves it afterwards, which is a shape rustc accepts here too,
+  while
+
+  ```rust
+  fn text(x: i64) -> core::fmt::Arguments<'static> {
+      // rustc: E0515 twice — "cannot return reference to temporary value" and
+      // "cannot return value referencing function parameter `x`".
+      format_args!("value {}", x)
+  }
+  ```
+
+  compiles here where rustc refuses. The bytes printed are the same either way; the
+  divergence is the borrow (and the allocation that replaces it), not the output.
+
 - **Lifetimes are accepted and erased, so the borrow checker's refusals are not
   ours.** A lifetime parameter is a legal generic parameter here (`struct
   Borrowed<'a>`, `impl<'a>`, `fn f<'a>`, a trait, a `where` clause, an associated
