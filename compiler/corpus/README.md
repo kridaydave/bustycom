@@ -473,8 +473,18 @@ because they are runtime behaviour this layer deliberately does not implement:
     stays what it was (`&Wrapper<T>` is an applied reference). Still refused by
     name: a `for` loop over a reference to a container — this build's loop over a
     vector moves its three words, which would free the caller's buffer
-    (`refusals/ref_container_for_loop.rs`) — and a `match` on `&Option<T>`, which is
-    the match ergonomics this build does not have.
+    (`refusals/ref_container_for_loop.rs`). A pattern over one is read through (see
+    below).
+  - **A pattern is read through a reference scrutinee.** `match r { Some(v) => … }`,
+    `if let Some(v) = r` and `while let Some(v) = &mut n` where `r: &Option<T>` are
+    rustc's default binding mode: the reference is read through before the variants
+    are matched, so `&o` on an `Option` is a `&Option<T>` (`Ty::RefTo` over the
+    pointee row) and a `&self` method matches its own field's option the same way.
+    The tag and payload of a `&Option<T>` are loaded from the option the reference
+    points at, not extracted from the word that points there. A payload bound
+    through a reference is by value in this build, so `*v = …` inside the arm is
+    `E0614` rather than a write through a `&mut`: `p49_ref_scrutinee`,
+    `conformance/corpus/items/ref_scrutinee.rs`.
   - **A method with a `&self`/`&mut self` receiver may return a reference.** Its
     elided return borrow is the receiver's, which is what makes
     `fn deref(&self) -> &Target` lowerable at all; every *other* reference return

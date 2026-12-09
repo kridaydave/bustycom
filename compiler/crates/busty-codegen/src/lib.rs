@@ -1820,7 +1820,21 @@ impl LlvmBackend {
                     }
                     Rvalue::OptionTag { value, negated } => {
                         let (value, ty) = value_of(item, value, &mut temps, &mut ir)?;
-                        let option_ty = match ty {
+                        // A pattern's scrutinee may be a reference — `match r { Some(v) => … }`
+                        // with `r: &Option<T>`, which rustc's default binding mode reads
+                        // through. The reference is one word and holds no tag to extract,
+                        // so the tag is loaded from the field the option's own layout
+                        // puts it in.
+                        let (pointee, through) = match ty {
+                            Ty::Ref { def, .. } => (Ty::Adt(def), true),
+                            Ty::AppRef { app, .. } => (Ty::App(app), true),
+                            Ty::RefTo { pointee, .. } => match item.pointees.get(pointee as usize).copied() {
+                                Some(pointee) => (pointee, true),
+                                None => return Err(format!("a tag read through pointee {pointee}, which is not declared")),
+                            },
+                            other => (other, false),
+                        };
+                        let option_ty = match pointee {
                             Ty::Option { elem } => format!("{{ i1, {} }}", item.llvm(elem.ty())),
                             Ty::OptRef { .. } => "{ i1, ptr }".to_owned(),
                             other => {
@@ -1828,7 +1842,15 @@ impl LlvmBackend {
                             }
                         };
                         let tag = temps.next();
-                        ir.push_str(&format!("  %{tag} = extractvalue {option_ty} {value}, 0\n"));
+                        if through {
+                            let at = temps.next();
+                            ir.push_str(&format!(
+                                "  %{at} = getelementptr inbounds {option_ty}, ptr {value}, i32 0, i32 0\n"
+                            ));
+                            ir.push_str(&format!("  %{tag} = load i1, ptr %{at}\n"));
+                        } else {
+                            ir.push_str(&format!("  %{tag} = extractvalue {option_ty} {value}, 0\n"));
+                        }
                         if *negated {
                             let flipped = temps.next();
                             ir.push_str(&format!("  %{flipped} = xor i1 %{tag}, true\n"));
@@ -2130,12 +2152,33 @@ impl LlvmBackend {
                     // the tag, so the member is the one the option wrote.
                     Rvalue::OptionPayload(value) => {
                         let (value, ty) = value_of(item, value, &mut temps, &mut ir)?;
-                        let Ty::Option { elem } = ty else {
-                            return Err(format!("a payload read from a `{}`", ty.name()));
+                        // The tag was read through the reference the scrutinee is, so
+                        // the payload is too: a `&Option<T>`'s member is the field of
+                        // the option it points at, not of the pointer.
+                        let (pointee, through) = match ty {
+                            Ty::Ref { def, .. } => (Ty::Adt(def), true),
+                            Ty::AppRef { app, .. } => (Ty::App(app), true),
+                            Ty::RefTo { pointee, .. } => match item.pointees.get(pointee as usize).copied() {
+                                Some(pointee) => (pointee, true),
+                                None => return Err(format!("a payload read through pointee {pointee}, which is not declared")),
+                            },
+                            other => (other, false),
+                        };
+                        let Ty::Option { elem } = pointee else {
+                            return Err(format!("a payload read from a `{}`", pointee.name()));
                         };
                         let payload_ty = item.llvm(elem.ty());
                         let temp = temps.next();
-                        ir.push_str(&format!("  %{temp} = extractvalue {} {value}, 1\n", item.llvm(ty)));
+                        if through {
+                            let at = temps.next();
+                            ir.push_str(&format!(
+                                "  %{at} = getelementptr inbounds {}, ptr {value}, i32 0, i32 1\n",
+                                item.llvm(pointee)
+                            ));
+                            ir.push_str(&format!("  %{temp} = load {payload_ty}, ptr %{at}\n"));
+                        } else {
+                            ir.push_str(&format!("  %{temp} = extractvalue {} {value}, 1\n", item.llvm(pointee)));
+                        }
                         if item.llvm(dest_ty) != "void" {
                             ir.push_str(&format!("  store {payload_ty} %{temp}, ptr %l{}\n", dest.0));
                         }
