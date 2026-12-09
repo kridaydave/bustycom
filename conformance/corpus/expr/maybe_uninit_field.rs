@@ -1,11 +1,10 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = "1\n"
 // exit = 0
 //
-// `MaybeUninit` is declared by the synthesised prelude without a layout this build
-// can build, so an instantiation of it is refused by name rather than as "a generic
-// item". This is itoa's buffer field.
+// `MaybeUninit` lays out now: the prelude's own generic struct is registered like
+// any other, so itoa's buffer field — a struct field holding an instantiation of a
+// prelude generic — is a value this build builds.
 // ---
 use core::mem::MaybeUninit;
 

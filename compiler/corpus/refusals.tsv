@@ -214,4 +214,3 @@ ref_string_mut_untyped.rs	BUSTY002	a `&mut String`
 if_let_or_chain.rs	BUSTY002	a `let` expression (a let-chain)
 generic_method_bound.rs	E0277	the trait bound `bool: Integer` is not satisfied
 generic_method_arg_count.rs	E0107	method takes 1 generic argument but 2 generic arguments were supplied
-maybe_uninit_field.rs	BUSTY002	a type declared without a layout this build can build

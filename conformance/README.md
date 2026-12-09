@@ -138,11 +138,6 @@ different surface. None of those is exercised here. The divergences that *are* n
   constant read through the parameter (`I::MAX_STR_LEN`) is that instantiation's.
   A `where` clause is still refused by name, so a bound has to sit in the
   parameter list (`fn pair<U: Size>(…)`), not beside it.
-- **A prelude type declared without a layout is refused by name.** `MaybeUninit`
-  is declared by the synthesised prelude but carries no layout row, so an
-  instantiation of it is `BUSTY002 … a type declared without a layout this build
-  can build` rather than an anonymous "a generic item". That is itoa's `bytes:
-  [MaybeUninit<u8>; 40]` field, and the refusal names the type that is missing.
 
 ## What the arithmetic and data layer does not do
 
