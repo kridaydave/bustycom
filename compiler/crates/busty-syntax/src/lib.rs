@@ -7012,8 +7012,12 @@ fn arena_local<S: SpanSource>(
 ) -> arena::Built<arena::NodeId> {
     use syn::spanned::Spanned;
     let span = lines.span_of(local.span(), file);
-    let (name, mutable) = match &local.pat {
-        syn::Pat::Ident(ident) => (ident.ident.to_string(), ident.mutability.is_some()),
+    let (name, mutable, name_span) = match &local.pat {
+        syn::Pat::Ident(ident) => (
+            ident.ident.to_string(),
+            ident.mutability.is_some(),
+            lines.span_of(ident.ident.span(), file),
+        ),
         syn::Pat::Wild(_) => {
             return Err(arena::Refusal { why: "a `let _` binding".to_owned(), span })
         }
@@ -7028,7 +7032,7 @@ fn arena_local<S: SpanSource>(
         Some(init) => Some(arena_expr(builder, &init.expr, lines, file)?),
         None => None,
     };
-    Ok(builder.let_binding(span, &name, mutable, init))
+    Ok(builder.let_binding(span, &name, name_span, mutable, init))
 }
 
 #[cfg(feature = "syn-frontend")]
@@ -7099,20 +7103,21 @@ fn arena_expr<S: SpanSource>(
                 args.push(arena_expr(builder, arg, lines, file)?);
             }
             let name = call.method.to_string();
-            builder.method_call(span, receiver, &name, &args)
+            let name_span = lines.span_of(call.method.span(), file);
+            builder.method_call(span, receiver, &name, name_span, &args)
         }
         syn::Expr::Call(call) => {
             // `f::<T>()`: the turbofish is written on the callee's last segment in
             // this syn version, and a call whose instantiation is named is outside
             // the subset, which carries no type arguments.
-            let callee = match &*call.func {
+            let (callee, callee_span) = match &*call.func {
                 syn::Expr::Path(path) if path.qself.is_none() => {
                     if path.path.segments.iter().any(|segment| {
                         !matches!(segment.arguments, syn::PathArguments::None)
                     }) {
                         return Err(refuse("a call with an explicit type argument"));
                     }
-                    path_segments(&path.path)
+                    (path_segments(&path.path), lines.span_of(call.func.span(), file))
                 }
                 _ => return Err(refuse("a call whose callee is not a path")),
             };
@@ -7121,7 +7126,7 @@ fn arena_expr<S: SpanSource>(
             for arg in &call.args {
                 args.push(arena_expr(builder, arg, lines, file)?);
             }
-            builder.call(span, &callee, &args)
+            builder.call(span, &callee, callee_span, &args)
         }
         syn::Expr::Field(field) => {
             let base = arena_expr(builder, &field.base, lines, file)?;
@@ -7129,7 +7134,8 @@ fn arena_expr<S: SpanSource>(
                 syn::Member::Named(ident) => FieldName::Named(ident.to_string()),
                 syn::Member::Unnamed(index) => FieldName::Index(index.index),
             };
-            Ok(builder.field(span, base, &name))
+            let field_span = lines.span_of(field.member.span(), file);
+            Ok(builder.field(span, base, &name, field_span))
         }
         syn::Expr::Index(index) => {
             let base = arena_expr(builder, &index.expr, lines, file)?;

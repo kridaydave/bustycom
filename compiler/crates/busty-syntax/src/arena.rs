@@ -22,7 +22,10 @@
 //!   assignable places into the same slots as everything else.
 //! * A span is a signed 16-bit delta from the previous node's start plus its
 //!   width, with a checkpoint every 64 nodes so a lookup decodes at most 64 words,
-//!   and an escape row for a span that does not fit the delta or leaves its file.
+//!   and an escape row for a span that does not fit the delta or leaves its file. A
+//!   call's callee, a method's name and a field's name carry a *second* span in the
+//!   boxed tree, and it is kept here in its own 4 B row: an unknown method is
+//!   reported at the name, not at the whole receiver expression.
 //!
 //! What that spends: a node is `Copy` and a subtree cannot be owned or mutated in
 //! place. [`Tree::to_body`] rebuilds the boxed [`BodyTree`] for a phase that has
@@ -117,11 +120,11 @@ impl Kind {
             Kind::Binary => 3,
             Kind::Unary => 2,
             // A call's kids *are* its whole run; a method call appends its name.
-            Kind::Call => small as usize,
-            Kind::MethodCall => small as usize + 1,
-            Kind::Field => 2,
-            Kind::Assign => 3 + small as usize,
-            Kind::Let => 3,
+            Kind::Call => small as usize + 1,
+            Kind::MethodCall => small as usize + 2,
+            Kind::Field => 3,
+            Kind::Assign => 5 + small as usize,
+            Kind::Let => 4,
             Kind::Index => 2,
             Kind::Expr | Kind::Return => 1,
             Kind::Int | Kind::Path | Kind::Unit => 0,
@@ -159,12 +162,19 @@ pub enum Node<'a> {
     Path { segments: Vec<&'a str> },
     Binary { op: BinOp, lhs: NodeId, rhs: NodeId },
     Unary { op: UnOp, operand: NodeId },
-    Call { callee: NodeId, args: Vec<NodeId> },
-    MethodCall { receiver: NodeId, name: &'a str, args: Vec<NodeId> },
-    Field { base: NodeId, field: FieldName },
+    Call { callee: NodeId, callee_span: Span, args: Vec<NodeId> },
+    MethodCall { receiver: NodeId, name: &'a str, name_span: Span, args: Vec<NodeId> },
+    Field { base: NodeId, field: FieldName, field_span: Span },
     Index { base: NodeId, index: NodeId },
-    Assign { base: &'a str, derefs: u32, fields: Vec<FieldName>, value: NodeId },
-    Let { name: &'a str, mutable: bool, init: Option<NodeId> },
+    Assign {
+        base: &'a str,
+        base_span: Span,
+        place_span: Span,
+        derefs: u32,
+        fields: Vec<FieldName>,
+        value: NodeId,
+    },
+    Let { name: &'a str, mutable: bool, name_span: Span, init: Option<NodeId> },
     Expr { value: NodeId },
     Return(Option<NodeId>),
     Unit,
@@ -196,6 +206,10 @@ pub struct Tree {
     /// Spans that do not fit a delta row: another file, a width past 65,535, or a
     /// start whose distance from its predecessor is beyond `i16`.
     escaped: Vec<(NodeId, Span)>,
+    /// The second span of a call, a method name or a field name, packed as a delta
+    /// from the node's own start and its width, one entry per node of those kinds
+    /// — a node whose delta does not fit keeps its absolute span here instead.
+    name_escapes: Vec<(NodeId, Span)>,
     /// Kid and payload slots, in build order.
     kids: Vec<u32>,
     /// Atom ids, concatenated: a path's run is its segment count's worth of ids at
@@ -241,6 +255,7 @@ impl Tree {
             ("spans", b(self.spans.len(), 4)),
             ("checkpoints", b(self.checkpoints.len(), 4)),
             ("spans_escaped", b(self.escaped.len(), 12)),
+            ("name_spans_escaped", b(self.name_escapes.len(), 12)),
             ("kids", b(self.kids.len(), 4)),
             ("runs", b(self.runs.len(), 4)),
             ("atoms", self.atoms.iter().map(|a| a.capacity() as u64).sum()),
@@ -295,7 +310,8 @@ impl Tree {
         // checkpoint long.
         let base = (node.0 / CHECKPOINT_EVERY) * CHECKPOINT_EVERY;
         let mut lo: i64 = self.checkpoints.get((base / CHECKPOINT_EVERY) as usize).copied().unwrap_or(0) as i64;
-        for at in base..=node.0 {
+        // A checkpoint is the node's own start, so its delta is not added again.
+        for at in base + 1..=node.0 {
             let word = self.spans[at as usize];
             lo = match word {
                 ESCAPED => self.escape_of(at).map(|span| span.lo as i64).unwrap_or(lo),
@@ -306,6 +322,21 @@ impl Tree {
     }
 
     /// Escapes are pushed in node order, so one binary search answers.
+    /// The second span of a call, method name or field name, decoded from the word
+    /// its node carries: a delta from the node's own start and its width.
+    fn name_span(&self, node: NodeId, packed: u32) -> Span {
+        if packed == ESCAPED {
+            return match self.name_escapes.binary_search_by_key(&node.0, |(n, _)| n.0) {
+                Ok(at) => self.name_escapes[at].1,
+                Err(_) => Span::DUMMY,
+            };
+        }
+        let own = self.span(node);
+        let delta = (packed >> 16) as u16 as i16 as i64;
+        let lo = (own.lo as i64 + delta).clamp(0, u32::MAX as i64) as u32;
+        Span { file: own.file, lo, width: packed as u16 }
+    }
+
     fn escape_of(&self, node: u32) -> Option<Span> {
         self.escaped
             .binary_search_by_key(&node, |(n, _)| n.0)
@@ -380,6 +411,7 @@ impl Tree {
                 let arity = self.small(node) as usize;
                 Node::Call {
                     callee: NodeId(slots[0]),
+                    callee_span: self.name_span(node, slots[arity]),
                     args: slots[1..arity].iter().map(|id| NodeId(*id)).collect(),
                 }
             }
@@ -388,6 +420,7 @@ impl Tree {
                 Node::MethodCall {
                     receiver: NodeId(slots[0]),
                     name: self.atom(slots[arity]),
+                    name_span: self.name_span(node, slots[arity + 1]),
                     args: slots[1..arity].iter().map(|id| NodeId(*id)).collect(),
                 }
             }
@@ -397,19 +430,21 @@ impl Tree {
                     0 => FieldName::Named(self.atom(packed >> 1).to_owned()),
                     _ => FieldName::Index(packed >> 1),
                 };
-                Node::Field { base: NodeId(slots[0]), field }
+                Node::Field { base: NodeId(slots[0]), field, field_span: self.name_span(node, slots[2]) }
             }
             Kind::Index => Node::Index { base: NodeId(slots[0]), index: NodeId(slots[1]) },
             Kind::Assign => {
                 // `slots[1]` is the base name's atom, `slots[2]` the deref count,
                 // and the projection names follow: a place costs a slot per name
                 // instead of the 72-byte `PlaceTree` plus its `String` and `Vec`.
-                let fields = slots[3..].iter().map(|packed| match packed & 1 {
+                let fields = slots[5..].iter().map(|packed| match packed & 1 {
                     0 => FieldName::Named(self.atom(packed >> 1).to_owned()),
                     _ => FieldName::Index(packed >> 1),
                 });
                 Node::Assign {
                     base: self.atom(slots[1]),
+                    base_span: self.name_span(node, slots[3]),
+                    place_span: self.name_span(node, slots[4]),
                     derefs: slots[2],
                     fields: fields.collect(),
                     value: NodeId(slots[0]),
@@ -418,6 +453,7 @@ impl Tree {
             Kind::Let => Node::Let {
                 name: self.atom(slots[1]),
                 mutable: slots[2] != 0,
+                name_span: self.name_span(node, slots[3]),
                 init: match slots[0] {
                     NO_CHILD => None,
                     kid => Some(NodeId(kid)),
@@ -468,9 +504,9 @@ impl Tree {
             .map(|node| {
                 let span = self.span(*node);
                 let form = match self.node(*node) {
-                    Node::Let { name, mutable, init } => StmtForm::Let {
+                    Node::Let { name, mutable, name_span, init } => StmtForm::Let {
                         name: name.to_owned(),
-                        name_span: span,
+                        name_span,
                         mutable,
                         ty: None,
                         init: init.map(|init| self.to_expr(init)),
@@ -495,37 +531,37 @@ impl Tree {
                 ExprKind::Binary(op, Box::new(self.to_expr(lhs)), Box::new(self.to_expr(rhs)))
             }
             Node::Unary { op, operand } => ExprKind::Unary(op, Box::new(self.to_expr(operand))),
-            Node::Call { callee, args } => ExprKind::Call {
+            Node::Call { callee, callee_span, args } => ExprKind::Call {
                 callee: match self.node(callee) {
                     Node::Path { segments } => segments.into_iter().map(|s| s.to_owned()).collect(),
                     _ => Vec::new(),
                 },
-                callee_span: self.span(callee),
+                callee_span,
                 type_args: Vec::new(),
                 args: args.into_iter().map(|arg| self.to_expr(arg)).collect(),
             },
-            Node::MethodCall { receiver, name, args } => ExprKind::MethodCall {
+            Node::MethodCall { receiver, name, name_span, args } => ExprKind::MethodCall {
                 receiver: Box::new(self.to_expr(receiver)),
                 name: name.to_owned(),
-                name_span: span,
+                name_span,
                 type_args: Vec::new(),
                 args: args.into_iter().map(|arg| self.to_expr(arg)).collect(),
             },
-            Node::Field { base, field } => ExprKind::Field {
+            Node::Field { base, field, field_span } => ExprKind::Field {
                 base: Box::new(self.to_expr(base)),
                 field,
-                field_span: span,
+                field_span,
             },
             Node::Index { base, index } => {
                 ExprKind::Index { base: Box::new(self.to_expr(base)), index: Box::new(self.to_expr(index)) }
             }
-            Node::Assign { base, derefs, fields, value } => ExprKind::Assign {
+            Node::Assign { base, base_span, place_span, derefs, fields, value } => ExprKind::Assign {
                 place: PlaceTree {
                     base: base.to_owned(),
-                    base_span: span,
+                    base_span,
                     derefs,
                     fields,
-                    span,
+                    span: place_span,
                 },
                 value: Box::new(self.to_expr(value)),
             },
@@ -658,7 +694,13 @@ impl Builder {
         self.add(Kind::Unary, 0, &[operand.0, code], span)
     }
 
-    pub fn call(&mut self, span: Span, callee: &[String], args: &[NodeId]) -> Built<NodeId> {
+    pub fn call(
+        &mut self,
+        span: Span,
+        callee: &[String],
+        callee_span: Span,
+        args: &[NodeId],
+    ) -> Built<NodeId> {
         if args.len() + 1 > MAX_ARITY {
             return Err(Refusal { why: format!("a call of {} arguments", args.len()), span });
         }
@@ -666,7 +708,9 @@ impl Builder {
         let mut slots: Vec<u32> = Vec::with_capacity(args.len() + 1);
         slots.push(callee.0);
         slots.extend(args.iter().map(|arg| arg.0));
-        let small = slots.len() as u8;
+        let word = self.name_word(span, callee_span);
+        slots.push(word);
+        let small = (slots.len() - 1) as u8;
         Ok(self.add(Kind::Call, small, &slots, span))
     }
 
@@ -675,6 +719,7 @@ impl Builder {
         span: Span,
         receiver: NodeId,
         name: &str,
+        name_span: Span,
         args: &[NodeId],
     ) -> Built<NodeId> {
         if args.len() + 1 > MAX_ARITY {
@@ -686,10 +731,12 @@ impl Builder {
         slots.push(receiver.0);
         slots.extend(args.iter().map(|arg| arg.0));
         slots.push(atom);
+        let word = self.name_word(span, name_span);
+        slots.push(word);
         Ok(self.add(Kind::MethodCall, small, &slots, span))
     }
 
-    pub fn field(&mut self, span: Span, base: NodeId, field: &FieldName) -> NodeId {
+    pub fn field(&mut self, span: Span, base: NodeId, field: &FieldName, field_span: Span) -> NodeId {
         let packed = match field {
             FieldName::Named(name) => {
                 let atom = self.atom(name);
@@ -697,7 +744,24 @@ impl Builder {
             }
             FieldName::Index(index) => (index << 1) | 1,
         };
-        self.add(Kind::Field, 0, &[base.0, packed], span)
+        let word = self.name_word(span, field_span);
+        self.add(Kind::Field, 0, &[base.0, packed, word], span)
+    }
+
+    /// A call's, a method's or a field's own span as the word its node carries: a
+    /// delta from the node's own start, or an escape row keyed by the node this
+    /// build is about to append.
+    fn name_word(&mut self, own: Span, name: Span) -> u32 {
+        let delta = name.lo as i64 - own.lo as i64;
+        let fits = name.file == own.file
+            && delta >= i16::MIN as i64
+            && delta <= i16::MAX as i64;
+        if fits {
+            ((delta as i16 as u16 as u32) << 16) | name.width as u32
+        } else {
+            self.tree.name_escapes.push((NodeId(self.tree.words.len() as u32), name));
+            ESCAPED
+        }
     }
 
     pub fn index(&mut self, span: Span, base: NodeId, index: NodeId) -> NodeId {
@@ -712,10 +776,12 @@ impl Builder {
             });
         }
         let base = self.atom(&place.base);
-        let mut slots: Vec<u32> = Vec::with_capacity(3 + place.fields.len());
+        let mut slots: Vec<u32> = Vec::with_capacity(5 + place.fields.len());
         slots.push(value.0);
         slots.push(base);
         slots.push(place.derefs);
+        slots.push(self.name_word(span, place.base_span));
+        slots.push(self.name_word(span, place.span));
         for field in &place.fields {
             slots.push(match field {
                 FieldName::Named(name) => {
@@ -728,9 +794,17 @@ impl Builder {
         Ok(self.add(Kind::Assign, place.fields.len() as u8, &slots, span))
     }
 
-    pub fn let_binding(&mut self, span: Span, name: &str, mutable: bool, init: Option<NodeId>) -> NodeId {
+    pub fn let_binding(
+        &mut self,
+        span: Span,
+        name: &str,
+        name_span: Span,
+        mutable: bool,
+        init: Option<NodeId>,
+    ) -> NodeId {
         let atom = self.atom(name);
-        let slots = [init.map(|init| init.0).unwrap_or(NO_CHILD), atom, mutable as u32];
+        let word = self.name_word(span, name_span);
+        let slots = [init.map(|init| init.0).unwrap_or(NO_CHILD), atom, mutable as u32, word];
         self.add(Kind::Let, 0, &slots, span)
     }
 
