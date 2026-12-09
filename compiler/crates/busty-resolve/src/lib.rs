@@ -7111,9 +7111,11 @@ fn layout_from_adt(adt: &AdtDef) -> AdtLayout {
     let mut first = u32::from(layout.has_tag);
     for variant in &adt.variants {
         let fields: Vec<Ty> = variant.fields.iter().map(|field| field.ty).collect();
-        // A `()` field is carried in the type and occupies no LLVM slot, so the
-        // next variant's payload starts where the non-unit fields of this one end.
-        let width = fields.iter().filter(|ty| **ty != Ty::Unit).count() as u32;
+        // Every field occupies a slot, `()` included: it is carried as the
+        // zero-sized member `{}` so a template's parameter and the instantiation
+        // that binds it to `()` count the same width, and a later variant's payload
+        // lands on the member the declaration gives it.
+        let width = fields.len() as u32;
         layout.variants.push(VariantLayout { first, fields });
         first += width;
     }

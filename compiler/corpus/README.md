@@ -916,11 +916,14 @@ because they are runtime behaviour this layer deliberately does not implement:
   pins. The routines that need the kernel are declared with stub bodies and
   carry an intrinsic id the backend lowers to `open`/`read`/`write`/`lseek`/
   `stat`/`mkdir`/`unlink`/`opendir`/`readdir`. What that surface *is*:
-  `fs::{metadata, create_dir_all, remove_file, write, read_dir}`, `File::{open,
-  create}`, `Read::read`, `Write::write`, `Seek::seek` with
-  `SeekFrom::{Start, End, Current}`, `Metadata::{len, is_file, is_dir}`,
-  `DirEntry::file_name`, `io::{Error, ErrorKind, Utf8Error}`, `str::from_utf8`,
-  `Result`/`Option` as real enums, and `?` on a `Result<T, io::Error>`.
+  `fs::{metadata, create_dir, create_dir_all, remove_dir, remove_dir_all,
+  remove_file, write, read_dir}`, `File::{open, create}`, `Read::read`,
+  `Write::write`, `Seek::seek` with `SeekFrom::{Start, End, Current}`,
+  `Metadata::{len, is_file, is_dir}`, `DirEntry::file_name`,
+  `io::{Error, ErrorKind, Utf8Error}`, `str::from_utf8`, `Result`/`Option` as
+  real enums, and `?` on a `Result<T, io::Error>`. `p48_fs_dirs` is the directory
+  half of that: the three directory calls, the `errno` and `ErrorKind` each
+  failure answers with, and the text `{}` prints for it.
   What it is **not**, each absent rather than approximated:
   - **`fs::read` and `read_to_string`.** Neither is declared: the file surface
     here is the four calls a program reaches for, and both routines would be new
@@ -953,10 +956,22 @@ because they are runtime behaviour this layer deliberately does not implement:
     accepted too, which rustc refuses. `valid_up_to` is the offset of the first
     byte of the sequence that failed, which is also where a string cut off
     mid-sequence reports: the lead byte that wanted more bytes than it got.
-  - **`Error` carries a kind and nothing else.** `io::Error::kind` maps `errno`
-    (`ENOENT`, `EACCES`, `EEXIST`, `EISDIR`, `ENOTDIR`, `EINVAL`, anything else
-    is `Other`); there is no message, no `source`, and no `Display`, so an
-    `io::Error` cannot be printed.
+  - **`Error` carries a kind and an `errno`.** `io::Error::kind` maps `errno`
+    (`ENOENT`, `EACCES`, `EEXIST`, `EISDIR`, `ENOTDIR`, `EINVAL`, `ENOTEMPTY`,
+    anything else is `Other`), and `raw_os_error` answers the number itself —
+    `None`, as rustc's does, for an error this build synthesised rather than one
+    the kernel raised (a failed `parse`, whose `errno` slot is `0`). `Display`
+    prints rustc's rendering, the C library's `strerror` text and then
+    ` (os error N)`, so `No such file or directory (os error 2)` is the same
+    bytes under both compilers; an error with no `errno` prints the kind's own
+    name (`entity not found`), which is the one rendering that is this build's
+    rather than rustc's. There is still no `source` and no `Error::new`, so a
+    program cannot make an `io::Error` of its own to print.
+  - **`remove_dir_all` stops at the first error.** rustc keeps removing and
+    reports the error it met first; here the walk returns that error and leaves
+    the rest of the tree in place, which is strictly less removed and never more.
+    Symlinks are followed rather than removed as links, and the `/`-rooted guard
+    rustc applies to `remove_dir_all` is not one this build applies.
   - **`ErrorKind` is an ordinary enum.** rustc's is `#[non_exhaustive]`, so a
     `match` over it needs a `_` arm there and does not here. A program that
     writes the `_` arm anyway builds under both.
@@ -1514,7 +1529,7 @@ in `refusals.tsv` that a real rustc build re-checks.
   values that hold their own bytes: `Path::new(..)` answers a `Path`, while
   `parent`, `file_name` and `extension` answer values rather than borrows, and
   `display()` answers a copy of the path rather than a `Display` adapter. What a
-  program *reads* is the same — `p42_path_ffi` compares 219 lines of it against
+  program *reads* is the same — `p42_path_ffi` compares 327 lines of it against
   rustc's own — and what changes is ownership: `let p: &Path = Path::new(s);` does
   not compile here, a program cannot put a non-UTF-8 byte into an `OsString` at
   all, and `OsString::to_str` is always `Some`. A `&OsString` passed where a `&OsStr`
@@ -1527,10 +1542,16 @@ in `refusals.tsv` that a real rustc build re-checks.
   bytes are the process's own environment, which outlives the program that asked.
 - **A `Path`/`OsStr` method this build does not have is refused by name.** `push`,
   `components`, `canonicalize`, `set_extension`, `to_string_lossy`, `to_path_buf`
-  and the fourteen other names in `UNIMPLEMENTED_TEXT_METHODS`
+  and the thirteen other names in `UNIMPLEMENTED_TEXT_METHODS`
   (`crates/busty-typeck/src/lib.rs`) are `BUSTY002`
   (`refusals/path_unimplemented_method.rs`) rather than `E0599`, which would tell
   the reader no such method exists on a type rustc's library has it on.
+  `with_extension` was on that list and is implemented now, on `Path` and on
+  `PathBuf`: the last component's extension is replaced, an empty one takes the
+  dot with it (`foo.rs` → `foo`), and a last component that is not a file name
+  (`/`, `.`, `..`, the empty path) is answered as written. `p42_path_ffi` prints
+  the whole 26-path table through it twice, once with an extension and once with
+  an empty one, beside rustc's own answers.
 - **`Command::status` gives a `piped()` stream no reader.** rustc keeps the pipe
   open for the lifetime of the `Child` it hands back and drops it when that is
   dropped; this build has no `Child`, so a `piped()` stream under `status` goes to

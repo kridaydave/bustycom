@@ -329,6 +329,16 @@ pub enum Intrinsic {
     /// `alloc::alloc::handle_alloc_error`'s leaf: end the process with the status
     /// a failed allocation leaves.
     RawAllocError,
+    /// `fs::create_dir(path) -> Result<(), Error>` — one `mkdir`.
+    FsCreateDir,
+    /// `fs::remove_dir(path) -> Result<(), Error>` — one `rmdir`.
+    FsRemoveDir,
+    /// The message a C library gives an `errno`, as the text `io::Error`'s
+    /// `Display` prints.
+    StrError,
+    /// The `errno` the last kernel call left, as the number `io::Error` carries
+    /// beside its kind.
+    Errno,
 }
 
 impl Intrinsic {
@@ -428,6 +438,10 @@ impl Intrinsic {
             66 => Intrinsic::RawAlloc,
             67 => Intrinsic::RawDealloc,
             68 => Intrinsic::RawAllocError,
+            69 => Intrinsic::FsCreateDir,
+            70 => Intrinsic::FsRemoveDir,
+            71 => Intrinsic::StrError,
+            72 => Intrinsic::Errno,
             _ => return None,
         })
     }
@@ -1369,11 +1383,14 @@ impl AdtLayout {
         !self.has_tag && self.variants.iter().all(|variant| variant.fields.iter().all(|ty| *ty == Ty::Unit))
     }
 
-    /// Whether a field occupies no LLVM slot. `()` is the unit type and has no
-    /// representation: a struct or enum carries it in the type system and not in
-    /// the layout, so `Ok(())` is a tag with no payload bytes.
-    fn has_slot(ty: Ty) -> bool {
-        ty != Ty::Unit
+    /// Whether a field occupies an LLVM slot. `()` occupies one, of type `{}`: a
+    /// generic template lays a parameter out as a slot, and dropping the slot in
+    /// the instantiation that binds it to `()` would move every payload after it
+    /// one member back — `Result<(), E>`'s error would be read one past the end of
+    /// the struct, because the index comes from the template and the type from the
+    /// instantiation. A zero-sized member costs no bytes and keeps the two in step.
+    fn has_slot(_ty: Ty) -> bool {
+        true
     }
 
     /// The LLVM struct index of a payload field. The tag is index 0 when there is
@@ -1760,7 +1777,7 @@ mod tests {
             assert_eq!(intrinsic.code(), code, "{intrinsic:?} reports a code from_code does not read back");
             code += 1;
         }
-        assert_eq!(code, 69, "the intrinsic table has {code} codes; a new one takes the next number at the end");
+        assert_eq!(code, 73, "the intrinsic table has {code} codes; a new one takes the next number at the end");
     }
 
     #[test]
