@@ -1790,6 +1790,13 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
             None => None,
         };
         resolution.chain = job.chain.clone();
+        // A body that comes back unbuilt *without* a diagnostic is the worst
+        // outcome this compiler can produce: `finish` reports no error, the crate
+        // "succeeds", and the object it writes is missing that function's code — a
+        // program that prints nothing rather than one that fails. Every `None` in
+        // the checker is meant to have said why, so a silent one is this build's own
+        // defect and is reported as one here rather than discovered at run time.
+        let diagnosed_before = s.diags.errors();
         let checked = check_body(
             &mut s.store,
             &mut resolution,
@@ -1804,6 +1811,21 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
             &[s.prelude_file, s.core_file].into_iter().flatten().collect::<Vec<_>>(),
         );
         let Some(mut checked) = checked else {
+            // Only a crate that was clean: a checker that returned nothing after an
+            // earlier error already failed the build, and its silence is that
+            // failure's consequence rather than a body lost from a build that
+            // otherwise succeeded.
+            if diagnosed_before == 0 && s.diags.errors() == 0 {
+                s.diags.error(
+                    Code::NOT_BUILT,
+                    Span::DUMMY,
+                    format!(
+                        "the body of def {} (`{}`) was dropped with no diagnostic: the checker returned nothing and said nothing",
+                        job.template,
+                        s.store.def_name(job.template).unwrap_or("?"),
+                    ),
+                );
+            }
             return finish(s, inv, input_path.as_deref());
         };
         drop(ast);
