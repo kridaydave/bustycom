@@ -833,6 +833,11 @@ jobs:
         # ~80x slower than rustc here, which is why the ladder stops at 50k.
         run: |
           set -o pipefail
+          # The directory before `tee` opens a file inside it: without this the
+          # step failed at 0.4 s with `tee: No such file or directory` while the
+          # ladder itself measured every rung and wrote its JSON, which is a red
+          # step on a good measurement.
+          mkdir -p memory/scaling
           ./scripts/head_to_head.py --tiers "" --portable "$SCALING_RUNGS" \
             --reps 2 --warmup 1 --attribution --out memory/scaling --text \
             | tee memory/scaling/stdout.txt
