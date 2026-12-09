@@ -1484,6 +1484,19 @@ The rule is the field's *leaf*, reached through at most one container:
   (`trait A: B<Item = u8>`) and one inside a bound on an associated type
   (`type Buffer: Encode<Item = u8>`), which are one level further than a call
   settles.
+- **`IntoIterator` is a bound, not a lowering.** The trait is declared in the floor
+  (`core::iter::IntoIterator`, with `Item` and `IntoIter`), so
+  `I: IntoIterator<Item = T>` resolves and its item is checked — against a `Vec<T>`
+  or a `[T; N]`, which is what the trait is implemented for here
+  (`p52_into_iterator`, `items/into_iterator_bound.rs`, and
+  `errors/into_iterator_item_mismatch.rs` for the wrong item). Those two shapes are
+  the impls because the `for` lowering is what iterates them: routing `for` through
+  the trait would need a generic `next` this build has no dispatch for, and costs
+  more than the walk it already does. A `&[T]`'s item is a `&T`, which is not what
+  this build's slice iteration binds, so that impl is not claimed. A crate's own
+  `impl IntoIterator for X` registers and does satisfy a bound, but a `for` loop over
+  `X` is still refused by name — the loop is a lowering here, not a call through the
+  trait.
 
 Two of those the crate author can hit with a type this build *does* handle, and the
 refusal says so rather than blaming the type: `Copy` over a field whose type is

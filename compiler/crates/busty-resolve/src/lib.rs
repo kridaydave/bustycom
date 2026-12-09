@@ -1227,6 +1227,21 @@ impl Resolution {
         self.traits.iter().find(|decl| decl.builtin && decl.name == name).map(|decl| decl.def)
     }
 
+    /// What a subject yields under `IntoIterator`, for the shapes this build's `for`
+    /// lowering walks directly: a `Vec<T>` and a `[T; N]` yield their element. Those
+    /// shapes are the trait's impls here — there is no `impl` block to write them in,
+    /// since `Vec` is intrinsic and `[T; N]` needs a const parameter — so this is
+    /// also the answer `implements` gives for the trait. A `&[T]` yields `&T`, which
+    /// is not the by-value item this build's slice iteration binds, so it is left
+    /// out rather than answered with the wrong type.
+    fn builtin_iter_item(&self, ty: Ty) -> Option<Ty> {
+        match ty {
+            Ty::Vec { elem } => Some(elem.ty()),
+            Ty::Array { elem, .. } => Some(elem.ty()),
+            _ => None,
+        }
+    }
+
     /// Whether a value of `ty` is copied rather than moved: the `Copy` marker's
     /// impl *for this instantiation*.
     ///
@@ -1895,6 +1910,16 @@ impl Resolution {
     /// the match bound them to. An impl whose parameter bounds do not hold for
     /// those arguments does not answer.
     pub fn assoc_bindings(&mut self, store: &mut Store, self_ty: Ty, trait_def: Option<DefId>, name: &str) -> Vec<Ty> {
+        // `I: IntoIterator<Item = T>` against the shapes this build iterates: the
+        // item is the element, and no impl row exists to say so.
+        if let Some(trait_def) = trait_def {
+            let is_into_iter = self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "IntoIterator");
+            if is_into_iter && name == "Item" {
+                if let Some(item) = self.builtin_iter_item(self_ty) {
+                    return vec![item];
+                }
+            }
+        }
         let headers: Vec<(Ty, Vec<GenericParam>, Vec<(String, Ty)>)> = self
             .impls
             .iter()
@@ -1983,6 +2008,12 @@ impl Resolution {
     /// Wrap<T>`, because `T: Sealed` is on both sides — and only then.
     pub fn implements_from(&self, ty: Ty, trait_def: DefId, own: &[GenericParam]) -> bool {
         let ty = ty_matched(self, ty);
+        // `IntoIterator` has no `impl` blocks here and needs none: the shapes its
+        // `for` lowering walks are the ones the trait is implemented for, and this
+        // is the same list `builtin_iter_item` yields items for.
+        if self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "IntoIterator") {
+            return self.builtin_iter_item(ty).is_some();
+        }
         self.impls.iter().any(|header| {
             if header.trait_def != Some(trait_def) {
                 return false;
@@ -2326,7 +2357,14 @@ impl Resolution {
     ) -> Vec<(Ty, DefId, String, Ty, Option<Ty>)> {
         let mut broken = Vec::new();
         for (param, arg) in params.iter().zip(args.iter()) {
-            if param.assoc.is_empty() || !self.is_closed(*arg) {
+            // An argument that is still a parameter or a variable has no answer yet;
+            // everything else — a `Vec<T>` included, which `is_closed` does not read —
+            // is judged, because a builtin container's item is known.
+            let open = matches!(
+                self.representative_arg(*arg),
+                Ty::Param(_) | Ty::GenVar(_) | Ty::Assoc(_) | Ty::IntVar(_) | Ty::FloatVar(_)
+            );
+            if param.assoc.is_empty() || open {
                 continue;
             }
             for binding in &param.assoc {
@@ -2781,6 +2819,7 @@ pub fn builtin_trait_required(name: &str) -> &'static [&'static str] {
         "Display" | "Debug" => &["fmt"],
         "FromStr" => &["from_str"],
         "FromIterator" => &["from_iter"],
+        "IntoIterator" => &["into_iter"],
         _ => &[],
     }
 }
@@ -3948,14 +3987,14 @@ fn place_glob_name(
 /// it. `FromStr` is declared in the floor's `core::str`, so it needs no row of its
 /// own.
 fn importable_builtin_trait(name: &str) -> bool {
-    builtin_trait(name) || name == "FromIterator"
+    builtin_trait(name) || matches!(name, "FromIterator" | "IntoIterator")
 }
 
 /// The module a trait with no declaration of its own is reachable through, by its
 /// full path as written in a `use`.
 fn importable_trait_module(name: &str, qualifier: &str) -> bool {
     match name {
-        "FromIterator" => matches!(qualifier, "core::iter" | "std::iter"),
+        "FromIterator" | "IntoIterator" => matches!(qualifier, "core::iter" | "std::iter"),
         _ => builtin_trait_module(qualifier),
     }
 }
