@@ -20,7 +20,7 @@ use busty_store::{IntTy, Intrinsic, Ty};
 
 use crate::operand_ty;
 
-use crate::{CodegenItem, TempCounter, value_of};
+use crate::{CodegenItem, TempCounter, elem_bytes, value_of};
 
 /// The libc functions one intrinsic's emission calls. The caller declares each of
 /// these exactly once, in the module that uses it.
@@ -1134,7 +1134,21 @@ pub fn emit(
             ir.push_str(&format!("  %{spec} = load ptr, ptr {base}\n"));
             let described = format!("%{spec}");
             let (elements, count) = words(item, &args.get(1).cloned().unwrap_or(Operand::Unit), temps, ir)?;
-            // Each element is one `&str`: the pair a slice of them holds per slot.
+            // Each element is one argument, and its slot is as wide as the element:
+            // a `&str` is the pair a slice of them holds, and an `OsString` is the
+            // three words of the string inside it. Both read their first two words
+            // as the pointer and the length; only the stride differs.
+            let list_ty = operand_ty(item, &args.get(1).cloned().unwrap_or(Operand::Unit));
+            let elem = match list_ty {
+                Some(Ty::Vec { elem }) => elem,
+                Some(Ty::Array { elem, .. }) => elem,
+                _ => return Err("a command's arguments that are not a vector or an array".to_owned()),
+            };
+            let slot_ty = match elem_bytes(item, elem) {
+                16 => "{ ptr, i64 }",
+                24 => "{ ptr, i64, i64 }",
+                other => return Err(format!("a command argument of {other} bytes, whose string view is not one of the two this emits")),
+            };
             let index = temps.slot("i64");
             ir.push_str(&format!("  store i64 0, ptr %{index}\n"));
             let (head, body, join) = (temps.label(), temps.label(), temps.label());
@@ -1147,11 +1161,11 @@ pub fn emit(
             ir.push_str(&format!("  br i1 %{past}, label %{join}, label %{body}\n"));
             ir.push_str(&format!("{body}:\n"));
             let slot = temps.next();
-            ir.push_str(&format!("  %{slot} = getelementptr {{ ptr, i64 }}, ptr {elements}, i64 %{at}\n"));
+            ir.push_str(&format!("  %{slot} = getelementptr {slot_ty}, ptr {elements}, i64 %{at}\n"));
             let value = temps.next();
             ir.push_str(&format!("  %{value} = load ptr, ptr %{slot}\n"));
             let len_at = temps.next();
-            ir.push_str(&format!("  %{len_at} = getelementptr {{ ptr, i64 }}, ptr %{slot}, i32 0, i32 1\n"));
+            ir.push_str(&format!("  %{len_at} = getelementptr {slot_ty}, ptr %{slot}, i32 0, i32 1\n"));
             let len = temps.next();
             ir.push_str(&format!("  %{len} = load i64, ptr %{len_at}\n"));
             push_command_word(command_ty, &described, &format!("%{value}"), &format!("%{len}"), temps, ir)?;

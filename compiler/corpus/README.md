@@ -1086,6 +1086,15 @@ because they are runtime behaviour this layer deliberately does not implement:
   unwrap_or_else}`, `Result::ok`, and `process::exit` typed `!` — a body may end
   with it and still answer a value (`p49_build_script_glue`'s `fail`).
 
+  `Command::args` takes `I: IntoIterator<Item = OsString>` and consumes it, where
+  rustc's bound is `S: AsRef<OsStr>` and admits a borrowed slice of `&str` as well.
+  This build lays a `&str` out as a 16-byte pair and an `OsString` as the 24-byte
+  string inside it, and has no `AsRef` dispatch to read an item with, so the owned
+  form is the one it declares and a `&[&str]` is refused rather than answered with
+  the wrong stride; `p38_build_script` passes a `Vec<OsString>`, which both
+  compilers accept. The argument strings are not copied: the description holds their
+  addresses, so the vector is deliberately not released.
+
   **What a spawned process inherits, and what this build can and cannot say about
   it.** `output()` runs the child with `execvp` after a `fork`: it inherits the
   caller's environment and the caller's own rights, and its stdin is `/dev/null`

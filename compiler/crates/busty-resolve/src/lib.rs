@@ -2583,6 +2583,13 @@ impl Resolution {
         let clone = built?;
         self.instances.push(InstRow { def: clone, template, args: args.to_vec() });
         self.clones.insert((template, args.to_vec()), clone);
+        // An instantiation of an intrinsic is the same primitive under a new def:
+        // `Command::args` over an `IntoIterator` is checked once per element shape,
+        // and the MIR builder has to find the instance in the table or it lowers the
+        // call to the prelude's stub body — which is a `loop {}`.
+        if let Some(code) = store.intrinsic_code(template) {
+            store.intrinsics.push((clone, code));
+        }
         Some(clone)
     }
 

@@ -1570,6 +1570,14 @@ impl Store {
         Intrinsic::from_code(code)
     }
 
+    /// The code an intrinsic def was registered under. An instantiation of an
+    /// intrinsic is the same primitive under a new def, so the checker registers the
+    /// instance here and every later phase — MIR lowers the call to
+    /// [`busty_mir::Callee::Intrinsic`] — finds it by the same lookup.
+    pub fn intrinsic_code(&self, def: DefId) -> Option<u8> {
+        self.intrinsics.iter().find(|(id, _)| *id == def).map(|(_, code)| *code)
+    }
+
     /// One def's name, as lowering interned it.
     pub fn def_name(&self, def: DefId) -> Option<&str> {
         let row = self.defs.get(def as usize)?;

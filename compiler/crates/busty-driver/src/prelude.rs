@@ -1440,6 +1440,7 @@ pub mod std {
     }
 
     pub mod process {
+        use crate::std::ffi::OsString;
         use crate::std::io::Error;
         use crate::std::result::Result;
 
@@ -1480,7 +1481,18 @@ pub mod std {
             }
 
             /// Every argument in `args`, in order.
-            pub fn args(&mut self, args: &[&str]) -> &mut Command {
+            ///
+            /// rustc's takes `I: IntoIterator<Item = S>` for any `S: AsRef<OsStr>`,
+            /// which admits a borrowed slice of `&str` and an owned vector alike.
+            /// This build lays a `&str` and an `OsString` out at different widths
+            /// and has no `AsRef` dispatch to read an item with, so it declares the
+            /// owned form: a `Vec<OsString>` or an array of them, consumed by value.
+            /// A borrowed slice of `&str` is refused by name rather than answered
+            /// with the wrong stride.
+            pub fn args<I>(&mut self, args: I) -> &mut Command
+            where
+                I: IntoIterator<Item = OsString>,
+            {
                 loop {}
             }
 
