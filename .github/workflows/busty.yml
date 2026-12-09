@@ -779,6 +779,43 @@ jobs:
           sudo cpupower frequency-set -g performance 2>/dev/null || true
           ./busty doctor --json | tee doctor.json
 
+      - name: Build the compiler the head-to-head runs
+        # The only thing this job needs out of `compiler/`: the binary the ratio
+        # is about. Built here rather than restored from the `build` job's ~423 MB
+        # handoff — a download that size costs more than a cold build and would
+        # tie this job to that one, which is the coupling its `needs:` comment
+        # refuses. `compiler/rust-toolchain.toml` pins the rustc whose
+        # `proc_macro` bridge the host speaks, so the build runs from that
+        # directory; `head_to_head.py` runs both arms from it for the same reason.
+        run: (cd compiler && cargo build -p busty-driver --bin bustc)
+
+      - name: Measure peak memory head to head, bustc against rustc
+        # The number the 10x bar is about, taken on both compilers with one argv,
+        # interleaved on this host so a busy runner moves both arms together.
+        #
+        # Not gated on the ratio. A compiler that refuses an input has no peak,
+        # and today that is most inputs: the row says `refused` with the first
+        # construct that stopped it, and the step still passes. It is gated on a
+        # measurement having been taken — every input measured or refused with a
+        # named diagnostic, and rustc's own peak on every rung, exit 2 otherwise —
+        # so a green step is never a claim about a row nobody took. A zero-request
+        # plan exits 2 as well.
+        #
+        # Artifact: memory/head-to-head/head-to-head.json (with summary.md and the
+        # step's own stdout.txt), inside busty-memory-<sha>.
+        run: |
+          set -o pipefail
+          mkdir -p memory/head-to-head
+          ./scripts/head_to_head.py --tiers "$HEAD_TIERS" --portable "$PORTABLE_RUNGS" \
+            --reps 3 --warmup 1 --out memory/head-to-head --text \
+            | tee memory/head-to-head/stdout.txt
+          cat memory/head-to-head/summary.md >> "$GITHUB_STEP_SUMMARY"
+        env:
+          # A dispatch that narrows the tier sweep narrows this with it; the
+          # portable rungs are generated here and stay.
+          HEAD_TIERS: ${{ inputs.tiers || '10k,100k' }}
+          PORTABLE_RUNGS: 2k,20k
+
       - name: Generate the tiers, measure the peaks, gate them
         # Peak RSS and byte counts only. Wall is recorded and never gated: a
         # shared runner cannot claim it. A tenth of every hello and mid peak is
