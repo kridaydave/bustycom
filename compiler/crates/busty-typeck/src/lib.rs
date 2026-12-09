@@ -211,6 +211,24 @@ pub struct TExpr {
     pub kind: TExprKind,
 }
 
+/// What the checked trees cost per node, in the basis the parse census uses.
+///
+/// `bustc` holds three trees per body — the parsed one, this one, and the MIR —
+/// and the parse census prices only the first. These are the widths of the
+/// second, which is the one the checker builds from the first: whether shrinking
+/// the parse tree is worth anything downstream depends on whether this shape is
+/// a node of its own or three (`TExpr` inline in `TStmt`, `TStmt` in `TBlock`).
+pub fn sizes() -> Vec<(&'static str, usize)> {
+    vec![
+        ("typed_expr", std::mem::size_of::<TExpr>()),
+        ("typed_expr_kind", std::mem::size_of::<TExprKind>()),
+        ("typed_stmt", std::mem::size_of::<TStmt>()),
+        ("typed_block", std::mem::size_of::<TBlock>()),
+        ("typed_place", std::mem::size_of::<TPlace>()),
+        ("typed_pat", std::mem::size_of::<TPat>()),
+    ]
+}
+
 /// One projection out of a place. `Field` carries the index in the ADT's LLVM
 /// struct, which is what the layout fixed at registration; `Deref` walks through a
 /// reference, which is how `self.x` reads `x` out of `&self`.

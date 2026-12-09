@@ -4299,7 +4299,11 @@ impl Session {
     /// crate with no bodies rather than a measurement that did not run.
     pub fn print_ast_census(&self) {
         let census = busty_syntax::census::snapshot();
-        let sizes = busty_syntax::census::sizes();
+        let mut sizes = busty_syntax::census::sizes();
+        // The checked tree is the second of the three a body is carried in, and
+        // the parse census cannot see it: its width is what decides whether the
+        // first one's matters.
+        sizes.extend(busty_typeck::sizes());
         let classes: Vec<String> = census
             .classes
             .iter()
