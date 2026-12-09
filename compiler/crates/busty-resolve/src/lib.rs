@@ -7731,16 +7731,25 @@ fn register_impl(
     // concrete one. An inherent impl is only for a struct or an enum this crate
     // declares — a primitive has no fields to project.
     let scope = Scope::plain(&params, None);
-    let self_ty = match ty_of(
-        store,
-        res,
-        module,
-        &tree.self_ty,
-        &scope,
-        "the type an `impl` block is for",
-        tree.self_ty_span,
-        diags,
-    ) {
+    // `impl Trait for str`: `str` is unsized, and this build spells the value it is
+    // reached through — `&str`, two words — as `Ty::Str`. An impl block is the one
+    // other place rustc allows the bare name, so the header takes the same type its
+    // `&self` receiver has (`type Target = str` is the third, and #129 landed it).
+    // An inherent `impl str` stays refused: a primitive has no fields to project.
+    let header_ty = match (&tree.self_ty, trait_def.is_some()) {
+        (TySrc::Str, true) => Some(Ty::Str),
+        _ => ty_of(
+            store,
+            res,
+            module,
+            &tree.self_ty,
+            &scope,
+            "the type an `impl` block is for",
+            tree.self_ty_span,
+            diags,
+        ),
+    };
+    let self_ty = match header_ty {
         Some(Ty::Adt(def)) => Ty::Adt(def),
         Some(other) if trait_def.is_some() => other,
         Some(other) => {
@@ -7996,6 +8005,9 @@ fn register_impl(
                     (ReceiverKind::Value, self_ty) => self_ty,
                     (ReceiverKind::Ref, Ty::Adt(def)) => Ty::Ref { def, mutable: false },
                     (ReceiverKind::MutRef, Ty::Adt(def)) => Ty::Ref { def, mutable: true },
+                    // `impl Trait for str`: `&self` is the `&str` view, which is the
+                    // value this build already has for it. `&mut str` stays refused.
+                    (ReceiverKind::Ref, Ty::Str) => Ty::Str,
                     (_, other) => {
                         refusal(
                             diags,

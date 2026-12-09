@@ -713,6 +713,16 @@ pub mod core {
         pub trait Hash {
             fn hash<H: Hasher>(&self, state: &mut H);
         }
+
+        /// `impl Hash for str`: rustc's own impl, and the one a crate reaches when
+        /// it hashes a string it only borrows — `self.as_str().hash(state)`. `str`
+        /// here is the `&str` view this build spells as one value, so this impl is
+        /// also the `&str` one; declaring both would be one type twice.
+        impl Hash for str {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                state.write_str(self);
+            }
+        }
     }
 
     // `core::error::Error`: the trait an error type is, and the one a program
