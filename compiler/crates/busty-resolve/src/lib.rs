@@ -4773,6 +4773,16 @@ fn classify(attr: &busty_syntax::Attr, shape: Shape) -> Verdict {
                         false => Verdict::Honoured,
                     }
                 }
+                // `#[repr(usize)]` on a fieldless enum asks for a discriminant as
+                // wide as a machine word, which is the tag this build already
+                // writes: a fieldless enum here is one integer, and on this host
+                // `usize` is that integer's width. Accepted and said out loud
+                // rather than refused, because there is no layout it asks for that
+                // this build does not already produce. A narrower discriminant
+                // (`#[repr(u8)]`) is a different width and stays refused.
+                Shape::Enum if attr.args.trim() == "usize" => Verdict::Ignored(
+                    "this build's fieldless enum is one machine-word tag, which is the width `repr(usize)` asks for",
+                ),
                 _ => Verdict::Refused("a `#[repr]` on this item: this build sets enum and function layout itself"),
             }
         }
