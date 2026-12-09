@@ -4125,6 +4125,12 @@ mod tests {
             Ok(())
         }
 
+        fn link_shared(&mut self, objects: &[Object], _out: &Path, _inv: &Invocation) -> Result<(), String> {
+            self.called += 1;
+            self.objects = objects.len();
+            Ok(())
+        }
+
         fn archive(&mut self, objects: &[Object], _out: &Path) -> Result<(), String> {
             self.called += 1;
             self.objects = objects.len();
