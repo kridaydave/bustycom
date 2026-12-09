@@ -78,7 +78,17 @@ runs:
         path: ~/.rustup/toolchains
         key: rustup-${{ runner.os }}-${{ steps.pin.outputs.channel }}-${{ hashFiles('compiler/rust-toolchain.toml') }}
 
+    # Hosted only, for the same reason as the cache above and one measured more
+    # expensive: on a self-hosted worker this step's only work is a network round
+    # trip to sync a channel the box already installed. Unconditional, run
+    # 48257172093's `build` job spent 7 m 20 s in this composite, most of it
+    # `rustup toolchain install` retrying (4 attempts, 30 s apart) against
+    # `codeload.github.com` timeouts — while the PR's own compile in the next step
+    # took 27 s. A hosted image needs both toolchains installed and does not have
+    # them; the box has them, and the step below installs the pinned channel when
+    # it is genuinely missing.
     - uses: dtolnay/rust-toolchain@stable
+      if: runner.environment == 'github-hosted'
 
     - name: Install the IR assembler
       # `clang` is present on a machine that develops this repository and absent
@@ -104,9 +114,19 @@ runs:
         else
           rustup toolchain install "${{ steps.pin.outputs.channel }}" --profile minimal
         fi
+        # The repository root has no `rust-toolchain.toml`, so `cargo` outside
+        # `compiler/` is whatever rustup calls default — a hosted image ships
+        # `stable`, and a self-hosted worker that was set up for another project may
+        # have no default at all. Install one only when there is none, which is the
+        # same rule as the pin above: never reach the network for what is present.
+        command -v cargo >/dev/null || {
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+        }
         rustup toolchain list
 
     - uses: Swatinem/rust-cache@v2
+      if: runner.environment == 'github-hosted'
       with:
         shared-key: ${{ inputs.shared-key }}
         workspaces: ${{ inputs.workspaces }}
