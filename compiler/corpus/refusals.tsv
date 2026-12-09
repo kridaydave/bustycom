@@ -206,7 +206,7 @@ let_uninit_read.rs	E0381	used binding `x` isn't initialized
 let_uninit_branch.rs	E0381	used binding `x` is possibly-uninitialized
 let_uninit_no_type.rs	E0282	type annotations needed
 let_tuple_pattern.rs	BUSTY002	a binding pattern
-array_len_call.rs	BUSTY002	an array length that is not an integer literal, an associated constant or a constant expression
+array_len_call.rs	BUSTY002	an array length that is not an integer this build folds
 array_len_associated_in_expr.rs	BUSTY002	is an associated constant, and this build folds one only where the whole length is that path
 ref_container_for_loop.rs	BUSTY002	a `for` loop over `&Vec<i64>`
 ref_string_mut_untyped.rs	BUSTY002	a `&mut String`

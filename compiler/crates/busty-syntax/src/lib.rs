@@ -932,9 +932,17 @@ fn len_expr_spelling(expr: &ExprTree) -> String {
             format!("{} {} {}", len_expr_spelling(left), op.symbol(), len_expr_spelling(right))
         }
         ExprKind::Cast { value, ty } => format!("{} as {}", len_expr_spelling(value), ty.spelling()),
+        // A call names the function the source called: the turbofish only when the
+        // source wrote one, so `count()` does not print as `count::<>()`.
         ExprKind::Call { callee, type_args, .. } => {
-            let args: Vec<String> = type_args.iter().map(TySrc::spelling).collect();
-            format!("{}::<{}>()", callee.join("::"), args.join(", "))
+            let name = callee.join("::");
+            match type_args.is_empty() {
+                true => format!("{name}()"),
+                false => {
+                    let args: Vec<String> = type_args.iter().map(TySrc::spelling).collect();
+                    format!("{name}::<{}>()", args.join(", "))
+                }
+            }
         }
         other => format!("{other:?}"),
     }
