@@ -192,6 +192,8 @@ pub enum Rvalue {
     SliceRange { base: Place, start: Operand, end: Operand, inclusive: bool },
     /// The length of an array or a slice, as a `usize`.
     Len(Place),
+    /// `as_ptr`/`as_mut_ptr`: the address of a sequence's data.
+    SeqAddr(Place),
     /// `&str` from the bytes of a slice: the same two words, read as text.
     MakeStr(Place),
     /// `for c in s.chars()`'s decode step: the Unicode scalar value at byte offset
@@ -1504,6 +1506,12 @@ impl Builder<'_> {
             }
             TExprKind::ForMap { key_var, value_var, map, body } => {
                 self.lower_for_map(*key_var, *value_var, map, body)
+            }
+            TExprKind::SeqAddr { place, .. } => {
+                let place = self.place(place);
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::SeqAddr(place));
+                Ok(Operand::Copy(temp))
             }
             TExprKind::Len(receiver) => {
                 let place = match &receiver.kind {
@@ -3218,7 +3226,11 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                             read.extend(operand_local(default));
                         }
                         Rvalue::Closure { env, .. } => read.extend(env),
-                        Rvalue::Read(place) | Rvalue::Borrow(place) | Rvalue::Discriminant(place) | Rvalue::Len(place) => {
+                        Rvalue::Read(place)
+                        | Rvalue::Borrow(place)
+                        | Rvalue::Discriminant(place)
+                        | Rvalue::Len(place)
+                        | Rvalue::SeqAddr(place) => {
                             read.push(place.local)
                         }
                         Rvalue::Index { base, index } | Rvalue::ElementRef { base, index } => {

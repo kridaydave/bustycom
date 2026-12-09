@@ -948,6 +948,7 @@ impl LlvmBackend {
                     | Rvalue::Borrow(_)
                     | Rvalue::Discriminant(_)
                     | Rvalue::Len(_)
+                    | Rvalue::SeqAddr(_)
                     | Rvalue::MakeSlice { .. }
                     | Rvalue::MakeStr(_)
                     | Rvalue::StrLit { .. }
@@ -1710,6 +1711,10 @@ impl LlvmBackend {
                         let temp = temps.next();
                         ir.push_str(&format!("  %{temp} = load {{ ptr, i64 }}, ptr {pointer}\n"));
                         ir.push_str(&format!("  store {{ ptr, i64 }} %{temp}, ptr %l{}\n", dest.0));
+                    }
+                    Rvalue::SeqAddr(place) => {
+                        let (data, _, _) = sequence_parts(item, place, &mut temps, &mut ir)?;
+                        ir.push_str(&format!("  store ptr {data}, ptr %l{}\n", dest.0));
                     }
                     Rvalue::Len(place) => {
                         let (_, len, _) = sequence_parts(item, place, &mut temps, &mut ir)?;

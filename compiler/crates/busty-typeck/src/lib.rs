@@ -284,6 +284,11 @@ pub enum TExprKind {
     /// `arr.len()` / `slice.len()`: the length as a `usize`, of the receiver's
     /// place or of a temporary holding it.
     Len(Box<TExpr>),
+    /// `arr.as_ptr()` / `slice.as_mut_ptr()`: the address of the sequence's first
+    /// element, which is the sequence's own address. An element occupies its bytes,
+    /// so the two castings of that address are the same register; `mutable` is what
+    /// `as_mut_ptr` adds, and the write it admits is the pointer's own.
+    SeqAddr { place: TPlace, mutable: bool },
     /// `s.as_bytes()`: a `&str` read as the bytes it is. The two are the same fat
     /// pointer — a data address and a length — so nothing moves; the type is what
     /// changes.
@@ -6905,6 +6910,27 @@ impl<'a> Checker<'a> {
         // is read without moving it, and anything else — `(&a[1..])` — is a value
         // the length is taken of, so the method is never "missing" on a type that
         // has one.
+        // `as_ptr`/`as_mut_ptr` on an array or a slice: the sequence's address is
+        // its first element's, and no trait here declares the method. A reference
+        // to a sequence reads through to it, so `buf.as_mut_ptr()` on
+        // `buf: &mut [u8; 40]` is the array's own address; `as_mut_ptr` needs the
+        // place writable, exactly as `*mut` needs it anywhere.
+        if matches!(name, "as_ptr" | "as_mut_ptr") && args.is_empty() && type_args.is_empty() {
+            if self.is_place(receiver) {
+                let (place, ty) = self.read_through_reference(receiver)?;
+                if let Ty::Array { elem, .. } | Ty::Slice { elem, .. } = self.representative(ty) {
+                    let mutable = name == "as_mut_ptr";
+                    if mutable {
+                        self.check_place_can_write(&place, name_span, true)?;
+                    }
+                    return Ok(TExpr {
+                        ty: Ty::RawPtr { elem, mutable },
+                        span,
+                        kind: TExprKind::SeqAddr { place, mutable },
+                    });
+                }
+            }
+        }
         if matches!(name, "len" | "is_empty") && args.is_empty() {
             let receiver_expr = match self.is_place(receiver) {
                 true => {
