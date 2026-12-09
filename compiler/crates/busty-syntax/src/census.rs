@@ -58,6 +58,34 @@ pub struct Census {
     /// Heap payload the tree owns: `String` bytes and `Vec` capacities counted by
     /// the walkers that allocate them.
     pub heap_bytes: u64,
+    /// The same bodies built as [`crate::arena`] nodes: what the flat
+    /// representation of exactly this tree costs, in the same compile.
+    pub arena: Arena,
+}
+
+/// What the flat representation costs for the bodies it covers, and how much of the
+/// crate it covers: a node count is a claim about a tree, so the bodies it could
+/// not express are counted beside it.
+#[derive(Clone, Debug, Default)]
+pub struct Arena {
+    pub bodies: u64,
+    pub statements: u64,
+    pub nodes: u64,
+    pub bytes: u64,
+    /// Bodies the subset refused, and why, so coverage is a number and not a hope.
+    pub refused_bodies: u64,
+    pub refusals: BTreeMap<String, u64>,
+    /// The tree's tables, summed over every body built.
+    pub rows: BTreeMap<&'static str, u64>,
+}
+
+impl Arena {
+    pub fn bytes_per_node(&self) -> f64 {
+        match self.nodes {
+            0 => 0.0,
+            nodes => self.bytes as f64 / nodes as f64,
+        }
+    }
 }
 
 impl Census {
@@ -88,6 +116,17 @@ impl Census {
     pub fn add(&mut self, other: &Census) {
         self.bodies += other.bodies;
         self.heap_bytes += other.heap_bytes;
+        self.arena.bodies += other.arena.bodies;
+        self.arena.statements += other.arena.statements;
+        self.arena.nodes += other.arena.nodes;
+        self.arena.bytes += other.arena.bytes;
+        self.arena.refused_bodies += other.arena.refused_bodies;
+        for (why, count) in &other.arena.refusals {
+            *self.arena.refusals.entry(why.clone()).or_default() += count;
+        }
+        for (row, bytes) in &other.arena.rows {
+            *self.arena.rows.entry(row).or_default() += bytes;
+        }
         self.stmts.add_class(&other.stmts);
         self.expr.add_class(&other.expr);
         for (name, class) in &other.classes {
@@ -111,6 +150,13 @@ thread_local! {
     /// the crate root and is not the crate, so the driver pauses the census around
     /// it: a row is about the tree this crate's own lines turned into.
     static ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Whether nodes built right now belong to the crate's own tree: the prelude and
+/// the standard surface are this compiler's source, and a body built for them is
+/// not part of what the census prices.
+pub fn active() -> bool {
+    ACTIVE.with(|active| active.get())
 }
 
 pub fn pause() {
@@ -152,6 +198,36 @@ pub fn record_expr(kind: &ExprKind) {
         census.expr.add(inline, span, boxes);
         census.classes.entry(class).or_default().add(inline, span, boxes);
         census.heap_bytes += payload;
+    });
+}
+
+/// One body built as flat nodes, counted where it was built.
+pub fn record_arena(tree: &crate::arena::Tree, body: crate::arena::BodyId) {
+    if !ACTIVE.with(|active| active.get()) {
+        return;
+    }
+    CENSUS.with(|cell| {
+        let mut census = cell.borrow_mut();
+        census.arena.bodies += 1;
+        census.arena.nodes += tree.node_count() as u64;
+        census.arena.statements += tree.body(body).len as u64;
+        census.arena.bytes += tree.bytes();
+        for (row, bytes) in tree.rows() {
+            *census.arena.rows.entry(row).or_default() += bytes;
+        }
+    });
+}
+
+/// A body the flat representation refused: coverage is a number, so a refusal is
+/// counted with its reason rather than dropped.
+pub fn record_arena_refusal(refusal: &crate::arena::Refusal) {
+    if !ACTIVE.with(|active| active.get()) {
+        return;
+    }
+    CENSUS.with(|cell| {
+        let mut census = cell.borrow_mut();
+        census.arena.refused_bodies += 1;
+        *census.arena.refusals.entry(refusal.why.clone()).or_default() += 1;
     });
 }
 

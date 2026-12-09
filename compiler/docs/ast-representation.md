@@ -1,0 +1,149 @@
+# The parsed tree: three representations, and the one that was built
+
+`--print=busty-ast-census` counts what this compiler's own tree costs, node by node,
+where it is built. The rows it produced on the statements shape are the numbers every
+choice below is stated against:
+
+| row | value |
+|---|---:|
+| `size_of::<ExprTree>()` | 160 B |
+| `size_of::<ExprKind>()` | 144 B |
+| `size_of::<StmtTree>()` | 496 B |
+| spans, as a share of the tree | 4% |
+| bytes per node, all shapes | 210–213 B |
+| tree, statements shape | **1,264 kB per 1k lines** |
+| peak, statements shape | 3,696 kB per 1k lines |
+
+Three facts follow, and they decide the design:
+
+1. **The width is one variant's.** `ExprKind` is 144 B because its widest variant sets
+   the size of *every* variant, and the widest of them carries an inline `i128`
+   literal. `i128` is 16-byte aligned, so a 152 B `ExprTree` (a span and a kind)
+   rounds to 160 — five of those 160 bytes are padding.
+2. **A statement is three expression nodes.** `StmtForm::Let` inlines an
+   `Option<ExprTree>` and an `Option<TySrc>` (`Option<TySrc>` is 64 B), so one
+   statement is 496 B before its payload.
+3. **A node must lose about an order of magnitude on a line.** The tree is 1,264 of a
+   3,696 kB per 1k lines peak, and the target is a peak of ~670 kB per 1k lines
+   (5.4x). Even with the rest of the compiler unchanged, the tree has to fall to
+   ~100 kB per 1k lines — a 12.6x cut — before the peak can be under the bar. Since
+   bytes per node is flat across shapes and nodes per line is 6,025 on statements,
+   that is ~16 B per node, statements included.
+
+## Three candidate representations
+
+Every candidate is stated in the *same* bytes: the node, its span, its edges, and the
+side tables it needs — because a representation that saves a byte in the node and
+spends two in a table has saved nothing.
+
+### (a) An index-based arena: nodes are indices into parallel arrays
+
+A node is a tag plus indices. Children live in a side table; nothing is boxed.
+
+    words:  Vec<u32>   // 4-bit kind | 4-bit small field | 24-bit payload  4 B/node
+    spans:  Vec<u32>   // i16 delta from the previous node + u16 width     4 B/node
+    kids:   Vec<u32>   // one slot per child (and per aux payload)         4 B/edge
+
+*Bytes per node.* `4 + 4 + 0.06` (a checkpoint every 64 nodes) `= 8.06 B` fixed, plus
+4 B per child edge (0.83 edges per node on the statements shape), plus a literal
+table (8 B per distinct literal on `u64`-sized values), name atoms and places.
+
+    expr node, statements body: 8 + 2×4 (binary) ≈ 16 B
+    statement node:            8 + 4 (one edge) ≈ 12 B
+    whole tree, estimated:     ~100 kB per 1k lines (13x on the 1,264 kB baseline)
+
+*Invariants it breaks.* The `ExprTree`/`ExprKind` types stop existing, so every phase
+that names them compiles against a different vocabulary: a match on `&ExprKind`
+becomes a match on `tree.node(id)`, and a `Box<ExprTree>` child becomes a `NodeId`
+that must be passed back to the tree. A subtree cannot be owned, moved or mutated in
+place — 300 `.clone()` sites in typeck, resolve and mir clone expressions or parts of
+them, and each has to become either a share-by-id (legal, and *cheaper*) or an
+explicit copy pass. `Debug` output needs the tree in hand. Nothing depends on node
+identity today (there is no `ptr::eq`, no `HashSet<&ExprTree>`), which is what makes
+the arena possible at all.
+
+*Compiler work.* The largest of the three: an accessor layer, plus the parser, typeck,
+resolve, mir and codegen walks.
+
+### (b) A compact tagged union, wide payloads out of line
+
+Keep `ExprKind` as a tagged union and keep every variant, but make each variant as
+narrow as its widest *narrow* one: children become `ExprId(u32)`, `String`s become
+interned `u32`s, `Box<i128>` replaces the inline literal.
+
+    ExprTree  { span: Span (8), kind: ExprKind }   // align 8, no i128 left
+    ExprKind  widest variant ≈ MethodCall
+              { receiver: 4, name: 4, type_args: 8, args: 8, name_span: 8 }
+              = 32 B of payload + 8 B tag                      ≈ 40 B
+    ExprTree  ≈ 48 B                                        (3.3x smaller)
+    StmtTree  Let { name: 4, span: 8, ty: Option<u32>: 8, init: 4 } ≈ 40 B  (12x)
+
+*Bytes per node.* ~48 B, i.e. **3.3x**, and the tree lands near 340 kB per 1k lines.
+Not enough on its own: at 48 B a node with 6,025 nodes per 1k lines is still 289 kB,
+and the peak bar needs the tree under ~100 kB.
+
+*Invariants it breaks.* Far fewer: the enum survives, so the 605 `ExprKind::` match
+sites in typeck and the 108 in mir keep their shape; only the payload *types* change
+(`Box<ExprTree>` → `ExprId`, `String` → `u32`). Widest cost is ergonomic: every
+`match` arm that destructured a payload now reads the payload from a side table, so
+the compiler work is a mechanical edit at ~700 sites rather than a new vocabulary.
+
+*Compiler work.* The smallest of the three, and it does not reach the bar.
+
+### (c) A postfix/bytecode encoding with a structural table
+
+Expressions encoded as a prefix/postfix byte stream: an opcode byte per node, wide
+payloads addressed by index into side tables, plus a structural table mapping a node
+ordinal to its stream offset so a walk can be resumed.
+
+*Bytes per node.* 1 B opcode + 4 B stream offset in the structural table + payloads
+(≈4 B/node on average for literals and names) = **~9 B**, i.e. 18x. The most compact
+of the three.
+
+*Invariants it breaks.* Every random-access pattern. Typeck asks about the *same*
+node twice (`is_place(expr)` then `check_result_of...`), in a different order from
+evaluation; a postfix stream is linear and its nodes have no address that can be
+revisited cheaply without decoding from a checkpoint. Per-node spans either vanish
+(a diagnostic could no longer point at the node that is wrong) or need a parallel
+table, which reintroduces 4 B of the win. Compile-time checking of the tree (a
+phase that wants to *walk* twice, or in a different order than construction) becomes
+a decode. MIR lowering is the one consumer this shape suits, and it is one of five.
+
+*Compiler work.* Comparable to (a) plus a decoder, and it is the only one of the
+three that could not be introduced incrementally: every read becomes a decode.
+
+## The choice
+
+(a) and (b) break nearly the same invariants — both replace a box with an index —
+and (a) saves 3x more bytes. (c) saves more still but destroys the random-access and
+per-node-span invariants that the checker depends on, and it cannot be staged.
+
+So the prototype is **(a)**, with the two refinements that made its arithmetic close:
+the small field in each node word (a literal's suffix, a path's segment count, a call's
+arity) so nothing is length-prefixed, and payload slots appended to a node's kid run
+so every payload is one indirection away with no second index table.
+
+### The arithmetic, worked on the statements shape
+
+The census gives 12,503 nodes in 2,075 lines (6,025 per 1k) and 1,263.7 kB per 1k
+lines, which is 2,622 kB in the crate. The shape's generator writes 25 statements per
+body (one `let` and 24 assignments) and one tail expression, so ~2,000 of those nodes
+are statements and ~10,500 are expressions — and that split is checkable against the
+total: `2,000 x 496 + 10,503 x 160 = 2,672 kB`, within 2% of the measured 2,622 kB.
+**Statements are 16% of the nodes and 38% of the bytes**, which is why a design that
+only narrows expression nodes cannot reach the bar.
+
+The same model on the flat node (`4 + 4 + 0.06 = 8.06 B` fixed, plus 4 B per edge,
+plus payload slots):
+
+    statement node: 8.06 + 4 (one edge) + 4 (name/place slot)   ≈ 16 B
+    expression node: 8.06 + 4x1.2 (edges) + payloads            ≈ 16 B
+    whole tree: 2,000 x 16 + 10,503 x 16 = 200 kB, i.e. ~96 kB per 1k lines
+
+That is **13.2x** on the boxed 1,263.7 kB per 1k lines — the target the census set —
+and it is an estimate (labelled as one), not a measurement: what the branch actually
+measures is in `reports/BUST-129.md`, along with what a run that stops at the parse
+boundary held.
+
+Implementation: `compiler/crates/busty-syntax/src/arena.rs`, the `BUSTY_AST_ARENA`
+mode that builds a body both ways, and `scripts/ast_arena.py`.

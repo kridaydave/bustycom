@@ -32,6 +32,7 @@ use busty_span::{FileId, Footprint, Span};
 use busty_store::{FieldName, FloatTy, IntTy};
 use proc_macro2::TokenStream;
 
+pub mod arena;
 pub mod census;
 pub mod macro_rules;
 
@@ -1439,6 +1440,58 @@ pub enum BinOp {
 }
 
 impl BinOp {
+    /// The operator's index in the enum, which is how a flat node stores it.
+    ///
+    /// The match is exhaustive, so an operator added without a row here is a
+    /// compile error rather than a node that decodes as some other operator;
+    /// [`BinOp::from_code`] is the other half of the same table.
+    pub fn code(self) -> u8 {
+        match self {
+            BinOp::Add => 0,
+            BinOp::Sub => 1,
+            BinOp::Mul => 2,
+            BinOp::Div => 3,
+            BinOp::Rem => 4,
+            BinOp::Eq => 5,
+            BinOp::Ne => 6,
+            BinOp::Lt => 7,
+            BinOp::Le => 8,
+            BinOp::Gt => 9,
+            BinOp::Ge => 10,
+            BinOp::And => 11,
+            BinOp::Or => 12,
+            BinOp::BitAnd => 13,
+            BinOp::BitOr => 14,
+            BinOp::BitXor => 15,
+            BinOp::Shl => 16,
+            BinOp::Shr => 17,
+        }
+    }
+
+    pub fn from_code(code: u8) -> Option<BinOp> {
+        Some(match code {
+            0 => BinOp::Add,
+            1 => BinOp::Sub,
+            2 => BinOp::Mul,
+            3 => BinOp::Div,
+            4 => BinOp::Rem,
+            5 => BinOp::Eq,
+            6 => BinOp::Ne,
+            7 => BinOp::Lt,
+            8 => BinOp::Le,
+            9 => BinOp::Gt,
+            10 => BinOp::Ge,
+            11 => BinOp::And,
+            12 => BinOp::Or,
+            13 => BinOp::BitAnd,
+            14 => BinOp::BitOr,
+            15 => BinOp::BitXor,
+            16 => BinOp::Shl,
+            17 => BinOp::Shr,
+            _ => return None,
+        })
+    }
+
     /// The operator as a reader writes it: what a diagnostic quotes.
     pub fn symbol(self) -> &'static str {
         match self {
@@ -1487,6 +1540,24 @@ impl BinOp {
 }
 
 impl UnOp {
+    /// The operator's index, for the flat node's operator slot.
+    pub fn code(self) -> u8 {
+        match self {
+            UnOp::Neg => 0,
+            UnOp::Not => 1,
+            UnOp::Deref => 2,
+        }
+    }
+
+    pub fn from_code(code: u8) -> Option<UnOp> {
+        Some(match code {
+            0 => UnOp::Neg,
+            1 => UnOp::Not,
+            2 => UnOp::Deref,
+            _ => return None,
+        })
+    }
+
     pub fn symbol(self) -> &'static str {
         match self {
             UnOp::Neg => "-",
@@ -3220,6 +3291,24 @@ fn block_tree_at<S: SpanSource>(block: &syn::Block, lines: &S, file: FileId, dep
         // keeps a source program from hanging it.
         let why = format!("a block nested more than {MAX_BLOCK_DEPTH} levels deep");
         return BodyTree { stmts: vec![StmtTree { span: Span::DUMMY, form: StmtForm::Unsupported(why) }], tail: None };
+    }
+    // The arena arm, when a run asks for it: the same block built as a flat body so
+    // the census can price it, and — in `replace` — built *instead of* the boxed
+    // body, which is the only way the parse phase's peak becomes the arena's.
+    if arena_mode() != ArenaMode::Off && census::active() {
+        let mode = arena_mode();
+        let mut builder = arena::Builder::new(file);
+        match arena_block(&mut builder, block, lines, file) {
+            Ok(body) => {
+                let tree = builder.finish();
+                census::record_arena(&tree, body);
+                if mode == ArenaMode::Replace {
+                    KEPT.with(|kept| kept.borrow_mut().push(tree));
+                    return BodyTree::default();
+                }
+            }
+            Err(refusal) => census::record_arena_refusal(&refusal),
+        }
     }
     let mut stmts: Vec<StmtTree> = block.stmts.iter().map(|s| stmt_tree(s, lines, file)).collect();
     let mut tail = None;
@@ -5922,6 +6011,44 @@ mod tests {
         assert_eq!(source_shape("fn f() { let x = a - b - c; }\n").1, 1);
     }
 
+    /// The flat representation is only worth its bytes if it is lossless for every
+    /// shape it accepts: build the same body both ways and compare the trees the
+    /// rest of the compiler reads.
+    #[test]
+    fn the_flat_body_round_trips_the_boxed_one() {
+        let src = "fn run(x: u64) -> u64 {\n    let mut a = x.wrapping_add(1u64);\n    a = a.wrapping_mul(6364136223846793005u64) ^ 7u64;\n    a\n}\n";
+        let ast = syn::parse_file(src).expect("parses");
+        let lines = LineIndex::new(src);
+        let syn::Item::Fn(function) = &ast.items[0] else { panic!("not a function") };
+        let mut builder = arena::Builder::new(FileId(0));
+        let id = arena_block(&mut builder, &function.block, &lines, FileId(0)).expect("in the subset");
+        let tree = builder.finish();
+        assert_eq!(tree.body(id).len, 2, "two statements: the `let` and the assignment");
+        assert!(tree.body(id).tail.is_some(), "the tail expression is kept");
+        let flat = tree.to_body(id);
+        let boxed = block_tree(&function.block, &lines, FileId(0));
+        assert_eq!(format!("{flat:?}"), format!("{boxed:?}"), "the round trip is the same tree");
+        // And the point of the exercise: the flat body is far smaller than the boxed
+        // one before its heap payloads, on the same nodes.
+        let nodes = tree.node_count() as f64;
+        assert!(tree.bytes_per_node() < 40.0, "a flat node is {} B", tree.bytes_per_node());
+        assert!(nodes > 0.0);
+    }
+
+    /// A shape outside the subset is refused by name and with its span, never
+    /// silently dropped: the census counts the refusals as coverage.
+    #[test]
+    fn a_shape_outside_the_subset_is_refused_by_name() {
+        let src = "fn f() { if 1u64 > 2u64 { } }\n";
+        let ast = syn::parse_file(src).expect("parses");
+        let lines = LineIndex::new(src);
+        let syn::Item::Fn(function) = &ast.items[0] else { panic!("not a function") };
+        let mut builder = arena::Builder::new(FileId(0));
+        let refusal = arena_block(&mut builder, &function.block, &lines, FileId(0)).unwrap_err();
+        assert!(refusal.why.contains("an if"), "the refusal names the shape: {}", refusal.why);
+        assert!(!refusal.span.is_dummy(), "and points at it");
+    }
+
     fn parsed(src: &str) -> ParsedFile {
         let mut diags = Diags::new();
         let parsed = SynFrontend::default().parse_file(FileId(0), src, &mut diags).expect("parses");
@@ -6764,4 +6891,322 @@ mod tests {
         assert!(matches!(literal_macro("concat", &tokens), LiteralMacro::Missing(name) if name == "BUSTY_SURELY_UNSET"));
     }
 
+}
+
+/// Which representation the parser builds a body in.
+///
+/// `Count` builds the arena body beside the boxed one, measures it and drops it:
+/// the run is the ordinary compile and only the census rows are new. `Replace`
+/// builds the arena body *instead of* the boxed one, which is what makes the
+/// parse phase's peak the arena's — and is why it is only legal on a run that
+/// stops at the parse boundary, since no later phase has been converted yet.
+///
+/// The mode is one environment variable, read once: a per-body `getenv` would be
+/// measured as part of the parse.
+#[cfg(feature = "syn-frontend")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ArenaMode {
+    Off,
+    Count,
+    Replace,
+}
+
+#[cfg(feature = "syn-frontend")]
+pub fn arena_mode() -> ArenaMode {
+    static MODE: std::sync::OnceLock<ArenaMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("BUSTY_AST_ARENA").as_deref() {
+        Ok("count") => ArenaMode::Count,
+        Ok("replace") => ArenaMode::Replace,
+        Ok("off") | Err(_) => ArenaMode::Off,
+        // A mode this build does not have is a usage error rather than a silent
+        // `off`: a run that meant to measure the arena and measured the boxed tree
+        // would publish a number about the wrong structure.
+        Ok(other) => {
+            eprintln!("error: BUSTY_AST_ARENA={other} is not a mode; this build has off, count, replace");
+            std::process::exit(2);
+        }
+    })
+}
+
+// Whether a body built in this mode has to be kept resident: `Replace` drops the
+// boxed body, so the arena is the only copy and something has to own it.
+#[cfg(feature = "syn-frontend")]
+thread_local! {
+    static KEPT: std::cell::RefCell<Vec<arena::Tree>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The arena bodies this thread kept, so a caller can price what is resident
+/// rather than what was allocated.
+#[cfg(feature = "syn-frontend")]
+pub fn kept_arena_bytes() -> u64 {
+    KEPT.with(|kept| kept.borrow().iter().map(|tree| tree.bytes()).sum())
+}
+
+/// Build one block in the arena, as the smallest subset that carries the
+/// statements shape: parentheses, integer literals, paths, unary and binary
+/// operators, calls and method calls, fields, indexing, `let`, assignment,
+/// `return`, and a block's tail expression. Everything else is refused by name
+/// with the span it is at, so the census can say how much of a crate the arena
+/// covers instead of pretending it covers all of it.
+#[cfg(feature = "syn-frontend")]
+fn arena_block<S: SpanSource>(
+    builder: &mut arena::Builder,
+    block: &syn::Block,
+    lines: &S,
+    file: FileId,
+) -> arena::Built<arena::BodyId> {
+    let mut stmts: Vec<arena::NodeId> = Vec::with_capacity(block.stmts.len());
+    let tail_expr = match block.stmts.last() {
+        Some(syn::Stmt::Expr(expr, None)) => Some(expr),
+        _ => None,
+    };
+    for (at, stmt) in block.stmts.iter().enumerate() {
+        if tail_expr.is_some() && at + 1 == block.stmts.len() {
+            continue;
+        }
+        match stmt {
+            syn::Stmt::Local(local) => stmts.push(arena_local(builder, local, lines, file)?),
+            syn::Stmt::Expr(expr, _) => {
+                let value = arena_expr(builder, expr, lines, file)?;
+                stmts.push(builder.expr_statement(lines.span_of(stmt_span(stmt), file), value));
+            }
+            other => {
+                return Err(arena::Refusal {
+                    why: format!("a statement this subset does not carry ({})", statement_name(other)),
+                    span: lines.span_of(stmt_span(other), file),
+                })
+            }
+        }
+    }
+    let tail = match tail_expr {
+        Some(expr) => Some(arena_expr(builder, expr, lines, file)?),
+        None => None,
+    };
+    Ok(builder.body(&stmts, tail))
+}
+
+#[cfg(feature = "syn-frontend")]
+fn stmt_span(stmt: &syn::Stmt) -> proc_macro2::Span {
+    use syn::spanned::Spanned;
+    stmt.span()
+}
+
+#[cfg(feature = "syn-frontend")]
+fn statement_name(stmt: &syn::Stmt) -> &'static str {
+    match stmt {
+        syn::Stmt::Local(_) => "a local binding",
+        syn::Stmt::Item(_) => "a nested item",
+        syn::Stmt::Macro(_) => "a macro statement",
+        syn::Stmt::Expr(_, _) => "an expression",
+    }
+}
+
+/// `let name [= init];`. An annotation and a pattern are refused: the arena carries
+/// a binding's name and its initialiser, and a type has no node in the subset.
+#[cfg(feature = "syn-frontend")]
+fn arena_local<S: SpanSource>(
+    builder: &mut arena::Builder,
+    local: &syn::Local,
+    lines: &S,
+    file: FileId,
+) -> arena::Built<arena::NodeId> {
+    use syn::spanned::Spanned;
+    let span = lines.span_of(local.span(), file);
+    let (name, mutable) = match &local.pat {
+        syn::Pat::Ident(ident) => (ident.ident.to_string(), ident.mutability.is_some()),
+        syn::Pat::Wild(_) => {
+            return Err(arena::Refusal { why: "a `let _` binding".to_owned(), span })
+        }
+        other => {
+            return Err(arena::Refusal {
+                why: format!("a binding pattern this subset does not carry (`{}`)", pattern_name(other)),
+                span,
+            })
+        }
+    };
+    let init = match &local.init {
+        Some(init) => Some(arena_expr(builder, &init.expr, lines, file)?),
+        None => None,
+    };
+    Ok(builder.let_binding(span, &name, mutable, init))
+}
+
+#[cfg(feature = "syn-frontend")]
+fn pattern_name(pat: &syn::Pat) -> &'static str {
+    match pat {
+        syn::Pat::Ident(_) => "a name",
+        syn::Pat::Wild(_) => "_",
+        syn::Pat::Tuple(_) => "a tuple pattern",
+        syn::Pat::Struct(_) => "a struct pattern",
+        syn::Pat::TupleStruct(_) => "a tuple-struct pattern",
+        syn::Pat::Lit(_) => "a literal pattern",
+        syn::Pat::Path(_) => "a path pattern",
+        syn::Pat::Type(_) => "a typed pattern",
+        _ => "a pattern",
+    }
+}
+
+#[cfg(feature = "syn-frontend")]
+fn arena_expr<S: SpanSource>(
+    builder: &mut arena::Builder,
+    expr: &syn::Expr,
+    lines: &S,
+    file: FileId,
+) -> arena::Built<arena::NodeId> {
+    use syn::spanned::Spanned;
+    let span = lines.span_of(expr.span(), file);
+    let refuse = |what: &str| arena::Refusal { why: what.to_owned(), span };
+    match expr {
+        syn::Expr::Paren(paren) => arena_expr(builder, &paren.expr, lines, file),
+        syn::Expr::Group(group) => arena_expr(builder, &group.expr, lines, file),
+        syn::Expr::Lit(lit) => match &lit.lit {
+            syn::Lit::Int(int) => match int_suffix_and_value(int) {
+                Some((value, suffix)) => Ok(builder.int(span, value, suffix)),
+                None => Err(refuse("an integer literal out of range")),
+            },
+            _ => Err(refuse("a literal this subset does not carry")),
+        },
+        syn::Expr::Path(path) if path.qself.is_none() => {
+            let segments = path_segments(&path.path);
+            builder.path(span, &segments)
+        }
+        syn::Expr::Unary(unary) => {
+            let operand = arena_expr(builder, &unary.expr, lines, file)?;
+            let op = match unary.op {
+                syn::UnOp::Neg(_) => UnOp::Neg,
+                syn::UnOp::Not(_) => UnOp::Not,
+                syn::UnOp::Deref(_) => UnOp::Deref,
+                _ => return Err(refuse("a unary operator this subset does not carry")),
+            };
+            Ok(builder.unary(span, op, operand))
+        }
+        syn::Expr::Binary(binary) => {
+            let op = match binop_of(&binary.op) {
+                Some(op) => op,
+                None => return Err(refuse("a binary operator this subset does not carry")),
+            };
+            let lhs = arena_expr(builder, &binary.left, lines, file)?;
+            let rhs = arena_expr(builder, &binary.right, lines, file)?;
+            Ok(builder.binary(span, op, lhs, rhs))
+        }
+        syn::Expr::MethodCall(call) => {
+            if call.turbofish.is_some() {
+                return Err(refuse("a method call with an explicit type argument"));
+            }
+            let receiver = arena_expr(builder, &call.receiver, lines, file)?;
+            let mut args = Vec::with_capacity(call.args.len());
+            for arg in &call.args {
+                args.push(arena_expr(builder, arg, lines, file)?);
+            }
+            let name = call.method.to_string();
+            builder.method_call(span, receiver, &name, &args)
+        }
+        syn::Expr::Call(call) => {
+            // `f::<T>()`: the turbofish is written on the callee's last segment in
+            // this syn version, and a call whose instantiation is named is outside
+            // the subset, which carries no type arguments.
+            let callee = match &*call.func {
+                syn::Expr::Path(path) if path.qself.is_none() => {
+                    if path.path.segments.iter().any(|segment| {
+                        !matches!(segment.arguments, syn::PathArguments::None)
+                    }) {
+                        return Err(refuse("a call with an explicit type argument"));
+                    }
+                    path_segments(&path.path)
+                }
+                _ => return Err(refuse("a call whose callee is not a path")),
+            };
+
+            let mut args = Vec::with_capacity(call.args.len());
+            for arg in &call.args {
+                args.push(arena_expr(builder, arg, lines, file)?);
+            }
+            builder.call(span, &callee, &args)
+        }
+        syn::Expr::Field(field) => {
+            let base = arena_expr(builder, &field.base, lines, file)?;
+            let name = match &field.member {
+                syn::Member::Named(ident) => FieldName::Named(ident.to_string()),
+                syn::Member::Unnamed(index) => FieldName::Index(index.index),
+            };
+            Ok(builder.field(span, base, &name))
+        }
+        syn::Expr::Index(index) => {
+            let base = arena_expr(builder, &index.expr, lines, file)?;
+            let at = arena_expr(builder, &index.index, lines, file)?;
+            Ok(builder.index(span, base, at))
+        }
+        syn::Expr::Assign(assign) => {
+            let place = match place_tree(&assign.left, lines, file) {
+                Some(place) => place,
+                None => return Err(refuse("an assignment whose left side is not a place")),
+            };
+            let value = arena_expr(builder, &assign.right, lines, file)?;
+            Ok(builder.assign(span, place, value))
+        }
+        syn::Expr::Return(ret) => match &ret.expr {
+            Some(value) => {
+                let value = arena_expr(builder, value, lines, file)?;
+                Ok(builder.return_(span, Some(value)))
+            }
+            None => Ok(builder.return_(span, None)),
+        },
+        syn::Expr::Tuple(tuple) if tuple.elems.is_empty() => Ok(builder.unit(span)),
+        other => Err(refuse(&format!("an expression this subset does not carry ({})", arena_shape(other)))),
+    }
+}
+
+#[cfg(feature = "syn-frontend")]
+fn arena_shape(expr: &syn::Expr) -> &'static str {
+    match expr {
+        syn::Expr::Array(_) => "an array literal",
+        syn::Expr::Async(_) => "an async block",
+        syn::Expr::Await(_) => "an await",
+        syn::Expr::Block(_) => "a block",
+        syn::Expr::Break(_) => "break",
+        syn::Expr::Closure(_) => "a closure",
+        syn::Expr::Continue(_) => "continue",
+        syn::Expr::ForLoop(_) => "a for loop",
+        syn::Expr::If(_) => "an if",
+        syn::Expr::Infer(_) => "an inferred type",
+        syn::Expr::Let(_) => "a let expression",
+        syn::Expr::Loop(_) => "a loop",
+        syn::Expr::Macro(_) => "a macro invocation",
+        syn::Expr::Match(_) => "a match",
+        syn::Expr::Range(_) => "a range",
+        syn::Expr::Reference(_) => "a borrow",
+        syn::Expr::Repeat(_) => "a repeat literal",
+        syn::Expr::Struct(_) => "a struct literal",
+        syn::Expr::Try(_) => "a `?`",
+        syn::Expr::TryBlock(_) => "a try block",
+        syn::Expr::Unsafe(_) => "an unsafe block",
+        syn::Expr::While(_) => "a while loop",
+        syn::Expr::Yield(_) => "a yield",
+        _ => "an expression",
+    }
+}
+
+#[cfg(feature = "syn-frontend")]
+fn binop_of(op: &syn::BinOp) -> Option<BinOp> {
+    Some(match op {
+        syn::BinOp::Add(_) => BinOp::Add,
+        syn::BinOp::Sub(_) => BinOp::Sub,
+        syn::BinOp::Mul(_) => BinOp::Mul,
+        syn::BinOp::Div(_) => BinOp::Div,
+        syn::BinOp::Rem(_) => BinOp::Rem,
+        syn::BinOp::And(_) => BinOp::And,
+        syn::BinOp::Or(_) => BinOp::Or,
+        syn::BinOp::BitAnd(_) => BinOp::BitAnd,
+        syn::BinOp::BitOr(_) => BinOp::BitOr,
+        syn::BinOp::BitXor(_) => BinOp::BitXor,
+        syn::BinOp::Shl(_) => BinOp::Shl,
+        syn::BinOp::Shr(_) => BinOp::Shr,
+        syn::BinOp::Eq(_) => BinOp::Eq,
+        syn::BinOp::Ne(_) => BinOp::Ne,
+        syn::BinOp::Lt(_) => BinOp::Lt,
+        syn::BinOp::Le(_) => BinOp::Le,
+        syn::BinOp::Gt(_) => BinOp::Gt,
+        syn::BinOp::Ge(_) => BinOp::Ge,
+        _ => return None,
+    })
 }

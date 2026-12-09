@@ -968,6 +968,25 @@ jobs:
         env:
           PHASE_SHAPES: items,statements,instantiations
 
+      - name: Measure the flat body against the boxed tree
+        # `BUSTY_AST_ARENA=count` builds every body both ways and asks for the
+        # census, so the two readings are of one tree built twice in one process;
+        # `replace` builds the flat body *instead of* the boxed one and the run
+        # stops at the parse boundary, so the peak is the tree's. Both arms are the
+        # same binary in two modes, interleaved, in one session.
+        #
+        # Nothing is gated on a size: the gate is that every rung produced both a
+        # census and a peak (exit 2 otherwise), so a job that measured nothing is
+        # red rather than cheap.
+        run: |
+          set -o pipefail
+          mkdir -p memory/ast-arena
+          ./scripts/ast_arena.py --shapes "$ARENA_SHAPES" --sizes 2k,10k \
+            --reps 2 --out memory/ast-arena --text | tee memory/ast-arena/stdout.txt
+          cat memory/ast-arena/summary.md >> "$GITHUB_STEP_SUMMARY"
+        env:
+          ARENA_SHAPES: statements
+
       - name: Count the parsed tree's nodes and price one node
         # The boundary table says where in the compile the memory is made; this
         # says what the thing holding it costs per node. `bustc

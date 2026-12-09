@@ -1646,6 +1646,21 @@ is no point between them to stop at; the boundaries are {}.",
         );
         return finish(s, inv, None);
     }
+    // `BUSTY_AST_ARENA=replace` builds bodies as flat nodes instead of the boxed
+    // tree, and no phase after the parse has been converted to read them. A run
+    // that did not stop at that boundary would compile empty bodies silently, so
+    // the mode is refused rather than honoured with a wrong program.
+    if matches!(busty_syntax::arena_mode(), busty_syntax::ArenaMode::Replace)
+        && s.stop_after != Some(StopBoundary::Parse)
+    {
+        s.diags.error(
+            Code::UNSUPPORTED,
+            Span::DUMMY,
+            "BUSTY_AST_ARENA=replace builds flat bodies that no later phase reads yet: it is only \
+legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty bodies",
+        );
+        return finish(s, inv, None);
+    }
     // A proc-macro `--extern` is a dylib this build loads and expands (it reads no
     // metadata, exactly as rustc reads none for one). Every other extern is a
     // crate this compiler compiled itself, so its `.rmeta` beside the `.rlib` is
@@ -4169,8 +4184,23 @@ impl Session {
             .iter()
             .map(|(name, bytes)| format!("\"{name}\":{bytes}"))
             .collect();
+        // The flat representation, built from the same bodies in the same compile:
+        // its node count and bytes, the tables they sit in, and the bodies the
+        // subset could not express — a coverage denominator beside the number.
+        let arena_rows: Vec<String> = census
+            .arena
+            .rows
+            .iter()
+            .map(|(row, bytes)| format!("\"{row}\":{bytes}"))
+            .collect();
+        let refusals: Vec<String> = census
+            .arena
+            .refusals
+            .iter()
+            .map(|(why, count)| format!("{{\"why\":{},\"bodies\":{}}}", json_string(why), count))
+            .collect();
         println!(
-            "{{\"bodies\":{},\"nodes\":{},\"stmt_nodes\":{},\"expr_nodes\":{},\"inline_bytes\":{},\"span_bytes\":{},\"boxes\":{},\"heap_bytes\":{},\"bytes_per_node\":{:.2},\"sizes\":{{{}}},\"classes\":[{}]}}",
+            "{{\"bodies\":{},\"nodes\":{},\"stmt_nodes\":{},\"expr_nodes\":{},\"inline_bytes\":{},\"span_bytes\":{},\"boxes\":{},\"heap_bytes\":{},\"bytes_per_node\":{:.2},\"sizes\":{{{}}},\"classes\":[{}],\"arena\":{{\"bodies\":{},\"statements\":{},\"nodes\":{},\"bytes\":{},\"bytes_per_node\":{:.2},\"refused_bodies\":{},\"rows\":{{{}}},\"refusals\":[{}]}}}}",
             census.bodies,
             census.nodes(),
             census.stmts.nodes,
@@ -4181,7 +4211,15 @@ impl Session {
             census.heap_bytes,
             census.bytes_per_node(),
             sizes.join(","),
-            classes.join(",")
+            classes.join(","),
+            census.arena.bodies,
+            census.arena.statements,
+            census.arena.nodes,
+            census.arena.bytes,
+            census.arena.bytes_per_node(),
+            census.arena.refused_bodies,
+            arena_rows.join(","),
+            refusals.join(",")
         );
     }
 
