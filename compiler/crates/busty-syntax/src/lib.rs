@@ -2949,9 +2949,12 @@ fn ty_src(ty: &syn::Type) -> TySrc {
             let Some(segment) = path.path.segments.first() else {
                 return TySrc::Unsupported("a type of an unnamed path".to_owned());
             };
-            if path.path.segments.iter().skip(1).any(|segment| !matches!(segment.arguments, syn::PathArguments::None)) {
-                // `a::B<i32>`: an argument list on a segment that is not the name
-                // itself, which no shape here applies.
+            // An argument list belongs on the *last* segment — `a::B<i32>` is a
+            // qualified name applied to arguments, which is an ordinary shape — but
+            // on a segment before it (`a<i32>::B`) it names a type argument of a
+            // module path, which no shape here applies.
+            let last = path.path.segments.len().saturating_sub(1);
+            if path.path.segments.iter().take(last).skip(1).any(|segment| !matches!(segment.arguments, syn::PathArguments::None)) {
                 return TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty)));
             }
             let name = segment.ident.to_string();
@@ -5374,6 +5377,11 @@ fn expand_macro(
         "eprint" => (FmtTarget::Stderr, false),
         "eprintln" => (FmtTarget::Stderr, true),
         "format" => (FmtTarget::Buffer, false),
+        // `format_args!` is `format!`'s text wrapped in the type every `write!`
+        // and `Display` impl carries: the buffer is taken exactly as `format!` takes
+        // it, and the call below wraps it. The formatting is eager here, and the
+        // value owns its text — the corpus README names both.
+        "format_args" => (FmtTarget::Buffer, false),
         "panic" => (FmtTarget::Panic, true),
         "write" | "writeln" => {
             let Some(writer) = first else {
@@ -5414,7 +5422,23 @@ fn expand_macro(
     if newline {
         pieces.push(FmtPiece::Lit("\n".to_owned()));
     }
-    Some(ExprKind::Fmt { target, pieces })
+    let built = ExprKind::Fmt { target, pieces };
+    if name == "format_args" {
+        // The buffer `format!` produces, wrapped in the type `Display` and
+        // `write!` read: `core::fmt::Arguments::new(format!(…))`.
+        return Some(ExprKind::Call {
+            callee: vec![
+                "core".to_owned(),
+                "fmt".to_owned(),
+                "Arguments".to_owned(),
+                "new".to_owned(),
+            ],
+            callee_span: span,
+            type_args: Vec::new(),
+            args: vec![ExprTree { span, kind: built }],
+        });
+    }
+    Some(built)
 }
 
 /// What a compile-time literal macro folded to.
