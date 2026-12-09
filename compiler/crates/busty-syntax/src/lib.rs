@@ -3533,14 +3533,21 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                 args: call.args.iter().map(|arg| expr_tree(arg, lines, file)).collect(),
             }
         }
-        syn::Expr::If(or_if) => ExprKind::If {
-            cond: Box::new(expr_tree(&or_if.cond, lines, file)),
-            then: block_tree(&or_if.then_branch, lines, file),
-            otherwise: match &or_if.else_branch {
+        syn::Expr::If(or_if) => {
+            let then = block_tree(&or_if.then_branch, lines, file);
+            let otherwise = match &or_if.else_branch {
                 Some((_, branch)) => Some(Box::new(expr_tree(branch, lines, file))),
                 None => None,
-            },
-        },
+            };
+            match condition_has_let(&or_if.cond) {
+                true => condition_tree(&or_if.cond, then, otherwise, span, lines, file),
+                false => ExprKind::If {
+                    cond: Box::new(expr_tree(&or_if.cond, lines, file)),
+                    then,
+                    otherwise,
+                },
+            }
+        }
         syn::Expr::While(whilst) => {
             // A label names a loop to break out of. Dropping it retargets
             // `break 'outer` at the innermost loop, which is a wrong program, so a
@@ -3552,9 +3559,24 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                     kind: ExprKind::Unsupported(format!("a labelled loop (`{written}: while …`)")),
                 };
             }
-            ExprKind::While {
-                cond: Box::new(expr_tree(&whilst.cond, lines, file)),
-                body: block_tree(&whilst.body, lines, file),
+            // `while let PAT = EXPR { … }` is a `loop` whose body branches on the
+            // pattern and `break`s when it does not hold: the desugaring below
+            // leaves the else slot as that `break`.
+            if condition_has_let(&whilst.cond) {
+                let body = block_tree(&whilst.body, lines, file);
+                let leave = Some(Box::new(ExprTree { span, kind: ExprKind::Break }));
+                let test = condition_tree(&whilst.cond, body, leave, span, lines, file);
+                ExprKind::Loop {
+                    body: BodyTree {
+                        stmts: vec![StmtTree { span, form: StmtForm::Expr(ExprTree { span, kind: test }) }],
+                        tail: None,
+                    },
+                }
+            } else {
+                ExprKind::While {
+                    cond: Box::new(expr_tree(&whilst.cond, lines, file)),
+                    body: block_tree(&whilst.body, lines, file),
+                }
             }
         }
         syn::Expr::Loop(looping) => {
@@ -3706,6 +3728,80 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
         other => ExprKind::Unsupported(expr_name(other)),
     };
     ExprTree { span, kind }
+}
+
+/// Whether a condition holds a `let` clause — the `if let` and `while let` shapes,
+/// and the `&&` chains of them rustc calls let-chains. A `let` anywhere but the
+/// chain positions is refused by name further down, so this only has to see the
+/// ones this build reads: a bare `let` and the `&&` chain it sits in.
+#[cfg(feature = "syn-frontend")]
+fn condition_has_let(cond: &syn::Expr) -> bool {
+    match cond {
+        syn::Expr::Let(_) => true,
+        syn::Expr::Binary(binary) if matches!(binary.op, syn::BinOp::And(_)) => {
+            condition_has_let(&binary.left) || condition_has_let(&binary.right)
+        }
+        syn::Expr::Paren(paren) => condition_has_let(&paren.expr),
+        _ => false,
+    }
+}
+
+/// An `if`/`while` condition with a `let` in it, lowered to the `match` it means.
+///
+/// `if let PAT = EXPR { THEN } else { ELSE }` is `match EXPR { PAT => THEN, _ => ELSE }`,
+/// and a chain is the same rewriting one clause at a time: in
+/// `if A && B { THEN } else { ELSE }` the right clause's own match becomes the
+/// left clause's then-branch and `ELSE` is carried to both. Duplicating `ELSE` is
+/// what rustc's HIR lowering does too, and only one copy ever runs.
+///
+/// The else slot is what differs between the two statements: an `if` without an
+/// `else` gets `()` and a `while let` is handed a `break`, so its loop leaves when
+/// the pattern does not hold. `ELSE` is `None` for a `while`, which is why the
+/// caller always supplies the `break`.
+#[cfg(feature = "syn-frontend")]
+fn condition_tree<S: SpanSource>(
+    cond: &syn::Expr,
+    then: BodyTree,
+    otherwise: Option<Box<ExprTree>>,
+    span: Span,
+    lines: &S,
+    file: FileId,
+) -> ExprKind {
+    match cond {
+        syn::Expr::Paren(paren) => condition_tree(&paren.expr, then, otherwise, span, lines, file),
+        syn::Expr::Let(let_expr) => {
+            let taken = ExprTree { span, kind: ExprKind::Block(then) };
+            let untaken = otherwise.unwrap_or_else(|| Box::new(ExprTree { span, kind: ExprKind::Unit }));
+            ExprKind::Match {
+                scrutinee: Box::new(expr_tree(&let_expr.expr, lines, file)),
+                arms: vec![
+                    ArmTree {
+                        pattern: pat_tree(&let_expr.pat, lines, file),
+                        guard: None,
+                        body: taken,
+                        span,
+                    },
+                    ArmTree { pattern: PatTree::Wild, guard: None, body: *untaken, span },
+                ],
+            }
+        }
+        syn::Expr::Binary(binary) if matches!(binary.op, syn::BinOp::And(_)) => {
+            let taken = condition_tree(&binary.right, then, otherwise.clone(), span, lines, file);
+            let then = BodyTree {
+                stmts: Vec::new(),
+                tail: Some(Box::new(ExprTree { span, kind: taken })),
+            };
+            condition_tree(&binary.left, then, otherwise, span, lines, file)
+        }
+        // A `let` anywhere else in a condition (`!let …`, `let … || …`, the left
+        // side of `==`) is not a chain rustc reads either, and the plain lowering
+        // refuses it by name when it meets the `let` expression itself.
+        other => ExprKind::If {
+            cond: Box::new(expr_tree(other, lines, file)),
+            then,
+            otherwise,
+        },
+    }
 }
 
 /// The name a refused expression is reported by, in rustc's vocabulary where it
@@ -6211,6 +6307,55 @@ mod tests {
         );
         assert!(!diags.has_errors(), "{:?}", diags.items());
         assert_eq!(body_of(&items, "main").stmts.len(), 2);
+    }
+
+    /// `if let` is a `match` by the time anything downstream sees it, and the
+    /// `else` is the arm its pattern does not cover: one clause becomes a pattern
+    /// arm and an `_` arm, and the then-block is the first arm's body.
+    #[test]
+    fn an_if_let_is_the_match_it_means() {
+        let parsed = parsed("fn main() { if let Some(x) = o { x } else { 0 }; }\n");
+        let body = &fn_of(&parsed).body;
+        let StmtForm::Expr(expr) = &body.stmts[0].form else { panic!("the statement: {:?}", body.stmts[0]) };
+        let ExprKind::Match { arms, .. } = &expr.kind else { panic!("`if let` lowered to {:?}", expr.kind) };
+        assert_eq!(arms.len(), 2, "one pattern arm and the `_` arm");
+        assert!(matches!(arms[1].pattern, PatTree::Wild), "the `else` is the wildcard arm: {:?}", arms[1]);
+        assert!(matches!(arms[0].body.kind, ExprKind::Block(_)), "the then-block is the arm's body");
+    }
+
+    /// A let-chain clause is carried to both clauses' else slots, which is what
+    /// makes `if let A = x && cond { … } else { … }` leave on either failure.
+    #[test]
+    fn a_let_chain_is_one_condition_with_the_else_on_both_clauses() {
+        let parsed = parsed("fn main() { if let Some(x) = o && x > 1 { x } else { 0 }; }\n");
+        let body = &fn_of(&parsed).body;
+        let StmtForm::Expr(expr) = &body.stmts[0].form else { panic!("the statement: {:?}", body.stmts[0]) };
+        let ExprKind::Match { arms, .. } = &expr.kind else { panic!("the chain lowered to {:?}", expr.kind) };
+        // The last clause's match sits in the first arm's block, as its tail.
+        let ExprKind::Block(then) = &arms[0].body.kind else { panic!("the first arm: {:?}", arms[0]) };
+        let tail = then.tail.as_ref().expect("the chained clause is the block's tail");
+        assert!(matches!(tail.kind, ExprKind::If { .. }), "the second clause is an `if` on the binding: {:?}", tail.kind);
+        assert!(matches!(arms[1].pattern, PatTree::Wild));
+    }
+
+    /// The `let` of an `if let` written in a `macro_rules!` transcriber binds only
+    /// inside the then-block, so it is left as written: renaming it the way a
+    /// `let` statement's binding is renamed would rename the pattern and leave the
+    /// block's uses of it unrenamed, which no longer resolves.
+    #[test]
+    fn an_if_let_clause_a_transcriber_writes_keeps_its_binding_name() {
+        let (items, diags) = expand_all(
+            "macro_rules! see { ($e:expr) => {{ let o: bool = $e; if let Some(x) = o { x } else { 0 } }} }\nfn main() { see!(true); }\n",
+        );
+        let message = diags.items().iter().map(|d| d.message.clone()).collect::<Vec<_>>().join("\n");
+        assert!(!diags.has_errors(), "{message}");
+        let StmtForm::Expr(expr) = &body_of(&items, "main").stmts[0].form else { panic!("the call") };
+        let ExprKind::Block(expansion) = &expr.kind else { panic!("the expansion: {:?}", expr.kind) };
+        let clause = expansion.tail.as_ref().expect("the `if let` is the block's value");
+        let ExprKind::Match { arms, .. } = &clause.kind else { panic!("the `if let` lowered to {:?}", clause.kind) };
+        let PatTree::Variant { args, .. } = &arms[0].pattern else { panic!("`Some(x)`: {:?}", arms[0].pattern) };
+        let PatTree::Binding { name, .. } = &args[0] else { panic!("the payload binding: {:?}", args[0]) };
+        assert_eq!(name, "x", "the clause's binding keeps the name the transcriber wrote");
     }
 
     #[test]

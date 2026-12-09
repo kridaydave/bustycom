@@ -1143,6 +1143,22 @@ fn is_lone_equals(items: &[Transcriber], at: usize) -> bool {
     )
 }
 
+/// Whether the `let` at `at` opens a pattern in a condition rather than a local
+/// binding: `if let …`, `else if let …`, `while let …`, and the `&& let …` of a
+/// let-chain.
+fn condition_clause(items: &[Transcriber], at: usize) -> bool {
+    match at.checked_sub(1).and_then(|back| items.get(back)) {
+        Some(Transcriber::Token(TokenTree::Ident(keyword))) => keyword == "if" || keyword == "while",
+        // `&&`: the operator that chains one clause to the next. A single `&`
+        // cannot stand in front of a `let`, so requiring the pair is exact.
+        Some(Transcriber::Token(TokenTree::Punct(p))) if p.as_char() == '&' => matches!(
+            at.checked_sub(2).and_then(|back| items.get(back)),
+            Some(Transcriber::Token(TokenTree::Punct(p))) if p.as_char() == '&'
+        ),
+        _ => false,
+    }
+}
+
 /// The name a `let` inside a repetition binds, if there is one.
 fn binding_in_repetition(items: &[Transcriber], in_repeat: bool) -> Option<String> {
     let mut at = 0usize;
@@ -1320,6 +1336,17 @@ impl Renamer {
         let mut pop_at: Option<(usize, bool)> = None;
         while at < items.len() {
             match &items[at] {
+                Transcriber::Token(TokenTree::Ident(word)) if word == "let" && condition_clause(items, at) => {
+                    // The `let` of an `if let`, a `while let` or a let-chain is not
+                    // a statement: its pattern binds inside the then-block and
+                    // nowhere else, so renaming it the way a statement's binding is
+                    // renamed would rename the pattern and leave every use of it in
+                    // the block as written, which is an unresolved name. A `match`
+                    // arm's bindings written here are left as written for the same
+                    // reason, and the clause is left whole.
+                    out.push(items[at].clone());
+                    at += 1;
+                }
                 Transcriber::Token(TokenTree::Ident(word)) if word == "let" => {
                     // `let x = x + 1` names a *new* `x`: the initialiser reads the
                     // binding that was in scope before this statement, so the
