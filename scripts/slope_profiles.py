@@ -35,6 +35,13 @@ from harness.core import util  # noqa: E402
 ARTIFACT = "head-to-head.json"
 
 
+def _ratio(value):
+    """The scaling block's ratio at a rung: a number, or a block carrying one."""
+    if isinstance(value, dict):
+        return value.get("value")
+    return value
+
+
 def read_artifact(path):
     """The scaling block and the profile of the binary that produced it."""
     full = path if os.path.isfile(path) else os.path.join(
@@ -62,8 +69,8 @@ def read_artifact(path):
         "rustc_kb_per_klines": rustc_slope,
         "bustc_intercept_kb": bustc_fit.get("intercept_kb"),
         "held_out_pct": (bustc_fit.get("held_out") or {}).get("residual_pct"),
-        "ratio_first": scaling.get("ratio_first"),
-        "ratio_last": scaling.get("ratio_last"),
+        "ratio_first": _ratio(scaling.get("ratio_first")),
+        "ratio_last": _ratio(scaling.get("ratio_last")),
         "direction": scaling.get("direction"),
         "host": (payload.get("host") or {}).get("hostname"),
         "noise": ((payload.get("host") or {}).get("noise") or {}).get("level"),
@@ -117,11 +124,12 @@ def render(summary):
                  "ratio at first -> last | held-out |")
     lines.append("|---|---:|---|---:|---:|---|---:|")
     for r in summary["rows"]:
-        first, last = r.get("ratio_first") or {}, r.get("ratio_last") or {}
-        lines.append("| %s | %s | %s | **%.1f** | %.1f | %.2fx -> %.2fx | %s%% |"
+        first, last = r.get("ratio_first"), r.get("ratio_last")
+        lines.append("| %s | %s | %s | **%.1f** | %.1f | %s -> %s | %s%% |"
                      % (r["profile"], r.get("rungs"), "-".join(str(x) for x in r.get("lines") or []),
                         r["bustc_kb_per_klines"], r["rustc_kb_per_klines"],
-                        first.get("value", 0.0), last.get("value", 0.0),
+                        "-" if first is None else "%.2fx" % first,
+                        "-" if last is None else "%.2fx" % last,
                         r.get("held_out_pct") if r.get("held_out_pct") is not None else "-"))
     lines += ["", summary["verdict"]]
     problems = [p for r in summary["rows"] for p in r.get("problems") or []]

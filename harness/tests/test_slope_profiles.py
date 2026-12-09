@@ -51,7 +51,7 @@ def artifact(profile, slope, rustc_slope, ok=True):
                              "rustc": {"marginal_kb_per_klines": rustc_slope,
                                        "intercept_kb": 77227.5,
                                        "held_out": {"residual_pct": 1.63}}},
-                    "ratio_first": {"value": 4.23}, "ratio_last": {"value": 2.27},
+                    "ratio_first": 4.23, "ratio_last": 2.27,
                     "direction": "falls"},
     }
 
@@ -77,6 +77,12 @@ class Reading(unittest.TestCase):
         row = sp.read_artifact(self.write("x", artifact(None, 1200.0, 3180.67)))
         self.assertIsNone(row["profile"])
         self.assertTrue(any("no build profile" in p for p in row["problems"]))
+
+    def test_a_ratio_block_is_read_as_its_value(self):
+        payload = artifact("debug", 1757.63, 3180.67)
+        payload["scaling"]["ratio_first"] = {"value": 4.23}
+        row = sp.read_artifact(self.write("block", payload))
+        self.assertEqual(row["ratio_first"], 4.23)
 
     def test_one_profile_gets_no_release_verdict(self):
         row = sp.read_artifact(self.write("debug", artifact("debug", 1757.63, 3180.67)))
