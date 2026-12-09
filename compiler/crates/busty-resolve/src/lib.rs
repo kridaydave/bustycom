@@ -4901,6 +4901,27 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
     // constant nothing provides, and `array_len` says so.
     res.consts_settled = true;
 
+    // `DerefMut` inherits `Deref`'s `Target` and names only its method, so its row
+    // was written without a target: give it the one its `Deref` row names, keyed by
+    // the self type both impls share. A `&mut self` method reached through the
+    // mutable dereference has no other referent to be looked up on, and the
+    // dereference chain reads the same row.
+    let heads: Vec<Ty> = res.derefs.iter().map(|row| res.head(row.self_ty)).collect();
+    let inherited: Vec<(Ty, Ty)> = res
+        .derefs
+        .iter()
+        .zip(heads.iter())
+        .filter(|(row, _)| !row.mutable && row.target != Ty::Unit)
+        .map(|(row, head)| (*head, row.target))
+        .collect();
+    for (index, row) in res.derefs.iter_mut().enumerate() {
+        if row.mutable && row.target == Ty::Unit {
+            if let Some((_, target)) = inherited.iter().find(|(head, _)| *head == heads[index]) {
+                row.target = *target;
+            }
+        }
+    }
+
     // 7b. The fields that waited for an `impl` written below them — one sized by an
     //     associated constant (`[MaybeUninit<u8>; i128::MAX_STR_LEN]`) is the shape
     //     `itoa` writes. Now that every constant exists, each resolves or reports
