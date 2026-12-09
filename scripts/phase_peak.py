@@ -134,7 +134,7 @@ def render(payload):
                   "|---|---|---:|---:|---:|---:|---:|---:|"]
         for row in shape["rows"]:
             arenas = row.get("arenas_bytes") or {}
-            lines.append("| %s | %s | %s | %s | %s | %s | %s |"
+            lines.append("| %s | %s | %s | %s | %s | %s | %s | %s |"
                          % (row["boundary"], "yes" if row["reached"] else "**no**",
                             "-" if not row.get("peak_mb") else "%.1f MB" % row["peak_mb"],
                             "-" if "store" not in arenas else "%.1f kB" % (arenas["store"] / 1000.0),
