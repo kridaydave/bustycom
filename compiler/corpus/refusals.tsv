@@ -214,3 +214,4 @@ ref_string_mut_untyped.rs	BUSTY002	a `&mut String`
 if_let_or_chain.rs	BUSTY002	a `let` expression (a let-chain)
 generic_method_bound.rs	E0277	the trait bound `bool: Integer` is not satisfied
 generic_method_arg_count.rs	E0107	method takes 1 generic argument but 2 generic arguments were supplied
+safe_impl_of_auto_trait.rs	E0200	requires an `unsafe impl` declaration

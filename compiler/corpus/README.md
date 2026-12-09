@@ -741,7 +741,15 @@ because they are runtime behaviour this layer deliberately does not implement:
     that meets *another* impl's parameter is a conflict rather than a distinction:
     nothing here proves the type that parameter stands for is not one the marker
     admits, so `impl<A, B: Copy> Show for Pair<A, B>` beside `impl<X> Show for
-    Pair<X, X>` is `E0119` in both compilers.
+    Pair<X, X>` is `E0119` in both compilers. `Send` and `Sync` are declared as
+    well as accepted: both live at `core::marker`, a crate reaches them bare, through
+    `core::marker::…` or through `std::marker::…`, and `unsafe impl Send for X {}`
+    binds (`p44_auto_traits`). The declaration is the whole of it — this build has
+    one thread of control, so nothing can break the promise and nothing could check
+    it — and two consequences follow: the safe spelling `impl Send for X {}` is
+    rustc's `E0200` here too (`refusals/safe_impl_of_auto_trait.rs`), and the
+    opposite mistake does not run that way, because `unsafe impl Clone for X` is
+    `E0199` in rustc and accepted here where the trait is not an auto one.
   - **`'static` on an associated type is checked, not assumed.** The check walks the
     binding's fields for a reference, and stops only at a type that contains itself.
     A struct holding one is `E0277` on the binding; a binding that *is* a reference

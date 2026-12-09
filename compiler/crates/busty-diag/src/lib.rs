@@ -269,6 +269,9 @@ impl Code {
     pub const SELF_OUTSIDE_IMPL: Code = Code("E0411");
     /// An `impl` that does not provide every item its trait declares.
     pub const MISSING_TRAIT_ITEM: Code = Code("E0046");
+    /// An `impl` of an auto trait (`Send`, `Sync`) written without `unsafe`:
+    /// rustc's E0200, "the trait `Send` requires an `unsafe impl` declaration".
+    pub const AUTO_TRAIT_UNSAFE: Code = Code("E0200");
     /// An `impl` that binds a `type` item its trait does not declare.
     pub const ASSOC_TYPE_NOT_MEMBER: Code = Code("E0437");
     /// An `impl` that defines a `const` item its trait does not declare.

@@ -582,6 +582,18 @@ pub mod core {
         }
     }
 
+    // `core::marker`: the auto traits a crate binds with an `unsafe impl`. rustc
+    // derives both for every type whose fields are likewise, so an `unsafe impl`
+    // exists to *remove* that implicit promise rather than add one; this build has
+    // no threads, so the promise cannot be broken here and cannot be checked here.
+    // The traits are declared, an `unsafe impl` of one binds, and a `T: Send` bound
+    // admits any type — the honest reading of a single thread of control.
+    pub mod marker {
+        pub trait Send {}
+
+        pub trait Sync {}
+    }
+
     // `core::hash`: the sink a derived `Hash` mixes a value into. rustc's
     // `Hasher` is a trait a program implements and its `hash` is generic over it;
     // this build lowers no generic method parameter, so the sink is one concrete

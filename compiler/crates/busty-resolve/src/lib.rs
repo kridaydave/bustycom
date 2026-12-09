@@ -326,6 +326,10 @@ pub struct TraitDef {
     /// must key on — a crate that declares its own `trait Copy {}` has a row of the
     /// same name and is not this one.
     pub builtin: bool,
+    /// Whether this is one of the language's *auto* traits (`Send`, `Sync`), whose
+    /// implementation the compiler derives and which only an `unsafe impl` may
+    /// write. Set for the floor's two, never for a trait the crate declares.
+    pub auto: bool,
 }
 
 /// One `impl` block's header: the type it is for (a template), the trait it
@@ -2759,6 +2763,7 @@ fn register_items<'a>(
                         supertraits: Vec::new(),
                         prelude: false,
                         builtin: false,
+                        auto: false,
                     });
                     pending.push((*def, PendingItem::Trait(t), module));
                 }
@@ -3854,6 +3859,7 @@ fn ensure_builtin_trait(store: &mut Store, res: &mut Resolution, name: &str) -> 
         assoc_types: Vec::new(),
         prelude: false,
         builtin: true,
+        auto: false,
     });
     def
 }
@@ -4865,6 +4871,7 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
             supertraits: Vec::new(),
             prelude: false,
             builtin: true,
+            auto: false,
         });
     }
 
@@ -7252,6 +7259,23 @@ fn signature_of(
 /// The trait is materialised on first use, not at startup: a def row is a row in
 /// the store the whole budget is priced in, and a program that never mentions one
 /// of these traits should not carry it.
+/// Whether `def` is one of the floor's auto traits, `core::marker::Send` and
+/// `core::marker::Sync`.
+///
+/// The two are declared in this build's own source like any other trait, so the
+/// only fact that separates them from a crate's `trait Send {}` is the path they
+/// were declared at. Whoever implements one of them writes `unsafe impl`: this
+/// build has a single thread of control, so the promise is trivially kept and
+/// nothing here could check it.
+fn auto_trait(res: &Resolution, store: &Store, def: DefId) -> bool {
+    let Some(name) = res.trait_of(def).map(|declared| declared.name.clone()) else { return false };
+    if !matches!(name.as_str(), "Send" | "Sync") {
+        return false;
+    }
+    let path = ["core".to_owned(), "marker".to_owned(), name];
+    res.item_path(store, CRATE_ROOT, &path, false, Namespace::Type, Span::DUMMY).ok() == Some(def)
+}
+
 fn prelude_trait(store: &mut Store, res: &mut Resolution, path: &str) -> Option<DefId> {
     let (prefix, name) = match path.rsplit_once("::") {
         Some((prefix, name)) => (Some(prefix), name),
@@ -7305,6 +7329,7 @@ fn prelude_trait(store: &mut Store, res: &mut Resolution, path: &str) -> Option<
         supertraits: Vec::new(),
         prelude: true,
         builtin: false,
+        auto: false,
     });
     res.generics.push((def, Vec::new()));
     Some(def)
@@ -7381,6 +7406,7 @@ fn register_trait(
             supertraits: Vec::new(),
             prelude: false,
             builtin: false,
+            auto: false,
         }),
     }
 
@@ -7488,6 +7514,7 @@ fn register_trait(
             supertraits: Vec::new(),
             prelude: false,
             builtin: false,
+            auto: false,
         }),
     }
 }
@@ -7565,6 +7592,24 @@ fn register_impl(
         }
         None => None,
     };
+
+    // An auto trait's implementation is the promise that the type travels between
+    // threads safely, which is a promise the compiler cannot check and rustc makes
+    // only an `unsafe impl` write it. `sync` carries the answer rather than naming
+    // the trait by itself: a crate may declare a trait of its own called `Send`.
+    if let Some(def) = trait_def {
+        if auto_trait(res, store, def) && !tree.unsafety {
+            diags.error(
+                Code::AUTO_TRAIT_UNSAFE,
+                tree.self_ty_span,
+                format!(
+                    "the trait `{}` requires an `unsafe impl` declaration",
+                    res.trait_name(store, def)
+                ),
+            );
+            return;
+        }
+    }
 
     // A builtin trait's methods are not declared in this crate, so the impl is
     // checked against the names the trait is known to require: `impl From<u8> for
