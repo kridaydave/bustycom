@@ -4875,14 +4875,18 @@ impl<'a> Scope<'a> {
 /// def per item with its name and kind — and the parsed file is the source of
 /// truth for each function's signature, because a signature is a parsed shape and
 /// not a store row.
-pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diags: &mut Diags) -> Resolution {
-    // Every `const fn` body, before anything is registered: a constant initialiser
-    // that calls one is folded while signatures are read, so the body has to be
-    // reachable then.
-    let mut const_fns = ConstFns::default();
-    for file in files {
-        collect_const_fns(&file.items, &mut const_fns);
-    }
+///
+/// `const_fns` is [`const_fns`] of the same files, taken by the caller **before**
+/// lowering: a constant initialiser that calls a `const fn` is folded while
+/// signatures are read, so those bodies have to be reachable here, and lowering
+/// moves every body out of the parsed tree before this pass runs.
+pub fn register(
+    store: &mut Store,
+    files: &[ParsedFile],
+    const_fns: ConstFns,
+    externs: &Externs,
+    diags: &mut Diags,
+) -> Resolution {
     let mut res = Resolution {
         builtins: Builtins::default(),
         modules: ModuleTree { modules: vec![Module {
@@ -6472,6 +6476,17 @@ pub fn array_len_value(
         },
         LenVal::Bool(_) => LenFold::Refused("a `bool`, where a length is a `usize`".to_owned()),
     }
+}
+
+/// Every `const fn` body of a crate, keyed by name.
+///
+/// The caller takes this **before lowering**, because that is the last moment a
+/// body is still in the parsed tree: `lower` moves each one into the body table it
+/// is checked from, and the folders run after the syntax tree is gone.
+pub fn const_fns(items: &[busty_syntax::ItemTree]) -> ConstFns {
+    let mut into = ConstFns::default();
+    collect_const_fns(items, &mut into);
+    into
 }
 
 /// Collect the crate's `const fn` bodies, recursing through modules. A name two
