@@ -709,6 +709,9 @@ pub struct ImplTree {
     /// The trait an `impl Trait for T` names. A trait this build does not
     /// declare is refused by name before any body runs.
     pub trait_path: Option<String>,
+    /// Whether the block was written `unsafe impl`. Only an auto trait (`Send`,
+    /// `Sync`) is implemented this way, and rustc refuses the safe spelling of it.
+    pub unsafety: bool,
     pub methods: Vec<FnTree>,
     /// The associated constants the block declares, with their initialisers.
     pub consts: Vec<ConstTree>,
@@ -2539,6 +2542,7 @@ fn impl_tree<S: SpanSource>(
         trait_path: block.trait_.as_ref().map(|(_, path, _)| {
             path.segments.iter().map(|seg| seg.ident.to_string()).collect::<Vec<_>>().join("::")
         }),
+        unsafety: block.unsafety.is_some(),
         methods,
         consts,
         assoc_types,

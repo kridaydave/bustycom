@@ -39,6 +39,7 @@ pub mod std {
     pub use crate::core::fmt;
     pub use crate::core::cmp;
     pub use crate::core::hash;
+    pub use crate::core::marker;
 
     // The error trait, reachable where rustc puts it.
     pub mod error {
