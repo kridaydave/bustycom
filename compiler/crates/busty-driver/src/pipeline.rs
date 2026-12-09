@@ -2826,6 +2826,10 @@ fn ty_to_meta(ty: Ty, adt_name: &impl Fn(DefId) -> Option<String>) -> Option<bus
             ElemTy::Adt(def) => adt_name(def).map(MetaTy::Adt),
             ElemTy::Str => Some(MetaTy::Str),
             ElemTy::IntVar(_) | ElemTy::FloatVar(_) => None,
+            // A parametric element has no spelling either: a dependent cannot name
+            // the argument an instantiation would pick, so a signature holding one
+            // stays out of the public surface rather than being written down wrong.
+            ElemTy::Param(_) | ElemTy::Assoc(_) => None,
             // The image has no spelling for a tuple; a signature that names one is
             // kept out of the public surface rather than written down wrong.
             ElemTy::Tuple(_) => None,

@@ -2439,6 +2439,31 @@ impl Resolution {
         if args.is_empty() {
             return Some(ty);
         }
+        // A container substitutes through its element: `Vec<T>` at `u64` is
+        // `Vec<u64>`, and a `Option<Self::Item>` at a concrete `Self` is the
+        // `Option<u64>` the impl's `type Item` names. An element that is a type
+        // itself — a number, a struct, `&str` — is already an `ElemTy` and needs no
+        // substitution; only the parametric ones do, and one that does not settle
+        // makes the instantiation impossible rather than silently keeping the
+        // parameter.
+        match ty {
+            Ty::Option { elem } | Ty::Vec { elem } => {
+                let settled = self.subst_elem(store, elem, args)?;
+                return Some(match ty {
+                    Ty::Option { .. } => Ty::Option { elem: settled },
+                    _ => Ty::Vec { elem: settled },
+                });
+            }
+            Ty::Slice { elem, mutable } => {
+                let settled = self.subst_elem(store, elem, args)?;
+                return Some(Ty::Slice { elem: settled, mutable });
+            }
+            Ty::Array { elem, len } => {
+                let settled = self.subst_elem(store, elem, args)?;
+                return Some(Ty::Array { elem: settled, len });
+            }
+            _ => {}
+        }
         match ty {
             Ty::Param(index) => args.get(index as usize).copied(),
             Ty::Adt(def) => {
@@ -2523,6 +2548,18 @@ impl Resolution {
             }
             other => Some(other),
         }
+    }
+
+    /// One container element under an instantiation: a settled element is itself,
+    /// a parametric one is the type it names substituted and turned back into an
+    /// element, and a settled type that is no element at all makes the
+    /// instantiation impossible (`None`) rather than degrading to the parameter.
+    fn subst_elem(&mut self, store: &mut Store, elem: ElemTy, args: &[Ty]) -> Option<ElemTy> {
+        if !elem.is_open() || matches!(elem, ElemTy::IntVar(_) | ElemTy::FloatVar(_)) {
+            return Some(elem);
+        }
+        let settled = self.subst_ty(store, elem.ty(), args)?;
+        ElemTy::of(settled)
     }
 
     fn subst_all(&mut self, store: &mut Store, types: &[Ty], args: &[Ty]) -> Option<Vec<Ty>> {

@@ -223,3 +223,4 @@ trait_not_in_scope.rs	E0599	is not in scope here
 copy_of_noncopy_payload.rs	E0204	has type `MaybeUninit`, which is not `Copy`
 where_self_sized.rs	BUSTY002	a `where` clause on `Self` (`where Self: …`)
 type_args_both_lists.rs	BUSTY002	writes type arguments on a type
+parametric_container_unsettled.rs	BUSTY001	open type

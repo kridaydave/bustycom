@@ -720,6 +720,19 @@ pub enum ElemTy {
     /// body reaches MIR.
     IntVar(u32),
     FloatVar(u32),
+    /// An element that is one of the item's own type parameters: `Option<T>` as a
+    /// generic body writes it. Open like an inference variable and for the same
+    /// reason — nothing can lay out it yet — but *not* settled by inference: only
+    /// monomorphisation replaces it, with the argument the instantiation names. An
+    /// element still parametric where a layout is needed is a refusal, never a
+    /// fallback: guessing `i64` here is the class of miscompile the MIR guard
+    /// exists for.
+    Param(u32),
+    /// An element that is an associated-type projection: `Option<Self::Item>`, the
+    /// shape `Iterator::next` answers in. It resolves through the impl that
+    /// normalises the projection, so a concrete instantiation sees `Option<u64>`
+    /// and a generic body sees the projection itself.
+    Assoc(u32),
 }
 
 impl ElemTy {
@@ -735,6 +748,8 @@ impl ElemTy {
             Ty::Str => Some(ElemTy::Str),
             Ty::IntVar(index) => Some(ElemTy::IntVar(index)),
             Ty::FloatVar(index) => Some(ElemTy::FloatVar(index)),
+            Ty::Param(index) => Some(ElemTy::Param(index)),
+            Ty::Assoc(id) => Some(ElemTy::Assoc(id)),
             _ => None,
         }
     }
@@ -750,12 +765,17 @@ impl ElemTy {
             ElemTy::Str => Ty::Str,
             ElemTy::IntVar(index) => Ty::IntVar(index),
             ElemTy::FloatVar(index) => Ty::FloatVar(index),
+            ElemTy::Param(index) => Ty::Param(index),
+            ElemTy::Assoc(id) => Ty::Assoc(id),
         }
     }
 
-    /// Whether the checker still has to settle this element.
+    /// Whether this element is a type nothing has settled yet: an inference
+    /// variable, a type parameter or an associated-type projection. Codegen refuses
+    /// a body holding one (see `is_open` in `busty-codegen`), so an element that is
+    /// still open where a layout is needed is a refusal by name and never a guess.
     pub fn is_open(self) -> bool {
-        matches!(self, ElemTy::IntVar(_) | ElemTy::FloatVar(_))
+        matches!(self, ElemTy::IntVar(_) | ElemTy::FloatVar(_) | ElemTy::Param(_) | ElemTy::Assoc(_))
     }
 
     /// How a diagnostic names the element. A struct's name is the caller's, as
