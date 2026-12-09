@@ -209,7 +209,7 @@ let_uninit_no_type.rs	E0282	type annotations needed
 let_tuple_pattern.rs	BUSTY002	a binding pattern
 array_len_call.rs	BUSTY002	an array length that is not an integer literal, an associated constant or a constant expression
 array_len_associated_in_expr.rs	BUSTY002	is an associated constant, and this build folds one only where the whole length is that path
-ref_container_for_loop.rs	BUSTY002	a `for` loop over `&{struct}`
+ref_container_for_loop.rs	BUSTY002	a `for` loop over `&Vec<i64>`
 ref_string_mut_untyped.rs	BUSTY002	a `&mut String`
 if_let_or_chain.rs	BUSTY002	a `let` expression (a let-chain)
 generic_method_bound.rs	E0277	the trait bound `bool: Integer` is not satisfied
