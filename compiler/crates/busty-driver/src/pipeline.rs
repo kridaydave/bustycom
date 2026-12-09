@@ -1503,7 +1503,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         Some(file) => s.prelude_file = Some(file),
         None => {
             s.stamps.stamp(Phase::Parse, &s.store, &s.preludes());
-            return finish(s, inv, input_path.as_deref());
+            return stop_at(s, inv, Phase::Parse, input_path.as_deref());
         }
     }
     s.stamps.stamp(Phase::Parse, &s.store, &s.preludes());
@@ -1519,7 +1519,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     // bury the one diagnostic the program needs.
     if s.diags.has_errors() {
         s.stamps.stamp(Phase::Expand, &s.store, &s.preludes());
-        return finish(s, inv, input_path.as_deref());
+        return stop_at(s, inv, Phase::Expand, input_path.as_deref());
     }
     // An item-level macro's output is items like any other: expansion put them in
     // the file's list in the place the call was written (a module included),
@@ -1530,7 +1530,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         // exist so far would compile what a macro did not finish answering for, and
         // bury the refusal under the errors that follow from it.
         s.stamps.stamp(Phase::Expand, &s.store, &s.preludes());
-        return finish(s, inv, input_path.as_deref());
+        return stop_at(s, inv, Phase::Expand, input_path.as_deref());
     }
     {
         // Every body, in every module: an `impl` block's functions are bodies like
@@ -1543,7 +1543,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
             // A body with a macro this engine cannot expand must not reach a later
             // phase half-expanded: expansion has already said which macro, with a
             // code, and the build stops here.
-            return finish(s, inv, input_path.as_deref());
+            return stop_at(s, inv, Phase::Expand, input_path.as_deref());
         }
         // A test build gets its `main` from here, not from the crate: the harness
         // calls every `#[test]` the tree holds. It runs after expansion, because a
@@ -1574,21 +1574,21 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
                 Span::DUMMY,
                 "the test harness did not register: `busty_test_harness_main` is missing",
             );
-            return finish(s, inv, input_path.as_deref());
+            return stop_at(s, inv, Phase::Expand, input_path.as_deref());
         }
     }
     // Which prelude routine each def is, and which prelude type is which: `?`,
     // the `for` loop and the backend all read this table rather than a name.
     if !s.diags.has_errors() && !crate::prelude::classify(&mut s.store, &resolution, &mut s.diags) {
-        return finish(s, inv, input_path.as_deref());
+        return stop_at(s, inv, Phase::Resolve, input_path.as_deref());
     }
     s.stamps.stamp(Phase::Resolve, &s.store, &s.preludes());
 
     // A signature or a declaration this build cannot register is a coded refusal,
     // and the body that names it would only repeat itself as a missing signature:
-    // the build stops at the phase that refused.
+    // the build stops at the phase that refused, and says that it did.
     if s.diags.has_errors() {
-        return finish(s, inv, input_path.as_deref());
+        return stop_at(s, inv, Phase::Resolve, input_path.as_deref());
     }
 
     // A binary crate without a `main` is rustc's E0601 on every artifact path,
@@ -1622,7 +1622,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
                 "a variadic function (`...` in the parameter list) is not implemented in this build",
             );
         }
-        return finish(s, inv, input_path.as_deref());
+        return stop_at(s, inv, Phase::Resolve, input_path.as_deref());
     }
 
     // Items whose kind this build does not implement are refused here, by name,
@@ -1644,7 +1644,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         for (span, refused) in unsupported {
             s.diags.error(Code::UNSUPPORTED, span, refused);
         }
-        return finish(s, inv, input_path.as_deref());
+        return stop_at(s, inv, Phase::Resolve, input_path.as_deref());
     }
 
     // 6. Coherence: crate-wide, once. This layer's `impl` blocks are inherent and
@@ -3696,6 +3696,34 @@ fn read_input(inv: &Invocation) -> Result<(String, String), String> {
     }
 }
 
+/// A phase kept errors, so every phase after it did not run. Say so.
+///
+/// The diagnostics printed above are what this build produced, not the crate's whole
+/// list: a body that was never checked cannot refuse anything, and a failure that
+/// reads as a complete one is how a skipped check becomes a green number. The line is
+/// `BUSTY001` because a build that stopped short is a defect of the run, not a
+/// finding about the program — `busty-driver/tests/corpus_diff.rs` treats that code as
+/// a bug wherever it appears first.
+fn stop_at(s: &mut Session, inv: &Invocation, phase: Phase, input: Option<&Path>) -> Status {
+    let next = PHASE_ORDER
+        .iter()
+        .position(|p| *p == phase)
+        .and_then(|at| PHASE_ORDER.get(at + 1).copied());
+    let did_not = match next {
+        Some(next) => format!("`{}` and every phase after it did not run", next.name()),
+        None => "no phase after it was left to run".to_owned(),
+    };
+    s.diags.error(
+        Code::NOT_BUILT,
+        Span::DUMMY,
+        format!(
+            "the build stopped at `{}`: {did_not}, so the errors above are not the crate's whole list",
+            phase.name()
+        ),
+    );
+    finish(s, inv, input)
+}
+
 fn finish(s: &mut Session, inv: &Invocation, input: Option<&Path>) -> Status {
     if s.diags.has_errors() {
         // A build that did not finish leaves nothing of its own behind: the objects
@@ -4246,6 +4274,45 @@ mod tests {
             assert_eq!(first.code, Some(Code::UNSUPPORTED), "{source}");
             assert!(first.message.contains(named), "{source}: {}", first.message);
         }
+    }
+
+    /// A phase that kept errors stops the build, and the build says so.
+    ///
+    /// A failure that reads as a complete one is how a skipped check becomes a green
+    /// number: `semver`'s `where` clause stops the pipeline at registration, so no
+    /// item body is checked — and before this line the compiler printed two errors
+    /// and nothing that said a body had never been read. The stop is `BUSTY001` and
+    /// it comes last, so the finding stays the first error and a build system's
+    /// `first_error_code` keeps naming the defect rather than the skip.
+    #[test]
+    fn a_build_that_stopped_at_a_phase_says_no_body_was_checked() {
+        let source = "trait T { fn f(&self); }\nstruct S;\nimpl T for S {}\nfn main() {}\n";
+        let path = write_crate(source);
+        let inv = inv_for(&path, "--crate-type bin --emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Failure, "{source}");
+        assert_eq!(first_error(&s).code, Some(Code::MISSING_TRAIT_ITEM), "the finding comes first");
+        let stop = s
+            .diags
+            .items()
+            .iter()
+            .find(|d| d.code == Some(Code::NOT_BUILT))
+            .unwrap_or_else(|| panic!("no stop line for a phase that refused: {:?}", s.diags.items()));
+        assert!(stop.message.contains("stopped at `resolve`"), "{}", stop.message);
+        assert!(stop.message.contains("not the crate's whole list"), "{}", stop.message);
+
+        // A body the checker refused is the whole failure: every phase that had
+        // something to say about this crate ran, so there is nothing to disclaim.
+        let source = "fn main() { let x: i64 = \"s\"; let _ = x; }\n";
+        let path = write_crate(source);
+        let inv = inv_for(&path, "--crate-type bin --emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Failure, "{source}");
+        assert!(
+            s.diags.items().iter().all(|d| d.code != Some(Code::NOT_BUILT)),
+            "a checked body adds no stop line: {:?}",
+            s.diags.items()
+        );
     }
 
     /// An item's attributes are judged by what each *decides*, not by whether it
