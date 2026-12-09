@@ -60,12 +60,14 @@ fn an_ignored_header_attribute_reaches_the_operator() {
 
 #[test]
 fn a_refused_header_attribute_points_at_the_line_it_is_on() {
-    let dir = scratch("cfg");
-    std::fs::write(dir.join("lib.rs"), "#![cfg(any())]\n\npub fn one() -> u8 { 1 }\n").expect("the crate");
+    let dir = scratch("header");
+    // `#![cfg(…)]` is honoured now, so the attribute that still has to be refused
+    // by name is one nobody has classified.
+    std::fs::write(dir.join("lib.rs"), "#![not_a_real_attribute]\n\npub fn one() -> u8 { 1 }\n").expect("the crate");
     let (code, stderr) = compile(&dir);
-    assert_eq!(code, Some(1), "`#![cfg(…)]` decides which items exist:\n{stderr}");
+    assert_eq!(code, Some(1), "an unknown header attribute is refused:\n{stderr}");
     assert!(stderr.contains("BUSTY002"), "the refusal is coded:\n{stderr}");
-    assert!(stderr.contains("`#![cfg]`"), "the refusal names the attribute:\n{stderr}");
+    assert!(stderr.contains("`#![not_a_real_attribute]`"), "the refusal names the attribute:\n{stderr}");
     assert!(stderr.contains("lib.rs:1"), "the refusal has a location, not a dummy span:\n{stderr}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -79,10 +81,12 @@ fn a_module_files_header_is_classified_like_the_roots() {
     assert_eq!(code, Some(0), "a lint attribute in a module file is accepted:\n{stderr}");
     assert!(stderr.contains("in the file of module `m`"), "and said out loud where it was:\n{stderr}");
 
+    // `#![cfg(…)]` in a module file is honoured the same way the root's is: the
+    // module exists and has no items, so the call to `m::two` is what fails.
     std::fs::write(dir.join("m.rs"), "#![cfg(any())]\n\npub fn two() -> u8 { 2 }\n").expect("the module file");
     let (code, stderr) = compile(&dir);
-    assert_eq!(code, Some(1), "`#![cfg(…)]` in a module file decides which items exist:\n{stderr}");
-    assert!(stderr.contains("`#![cfg]`"), "the refusal names the attribute:\n{stderr}");
-    assert!(stderr.contains("in the file of module `m`"), "and the file it was in:\n{stderr}");
+    assert_eq!(code, Some(1), "a gated-off module file leaves the module empty:\n{stderr}");
+    assert!(stderr.contains("two"), "the call to the missing item is what fails:\n{stderr}");
+    assert!(!stderr.contains("BUSTY002"), "the header is decided, not refused:\n{stderr}");
     let _ = std::fs::remove_dir_all(&dir);
 }
