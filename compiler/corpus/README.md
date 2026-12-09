@@ -604,6 +604,13 @@ because they are runtime behaviour this layer deliberately does not implement:
   format specs here; every other flag (width, fill, precision, `{:x}`) is refused
   by name (`BUSTY002`, `conformance/corpus/fmt/hex_refused.rs`) rather than
   printed in the default form, and a float argument is still refused.
+- **A `const fn` body is compiled, not checked for const-callability.** The
+  qualifier no longer refuses at all: a `const fn` body is checked and codegen'd
+  like any other function's, and what `const` decides is where that body can be
+  *evaluated*. rustc goes further and checks each `const fn` body for calls it
+  could not make at compile time even when nothing evaluates it —
+  `const fn main() { println!("x"); }` is `E0015` there and compiles here. The
+  check is the follow-up; until it lands, that program is the divergence.
 - **A constant index past the end.** rustc refuses `let a = [1, 2, 3]; a[5]` at
   compile time, through the deny-by-default `unconditional_panic` lint — an error
   with no code, which neither corpus format can express. This build instead emits

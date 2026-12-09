@@ -932,9 +932,17 @@ fn len_expr_spelling(expr: &ExprTree) -> String {
             format!("{} {} {}", len_expr_spelling(left), op.symbol(), len_expr_spelling(right))
         }
         ExprKind::Cast { value, ty } => format!("{} as {}", len_expr_spelling(value), ty.spelling()),
+        // A call names the function the source called: the turbofish only when the
+        // source wrote one, so `count()` does not print as `count::<>()`.
         ExprKind::Call { callee, type_args, .. } => {
-            let args: Vec<String> = type_args.iter().map(TySrc::spelling).collect();
-            format!("{}::<{}>()", callee.join("::"), args.join(", "))
+            let name = callee.join("::");
+            match type_args.is_empty() {
+                true => format!("{name}()"),
+                false => {
+                    let args: Vec<String> = type_args.iter().map(TySrc::spelling).collect();
+                    format!("{name}::<{}>()", args.join(", "))
+                }
+            }
         }
         other => format!("{other:?}"),
     }
@@ -2775,9 +2783,6 @@ fn len_expr(expr: &syn::Expr) -> Option<ExprTree> {
         }
         syn::Expr::Cast(cast) => ExprKind::Cast { value: Box::new(len_expr(&cast.expr)?), ty: ty_src(&cast.ty) },
         syn::Expr::Call(call) => {
-            if !call.args.is_empty() {
-                return None;
-            }
             let syn::Expr::Path(callee) = call.func.as_ref() else { return None };
             if callee.qself.is_some() || callee.path.leading_colon.is_some() {
                 return None;
@@ -2795,19 +2800,34 @@ fn len_expr(expr: &syn::Expr) -> Option<ExprTree> {
                     }
                     args
                 }
+                // No turbofish: a `const fn` call in a length names its function and
+                // its value arguments, and a turbofish is what `size_of` needs.
+                syn::PathArguments::None => Vec::new(),
                 _ => return None,
             };
             // The name is the last segment; the type argument rode on it.
             if let Some(last) = segments.last_mut() {
                 *last = callee.path.segments.iter().last()?.ident.to_string();
             }
-            if !matches!(segments.last().map(String::as_str), Some("size_of" | "align_of")) {
+            // `size_of::<T>()` and `align_of::<T>()`: one type argument, no value
+            // arguments, folded by registration itself.
+            if matches!(segments.last().map(String::as_str), Some("size_of" | "align_of")) {
+                if !call.args.is_empty() || type_args.len() != 1 {
+                    return None;
+                }
+                return Some(ExprTree { span, kind: ExprKind::Call { callee: segments, callee_span: span, type_args, args: Vec::new() } });
+            }
+            // A call to a `const fn` of this crate: the length is folded from the
+            // callee's body at registration, and a call that body cannot answer is
+            // refused there by name rather than guessed at here.
+            if !type_args.is_empty() {
                 return None;
             }
-            if type_args.len() != 1 {
-                return None;
+            let mut args = Vec::with_capacity(call.args.len());
+            for arg in &call.args {
+                args.push(len_expr(arg)?);
             }
-            ExprKind::Call { callee: segments, callee_span: span, type_args, args: Vec::new() }
+            ExprKind::Call { callee: segments, callee_span: span, type_args: Vec::new(), args }
         }
         _ => return None,
     };
@@ -5947,15 +5967,17 @@ mod tests {
             TySrc::Array { len: ArrayLen::Expr(expr), .. } => assert_eq!(len_expr_spelling(expr), "LEN", "{:?}", g.ret),
             other => panic!("a carried length, got {other:?}"),
         }
-        // A length that is neither is still carried by name: a call is not a
-        // constant this build evaluates.
+        // A length that is a call is carried like any other shape the front end
+        // cannot decide: registration is the phase that knows whether the callee is
+        // a `const fn` it can evaluate, and it refuses one it cannot by name. The
+        // parser refusing it here instead was the front end deciding a question it
+        // does not have the constant store to answer.
         let three = parsed("fn f() -> [u8; count()] { }\n");
         let h = fn_of(&three);
-        assert!(
-            matches!(&h.ret, TySrc::Unsupported(text) if text.contains("an array length that is not an integer literal")),
-            "{:?}",
-            h.ret
-        );
+        match &h.ret {
+            TySrc::Array { len: ArrayLen::Expr(expr), .. } => assert_eq!(len_expr_spelling(expr), "count()", "{:?}", h.ret),
+            other => panic!("a carried length, got {other:?}"),
+        }
     }
 
     #[test]
