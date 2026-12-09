@@ -11,6 +11,6 @@
 #
 # A key this table does not state is not a floor: the tests fail rather than
 # defaulting, because a missing bound is a bound that passes whatever ran.
-min_programs	53
-min_refusals	167
-min_rustc_rows	80
+min_programs	89
+min_refusals	216
+min_rustc_rows	114
