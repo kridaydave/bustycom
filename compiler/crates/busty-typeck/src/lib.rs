@@ -7899,7 +7899,22 @@ impl<'a> Checker<'a> {
     /// from the write, and a fallback applied at the literal would have made it
     /// `i32` and refused that program.
     fn element_of(&mut self, ty: Ty) -> Option<ElemTy> {
-        let elem = ElemTy::of(self.representative(ty))?;
+        let ty = self.representative(ty);
+        let elem = match ElemTy::of(ty) {
+            Some(elem) => elem,
+            // An instantiation is an element like any other: `MaybeUninit<u8>` is a
+            // struct whose field is the payload's, and `[MaybeUninit<u8>; 40]` holds
+            // that struct. An element carries a def, so the type is the instantiation
+            // the def stands for rather than the open template — which is what makes
+            // the array's size the instantiation's.
+            None => match self.res.decompose(ty) {
+                Some((def, args)) if !args.is_empty() => {
+                    let instance = self.res.instantiate(self.store, def, &args)?;
+                    ElemTy::Adt(instance)
+                }
+                _ => return None,
+            },
+        };
         // A zero-sized struct has no byte for an element to occupy, and `[3 x
         // void]` is not a type any backend lays out.
         if let ElemTy::Adt(def) = elem {
@@ -12930,29 +12945,19 @@ impl<'a> Checker<'a> {
                     refusal(self.diags, span, what);
                     return Err(());
                 };
-                // `[v; N]` needs `Copy`, and a repeat over a struct is one this
-                // backend does not emit — rustc's E0277 for a type that is not
-                // `Copy`, and a refusal by name for one that is.
+                // `[v; N]` needs `Copy`, and a struct's copy is a whole store per
+                // element, which the backend emits: only a type that is not `Copy`
+                // is refused, and that is rustc's own `E0277`.
                 if let ElemTy::Adt(def) = elem {
-                    let name = self.shown(elem.ty());
-                    // A struct that is not `Copy` is rustc's E0277; one that is
-                    // `Copy` is a program rustc compiles, and the refusal is this
-                    // backend's own.
-                    let code = match self.res.is_copy(Ty::Adt(def)) {
-                        true => Code::UNSUPPORTED,
-                        false => Code::TRAIT_NOT_IMPLEMENTED,
-                    };
-                    self.diags.error(
-                        code,
-                        span,
-                        match code {
-                            Code::UNSUPPORTED => format!(
-                                "a repeat expression over `{name}`: this build repeats a scalar rather than a struct, and `{name}` is `Copy` so rustc compiles the program"
-                            ),
-                            _ => format!("the trait bound `{name}: Copy` is not satisfied: a repeat expression copies its value"),
-                        },
-                    );
-                    return Err(());
+                    if !self.res.is_copy(Ty::Adt(def)) {
+                        let name = self.shown(elem.ty());
+                        self.diags.error(
+                            Code::TRAIT_NOT_IMPLEMENTED,
+                            span,
+                            format!("the trait bound `{name}: Copy` is not satisfied: a repeat expression copies its value"),
+                        );
+                        return Err(());
+                    }
                 }
                 (Ty::Array { elem, len: count as u64 }, TExprKind::Repeat { value: Box::new(value), len: count as u64 })
             }
