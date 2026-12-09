@@ -4892,7 +4892,16 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
     //    header written below can name one.
     for (def, item, module) in &pending {
         let params = match item {
-            PendingItem::Fn(f) => generic_params(store, &mut res, *module, &f.generics, diags),
+            PendingItem::Fn(f) => match generic_params(store, &mut res, *module, &f.generics, diags) {
+                // A clause this build cannot fold has already been refused by name;
+                // the parameters stay registered so the signature below names the
+                // one mistake rather than adding a second complaint about them.
+                Some(mut params) => {
+                    where_bounds(store, &mut res, *module, &f.generics, &mut params, diags);
+                    Some(params)
+                }
+                None => None,
+            },
             PendingItem::Struct(s) => generic_params(store, &mut res, *module, &s.generics, diags),
             PendingItem::Enum(e) => generic_params(store, &mut res, *module, &e.generics, diags),
             PendingItem::Trait(_) => Some(vec![GenericParam { name: "Self".to_owned(), bounds: Vec::new(), markers: Vec::new(), call: None, span: Span::DUMMY }]),
@@ -5672,70 +5681,142 @@ fn generic_params(
         let mut markers = Vec::new();
         let mut call = None;
         for bound in &param.bounds {
-            match bound {
-                BoundTree::Trait(name) => match res.trait_path(store, module, name) {
-                    Some(def) => bounds.push(def),
-                    // A marker bound is not enforced at a call, but coherence has to
-                    // see it: the parameter carries the name so that `bounds_hold`
-                    // can tell `impl<T: Copy> Show for T` from `impl<T> Show for T`.
-                    None if marker_bound(name) => markers.push(marker_name(name).to_owned()),
-                    None => {
-                        // The parameter is still registered, with the bounds that
-                        // resolved: losing it would turn one mistake into a second
-                        // complaint about a type the source did declare, and the
-                        // error above is the one that names the cause.
-                        diags.error(
-                            Code::TRAIT_NOT_FOUND,
-                            param.span,
-                            format!("cannot find trait `{name}` in this scope"),
-                        );
-                    }
-                },
-                // `F: Fn(i64) -> i64`: the trait name is one of the three call
-                // traits and the signature is resolved in a scope holding every
-                // parameter of the item, so a bound may name one written after it.
-                BoundTree::Call { name, params: inputs, ret } => {
-                    let kind = match name.as_str() {
-                        "Fn" => CallKind::Fn,
-                        "FnMut" => CallKind::FnMut,
-                        _ => CallKind::FnOnce,
-                    };
-                    let scope = Scope::plain(&all, None);
-                    let mut sig = FnSig { params: Vec::with_capacity(inputs.len()), ret: Ty::Unit };
-                    let mut resolved = true;
-                    for input in inputs {
-                        match ty_of(store, res, module, input, &scope, "a call-trait bound", param.span, diags) {
-                            Some(ty) => sig.params.push(ty),
-                            None => resolved = false,
-                        }
-                    }
-                    match ty_of(store, res, module, ret, &scope, "a call-trait bound", param.span, diags) {
-                        Some(ty) => sig.ret = ty,
-                        None => resolved = false,
-                    }
-                    if resolved {
-                        call = Some(CallBound { kind, sig });
-                    }
-                }
-                // `T: 'static` is a promise about what an instantiation may
-                // borrow, and this build tracks no lifetimes: a parameter can be
-                // instantiated with a reference, so the bound cannot be checked and
-                // is refused by name. On an associated type it is checked — the
-                // binding is walked for a borrow, since a reference field is
-                // accepted here (`struct S { r: &i64 }`, rustc's `E0106`).
-                BoundTree::Static => {
-                    refusal(diags, param.span, "the lifetime bound `'static` on a type parameter");
-                    return None;
-                }
-                BoundTree::Unsupported(text) => {
-                    refusal(diags, param.span, text);
-                    return None;
-                }
-            }
+            apply_bound(store, res, module, &all, param.span, bound, &mut bounds, &mut markers, &mut call, diags)?;
         }
         params.push(GenericParam { name: param.name.clone(), bounds, markers, call, span: param.span });
     }
     Some(params)
+}
+
+/// Fold one written bound into the parameter it constrains. A parameter list and a
+/// `where` clause write the same bound set — `fn f<T: Clone>` and
+/// `fn f<T>() where T: Clone` are the same function — so both come through here.
+fn apply_bound(
+    store: &mut Store,
+    res: &mut Resolution,
+    module: ModuleId,
+    all: &[GenericParam],
+    span: Span,
+    bound: &BoundTree,
+    bounds: &mut Vec<DefId>,
+    markers: &mut Vec<String>,
+    call: &mut Option<CallBound>,
+    diags: &mut Diags,
+) -> Option<()> {
+    match bound {
+        BoundTree::Trait(name) => match res.trait_path(store, module, name) {
+            Some(def) => bounds.push(def),
+            // A marker bound is not enforced at a call, but coherence has to
+            // see it: the parameter carries the name so that `bounds_hold`
+            // can tell `impl<T: Copy> Show for T` from `impl<T> Show for T`.
+            None if marker_bound(name) => markers.push(marker_name(name).to_owned()),
+            None => {
+                // The parameter is still registered, with the bounds that
+                // resolved: losing it would turn one mistake into a second
+                // complaint about a type the source did declare, and the
+                // error above is the one that names the cause.
+                diags.error(Code::TRAIT_NOT_FOUND, span, format!("cannot find trait `{name}` in this scope"));
+            }
+        },
+        // `F: Fn(i64) -> i64`: the trait name is one of the three call
+        // traits and the signature is resolved in a scope holding every
+        // parameter of the item, so a bound may name one written after it.
+        BoundTree::Call { name, params: inputs, ret } => {
+            let kind = match name.as_str() {
+                "Fn" => CallKind::Fn,
+                "FnMut" => CallKind::FnMut,
+                _ => CallKind::FnOnce,
+            };
+            let scope = Scope::plain(all, None);
+            let mut sig = FnSig { params: Vec::with_capacity(inputs.len()), ret: Ty::Unit };
+            let mut resolved = true;
+            for input in inputs {
+                match ty_of(store, res, module, input, &scope, "a call-trait bound", span, diags) {
+                    Some(ty) => sig.params.push(ty),
+                    None => resolved = false,
+                }
+            }
+            match ty_of(store, res, module, ret, &scope, "a call-trait bound", span, diags) {
+                Some(ty) => sig.ret = ty,
+                None => resolved = false,
+            }
+            if resolved {
+                *call = Some(CallBound { kind, sig });
+            }
+        }
+        // `T: 'static` is a promise about what an instantiation may
+        // borrow, and this build tracks no lifetimes: a parameter can be
+        // instantiated with a reference, so the bound cannot be checked and
+        // is refused by name. On an associated type it is checked — the
+        // binding is walked for a borrow, since a reference field is
+        // accepted here (`struct S { r: &i64 }`, rustc's `E0106`).
+        BoundTree::Static => {
+            refusal(diags, span, "the lifetime bound `'static` on a type parameter");
+            return None;
+        }
+        BoundTree::Unsupported(text) => {
+            refusal(diags, span, text);
+            return None;
+        }
+    }
+    Some(())
+}
+
+/// Fold a `where` clause into the parameter set it constrains: `where T: Clone,
+/// U: Iterator` and `<T: Clone, U: Iterator>` are one bound set in rustc, so they
+/// are one here too. A subject that is not a parameter of the item — `Self`, a
+/// concrete type, a higher-ranked predicate — is refused by name with the shape,
+/// rather than dropped.
+fn where_bounds(
+    store: &mut Store,
+    res: &mut Resolution,
+    module: ModuleId,
+    generics: &busty_syntax::GenericsTree,
+    params: &mut [GenericParam],
+    diags: &mut Diags,
+) -> Option<()> {
+    use busty_syntax::{WherePredTree, WhereTarget};
+    for predicate in &generics.where_preds {
+        let WherePredTree { target, bounds, span } = predicate;
+        let index = match target {
+            // A bare name the clause constrains: one of the item's parameters is
+            // the shape this build folds. A name that is not one is a bound on a
+            // type written outright (`where Foo: Clone`), which rustc checks at the
+            // instantiation and this build has no place to put.
+            WhereTarget::Param(name) => match params.iter().position(|param| &param.name == name) {
+                Some(index) => index,
+                None => {
+                    refusal(diags, *span, &format!("a `where` clause on `{name}`, which is not a parameter of the item"));
+                    return None;
+                }
+            },
+            // `where Self: Sized` is a predicate about the implementing type, and
+            // an impl's bound on its own `Self` is not a parameter of this build.
+            WhereTarget::SelfType => {
+                refusal(diags, *span, "a `where` clause on `Self` (`where Self: …`)");
+                return None;
+            }
+            WhereTarget::HigherRanked(text) => {
+                refusal(diags, *span, &format!("the higher-ranked `where` predicate `{text}`"));
+                return None;
+            }
+            WhereTarget::Other(text) => {
+                refusal(diags, *span, &format!("a `where` clause on a type that is not a parameter of the item (`{text}`)"));
+                return None;
+            }
+        };
+        let all: Vec<GenericParam> = params.to_vec();
+        let mut bound_ids = std::mem::take(&mut params[index].bounds);
+        let mut markers = std::mem::take(&mut params[index].markers);
+        let mut call = params[index].call.take();
+        for bound in bounds {
+            apply_bound(store, res, module, &all, *span, bound, &mut bound_ids, &mut markers, &mut call, diags)?;
+        }
+        params[index].bounds = bound_ids;
+        params[index].markers = markers;
+        params[index].call = call;
+    }
+    Some(())
 }
 
 /// Key one value name, refusing a second definition of it in the crate (E0428).
@@ -7371,10 +7452,6 @@ fn signature_of(
     item_span: Span,
     diags: &mut Diags,
 ) -> Option<FnSig> {
-    if f.where_clause {
-        refusal(diags, item_span, "a `where` clause");
-        return None;
-    }
     let mut params = Vec::with_capacity(f.params.len() + usize::from(receiver.is_some()));
     if let Some(receiver) = receiver {
         params.push(receiver);
@@ -7708,10 +7785,6 @@ fn register_impl(
         refusal(diags, span, text);
         return;
     }
-    if tree.generics.where_clause {
-        refusal(diags, span, "a `where` clause");
-        return;
-    }
     if tree.other_items > 0 {
         // A macro item in an `impl` is a different item shape, and this build has
         // no macro that writes items here: dropping the invocation would leave the
@@ -7719,10 +7792,15 @@ fn register_impl(
         refusal(diags, span, "a macro item inside an `impl` block");
         return;
     }
-    let params = match generic_params(store, res, module, &tree.generics, diags) {
+    let mut params = match generic_params(store, res, module, &tree.generics, diags) {
         Some(params) => params,
         None => return,
     };
+    // `impl<T> Show for S<T> where T: Clone` is `impl<T: Clone> Show for S<T>`:
+    // the clause adds to the parameters the header wrote, it does not replace them.
+    if where_bounds(store, res, module, &tree.generics, &mut params, diags).is_none() {
+        return;
+    }
     res.generics.push((impl_def, params.clone()));
 
     let trait_def = match &tree.trait_path {
@@ -8135,6 +8213,12 @@ fn register_impl(
         if !f.generics.params.is_empty() {
             let Some(own) = generic_params(store, res, module, &f.generics, diags) else { continue };
             method_params.extend(own);
+        }
+        // A method's `where` clause constrains its own parameters and the impl's
+        // alike — `fn f<I>(iter: I) where I: IntoIterator` on an `impl<T>` block —
+        // so it folds into the parameter set the call is instantiated from.
+        if where_bounds(store, res, module, &f.generics, &mut method_params, diags).is_none() {
+            continue;
         }
         // A prelude `Deref`/`DerefMut` impl binds `Target` into the dereference row
         // rather than into a user binding row, so the block's own scope names it
