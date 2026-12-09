@@ -314,6 +314,9 @@ impl Code {
     /// what fails is the type parameter's implicit `Sized` bound, not object
     /// safety.
     pub const SIZED_REQUIRED: Code = Code("E0277");
+    /// An associated-type binding a bound asks for that the instantiation does not
+    /// have: rustc's E0271, "type mismatch resolving `<X as Trait>::Item == T`".
+    pub const ASSOC_TYPE_MISMATCH: Code = Code("E0271");
     /// A trait that cannot become a trait object: rustc's E0038, "the trait
     /// `X` cannot be made into an object". This build's table holds methods and
     /// nothing else, so every rule it enforces is rustc's own or narrower.

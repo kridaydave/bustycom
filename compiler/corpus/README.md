@@ -1465,18 +1465,25 @@ The rule is the field's *leaf*, reached through at most one container:
   copying it, which is right for a number, a `bool`, a `char`, a reference and a
   raw pointer, and wrong for a `String`, a `Vec` or a struct — whatever the payload
   type's own `Copy` impl says, because the binding is the limit and not the type.
-- **A `where` clause on anything but a type parameter of the item, and an
-  associated-type binding in a bound.** A `where` clause is read here:
-  `impl<T> Show for Holder<T> where T: Show` and
+- **A `where` clause on anything but a type parameter of the item.** A `where`
+  clause is read here: `impl<T> Show for Holder<T> where T: Show` and
   `fn pick<I>(&self, other: I) where I: Show` fold into the same bound set the
   parameter list writes, on a method's own parameter and on the impl's alike
   (`p50_where_bounds`, `conformance/corpus/items/where_bounds.rs`). Refused by
   name: `where Self: …` (`refusals/where_self_sized.rs`), a higher-ranked
   predicate (`where for<'a> F: Fn(&'a i64)`), a clause on a name that is not a
-  parameter of the item, and a bound that carries arguments
-  (`I: IntoIterator<Item = Comparator>`) — the arguments say what the bound asks
-  of an associated type, and dropping them would accept a weaker bound than the
-  source wrote.
+  parameter of the item, and a clause on a struct or an enum.
+- **An associated-type binding in a bound is carried, and checked where a call
+  settles it.** `F: Feed<Item = i64>` says both that the instantiation implements
+  `Feed` and what its `Item` is; the binding is carried through the bound (in a
+  `where` clause or a parameter list) and a call is judged against what the impl
+  binds `Item` to, with rustc's `E0271` and the two types in the message
+  (`p51_assoc_bound`, `items/assoc_bound.rs`, and
+  `errors/assoc_binding_mismatch.rs` for the mismatch). An argument still open at
+  the call is not judged. Refused by name: a binding inside a supertrait
+  (`trait A: B<Item = u8>`) and one inside a bound on an associated type
+  (`type Buffer: Encode<Item = u8>`), which are one level further than a call
+  settles.
 
 Two of those the crate author can hit with a type this build *does* handle, and the
 refusal says so rather than blaming the type: `Copy` over a field whose type is

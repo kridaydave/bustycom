@@ -535,6 +535,11 @@ pub enum BoundTree {
     /// `F: Fn(i64) -> i64`. `name` is `Fn`, `FnMut` or `FnOnce` as written; a
     /// bound on any other trait's parenthesised form is [`BoundTree::Unsupported`].
     Call { name: String, params: Vec<TySrc>, ret: TySrc },
+    /// `I: IntoIterator<Item = Comparator>`: a trait bound that also says what an
+    /// associated type of the instantiation must be. The bindings are carried, not
+    /// dropped: they are what the bound asks of a type, and a bound read without
+    /// them accepts more than the source wrote.
+    Assoc { name: String, bindings: Vec<(String, TySrc)> },
     /// A bound this compiler does not implement — a lifetime other than
     /// `'static`, a `?Sized` relaxation, a higher-ranked bound — carried so the
     /// refusal names it.
@@ -2281,12 +2286,26 @@ fn bound_tree(bound: &syn::TypeParamBound) -> BoundTree {
                         _ => BoundTree::Unsupported(format!("the bound `{}`", quote::quote!(#trait_bound))),
                     }
                 }
-                // `I: IntoIterator<Item = Comparator>`: the arguments carry what the
-                // bound asks of an associated type, and dropping them would accept a
-                // weaker bound than the source wrote — so the shape is named here
-                // rather than truncated to the trait's name.
+                // `I: IntoIterator<Item = Comparator>`: every argument binding an
+                // associated type is carried, because those arguments are what the
+                // bound asks of the instantiation. An argument that is not such a
+                // binding (`Foo<i64>` positionally, a lifetime argument) is a shape
+                // this build does not read, and is named rather than truncated.
                 Some(syn::PathArguments::AngleBracketed(arguments)) if !arguments.args.is_empty() => {
-                    BoundTree::Unsupported(format!("the bound `{}`", quote::quote!(#trait_bound)))
+                    let bindings: Option<Vec<(String, TySrc)>> = arguments
+                        .args
+                        .iter()
+                        .map(|argument| match argument {
+                            syn::GenericArgument::AssocType(binding) => {
+                                Some((binding.ident.to_string(), ty_src(&binding.ty)))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    match bindings {
+                        Some(bindings) => BoundTree::Assoc { name, bindings },
+                        None => BoundTree::Unsupported(format!("the bound `{}`", quote::quote!(#trait_bound))),
+                    }
                 }
                 _ => BoundTree::Trait(name),
             }

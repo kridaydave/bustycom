@@ -221,7 +221,20 @@ pub struct GenericParam {
     /// closure satisfies it when its own kind is at least as strong and its
     /// signature is the same; nothing else in this build does.
     pub call: Option<CallBound>,
+    /// `I: IntoIterator<Item = Comparator>`: what the bound asks of an associated
+    /// type of the instantiation. Carried so a call settles it against the impl's
+    /// own binding, and refused by name where nothing can answer it.
+    pub assoc: Vec<AssocBound>,
     pub span: Span,
+}
+
+/// One associated type a bound pins: `I: IntoIterator<Item = Comparator>` asks the
+/// instantiation's `Item` to be `Comparator`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AssocBound {
+    pub trait_def: DefId,
+    pub name: String,
+    pub ty: Ty,
 }
 
 /// A call-trait bound as a signature: `Fn(u8) -> u8` is `Fn` with
@@ -598,6 +611,10 @@ pub struct Resolution {
     /// The template whose instantiation failure has already been reported, so a
     /// second call site in the same body does not print the recursion twice.
     pub reported_instantiation: Option<DefId>,
+    /// The last associated-type binding break reported, so one instantiation is one
+    /// diagnostic: the same break is reached from the call and from the type it
+    /// names.
+    pub reported_assoc: Option<(Ty, DefId, String)>,
     /// The templates currently being instantiated, so a type that contains itself
     /// with no indirection is caught before its layout is an infinite walk.
     building: Vec<DefId>,
@@ -2296,6 +2313,36 @@ impl Resolution {
         broken
     }
 
+    /// The associated-type bindings an instantiation breaks. `I: IntoIterator<Item =
+    /// Comparator>` asks the instantiation's `Item` to be `Comparator`, and the impl
+    /// the instantiation names is the one that answers; `None` in the found slot
+    /// means nothing here binds the name at all, which a refusal says outright
+    /// instead of calling it a mismatch.
+    pub fn broken_assoc_bounds(
+        &mut self,
+        store: &mut Store,
+        params: &[GenericParam],
+        args: &[Ty],
+    ) -> Vec<(Ty, DefId, String, Ty, Option<Ty>)> {
+        let mut broken = Vec::new();
+        for (param, arg) in params.iter().zip(args.iter()) {
+            if param.assoc.is_empty() || !self.is_closed(*arg) {
+                continue;
+            }
+            for binding in &param.assoc {
+                let found = self.assoc_unique(store, self.representative_arg(*arg), binding.trait_def, &binding.name);
+                let same = found.is_some_and(|found| self.representative_arg(found) == self.representative_arg(binding.ty));
+                // One break, one diagnostic: the same instantiation is reached from
+                // the call and from the type it names.
+                let key = (*arg, binding.trait_def, binding.name.clone());
+                if !same && self.reported_assoc.as_ref() != Some(&key) {
+                    broken.push((*arg, binding.trait_def, binding.name.clone(), binding.ty, found));
+                }
+            }
+        }
+        broken
+    }
+
     /// The template a name's def is, for a method table lookup.
     pub fn template_of(&self, def: DefId) -> DefId {
         self.instance(def).map(|row| row.template).unwrap_or(def)
@@ -2492,7 +2539,7 @@ impl Resolution {
                 let params: Vec<GenericParam> = self
                     .params(template)
                     .iter()
-                    .map(|param| GenericParam { bounds: Vec::new(), markers: Vec::new(), ..param.clone() })
+                    .map(|param| GenericParam { bounds: Vec::new(), markers: Vec::new(), assoc: Vec::new(), ..param.clone() })
                     .collect();
                 self.generics.push((def, params));
                 self.pending.push(InstanceJob { def, template, args: args.to_vec(), chain });
@@ -4797,6 +4844,7 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
         recursion_limit: false,
         recursing: None,
         reported_instantiation: None,
+        reported_assoc: None,
         building: Vec::new(),
         infinite: None,
         builtin: Builtins::default(),
@@ -4880,6 +4928,9 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
                 BoundTree::Static | BoundTree::Call { .. } => {
                     refusal(diags, t.name_span, "a supertrait that is not a trait this build declares");
                 }
+                BoundTree::Assoc { .. } => {
+                    refusal(diags, t.name_span, "a supertrait with an associated-type binding (`Trait<Item = T>`)");
+                }
                 BoundTree::Unsupported(text) => refusal(diags, t.name_span, text),
             }
         }
@@ -4904,7 +4955,7 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
             },
             PendingItem::Struct(s) => generic_params(store, &mut res, *module, &s.generics, diags),
             PendingItem::Enum(e) => generic_params(store, &mut res, *module, &e.generics, diags),
-            PendingItem::Trait(_) => Some(vec![GenericParam { name: "Self".to_owned(), bounds: Vec::new(), markers: Vec::new(), call: None, span: Span::DUMMY }]),
+            PendingItem::Trait(_) => Some(vec![GenericParam { name: "Self".to_owned(), bounds: Vec::new(), markers: Vec::new(), call: None, assoc: Vec::new(), span: Span::DUMMY }]),
             // A constant has no parameters of its own: a generic constant is a
             // construct this build refuses by name rather than guesses.
             PendingItem::Const(_) => None,
@@ -5673,17 +5724,18 @@ fn generic_params(
     let all: Vec<GenericParam> = generics
         .params
         .iter()
-        .map(|param| GenericParam { name: param.name.clone(), bounds: Vec::new(), markers: Vec::new(), call: None, span: param.span })
+        .map(|param| GenericParam { name: param.name.clone(), bounds: Vec::new(), markers: Vec::new(), call: None, assoc: Vec::new(), span: param.span })
         .collect();
     let mut params: Vec<GenericParam> = Vec::with_capacity(generics.params.len());
     for param in &generics.params {
         let mut bounds = Vec::new();
         let mut markers = Vec::new();
         let mut call = None;
+        let mut assoc = Vec::new();
         for bound in &param.bounds {
-            apply_bound(store, res, module, &all, param.span, bound, &mut bounds, &mut markers, &mut call, diags)?;
+            apply_bound(store, res, module, &all, param.span, bound, &mut bounds, &mut markers, &mut call, &mut assoc, diags)?;
         }
-        params.push(GenericParam { name: param.name.clone(), bounds, markers, call, span: param.span });
+        params.push(GenericParam { name: param.name.clone(), bounds, markers, call, assoc, span: param.span });
     }
     Some(params)
 }
@@ -5701,6 +5753,7 @@ fn apply_bound(
     bounds: &mut Vec<DefId>,
     markers: &mut Vec<String>,
     call: &mut Option<CallBound>,
+    assoc: &mut Vec<AssocBound>,
     diags: &mut Diags,
 ) -> Option<()> {
     match bound {
@@ -5744,6 +5797,24 @@ fn apply_bound(
                 *call = Some(CallBound { kind, sig });
             }
         }
+        // `I: IntoIterator<Item = Comparator>`: the trait bound is the ordinary one,
+        // and each written argument is a fact about the instantiation's associated
+        // type, resolved here in the scope that holds every parameter of the item.
+        BoundTree::Assoc { name, bindings } => match res.trait_path(store, module, name) {
+            Some(def) => {
+                bounds.push(def);
+                let scope = Scope::plain(all, None);
+                for (assoc_name, src) in bindings {
+                    let Some(ty) = ty_of(store, res, module, src, &scope, "an associated-type binding in a bound", span, diags) else {
+                        return None;
+                    };
+                    assoc.push(AssocBound { trait_def: def, name: assoc_name.clone(), ty });
+                }
+            }
+            None => {
+                diags.error(Code::TRAIT_NOT_FOUND, span, format!("cannot find trait `{name}` in this scope"));
+            }
+        },
         // `T: 'static` is a promise about what an instantiation may
         // borrow, and this build tracks no lifetimes: a parameter can be
         // instantiated with a reference, so the bound cannot be checked and
@@ -5809,12 +5880,14 @@ fn where_bounds(
         let mut bound_ids = std::mem::take(&mut params[index].bounds);
         let mut markers = std::mem::take(&mut params[index].markers);
         let mut call = params[index].call.take();
+        let mut assoc = std::mem::take(&mut params[index].assoc);
         for bound in bounds {
-            apply_bound(store, res, module, &all, *span, bound, &mut bound_ids, &mut markers, &mut call, diags)?;
+            apply_bound(store, res, module, &all, *span, bound, &mut bound_ids, &mut markers, &mut call, &mut assoc, diags)?;
         }
         params[index].bounds = bound_ids;
         params[index].markers = markers;
         params[index].call = call;
+        params[index].assoc = assoc;
     }
     Some(())
 }
@@ -7607,6 +7680,13 @@ fn register_trait(
         for bound in &assoc.bounds {
             match bound {
                 BoundTree::Static => static_bound = true,
+                // `type Buffer: Encode<Item = u8>`: a binding inside the bound on an
+                // associated type is one level further than a call settles, and is
+                // refused by name rather than accepted as the bare trait.
+                BoundTree::Assoc { .. } => {
+                    refusal(diags, assoc.span, "an associated-type binding in a bound on an associated type (`Trait<Item = T>`)");
+                    return;
+                }
                 BoundTree::Trait(name) => match res.trait_path(store, module, name) {
                     Some(def) => bounds.push(def),
                     None if marker_bound(name) => {}
