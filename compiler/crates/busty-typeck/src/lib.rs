@@ -1447,6 +1447,9 @@ struct Checker<'a> {
     /// that names itself is a dependency cycle, refused by name rather than
     /// expanded forever.
     expanding_consts: Vec<DefId>,
+    /// The same for an associated constant, which has no def of its own: the type it
+    /// is read through, the trait a qualified path fixed, and its name.
+    expanding_assoc_consts: Vec<(Ty, Option<DefId>, String)>,
     /// Each module-level constant this body reads, and the local that holds its
     /// value: a constant is a value with a place, so `TABLE[1]` indexes it.
     const_locals: Vec<(DefId, LocalId)>,
@@ -1934,6 +1937,7 @@ impl<'a> Checker<'a> {
             no_move: false,
             created_closures: Vec::new(),
             expanding_consts: Vec::new(),
+            expanding_assoc_consts: Vec::new(),
             const_locals: Vec::new(),
             preset: Vec::new(),
             unsafe_depth: 0,
@@ -5979,14 +5983,14 @@ impl<'a> Checker<'a> {
         written: &str,
         span: Span,
     ) -> Option<u64> {
-        let candidates: Vec<(Option<DefId>, busty_resolve::ConstVal)> = match trait_def {
+        let candidates: Vec<(Option<DefId>, Ty, ModuleId, busty_resolve::ConstInit)> = match trait_def {
             Some(trait_def) => self.res.const_in_trait(base, trait_def, name),
             None => self.res.const_candidates(base, name),
         }
         .into_iter()
-        .map(|constant| (constant.trait_def, constant.value))
+        .map(|constant| (constant.trait_def, constant.ty, constant.module, constant.init.clone()))
         .collect();
-        let mut owners: Vec<Option<DefId>> = candidates.iter().map(|(owner, _)| *owner).collect();
+        let mut owners: Vec<Option<DefId>> = candidates.iter().map(|(owner, _, _, _)| *owner).collect();
         owners.sort_unstable();
         owners.dedup();
         if candidates.len() > 1 && owners.len() > 1 {
@@ -6005,7 +6009,7 @@ impl<'a> Checker<'a> {
             );
             return None;
         }
-        let Some((_, value)) = candidates.first().copied() else {
+        let Some((_, const_ty, module, init)) = candidates.first().cloned() else {
             self.diags.error(
                 Code::NO_METHOD,
                 span,
@@ -6016,13 +6020,26 @@ impl<'a> Checker<'a> {
             );
             return None;
         };
+        // A length is asked for before anything is built, so an initialiser that did
+        // not fold is folded here rather than inlined: a length that is not known at
+        // compile time has no array to check.
+        let value = match init {
+            busty_resolve::ConstInit::Scalar(value) => Some(value),
+            busty_resolve::ConstInit::Inlined(expr) => {
+                match busty_resolve::const_scalar_value(self.store, self.res, module, &expr) {
+                    busty_resolve::ScalarFold::Int(value) => Some(busty_resolve::ConstVal::Int(value)),
+                    busty_resolve::ScalarFold::Bool(value) => Some(busty_resolve::ConstVal::Bool(value)),
+                    busty_resolve::ScalarFold::Waiting | busty_resolve::ScalarFold::Refused(_) => None,
+                }
+            }
+        };
         match value {
-            busty_resolve::ConstVal::Int(value) if value >= 0 => Some(value as u64),
-            busty_resolve::ConstVal::Int(_) => {
+            Some(busty_resolve::ConstVal::Int(value)) if value >= 0 => Some(value as u64),
+            Some(busty_resolve::ConstVal::Int(_)) => {
                 self.diags.error(Code::LITERAL_OUT_OF_RANGE, span, format!("a negative length (`{written}`)"));
                 None
             }
-            busty_resolve::ConstVal::Bool(_) => {
+            Some(busty_resolve::ConstVal::Bool(_)) => {
                 self.diags.error(
                     Code::TYPE_MISMATCH,
                     span,
@@ -6030,11 +6047,21 @@ impl<'a> Checker<'a> {
                 );
                 None
             }
-            busty_resolve::ConstVal::Float(_) => {
+            Some(busty_resolve::ConstVal::Float(_)) => {
                 self.diags.error(
                     Code::TYPE_MISMATCH,
                     span,
                     format!("mismatched types: a length is a `usize`, and `{written}` is a float"),
+                );
+                None
+            }
+            // An initialiser that is not a number at all: a variant, a struct, a
+            // tuple. Its declared type is what the error names.
+            None => {
+                self.diags.error(
+                    Code::TYPE_MISMATCH,
+                    span,
+                    format!("mismatched types: a length is a `usize`, and `{written}` is `{}`", self.shown(const_ty)),
                 );
                 None
             }
@@ -6071,14 +6098,14 @@ impl<'a> Checker<'a> {
         written: &str,
         span: Span,
     ) -> Result<Option<TExpr>, ()> {
-        let candidates: Vec<(Option<DefId>, Ty, busty_resolve::ConstVal)> = match trait_def {
+        let candidates: Vec<(Option<DefId>, Ty, ModuleId, busty_resolve::ConstInit)> = match trait_def {
             Some(trait_def) => self.res.const_in_trait(base, trait_def, name),
             None => self.res.const_candidates(base, name),
         }
         .into_iter()
-        .map(|constant| (constant.trait_def, constant.ty, constant.value))
+        .map(|constant| (constant.trait_def, constant.ty, constant.module, constant.init.clone()))
         .collect();
-        let mut owners: Vec<Option<DefId>> = candidates.iter().map(|(owner, _, _)| *owner).collect();
+        let mut owners: Vec<Option<DefId>> = candidates.iter().map(|(owner, _, _, _)| *owner).collect();
         owners.sort_unstable();
         owners.dedup();
         if candidates.len() > 1 && owners.len() > 1 {
@@ -6099,13 +6126,56 @@ impl<'a> Checker<'a> {
             );
             return Err(());
         }
-        let Some((_, ty, value)) = candidates.first().copied() else {
+        let Some((_, ty, module, init)) = candidates.first().cloned() else {
             return Ok(None);
         };
-        let kind = match value {
-            busty_resolve::ConstVal::Int(value) => TExprKind::Int(value),
-            busty_resolve::ConstVal::Float(value) => TExprKind::Float(value),
-            busty_resolve::ConstVal::Bool(value) => TExprKind::Bool(value),
+        let kind = match init {
+            busty_resolve::ConstInit::Scalar(value) => match value {
+                busty_resolve::ConstVal::Int(value) => TExprKind::Int(value),
+                busty_resolve::ConstVal::Float(value) => TExprKind::Float(value),
+                busty_resolve::ConstVal::Bool(value) => TExprKind::Bool(value),
+            },
+            // An aggregate has nothing to fold, so it is built here, in the module
+            // and under the `Self` its impl was written with: that is what makes
+            // `Op::Caret` or `Req { comparators: Vec::new() }` a value at the read.
+            busty_resolve::ConstInit::Inlined(expr) => {
+                let key = (base, trait_def, name.to_owned());
+                if self.expanding_assoc_consts.iter().any(|seen| *seen == key) {
+                    self.diags.error(
+                        Code::UNSUPPORTED,
+                        span,
+                        format!("a constant whose value depends on itself (`{written}`)"),
+                    );
+                    return Err(());
+                }
+                self.expanding_assoc_consts.push(key);
+                let outer_module = std::mem::replace(&mut self.module, module);
+                let outer_self = self.self_ty.replace(base);
+                let outer_const = std::mem::replace(&mut self.in_const, true);
+                let checked = self.check_expr(&expr, Some(ty));
+                self.in_const = outer_const;
+                self.self_ty = outer_self;
+                self.module = outer_module;
+                self.expanding_assoc_consts.pop();
+                let checked = checked?;
+                // A constant is a value, not a body: rustc's E0015 refuses an
+                // initialiser that runs code, and this build names what it runs
+                // rather than calling it at every read.
+                if let Some(what) = not_constant(&checked) {
+                    self.diags.error(
+                        Code::UNSUPPORTED,
+                        span,
+                        format!("constant expression required: `{written}` is initialised with {what}"),
+                    );
+                    return Err(());
+                }
+                // Built inline at the read, which is a copy of the constant's value:
+                // two reads are two values, so a write to one is not seen by the
+                // other. A constant's `let` cannot be hoisted here — the body's
+                // presets are written before its code is checked — and building the
+                // value at the read is the same value rustc's copy is.
+                checked.kind
+            }
         };
         Ok(Some(TExpr { ty, span, kind }))
     }
@@ -8962,6 +9032,7 @@ impl<'a> Checker<'a> {
             no_move: false,
             created_closures: Vec::new(),
             expanding_consts: Vec::new(),
+            expanding_assoc_consts: Vec::new(),
             const_locals: Vec::new(),
             preset: Vec::new(),
             const_cycle: false,
@@ -14735,9 +14806,11 @@ fn not_constant(expr: &TExpr) -> Option<&'static str> {
         TExprKind::MethodCall { .. } => Some("a method call"),
         TExprKind::Fmt { .. } => Some("a format call"),
         TExprKind::Closure { .. } => Some("a closure"),
-        TExprKind::VecNew { .. } | TExprKind::VecPush { .. } | TExprKind::Capacity(_) | TExprKind::VecPop(_) => {
-            Some("a `Vec`")
-        }
+        // `Vec::new()` allocates nothing, so a constant that makes one carries no
+        // bytes to promote and building it where it is read is the same value rustc
+        // builds at the constant. Every other `Vec` shape grows or reads a buffer.
+        TExprKind::VecNew { .. } => None,
+        TExprKind::VecPush { .. } | TExprKind::Capacity(_) | TExprKind::VecPop(_) => Some("a `Vec`"),
         _ => Some("an expression that is not a constant"),
     }
 }

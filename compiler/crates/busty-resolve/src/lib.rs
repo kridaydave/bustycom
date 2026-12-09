@@ -407,6 +407,20 @@ pub struct ValueItem {
     pub span: Span,
 }
 
+/// An associated constant's initialiser: the value when it folds to a scalar, and
+/// the source expression when it does not.
+///
+/// A constant is a value, not a body, so the scalar case folds here and is read as
+/// that value everywhere. An aggregate — `const DEFAULT: Op = Op::Caret`, a struct
+/// literal, a tuple, an array, a string — carries no compile-time arithmetic to do:
+/// what it needs is the checker, to build the value where it is read, exactly as a
+/// module-level constant's initialiser is inlined there.
+#[derive(Clone, Debug)]
+pub enum ConstInit {
+    Scalar(ConstVal),
+    Inlined(busty_syntax::ExprTree),
+}
+
 /// One associated constant: `const K: i64 = 5;`.
 #[derive(Clone, Debug)]
 pub struct ConstDef {
@@ -415,7 +429,10 @@ pub struct ConstDef {
     pub impl_params: Vec<GenericParam>,
     pub trait_def: Option<DefId>,
     pub ty: Ty,
-    pub value: ConstVal,
+    pub init: ConstInit,
+    /// The module the initialiser was written in: an inlined one is resolved and
+    /// checked there, because its paths are that module's.
+    pub module: ModuleId,
     pub span: Span,
 }
 
@@ -6286,7 +6303,24 @@ fn array_len(
         return None;
     }
     let constant = candidates[0];
-    match constant.value {
+    let value = match &constant.init {
+        ConstInit::Scalar(value) => *value,
+        // An aggregate has nothing to fold, and a length is a number known before
+        // anything is built: a constant of another type is rustc's mismatch here.
+        ConstInit::Inlined(_) => {
+            diags.error(
+                Code::TYPE_MISMATCH,
+                span,
+                format!(
+                    "mismatched types: an array length is a `usize`, and `{}::{name}` is `{}`",
+                    res.ty_name(self_ty),
+                    res.ty_name(constant.ty)
+                ),
+            );
+            return None;
+        }
+    };
+    match value {
         // A length is a `usize`; a constant of another type is rustc's mismatch.
         ConstVal::Int(value) if value >= 0 => Some(value as u64),
         ConstVal::Int(_) => {
@@ -6298,7 +6332,7 @@ fn array_len(
             None
         }
         ConstVal::Bool(_) | ConstVal::Float(_) => {
-            let found = match constant.value {
+            let found = match value {
                 ConstVal::Bool(_) => "bool",
                 _ => "a float",
             };
@@ -8765,54 +8799,59 @@ fn register_const(
         }
     }
     let mut looked_up = Vec::new();
-    let value = const_value(module, store, res, constant, self_ty, &mut looked_up);
-    let Some(value) = value else {
-        refusal(
-            diags,
-            constant.span,
-            &format!("a constant whose value is not a literal expression this build evaluates (`{}`)", constant.name),
-        );
-        return;
+    let folded = const_value(module, store, res, constant, self_ty, &mut looked_up);
+    let init = match folded {
+        Some(value) => {
+            // The initialiser's value has to be one its declared type holds: a `bool`
+            // folded into a `usize` constant is rustc's E0308, and every read of it — a
+            // length, an arithmetic operand — would otherwise be checked against the
+            // wrong type.
+            let fits = match (&value, ty) {
+                (ConstVal::Int(_), Ty::Int(_)) => true,
+                (ConstVal::Float(_), Ty::Float(_)) => true,
+                (ConstVal::Bool(_), Ty::Bool) => true,
+                _ => false,
+            };
+            if !fits {
+                let found = match value {
+                    ConstVal::Int(_) => "an integer",
+                    ConstVal::Float(_) => "a float",
+                    ConstVal::Bool(_) => "`bool`",
+                };
+                diags.error(
+                    Code::TYPE_MISMATCH,
+                    constant.span,
+                    format!("mismatched types: expected `{}`, found {found}", res.ty_name(ty)),
+                );
+                return;
+            }
+            ConstInit::Scalar(value)
+        }
+        // Not arithmetic, so there is nothing to fold: an aggregate value is built
+        // where it is read, and the checker decides there whether the initialiser is
+        // a constant expression or code that runs.
+        None => match constant.value.clone() {
+            Some(value) => ConstInit::Inlined(value),
+            None => return,
+        },
     };
-    // The initialiser's value has to be one its declared type holds: a `bool`
-    // folded into a `usize` constant is rustc's E0308, and every read of it — a
-    // length, an arithmetic operand — would otherwise be checked against the
-    // wrong type.
-    let fits = match (&value, ty) {
-        (ConstVal::Int(_), Ty::Int(_)) => true,
-        (ConstVal::Float(_), Ty::Float(_)) => true,
-        (ConstVal::Bool(_), Ty::Bool) => true,
-        _ => false,
-    };
-    if !fits {
-        let found = match value {
-            ConstVal::Int(_) => "an integer",
-            ConstVal::Float(_) => "a float",
-            ConstVal::Bool(_) => "`bool`",
-        };
-        diags.error(
-            Code::TYPE_MISMATCH,
-            constant.span,
-            format!("mismatched types: expected `{}`, found {found}", res.ty_name(ty)),
-        );
-        return;
-    }
     res.consts.push(ConstDef {
         name: constant.name.clone(),
         self_ty,
         impl_params: params.to_vec(),
         trait_def,
         ty,
-        value,
+        init,
+        module,
         span: constant.span,
     });
 }
 
 /// Fold a constant's initialiser: literals, unary negation, integer and float
 /// arithmetic and comparison, `&&`/`||`, and a path to another constant of this
-/// type (`Self::K`) or of a named type (`Point::K`). Anything else is `None`,
-/// which registration turns into a refusal by name — a constant this build cannot
-/// fold is never a guess.
+/// type (`Self::K`) or of a named type (`Point::K`). Anything else is `None`, and
+/// registration keeps the initialiser for the checker to inline where the constant
+/// is read rather than guessing a value here.
 fn const_value(
     module: ModuleId,
     store: &Store,
@@ -8921,7 +8960,11 @@ fn const_expr(
             if seen.iter().any(|(seen_ty, seen_name)| *seen_ty == constant.self_ty && seen_name == &constant.name) {
                 return None;
             }
-            Some(constant.value)
+            match &constant.init {
+                ConstInit::Scalar(value) => Some(*value),
+                // An aggregate constant has no scalar for this one to fold into.
+                ConstInit::Inlined(_) => None,
+            }
         }
         // `<u64 as Integer>::MAX_STR_LEN`: the trait names the constant, so the
         // path reads it even where two traits declare one of that name.
@@ -8932,7 +8975,11 @@ fn const_expr(
             if seen.iter().any(|(seen_ty, seen_name)| *seen_ty == constant.self_ty && seen_name == &constant.name) {
                 return None;
             }
-            Some(constant.value)
+            match &constant.init {
+                ConstInit::Scalar(value) => Some(*value),
+                // An aggregate constant has no scalar for this one to fold into.
+                ConstInit::Inlined(_) => None,
+            }
         }
         _ => None,
     }
