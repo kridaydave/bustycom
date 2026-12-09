@@ -2289,7 +2289,10 @@ impl LlvmBackend {
                                 | Intrinsic::CommandStderr
                                 | Intrinsic::CommandStatus
                                 | Intrinsic::CommandEnvRemove
-                                | Intrinsic::ProcessExit),
+                                | Intrinsic::ProcessExit
+                                | Intrinsic::RawAlloc
+                                | Intrinsic::RawDealloc
+                                | Intrinsic::RawAllocError),
                             ) => {
                                 os::emit(item, *intrinsic, args, *dest, dest_ty, &mut temps, &mut ir)?;
                             }

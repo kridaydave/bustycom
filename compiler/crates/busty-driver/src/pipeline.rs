@@ -205,6 +205,32 @@ pub mod core {
             fn fmt(&self, f: &mut Formatter) -> Result;
         }
 
+        /// `core::fmt::Alignment`: where a padded value sits in its field.
+        ///
+        /// Three unit variants, in rustc's order (`Left`, `Right`, `Center`), so a
+        /// `match` over one is a `match` over an ordinary enum. The real enum is
+        /// `#[non_exhaustive]`; nothing compiled here can see that marker, and the
+        /// corpus writes the `_` arm rustc requires from outside the crate.
+        pub enum Alignment {
+            Left,
+            Right,
+            Center,
+        }
+
+        /// `core::fmt::Write`: the sink a `Display` impl writes through.
+        ///
+        /// rustc's trait also has a provided `write_fmt`; this build's `write!`
+        /// lowers straight to `Formatter`'s own leaves rather than through this
+        /// trait, so only the two required methods are declared here. A crate that
+        /// implements `Write` for its own type gets method dispatch on that type;
+        /// `write!(my_writer, …)` is still the `&mut Formatter` form the macro
+        /// checks, and `compiler/corpus/README.md` names that divergence.
+        pub trait Write {
+            fn write_str(&mut self, s: &str) -> Result;
+
+            fn write_char(&mut self, c: char) -> Result;
+        }
+
         impl Formatter {
             pub fn open(kind: i64) -> Formatter {
                 loop {}
@@ -233,8 +259,317 @@ pub mod core {
             pub fn take(&mut self) -> String {
                 loop {}
             }
+
+            /// The minimum field width the format string asked for. Every format
+            /// spec this build's `write!`/`format!` accepts is bare, so no sink
+            /// carries one: `None` is what rustc answers for the same program.
+            pub fn width(&self) -> Option<usize> {
+                None
+            }
+
+            /// The alignment a width would use, or `None` when none was written.
+            pub fn align(&self) -> Option<Alignment> {
+                None
+            }
+
+            /// The fill character a width would pad with: rustc's default is a
+            /// space.
+            pub fn fill(&self) -> char {
+                ' '
+            }
+
+            /// Append one Unicode scalar, encoded as UTF-8.
+            pub fn write_char(&mut self, c: char) -> Result {
+                let mut code: u32 = c as u32;
+                let mut buf: [u8; 4] = [0; 4];
+                let mut len: usize = 1;
+                if code < 128 {
+                    buf[0] = code as u8;
+                } else if code < 2048 {
+                    buf[0] = (192 | (code >> 6)) as u8;
+                    buf[1] = (128 | (code & 63)) as u8;
+                    len = 2;
+                } else if code < 65536 {
+                    buf[0] = (224 | (code >> 12)) as u8;
+                    buf[1] = (128 | ((code >> 6) & 63)) as u8;
+                    buf[2] = (128 | (code & 63)) as u8;
+                    len = 3;
+                } else {
+                    buf[0] = (240 | (code >> 18)) as u8;
+                    buf[1] = (128 | ((code >> 12) & 63)) as u8;
+                    buf[2] = (128 | ((code >> 6) & 63)) as u8;
+                    buf[3] = (128 | (code & 63)) as u8;
+                    len = 4;
+                }
+                self.append(&buf[0..len]);
+                Result::Ok(())
+            }
         }
     }
+
+    /// `core::str`: the from-string trait every parser implements.
+    ///
+    /// rustc's `FromStr` names its error as an associated type (`type Err`), and so
+    /// does this one: the integer and `String` impls bind it to the nominal
+    /// `ParseError` below. A parser in a crate answers it with its own error type,
+    /// which is how `semver`'s `Version` implements it.
+    pub mod str {
+        pub struct ParseError {
+            pub code: i64,
+        }
+
+        pub trait FromStr {
+            type Err;
+            fn from_str(s: &str) -> Result<Self, Self::Err>;
+        }
+
+        impl FromStr for String {
+            type Err = ParseError;
+            fn from_str(s: &str) -> Result<String, ParseError> {
+                Result::Ok(String::from(s))
+            }
+        }
+
+        impl FromStr for u8 {
+            type Err = ParseError;
+            fn from_str(s: &str) -> Result<u8, ParseError> {
+                let parsed: Result<u8, crate::std::str::ParseIntError> = s.parse();
+                match parsed {
+                    Result::Ok(value) => Result::Ok(value),
+                    Result::Err(_) => Result::Err(ParseError { code: 1 }),
+                }
+            }
+        }
+
+        impl FromStr for u16 {
+            type Err = ParseError;
+            fn from_str(s: &str) -> Result<u16, ParseError> {
+                let parsed: Result<u16, crate::std::str::ParseIntError> = s.parse();
+                match parsed {
+                    Result::Ok(value) => Result::Ok(value),
+                    Result::Err(_) => Result::Err(ParseError { code: 1 }),
+                }
+            }
+        }
+
+        impl FromStr for u32 {
+            type Err = ParseError;
+            fn from_str(s: &str) -> Result<u32, ParseError> {
+                let parsed: Result<u32, crate::std::str::ParseIntError> = s.parse();
+                match parsed {
+                    Result::Ok(value) => Result::Ok(value),
+                    Result::Err(_) => Result::Err(ParseError { code: 1 }),
+                }
+            }
+        }
+
+        impl FromStr for u64 {
+            type Err = ParseError;
+            fn from_str(s: &str) -> Result<u64, ParseError> {
+                let parsed: Result<u64, crate::std::str::ParseIntError> = s.parse();
+                match parsed {
+                    Result::Ok(value) => Result::Ok(value),
+                    Result::Err(_) => Result::Err(ParseError { code: 1 }),
+                }
+            }
+        }
+
+        impl FromStr for usize {
+            type Err = ParseError;
+            fn from_str(s: &str) -> Result<usize, ParseError> {
+                let parsed: Result<usize, crate::std::str::ParseIntError> = s.parse();
+                match parsed {
+                    Result::Ok(value) => Result::Ok(value),
+                    Result::Err(_) => Result::Err(ParseError { code: 1 }),
+                }
+            }
+        }
+
+        impl FromStr for i8 {
+            type Err = ParseError;
+            fn from_str(s: &str) -> Result<i8, ParseError> {
+                let parsed: Result<i8, crate::std::str::ParseIntError> = s.parse();
+                match parsed {
+                    Result::Ok(value) => Result::Ok(value),
+                    Result::Err(_) => Result::Err(ParseError { code: 1 }),
+                }
+            }
+        }
+
+        impl FromStr for i16 {
+            type Err = ParseError;
+            fn from_str(s: &str) -> Result<i16, ParseError> {
+                let parsed: Result<i16, crate::std::str::ParseIntError> = s.parse();
+                match parsed {
+                    Result::Ok(value) => Result::Ok(value),
+                    Result::Err(_) => Result::Err(ParseError { code: 1 }),
+                }
+            }
+        }
+
+        impl FromStr for i32 {
+            type Err = ParseError;
+            fn from_str(s: &str) -> Result<i32, ParseError> {
+                let parsed: Result<i32, crate::std::str::ParseIntError> = s.parse();
+                match parsed {
+                    Result::Ok(value) => Result::Ok(value),
+                    Result::Err(_) => Result::Err(ParseError { code: 1 }),
+                }
+            }
+        }
+
+        impl FromStr for i64 {
+            type Err = ParseError;
+            fn from_str(s: &str) -> Result<i64, ParseError> {
+                let parsed: Result<i64, crate::std::str::ParseIntError> = s.parse();
+                match parsed {
+                    Result::Ok(value) => Result::Ok(value),
+                    Result::Err(_) => Result::Err(ParseError { code: 1 }),
+                }
+            }
+        }
+
+        impl FromStr for isize {
+            type Err = ParseError;
+            fn from_str(s: &str) -> Result<isize, ParseError> {
+                let parsed: Result<isize, crate::std::str::ParseIntError> = s.parse();
+                match parsed {
+                    Result::Ok(value) => Result::Ok(value),
+                    Result::Err(_) => Result::Err(ParseError { code: 1 }),
+                }
+            }
+        }
+    }
+
+    /// `core::num`: the non-zero integer wrappers and `Wrapping`.
+    ///
+    /// `NonZeroU64` and `NonZeroUsize` are plain structs over their integer: a
+    /// build of them is an ordinary value with a field, `get` reads it back, and
+    /// `new` answers `None` for zero. rustc's versions carry a niche optimisation
+    /// this build's layouts do not; `compiler/corpus/README.md` names that.
+    pub mod num {
+        pub struct Wrapping<T> {
+            pub value: T,
+        }
+
+        #[derive(Copy, Clone)]
+        pub struct NonZeroU64 {
+            value: u64,
+        }
+
+        impl NonZeroU64 {
+            /// The value is promised non-zero by the caller; there is no check in
+            /// rustc's version either.
+            pub fn new_unchecked(value: u64) -> NonZeroU64 {
+                NonZeroU64 { value }
+            }
+
+            pub fn new(value: u64) -> Option<NonZeroU64> {
+                if value == 0 {
+                    None
+                } else {
+                    Some(NonZeroU64 { value })
+                }
+            }
+
+            pub fn get(&self) -> u64 {
+                self.value
+            }
+
+            pub fn leading_zeros(&self) -> u32 {
+                self.value.leading_zeros()
+            }
+
+            pub fn trailing_zeros(&self) -> u32 {
+                self.value.trailing_zeros()
+            }
+        }
+
+        #[derive(Copy, Clone)]
+        pub struct NonZeroUsize {
+            value: usize,
+        }
+
+        impl NonZeroUsize {
+            pub fn new_unchecked(value: usize) -> NonZeroUsize {
+                NonZeroUsize { value }
+            }
+
+            pub fn new(value: usize) -> Option<NonZeroUsize> {
+                if value == 0 {
+                    None
+                } else {
+                    Some(NonZeroUsize { value })
+                }
+            }
+
+            pub fn get(&self) -> usize {
+                self.value
+            }
+
+            pub fn leading_zeros(&self) -> u32 {
+                self.value.leading_zeros()
+            }
+
+            pub fn trailing_zeros(&self) -> u32 {
+                self.value.trailing_zeros()
+            }
+        }
+    }
+
+    /// `core::ptr`: the non-null pointer wrapper.
+    ///
+    /// A `NonNull<T>` is one address, which this build stores as `*mut u8` and
+    /// instantiates by any type: the pointer's pointee type is not carried, so
+    /// `NonNull<u8>` and `NonNull<u64>` are the same eight bytes. `new_unchecked`
+    /// takes the `*mut u8` a cast produced, `new` answers `None` for a null address,
+    /// and `as_ptr`/`as_mut_ptr` hand the address back. `ptr::read`, `ptr::write`
+    /// and the rest of the module's functions are not declared: a raw pointer to a
+    /// type parameter is a shape this build does not lay out.
+    pub mod ptr {
+        pub struct NonNull<T> {
+            pointer: *mut u8,
+        }
+
+        // Copy and Clone by hand rather than by derive: the derive adds `T: Copy`
+        // to the impl, and the pointer is the only field — a `NonNull<NotCopy>` is
+        // still two words that copy.
+        impl<T> Copy for NonNull<T> {}
+
+        impl<T> Clone for NonNull<T> {
+            fn clone(&self) -> NonNull<T> {
+                NonNull { pointer: self.pointer }
+            }
+        }
+
+        impl<T> NonNull<T> {
+            pub fn new_unchecked(pointer: *mut u8) -> NonNull<T> {
+                NonNull { pointer }
+            }
+
+            pub fn new(pointer: *mut u8) -> Option<NonNull<T>> {
+                if pointer as usize == 0 {
+                    None
+                } else {
+                    Some(NonNull { pointer })
+                }
+            }
+
+            pub fn as_ptr(&self) -> *mut u8 {
+                self.pointer
+            }
+
+            pub fn as_mut_ptr(&mut self) -> *mut u8 {
+                self.pointer
+            }
+        }
+    }
+
+    /// `core::usize` and `core::isize`: the modules rustc re-exports the
+    /// primitives' constants under, so `use core::usize;` names one.
+    pub mod usize {}
+
+    pub mod isize {}
 
     // `core::cmp::Ordering`: the three answers a derived `Ord` gives. It is a
     // nominal enum of its own — `Less`, `Equal`, `Greater`, in the order rustc
@@ -308,6 +643,82 @@ pub mod core {
     pub mod error {
         pub trait Error: Debug + Display {
             fn description(&self) -> &str;
+        }
+    }
+}
+
+/// The `alloc` crate's surface, bound by an `extern crate alloc;` in the crate
+/// being compiled. It is a module of the crate root with an internal name, and the
+/// `extern crate` item binds the name `alloc` to it, so a crate that never writes
+/// the item cannot reach it — rustc's rule for a sysroot crate that is not in the
+/// extern prelude.
+pub mod __busty_alloc_crate {
+    /// `alloc::vec`, `alloc::string` and `alloc::boxed`: the modules `Vec`,
+    /// `String` and `Box` are imported from. The three types are builtins of this
+    /// compiler rather than declarations here, so a `use` of one binds the name the
+    /// prelude already provides.
+    pub mod vec {}
+
+    pub mod string {}
+
+    pub mod boxed {}
+
+    /// `alloc::alloc`: the raw allocator a crate that manages its own bytes calls.
+    /// rustc's module also carries `Global`, `Layout`'s error type and more; what is
+    /// here is `Layout` and the three entry points a container's own representation
+    /// uses.
+    pub mod alloc {
+        /// A size and an alignment: the two words an allocation is requested with.
+        #[derive(Copy, Clone)]
+        pub struct Layout {
+            size: usize,
+            align: usize,
+        }
+
+        impl Layout {
+            /// The caller promises `align` is a power of two; rustc does not check it
+            /// here either.
+            pub fn from_size_align_unchecked(size: usize, align: usize) -> Layout {
+                Layout { size, align }
+            }
+
+            pub fn size(&self) -> usize {
+                self.size
+            }
+
+            pub fn align(&self) -> usize {
+                self.align
+            }
+        }
+
+        /// One allocation of `layout.size()` bytes. A null return means the
+        /// allocator refused; `handle_alloc_error` is what a caller does next.
+        pub fn alloc(layout: Layout) -> *mut u8 {
+            __busty_raw_alloc(layout.size())
+        }
+
+        /// Release a block `alloc` answered for the same layout.
+        pub fn dealloc(ptr: *mut u8, layout: Layout) {
+            __busty_raw_dealloc(ptr)
+        }
+
+        /// End the process because an allocation failed: rustc aborts; this ends
+        /// with the same status a panic leaves (101) and names nothing, which is
+        /// what its handler prints to stderr and no rig compares.
+        pub fn handle_alloc_error(layout: Layout) {
+            __busty_raw_alloc_error(layout.size())
+        }
+
+        fn __busty_raw_alloc(size: usize) -> *mut u8 {
+            loop {}
+        }
+
+        fn __busty_raw_dealloc(ptr: *mut u8) {
+            loop {}
+        }
+
+        fn __busty_raw_alloc_error(size: usize) {
+            loop {}
         }
     }
 }
@@ -961,7 +1372,14 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         match s.frontend.parse_file(prelude_file, CORE_PRELUDE, &mut s.diags) {
             Some(prelude) => {
                 s.core_file = Some(prelude_file);
-                parsed.items.extend(prelude.items)
+                // In front of the crate's own items, for the same reason the `std`
+                // prelude goes in front: a field may name a generic floor type
+                // (`NonNull<u8>` in a container's representation), and the field
+                // pass builds `NonNull`'s template before it reads the field that
+                // instantiates it.
+                let mut items = prelude.items;
+                items.append(&mut parsed.items);
+                parsed.items = items;
             }
             None => {
                 s.stamps.stamp(Phase::Parse, &s.store, &s.preludes());
@@ -2567,7 +2985,8 @@ fn refuse_item(item: &ItemTree) -> Option<(Span, String)> {
         | busty_syntax::ItemKind::MacroDef
         | busty_syntax::ItemKind::MacroCall
         | busty_syntax::ItemKind::Const
-        | busty_syntax::ItemKind::Static => return None,
+        | busty_syntax::ItemKind::Static
+        | busty_syntax::ItemKind::ExternCrate => return None,
         _ => {}
     }
     let what = item.kind.describe();
@@ -2737,7 +3156,7 @@ fn lower(s: &mut Session, items: &[ItemTree]) {
                 });
                 s.store.push_hir(HirNode { kind: hir_kind::OTHER_ITEM, span: item.span, def });
             }
-            ItemData::Use(_) | ItemData::Other | ItemData::Macro(_) => {
+            ItemData::Use(_) | ItemData::Other | ItemData::Macro(_) | ItemData::ExternCrate { .. } => {
                 let def = s.store.add_def(DefRow {
                     span_lo: item.span.lo,
                     file: item.span.file,
