@@ -61,6 +61,8 @@ fn run(source: &str, name: &str) -> (Option<i32>, String, String) {
 }
 
 const PROBE: &str = r#"
+use std::hash::{Hash, Hasher};
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Inner {
     digits: u64,
