@@ -1072,6 +1072,9 @@ pub enum ExprKind {
     /// formatter writes, and the one place a `str` meets source. A byte-string
     /// literal is still refused by name.
     Str(String),
+    /// A byte-string literal `b"…"`. Its type is `&[u8; N]`, exactly as rustc's:
+    /// the bytes are the array's, and the value is a reference to it.
+    ByteStr(Vec<u8>),
     /// `()`: the unit value. The same value an empty block evaluates to, written
     /// out so that `Ok(())` and a unit-typed argument are source this parser can
     /// read rather than a tuple it refuses.
@@ -3258,7 +3261,12 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             syn::Lit::Bool(value) => ExprKind::Bool(value.value),
             syn::Lit::Char(value) => ExprKind::Char(value.value() as u32),
             syn::Lit::Str(text) => ExprKind::Str(text.value()),
-            syn::Lit::ByteStr(_) => ExprKind::Unsupported("a byte-string literal".to_owned()),
+            // `b"…"`: the bytes, as written. `A` and a `\`-continued line are
+            // already unescaped by the parser, and a raw `br#"…"#` arrives here too.
+            syn::Lit::ByteStr(text) => ExprKind::ByteStr(text.value()),
+            // `b'x'` is a `u8` the program wrote as a byte, so it is an integer
+            // literal of that suffix rather than a `char`.
+            syn::Lit::Byte(byte) => ExprKind::Int { value: byte.value() as i128, suffix: Some(IntTy::U8) },
             other => ExprKind::Unsupported(format!("the literal `{}`", other.to_token_stream())),
         },
         syn::Expr::Path(path) if path.qself.is_none() => {
@@ -4569,7 +4577,7 @@ impl BuiltinExpansion {
                     .map(|(name, expr, span)| (name.clone(), self.expr(expr, diags, failed, depth), *span))
                     .collect(),
             }),
-            ExprKind::Str(_) | ExprKind::Unit => keep(expr.kind.clone()),
+            ExprKind::Str(_) | ExprKind::ByteStr(_) | ExprKind::Unit => keep(expr.kind.clone()),
             ExprKind::Try(inner) => keep(ExprKind::Try(Box::new(self.expr(inner, diags, failed, depth)))),
             ExprKind::Ref { mutable, inner } => {
                 keep(ExprKind::Ref { mutable: *mutable, inner: Box::new(self.expr(inner, diags, failed, depth)) })
