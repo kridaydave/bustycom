@@ -594,27 +594,56 @@ pub mod core {
         pub trait Sync {}
     }
 
-    // `core::hash`: the sink a derived `Hash` mixes a value into. rustc's
-    // `Hasher` is a trait a program implements and its `hash` is generic over it;
-    // this build lowers no generic method parameter, so the sink is one concrete
-    // FNV-1a state and a derived `hash` names it. The promise the derive keeps —
-    // equal values hash equal, fields mixed in declaration order — is what this
-    // hasher computes.
+    // `core::hash`: the sink a `Hash` implementation mixes a value into, and the
+    // trait that mixes it. rustc's `Hasher` is a trait and `Hash::hash` is generic
+    // over it; both are declarations here, and one implementation of the sink is
+    // shipped, `Fnv`, which is 64-bit FNV-1a. rustc's `DefaultHasher` is SipHash-1-3
+    // with a seed it randomises per process, so no program can name a hash value in
+    // either compiler and the corpus compares the shape instead.
+    //
+    // Every method is required rather than defaulted: this build refuses a trait
+    // method with a body, so a crate implementing `Hasher` writes each of them.
     pub mod hash {
-        pub struct Hasher {
+        pub trait Hasher {
+            fn write(&mut self, bytes: &[u8]);
+            fn write_u8(&mut self, value: u8);
+            fn write_u16(&mut self, value: u16);
+            fn write_u32(&mut self, value: u32);
+            fn write_u64(&mut self, value: u64);
+            fn write_usize(&mut self, value: usize);
+            fn write_i8(&mut self, value: i8);
+            fn write_i16(&mut self, value: i16);
+            fn write_i32(&mut self, value: i32);
+            fn write_i64(&mut self, value: i64);
+            fn write_isize(&mut self, value: isize);
+            fn write_bool(&mut self, value: bool);
+            fn write_str(&mut self, text: &str);
+            fn finish(&self) -> u64;
+        }
+
+        pub struct Fnv {
             state: u64,
         }
 
-        impl Hasher {
-            pub fn new() -> Hasher {
-                Hasher { state: 14695981039346656037 }
+        impl Fnv {
+            pub fn new() -> Fnv {
+                Fnv { state: 14695981039346656037 }
+            }
+        }
+
+        impl Hasher for Fnv {
+            fn write(&mut self, bytes: &[u8]) {
+                let mut i: usize = 0;
+                while i < bytes.len() {
+                    self.state = (self.state ^ (bytes[i] as u64)).wrapping_mul(1099511628211);
+                    i = i + 1;
+                }
             }
 
-            pub fn finish(&self) -> u64 {
-                self.state
-            }
-
-            pub fn write_u64(&mut self, value: u64) {
+            /// Eight little-endian bytes of the value, one at a time: the width is
+            /// rustc's for `write_u64`, and the narrower writers spill through this
+            /// one so an `u8` and its `u64` spelling mix the same bytes.
+            fn write_u64(&mut self, value: u64) {
                 let mut i: u64 = 0;
                 while i < 8 {
                     let byte = (value >> (i * 8)) & 255;
@@ -623,7 +652,43 @@ pub mod core {
                 }
             }
 
-            pub fn write_bool(&mut self, value: bool) {
+            fn write_u8(&mut self, value: u8) {
+                self.write_u64(value as u64);
+            }
+
+            fn write_u16(&mut self, value: u16) {
+                self.write_u64(value as u64);
+            }
+
+            fn write_u32(&mut self, value: u32) {
+                self.write_u64(value as u64);
+            }
+
+            fn write_usize(&mut self, value: usize) {
+                self.write_u64(value as u64);
+            }
+
+            fn write_i8(&mut self, value: i8) {
+                self.write_u64(value as u64);
+            }
+
+            fn write_i16(&mut self, value: i16) {
+                self.write_u64(value as u64);
+            }
+
+            fn write_i32(&mut self, value: i32) {
+                self.write_u64(value as u64);
+            }
+
+            fn write_i64(&mut self, value: i64) {
+                self.write_u64(value as u64);
+            }
+
+            fn write_isize(&mut self, value: isize) {
+                self.write_u64(value as u64);
+            }
+
+            fn write_bool(&mut self, value: bool) {
                 if value {
                     self.write_u64(1);
                 } else {
@@ -631,7 +696,7 @@ pub mod core {
                 }
             }
 
-            pub fn write_str(&mut self, text: &str) {
+            fn write_str(&mut self, text: &str) {
                 let mut count: u64 = 0;
                 for byte in text.bytes() {
                     self.state = (self.state ^ (byte as u64)).wrapping_mul(1099511628211);
@@ -639,10 +704,14 @@ pub mod core {
                 }
                 self.state = (self.state ^ count).wrapping_mul(1099511628211);
             }
+
+            fn finish(&self) -> u64 {
+                self.state
+            }
         }
 
         pub trait Hash {
-            fn hash(&self, state: &mut Hasher);
+            fn hash<H: Hasher>(&self, state: &mut H);
         }
     }
 
