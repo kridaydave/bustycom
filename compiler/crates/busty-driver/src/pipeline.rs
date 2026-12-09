@@ -1346,6 +1346,28 @@ pub struct LoweredBody {
     pub params: Vec<ParamName>,
 }
 
+impl LoweredBody {
+    /// What this body holds, as capacity bytes — a **lower bound**, and labelled
+    /// as one.
+    ///
+    /// A `StmtTree` carries its expression inline, so the statement vector's
+    /// capacity counts every statement row the crate retains from lowering until
+    /// the item pass takes the body. What this does not follow is a `Vec` or a
+    /// `Box` nested *inside* an expression (a call's arguments, a block's
+    /// statements), so the real figure is at or above this one and the row says
+    /// which it is.
+    pub fn resident_bytes(&self) -> u64 {
+        busty_span::vec_capacity_bytes(&self.ast.stmts)
+            + self
+                .ast
+                .tail
+                .as_ref()
+                .map(|tail| std::mem::size_of_val(&**tail) as u64)
+                .unwrap_or(0)
+            + busty_span::vec_capacity_bytes(&self.params)
+    }
+}
+
 impl Session {
     /// The synthesised sources this crate carries, beside its own: the `core`
     /// floor and the std prelude. Their rows are the compiler's, not the program's.
@@ -1413,7 +1435,24 @@ impl Session {
             ("store", self.store.resident_bytes()),
             ("sources", self.sources.resident_bytes()),
             ("diags", self.diags.resident_bytes()),
+            // The lowered bodies are not in the store: they are one tree per body,
+            // held from lowering until the item pass takes the body and drops it.
+            // A statement is a row in here long before it is a MIR instruction, and
+            // no store arena counts it.
+            ("bodies", self.bodies_bytes()),
         ]
+    }
+
+    /// Every lowered body this run still holds, plus the vector that holds them.
+    /// A lower bound on the tree's weight: see [`LoweredBody::resident_bytes`].
+    fn bodies_bytes(&self) -> u64 {
+        busty_span::vec_capacity_bytes(&self.bodies)
+            + self
+                .bodies
+                .iter()
+                .flatten()
+                .map(LoweredBody::resident_bytes)
+                .sum::<u64>()
     }
 
     /// A span as a file name and a 1-based line and column pair.

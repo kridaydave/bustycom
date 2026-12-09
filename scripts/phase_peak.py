@@ -82,7 +82,7 @@ def measure(entry, boundary, bustc, out_dir, timeout):
     arenas = {}
     for line in (rec.get("stdout_head") or "").splitlines():
         parts = line.split()
-        if len(parts) == 2 and parts[0] in ("store", "sources", "diags") and parts[1].isdigit():
+        if len(parts) == 2 and parts[0] in ("store", "sources", "diags", "bodies") and parts[1].isdigit():
             arenas[parts[0]] = int(parts[1])
     try:
         with open(env["BUSTY_PHASE_STAMPS"]) as f:
@@ -130,8 +130,8 @@ def render(payload):
                  "number. kB are capacity bytes, MB are process peaks.")
     for shape in payload.get("shapes") or []:
         lines += ["", "**%s** — %s" % (shape["shape"], shape["description"]), "",
-                  "| boundary | reached | peak | store | sources | diags | arenas of peak |",
-                  "|---|---|---:|---:|---:|---:|---:|"]
+                  "| boundary | reached | peak | store | sources | diags | bodies (lower bound) | observed of peak |",
+                  "|---|---|---:|---:|---:|---:|---:|---:|"]
         for row in shape["rows"]:
             arenas = row.get("arenas_bytes") or {}
             lines.append("| %s | %s | %s | %s | %s | %s | %s |"
@@ -140,6 +140,7 @@ def render(payload):
                             "-" if "store" not in arenas else "%.1f kB" % (arenas["store"] / 1000.0),
                             "-" if "sources" not in arenas else "%.1f kB" % (arenas["sources"] / 1000.0),
                             "-" if "diags" not in arenas else "%.1f kB" % (arenas["diags"] / 1000.0),
+                            "-" if "bodies" not in arenas else "%.1f MB" % (arenas["bodies"] / 1e6),
                             "-" if not row.get("arenas_share_of_peak")
                             else "%.0f%%" % (100.0 * row["arenas_share_of_peak"])))
         for step in shape.get("steps") or []:
@@ -163,11 +164,11 @@ def _text(payload):
     for shape in payload.get("shapes") or []:
         for row in shape["rows"]:
             arenas = row.get("arenas_bytes") or {}
-            out.append("%-15s %-10s reached=%-5s peak %8s MB  store %8s kB  sources %8s kB"
+            out.append("%-15s %-10s reached=%-5s peak %7s MB  store %7s kB  bodies %7s MB"
                        % (shape["shape"], row["boundary"], row["reached"],
                           "-" if not row.get("peak_mb") else "%.1f" % row["peak_mb"],
                           "-" if "store" not in arenas else "%.1f" % (arenas["store"] / 1000.0),
-                          "-" if "sources" not in arenas else "%.1f" % (arenas["sources"] / 1000.0)))
+                          "-" if "bodies" not in arenas else "%.2f" % (arenas["bodies"] / 1e6)))
         for step in shape.get("steps") or []:
             out.append("%-15s step %s→%s  store %+.1f kB  peak %s"
                        % (shape["shape"], step["from"], step["to"], step["store_bytes"] / 1000.0,
