@@ -5145,6 +5145,12 @@ fn expand_macro(
     // A wrong `false` silently compiles the other arm of the program, and the
     // result is a binary that differs from rustc's without any diagnostic saying
     // so; a refusal names the shape that is missing.
+    // `stringify!(tokens)` is the tokens as one string literal, written the way
+    // `token_stream::to_string()` spaces them — rustc's answer for every shape
+    // this build expands, because the argument list is never evaluated.
+    if !leading_colon && path.len() == 1 && path[0] == "stringify" {
+        return Some(ExprKind::Str(tokens.to_string()));
+    }
     if !leading_colon && path.len() == 1 && path[0] == "cfg" {
         let read = syn::parse2::<syn::Meta>(tokens.clone())
             .map_err(|err| format!("`cfg!({tokens})` is not a predicate, because {err}"))

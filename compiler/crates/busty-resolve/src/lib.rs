@@ -4282,6 +4282,13 @@ pub fn resolve_leaf(
     if builtin_type_import(res, module, last) {
         return Ok((Target { module: None, defs: Vec::new() }, name));
     }
+    // `use std::format_args;` and `use std::{module_path, stringify};`: the names
+    // under `std` that the expander implements rather than the library. The import
+    // binds nothing and the invocation resolves by name, which is the same answer
+    // `use std::vec::Vec;` gets for a builtin type.
+    if builtin_macro_import(res, module, last) {
+        return Ok((Target { module: None, defs: Vec::new() }, name));
+    }
     let mut written: Vec<String> = path.to_vec();
     written.push(last.clone());
     if res.is_floor(module) {
@@ -4323,6 +4330,17 @@ fn builtin_type_import(res: &Resolution, module: ModuleId, last: &str) -> bool {
         "Box" => module_name == "std::boxed" || module_name == "__busty_alloc_crate::boxed",
         _ => false,
     }
+}
+
+/// Whether the name is one of the builtin macros `std` re-exports, imported from a
+/// module that really is `std` (or `std::panic`): `pub use std::{format_args,
+/// module_path, stringify};` is how `log` reaches three of them.
+fn builtin_macro_import(res: &Resolution, module: ModuleId, last: &str) -> bool {
+    let module_name = res.module_name(module);
+    matches!(
+        last,
+        "format_args" | "stringify" | "module_path" | "cfg" | "concat" | "env" | "option_env"
+    ) && module_name.starts_with("std")
 }
 
 fn export_scope(res: &Resolution, from: ModuleId, vis: &Vis) -> Result<ModuleId, PathError> {
