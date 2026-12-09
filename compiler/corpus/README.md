@@ -448,6 +448,23 @@ because they are runtime behaviour this layer deliberately does not implement:
     busty declining the surface. A box held in a local, a parameter, or a `Box`
     that is itself a temporary base (`mkb().x`, `Box::new(P { .. }).x`) is read
     through as before.
+  - **A reference may point at a container.** `&Vec<T>`, `&mut Vec<T>`, `&String`
+    and `&Option<T>` are references whose pointee is the container this checker
+    already knows: the layout is one word, a method called through one is the
+    pointee's own method, a write through `&mut` is a write through the reference
+    (and through a `&` it is rustc's `E0596`), and a `&mut Vec<T>` handed to
+    another function keeps its referent instead of coercing to the `&mut [T]` a
+    bare borrow of a vector becomes (`p47_ref_containers`,
+    `conformance/corpus/items/ref_container_pointee.rs`). A `&mut String` parameter
+    is a reference whose `push_str` writes the caller's buffer
+    (`conformance/corpus/string/mut_ref_param.rs`), and its bare borrow — `let r =
+    &mut s;` with nothing settling the type — is still refused by name
+    (`refusals/ref_string_mut_untyped.rs`). An instantiation with open arguments
+    stays what it was (`&Wrapper<T>` is an applied reference). Still refused by
+    name: a `for` loop over a reference to a container — this build's loop over a
+    vector moves its three words, which would free the caller's buffer
+    (`refusals/ref_container_for_loop.rs`) — and a `match` on `&Option<T>`, which is
+    the match ergonomics this build does not have.
   - **A method with a `&self`/`&mut self` receiver may return a reference.** Its
     elided return borrow is the receiver's, which is what makes
     `fn deref(&self) -> &Target` lowerable at all; every *other* reference return

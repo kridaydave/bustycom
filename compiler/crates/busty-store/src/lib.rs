@@ -912,6 +912,14 @@ pub enum Ty {
     /// The vtable is this backend's own (see [`VTableRow`]); it is not rustc's
     /// and nothing outside this compiler reads one.
     Dyn { def: DefId, mutable: bool, owned: bool },
+    /// `&T` / `&mut T` where `T` is a type that is named but is not an `Adt`: a
+    /// container (`&Vec<T>`, `&String`, `&Option<T>`), an instantiation with open
+    /// arguments (`&Wrapper<?0>`) or an array. The index is the pointee's row in
+    /// [`Store::pointees`], the same table [`Ty::Ptr`] and [`Ty::Box`] use, so a
+    /// dereference is the type the row names and the layout is one word. It is
+    /// what a source-level reference to a builtin container becomes, and it
+    /// unifies with itself by pointee row, which is why a signature may carry one.
+    RefTo { pointee: u32, mutable: bool },
 }
 
 impl Ty {
@@ -967,6 +975,11 @@ impl Ty {
             Ty::Assoc(_) => "{associated type}".to_owned(),
             Ty::AssocRef { mutable: false, .. } => "&{associated type}".to_owned(),
             Ty::AssocRef { mutable: true, .. } => "&mut {associated type}".to_owned(),
+            // The pointee's name lives in a `Store` row this method cannot see, so a
+            // store-aware spelling prints it: `Resolution::ty_name`, the checker's
+            // `ty_text`.
+            Ty::RefTo { mutable: false, .. } => "&{struct}".to_owned(),
+            Ty::RefTo { mutable: true, .. } => "&mut {struct}".to_owned(),
             Ty::Dyn { mutable: false, owned: false, .. } => "&dyn {trait}".to_owned(),
             Ty::Dyn { mutable: true, owned: false, .. } => "&mut dyn {trait}".to_owned(),
             Ty::Dyn { owned: true, .. } => "Box<dyn {trait}>".to_owned(),
@@ -1013,6 +1026,7 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) -> 
         Ty::Ref { .. }
         | Ty::PrimRef { .. }
         | Ty::RawPtr { .. }
+        | Ty::RefTo { .. }
         | Ty::Ptr(_)
         | Ty::Box(_)
         | Ty::FnPtr(_)

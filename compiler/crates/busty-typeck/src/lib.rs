@@ -6603,6 +6603,27 @@ impl<'a> Checker<'a> {
                 false => (self.check_expr(receiver, None)?, None),
             },
         };
+        // A receiver that is a reference to a container reads through it: `out.push(v)`
+        // on `out: &mut Vec<T>` is `(*out).push(v)`, and every surface below — the
+        // builtin container methods, the lookup, the iterator adapters — then sees
+        // the pointee's own place rather than a shape it would have to treat apart.
+        if let Ty::RefTo { pointee, .. } = self.representative(receiver_expr.ty) {
+            if let Some(pointee) = self.store.pointee_of(pointee) {
+                let place = match &receiver_expr.kind {
+                    TExprKind::Local(local) => Some(TPlace { local: *local, projections: vec![TProjection::Deref] }),
+                    TExprKind::Read { place } => {
+                        let mut place = place.clone();
+                        place.projections.push(TProjection::Deref);
+                        Some(place)
+                    }
+                    _ => None,
+                };
+                if let Some(place) = place {
+                    receiver_expr = TExpr { ty: pointee, span: receiver_expr.span, kind: TExprKind::Read { place } };
+                    receiver_local = None;
+                }
+            }
+        }
         // `iter`/`into_iter` over a sequence value, and the adapters and consumers
         // over a value this build's iterator is: a vector, or a chain bound to a
         // name. A receiver that is none of those is left to the surface below.
@@ -6919,8 +6940,15 @@ impl<'a> Checker<'a> {
                     }
                     ("push_str", 1) | ("push", 1) => {
                         // A write through the three words: the receiver has to be a
-                        // place, and a mutable one.
-                        let (place, _) = self.check_place(receiver)?;
+                        // place, and a mutable one. The place is the one the receiver
+                        // was already read as — `s.push_str(..)` on `s: &mut String`
+                        // writes through the reference, whose mutability the place
+                        // walk reads from the `Deref` projection rather than from the
+                        // binding.
+                        let place = match view_of(&receiver_expr) {
+                            Some(place) => place,
+                            None => self.check_place(receiver)?.0,
+                        };
                         self.check_place_can_write(&place, span, false)?;
                         let pushed = match name {
                             "push_str" => {
@@ -7093,6 +7121,11 @@ impl<'a> Checker<'a> {
                 Ty::Ref { def, .. } => Ty::Adt(def),
                 Ty::AppRef { app, .. } => Ty::App(app),
                 Ty::Box(id) => match self.store.pointee_of(id) {
+                    Some(pointee) => pointee,
+                    None => Ty::Unit,
+                },
+                // `&Vec<T>`, `&Option<T>`, `&String`: the method is the pointee's.
+                Ty::RefTo { pointee, .. } => match self.store.pointee_of(pointee) {
                     Some(pointee) => pointee,
                     None => Ty::Unit,
                 },
@@ -9667,6 +9700,16 @@ impl<'a> Checker<'a> {
                             ty = pointee;
                         }
                     }
+                    // A reference to a container writes what a reference writes:
+                    // `out: &mut Vec<T>` makes `(*out).push(..)` a write through a
+                    // `&mut`, and `out: &Vec<T>` is E0596, as rustc has it.
+                    Ty::RefTo { pointee, mutable } => {
+                        writable = mutable;
+                        through_shared |= !mutable;
+                        if let Some(pointee) = self.store.pointee_of(pointee) {
+                            ty = pointee;
+                        }
+                    }
                     _ => {}
                 },
                 TProjection::Field(index) => {
@@ -12169,6 +12212,23 @@ impl<'a> Checker<'a> {
                 }
                 let (place, ty) = self.check_place(inner)?;
                 let referent = self.representative(ty);
+                // A borrow whose expected type is a reference to this very place
+                // keeps the reference: `f(&mut v)` where `f` takes `&mut Vec<T>` is
+                // `&mut Vec<T>`, not the `&mut [T]` a bare `&mut v` coerces to. The
+                // container arms below are the coercions, and a coercion that loses
+                // the referent cannot be undone at the call.
+                if let Some(Ty::RefTo { pointee: wants, mutable: wants_mut }) = expected.map(|wants| self.representative(wants)) {
+                    if wants_mut == *mutable && self.store.pointee_of(wants) == Some(referent) {
+                        if *mutable {
+                            self.check_place_can_write(&place, inner.span, false)?;
+                        }
+                        return Ok(TExpr {
+                            ty: Ty::RefTo { pointee: self.store.intern_pointee(referent), mutable: *mutable },
+                            span,
+                            kind: TExprKind::Borrow { place, mutable: *mutable },
+                        });
+                    }
+                }
                 let borrowed = match referent {
                     Ty::Adt(def) => Ty::Ref { def, mutable: *mutable },
                     // `&arr` / `&mut arr` is a slice: the borrow carries the

@@ -1316,6 +1316,10 @@ impl Resolution {
             // A closure, a function pointer, a function item and a captured
             // address are concrete types: they hold no parameter and no variable.
             Ty::Closure(_) | Ty::FnPtr(_) | Ty::FnItem(_) | Ty::Ptr(_) => true,
+            // The pointee's row lives in the store, which this method cannot read;
+            // a reference to a container is settled as far as a bound is concerned,
+            // and the container's own arguments are substituted at instantiation.
+            Ty::RefTo { .. } => true,
             // A projection is never a settled type: it stands for a binding an
             // `impl` supplies, and it reaches one only where the self type does.
             Ty::Assoc(_) | Ty::AssocRef { .. } => false,
@@ -1432,6 +1436,15 @@ impl Resolution {
                 Some((def, app_args)) => {
                     let mapped: Vec<Ty> = app_args.iter().map(|arg| self.subst_shape(store, *arg, args)).collect();
                     Ty::AppRef { app: self.app_id(def, mapped), mutable }
+                }
+                None => ty,
+            },
+            // The pointee a container reference names holds the parameters too:
+            // `&Vec<T>` at `Vec<i64>`'s instantiation points at `Vec<i64>`.
+            Ty::RefTo { pointee, mutable } => match store.pointee_of(pointee) {
+                Some(row) => {
+                    let mapped = self.subst_shape(store, row, args);
+                    Ty::RefTo { pointee: store.intern_pointee(mapped), mutable }
                 }
                 None => ty,
             },
@@ -5266,8 +5279,11 @@ fn copyable_field(store: &Store, res: &Resolution, def: DefId, ty: Ty, args: &[T
         // A shared borrow is a value with no owner; a mutable one is not `Copy` in
         // rustc either, and two `&mut` to one place is the aliasing rule the marker
         // exists to keep.
-        Ty::Ref { mutable: true, .. } | Ty::PrimRef { mutable: true, .. } | Ty::OptRef { mutable: true, .. } => FieldCopy::NotCopy,
-        Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::OptRef { .. } => FieldCopy::Copy,
+        Ty::Ref { mutable: true, .. }
+        | Ty::PrimRef { mutable: true, .. }
+        | Ty::OptRef { mutable: true, .. }
+        | Ty::RefTo { mutable: true, .. } => FieldCopy::NotCopy,
+        Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::OptRef { .. } | Ty::RefTo { .. } => FieldCopy::Copy,
         Ty::Slice { .. } | Ty::RawPtr { .. } | Ty::FnPtr(_) | Ty::FnItem(_) => FieldCopy::Copy,
         // A parameter is `Copy` where the instantiation gave it a type, and
         // otherwise only where the impl's own bound says so: `impl<T: Copy> Copy
@@ -5387,6 +5403,31 @@ enum PendingItem<'a> {
     Struct(&'a StructTree),
     Enum(&'a EnumTree),
     Trait(&'a TraitTree),
+}
+
+/// Whether a reference may point at this type: any type this build names and lays
+/// out, except the ones that have a reference variant of their own (`Ty::Ref` for
+/// an `Adt`, `Ty::PrimRef`, `Ty::ParamRef`, `Ty::AssocRef`, `Ty::Slice`,
+/// `Ty::Str`, `Ty::Dyn`) and except a type still holding an inference variable,
+/// whose size nothing has settled.
+fn reference_pointee(ty: Ty) -> bool {
+    !matches!(
+        ty,
+        Ty::Unit
+            | Ty::Never
+            | Ty::IntVar(_)
+            | Ty::FloatVar(_)
+            | Ty::GenVar(_)
+            | Ty::Param(_)
+            | Ty::Assoc(_)
+            | Ty::Ref { .. }
+            | Ty::PrimRef { .. }
+            | Ty::RawPtr { .. }
+            | Ty::RefTo { .. }
+            | Ty::Slice { .. }
+            | Ty::Str
+            | Ty::Dyn { .. }
+    )
 }
 
 /// The refusals every struct and enum shares: a `where` clause, a parameter kind
@@ -6614,11 +6655,20 @@ fn ty_of(
             // default argument has.
             Some(other) => match ElemTy::of(other) {
                 Some(elem) if !elem.is_open() => Some(Ty::PrimRef { elem, mutable: *mutable }),
+                // `&Vec<T>`, `&String`, `&Option<T>`, `&[u8; 4]`: a reference to a
+                // type this build does name, but which has no reference variant of
+                // its own. The pointee goes in the interned table `Ty::Ptr` and
+                // `Ty::Box` already use, so the layout is one word and a
+                // dereference is the row it names — the referent the checker already
+                // knows, rather than a shape it refuses.
+                _ if reference_pointee(other) => {
+                    Some(Ty::RefTo { pointee: store.intern_pointee(other), mutable: *mutable })
+                }
                 _ => {
                     refusal(
                         diags,
                         span,
-                        &format!("a reference to `{}` (a reference here is to a struct, an enum, or a number)", res.ty_name(other)),
+                        &format!("a reference to `{}` (a reference here is to a struct, an enum, a number or a container)", res.ty_name(other)),
                     );
                     None
                 }
