@@ -120,6 +120,11 @@ jobs:
           # still caches; the tree does not.
           cache-targets: ${{ runner.environment == 'self-hosted' && 'false' || 'true' }}
       - name: Compile the driver and the tests once
+        # No incremental: this target tree is one run's, nothing ever compiles into
+        # it twice, and rustc wrote 399 MB of `debug/incremental` on run 48274910099
+        # that the gate then downloaded and never read.
+        env:
+          CARGO_INCREMENTAL: '0'
         run: (cd compiler && cargo build -p busty-driver --bin bustc && cargo test --no-run)
 
       - name: Package this run's build for the gate
@@ -153,8 +158,16 @@ jobs:
           target="${BUSTY_TARGET_ROOT:-$PWD/compiler/target}"
           handoff="$RUNNER_TEMP/busty-build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.tar"
           listing="$RUNNER_TEMP/busty-build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.list"
-          tree_entries=$(find "$target" -mindepth 1 | wc -l)
-          tar -cf "$handoff" -C "$(dirname "$target")" "$(basename "$target")"
+          # `debug/incremental` is a cache for a second compile of the same crate
+          # in the same directory, and this tree is one run's: the gate unpacks it
+          # and runs the binaries, and no step compiles into it again. On run
+          # 48274910099 it was 399 MB of the 882 MB archive the gate then
+          # downloaded — so it is the one part of the tree that is both unused and
+          # large. The count below excludes it for the same reason, so the check
+          # still says the archive holds every path the archive was meant to hold.
+          excluded='*/debug/incremental'
+          tree_entries=$(find "$target" -mindepth 1 \( -path "$excluded" -prune \) -o -print | wc -l)
+          tar -cf "$handoff" --exclude="$excluded" -C "$(dirname "$target")" "$(basename "$target")"
           # A partial archive has to read as partial: `tar -t` exits non-zero on a
           # truncated one (`Unexpected EOF in archive`) and zero only after it has
           # consumed the whole file. The count then says the archive holds every
@@ -173,10 +186,11 @@ jobs:
           grep -qx "$(basename "$target")/debug/bustc" "$listing" \
             || { echo '::error::the handoff carries no bustc'; exit 2; }
           echo "handoff: $(du -h "$handoff" | cut -f1), $entries entries, sha256 $(sha256sum "$handoff" | cut -d' ' -f1)"
-          # What the 400M is: the honest answer to "could the archive be smaller"
-          # is this line, not a guess, and it belongs beside the size.
+          # What the archive is: the honest answer to "could it be smaller" is
+          # this line, not a guess, and it belongs beside the size.
           echo "handoff composition (target/debug/*):"
           du -sh "$target"/debug/* 2>/dev/null | sort -h | tail -6 || true
+          echo "handoff excludes: $excluded"
           echo "BUSTY_BUILD_TAR=$handoff" >> "$GITHUB_ENV"
 
       - name: Keep the build for the gate that runs it
