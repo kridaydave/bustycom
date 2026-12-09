@@ -2923,6 +2923,29 @@ impl<'a> Checker<'a> {
         Ok(())
     }
 
+    /// The associated-type bindings an instantiation breaks, reported: `I:
+    /// IntoIterator<Item = Comparator>` asks what the instantiation's associated
+    /// type *is*, not only that it implements the trait, and a bound nothing here can
+    /// answer is said outright rather than called a mismatch.
+    fn report_assoc_bounds(&mut self, template: DefId, args: &[Ty], span: Span) -> bool {
+        let params = self.res.params(template).to_vec();
+        let broken = self.res.broken_assoc_bounds(self.store, &params, args);
+        let Some((arg, trait_def, name, want, found)) = broken.into_iter().next() else { return true };
+        self.res.reported_assoc = Some((arg, trait_def, name.clone()));
+        let trait_name = self.res.trait_name(self.store, trait_def);
+        let arg_name = self.shown(arg);
+        let want_name = self.res.ty_name(want);
+        let message = match found {
+            Some(found) => {
+                let found_name = self.res.ty_name(found);
+                format!("the trait bound `{arg_name}: {trait_name}` is not satisfied: the associated type `{name}` is `{found_name}`, not `{want_name}`")
+            }
+            None => format!("the trait bound `{arg_name}: {trait_name}` is not satisfied: nothing here binds the associated type `{name}`, and the bound asks for `{want_name}`"),
+        };
+        self.diags.error(Code::ASSOC_TYPE_MISMATCH, span, message);
+        false
+    }
+
     /// The instantiation a template and a tuple of arguments name, or `None` with
     /// the reason reported: an infinite type (`E0072`), a chain that never ends, or
     /// an argument that breaks one of the template's bounds (`E0277`).
@@ -2935,6 +2958,9 @@ impl<'a> Checker<'a> {
                 span,
                 format!("the trait bound `{arg_name}: {trait_name}` is not satisfied"),
             );
+            return None;
+        }
+        if !self.report_assoc_bounds(template, args, span) {
             return None;
         }
         if let Some((kind, message)) = self.broken_call_bound(template, args, span) {
@@ -5188,6 +5214,37 @@ impl<'a> Checker<'a> {
             return Err(());
         };
         let (sig, checked, inst) = self.bind_generics(&sig, def, type_args, args, span)?;
+        // `where F: Feed<Item = i64>` asks what the argument's associated type is.
+        // The argument's own type is settled here even when the instantiation's
+        // parameter is not yet, so the binding is judged against what the call
+        // actually passes.
+        let params = self.res.params(def).to_vec();
+        let mut broken_assoc = None;
+        for (param, checked_arg) in params.iter().zip(checked.iter()) {
+            if param.assoc.is_empty() {
+                continue;
+            }
+            let arg_ty = self.settled(checked_arg.ty);
+            if let Some(found) = self.res.broken_assoc_bounds(self.store, std::slice::from_ref(param), &[arg_ty]).into_iter().next() {
+                broken_assoc = Some(found);
+                break;
+            }
+        }
+        if let Some((arg, trait_def, name, want, found)) = broken_assoc {
+            let trait_name = self.res.trait_name(self.store, trait_def);
+            let arg_name = self.shown(arg);
+            let want_name = self.res.ty_name(want);
+            let message = match found {
+                Some(found) => {
+                    let found_name = self.res.ty_name(found);
+                    format!("the trait bound `{arg_name}: {trait_name}` is not satisfied: the associated type `{name}` is `{found_name}`, not `{want_name}`")
+                }
+                None => format!("the trait bound `{arg_name}: {trait_name}` is not satisfied: nothing here binds the associated type `{name}`, and the bound asks for `{want_name}`"),
+            };
+            self.res.reported_assoc = Some((arg, trait_def, name));
+            self.diags.error(Code::ASSOC_TYPE_MISMATCH, span, message);
+            return Err(());
+        }
         Ok(TExpr { ty: sig.ret, span, kind: TExprKind::Call { callee: def, inst, args: checked } })
     }
 
@@ -5207,6 +5264,13 @@ impl<'a> Checker<'a> {
         span: Span,
     ) -> Result<(FnSig, Vec<TExpr>, Vec<Ty>), ()> {
         let settled = self.bind_generics_inner(sig, def, written, args, span)?;
+        // A `where I: IntoIterator<Item = Comparator>` on the callee asks what the
+        // instantiation's associated type is, and the call is where that is settled:
+        // an argument that is still a variable here is the type it stands for.
+        let settled_inst: Vec<Ty> = settled.2.iter().map(|ty| self.settled(*ty)).collect();
+        if !self.report_assoc_bounds(def, &settled_inst, span) {
+            return Err(());
+        }
         if !self.judge_intrinsic_call(def, &settled.0, span) {
             return Err(());
         }
@@ -6419,6 +6483,24 @@ impl<'a> Checker<'a> {
         }
         let Some(start) = inst.len().checked_sub(method.own_params.len()) else { return Ok(()) };
         let settled: Vec<Ty> = inst[start..].iter().map(|ty| self.settled(*ty)).collect();
+        // The method's own bindings are checked over its own parameters, which is
+        // where a `where I: IntoIterator<Item = …>` on the method lands.
+        let own_broken = self.res.broken_assoc_bounds(self.store, &method.own_params, &settled);
+        if let Some((arg, trait_def, name, want, found)) = own_broken.into_iter().next() {
+            self.res.reported_assoc = Some((arg, trait_def, name.clone()));
+            let trait_name = self.res.trait_name(self.store, trait_def);
+            let arg_name = self.shown(arg);
+            let want_name = self.res.ty_name(want);
+            let message = match found {
+                Some(found) => {
+                    let found_name = self.res.ty_name(found);
+                    format!("the trait bound `{arg_name}: {trait_name}` is not satisfied: the associated type `{name}` is `{found_name}`, not `{want_name}`")
+                }
+                None => format!("the trait bound `{arg_name}: {trait_name}` is not satisfied: nothing here binds the associated type `{name}`, and the bound asks for `{want_name}`"),
+            };
+            self.diags.error(Code::ASSOC_TYPE_MISMATCH, span, message);
+            return Err(());
+        }
         if self.res.bounds_hold(&method.own_params, &settled) {
             return Ok(());
         }
@@ -13607,6 +13689,28 @@ impl Finalize<'_> {
                         self.span,
                         format!("the trait bound `{arg_name}: {trait_name}` is not satisfied"),
                     );
+                    self.ok = false;
+                    return ty;
+                }
+                // The associated-type bindings the instantiation breaks, answered
+                // the same way the trait bounds above are: nothing here binds the
+                // name, or it binds a different type than the bound asks for.
+                let params = self.res.params(def).to_vec();
+                if let Some((arg, trait_def, name, want, found)) =
+                    self.res.broken_assoc_bounds(self.store, &params, &args).into_iter().next()
+                {
+                    self.res.reported_assoc = Some((arg, trait_def, name.clone()));
+                    let trait_name = self.res.trait_name(self.store, trait_def);
+                    let arg_name = self.res.ty_name(arg);
+                    let want_name = self.res.ty_name(want);
+                    let message = match found {
+                        Some(found) => {
+                            let found_name = self.res.ty_name(found);
+                            format!("the trait bound `{arg_name}: {trait_name}` is not satisfied: the associated type `{name}` is `{found_name}`, not `{want_name}`")
+                        }
+                        None => format!("the trait bound `{arg_name}: {trait_name}` is not satisfied: nothing here binds the associated type `{name}`, and the bound asks for `{want_name}`"),
+                    };
+                    self.diags.error(Code::ASSOC_TYPE_MISMATCH, self.span, message);
                     self.ok = false;
                     return ty;
                 }

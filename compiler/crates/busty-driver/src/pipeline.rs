@@ -606,6 +606,22 @@ pub mod core {
         pub trait Sync {}
     }
 
+    // `core::iter`: the trait a `for` loop and `Vec::from_iter` name. rustc's
+    // `IntoIterator` has an item and an iterator type; this build declares both so a
+    // bound like `I: IntoIterator<Item = T>` resolves and an associated-type binding
+    // on it can be checked, and answers the impls from the shapes its `for` lowering
+    // already walks (`Vec<T>`, `[T; N]`) rather than from `impl` blocks — a `for`
+    // loop here is the lowering, not a call through the trait. A `&[T]`'s item is a
+    // `&T`, which is not what this build's slice iteration binds, so that impl is
+    // not claimed.
+    pub mod iter {
+        pub trait IntoIterator {
+            type Item;
+            type IntoIter;
+            fn into_iter(self) -> Self::IntoIter;
+        }
+    }
+
     // `core::hash`: the sink a `Hash` implementation mixes a value into, and the
     // trait that mixes it. rustc's `Hasher` is a trait and `Hash::hash` is generic
     // over it; both are declarations here, and one implementation of the sink is

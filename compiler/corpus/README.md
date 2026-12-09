@@ -1465,6 +1465,38 @@ The rule is the field's *leaf*, reached through at most one container:
   copying it, which is right for a number, a `bool`, a `char`, a reference and a
   raw pointer, and wrong for a `String`, a `Vec` or a struct — whatever the payload
   type's own `Copy` impl says, because the binding is the limit and not the type.
+- **A `where` clause on anything but a type parameter of the item.** A `where`
+  clause is read here: `impl<T> Show for Holder<T> where T: Show` and
+  `fn pick<I>(&self, other: I) where I: Show` fold into the same bound set the
+  parameter list writes, on a method's own parameter and on the impl's alike
+  (`p50_where_bounds`, `conformance/corpus/items/where_bounds.rs`). Refused by
+  name: `where Self: …` (`refusals/where_self_sized.rs`), a higher-ranked
+  predicate (`where for<'a> F: Fn(&'a i64)`), a clause on a name that is not a
+  parameter of the item, and a clause on a struct or an enum.
+- **An associated-type binding in a bound is carried, and checked where a call
+  settles it.** `F: Feed<Item = i64>` says both that the instantiation implements
+  `Feed` and what its `Item` is; the binding is carried through the bound (in a
+  `where` clause or a parameter list) and a call is judged against what the impl
+  binds `Item` to, with rustc's `E0271` and the two types in the message
+  (`p51_assoc_bound`, `items/assoc_bound.rs`, and
+  `errors/assoc_binding_mismatch.rs` for the mismatch). An argument still open at
+  the call is not judged. Refused by name: a binding inside a supertrait
+  (`trait A: B<Item = u8>`) and one inside a bound on an associated type
+  (`type Buffer: Encode<Item = u8>`), which are one level further than a call
+  settles.
+- **`IntoIterator` is a bound, not a lowering.** The trait is declared in the floor
+  (`core::iter::IntoIterator`, with `Item` and `IntoIter`), so
+  `I: IntoIterator<Item = T>` resolves and its item is checked — against a `Vec<T>`
+  or a `[T; N]`, which is what the trait is implemented for here
+  (`p52_into_iterator`, `items/into_iterator_bound.rs`, and
+  `errors/into_iterator_item_mismatch.rs` for the wrong item). Those two shapes are
+  the impls because the `for` lowering is what iterates them: routing `for` through
+  the trait would need a generic `next` this build has no dispatch for, and costs
+  more than the walk it already does. A `&[T]`'s item is a `&T`, which is not what
+  this build's slice iteration binds, so that impl is not claimed. A crate's own
+  `impl IntoIterator for X` registers and does satisfy a bound, but a `for` loop over
+  `X` is still refused by name — the loop is a lowering here, not a call through the
+  trait.
 
 Two of those the crate author can hit with a type this build *does* handle, and the
 refusal says so rather than blaming the type: `Copy` over a field whose type is

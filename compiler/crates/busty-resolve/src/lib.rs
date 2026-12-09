@@ -221,7 +221,20 @@ pub struct GenericParam {
     /// closure satisfies it when its own kind is at least as strong and its
     /// signature is the same; nothing else in this build does.
     pub call: Option<CallBound>,
+    /// `I: IntoIterator<Item = Comparator>`: what the bound asks of an associated
+    /// type of the instantiation. Carried so a call settles it against the impl's
+    /// own binding, and refused by name where nothing can answer it.
+    pub assoc: Vec<AssocBound>,
     pub span: Span,
+}
+
+/// One associated type a bound pins: `I: IntoIterator<Item = Comparator>` asks the
+/// instantiation's `Item` to be `Comparator`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AssocBound {
+    pub trait_def: DefId,
+    pub name: String,
+    pub ty: Ty,
 }
 
 /// A call-trait bound as a signature: `Fn(u8) -> u8` is `Fn` with
@@ -598,6 +611,10 @@ pub struct Resolution {
     /// The template whose instantiation failure has already been reported, so a
     /// second call site in the same body does not print the recursion twice.
     pub reported_instantiation: Option<DefId>,
+    /// The last associated-type binding break reported, so one instantiation is one
+    /// diagnostic: the same break is reached from the call and from the type it
+    /// names.
+    pub reported_assoc: Option<(Ty, DefId, String)>,
     /// The templates currently being instantiated, so a type that contains itself
     /// with no indirection is caught before its layout is an infinite walk.
     building: Vec<DefId>,
@@ -1208,6 +1225,21 @@ impl Resolution {
     /// different trait with the same name.
     pub fn builtin_trait_def(&self, name: &str) -> Option<DefId> {
         self.traits.iter().find(|decl| decl.builtin && decl.name == name).map(|decl| decl.def)
+    }
+
+    /// What a subject yields under `IntoIterator`, for the shapes this build's `for`
+    /// lowering walks directly: a `Vec<T>` and a `[T; N]` yield their element. Those
+    /// shapes are the trait's impls here — there is no `impl` block to write them in,
+    /// since `Vec` is intrinsic and `[T; N]` needs a const parameter — so this is
+    /// also the answer `implements` gives for the trait. A `&[T]` yields `&T`, which
+    /// is not the by-value item this build's slice iteration binds, so it is left
+    /// out rather than answered with the wrong type.
+    fn builtin_iter_item(&self, ty: Ty) -> Option<Ty> {
+        match ty {
+            Ty::Vec { elem } => Some(elem.ty()),
+            Ty::Array { elem, .. } => Some(elem.ty()),
+            _ => None,
+        }
     }
 
     /// Whether a value of `ty` is copied rather than moved: the `Copy` marker's
@@ -1878,6 +1910,16 @@ impl Resolution {
     /// the match bound them to. An impl whose parameter bounds do not hold for
     /// those arguments does not answer.
     pub fn assoc_bindings(&mut self, store: &mut Store, self_ty: Ty, trait_def: Option<DefId>, name: &str) -> Vec<Ty> {
+        // `I: IntoIterator<Item = T>` against the shapes this build iterates: the
+        // item is the element, and no impl row exists to say so.
+        if let Some(trait_def) = trait_def {
+            let is_into_iter = self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "IntoIterator");
+            if is_into_iter && name == "Item" {
+                if let Some(item) = self.builtin_iter_item(self_ty) {
+                    return vec![item];
+                }
+            }
+        }
         let headers: Vec<(Ty, Vec<GenericParam>, Vec<(String, Ty)>)> = self
             .impls
             .iter()
@@ -1966,6 +2008,12 @@ impl Resolution {
     /// Wrap<T>`, because `T: Sealed` is on both sides — and only then.
     pub fn implements_from(&self, ty: Ty, trait_def: DefId, own: &[GenericParam]) -> bool {
         let ty = ty_matched(self, ty);
+        // `IntoIterator` has no `impl` blocks here and needs none: the shapes its
+        // `for` lowering walks are the ones the trait is implemented for, and this
+        // is the same list `builtin_iter_item` yields items for.
+        if self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "IntoIterator") {
+            return self.builtin_iter_item(ty).is_some();
+        }
         self.impls.iter().any(|header| {
             if header.trait_def != Some(trait_def) {
                 return false;
@@ -2296,6 +2344,43 @@ impl Resolution {
         broken
     }
 
+    /// The associated-type bindings an instantiation breaks. `I: IntoIterator<Item =
+    /// Comparator>` asks the instantiation's `Item` to be `Comparator`, and the impl
+    /// the instantiation names is the one that answers; `None` in the found slot
+    /// means nothing here binds the name at all, which a refusal says outright
+    /// instead of calling it a mismatch.
+    pub fn broken_assoc_bounds(
+        &mut self,
+        store: &mut Store,
+        params: &[GenericParam],
+        args: &[Ty],
+    ) -> Vec<(Ty, DefId, String, Ty, Option<Ty>)> {
+        let mut broken = Vec::new();
+        for (param, arg) in params.iter().zip(args.iter()) {
+            // An argument that is still a parameter or a variable has no answer yet;
+            // everything else — a `Vec<T>` included, which `is_closed` does not read —
+            // is judged, because a builtin container's item is known.
+            let open = matches!(
+                self.representative_arg(*arg),
+                Ty::Param(_) | Ty::GenVar(_) | Ty::Assoc(_) | Ty::IntVar(_) | Ty::FloatVar(_)
+            );
+            if param.assoc.is_empty() || open {
+                continue;
+            }
+            for binding in &param.assoc {
+                let found = self.assoc_unique(store, self.representative_arg(*arg), binding.trait_def, &binding.name);
+                let same = found.is_some_and(|found| self.representative_arg(found) == self.representative_arg(binding.ty));
+                // One break, one diagnostic: the same instantiation is reached from
+                // the call and from the type it names.
+                let key = (*arg, binding.trait_def, binding.name.clone());
+                if !same && self.reported_assoc.as_ref() != Some(&key) {
+                    broken.push((*arg, binding.trait_def, binding.name.clone(), binding.ty, found));
+                }
+            }
+        }
+        broken
+    }
+
     /// The template a name's def is, for a method table lookup.
     pub fn template_of(&self, def: DefId) -> DefId {
         self.instance(def).map(|row| row.template).unwrap_or(def)
@@ -2492,7 +2577,7 @@ impl Resolution {
                 let params: Vec<GenericParam> = self
                     .params(template)
                     .iter()
-                    .map(|param| GenericParam { bounds: Vec::new(), markers: Vec::new(), ..param.clone() })
+                    .map(|param| GenericParam { bounds: Vec::new(), markers: Vec::new(), assoc: Vec::new(), ..param.clone() })
                     .collect();
                 self.generics.push((def, params));
                 self.pending.push(InstanceJob { def, template, args: args.to_vec(), chain });
@@ -2734,6 +2819,7 @@ pub fn builtin_trait_required(name: &str) -> &'static [&'static str] {
         "Display" | "Debug" => &["fmt"],
         "FromStr" => &["from_str"],
         "FromIterator" => &["from_iter"],
+        "IntoIterator" => &["into_iter"],
         _ => &[],
     }
 }
@@ -3901,14 +3987,14 @@ fn place_glob_name(
 /// it. `FromStr` is declared in the floor's `core::str`, so it needs no row of its
 /// own.
 fn importable_builtin_trait(name: &str) -> bool {
-    builtin_trait(name) || name == "FromIterator"
+    builtin_trait(name) || matches!(name, "FromIterator" | "IntoIterator")
 }
 
 /// The module a trait with no declaration of its own is reachable through, by its
 /// full path as written in a `use`.
 fn importable_trait_module(name: &str, qualifier: &str) -> bool {
     match name {
-        "FromIterator" => matches!(qualifier, "core::iter" | "std::iter"),
+        "FromIterator" | "IntoIterator" => matches!(qualifier, "core::iter" | "std::iter"),
         _ => builtin_trait_module(qualifier),
     }
 }
@@ -4797,6 +4883,7 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
         recursion_limit: false,
         recursing: None,
         reported_instantiation: None,
+        reported_assoc: None,
         building: Vec::new(),
         infinite: None,
         builtin: Builtins::default(),
@@ -4880,6 +4967,9 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
                 BoundTree::Static | BoundTree::Call { .. } => {
                     refusal(diags, t.name_span, "a supertrait that is not a trait this build declares");
                 }
+                BoundTree::Assoc { .. } => {
+                    refusal(diags, t.name_span, "a supertrait with an associated-type binding (`Trait<Item = T>`)");
+                }
                 BoundTree::Unsupported(text) => refusal(diags, t.name_span, text),
             }
         }
@@ -4892,10 +4982,19 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
     //    header written below can name one.
     for (def, item, module) in &pending {
         let params = match item {
-            PendingItem::Fn(f) => generic_params(store, &mut res, *module, &f.generics, diags),
+            PendingItem::Fn(f) => match generic_params(store, &mut res, *module, &f.generics, diags) {
+                // A clause this build cannot fold has already been refused by name;
+                // the parameters stay registered so the signature below names the
+                // one mistake rather than adding a second complaint about them.
+                Some(mut params) => {
+                    where_bounds(store, &mut res, *module, &f.generics, &mut params, diags);
+                    Some(params)
+                }
+                None => None,
+            },
             PendingItem::Struct(s) => generic_params(store, &mut res, *module, &s.generics, diags),
             PendingItem::Enum(e) => generic_params(store, &mut res, *module, &e.generics, diags),
-            PendingItem::Trait(_) => Some(vec![GenericParam { name: "Self".to_owned(), bounds: Vec::new(), markers: Vec::new(), call: None, span: Span::DUMMY }]),
+            PendingItem::Trait(_) => Some(vec![GenericParam { name: "Self".to_owned(), bounds: Vec::new(), markers: Vec::new(), call: None, assoc: Vec::new(), span: Span::DUMMY }]),
             // A constant has no parameters of its own: a generic constant is a
             // construct this build refuses by name rather than guesses.
             PendingItem::Const(_) => None,
@@ -5664,78 +5763,172 @@ fn generic_params(
     let all: Vec<GenericParam> = generics
         .params
         .iter()
-        .map(|param| GenericParam { name: param.name.clone(), bounds: Vec::new(), markers: Vec::new(), call: None, span: param.span })
+        .map(|param| GenericParam { name: param.name.clone(), bounds: Vec::new(), markers: Vec::new(), call: None, assoc: Vec::new(), span: param.span })
         .collect();
     let mut params: Vec<GenericParam> = Vec::with_capacity(generics.params.len());
     for param in &generics.params {
         let mut bounds = Vec::new();
         let mut markers = Vec::new();
         let mut call = None;
+        let mut assoc = Vec::new();
         for bound in &param.bounds {
-            match bound {
-                BoundTree::Trait(name) => match res.trait_path(store, module, name) {
-                    Some(def) => bounds.push(def),
-                    // A marker bound is not enforced at a call, but coherence has to
-                    // see it: the parameter carries the name so that `bounds_hold`
-                    // can tell `impl<T: Copy> Show for T` from `impl<T> Show for T`.
-                    None if marker_bound(name) => markers.push(marker_name(name).to_owned()),
-                    None => {
-                        // The parameter is still registered, with the bounds that
-                        // resolved: losing it would turn one mistake into a second
-                        // complaint about a type the source did declare, and the
-                        // error above is the one that names the cause.
-                        diags.error(
-                            Code::TRAIT_NOT_FOUND,
-                            param.span,
-                            format!("cannot find trait `{name}` in this scope"),
-                        );
-                    }
-                },
-                // `F: Fn(i64) -> i64`: the trait name is one of the three call
-                // traits and the signature is resolved in a scope holding every
-                // parameter of the item, so a bound may name one written after it.
-                BoundTree::Call { name, params: inputs, ret } => {
-                    let kind = match name.as_str() {
-                        "Fn" => CallKind::Fn,
-                        "FnMut" => CallKind::FnMut,
-                        _ => CallKind::FnOnce,
-                    };
-                    let scope = Scope::plain(&all, None);
-                    let mut sig = FnSig { params: Vec::with_capacity(inputs.len()), ret: Ty::Unit };
-                    let mut resolved = true;
-                    for input in inputs {
-                        match ty_of(store, res, module, input, &scope, "a call-trait bound", param.span, diags) {
-                            Some(ty) => sig.params.push(ty),
-                            None => resolved = false,
-                        }
-                    }
-                    match ty_of(store, res, module, ret, &scope, "a call-trait bound", param.span, diags) {
-                        Some(ty) => sig.ret = ty,
-                        None => resolved = false,
-                    }
-                    if resolved {
-                        call = Some(CallBound { kind, sig });
-                    }
-                }
-                // `T: 'static` is a promise about what an instantiation may
-                // borrow, and this build tracks no lifetimes: a parameter can be
-                // instantiated with a reference, so the bound cannot be checked and
-                // is refused by name. On an associated type it is checked — the
-                // binding is walked for a borrow, since a reference field is
-                // accepted here (`struct S { r: &i64 }`, rustc's `E0106`).
-                BoundTree::Static => {
-                    refusal(diags, param.span, "the lifetime bound `'static` on a type parameter");
-                    return None;
-                }
-                BoundTree::Unsupported(text) => {
-                    refusal(diags, param.span, text);
-                    return None;
-                }
-            }
+            apply_bound(store, res, module, &all, param.span, bound, &mut bounds, &mut markers, &mut call, &mut assoc, diags)?;
         }
-        params.push(GenericParam { name: param.name.clone(), bounds, markers, call, span: param.span });
+        params.push(GenericParam { name: param.name.clone(), bounds, markers, call, assoc, span: param.span });
     }
     Some(params)
+}
+
+/// Fold one written bound into the parameter it constrains. A parameter list and a
+/// `where` clause write the same bound set — `fn f<T: Clone>` and
+/// `fn f<T>() where T: Clone` are the same function — so both come through here.
+fn apply_bound(
+    store: &mut Store,
+    res: &mut Resolution,
+    module: ModuleId,
+    all: &[GenericParam],
+    span: Span,
+    bound: &BoundTree,
+    bounds: &mut Vec<DefId>,
+    markers: &mut Vec<String>,
+    call: &mut Option<CallBound>,
+    assoc: &mut Vec<AssocBound>,
+    diags: &mut Diags,
+) -> Option<()> {
+    match bound {
+        BoundTree::Trait(name) => match res.trait_path(store, module, name) {
+            Some(def) => bounds.push(def),
+            // A marker bound is not enforced at a call, but coherence has to
+            // see it: the parameter carries the name so that `bounds_hold`
+            // can tell `impl<T: Copy> Show for T` from `impl<T> Show for T`.
+            None if marker_bound(name) => markers.push(marker_name(name).to_owned()),
+            None => {
+                // The parameter is still registered, with the bounds that
+                // resolved: losing it would turn one mistake into a second
+                // complaint about a type the source did declare, and the
+                // error above is the one that names the cause.
+                diags.error(Code::TRAIT_NOT_FOUND, span, format!("cannot find trait `{name}` in this scope"));
+            }
+        },
+        // `F: Fn(i64) -> i64`: the trait name is one of the three call
+        // traits and the signature is resolved in a scope holding every
+        // parameter of the item, so a bound may name one written after it.
+        BoundTree::Call { name, params: inputs, ret } => {
+            let kind = match name.as_str() {
+                "Fn" => CallKind::Fn,
+                "FnMut" => CallKind::FnMut,
+                _ => CallKind::FnOnce,
+            };
+            let scope = Scope::plain(all, None);
+            let mut sig = FnSig { params: Vec::with_capacity(inputs.len()), ret: Ty::Unit };
+            let mut resolved = true;
+            for input in inputs {
+                match ty_of(store, res, module, input, &scope, "a call-trait bound", span, diags) {
+                    Some(ty) => sig.params.push(ty),
+                    None => resolved = false,
+                }
+            }
+            match ty_of(store, res, module, ret, &scope, "a call-trait bound", span, diags) {
+                Some(ty) => sig.ret = ty,
+                None => resolved = false,
+            }
+            if resolved {
+                *call = Some(CallBound { kind, sig });
+            }
+        }
+        // `I: IntoIterator<Item = Comparator>`: the trait bound is the ordinary one,
+        // and each written argument is a fact about the instantiation's associated
+        // type, resolved here in the scope that holds every parameter of the item.
+        BoundTree::Assoc { name, bindings } => match res.trait_path(store, module, name) {
+            Some(def) => {
+                bounds.push(def);
+                let scope = Scope::plain(all, None);
+                for (assoc_name, src) in bindings {
+                    let Some(ty) = ty_of(store, res, module, src, &scope, "an associated-type binding in a bound", span, diags) else {
+                        return None;
+                    };
+                    assoc.push(AssocBound { trait_def: def, name: assoc_name.clone(), ty });
+                }
+            }
+            None => {
+                diags.error(Code::TRAIT_NOT_FOUND, span, format!("cannot find trait `{name}` in this scope"));
+            }
+        },
+        // `T: 'static` is a promise about what an instantiation may
+        // borrow, and this build tracks no lifetimes: a parameter can be
+        // instantiated with a reference, so the bound cannot be checked and
+        // is refused by name. On an associated type it is checked — the
+        // binding is walked for a borrow, since a reference field is
+        // accepted here (`struct S { r: &i64 }`, rustc's `E0106`).
+        BoundTree::Static => {
+            refusal(diags, span, "the lifetime bound `'static` on a type parameter");
+            return None;
+        }
+        BoundTree::Unsupported(text) => {
+            refusal(diags, span, text);
+            return None;
+        }
+    }
+    Some(())
+}
+
+/// Fold a `where` clause into the parameter set it constrains: `where T: Clone,
+/// U: Iterator` and `<T: Clone, U: Iterator>` are one bound set in rustc, so they
+/// are one here too. A subject that is not a parameter of the item — `Self`, a
+/// concrete type, a higher-ranked predicate — is refused by name with the shape,
+/// rather than dropped.
+fn where_bounds(
+    store: &mut Store,
+    res: &mut Resolution,
+    module: ModuleId,
+    generics: &busty_syntax::GenericsTree,
+    params: &mut [GenericParam],
+    diags: &mut Diags,
+) -> Option<()> {
+    use busty_syntax::{WherePredTree, WhereTarget};
+    for predicate in &generics.where_preds {
+        let WherePredTree { target, bounds, span } = predicate;
+        let index = match target {
+            // A bare name the clause constrains: one of the item's parameters is
+            // the shape this build folds. A name that is not one is a bound on a
+            // type written outright (`where Foo: Clone`), which rustc checks at the
+            // instantiation and this build has no place to put.
+            WhereTarget::Param(name) => match params.iter().position(|param| &param.name == name) {
+                Some(index) => index,
+                None => {
+                    refusal(diags, *span, &format!("a `where` clause on `{name}`, which is not a parameter of the item"));
+                    return None;
+                }
+            },
+            // `where Self: Sized` is a predicate about the implementing type, and
+            // an impl's bound on its own `Self` is not a parameter of this build.
+            WhereTarget::SelfType => {
+                refusal(diags, *span, "a `where` clause on `Self` (`where Self: …`)");
+                return None;
+            }
+            WhereTarget::HigherRanked(text) => {
+                refusal(diags, *span, &format!("the higher-ranked `where` predicate `{text}`"));
+                return None;
+            }
+            WhereTarget::Other(text) => {
+                refusal(diags, *span, &format!("a `where` clause on a type that is not a parameter of the item (`{text}`)"));
+                return None;
+            }
+        };
+        let all: Vec<GenericParam> = params.to_vec();
+        let mut bound_ids = std::mem::take(&mut params[index].bounds);
+        let mut markers = std::mem::take(&mut params[index].markers);
+        let mut call = params[index].call.take();
+        let mut assoc = std::mem::take(&mut params[index].assoc);
+        for bound in bounds {
+            apply_bound(store, res, module, &all, *span, bound, &mut bound_ids, &mut markers, &mut call, &mut assoc, diags)?;
+        }
+        params[index].bounds = bound_ids;
+        params[index].markers = markers;
+        params[index].call = call;
+        params[index].assoc = assoc;
+    }
+    Some(())
 }
 
 /// Key one value name, refusing a second definition of it in the crate (E0428).
@@ -7371,10 +7564,6 @@ fn signature_of(
     item_span: Span,
     diags: &mut Diags,
 ) -> Option<FnSig> {
-    if f.where_clause {
-        refusal(diags, item_span, "a `where` clause");
-        return None;
-    }
     let mut params = Vec::with_capacity(f.params.len() + usize::from(receiver.is_some()));
     if let Some(receiver) = receiver {
         params.push(receiver);
@@ -7530,6 +7719,13 @@ fn register_trait(
         for bound in &assoc.bounds {
             match bound {
                 BoundTree::Static => static_bound = true,
+                // `type Buffer: Encode<Item = u8>`: a binding inside the bound on an
+                // associated type is one level further than a call settles, and is
+                // refused by name rather than accepted as the bare trait.
+                BoundTree::Assoc { .. } => {
+                    refusal(diags, assoc.span, "an associated-type binding in a bound on an associated type (`Trait<Item = T>`)");
+                    return;
+                }
                 BoundTree::Trait(name) => match res.trait_path(store, module, name) {
                     Some(def) => bounds.push(def),
                     None if marker_bound(name) => {}
@@ -7708,10 +7904,6 @@ fn register_impl(
         refusal(diags, span, text);
         return;
     }
-    if tree.generics.where_clause {
-        refusal(diags, span, "a `where` clause");
-        return;
-    }
     if tree.other_items > 0 {
         // A macro item in an `impl` is a different item shape, and this build has
         // no macro that writes items here: dropping the invocation would leave the
@@ -7719,10 +7911,15 @@ fn register_impl(
         refusal(diags, span, "a macro item inside an `impl` block");
         return;
     }
-    let params = match generic_params(store, res, module, &tree.generics, diags) {
+    let mut params = match generic_params(store, res, module, &tree.generics, diags) {
         Some(params) => params,
         None => return,
     };
+    // `impl<T> Show for S<T> where T: Clone` is `impl<T: Clone> Show for S<T>`:
+    // the clause adds to the parameters the header wrote, it does not replace them.
+    if where_bounds(store, res, module, &tree.generics, &mut params, diags).is_none() {
+        return;
+    }
     res.generics.push((impl_def, params.clone()));
 
     let trait_def = match &tree.trait_path {
@@ -8135,6 +8332,12 @@ fn register_impl(
         if !f.generics.params.is_empty() {
             let Some(own) = generic_params(store, res, module, &f.generics, diags) else { continue };
             method_params.extend(own);
+        }
+        // A method's `where` clause constrains its own parameters and the impl's
+        // alike — `fn f<I>(iter: I) where I: IntoIterator` on an `impl<T>` block —
+        // so it folds into the parameter set the call is instantiated from.
+        if where_bounds(store, res, module, &f.generics, &mut method_params, diags).is_none() {
+            continue;
         }
         // A prelude `Deref`/`DerefMut` impl binds `Target` into the dereference row
         // rather than into a user binding row, so the block's own scope names it

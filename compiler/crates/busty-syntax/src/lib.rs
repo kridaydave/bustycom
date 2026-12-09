@@ -535,6 +535,11 @@ pub enum BoundTree {
     /// `F: Fn(i64) -> i64`. `name` is `Fn`, `FnMut` or `FnOnce` as written; a
     /// bound on any other trait's parenthesised form is [`BoundTree::Unsupported`].
     Call { name: String, params: Vec<TySrc>, ret: TySrc },
+    /// `I: IntoIterator<Item = Comparator>`: a trait bound that also says what an
+    /// associated type of the instantiation must be. The bindings are carried, not
+    /// dropped: they are what the bound asks of a type, and a bound read without
+    /// them accepts more than the source wrote.
+    Assoc { name: String, bindings: Vec<(String, TySrc)> },
     /// A bound this compiler does not implement — a lifetime other than
     /// `'static`, a `?Sized` relaxation, a higher-ranked bound — carried so the
     /// refusal names it.
@@ -549,6 +554,30 @@ pub struct GenericParamTree {
     pub bounds: Vec<BoundTree>,
 }
 
+/// The subject of one `where` predicate: what the clause puts a bound on.
+#[derive(Clone, Debug, PartialEq)]
+pub enum WhereTarget {
+    /// `where T: Clone`: a parameter of the list this clause belongs to.
+    Param(String),
+    /// `where Self: Sized`.
+    SelfType,
+    /// `where for<'a> F: Fn(&'a str)`: a higher-ranked predicate, carried as its
+    /// source text so the refusal names the shape.
+    HigherRanked(String),
+    /// `where Vec<T>: Clone`, `where I::Item: Debug`, a lifetime predicate: a
+    /// subject this build does not fold, carried as its source text.
+    Other(String),
+}
+
+/// One predicate of a `where` clause as source wrote it: the subject it constrains
+/// and the bounds it writes there.
+#[derive(Clone, Debug)]
+pub struct WherePredTree {
+    pub target: WhereTarget,
+    pub bounds: Vec<BoundTree>,
+    pub span: Span,
+}
+
 /// A generic parameter list: its parameters, and a parameter kind this build
 /// does not implement (a lifetime, a const generic), named rather than dropped.
 #[derive(Clone, Debug, Default)]
@@ -556,6 +585,10 @@ pub struct GenericsTree {
     pub params: Vec<GenericParamTree>,
     pub unsupported: Option<String>,
     pub where_clause: bool,
+    /// The clause's predicates, in source order: `where T: Clone, U: Iterator` is
+    /// the same bound set `<T: Clone, U: Iterator>` writes, so it is carried rather
+    /// than only counted.
+    pub where_preds: Vec<WherePredTree>,
 }
 
 impl GenericsTree {
@@ -2253,6 +2286,27 @@ fn bound_tree(bound: &syn::TypeParamBound) -> BoundTree {
                         _ => BoundTree::Unsupported(format!("the bound `{}`", quote::quote!(#trait_bound))),
                     }
                 }
+                // `I: IntoIterator<Item = Comparator>`: every argument binding an
+                // associated type is carried, because those arguments are what the
+                // bound asks of the instantiation. An argument that is not such a
+                // binding (`Foo<i64>` positionally, a lifetime argument) is a shape
+                // this build does not read, and is named rather than truncated.
+                Some(syn::PathArguments::AngleBracketed(arguments)) if !arguments.args.is_empty() => {
+                    let bindings: Option<Vec<(String, TySrc)>> = arguments
+                        .args
+                        .iter()
+                        .map(|argument| match argument {
+                            syn::GenericArgument::AssocType(binding) => {
+                                Some((binding.ident.to_string(), ty_src(&binding.ty)))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    match bindings {
+                        Some(bindings) => BoundTree::Assoc { name, bindings },
+                        None => BoundTree::Unsupported(format!("the bound `{}`", quote::quote!(#trait_bound))),
+                    }
+                }
                 _ => BoundTree::Trait(name),
             }
         }
@@ -2292,7 +2346,59 @@ fn generics_tree<S: SpanSource>(generics: &syn::Generics, lines: &S, file: FileI
             }
         }
     }
-    GenericsTree { params, unsupported, where_clause: generics.where_clause.is_some() }
+    let where_preds = generics.where_clause.as_ref().map(|clause| where_preds_tree(clause, lines, file)).unwrap_or_default();
+    GenericsTree { params, unsupported, where_clause: generics.where_clause.is_some(), where_preds }
+}
+
+/// A `where` clause's predicates, each against the parameter list it belongs to: a
+/// subject that is one of the parameters is folded into that parameter's bounds, and
+/// everything else keeps its source text so a refusal can name it.
+#[cfg(feature = "syn-frontend")]
+fn where_preds_tree<S: SpanSource>(
+    clause: &syn::WhereClause,
+    lines: &S,
+    file: FileId,
+) -> Vec<WherePredTree> {
+    use quote::ToTokens;
+    use syn::spanned::Spanned;
+    clause
+        .predicates
+        .iter()
+        .map(|predicate| match predicate {
+            syn::WherePredicate::Type(predicate) => {
+                let bounds = predicate.bounds.iter().map(bound_tree).collect();
+                let target = match &predicate.bounded_ty {
+                    // `for<'a> F: Fn(&'a str)`: the binder scopes the predicate, and
+                    // this build tracks no lifetimes.
+                    _ if predicate.lifetimes.is_some() => WhereTarget::HigherRanked(quote::quote!(#predicate).to_string()),
+                    // A bare name: a parameter of the item, `Self`, or a type the
+                    // clause names outright. Whether it is one of the item's
+                    // parameters is a fact about the item — a method's clause may
+                    // name one of its impl's — so the name is carried and resolution
+                    // decides.
+                    syn::Type::Path(path) if path.qself.is_none() && path.path.segments.len() == 1 => {
+                        let name = path.path.segments[0].ident.to_string();
+                        if name == "Self" {
+                            WhereTarget::SelfType
+                        } else {
+                            WhereTarget::Param(name)
+                        }
+                    }
+                    other => WhereTarget::Other(quote::quote!(#other).to_string()),
+                };
+                WherePredTree {
+                    span: lines.span_of(predicate.bounded_ty.span(), file),
+                    target,
+                    bounds,
+                }
+            }
+            other => WherePredTree {
+                span: lines.span_of(other.span(), file),
+                target: WhereTarget::Other(quote::quote!(#other).to_string()),
+                bounds: Vec::new(),
+            },
+        })
+        .collect()
 }
 
 #[cfg(feature = "syn-frontend")]
