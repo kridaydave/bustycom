@@ -4930,8 +4930,16 @@ mod tests {
             s.diags.items()
         );
 
+        // A crate-level `#![cfg(…)]` that does not hold is not a refusal: rustc
+        // compiles the crate as one with no items at all, so the item under it
+        // does not exist and nothing is judged.
+        let empty = write_crate("#![cfg(any())]\npub fn one() -> u8 { 1 }\n");
+        let inv = inv_for(&empty, "--crate-type lib --emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
+        assert_eq!(s.items_checked, 0, "the item under a false crate-level `#![cfg]` does not exist");
+
         for (source, named) in [
-            ("#![cfg(any())]\npub fn one() -> u8 { 1 }\n", "the crate-level `#![cfg]`"),
             // `cfg_attr` is evaluated, not refused: its predicate decides which of
             // its attributes exist, so the one it contributes is judged by name.
             ("#![cfg_attr(not(feature = \"std\"), no_main)]\npub fn one() -> u8 { 1 }\n", "the crate-level `#![no_main]`"),

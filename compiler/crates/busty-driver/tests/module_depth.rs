@@ -181,3 +181,55 @@ fn a_chain_at_the_bound_builds_and_one_file_deeper_is_refused() {
     let _ = std::fs::remove_dir_all(&over);
     let _ = std::fs::remove_dir_all(&out);
 }
+
+/// A module file whose own header gates it off is an empty module, which is what
+/// rustc makes of it: `log 0.4.22`'s `src/serde.rs` opens with
+/// `#![cfg(feature = "serde")]`, and a build without that feature compiles it as a
+/// module with no items. The body below would not type-check if it were lowered,
+/// so a build that ignored the header fails here rather than reading the file.
+#[test]
+fn a_module_file_gated_off_by_its_header_contributes_no_items() {
+    let dir = std::env::temp_dir().join(format!("bustc-mod-header-cfg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    std::fs::write(dir.join("main.rs"), "mod live;\nmod gated;\n\nfn main() {\n    println!(\"{}\", live::VALUE);\n}\n")
+        .expect("the root file");
+    std::fs::write(dir.join("live.rs"), "pub const VALUE: &str = \"live\";\n").expect("the live module");
+    std::fs::write(
+        dir.join("gated.rs"),
+        "#![cfg(feature = \"on\")]\n\npub fn broken() -> u8 {\n    \"this is not a u8\"\n}\n",
+    )
+    .expect("the gated module");
+    let out = std::env::temp_dir().join(format!("bustc-mod-header-cfg-out-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&out).expect("an output directory");
+
+    let build = |cfg: &[&str]| {
+        let mut cmd = Command::new(bustc());
+        cmd.args(["--crate-name", "probe", "--edition=2024", "--crate-type", "bin", "--emit=link"])
+            .args(["--error-format=json", "--out-dir"])
+            .arg(&out);
+        for spec in cfg {
+            cmd.arg("--cfg").arg(spec);
+        }
+        cmd.arg(dir.join("main.rs")).output().expect("bustc runs")
+    };
+
+    // The feature is off, so the gated file contributes no items and the type
+    // error in its body is never reached.
+    let off = build(&[]);
+    assert_eq!(off.status.code(), Some(0), "a gated-off module file is an empty module:\n{}", String::from_utf8_lossy(&off.stderr));
+    let ran = Command::new(out.join("probe")).output().expect("the program runs");
+    assert_eq!(ran.status.code(), Some(0), "{}", String::from_utf8_lossy(&ran.stderr));
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), "live\n", "the live module is what ran");
+
+    // The feature is on, so the same file is lowered — and its body is refused. The
+    // header decided, rather than the file having been skipped for existing.
+    let on = build(&["feature=\"on\""]);
+    assert_eq!(on.status.code(), Some(1), "a gated-on module file is lowered:\n{}", String::from_utf8_lossy(&on.stderr));
+    let stderr = String::from_utf8_lossy(&on.stderr);
+    assert!(stderr.contains("E0308"), "the body's type error is the one reported:\n{stderr}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&out);
+}

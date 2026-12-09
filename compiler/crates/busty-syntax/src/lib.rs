@@ -1727,15 +1727,20 @@ impl Frontend for SynFrontend {
                 // item's attributes get, because a real crate's root uses it:
                 // semver opens with `#![cfg_attr(not(feature = "std"), no_std)]`,
                 // which is `no_std` when the feature is off and nothing when it is
-                // on. What survives is carried by name for the driver to judge; a
-                // `#![cfg(…)]` that is false leaves the crate empty, and rather
-                // than compile nothing silently it is carried as `cfg` and refused
-                // by name. A doc comment (`//!`) decides nothing and is dropped by
-                // the same pass.
+                // on. What survives is carried by name for the driver to judge. A
+                // doc comment (`//!`) decides nothing and is dropped by the same
+                // pass.
                 let mut resolved = Vec::new();
                 let attrs: Vec<String> = match push_attrs(&ast.attrs, &self.cfg, &mut resolved) {
                     Some(()) => resolved.into_iter().map(|attr| attr.path).collect(),
-                    None => vec!["cfg".to_owned()],
+                    // A `#![cfg(…)]` that does not hold is the file's verdict, not
+                    // its header: rustc compiles the file as empty, so a module file
+                    // contributes no items to the module that declared it and a
+                    // crate root is a crate with none — `log 0.4.22`'s
+                    // `src/serde.rs` opens with `#![cfg(feature = "serde")]` and is
+                    // exactly that. Nothing is carried to the driver, because the
+                    // items the attribute governed never existed.
+                    None => return Some(ParsedFile { file, items: Vec::new(), attrs: Vec::new() }),
                 };
                 Some(ParsedFile { file, items, attrs })
             }
