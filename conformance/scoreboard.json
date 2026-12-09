@@ -4,7 +4,7 @@
   "subject": {
     "corpus": "conformance/corpus",
     "cases": 450,
-    "sha256": "5aa83a286b3bdd5d62ca17a896871a9e2396d4850a53ba2325ed0be3f2cf6062"
+    "sha256": "813d1d6b856533044ad66ab920f34ec9f9bc9cdabf2dadf6343396120db495df"
   },
   "compilers": {
     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
@@ -12,9 +12,9 @@
     "bustc": "rustc 1.99.0 (busty compiler 0.1.0)",
     "bustc_sha256": "268007710232627b"
   },
-  "host": "runnervmdxvd2",
-  "measured_at": "2026-12-09T20:41:00Z",
-  "run_s": 235.7,
+  "host": "ip-10-0-140-246",
+  "measured_at": "2026-12-09T21:32:32Z",
+  "run_s": 162.4,
   "totals": {
     "cases": 450,
     "passed": 413,
