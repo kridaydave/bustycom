@@ -2620,6 +2620,21 @@ pub fn builtin_trait_module(qualifier: &str) -> bool {
     )
 }
 
+/// The sets of names an impl of a builtin trait may satisfy: it is complete when
+/// it writes every name in *one* of these. Only `PartialOrd` has more than one
+/// set, and for rustc's reason: the library requires `partial_cmp` and *provides*
+/// `lt`/`le`/`gt`/`ge` from it, while this build's own `#[derive(PartialOrd)]` and
+/// the impls already in the corpus write the four comparisons and nothing else.
+/// Accepting only rustc's set would refuse every existing impl, and accepting only
+/// the four refuses `semver`'s hand-written `fn partial_cmp(..) -> Option<Ordering>`
+/// with four E0046s.
+pub fn builtin_trait_alternatives(name: &str) -> Option<&'static [&'static [&'static str]]> {
+    match name {
+        "PartialOrd" => Some(&[&["partial_cmp"], &["lt", "le", "gt", "ge"]]),
+        _ => None,
+    }
+}
+
 /// The methods a builtin trait requires of an impl. An `impl` missing one is
 /// rustc's E0046, which is what keeps `impl From<u8> for S {}` from compiling.
 pub fn builtin_trait_required(name: &str) -> &'static [&'static str] {
@@ -7707,11 +7722,23 @@ fn register_impl(
     if let Some(trait_def) = trait_def {
         if let Some(name) = res.trait_of(trait_def).map(|trait_def| trait_def.name.clone()) {
             if builtin_trait(&name) && res.trait_of(trait_def).is_some_and(|t| t.methods.is_empty()) {
-                let missing: Vec<&str> = builtin_trait_required(&name)
-                    .iter()
-                    .copied()
-                    .filter(|method| !tree.methods.iter().any(|f| f.name == *method))
-                    .collect();
+                // A trait with alternative shapes is complete when any one shape
+                // is written in full; the report names the set left least undone,
+                // so `impl PartialOrd` writing neither shape still says which four
+                // comparisons rustc's derive would have written.
+                let wrote = |method: &&str| tree.methods.iter().any(|f| f.name == *method);
+                let alternative = builtin_trait_alternatives(&name).map(|sets| {
+                    sets.iter()
+                        .min_by_key(|set| set.iter().filter(|method| !wrote(method)).count())
+                        .copied()
+                        .unwrap_or(&[])
+                });
+                let required: &[&str] = match alternative {
+                    Some(set) if set.iter().all(wrote) => &[],
+                    Some(set) => set,
+                    None => builtin_trait_required(&name),
+                };
+                let missing: Vec<&str> = required.iter().copied().filter(|method| !wrote(&method)).collect();
                 if !missing.is_empty() {
                     diags.error(
                         Code::MISSING_TRAIT_ITEM,
@@ -7731,16 +7758,25 @@ fn register_impl(
     // concrete one. An inherent impl is only for a struct or an enum this crate
     // declares — a primitive has no fields to project.
     let scope = Scope::plain(&params, None);
-    let self_ty = match ty_of(
-        store,
-        res,
-        module,
-        &tree.self_ty,
-        &scope,
-        "the type an `impl` block is for",
-        tree.self_ty_span,
-        diags,
-    ) {
+    // `impl Trait for str`: `str` is unsized, and this build spells the value it is
+    // reached through — `&str`, two words — as `Ty::Str`. An impl block is the one
+    // other place rustc allows the bare name, so the header takes the same type its
+    // `&self` receiver has (`type Target = str` is the third, and #129 landed it).
+    // An inherent `impl str` stays refused: a primitive has no fields to project.
+    let header_ty = match (&tree.self_ty, trait_def.is_some()) {
+        (TySrc::Str, true) => Some(Ty::Str),
+        _ => ty_of(
+            store,
+            res,
+            module,
+            &tree.self_ty,
+            &scope,
+            "the type an `impl` block is for",
+            tree.self_ty_span,
+            diags,
+        ),
+    };
+    let self_ty = match header_ty {
         Some(Ty::Adt(def)) => Ty::Adt(def),
         Some(other) if trait_def.is_some() => other,
         Some(other) => {
@@ -7996,6 +8032,9 @@ fn register_impl(
                     (ReceiverKind::Value, self_ty) => self_ty,
                     (ReceiverKind::Ref, Ty::Adt(def)) => Ty::Ref { def, mutable: false },
                     (ReceiverKind::MutRef, Ty::Adt(def)) => Ty::Ref { def, mutable: true },
+                    // `impl Trait for str`: `&self` is the `&str` view, which is the
+                    // value this build already has for it. `&mut str` stays refused.
+                    (ReceiverKind::Ref, Ty::Str) => Ty::Str,
                     (_, other) => {
                         refusal(
                             diags,

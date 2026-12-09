@@ -124,6 +124,18 @@ pub mod core {
             value: T,
         }
 
+        // `core::mem::MaybeUninit` is `Copy` exactly when its payload is, which is
+        // the bound rustc's own impl carries: itoa's `Buffer` holds
+        // `[MaybeUninit<u8>; 40]` as a field and implements `Copy`, and without this
+        // the field is not copyable and the impl is `E0204`.
+        impl<T: Copy> Copy for MaybeUninit<T> {}
+
+        impl<T: Copy> Clone for MaybeUninit<T> {
+            fn clone(&self) -> MaybeUninit<T> {
+                MaybeUninit { value: self.value }
+            }
+        }
+
         impl<T> MaybeUninit<T> {
             pub fn uninit() -> Self {
                 __busty_uninit()
@@ -712,6 +724,16 @@ pub mod core {
 
         pub trait Hash {
             fn hash<H: Hasher>(&self, state: &mut H);
+        }
+
+        /// `impl Hash for str`: rustc's own impl, and the one a crate reaches when
+        /// it hashes a string it only borrows — `self.as_str().hash(state)`. `str`
+        /// here is the `&str` view this build spells as one value, so this impl is
+        /// also the `&str` one; declaring both would be one type twice.
+        impl Hash for str {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                state.write_str(self);
+            }
         }
     }
 

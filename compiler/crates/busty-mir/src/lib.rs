@@ -1895,6 +1895,16 @@ impl Builder<'_> {
                     // The method takes a reference: borrow the receiver's own
                     // place, so a `&mut self` method writes through the caller's
                     // value and not through a copy of it.
+                    // A `&self` on a two-word unsized view needs no borrow to
+                    // form: `&str` *is* the `{ ptr, len }` pair, and the checker
+                    // gives the callee that same pair as its `self`, so the value
+                    // is handed over as it stands.
+                    Some(_) if matches!(receiver.ty, Ty::Str) => {
+                        let value = self.lower_expr(receiver)?;
+                        let temp = self.temp(Ty::Str);
+                        self.assign(temp, Rvalue::Use(value));
+                        Operand::Copy(temp)
+                    }
                     Some(_) => {
                         let (mut place, owned) = self.receiver_place(receiver)?;
                         let referent = match receiver.ty {
@@ -3351,13 +3361,13 @@ mod tests {
         }
     }
 
-    /// `fn f() -> () { text.constant(); }` where `text: str` and `constant` takes
-    /// `&self`: the shape TBE-242's probe found, which the checker types and the
-    /// lowerer has no MIR for. A method reached through a reference to an
-    /// unsized `str` is not a shape this build lowers, and the point of the test
-    /// is that the body says so instead of lowering the part before it.
-    fn body_with_an_unsupported_statement() -> CheckedBody {
-        let receiver = TExpr { ty: Ty::Str, span: Span::DUMMY, kind: TExprKind::Local(0) };
+    /// `fn f() -> () { text.constant(); }`: a method whose `self` is a two-word
+    /// view the lowerer has no receiver convention for. Which view that is changes
+    /// as conventions are added (`str` gained one, and the fixture below walks
+    /// candidates rather than naming one), and what the test asserts is the
+    /// property that must hold for *whichever* shape the lowerer cannot lower.
+    fn body_with_an_unsupported_statement(receiver_ty: Ty) -> CheckedBody {
+        let receiver = TExpr { ty: receiver_ty, span: Span::DUMMY, kind: TExprKind::Local(0) };
         let call = TExpr {
             ty: Ty::Int(IntTy::U64),
             span: Span::DUMMY,
@@ -3369,16 +3379,16 @@ mod tests {
                 args: Vec::new(),
             },
         };
-        body(Some(TStmt::Expr(call)))
+        body_with(Some(TStmt::Expr(call)), receiver_ty)
     }
 
-    fn body(stmt: Option<TStmt>) -> CheckedBody {
+    fn body_with(stmt: Option<TStmt>, receiver_ty: Ty) -> CheckedBody {
         CheckedBody {
             owner: 0,
             body: 0,
             ty: Ty::Unit,
             sig: busty_store::FnSig { params: Vec::new(), ret: Ty::Unit },
-            locals: vec![local("text", Ty::Str), local("t0", Ty::Int(IntTy::U64))],
+            locals: vec![local("text", receiver_ty), local("t0", Ty::Int(IntTy::U64))],
             params: Vec::new(),
             block: TBlock { stmts: stmt.into_iter().collect(), tail: None, ty: Ty::Unit, diverges: false },
             closure: None,
@@ -3390,19 +3400,47 @@ mod tests {
     /// A statement the lowerer cannot lower is a refusal naming the item, never a
     /// body that stops part way: the statements after it would never run, and a
     /// binary built from the part that lowered prints less and exits 0.
+    ///
+    /// The candidates are the two-word views a receiver can have; the test takes
+    /// the first the lowerer still refuses. When every one of them lowers there is
+    /// no shape left that exercises this path, and the test says so instead of
+    /// passing on nothing.
     #[test]
     fn a_body_that_cannot_be_lowered_is_refused_by_name() {
         let (store, res) = empty_crate();
-        let checked = body_with_an_unsupported_statement();
-        let mut diags = Diags::new();
-        let built = build(&store, &res, &checked, checked.body, &mut diags);
-        assert!(built.is_none(), "a body that cannot be lowered produced MIR anyway");
-        let errors: Vec<&busty_diag::Diagnostic> =
-            diags.items().iter().filter(|d| d.code == Some(Code::NOT_BUILT)).collect();
-        assert_eq!(errors.len(), 1, "expected one BUSTY001, got {:?}", diags.items());
-        let message = &errors[0].message;
-        assert!(message.contains("def 0"), "the refusal does not name the item: {message}");
-        assert!(message.contains("shorter function"), "the refusal does not say what it avoids: {message}");
+        let candidates = [
+            Ty::Str,
+            Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false },
+            Ty::String,
+            Ty::Vec { elem: ElemTy::Int(IntTy::U8) },
+        ];
+        let mut refusals = 0;
+        for receiver_ty in candidates {
+            let checked = body_with_an_unsupported_statement(receiver_ty);
+            let mut diags = Diags::new();
+            let built = build(&store, &res, &checked, checked.body, &mut diags);
+            if built.is_some() {
+                // A receiver the lowerer now handles: the body's MIR exists, and
+                // the guard had nothing to report.
+                assert_eq!(diags.errors(), 0, "built {:?} and still reported an error: {:?}", receiver_ty, diags.items());
+                continue;
+            }
+            refusals += 1;
+            let errors: Vec<&busty_diag::Diagnostic> =
+                diags.items().iter().filter(|d| d.code == Some(Code::NOT_BUILT)).collect();
+            assert_eq!(errors.len(), 1, "expected one BUSTY001 for {:?}, got {:?}", receiver_ty, diags.items());
+            let message = &errors[0].message;
+            assert!(message.contains("def 0"), "the refusal for {:?} does not name the item: {message}", receiver_ty);
+            assert!(
+                message.contains("shorter function"),
+                "the refusal for {:?} does not say what it avoids: {message}",
+                receiver_ty
+            );
+        }
+        assert!(
+            refusals > 0,
+            "every candidate receiver lowers now, so this fixture exercises nothing: give it a shape the lowerer still refuses"
+        );
     }
 
     /// The same body without the statement lowers: the refusal above is the
@@ -3410,7 +3448,7 @@ mod tests {
     #[test]
     fn a_body_that_lowers_is_built() {
         let (store, res) = empty_crate();
-        let checked = body(None);
+        let checked = body_with(None, Ty::Str);
         let mut diags = Diags::new();
         let built = build(&store, &res, &checked, checked.body, &mut diags);
         assert!(built.is_some(), "a body of one unit statement did not lower: {:?}", diags.items());
