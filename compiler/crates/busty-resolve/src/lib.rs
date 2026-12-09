@@ -296,6 +296,10 @@ pub struct TraitMethod {
     pub receiver: Option<ReceiverKind>,
     pub params: Vec<Ty>,
     pub ret: Ty,
+    /// The parameters the *method* declares, in the positions after the trait's
+    /// own: `trait Hash { fn hash<H: Hasher>(&self, state: &mut H); }` is one
+    /// parameter at position 1, and an impl settles it at each call.
+    pub own_params: Vec<GenericParam>,
     pub span: Span,
 }
 
@@ -3847,6 +3851,7 @@ fn ensure_builtin_trait(store: &mut Store, res: &mut Resolution, name: &str) -> 
             receiver: None,
             params: Vec::new(),
             ret: Ty::Unit,
+            own_params: Vec::new(),
             span: Span::DUMMY,
         })
         .collect();
@@ -7348,6 +7353,7 @@ fn prelude_trait(store: &mut Store, res: &mut Resolution, path: &str) -> Option<
             receiver: Some(receiver),
             params: Vec::new(),
             ret: Ty::Unit,
+            own_params: Vec::new(),
             span: Span::DUMMY,
         }],
         consts: Vec::new(),
@@ -7486,10 +7492,17 @@ fn register_trait(
             return;
         }
         seen.push(method.f.name.clone());
+        // A method's own parameters come after the trait's, in that order, because
+        // that is the order a call names them in — the same rule `register_impl`
+        // follows for an impl's methods.
+        let mut method_params = res.params(def).to_vec();
+        let mut own_params = Vec::new();
         if !method.f.generics.params.is_empty() {
-            refusal(diags, method.f.name_span, "a generic trait method");
-            return;
+            let Some(own) = generic_params(store, res, module, &method.f.generics, diags) else { return };
+            method_params.extend(own.iter().cloned());
+            own_params = own;
         }
+        let method_scope = Scope { params: &method_params, self_ty: Some(self_ty), self_trait: Some(def), bindings: &[] };
         let mut params = Vec::with_capacity(method.f.params.len());
         let mut failed = false;
         for param in &method.f.params {
@@ -7498,7 +7511,7 @@ fn register_trait(
                 res,
                 module,
                 &param.ty,
-                &scope,
+                &method_scope,
                 &format!("the type of parameter `{}` of `{}`", param.name, method.f.name),
                 param.span,
                 diags,
@@ -7512,7 +7525,7 @@ fn register_trait(
             res,
             module,
             &method.f.ret,
-            &scope,
+            &method_scope,
             &format!("the return type of `{}`", method.f.name),
             method.f.name_span,
             diags,
@@ -7526,6 +7539,7 @@ fn register_trait(
             receiver: method.f.receiver.map(|receiver| receiver.kind),
             params,
             ret,
+            own_params,
             span: method.f.name_span,
         });
     }
@@ -7990,7 +8004,14 @@ fn register_impl(
                 Ty::Adt(def) => def,
                 _ => impl_def,
             },
-            vis: f.visibility.clone(),
+            // A method an `impl Trait for …` block writes is as visible as the trait
+            // itself: rustc forbids a visibility qualifier there and makes the method
+            // reachable wherever the trait is. An inherent method keeps what it was
+            // written with.
+            vis: match trait_def {
+                Some(_) => Vis::Public,
+                None => f.visibility.clone(),
+            },
             at: module,
             impl_params: params.clone(),
             own_params: method_params[params.len()..].to_vec(),
