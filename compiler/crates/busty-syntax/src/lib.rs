@@ -3629,13 +3629,13 @@ fn stmt_tree_inner<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> Stm
         // computed, and a constant expression has nothing to compute twice.
         syn::Stmt::Item(syn::Item::Const(c)) if c.attrs.is_empty() => StmtTree {
             span,
-            form: StmtForm::Let {
+            form: StmtForm::Let(Box::new(LetStmt {
                 name: c.ident.to_string(),
                 name_span: lines.span_of(c.ident.span(), file),
                 mutable: false,
                 ty: Some(ty_src(&c.ty)),
                 init: Some(expr_tree(&c.expr, lines, file)),
-            },
+            })),
         },
         syn::Stmt::Item(_) => StmtTree { span, form: StmtForm::Unsupported("a nested item".to_owned()) },
         syn::Stmt::Expr(expr, _) => StmtTree { span, form: StmtForm::Expr(expr_tree(expr, lines, file)) },

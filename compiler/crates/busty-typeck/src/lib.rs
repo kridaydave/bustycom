@@ -7496,7 +7496,8 @@ self.is_place(base)
                     // from; a named one keeps its own and is unified below.
                     let hint = FnSig { params: Vec::new(), ret: elem_ty };
                     let closure = match &args[0].kind {
-                        ExprKind::Closure { params, body, by_move, ret } => {
+                        ExprKind::Closure(payload) => {
+                            let ClosureExpr { params, body, by_move, ret } = &**payload;
                             self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
                         }
                         _ => self.check_expr(&args[0], None)?,
@@ -12250,7 +12251,7 @@ self.is_place(base)
         }
         // A function item where a function pointer is expected is one coercion a
         // value of that type has, and it happens before the types are compared.
-        if let (ExprKind::Path { .. }, Some(Ty::FnPtr(_))) = (&expr.kind, expected.map(|ty| self.representative(ty))) {
+        if let (ExprKind::Path(_), Some(Ty::FnPtr(_))) = (&expr.kind, expected.map(|ty| self.representative(ty))) {
             if let Some(def) = match &expr.kind {
                 ExprKind::Path(payload) => {
                     let PathExpr { segments, .. } = &**payload;
@@ -15161,8 +15162,8 @@ out.push(segments.join("::"))
             // A byte-string literal names nothing: its bytes are the value.
             ExprKind::ByteStr(_) => {}
             ExprKind::Panic { .. }
-            | ExprKind::QualifiedPath { .. }
-            | ExprKind::Path { .. }
+            | ExprKind::QualifiedPath(_)
+            | ExprKind::Path(_)
             | ExprKind::Int { .. }
             | ExprKind::Float { .. }
             | ExprKind::Bool(_)

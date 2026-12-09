@@ -170,7 +170,7 @@ impl<'a> Checker<'a> {
         // A chain's receiver is a call, never a bare name: `v.iter().map(f)` is one
         // loop, while `it.count()` on a name is the value path below, where a `Vec`
         // this build's iterator is has the consumer as a method of its own.
-        if !is_iter_name(name) || !matches!(receiver.kind, ExprKind::MethodCall { .. }) || !self.chain_rooted(receiver) {
+        if !is_iter_name(name) || !matches!(receiver.kind, ExprKind::MethodCall(_)) || !self.chain_rooted(receiver) {
             return Ok(None);
         }
         let mut prelude = Vec::new();
