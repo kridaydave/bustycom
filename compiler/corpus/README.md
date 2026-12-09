@@ -116,6 +116,7 @@ comparison. Neither is a discovery.
 | `p53_type_args_on_type` | a type's type arguments are its call's: `MaybeUninit::<u8>::uninit()` and `MaybeUninit::<u16>::uninit()` with `size_of_val` reading the instantiation back (one byte and two), and the same spelling on a crate-declared generic |
 | `p53_lifetimes` | a lifetime as a generic parameter and an erased one: `struct Borrowed<'a>` with `&'a str` fields, `impl<'a>` methods, a `'b: 'a` bound, a `for<'a> Fn(&'a str)` where-clause, and `#[derive(Clone, Debug, PartialEq)]` on the type |
 | `p54_str_order` | `&str` ordered by bytes: a difference inside the shorter string decides, a tie there is the shorter one first, empty against non-empty, a pair differing only past the shorter length, the whole `< <= > >=` family on equal strings, and the same order through `#[derive(PartialOrd, Ord)]` on a `&str` field |
+| `p54_array_of_instantiation` | an array whose element is a written instantiation: `[MaybeUninit::<u8>::uninit(); 4]` and `[MaybeUninit::<u16>::uninit(); 3]` with a payload read back at the element's own width, and a repeat over a `Copy` struct |
 
 <!-- /corpus:programs -->
 
