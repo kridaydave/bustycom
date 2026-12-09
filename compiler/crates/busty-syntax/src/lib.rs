@@ -1084,6 +1084,24 @@ impl BodyTree {
     }
 }
 
+/// Release every item's token stream, and its modules' too.
+///
+/// An item keeps its own `to_token_stream()` from the parse onward because a
+/// `macro_rules!` matcher reads token trees and nothing reads source text. Once
+/// expansion is over, no phase looks at an item's source again — lowering reads the
+/// typed tree, registration reads signatures — so what is left is a second copy of
+/// the crate held to the end of the compile for no reader.
+pub fn drop_tokens(items: &mut [ItemTree]) {
+    for item in items.iter_mut() {
+        item.tokens = proc_macro2::TokenStream::new();
+        if let ItemData::Mod(tree) = &mut item.data {
+            if let Some(inner) = &mut tree.items {
+                drop_tokens(inner);
+            }
+        }
+    }
+}
+
 /// Inline bytes of the token streams this item list still holds: the whole crate's
 /// source, kept as token trees.
 ///
