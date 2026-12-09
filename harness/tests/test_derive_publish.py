@@ -7,8 +7,10 @@ refused — with git and `gh` replaced by a scripted shell, so neither needs a r
 a token or a compiler.
 """
 
+import json
 import os
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
@@ -58,9 +60,27 @@ class Shell:
 
 class PublishTest(unittest.TestCase):
 
+    def setUp(self):
+        # The fallback path copies files, so every test gets a tree of its own: a
+        # test that pointed this at the checkout wrote the fake `git show` answer
+        # ("{}") over the committed artifacts and took nine derived-gate tests down
+        # behind it.
+        self.tree = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tree.cleanup)
+        for path in derive_publish.FILES:
+            target = os.path.join(self.tree.name, path)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target, "w", encoding="utf-8") as f:
+                f.write("committed\n")
+
+    def tree_file(self, path):
+        with open(os.path.join(self.tree.name, path), encoding="utf-8") as f:
+            return f.read()
+
     def run_publish(self, shell, moved=None):
         notes = []
         code = derive_publish.publish(shell, notes.append, run_url="https://example/run/1",
+                                      root=self.tree.name,
                                       moved=moved if moved is not None else
                                       [(["conformance/scoreboard.json"], True),
                                        (["compiler/corpus/README.md"], True),
@@ -130,6 +150,46 @@ class PublishTest(unittest.TestCase):
                              sorted(["README.md", "compiler/corpus/README.md",
                                      "compiler/corpus/floor.tsv", "conformance/floor.json",
                                      "conformance/scoreboard.json"]), argv)
+
+    def test_an_empty_read_is_a_failure_and_writes_nothing(self):
+        # A `git show` that answers with nothing must never become a committed
+        # artifact: writing it back over the file is how a branch lands an emptied
+        # scoreboard and the nine derived-gate tests behind it fail.
+        class Empty(Shell):
+            def __call__(self, argv):
+                if argv[:2] == ["git", "show"]:
+                    self.calls.append(argv)
+                    return 0, ""
+                return Shell.__call__(self, argv)
+
+        shell = Empty(push_master=(1, "GH006"))
+        before = {path: self.tree_file(path) for path in derive_publish.FILES}
+        code, notes = self.run_publish(shell)
+        self.assertEqual(code, 2, notes)
+        self.assertTrue(any("came back empty" in note for note in notes), notes)
+        self.assertEqual(shell.ran("gh"), [], "nothing found, so nothing to open")
+        after = {path: self.tree_file(path) for path in derive_publish.FILES}
+        self.assertEqual(before, after, "a refused read must leave every artifact as it was")
+
+    def test_a_read_that_is_not_json_is_a_failure(self):
+        class Truncated(Shell):
+            def __call__(self, argv):
+                if argv[:2] == ["git", "show"]:
+                    self.calls.append(argv)
+                    return 0, '{"cases": [1, 2'
+                return Shell.__call__(self, argv)
+
+        shell = Truncated(push_master=(1, "GH006"))
+        code, notes = self.run_publish(shell)
+        self.assertEqual(code, 2, notes)
+        self.assertTrue(any("is not JSON" in note for note in notes), notes)
+
+    def test_the_fallback_writes_only_inside_the_tree_it_is_given(self):
+        shell = Shell(push_master=(1, "GH006"))
+        code, notes = self.run_publish(shell)
+        self.assertEqual(code, 0, notes)
+        for path in derive_publish.FILES:
+            self.assertEqual(self.tree_file(path), "{}", "%s is the fallback's own copy" % path)
 
     def test_the_fallback_failing_is_not_a_success(self):
         shell = Shell(push_master=(1, "GH006"), pr_create=(1, "gh: not authenticated"))

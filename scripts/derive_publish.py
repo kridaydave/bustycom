@@ -71,13 +71,18 @@ def shell_runner(cwd=None):
     return run
 
 
-def publish(run, note, subject=SUBJECT, branch=BRANCH, moved=None, run_url=None):
+def publish(run, note, subject=SUBJECT, branch=BRANCH, moved=None, run_url=None, root=None):
     """Land the derived files and say which door they went through.
 
     `run(argv)` returns `(returncode, output)`; `note(line)` writes one line to the
     job summary. Both are injected so this can be tested without git, GitHub or a
-    compiler — the two paths a derived file can take are the whole of it.
+    compiler — the two paths a derived file can take are the whole of it. `root` is
+    where the files live; it defaults to this checkout and exists so a test can point
+    the fallback at a directory of its own. A test that let it write into the
+    repository emptied the committed artifacts and failed nine derived-gate tests
+    behind it, which is this argument's whole reason.
     """
+    root = ROOT if root is None else root
     moved = groups() if moved is None else moved
     for paths, changed in moved:
         if not changed:
@@ -128,9 +133,19 @@ def publish(run, note, subject=SUBJECT, branch=BRANCH, moved=None, run_url=None)
     try:
         for path in FILES:
             code, body = run(["git", "show", "%s:%s" % (head, path)])
-            if code != 0:
-                note("::error::cannot read %s at %s: %s" % (path, head[:9], body.strip()[:200]))
+            if code != 0 or not body.strip():
+                note("::error::cannot read %s at %s: %s"
+                     % (path, head[:9], body.strip()[:200] or "it came back empty"))
                 return 2
+            # An artifact read back empty or truncated would be written over a
+            # committed one and committed as that. Refuse the shape, not just the
+            # return code: a `git show` that answers with nothing is not a file.
+            if path.endswith(".json"):
+                try:
+                    json.loads(body)
+                except ValueError as exc:
+                    note("::error::%s at %s is not JSON (%s): refusing to write it" % (path, head[:9], exc))
+                    return 2
             target = os.path.join(keep, path)
             os.makedirs(os.path.dirname(target), exist_ok=True)
             with open(target, "w", encoding="utf-8") as f:
@@ -140,7 +155,7 @@ def publish(run, note, subject=SUBJECT, branch=BRANCH, moved=None, run_url=None)
         exists = code == 0
         run(["git", "checkout", "-B", branch, "origin/" + branch if exists else head])
         for path in FILES:
-            shutil.copyfile(os.path.join(keep, path), os.path.join(ROOT, path))
+            shutil.copyfile(os.path.join(keep, path), os.path.join(root, path))
         code, out = run(["git", "status", "--porcelain", "--"] + list(FILES))
         if out.strip():
             run(["git", "add"] + list(FILES))
