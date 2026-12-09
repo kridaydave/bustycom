@@ -4518,9 +4518,12 @@ mod tests {
     }
 
     /// A signature qualifier is carried from the source and refused by name.
-    /// Dropping one would be the silent-acceptance class: `unsafe`/`extern`/`const`/
+    /// Dropping one would be the silent-acceptance class: `unsafe`/`extern`/
     /// `async` decide what calling the function means, so a build that ignored them
-    /// would compile a program rustc rejects and say nothing. (`#[cfg]`, an
+    /// would compile a program rustc rejects and say nothing. (`const` is no longer
+    /// in that list — a `const fn` body is compiled like any other function's, so
+    /// the qualifier decides where the body may be *evaluated* rather than whether
+    /// it is checked at all; see [`a_const_fn_body_is_compiled`].) (`#[cfg]`, an
     /// attribute, is a decision of its own: see
     /// [`a_cfg_is_evaluated_from_the_target_and_the_invocation`].)
     #[test]
@@ -4528,7 +4531,6 @@ mod tests {
         for (source, named) in [
             ("unsafe fn main() { println!(\"x\"); }", "an `unsafe fn`"),
             ("extern \"C\" fn main() { println!(\"x\"); }", "an `extern` function"),
-            ("const fn main() { println!(\"x\"); }", "a `const fn`"),
             ("async fn main() { println!(\"x\"); }", "an `async fn`"),
             ("#![no_main]\nfn main() { println!(\"x\"); }", "crate-level `#![no_main]`"),
             ("fn main() { #[cfg(any())] println!(\"x\"); }", "a statement attribute"),
@@ -4546,6 +4548,23 @@ mod tests {
             assert_eq!(first.code, Some(Code::UNSUPPORTED), "{source}");
             assert!(first.message.contains(named), "{source}: {}", first.message);
         }
+    }
+
+    /// A `const fn` is accepted and its body compiled, which is what makes a
+    /// `const fn` call evaluable at a constant use without the qualifier deciding
+    /// whether the body exists.
+    ///
+    /// The divergence this leaves is stated rather than hidden: rustc checks a
+    /// `const fn` body for const-callability even when nothing evaluates it, so
+    /// `println!` inside one is `E0015` there and accepted here. `const
+    /// fn main() { println!("x"); }` is that program in one line.
+    #[test]
+    fn a_const_fn_body_is_compiled() {
+        let source = "const fn main() { println!(\"x\"); }";
+        let path = write_crate(source);
+        let inv = inv_for(&path, "--emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{source}");
     }
 
     /// A phase that kept errors stops the build, and the build says so.
