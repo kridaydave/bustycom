@@ -166,8 +166,15 @@ jobs:
           # large. The count below excludes it for the same reason, so the check
           # still says the archive holds every path the archive was meant to hold.
           excluded='*/debug/incremental'
-          tree_entries=$(find "$target" -mindepth 1 \( -path "$excluded" -prune \) -o -print | wc -l)
-          tar -cf "$handoff" --exclude="$excluded" -C "$(dirname "$target")" "$(basename "$target")"
+          # MEASUREMENT, not a change to keep: `debug/deps` holds the test
+          # binaries and every rlib. The gate runs `(cd compiler && cargo test)` in
+          # the restored tree and, with the full handoff, cargo answers
+          # `test result: ok. 0 passed … finished in 0.00s` — it compiles nothing.
+          # Without deps it must rebuild whatever a test binary needs. This run
+          # exists to say which, with a wall, before anything is cut for good.
+          deps_excluded='*/debug/deps'
+          tree_entries=$(find "$target" -mindepth 1 \( -path "$excluded" -prune -o -path "$deps_excluded" -prune \) -o -print | wc -l)
+          tar -cf "$handoff" --exclude="$excluded" --exclude="$deps_excluded" -C "$(dirname "$target")" "$(basename "$target")"
           # A partial archive has to read as partial: `tar -t` exits non-zero on a
           # truncated one (`Unexpected EOF in archive`) and zero only after it has
           # consumed the whole file. The count then says the archive holds every
