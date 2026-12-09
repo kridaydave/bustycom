@@ -3520,10 +3520,9 @@ impl<'a> Checker<'a> {
                 // payload. A bare binding or wildcard is not: `let x = &e;` binds
                 // the reference, which is a different type.
                 let binds_the_reference = matches!(pattern, PatTree::Wild | PatTree::Binding { .. });
-                let (pattern_ty, deref) = match &whole_ty {
-                    Ty::Ref { def, .. } => (Ty::Adt(*def), !binds_the_reference),
-                    Ty::AppRef { app, .. } => (Ty::App(*app), !binds_the_reference),
-                    other => (*other, false),
+                let (pattern_ty, deref) = match self.pattern_pointee(whole_ty) {
+                    Some(pointee) => (pointee, !binds_the_reference),
+                    None => (whole_ty, false),
                 };
                 // The clause runs when the pattern did *not* match, so the names
                 // that pattern binds are not in its scope: checking it before the
@@ -3918,6 +3917,12 @@ impl<'a> Checker<'a> {
                 // `unwrap_or(&0)`'s default argument has.
                 Some(other) => match ElemTy::of(other) {
                     Some(elem) if !elem.is_open() => Some(Ty::PrimRef { elem, mutable: *mutable }),
+                    // `&Option<T>`: a builtin container borrowed, whose layout is
+                    // known and whose name lives in the pointee row `Ty::RefTo`
+                    // holds — the reference a `match` reads its pattern through.
+                    _ if matches!(other, Ty::Option { .. }) => {
+                        Some(Ty::RefTo { pointee: self.store.intern_pointee(other), mutable: *mutable })
+                    }
                     _ => {
                         refusal(
                             self.diags,
@@ -5243,11 +5248,28 @@ impl<'a> Checker<'a> {
             Ty::Ref { def, .. } => Some(Ty::Adt(def)),
             Ty::PrimRef { elem, .. } => Some(elem.ty()),
             Ty::AppRef { app, .. } => Some(Ty::App(app)),
+            // `&Option<T>`, `&Vec<T>`, `&[T; N]`: the pointee row names a type that
+            // is not an `Adt`, and the reference is one word to it.
+            Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee).map(|pointee| self.representative(pointee)),
             Ty::GenRef { var, .. } => self
                 .generic
                 .get(var as usize)
                 .and_then(|(bound, _)| *bound)
                 .map(|bound| self.representative(bound)),
+            _ => None,
+        }
+    }
+
+    /// The type a pattern matches when its scrutinee is a reference: rustc's
+    /// default binding mode reads the reference through, so the patterns see what
+    /// it names — a struct, an instantiation, or a container such as `&Option<T>`,
+    /// whose pointee row is where the name lives. `None` means the scrutinee is not
+    /// a reference and its patterns match it as it is.
+    fn pattern_pointee(&self, ty: Ty) -> Option<Ty> {
+        match self.representative(ty) {
+            Ty::Ref { def, .. } => Some(Ty::Adt(def)),
+            Ty::AppRef { app, .. } => Some(Ty::App(app)),
+            Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee).map(|pointee| self.representative(pointee)),
             _ => None,
         }
     }
@@ -9954,10 +9976,9 @@ impl<'a> Checker<'a> {
         // A reference scrutinee is read through, whether it points at the clone an
         // instantiation names or at the template an open application is: the
         // patterns match the variants of the declaration either way.
-        let (scrutinee_ty, deref) = match whole_ty {
-            Ty::Ref { def, .. } => (Ty::Adt(def), true),
-            Ty::AppRef { app, .. } => (Ty::App(app), true),
-            other => (other, false),
+        let (scrutinee_ty, deref) = match self.pattern_pointee(whole_ty) {
+            Some(pointee) => (pointee, true),
+            None => (whole_ty, false),
         };
         if arms.is_empty() {
             // A type with no values has nothing to cover: `match x {}` over an
@@ -12291,14 +12312,15 @@ impl<'a> Checker<'a> {
                     let read_text = field_text(base, field);
                     let base = self.check_expr(base, None)?;
                     let base_ty = self.representative(base.ty);
-                    let (base_ty, deref) = match base_ty {
-                        Ty::Ref { def, .. } => (Ty::Adt(def), true),
-                        Ty::AppRef { app, .. } => (Ty::App(app), true),
-                        Ty::Box(id) => match self.store.pointee_of(id) {
-                            Some(pointee) => (pointee, true),
-                            None => (Ty::Unit, false),
+                    let (base_ty, deref) = match self.pattern_pointee(base_ty) {
+                        Some(pointee) => (pointee, true),
+                        None => match base_ty {
+                            Ty::Box(id) => match self.store.pointee_of(id) {
+                                Some(pointee) => (pointee, true),
+                                None => (Ty::Unit, false),
+                            },
+                            other => (other, false),
                         },
-                        other => (other, false),
                     };
                     let (index, ty) = self.field_of(base_ty, field, *field_span)?;
                     // The base is a temporary, so the copy is the same partial
@@ -12443,6 +12465,14 @@ impl<'a> Checker<'a> {
                     // is settled when the body is finalised and the arguments are
                     // known, which is why it is carried as an applied reference.
                     Ty::App(app) => Ty::AppRef { app, mutable: *mutable },
+                    // `&o` on an `Option<T>`: rustc's type is `&Option<T>`, and the
+                    // option's layout is known, so the borrow is one word over it —
+                    // a `Ty::RefTo` whose pointee row names the option. It is what a
+                    // `match` or `if let` reads its pattern through.
+                    Ty::Option { .. } => Ty::RefTo {
+                        pointee: self.store.intern_pointee(referent),
+                        mutable: *mutable,
+                    },
                     // `&s.v` where `v` is a number: the address of the field,
                     // which is the same pointer the layout already gives it.
                     other => match ElemTy::of(other) {
