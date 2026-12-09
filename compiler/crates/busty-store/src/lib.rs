@@ -339,6 +339,11 @@ pub enum Intrinsic {
     /// The `errno` the last kernel call left, as the number `io::Error` carries
     /// beside its kind.
     Errno,
+    /// The order two `&str`s stand in, as `-1`, `0` or `1`: the sign `memcmp`
+    /// gives over the shorter of the two, and then the shorter one first. It is
+    /// `memcmp`'s byte order, which is what rustc's `str` orders by, and the
+    /// answer `<`, `<=`, `>` and `>=` are compared against zero.
+    StrCmp,
 }
 
 impl Intrinsic {
@@ -442,6 +447,7 @@ impl Intrinsic {
             70 => Intrinsic::FsRemoveDir,
             71 => Intrinsic::StrError,
             72 => Intrinsic::Errno,
+            73 => Intrinsic::StrCmp,
             _ => return None,
         })
     }

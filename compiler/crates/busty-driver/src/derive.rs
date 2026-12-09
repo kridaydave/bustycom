@@ -837,6 +837,11 @@ fn ordered(holder: &str, ty: &TySrc, trait_name: &str) -> Result<(), Refusal> {
                 holder
             ),
         )),
+        // `&str` is a leaf this build orders: the order of a reference is its
+        // pointee's, and `<` on two `&str` is the byte comparison rustc's `Ord for
+        // &A` forwards to. The lifetime that would have been written is erased
+        // before this table sees the field.
+        TySrc::Ref { of, .. } if matches!(**of, TySrc::Str) => Ok(()),
         _ if is_string(ty) || is_vec(ty) => Err(Refusal::not_built(format!(
             "a `#[derive({trait_name})]` on `{holder}` with a field of type {}: this build orders integers, `bool`, `char`, `&str` and types with their own `{trait_name}` impl, and has none for this one yet",
             describe(ty)

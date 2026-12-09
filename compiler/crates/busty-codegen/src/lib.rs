@@ -2323,6 +2323,7 @@ impl LlvmBackend {
                                 | Intrinsic::EnvVarOs
                                 | Intrinsic::SplitNext
                                 | Intrinsic::StrEq
+                                | Intrinsic::StrCmp
                                 | Intrinsic::StrParseInt
                                 | Intrinsic::CommandNew
                                 | Intrinsic::CommandArg
