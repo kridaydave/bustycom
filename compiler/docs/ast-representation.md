@@ -16,10 +16,14 @@ choice below is stated against:
 
 Three facts follow, and they decide the design:
 
-1. **The width is one variant's.** `ExprKind` is 144 B because its widest variant sets
-   the size of *every* variant, and the widest of them carries an inline `i128`
-   literal. `i128` is 16-byte aligned, so a 152 B `ExprTree` (a span and a kind)
-   rounds to 160 — five of those 160 bytes are padding.
+1. **The width is three variants', and the enum makes every variant pay for them.**
+   `ExprKind` is 144 B because a tagged union is as wide as its widest member:
+   `ExprKind::Macro` inlines a 32-byte `proc_macro2::TokenStream`,
+   `QualifiedPath` inlines a 64-byte `TySrc`, and `For` inlines two 40-byte
+   `Option<(String, Span, bool)>`. The `i128` literal is the *smallest* of those
+   costs: 16-byte alignment makes a 152 B `ExprTree` round to 160, so it contributes
+   8 B of padding and nothing else until it is boxed (BUST-131's `size_of` ladder,
+   `reports/BUST-131.md`).
 2. **A statement is three expression nodes.** `StmtForm::Let` inlines an
    `Option<ExprTree>` and an `Option<TySrc>` (`Option<TySrc>` is 64 B), so one
    statement is 496 B before its payload.
@@ -29,6 +33,54 @@ Three facts follow, and they decide the design:
    ~100 kB per 1k lines — a 12.6x cut — before the peak can be under the bar. Since
    bytes per node is flat across shapes and nodes per line is 6,025 on statements,
    that is ~16 B per node, statements included.
+
+### Where this sits on the encoding ladder, and what it is worth
+
+BUST-131 measured the ladder by compiling the real type text with one declared
+encoding changed at a time, so the rungs are `size_of` on the compiler's own types
+rather than arithmetic on paper. Expression node / statement node:
+
+| rung | change | expr | stmt |
+|---|---|---:|---:|
+| 0 | today | 160 | 496 |
+| 1 | box the three wide payloads | 128 | 392 |
+| 2 | + interned names and paths | 88 | 272 |
+| 3 | + indexed children and ranges | 64 | 200 |
+| 4 | a packed 16-byte node | 16 | 16 |
+
+Two consequences that reorder the work in this document. First, **node width is a
+1.25x lever on the shape we lose, not a 10x one**: the tree is 34% of the statements
+peak today (1,264 of 3,696 kB per 1k lines) and would be 4% at 16 B, which moves that
+shape from 0.85x to 1.25x against rustc. Second, the whole 10x budget on statements is
+**52.3 B per node for everything the compiler holds**, so the tree is one of three
+multipliers — the second and third being the *other trees* the compiler builds (syn's
+at 176 B per expression node during the parse, ours at 160 retained until the body is
+checked, then `TExpr` at a width nobody has measured; BUST-132 is measuring it) and
+templates, which keep their AST for the whole compilation by design.
+
+So the design below is built to **rung 4's end state** — a packed node at or under
+16 B, with children indexed and payloads in side tables — and it is reported as the
+rung it corresponds to, never as a multiplier on the peak.
+
+### Prior art taken verbatim
+
+None of this is a new idea, and each of the four places below arrived at the same
+shape for the same reason — random access without a pointer per node:
+
+* **Zig** (`Ast.zig`): a 16-byte node (four `u32`s) plus `extra_data: []u32`, which is
+  exactly the "packed node + one side table for anything wide" split used here.
+* **rowan** / **biome** / **rust-analyzer** green trees: positions are *relative*
+  offsets in the token stream, never absolute ones, and the text is stored once and
+  shared. Both are taken here: the span row is a signed delta from the previous node
+  with a checkpoint every 64 nodes, and every name is interned once per body.
+* **oxc**: an arena where `Expression<'a>` is 16 B because children are pointers into
+  one allocation.
+* **Cranelift** (`InstructionData`): a 16-byte fixed node with variable-length value
+  lists in a separate side table — the kid-run layout below.
+
+The originality of this unit is deliberately not the layout; it is the **invariant
+analysis** in the next section and the measurement, both of which are about
+`busty-syntax` specifically.
 
 ## Three candidate representations
 
@@ -122,6 +174,26 @@ So the prototype is **(a)**, with the two refinements that made its arithmetic c
 the small field in each node word (a literal's suffix, a path's segment count, a call's
 arity) so nothing is length-prefixed, and payload slots appended to a node's kid run
 so every payload is one indirection away with no second index table.
+
+### The invariants `busty-syntax` actually depends on
+
+A flat tree is a one-way door, so what matters more than its width is which
+assumptions about the tree every phase after the parse has silently made. These are
+counted from this tree, not quoted from a textbook; each row names the sites.
+
+| # | invariant | where it is used | what a flat tree does to it |
+|---|---|---|---|
+| I1 | a subtree can be **owned and cloned** | `macro rules`/`derive` expansion takes and returns whole bodies (`expand_body(&BodyTree) -> Option<BodyTree>`, 2 impls); `BodyTree`, `StmtTree`, `ExprTree` all `#[derive(Clone)]`; 565 `.clone()` sites across syntax (161), typeck (163), resolve (111), mir (26), driver (103) | an id is `Copy`, so cloning a *reference* gets cheaper; but a clone that needed its own copy becomes an explicit `Tree::copy_subtree`, and expansion's "build a new body while reading the old one" doubles live nodes unless the arena is append-only |
+| I2 | a node can be **revisited**, in any order | `is_place(&ExprTree)` runs, then the same node is checked; typeck asks about a node before and after its children | **preserved** — and this is precisely what rules out the postfix/bytecode design (c) |
+| I3 | the tree borrows **independently of the checker's state** | `fn is_place(&self, expr: &ExprTree)`: `&self` and a reference into the tree are held at once, because the tree is owned by the caller, not by the checker | broken if the arena lives inside the checker: `self.kind(id)` and `&mut self` cannot coexist. The tree has to become a separate owner passed alongside (rustc's `&'tcx` split), which changes the signature of every recursive checker method — mechanical, wide, and the single largest cost in the conversion |
+| I4 | phases implement **traits on the tree type** | `impl Names for ExprTree` (typeck), `impl Names for StmtForm` | the impls move to `(Tree, NodeId)` or to a borrowed view; a view type is the cheaper answer and is what `Tree::node` already returns |
+| I5 | a body is a **self-contained value** | 39 `BodyTree` sites across syntax, typeck, driver; `ItemData::Fn(FnTree { body })` carries one | a body becomes `(arena, BodyId)`: every signature that took `&BodyTree` takes the arena too, and `FnTree` shrinks to an id (this is also what makes the arena *pay*: the body no longer travels by value) |
+| I6 | **every node has a span** | 68 diagnostic sites read `expr.span` | preserved, at 4 B/node (delta + width, checkpointed, escape rows for the exceptions) — a design that dropped per-node spans for bytecode's sake would refuse to point at the node that is wrong |
+| I7 | **no identity dependence** | no `ptr::eq`, no `HashSet<&ExprTree>`, no pointer-keyed map in any phase | nothing to break: this is the invariant that makes a flat tree possible at all, and it is worth stating because it is the one assumption a redesign would fail on in a compiler that had it |
+
+Two of these are the whole argument. **I3** is why the conversion is a signature change
+rather than a data-structure swap, and **I2 + I6** are why the most compact candidate
+(c) is not the one chosen.
 
 ### The arithmetic, worked on the statements shape
 

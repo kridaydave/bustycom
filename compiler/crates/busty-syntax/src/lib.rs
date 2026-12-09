@@ -7142,7 +7142,7 @@ fn arena_expr<S: SpanSource>(
                 None => return Err(refuse("an assignment whose left side is not a place")),
             };
             let value = arena_expr(builder, &assign.right, lines, file)?;
-            Ok(builder.assign(span, place, value))
+            builder.assign(span, place, value)
         }
         syn::Expr::Return(ret) => match &ret.expr {
             Some(value) => {

@@ -19,7 +19,7 @@
 //!   run is never length-prefixed.
 //! * Every wide payload lives in a side table and appears once per node that needs
 //!   it: literals in `ints`, names interned in `atoms` and reached through `runs`,
-//!   assignable places in `places`.
+//!   assignable places into the same slots as everything else.
 //! * A span is a signed 16-bit delta from the previous node's start plus its
 //!   width, with a checkpoint every 64 nodes so a lookup decodes at most 64 words,
 //!   and an escape row for a span that does not fit the delta or leaves its file.
@@ -119,7 +119,8 @@ impl Kind {
             // A call's kids *are* its whole run; a method call appends its name.
             Kind::Call => small as usize,
             Kind::MethodCall => small as usize + 1,
-            Kind::Field | Kind::Assign => 2,
+            Kind::Field => 2,
+            Kind::Assign => 3 + small as usize,
             Kind::Let => 3,
             Kind::Index => 2,
             Kind::Expr | Kind::Return => 1,
@@ -162,7 +163,7 @@ pub enum Node<'a> {
     MethodCall { receiver: NodeId, name: &'a str, args: Vec<NodeId> },
     Field { base: NodeId, field: FieldName },
     Index { base: NodeId, index: NodeId },
-    Assign { place: &'a PlaceTree, value: NodeId },
+    Assign { base: &'a str, derefs: u32, fields: Vec<FieldName>, value: NodeId },
     Let { name: &'a str, mutable: bool, init: Option<NodeId> },
     Expr { value: NodeId },
     Return(Option<NodeId>),
@@ -207,7 +208,6 @@ pub struct Tree {
     int_lookup: std::collections::HashMap<u64, u32>,
     big: Vec<i128>,
     big_lookup: std::collections::HashMap<i128, u32>,
-    places: Vec<PlaceTree>,
     /// Statement ids of every body, side by side.
     statements: Vec<NodeId>,
     bodies: Vec<Body>,
@@ -246,7 +246,6 @@ impl Tree {
             ("atoms", self.atoms.iter().map(|a| a.capacity() as u64).sum()),
             ("ints", b(self.ints.len(), 8)),
             ("big_ints", b(self.big.len(), 16)),
-            ("places", b(self.places.len(), std::mem::size_of::<PlaceTree>())),
             ("statements", b(self.statements.len(), 4)),
             ("bodies", b(self.bodies.len(), std::mem::size_of::<Body>())),
         ]
@@ -401,10 +400,21 @@ impl Tree {
                 Node::Field { base: NodeId(slots[0]), field }
             }
             Kind::Index => Node::Index { base: NodeId(slots[0]), index: NodeId(slots[1]) },
-            Kind::Assign => Node::Assign {
-                place: &self.places[slots[1] as usize],
-                value: NodeId(slots[0]),
-            },
+            Kind::Assign => {
+                // `slots[1]` is the base name's atom, `slots[2]` the deref count,
+                // and the projection names follow: a place costs a slot per name
+                // instead of the 72-byte `PlaceTree` plus its `String` and `Vec`.
+                let fields = slots[3..].iter().map(|packed| match packed & 1 {
+                    0 => FieldName::Named(self.atom(packed >> 1).to_owned()),
+                    _ => FieldName::Index(packed >> 1),
+                });
+                Node::Assign {
+                    base: self.atom(slots[1]),
+                    derefs: slots[2],
+                    fields: fields.collect(),
+                    value: NodeId(slots[0]),
+                }
+            }
             Kind::Let => Node::Let {
                 name: self.atom(slots[1]),
                 mutable: slots[2] != 0,
@@ -509,8 +519,14 @@ impl Tree {
             Node::Index { base, index } => {
                 ExprKind::Index { base: Box::new(self.to_expr(base)), index: Box::new(self.to_expr(index)) }
             }
-            Node::Assign { place, value } => ExprKind::Assign {
-                place: place.clone(),
+            Node::Assign { base, derefs, fields, value } => ExprKind::Assign {
+                place: PlaceTree {
+                    base: base.to_owned(),
+                    base_span: span,
+                    derefs,
+                    fields,
+                    span,
+                },
                 value: Box::new(self.to_expr(value)),
             },
             Node::Expr { value } => return self.to_expr(value),
@@ -688,10 +704,28 @@ impl Builder {
         self.add(Kind::Index, 0, &[base.0, index.0], span)
     }
 
-    pub fn assign(&mut self, span: Span, place: PlaceTree, value: NodeId) -> NodeId {
-        let at = self.tree.places.len() as u32;
-        self.tree.places.push(place);
-        self.add(Kind::Assign, 0, &[value.0, at], span)
+    pub fn assign(&mut self, span: Span, place: PlaceTree, value: NodeId) -> Built<NodeId> {
+        if place.fields.len() > MAX_ARITY {
+            return Err(Refusal {
+                why: format!("an assignment through {} field projections", place.fields.len()),
+                span,
+            });
+        }
+        let base = self.atom(&place.base);
+        let mut slots: Vec<u32> = Vec::with_capacity(3 + place.fields.len());
+        slots.push(value.0);
+        slots.push(base);
+        slots.push(place.derefs);
+        for field in &place.fields {
+            slots.push(match field {
+                FieldName::Named(name) => {
+                    let atom = self.atom(name);
+                    atom << 1
+                }
+                FieldName::Index(index) => (index << 1) | 1,
+            });
+        }
+        Ok(self.add(Kind::Assign, place.fields.len() as u8, &slots, span))
     }
 
     pub fn let_binding(&mut self, span: Span, name: &str, mutable: bool, init: Option<NodeId>) -> NodeId {
