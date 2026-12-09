@@ -24,6 +24,11 @@ on:
         description: "codegen-split rungs, comma separated; default is the cheap 100k rung"
         default: "100k"
         required: false
+      derive:
+        description: "run the derive job on this ref as a rehearsal (it publishes to capy/derive, never to master)"
+        type: boolean
+        default: false
+        required: false
 
 # One comparison per branch: two runs of the same commit must never share a box.
 concurrency:
@@ -374,8 +379,17 @@ jobs:
         run: |
           set -o pipefail
           sh scripts/install_merge_drivers.sh
+          # Where this branch diverged, whichever event started the run. A dispatch on
+          # a branch has no pull request behind it, and `HEAD~1` there is the branch's
+          # own previous commit: the rehearsal then read its own history as the change
+          # and blamed the branch for the artifacts its parent had emptied.
           base='${{ github.event.pull_request.base.sha }}'
-          [ -n "$base" ] || base="$(git rev-parse HEAD~1 2>/dev/null || git rev-parse HEAD)"
+          if [ -z "$base" ]; then
+            case '${{ github.event_name }}' in
+              push) base="$(git rev-parse HEAD~1)" ;;
+              *) base="$(git merge-base HEAD origin/master 2>/dev/null || git rev-parse HEAD~1)" ;;
+            esac
+          fi
           # The writer's own commit is the one change to these files that is not a
           # branch. It is named by who pushed it, not by what the commit is called: a
           # branch writes its own commit titles, so a title-matching exemption is a
@@ -521,12 +535,17 @@ jobs:
     # Only after `selftest` is green on this landing: a red master does not get its
     # artifacts rewritten, and `--write` is its own gate (tight floors, host failures
     # refused, the block re-rendered and checked).
-    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    # A master push, or a dispatch that says `derive: true` — the rehearsal that proves
+    # the publishing path without waiting for a landing. A rehearsal never reaches
+    # master: its direct push is refused like any other branch's, so it takes the
+    # pull-request door and leaves one open PR behind.
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/master') || (github.event_name == 'workflow_dispatch' && inputs.derive)
     needs: [build, selftest]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       contents: write
+      pull-requests: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -612,48 +631,18 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
-      - name: Commit and push, or say nothing moved
-        run: |
-          set -euo pipefail
-          # "Nothing moved" is a property of each measurement, not of a file: every run
-          # restamps `host`, `measured_at` and `run_s`, so `git diff` is never quiet.
-          # Each writer step says whether it changed anything, and the paths it owns are
-          # reverted when it did not — per group, because a change to the corpus moves
-          # the corpus page and its floor without moving the conformance scoreboard.
-          python3 - <<'PY'
-          import json, subprocess
-
-          def said(name, key, default=None):
-              try:
-                  return json.load(open(name)).get(key, default)
-              except (OSError, ValueError):
-                  return default
-
-          groups = [
-              (["conformance/scoreboard.json", "conformance/floor.json", "README.md"],
-               said("write.json", "changed", False) is True),
-              (["compiler/corpus/README.md"], said("corpus.json", "written") is not None),
-              (["compiler/corpus/floor.tsv"], said("floors.json", "raised", False) is True),
-          ]
-          for paths, moved in groups:
-              if not moved:
-                  subprocess.run(["git", "checkout", "--"] + paths, check=True)
-                  print("reverted %s: nothing moved" % ", ".join(paths))
-          PY
-          if git diff --quiet && git diff --cached --quiet; then
-            echo 'nothing moved: master is what this run measured' >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add conformance/scoreboard.json conformance/floor.json README.md compiler/corpus/floor.tsv \
-                  compiler/corpus/README.md
-          git commit -m 'chore(derived): re-measure the conformance corpus and raise the floors'
-          # A push made with the default GITHUB_TOKEN does not trigger workflows, so this
-          # commit is not itself CI-verified: the `--write` above is its gate, and the
-          # next ordinary push to master runs `busty.yml` on a tree that includes it.
-          git push origin master
-          test "$(git ls-remote origin refs/heads/master | cut -f1)" = "$(git rev-parse HEAD)"
+      - name: Land the derived files, on master or as a pull request
+        # Master takes them only when the actor can satisfy its required checks, which a
+        # `GITHUB_TOKEN` push cannot: the job used to fail here with `GH006` on every
+        # landing and leave the page behind while reading red. Now the direct push is
+        # still the first attempt and the fallback is an ordinary pull request from
+        # `capy/derive` — one, updated rather than duplicated — with the run that
+        # produced the numbers in its body. `derived_publish.py` owns both doors and the
+        # lines it prints say which one was used.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DERIVE_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 scripts/derive_publish.py --write write.json --corpus corpus.json --floors floors.json --summary "$GITHUB_STEP_SUMMARY"
 
       - name: Summarize
         if: always()
