@@ -1102,6 +1102,46 @@ pub fn read_vm_kb() -> (u64, u64) {
     (hwm, rss)
 }
 
+/// What one invocation writes, which is decided by the crate types it was given.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Artifact {
+    /// An executable, linked.
+    Binary,
+    /// A `dylib`, a `cdylib` or a `proc-macro` crate: one shared object, linked.
+    Shared,
+    /// A plain library or an `rlib`: one archive of the objects, under the name
+    /// cargo reads.
+    Archive,
+    /// A `staticlib`: the same archive under the name rustc gives it.
+    StaticArchive,
+}
+
+impl Artifact {
+    fn of(inv: &Invocation) -> Artifact {
+        let has = |kind: CrateType| inv.crate_types.contains(&kind);
+        match has(CrateType::Bin) {
+            true => Artifact::Binary,
+            false => match has(CrateType::Dylib) || has(CrateType::CDylib) || has(CrateType::ProcMacro) {
+                true => Artifact::Shared,
+                false => match has(CrateType::StaticLib) {
+                    true => Artifact::StaticArchive,
+                    false => Artifact::Archive,
+                },
+            },
+        }
+    }
+
+    /// The name `--print file-names` printed for this invocation.
+    fn path(self, out_dir: &Path, stem: &str) -> PathBuf {
+        match self {
+            Artifact::Binary => out_dir.join(stem),
+            Artifact::Shared => out_dir.join(format!("lib{stem}.so")),
+            Artifact::Archive => out_dir.join(format!("lib{stem}.rlib")),
+            Artifact::StaticArchive => out_dir.join(format!("lib{stem}.a")),
+        }
+    }
+}
+
 fn crate_types(inv: &Invocation) -> String {
     inv.crate_types
         .iter()
@@ -1139,6 +1179,9 @@ fn json_string(text: &str) -> String {
 /// linker driver, exactly as rustc does when it is not given `-C linker-flavor`.
 pub trait Linker {
     fn link(&mut self, objects: &[Object], out: &Path, inv: &Invocation) -> Result<(), String>;
+    /// Link the objects into a shared object: what a `dylib`, a `cdylib` and a
+    /// `proc-macro` crate are, and the only shape a `dlopen` reads.
+    fn link_shared(&mut self, objects: &[Object], out: &Path, inv: &Invocation) -> Result<(), String>;
     /// Put a library's objects into one archive: an `.rlib` is an `ar` archive of
     /// the objects a crate emitted, beside the metadata `cargo` reads.
     fn archive(&mut self, objects: &[Object], out: &Path) -> Result<(), String>;
@@ -1171,6 +1214,27 @@ impl Linker for CcLinker {
     }
 
     fn link(&mut self, objects: &[Object], out: &Path, inv: &Invocation) -> Result<(), String> {
+        self.drive(objects, out, inv, None)
+    }
+
+    fn link_shared(&mut self, objects: &[Object], out: &Path, inv: &Invocation) -> Result<(), String> {
+        self.drive(objects, out, inv, Some("-shared"))
+    }
+}
+
+impl CcLinker {
+    /// One link line, for an executable (`shared` is `None`) or for a shared
+    /// object (`Some("-shared")`). A shared object still names the archives it
+    /// was built from: rustc's own dylib links its dependencies' objects in, and a
+    /// proc-macro crate that used one would otherwise be a dylib whose symbols
+    /// nothing resolves.
+    fn drive(
+        &mut self,
+        objects: &[Object],
+        out: &Path,
+        inv: &Invocation,
+        shared: Option<&str>,
+    ) -> Result<(), String> {
         let cc = inv.codegen.linker.clone().unwrap_or_else(|| "cc".to_owned());
         let mut cmd = std::process::Command::new(&cc);
         for object in objects {
@@ -1202,6 +1266,9 @@ impl Linker for CcLinker {
         // backend turns into a call to `fmod`/`fmodf`. rustc links libm for the
         // same reason.
         cmd.arg("-lm");
+        if let Some(kind) = shared {
+            cmd.arg(kind);
+        }
         cmd.arg("-o").arg(out);
         match cmd.output() {
             Ok(output) if output.status.success() => Ok(()),
@@ -2419,19 +2486,18 @@ is no point between them to stop at; the boundaries are {}.",
             return finish(s, inv, input_path.as_deref());
         }
         let stem = format!("{}{}", inv.crate_name, inv.codegen.extra_filename);
-        let binary = inv.crate_types.contains(&CrateType::Bin);
-        // A library is archived and a binary is linked: rustc writes an `.rlib` for
-        // the first and an executable for the second, and the items this build
-        // emits are objects either way. The name is the one `--print file-names`
-        // promised cargo — `lib{stem}.rlib` for a library — because cargo builds
-        // that name from the probe and looks for exactly it; a library written
-        // under the bare stem is a file nothing reads.
-        let out = inv.output.clone().unwrap_or_else(|| match binary {
-            true => out_path(inv, &stem),
-            false => Path::new(&inv.out_dir).join(format!("lib{stem}.rlib")),
-        });
-        let result = match inv.crate_types.contains(&CrateType::Bin) {
-            true => {
+        // What each crate type writes. A binary is linked to an executable; a
+        // `dylib`, a `cdylib` and a `proc-macro` crate are each linked to a *shared
+        // object*, which is what a loader can `dlopen`; a plain library, an `rlib`
+        // and a `staticlib` are archives of the objects, which is what a link line
+        // reads. The name is the one `--print file-names` promised cargo — cargo
+        // builds the artifact name from that probe and looks for exactly it, so a
+        // `cdylib` written under `lib{stem}.rlib` is a file nothing reads and an
+        // archive under `lib{stem}.so` is a file nothing can load.
+        let artifact = Artifact::of(inv);
+        let out = inv.output.clone().unwrap_or_else(|| artifact.path(&inv.out_dir, &stem));
+        let result = match artifact {
+            Artifact::Binary => {
                 // Every binary is linked against the map table's runtime, compiled
                 // by the same `cc` the link itself uses: there is no sysroot here to
                 // have shipped it. It cannot follow the *program's* own use of a
@@ -2457,7 +2523,8 @@ is no point between them to stop at; the boundaries are {}.",
                 drop(scratch);
                 linked
             }
-            false => s.linker.archive(&objects, &out),
+            Artifact::Shared => s.linker.link_shared(&objects, &out, inv),
+            Artifact::Archive | Artifact::StaticArchive => s.linker.archive(&objects, &out),
         };
         if let Err(message) = result {
             s.diags.error(Code::UNSUPPORTED, Span::DUMMY, format!("linking failed: {message}"));
@@ -4146,6 +4213,12 @@ mod tests {
 
     impl Linker for DryLinker {
         fn link(&mut self, objects: &[Object], _out: &Path, _inv: &Invocation) -> Result<(), String> {
+            self.called += 1;
+            self.objects = objects.len();
+            Ok(())
+        }
+
+        fn link_shared(&mut self, objects: &[Object], _out: &Path, _inv: &Invocation) -> Result<(), String> {
             self.called += 1;
             self.objects = objects.len();
             Ok(())
