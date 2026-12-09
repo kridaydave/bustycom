@@ -378,7 +378,7 @@ impl<'a> Checker<'a> {
             TExprKind::Local(local) => Ok(place(*local)),
             _ => {
                 let local = self.mint(value.ty, false, span);
-                prelude.push(TStmt::Let { local, init: value });
+                prelude.push(TStmt::Let { local, init: Some(value) });
                 Ok(place(local))
             }
         }
@@ -702,7 +702,7 @@ impl<'a> Checker<'a> {
         let (terminal, ty) = match ask {
             Ask::Collect => {
                 let out = self.mint(Ty::Vec { elem: item }, true, span);
-                block.push(TStmt::Let { local: out, init: vec_new(item, span) });
+                block.push(TStmt::Let { local: out, init: Some(vec_new(item, span)) });
                 // The block's tail is this local, so its buffer leaves the block with
                 // the value: the frame must not free it a second time.
                 self.locals[out as usize].moved = true;
@@ -710,24 +710,24 @@ impl<'a> Checker<'a> {
             }
             Ask::Count => {
                 let n = self.mint(usize_ty(), true, span);
-                block.push(TStmt::Let { local: n, init: int(0, usize_ty(), span) });
+                block.push(TStmt::Let { local: n, init: Some(int(0, usize_ty(), span)) });
                 (Terminal::Count { n }, usize_ty())
             }
             Ask::Sum => {
                 let acc = self.mint(item.ty(), true, span);
-                block.push(TStmt::Let { local: acc, init: zero(item.ty(), span) });
+                block.push(TStmt::Let { local: acc, init: Some(zero(item.ty(), span)) });
                 (Terminal::Sum { acc }, item.ty())
             }
             Ask::ForEach(f) => {
                 let f_ty = f.ty;
                 let local = self.mint(f_ty, true, span);
-                block.push(TStmt::Let { local, init: f });
+                block.push(TStmt::Let { local, init: Some(f) });
                 (Terminal::ForEach { f: local, f_ty }, Ty::Unit)
             }
             Ask::Last | Ask::Next => {
                 let r = self.mint(Ty::Option { elem: item }, true, span);
                 let none = TExpr { ty: Ty::Option { elem: item }, span, kind: TExprKind::None { elem: item } };
-                block.push(TStmt::Let { local: r, init: none });
+                block.push(TStmt::Let { local: r, init: Some(none) });
                 let terminal = match ask {
                     Ask::Last => Terminal::Last { r },
                     _ => Terminal::Next { r },
@@ -761,19 +761,19 @@ impl<'a> Checker<'a> {
             prepared.push(match step {
                 Step::Map { f, to } => {
                     let local = self.mint(f.ty, true, span);
-                    block.push(TStmt::Let { local, init: f.clone() });
+                    block.push(TStmt::Let { local, init: Some(f.clone()) });
                     Prepared::Map { f: local, f_ty: f.ty, to: *to }
                 }
                 Step::Filter { f } => {
                     let local = self.mint(f.ty, true, span);
-                    block.push(TStmt::Let { local, init: f.clone() });
+                    block.push(TStmt::Let { local, init: Some(f.clone()) });
                     Prepared::Filter { f: local, f_ty: f.ty }
                 }
                 Step::Take(n) | Step::Skip(n) => {
                     let bound = self.mint(usize_ty(), false, span);
-                    block.push(TStmt::Let { local: bound, init: n.clone() });
+                    block.push(TStmt::Let { local: bound, init: Some(n.clone()) });
                     let count = self.mint(usize_ty(), true, span);
-                    block.push(TStmt::Let { local: count, init: int(0, usize_ty(), span) });
+                    block.push(TStmt::Let { local: count, init: Some(int(0, usize_ty(), span)) });
                     match step {
                         Step::Take(_) => Prepared::Take { n: bound, count },
                         _ => Prepared::Skip { n: bound, count },
@@ -802,7 +802,7 @@ impl<'a> Checker<'a> {
         if let Some(at) = steps.iter().position(|step| matches!(step, Prepared::Rev)) {
             let here = elems[at];
             let mid = self.mint(Ty::Vec { elem: here }, true, span);
-            out.push(TStmt::Let { local: mid, init: vec_new(here, span) });
+            out.push(TStmt::Let { local: mid, init: Some(vec_new(here, span)) });
             let forward = Terminal::Collect { out: mid };
             self.run(input, &steps[..at], &elems[..=at], here, &forward, span, out)?;
             let reversed = self.reverse(mid, here, span, out);
@@ -854,7 +854,7 @@ impl<'a> Checker<'a> {
                 Prepared::Map { f, f_ty, .. } => {
                     let called = call(read(*f, *f_ty, span), read(cur, cur_ty, span), next.ty(), span);
                     let y = self.mint(next.ty(), false, span);
-                    body.push(TStmt::Let { local: y, init: called });
+                    body.push(TStmt::Let { local: y, init: Some(called) });
                     cur = y;
                     cur_ty = next.ty();
                 }
@@ -991,8 +991,8 @@ impl<'a> Checker<'a> {
         };
         let taken = TBlock {
             stmts: vec![
-                TStmt::Let { local: first, init: element },
-                TStmt::Let { local: i, init: int(0, usize_ty(), span) },
+                TStmt::Let { local: first, init: Some(element) },
+                TStmt::Let { local: i, init: Some(int(0, usize_ty(), span)) },
                 TStmt::Expr(shifted),
                 TStmt::Expr(popped),
             ],
@@ -1023,9 +1023,9 @@ impl<'a> Checker<'a> {
     /// A vector holding `from`'s elements in the other order.
     fn reverse(&mut self, from: LocalId, elem: ElemTy, span: Span, out: &mut Vec<TStmt>) -> LocalId {
         let to = self.mint(Ty::Vec { elem }, true, span);
-        out.push(TStmt::Let { local: to, init: vec_new(elem, span) });
+        out.push(TStmt::Let { local: to, init: Some(vec_new(elem, span)) });
         let i = self.mint(usize_ty(), true, span);
-        out.push(TStmt::Let { local: i, init: int(0, usize_ty(), span) });
+        out.push(TStmt::Let { local: i, init: Some(int(0, usize_ty(), span)) });
         let len = TExpr {
             ty: usize_ty(),
             span,
@@ -1060,7 +1060,18 @@ impl<'a> Checker<'a> {
     /// A local of the body, unnamed so that no source name can reach it.
     fn mint(&mut self, ty: Ty, mutable: bool, span: Span) -> LocalId {
         let scope = *self.scopes.last().unwrap_or(&0);
-        self.locals.push(LocalDecl { name: String::new(), ty, mutable, param: false, span, scope, moved: false });
+        self.locals.push(LocalDecl {
+            name: String::new(),
+            ty,
+            mutable,
+            param: false,
+            span,
+            scope,
+            moved: false,
+            init: true,
+            assigned: true,
+            untyped: false,
+        });
         (self.locals.len() - 1) as LocalId
     }
 }

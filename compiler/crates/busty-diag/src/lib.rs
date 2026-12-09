@@ -330,6 +330,12 @@ impl Code {
     pub const BORROW_CONFLICT: Code = Code("E0502");
     /// A value used after it was moved into something else.
     pub const USE_OF_MOVED: Code = Code("E0382");
+    /// A binding read before any assignment could have put a value in it: the
+    /// definite-assignment rule a `let x;` has to keep.
+    pub const USE_OF_UNINITIALIZED: Code = Code("E0381");
+    /// A `let x;` that no assignment ever gives a type to, and the shapes this
+    /// build cannot infer a type for from the use alone.
+    pub const TYPE_ANNOTATIONS_NEEDED: Code = Code("E0282");
     /// A by-value use of something reached through a reference.
     pub const MOVE_OUT_OF_REF: Code = Code("E0507");
     /// The left side of an `=` that is not an assignable place.

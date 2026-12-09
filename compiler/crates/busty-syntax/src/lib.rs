@@ -977,7 +977,8 @@ pub struct StmtTree {
 
 #[derive(Clone, Debug)]
 pub enum StmtForm {
-    /// `let [mut] name [: ty] = init;`
+    /// `let [mut] name [: ty] [= init];`. `init` is `None` for `let x;`, whose
+    /// value an assignment in a later statement supplies.
     Let { name: String, name_span: Span, mutable: bool, ty: Option<TySrc>, init: Option<ExprTree> },
     /// A `let` whose binding is a pattern rather than one name: `let [a, b] = …;`,
     /// or a refutable one with an `else` clause (`let Some(x) = … else { … };`).
@@ -992,7 +993,7 @@ pub enum StmtForm {
     /// An expression in statement position.
     Expr(ExprTree),
     /// A statement this front end will not lower yet, named so the refusal says
-    /// which one (`"a nested item"`, `"a `let` without an initializer"`, …).
+    /// which one (`"a nested item"`, `"a `let`-`else` binding"`, …).
     Unsupported(String),
 }
 
@@ -2868,9 +2869,16 @@ fn stmt_tree<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> StmtTree 
                 _ => None,
             };
             match (&local.init, single, annotated) {
-                (None, _, _) => {
-                    StmtTree { span, form: StmtForm::Unsupported("a `let` without an initializer".to_owned()) }
+                // `let x;` — the binding a later assignment in the block fills in.
+                (None, Some((name, name_span, mutable)), ty) => {
+                    StmtTree { span, form: StmtForm::Let { name, name_span, mutable, ty, init: None } }
                 }
+                // A pattern with no initializer has no place to store into, so it
+                // keeps the named refusal a binding pattern always had.
+                (None, None, _) => StmtTree {
+                    span,
+                    form: StmtForm::Unsupported(format!("a binding pattern (`{}`)", quote::quote!(#pat))),
+                },
                 (Some(init), Some((name, name_span, mutable)), ty) if init.diverge.is_none() => StmtTree {
                     span,
                     form: StmtForm::Let { name, name_span, mutable, ty, init: Some(expr_tree(&init.expr, lines, file)) },
