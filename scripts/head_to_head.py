@@ -55,6 +55,16 @@ A refusal is data, not a zero. When `bustc` exits non-zero the row's status is
 its `BUSTY` codes -- never a peak, never a ratio. An input `rustc` cannot compile
 is a broken fixture and fails the run: the reference side is the instrument.
 
+With `--attribution`, each measured rung also gets one extra `bustc` run that is
+asked for `BUSTY_PHASE_STAMPS` and `--print=busty-memory`: the phase boundary
+whose `VmHWM` is the peak, the store/sources/diags capacity bytes, and their share
+of the peak. That run never enters the ratio -- a process asked to write stamps is
+not the process the peak was measured on -- and the payload grows a `scaling`
+block: each arm's peak fitted against lines (kB per 1k lines, intercept, and the
+held-out residual on the largest rung), plus the marginal slope between the ends,
+which needs no model. That block is what answers whether the ratio holds or moves
+with scale, and which side grows faster.
+
 One JSON object on stdout, also written to `<out>/head-to-head.json` beside a
 rendered `<out>/summary.md`. Exit 0 when every input measured or refused with a
 named diagnostic, 2 when an input produced neither (or rustc failed on it), 3
@@ -432,7 +442,66 @@ def ratio_of(rustc_peaks, bustc_peaks):
     return out
 
 
-def measure(entries, bustc, reps, warmup, out_dir, timeout, budget, deadline):
+def attribution(entry, bustc, out_dir, timeout):
+    """One extra bustc run that says where the peak was, not only how big.
+
+    `BUSTY_PHASE_STAMPS` makes the driver record `VmHWM` at every phase boundary
+    (`pipeline.rs`), and `--print=busty-memory` prints the capacity bytes of the
+    crate-wide structures its budget table names (`store`, `sources`, `diags`).
+    Both are recorded from a run of their own and never enter the ratio: a run
+    asked to write stamps is not the run the peak was measured on, and a counter
+    read inside a process is not a peak.
+    """
+    stamps = os.path.join(out_dir, "phases.json")
+    if os.path.exists(stamps):
+        os.remove(stamps)
+    out_path = os.path.join(out_dir, "attributed.rlib")
+    env = dict(os.environ)
+    env["BUSTY_PHASE_STAMPS"] = stamps
+    cmd = argv_for(bustc, entry, out_path) + ["--print=busty-memory"]
+    rec = ex.run(cmd, cwd=COMPILER_DIR, timeout=timeout, env=env, monitor_tree=True,
+                 rss_interval_s=SAMPLE_INTERVAL_S, capture_head=CAPTURE)
+    payload = {"exit": rec.get("exit"), "peak_kb": rec.get("maxrss_kb"),
+               "peak_mb": _mb(rec.get("maxrss_kb")), "wall_ms": rec.get("wall_ms"),
+               "phase_path": (os.path.relpath(stamps, os.path.dirname(out_dir))
+                              if os.path.exists(stamps) else None),
+               "instrument": "one extra run: BUSTY_PHASE_STAMPS + --print=busty-memory, "
+                             "never part of the ratio"}
+    try:
+        with open(stamps) as f:
+            table = json.load(f)
+    except (OSError, ValueError):
+        table = None
+    if table:
+        marks = table.get("stamps") or []
+        payload["phases"] = [{"phase": m.get("phase"), "vm_hwm_kb": m.get("vm_hwm_kb"),
+                              "defs": m.get("defs"), "hir": m.get("hir"),
+                              "bodies": m.get("bodies")} for m in marks]
+        ranked = sorted((m for m in marks if m.get("vm_hwm_kb")),
+                        key=lambda m: m["vm_hwm_kb"], reverse=True)
+        if ranked:
+            payload["peak_phase"] = ranked[0]["phase"]
+            payload["peak_phase_kb"] = ranked[0]["vm_hwm_kb"]
+            if rec.get("maxrss_kb"):
+                payload["peak_phase_share"] = round(ranked[0]["vm_hwm_kb"] / rec["maxrss_kb"], 3)
+        payload["prelude_rows"] = table.get("prelude_rows")
+    arenas = {}
+    for line in (rec.get("stdout_head") or "").splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] in ("store", "sources", "diags") and parts[1].isdigit():
+            arenas[parts[0]] = int(parts[1])
+    if arenas:
+        total = sum(arenas.values())
+        payload["arenas_bytes"] = arenas
+        payload["arenas_bytes_total"] = total
+        payload["arenas_mb"] = round(total / 1e6, 3)
+        if rec.get("maxrss_kb"):
+            payload["arenas_share_of_peak"] = round(total / 1000.0 / rec["maxrss_kb"], 3)
+    return payload
+
+
+def measure(entries, bustc, reps, warmup, out_dir, timeout, budget, deadline,
+            attribute=False):
     rows = []
     for entry in entries:
         sub = os.path.join(out_dir, "runs", entry["name"].replace(":", "-"))
@@ -465,6 +534,9 @@ def measure(entries, bustc, reps, warmup, out_dir, timeout, budget, deadline):
             basis = "tree" if _tree_basis(row["arms"]) else "process"
             row["basis"] = basis
             row["ratio"] = ratio_of(*_peaks(row["arms"], basis))
+            if attribute:
+                row["attribution"] = attribution(entry, bustc,
+                                                 os.path.join(sub, "attribution"), timeout)
             row["ten_x"] = ("met" if row["ratio"]["claimable"] and row["ratio"]["value"] >= BAR
                             else "missed" if row["ratio"]["claimable"] else "unmeasured")
         else:
@@ -488,6 +560,89 @@ def _tree_basis(arms):
 def _peaks(arms, basis):
     key = "tree_peak_kb" if basis == "tree" else "process_peak_kb"
     return arms["rustc"][key], arms["bustc"][key]
+
+
+def _fit(points):
+    """peak_kb = intercept + slope_kb_per_klines * lines/1000, and its held-out error.
+
+    The residual is the part that matters: a slope that cannot reproduce the
+    largest rung it was not trained on is a fit, and the block says so.
+    """
+    pts = [(float(lines), float(peak)) for lines, peak in points if lines and peak]
+    if len(pts) < 3:
+        return {"model": None, "rungs": [int(p[0]) for p in pts],
+                "refused": "three rungs are the least a line can be fitted to"}
+    xs = [p[0] / 1000.0 for p in pts]
+    ys = [p[1] for p in pts]
+    n = len(xs)
+    mx, my = sum(xs) / n, sum(ys) / n
+    denom = sum((x - mx) ** 2 for x in xs)
+    if denom == 0:
+        return {"model": None, "rungs": [int(p[0]) for p in pts],
+                "refused": "every rung has the same line count"}
+    slope = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / denom
+    out = {"model": "peak_kb = intercept_kb + slope_kb_per_klines * lines_klines",
+           "slope_kb_per_klines": round(slope, 2),
+           "intercept_kb": round(my - slope * mx, 1),
+           "rungs": [int(p[0]) for p in pts]}
+    train, held = pts[:-1], pts[-1]
+    sub = _fit(train) if len(train) >= 3 else None
+    if sub and sub.get("slope_kb_per_klines") is not None:
+        predicted = sub["intercept_kb"] + sub["slope_kb_per_klines"] * (held[0] / 1000.0)
+        out["held_out"] = {"lines": int(held[0]), "measured_kb": round(held[1], 1),
+                           "predicted_kb": round(predicted, 1),
+                           "residual_pct": round((predicted - held[1]) / held[1] * 100.0, 2),
+                           "trained_on": [int(p[0]) for p in train]}
+    # The marginal slope between the two ends, which needs no model at all.
+    if len(pts) >= 2:
+        (x0, y0), (x1, y1) = pts[0], pts[-1]
+        out["marginal_kb_per_klines"] = round((y1 - y0) / ((x1 - x0) / 1000.0), 2)
+    return out
+
+
+def scaling(rows):
+    """Ratio against size, and which side grows faster in kB per 1k lines."""
+    measured = [r for r in rows if r["status"] == "measured" and r.get("ratio")
+                and r["ratio"].get("claimable")]
+    measured = sorted(measured, key=lambda r: r["lines"])
+    if len(measured) < 2:
+        return {"rungs": len(measured),
+                "refused": "fewer than two claimable rungs: a ratio has no slope"}
+    basis_key = "median_kb"
+    series = []
+    for row in measured:
+        attribution = row.get("attribution") or {}
+        series.append({
+            "input": row["input"], "lines": row["lines"],
+            "ratio": row["ratio"]["value"],
+            "rustc_kb": row["arms"]["rustc"][basis_key],
+            "bustc_kb": row["arms"]["bustc"][basis_key],
+            "peak_phase": attribution.get("peak_phase"),
+            "arenas_bytes_total": attribution.get("arenas_bytes_total"),
+            "arenas_share_of_peak": attribution.get("arenas_share_of_peak"),
+        })
+    bustc_fit = _fit([(s["lines"], s["bustc_kb"]) for s in series])
+    rustc_fit = _fit([(s["lines"], s["rustc_kb"]) for s in series])
+    out = {
+        "rungs": len(measured),
+        "series": series,
+        "fits": {"bustc": bustc_fit, "rustc": rustc_fit},
+        "ratio_first": series[0]["ratio"], "ratio_last": series[-1]["ratio"],
+        "direction": ("falls" if series[-1]["ratio"] < series[0]["ratio"] else
+                      "holds" if abs(series[-1]["ratio"] - series[0]["ratio"]) < 0.05 * series[0]["ratio"]
+                      else "rises"),
+    }
+    b_marg = bustc_fit.get("marginal_kb_per_klines")
+    r_marg = rustc_fit.get("marginal_kb_per_klines")
+    if b_marg and r_marg:
+        out["marginal_ratio"] = round(b_marg / r_marg, 2)
+        out["verdict"] = (
+            "the ratio %s from %.2fx at %d lines to %.2fx at %d lines: bustc's peak grows "
+            "%.0f kB per 1k lines against rustc's %.0f kB, so its marginal memory per line "
+            "is %.2fx rustc's, and a fixed rustc floor that amortises makes the ratio fall"
+            % (out["direction"], series[0]["ratio"], series[0]["lines"], series[-1]["ratio"],
+               series[-1]["lines"], b_marg, r_marg, out["marginal_ratio"]))
+    return out
 
 
 def gate(rows):
@@ -539,6 +694,44 @@ def summary_of(rows):
     }
 
 
+def _scaling_lines(payload):
+    """The ratio-against-size block: rows, slopes, and what the extra run saw."""
+    s = payload.get("scaling")
+    if not s:
+        return []
+    lines = []
+    if s.get("refused"):
+        lines += ["", "**scaling**: %s" % s["refused"]]
+        return lines
+    lines += ["", "#### ratio against size (one shape, language narrowed to what bustc compiles)", "",
+              "| lines | ratio | rustc peak | bustc peak | peak phase | arenas, share of peak |",
+              "|---:|---:|---:|---:|---|---:|"]
+    for row in s["series"]:
+        arenas = row.get("arenas_bytes_total")
+        share = row.get("arenas_share_of_peak")
+        lines.append("| %d | %.2fx | %.1f MB | %.1f MB | %s | %s |"
+                     % (row["lines"], row["ratio"], row["rustc_kb"] / 1000.0,
+                        row["bustc_kb"] / 1000.0, row.get("peak_phase") or "-",
+                        "-" if not arenas else "%.1f MB, %.0f%%"
+                        % (arenas / 1e6, 100.0 * (share or 0))))
+    fits = s.get("fits") or {}
+    for arm in ("bustc", "rustc"):
+        fit = fits.get(arm) or {}
+        if fit.get("slope_kb_per_klines") is None:
+            lines += ["", "%s: %s" % (arm, fit.get("refused") or "no fit")]
+            continue
+        held = fit.get("held_out") or {}
+        lines += ["", "%s: %s kB per 1k lines (marginal %s kB), intercept %s kB%s"
+                  % (arm, fit["slope_kb_per_klines"], fit.get("marginal_kb_per_klines"),
+                     fit["intercept_kb"],
+                     "; held-out %d-line rung predicted %s kB against %s kB measured (%.2f%%)"
+                     % (held["lines"], held["predicted_kb"], held["measured_kb"],
+                        held["residual_pct"]) if held else "")]
+    if s.get("verdict"):
+        lines += ["", s["verdict"]]
+    return lines
+
+
 def render(payload):
     s = payload.get("summary") or {}
     rows = payload.get("rows") or []
@@ -571,6 +764,7 @@ def render(payload):
                         "-" if not ratio else "%.2fx" % ratio,
                         "-" if not rng else "%.2f-%.2f" % tuple(rng),
                         status))
+    lines.extend(_scaling_lines(payload))
     lines.append("")
     if s.get("ten_x"):
         lines.append("**%s**: %s. Wall is recorded and never gated."
@@ -603,6 +797,26 @@ def _text(payload):
             out.append("               ratio refused: %s" % row["ratio"]["refused"])
     s = payload.get("summary") or {}
     out.append("%s: %s" % (s.get("ten_x"), s.get("detail")))
+    scaling = payload.get("scaling")
+    if scaling and not scaling.get("refused"):
+        out.append("")
+        for row in scaling["series"]:
+            out.append("%7d lines  ratio %5.2fx  rustc %7s MB  bustc %7s MB  peak phase %s  arenas %s"
+                       % (row["lines"], row["ratio"], "%.1f" % (row["rustc_kb"] / 1000.0),
+                          "%.1f" % (row["bustc_kb"] / 1000.0), row.get("peak_phase") or "-",
+                          "-" if not row.get("arenas_bytes_total")
+                          else "%.1f MB (%.0f%%)" % (row["arenas_bytes_total"] / 1e6,
+                                                     100.0 * (row.get("arenas_share_of_peak") or 0))))
+        for arm in ("bustc", "rustc"):
+            fit = (scaling.get("fits") or {}).get(arm) or {}
+            if fit.get("slope_kb_per_klines") is not None:
+                out.append("%-5s %s kB per 1k lines (marginal %s), intercept %s kB"
+                           % (arm, fit["slope_kb_per_klines"], fit.get("marginal_kb_per_klines"),
+                              fit["intercept_kb"]))
+        if scaling.get("verdict"):
+            out.append(scaling["verdict"])
+    elif scaling and scaling.get("refused"):
+        out.append("scaling: %s" % scaling["refused"])
     return "\n".join(out)
 
 
@@ -619,6 +833,8 @@ def main(argv=None):
     # Under `memory/`, which is gitignored: a local run never dirties the tree, and
     # it lands where the CI lane puts it.
     ap.add_argument("--out", default="memory/head-to-head")
+    ap.add_argument("--attribution", action="store_true",
+                    help="one extra bustc run per rung for BUSTY_PHASE_STAMPS and --print=busty-memory")
     ap.add_argument("--budget-s", type=float, default=1800)
     ap.add_argument("--text", action="store_true", help="human-readable lines")
     ap.add_argument("--compact", action="store_true", help="one JSON line")
@@ -663,7 +879,8 @@ def main(argv=None):
     info = host.host_info()
     noise_before = host.noise()
     rows = measure(entries, os.path.abspath(args.bustc), args.reps, args.warmup, out_dir,
-                   timeout=max(60.0, args.budget_s), budget=args.budget_s, deadline=deadline)
+                   timeout=max(60.0, args.budget_s), budget=args.budget_s, deadline=deadline,
+                   attribute=args.attribution)
     noise_after = host.noise()
     problems = gate(rows)
     if any(row["status"] == "budget" for row in rows):
@@ -697,6 +914,7 @@ def main(argv=None):
                        "pairing": "rep i to rep i, interleaved, order alternates"},
         "inputs": entries, "reps": args.reps, "warmup": args.warmup,
         "rows": rows, "summary": summary,
+        "scaling": scaling(rows) if args.attribution else None,
         "artifacts": {"json": os.path.join(args.out, "head-to-head.json"),
                       "summary": os.path.join(args.out, "summary.md")},
     }
