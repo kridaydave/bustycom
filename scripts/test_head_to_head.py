@@ -166,6 +166,15 @@ class StopClassification(unittest.TestCase):
         self.assertIsNone(h2h._signal_name(1))
         self.assertIsNone(h2h._signal_name(None))
 
+    def test_only_a_measurement_maps_to_measured(self):
+        """`shape_peak` and `retention_probe` had their own maps, both defaulting
+        an unknown outcome to `measured`, so a rung stopped at the wall went into
+        their slopes with a partial peak."""
+        self.assertEqual(h2h.status_of("measured"), "measured")
+        self.assertEqual(h2h.status_of("timeout"), "timeout")
+        for outcome in ("refused", "failed", "budget", "timed_out", None, ""):
+            self.assertNotEqual(h2h.status_of(outcome), "measured", outcome)
+
 
 class LaneWiring(unittest.TestCase):
     def test_the_gate_runs_in_the_lane_every_merge_waits_on(self):

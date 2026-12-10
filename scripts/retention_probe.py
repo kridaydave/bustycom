@@ -128,16 +128,18 @@ def run_shape(shape, sizes, a, b, reps, warmup, out_dir, timeout, budget, deadli
         sub = os.path.join(out_dir, "runs", shape, size)
         a_runs, b_runs, outcome = h2h.sweep(entry, a, b, reps, warmup, sub,
                                            timeout, budget, deadline)
-        status = {"refused": "refused", "failed": "failed", "budget": "budget"}.get(
-            outcome, "measured")
+        # One mapping, in `h2h`: a local default of `measured` here let a rung this
+        # harness stopped at its wall enter the slope with a partial peak.
+        status = h2h.status_of(outcome)
         rung = {"size": size, "lines": entry["lines"], "files": entry["files"],
                 "source_sha256": entry["sha256"], "status": status,
                 "a": h2h._arm_summary(a_runs), "b": h2h._arm_summary(b_runs)}
         if status == "measured":
             rung["a"]["attribution"] = attribution(a, entry, os.path.join(sub, "attr-a"), timeout)
             rung["b"]["attribution"] = attribution(b, entry, os.path.join(sub, "attr-b"), timeout)
-        elif outcome in ("failed", "refused"):
-            rung["refused"] = h2h.refusal_of(a_runs if outcome == "failed" else b_runs)
+        elif outcome in ("failed", "refused", "timeout"):
+            rung["timeout" if outcome == "timeout" else "refused"] = h2h.refusal_of(
+                a_runs if outcome == "failed" else b_runs)
         rungs.append(rung)
     measured = [r for r in rungs if r["status"] == "measured"]
     a_fit = slope([{"lines": r["lines"], "median_kb": r["a"]["median_kb"]} for r in measured])

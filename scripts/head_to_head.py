@@ -411,6 +411,19 @@ def sweep(entry, rustc, bustc, reps, warmup, out_dir, timeout, budget, deadline)
     return r_runs, b_runs, "measured"
 
 
+def status_of(outcome):
+    """The row status a sweep outcome means.
+
+    One mapping for every script that drives `sweep`, because two of them had
+    their own and both defaulted an unknown outcome to `measured`: a rung this
+    harness stopped at its wall entered their slopes with a partial peak. A
+    `timeout` is never a measurement, and an outcome nobody mapped must not
+    silently become one either.
+    """
+    return {"measured": "measured", "refused": "refused", "timeout": "timeout",
+            "failed": "failed", "budget": "budget"}.get(outcome, "failed")
+
+
 def _arm_summary(runs):
     kept = [r for r in runs if not r.get("warm")]
     # A rung that refused on its first round has no measured rep, and its one
@@ -616,10 +629,7 @@ def measure(entries, bustc, reps, warmup, out_dir, timeout, budget, deadline,
             "input": entry["name"], "kind": entry["kind"], "label": entry["label"],
             "lines": entry["lines"], "files": entry["files"], "source_sha256": entry["sha256"],
             "dir": entry["dir"], "argv": argv_for("<compiler>", entry, "<out>.rlib"),
-            "status": "refused" if outcome == "refused" else
-                      "timeout" if outcome == "timeout" else
-                      "failed" if outcome == "failed" else
-                      "budget" if outcome == "budget" else "measured",
+            "status": status_of(outcome),
             "arms": {"rustc": _arm_summary(r_runs), "bustc": _arm_summary(b_runs)},
         }
         row["arms"]["rustc"]["compiler"] = "rustc"
