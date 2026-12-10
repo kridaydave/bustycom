@@ -736,6 +736,17 @@ the in-process path emits **byte-identical**
 objects to the subprocess path (same target machine, same default CPU), so the feature
 changes what the build costs, not what it produces.
 
+A third shape sits behind the same feature, off unless asked for: `BUSTY_ASM_HELPER=1`
+with `BUSTY_ASM` naming a `busty-asm` binary (built by
+`cargo build -p busty-codegen --bin busty-asm --features llvm`) runs LLVM in a **separate**
+long-lived helper process, fed one module at a time over a pipe. It keeps the in-process
+wall win (one helper per build, no per-module spawn) while restoring the whole-build
+`ru_maxrss` to a `max` of two processes rather than the `sum` that in-process makes — the
+compiler's resident set and LLVM's context no longer add. The parent treats a helper that
+exits between modules, a pipe closed mid-object, and a reply that outlives its deadline as
+loud errors (restarting a dead helper once, never respawning per module), so a truncated
+object is never linked into a program.
+
 ### The interfaces between phases
 
 ```rust

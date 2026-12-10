@@ -278,18 +278,33 @@ jobs:
             23.*) ;;
             *) echo "::error::llvm-config is $v, but llvm-sys 231 builds only against LLVM 23"; exit 1 ;;
           esac
-      - name: Build the compiler with the in-process assembler
+      - name: Build the compiler and the assembler helper with the `llvm` feature
         shell: bash
         env:
           CARGO_INCREMENTAL: '0'
           TMPDIR: ${{ runner.temp }}
-        run: cd compiler && cargo build -p busty-driver --bin bustc --features llvm
+        run: |
+          cd compiler
+          cargo build -p busty-driver --bin bustc --features llvm
+          cargo build -p busty-codegen --bin busty-asm --features llvm
       - name: Assemble the conformance corpus in-process and hold it to rustc
         shell: bash
         env:
           TMPDIR: ${{ runner.temp }}
         # The build above is the debug profile (no `--release`), and the conformance
         # rig assembles every case with exactly this binary, so both name the same path.
+        run: ./scripts/conformance.py --run --bustc compiler/target/debug/bustc
+      - name: Assemble the same corpus through one persistent helper
+        # The helper keeps LLVM in its own process so the peak is a max, not a sum;
+        # BUSTY_ASM_HELPER turns it on and BUSTY_ASM names the binary. One helper
+        # serves the whole run — a per-module respawn would show as a second `busty-asm`
+        # in `pgrep`, which the wrapper the corpus does not use cannot hide, so this
+        # is the same behavioural bar the in-process pass just met.
+        shell: bash
+        env:
+          TMPDIR: ${{ runner.temp }}
+          BUSTY_ASM_HELPER: '1'
+          BUSTY_ASM: ${{ github.workspace }}/compiler/target/debug/busty-asm
         run: ./scripts/conformance.py --run --bustc compiler/target/debug/bustc
 
   selftest:
