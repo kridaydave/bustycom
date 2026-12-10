@@ -9109,7 +9109,7 @@ fn impl_header_bounds(
                 // An open argument is the impl's own parameter, and it satisfies the
                 // bound only by declaring it.
                 Ty::Param(open) => own.get(*open as usize).is_some_and(|mine| mine.bounds.contains(&bound)),
-                concrete => res.bound_holds_in(*concrete, bound, bound_args, args),
+                concrete => res.bound_holds_in(*concrete, bound, bound_args, &args),
             };
             if !satisfied {
                 let arg_name = match arg {
