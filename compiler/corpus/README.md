@@ -124,6 +124,7 @@ comparison. Neither is a discovery.
 | `p57_generic_trait` | A trait whose parameter is not `Self`: the declaration, an impl at a concrete argument, an impl whose argument is the block's own parameter (`impl<K: Mirror> Carrier<K> for Tally`), a call through a bound that names the argument (`C: Push<u8>`), a bound whose argument is another parameter of the same function, and a trait parameter with a bound of its own |
 | `p58_const_parameters` | a struct parameterised by a value: `Cell<T, const N: usize>` declared over `[u64; N]`, its impl header written `Cell<T, N>`, three instantiations at three widths, and a const parameter passed on as another template's argument (`Pair<const N>` holding `Cell<u8, N>`) |
 | `p59_primitive_receiver` | a number as a receiver: `impl<K: Kernel> Carrier<K> for u64` with `fn carry(&self)`, `&mut self`/`&self`/`self` receivers on `u64` beside the same trait on a struct, one generic body checked at both, and `rotate_left`/`rotate_right` at three widths including a rotation by zero |
+| `p60_compound_assignment` | all ten compound operators on one place, a field of a struct, an index at a constant and an index at a name — each `a op= b` desugared to `a = a op b` where the place may be read twice |
 
 <!-- /corpus:programs -->
 
