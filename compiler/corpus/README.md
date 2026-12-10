@@ -119,6 +119,7 @@ comparison. Neither is a discovery.
 | `p54_array_of_instantiation` | an array whose element is a written instantiation: `[MaybeUninit::<u8>::uninit(); 4]` and `[MaybeUninit::<u16>::uninit(); 3]` with a payload read back at the element's own width, and a repeat over a `Copy` struct |
 | `p56_repr_usize` | `#[repr(usize)]` on two fieldless enums: the discriminant read through a `match`, an `as usize` cast of a variant, and an `as i64` cast of one whose discriminants start at zero |
 | `p49_build_script_glue` | `env::var` answering `Result<String, VarError>` with `VarError`'s `Display`, `Debug` and `==`, `String::split(char)` walked by a `for` loop and read segment by segment, a `const` declared inside a block, a function whose body ends in `process::exit` so the block types `!`, and `Option::unwrap_or_else` with a closure that answers the payload's type where the option is empty |
+| `p55_format_args` | `format_args!` as the value a `write!` and a `Display` impl carry: a `#[derive(Clone)]` struct holding a `fmt::Arguments` field, printed through its own `Display`, a bare `format_args!` printed with `{}`, and the struct moved after being cloned |
 
 <!-- /corpus:programs -->
 
@@ -137,6 +138,25 @@ so in `stale`.
 The comparison is only honest if the divergences are named. These are real
 differences between this compiler and rustc that the corpus does not exercise,
 because they are runtime behaviour this layer deliberately does not implement:
+
+- **`format_args!` formats eagerly, and its value owns the text.** rustc's
+  `core::fmt::Arguments` is a list of pieces borrowed from the arguments of the call
+  that built it, so it cannot outlive that call: returning one is a lifetime error.
+  This build's `Arguments` holds the formatted `String`, so it can outlive the call
+  and can be stored in a struct — `p55_format_args` clones one, prints it through a
+  `Display` impl and moves it afterwards, which is a shape rustc accepts here too,
+  while
+
+  ```rust
+  fn text(x: i64) -> core::fmt::Arguments<'static> {
+      // rustc: E0515 twice — "cannot return reference to temporary value" and
+      // "cannot return value referencing function parameter `x`".
+      format_args!("value {}", x)
+  }
+  ```
+
+  compiles here where rustc refuses. The bytes printed are the same either way; the
+  divergence is the borrow (and the allocation that replaces it), not the output.
 
 - **Lifetimes are accepted and erased, so the borrow checker's refusals are not
   ours.** A lifetime parameter is a legal generic parameter here (`struct
