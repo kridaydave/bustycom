@@ -34,8 +34,15 @@ import time
 
 _RSS = re.compile(r"^VmRSS:\s+(\d+) kB", re.MULTILINE)
 _PSS = re.compile(r"^Pss:\s+(\d+) kB", re.MULTILINE)
+_HWM = re.compile(r"^VmHWM:\s+(\d+) kB", re.MULTILINE)
 
 DEFAULT_INTERVAL_S = 0.010
+# One process's own high-water mark. `VmHWM` is monotone, so the *value* does not
+# depend on the cadence — a single reading at exit is the peak — which is why
+# this can afford the tree sampler's interval and cost ~0.1% of a core on a lane
+# that also times the run. The cadence buys two things: `peak_at_s`, and a
+# reading the kernel may lower under reclaim (a peak is not permanent).
+HWM_INTERVAL_S = 0.010
 
 
 def children(pid: int) -> list:
@@ -57,6 +64,135 @@ def _vm_kb(pid: int, pattern: re.Pattern, name: str) -> int:
 
 def rss_kb(pid: int) -> int:
     return _vm_kb(pid, _RSS, "status")
+
+
+def hwm_kb(pid: int) -> int:
+    """One process's own `VmHWM`, or 0 when it cannot be read.
+
+    This is the kernel's post-`exec` high-water mark for *that* process. It is
+    not `ru_maxrss`: that figure is initialised at `fork` to the caller's
+    resident set and `exec` does not clear it, so a small child of a large
+    harness reads the harness's size.
+    """
+    return _vm_kb(pid, _HWM, "status")
+
+
+def exe_link(pid: int) -> str:
+    try:
+        return os.readlink(f"/proc/{pid}/exe")
+    except OSError:
+        return ""
+
+
+def _same_program(link: str, expect: str) -> bool:
+    if not link or not expect:
+        return False
+    link = link.removesuffix(" (deleted)")
+    return link == expect or os.path.basename(link) == os.path.basename(expect)
+
+
+def argv0(pid: int) -> str:
+    """The first word of a process's cmdline, or "" when it cannot be read.
+
+    `fork` gives the child the parent's memory *and* the parent's argv, so this
+    is the parent's program until `execvpe` replaces it — which is the fact the
+    exec gate needs when the child is the same binary as the harness.
+    """
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            text = f.read(4096)
+    except OSError:
+        return ""
+    return text.split(b"\0", 1)[0].decode("utf-8", "replace")
+
+
+class HwmSampler(threading.Thread):
+    """One process's own `VmHWM`, read until stopped, never in the fork->exec window.
+
+    A reading taken between `fork` and `exec` reports the *parent's* address
+    space, because that is what the child has until it execs: `/bin/true`
+    forked from a 214 MB harness reads 210 MB that way, and a 24 MB compile
+    launched from a 55 MB harness read 54 MB at t=0 until this gate existed.
+    So nothing is counted until `/proc/<pid>/exe` names the program that was
+    launched — `expect` when the caller could resolve it, otherwise any program
+    other than the parent's own.
+
+    `samples` counts the readings taken after the gate opened. Zero of them
+    means the answer is null, not zero: a process that exited before the gate
+    opened was not measured.
+    """
+
+    daemon = True
+
+    def __init__(self, pid: int, expect: str = None, argv0_expected: str = None,
+                 interval_s: float = HWM_INTERVAL_S, read=None):
+        super().__init__()
+        self.pid = pid
+        self.expect = expect
+        self.argv0_expected = argv0_expected
+        self.interval_s = interval_s
+        self.read = read or hwm_kb
+        self.peak = 0
+        self.peak_at_s = 0.0
+        self.samples = 0
+        self.opened = False
+        self.opened_at = 0.0
+        self.stop = threading.Event()
+        self._t0 = time.perf_counter()
+        self._parent_exe = exe_link(os.getpid())
+
+    def _opened(self) -> bool:
+        link = exe_link(self.pid)
+        if not link:
+            return False
+        # A program that is not the harness's own means `exec` happened: the
+        # child still shows the parent's exe until then. An `sh -c` that bash
+        # optimises into an `exec` of its last command lands here too, which is
+        # why this is not compared against the name we launched.
+        if not _same_program(link, self._parent_exe):
+            return True
+        if _same_program(link, self.expect):
+            # Same binary as the harness (a compiler invoked from a test that
+            # links the same compiler): the argv is what changes at exec.
+            return not self.argv0_expected or argv0(self.pid) == self.argv0_expected
+        return False
+
+    # A reading taken in the first fraction of a millisecond after the gate opens
+    # is a process the loader has not finished mapping yet — `/bin/true` reads
+    # 12 kB there against a real 1.7 MB — and `VmHWM` is monotone, so such a
+    # reading is a floor that looks like a peak. Nothing is counted until the
+    # program has had this long to start.
+    SETTLE_S = 0.0005
+
+    def sample(self) -> None:
+        """Take one reading if the gate is open. Safe to call from the owner."""
+        if not self.opened:
+            self.opened = self._opened()
+            if self.opened:
+                self.opened_at = time.perf_counter()
+        if not self.opened:
+            return
+        if time.perf_counter() - self.opened_at < self.SETTLE_S:
+            return
+        value = self.read(self.pid)
+        if value:
+            self.samples += 1
+            at = round(time.perf_counter() - self._t0, 4)
+            if value > self.peak:
+                self.peak = value
+                self.peak_at_s = at
+
+    # A 1 ms cadence for the first 20 ms, like the tree sampler: a 1-3 ms
+    # `/bin/true` is inside one 10 ms interval, and the window is the only chance
+    # to read it at all.
+    FAST_INTERVAL_S = 0.001
+    FAST_WINDOW_S = 0.020
+
+    def run(self):
+        while not self.stop.is_set():
+            self.sample()
+            at = time.perf_counter() - self._t0
+            self.stop.wait(self.FAST_INTERVAL_S if at < self.FAST_WINDOW_S else self.interval_s)
 
 
 def _pss_read(pid: int) -> tuple:

@@ -55,7 +55,8 @@ def execute(plan, store: Store, *, slug=None, reps=None, budget_s=900, order=Non
         "toolchain": plan.toolchain, "toolchain_env": dict(policy_env),
         # What each peak key means, so no two numbers are read as the same thing.
         "peaks": {
-            "maxrss_kb": "exact per-process high-water mark from wait4 ru_maxrss",
+            "process_hwm_kb": "the child's own VmHWM from /proc, sampled from exec to exit: the process's peak",
+            "maxrss_kb": "wait4 ru_maxrss, which carries the parent's resident set at fork as its floor",
             "tree_rss_kb": "sampled sum of VmRSS over the process tree; shared pages count once per process",
             "tree_pss_kb": "sampled sum of Pss (smaps_rollup) over the process tree; shared pages are split by mapping",
         },
@@ -269,8 +270,12 @@ def _row(run, case, rep, res, out_bytes, *, sizes=None, incr=None, expect=None,
         "rep": rep, "status": res.get("status", "ok"),
         "wall_ms": res.get("wall_ms"), "user_ms": res.get("user_ms"),
         "sys_ms": res.get("sys_ms"), "cpu_ms": res.get("cpu_ms"),
-        # ru_maxrss: exact, per process. tree_pss_kb: sampled, shared pages split;
-        # null when the poller never observed a process shorter than its interval.
+        # process_hwm_kb: the process's own peak. maxrss_kb: the same question
+        # asked through `wait4`, whose floor is this harness's own size. tree_pss_kb:
+        # sampled, shared pages split; null when the poller never observed a
+        # process shorter than its interval.
+        "process_hwm_kb": res.get("process_hwm_kb"),
+        "hwm_samples": res.get("hwm_samples"),
         "maxrss_kb": res.get("maxrss_kb"), "tree_rss_kb": res.get("tree_rss_kb") or 0,
         "tree_pss_kb": res.get("tree_pss_kb"),
         "pss_samples": res.get("pss_samples"),
@@ -472,6 +477,7 @@ def _codegen_split(case, res, run, numbers, rep) -> str:
         "rows_missing_required": missing,
         "phases": phases,
         "artifact": os.path.relpath(path, run.path),
+        "process_hwm_kb": res.get("process_hwm_kb"),
         "maxrss_kb": res.get("maxrss_kb"),
         "tree_peak_kb": res.get("tree_rss_peak_kb") or res.get("tree_rss_kb"),
         "tree_peak_at_s": res.get("rss_peak_at_s"),
@@ -557,6 +563,11 @@ def _self_profile(case, run, numbers, seen, root: str) -> str:
     return ""
 
 
+def _peak_kb(row) -> int:
+    """The row's process peak: its own `VmHWM`, else `ru_maxrss` (which carries us)."""
+    return row.get("process_hwm_kb") or row.get("maxrss_kb") or 0
+
+
 def summarize(rows) -> dict:
     by_key = {}
     for row in rows:
@@ -574,7 +585,10 @@ def summarize(rows) -> dict:
             "all_failed": not ok,
             "wall_ms": stats.describe(walls), "wall_ms_samples": walls,
             "cpu_ms": stats.describe([r["cpu_ms"] for r in rs]),
-            "rss_mb": stats.describe([r["maxrss_kb"] / 1024 for r in rs if r["maxrss_kb"]]),
+            # The peak a memory row quotes is the process's own; the
+            # parent-inclusive `ru_maxrss` is kept beside it under its own name.
+            "rss_mb": stats.describe([_peak_kb(r) / 1024 for r in rs if _peak_kb(r)]),
+            "maxrss_mb": stats.describe([r["maxrss_kb"] / 1024 for r in rs if r["maxrss_kb"]]),
             "tree_rss_mb": stats.describe([r["tree_rss_kb"] / 1024 for r in rs if r["tree_rss_kb"]]),
             "tree_pss_mb": stats.describe([r["tree_pss_kb"] / 1024 for r in rs if r.get("tree_pss_kb")]),
             "out_bytes": (int(statistics.median([r["out_bytes"] for r in rs if r["out_bytes"]]))
@@ -602,7 +616,7 @@ def summarize(rows) -> dict:
             # The GAP: how far the 10 ms whole-tree sample sits above the highest
             # number the pass table itself reaches, in one sample of one build.
             widest = max(paired, key=lambda r: r["tree_rss_kb"])
-            entry["rss_gap"] = smp.gap(widest["tree_rss_kb"], widest.get("maxrss_kb"),
+            entry["rss_gap"] = smp.gap(widest["tree_rss_kb"], _peak_kb(widest),
                                        widest["rss_accounted_kb"])
         failed_reps = [r["rep"] for r in rs
                        if r.get("status") in ("probe_failed", "expect_failed")]
