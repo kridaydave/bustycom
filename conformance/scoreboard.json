@@ -13,8 +13,8 @@
     "bustc_sha256": "1aa1ec7334de208e"
   },
   "host": "runnervmdxvd2",
-  "measured_at": "2026-12-10T00:04:40Z",
-  "run_s": 225.0,
+  "measured_at": "2026-12-10T00:18:38Z",
+  "run_s": 264.5,
   "totals": {
     "cases": 451,
     "passed": 414,
