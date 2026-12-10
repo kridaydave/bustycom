@@ -1083,6 +1083,15 @@ pub struct FnTree {
     /// refused before resolution rather than dropped.
     pub variadic: bool,
     pub body: BodyTree,
+    /// Where this function's body lives in its file, when the front end stripped
+    /// it out before parsing (see [`strip_fn_bodies`]). `body` is then the empty
+    /// tree and the bytes at `file[lo..hi]` are the `{ ... }` to re-parse with
+    /// [`parse_body`] when the item pass reaches this item — one body at a time,
+    /// never the crate's. `None` means the tree in `body` is the body: a body a
+    /// macro or a derive wrote has no source bytes, and a `const fn` is parsed
+    /// eagerly because its evaluator runs before the item pass. Twelve bytes,
+    /// and the scratch copy of the source is gone for the rest of the compile.
+    pub body_span: Option<BodySpan>,
 }
 
 /// A block: its statements, and the tail expression that is its value.
@@ -1125,6 +1134,26 @@ impl BodyTree {
 /// expansion is over, no phase looks at an item's source again — lowering reads the
 /// typed tree, registration reads signatures — so what is left is a second copy of
 /// the crate held to the end of the compile for no reader.
+/// The byte range one function body occupies in its file: twelve bytes that
+/// stand in for a [`BodyTree`]'s worth of boxes. The source itself is retained
+/// by the driver for the whole compile (diagnostics read it), so the range
+/// stays valid from the parse to the item pass, and the body is rebuilt from
+/// it — [`parse_body`] — only when its item is checked, then dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BodySpan {
+    pub file: FileId,
+    pub lo: u32,
+    pub hi: u32,
+}
+
+impl BodySpan {
+    /// The span of the body's braces, as the store writes spans: an eight-byte
+    /// [`Span`] over `{ ... }`, width clamped the way every span is.
+    pub fn span(&self) -> Span {
+        Span::new(self.file, self.lo, (self.hi.saturating_sub(self.lo)).min(u16::MAX as u32) as u16)
+    }
+}
+
 pub fn drop_tokens(items: &mut [ItemTree]) {
     for item in items.iter_mut() {
         item.tokens = proc_macro2::TokenStream::new();
@@ -1953,98 +1982,6 @@ fn source_shape(src: &str) -> (usize, usize, usize) {
     let mut busiest = 0usize;
     let mut i = 0usize;
 
-    // The text one literal or comment occupies, or `None` if this byte does not
-    // start one.
-    fn skip_literal(bytes: &[u8], at: usize) -> Option<usize> {
-        match bytes[at] {
-            b'/' if bytes.get(at + 1) == Some(&b'/') => {
-                let mut i = at + 2;
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                Some(i)
-            }
-            b'/' if bytes.get(at + 1) == Some(&b'*') => {
-                let mut i = at + 2;
-                let mut open = 1usize;
-                while i < bytes.len() && open > 0 {
-                    if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-                        open += 1;
-                        i += 2;
-                    } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                        open -= 1;
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                }
-                Some(i)
-            }
-            // A raw string: `r"`, or `r#…#"…"#…#`. The quote is the `"` after the
-            // hashes and the literal ends at the hashes that mirror it.
-            b'r' | b'b' => {
-                let mut i = at + 1;
-                if bytes.get(i) == Some(&b'"') {
-                    return Some(skip_string(bytes, i));
-                }
-                let mut hashes = 0usize;
-                while bytes.get(i) == Some(&b'#') {
-                    hashes += 1;
-                    i += 1;
-                }
-                if bytes.get(i) != Some(&b'"') || (hashes == 0 && at + 1 != i) {
-                    return None;
-                }
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'"' {
-                        let mut close = 0usize;
-                        let mut j = i + 1;
-                        while close < hashes && bytes.get(j) == Some(&b'#') {
-                            close += 1;
-                            j += 1;
-                        }
-                        if close == hashes {
-                            return Some(j);
-                        }
-                    }
-                    i += 1;
-                }
-                Some(i)
-            }
-            b'"' => Some(skip_string(bytes, at)),
-            b'\'' => {
-                let mut i = at + 1;
-                if bytes.get(i) == Some(&b'\\') {
-                    i += 2;
-                    if bytes.get(i) == Some(&b'\'') {
-                        i += 1;
-                    }
-                    return Some(i);
-                }
-                // A character literal is `'x'`; a lifetime is `'a` with no closing
-                // quote, and skipping it would swallow the rest of the line.
-                if bytes.get(i + 1) == Some(&b'\'') {
-                    return Some(i + 2);
-                }
-                None
-            }
-            _ => None,
-        }
-    }
-
-    fn skip_string(bytes: &[u8], at: usize) -> usize {
-        let mut i = at + 1;
-        while i < bytes.len() {
-            match bytes[i] {
-                b'\\' => i += 2,
-                b'"' => return i + 1,
-                _ => i += 1,
-            }
-        }
-        i
-    }
-
     while i < bytes.len() {
         if let Some(next) = skip_literal(bytes, i) {
             // A comment is whitespace: `- /*c*/ - 1` nests like `- - 1`, and a
@@ -2091,6 +2028,742 @@ fn source_shape(src: &str) -> (usize, usize, usize) {
     (deepest, longest, busiest)
 }
 
+
+/// Blank one function/method body at a time out of a file's text, in place of
+/// handing the whole file to `syn` with its bodies in it.
+///
+/// The returned string has the same length as `src` — every byte of every
+/// stripped body becomes a space, except newlines, which stay, so a span's
+/// line and column are the source's own — and each body is replaced by `{}`
+/// with the sentinel comment inside. What `syn` then builds carries no
+/// statement tree for a body at all: no `TokenBuffer`, no `RcVec`, no
+/// `syn::Stmt` for code the item pass has not reached. The bytes stay where
+/// they were, in the driver's `SourceMap`, and [`parse_body`] reads them back
+/// one body at a time.
+///
+/// Only `fn` bodies are stripped: a free function, an `impl` or trait method,
+/// and a `const fn` (whose body is re-read eagerly by the driver for its
+/// evaluator, and deferred like any other until then). Everything else with
+/// braces — a `struct`'s fields, an `enum`'s variants, a `mod`'s items, a
+/// `macro_rules!` definition, an item macro's token trees, a `const`'s block
+/// value, a closure — is left exactly as written. The scanner is a tokeniser,
+/// not a parser: it knows where literals and comments end, where a `macro_rules!`
+/// body begins and ends, and where a `fn` signature's parameter list closes;
+/// it does not know what a path means. Where it cannot tell why a `{` is
+/// there, it strips nothing — a body kept is a body parsed, which is the
+/// honest failure mode.
+#[cfg(feature = "syn-frontend")]
+pub fn strip_fn_bodies(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = bytes.to_vec();
+    // Start positions of the braces that open a stripped body, innermost-out is
+    // irrelevant: the blanks are disjoint by construction (a stripped body is
+    // jumped over whole, so nothing inside it is ever a candidate).
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    // Braces the scanner is inside but does not strip: a `mod { }`, an item
+    // macro's delimited group, a struct literal in a const, `macro_rules!`.
+    // A `fn` is recognised at any of these depths except inside a macro group.
+    let mut depth: Vec<Block> = Vec::new();
+    while i < bytes.len() {
+        if let Some(next) = skip_literal(bytes, i) {
+            // A string inside a stripped body is skipped the same way; literals
+            // never open a body the scanner may strip (a closure's is one).
+            i = next;
+            continue;
+        }
+        match bytes[i] {
+            b'{' => {
+                depth.push(Block::Other);
+                i += 1;
+            }
+            b'}' => {
+                depth.pop();
+                i += 1;
+            }
+            b'f' if ident_at(bytes, i, b"fn") && !in_macro_group(&depth) => {
+                match fn_body_at(bytes, i) {
+                    Some((open, close)) => {
+                        spans.push((open, close));
+                        i = close + 1;
+                    }
+                    None => {
+                        i += 2;
+                    }
+                }
+            }
+            b'm' if ident_at(bytes, i, b"macro_rules") => {
+                // A definition's `{ ... }` is token trees, not items: a `fn`
+                // written inside one is text for the transcriber, and stripping
+                // it would rewrite the macro. Jump the whole item.
+                i = skip_macro_rules(bytes, i).unwrap_or(i + 1);
+            }
+            b'!' => {
+                // An item-level macro call `name!{ ... }` (brace-delimited) is
+                // token trees too: the same jump, keyed on the `!{` that closes
+                // the path. Paren/bracket calls hold no item braces.
+                i = skip_item_macro(bytes, i).unwrap_or(i + 1);
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    for (open, close) in spans {
+        for b in out[open + 1..close].iter_mut() {
+            if *b != b'\n' && *b != b'\r' {
+                *b = b' ';
+            }
+        }
+        // `{}` with the sentinel inside, padded to the body's own width minus
+        // the braces: two braces, one space run, and the comment the front
+        // end recognises. The bytes after the comment stay spaces.
+        let inner = &mut out[open + 1..close];
+        if inner.len() >= BODY_SENTINEL.len() {
+            inner[..BODY_SENTINEL.len()].copy_from_slice(BODY_SENTINEL.as_bytes());
+        }
+    }
+    // SAFETY of the text: only ASCII spaces and the ASCII sentinel were
+    // written, and only over bytes that were ASCII or inside a literal the
+    // scanner skipped whole — a multi-byte character inside a string or a
+    // comment is inside a body that was jumped over, and its bytes were
+    // blanked to spaces, which is valid UTF-8 of the same length.
+    String::from_utf8(out).expect("blanking ASCII over ASCII keeps the text valid")
+}
+
+/// What a `{` the stripper is inside stands for. Only the macro question
+/// matters: a `fn` inside a macro's token trees is the macro's text.
+#[cfg(feature = "syn-frontend")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Block {
+    /// A brace the scanner does not interpret: an item's group, a module, a
+    /// struct body, a const's block.
+    Other,
+    /// An item macro's braced group, jumped as a whole, so this is reachable
+    /// only when the jump failed — the conservative shape.
+    Macro,
+}
+
+#[cfg(feature = "syn-frontend")]
+fn in_macro_group(depth: &[Block]) -> bool {
+    depth.iter().any(|b| *b == Block::Macro)
+}
+
+/// Whether `word` sits at `at` as a whole identifier: bounded by non-identifier
+/// bytes (or the ends), so `fnord` is not `fn` and `my_macro_rules` is not a
+/// definition. `_` and alphanumerics continue an identifier; a raw identifier
+/// `r#fn` begins at `r`, which this reads as the word `r` — and `r#fn` as a
+/// function name is `fn r#fn`, whose keyword is still the plain `fn` before it.
+#[cfg(feature = "syn-frontend")]
+fn ident_at(bytes: &[u8], at: usize, word: &[u8]) -> bool {
+    if bytes.get(at..at + word.len()) != Some(word) {
+        return false;
+    }
+    let before_ok = at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_');
+    let after = at + word.len();
+    let after_ok = after >= bytes.len() || !(bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_');
+    before_ok && after_ok
+}
+
+/// The text one literal, comment or char literal occupies, or `None` if this
+/// byte does not start one — the same skip `source_shape` uses, shared so the
+/// two scanners cannot disagree about where a literal ends. A lifetime is not
+/// a literal (`'a` with no closing quote) and returns `None`.
+#[cfg(feature = "syn-frontend")]
+fn skip_literal(bytes: &[u8], at: usize) -> Option<usize> {
+    match bytes[at] {
+        b'/' if bytes.get(at + 1) == Some(&b'/') => {
+            let mut i = at + 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            Some(i)
+        }
+        b'/' if bytes.get(at + 1) == Some(&b'*') => {
+            let mut i = at + 2;
+            let mut open = 1usize;
+            while i < bytes.len() && open > 0 {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    open += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    open -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            Some(i)
+        }
+        b'r' | b'b' => {
+            let mut i = at + 1;
+            if bytes.get(i) == Some(&b'"') {
+                return Some(skip_string(bytes, i));
+            }
+            let mut hashes = 0usize;
+            while bytes.get(i) == Some(&b'#') {
+                hashes += 1;
+                i += 1;
+            }
+            if bytes.get(i) != Some(&b'"') || (hashes == 0 && at + 1 != i) {
+                return None;
+            }
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    let mut close = 0usize;
+                    let mut j = i + 1;
+                    while close < hashes && bytes.get(j) == Some(&b'#') {
+                        close += 1;
+                        j += 1;
+                    }
+                    if close == hashes {
+                        return Some(j);
+                    }
+                }
+                i += 1;
+            }
+            Some(i)
+        }
+        b'"' => Some(skip_string(bytes, at)),
+        b'\'' => {
+            let mut i = at + 1;
+            if bytes.get(i) == Some(&b'\\') {
+                i += 2;
+                if bytes.get(i) == Some(&b'\'') {
+                    i += 1;
+                }
+                return Some(i);
+            }
+            if bytes.get(i + 1) == Some(&b'\'') {
+                return Some(i + 2);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+#[cfg(feature = "syn-frontend")]
+fn skip_string(bytes: &[u8], at: usize) -> usize {
+    let mut i = at + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => return i + 1,
+            _ => i += 1,
+        }
+    }
+    i
+}
+
+/// Skip whitespace and comments: the distance between a signature and its body
+/// may hold a doc comment, and none of it is structure.
+#[cfg(feature = "syn-frontend")]
+fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
+    loop {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        match bytes.get(i).and_then(|b| if *b == b'/' { skip_literal(bytes, i) } else { None }) {
+            Some(next) if bytes[i] == b'/' => i = next,
+            _ => return i,
+        }
+    }
+}
+
+/// The `(open, close)` byte pair of the body of the `fn` whose keyword is at
+/// `at`, or `None` when this `fn` has no inline body (a trait declaration, a
+/// foreign item) or the signature's end cannot be told from its colon.
+///
+/// The signature is walked, not parsed: past the name, an optional generic
+/// parameter list (angle brackets nest, and a `<` in a default is a bound,
+/// never a body), a parenthesised parameter list (which may hold a closure
+/// type's braces? — a parameter type cannot: `fn(x: &dyn Fn() -> u8)` has no
+/// `{`), an optional return type, and an optional `where` clause. The first
+/// `{` outside every one of those, or a `;`, decides: `{` opens the body and
+/// its match is the body's end; `;` means there is none. A `where` clause is
+/// the one trap — `fn f() where u8: F { }` — and the walk handles it by
+/// treating the clause as signature text until its `{`, which is exactly the
+/// rule: nothing between the parameter list and the body's `{` can contain a
+/// `{` of its own in a signature, because a bound is a path. A `{` inside a
+/// string or comment in that span is skipped as a literal.
+#[cfg(feature = "syn-frontend")]
+fn fn_body_at(bytes: &[u8], at: usize) -> Option<(usize, usize)> {
+    let mut i = skip_ws(bytes, at + 2);
+    // The name (possibly a raw identifier). No name, no signature: `fn(u8)`
+    // is a function *type*, and a type in a parameter or a binding is not a
+    // body to strip — the `{` after it, if any, belongs to something else.
+    let name_at = i;
+    if bytes.get(i) == Some(&b'r') && bytes.get(i + 1) == Some(&b'#') {
+        i += 2;
+    }
+    let name_start = i;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    if i == name_start {
+        let _ = name_at;
+        return None;
+    }
+    i = skip_ws(bytes, i);
+    // A generic parameter list: `<...>` with nesting, literals skipped. A
+    // `>` that ends it is the first unmatched one; `>=`/`>>` in a const
+    // default (`const N: usize = 3`) cannot appear — a default is an
+    // expression, and `=>` is not in one. Shift operators do not occur in
+    // bounds, so an unmatched `>` closes the list.
+    if bytes.get(i) == Some(&b'<') {
+        let mut depth = 0usize;
+        while i < bytes.len() {
+            if let Some(next) = skip_literal(bytes, i) {
+                i = next;
+                continue;
+            }
+            match bytes[i] {
+                b'<' => depth += 1,
+                b'>' => {
+                    depth = depth.saturating_sub(1);
+                    i += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        i = skip_ws(bytes, i);
+    }
+    // The parameter list. A `fn` whose next token is not `(` is not a
+    // function signature this scanner reads (a `fn` type in a bound reaches
+    // here only through a parameter the walk already passed whole).
+    if bytes.get(i) != Some(&b'(') {
+        return None;
+    }
+    i = skip_delimited(bytes, i, b'(', b')')?;
+    // Return type and where clause, until the body's `{` or a `;`.
+    loop {
+        i = skip_ws(bytes, i);
+        match bytes.get(i) {
+            Some(b'{') => {
+                let close = match_delim(bytes, i, b'{', b'}')?;
+                return Some((i, close));
+            }
+            Some(b';') | None => return None,
+            Some(_) => {
+                // Signature text: a `->` type, a `where` predicate, a bound.
+                // None of it holds a bare `{`; literals are skipped whole, and
+                // a parenthesised or bracketed group is jumped as one piece so
+                // a `{` inside it (a const-generic block `{ N + 1 }` in a
+                // return type's argument) is not mistaken for the body.
+                if let Some(next) = skip_literal(bytes, i) {
+                    i = next;
+                    continue;
+                }
+                match bytes[i] {
+                    b'(' => i = skip_delimited(bytes, i, b'(', b')')?,
+                    b'[' => i = skip_delimited(bytes, i, b'[', b']')?,
+                    b'<' => {
+                        // An angle-bracketed argument list in a bound or a
+                        // return type: jump it whole for the same reason.
+                        let mut depth = 0usize;
+                        while i < bytes.len() {
+                            if let Some(next) = skip_literal(bytes, i) {
+                                i = next;
+                                continue;
+                            }
+                            match bytes[i] {
+                                b'<' => depth += 1,
+                                b'>' => {
+                                    depth = depth.saturating_sub(1);
+                                    i += 1;
+                                    if depth == 0 {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                            i += 1;
+                        }
+                    }
+                    _ => i += 1,
+                }
+            }
+        }
+    }
+}
+
+/// Jump a `(...)`/`[...]` group starting at `open`; the byte just past the
+/// matching close, or `None` if the text runs out first.
+#[cfg(feature = "syn-frontend")]
+fn skip_delimited(bytes: &[u8], open: usize, lo: u8, hi: u8) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = open;
+    while i < bytes.len() {
+        if let Some(next) = skip_literal(bytes, i) {
+            i = next;
+            continue;
+        }
+        match bytes[i] {
+            c if c == lo => depth += 1,
+            c if c == hi => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The index of the `}` matching the opener at `open`, with literals
+/// skipped. `None` when the delimiters never balance — malformed source,
+/// which the real parser refuses in its own words, and a stripper that
+/// cannot find a body's end strips nothing.
+#[cfg(feature = "syn-frontend")]
+fn match_delim(bytes: &[u8], open: usize, lo: u8, hi: u8) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = open;
+    while i < bytes.len() {
+        if let Some(next) = skip_literal(bytes, i) {
+            i = next;
+            continue;
+        }
+        match bytes[i] {
+            c if c == lo => depth += 1,
+            c if c == hi => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Jump a `macro_rules! name { ... }` (or its parenthesised form) whose
+/// `macro_rules` starts at `at`: the byte just past the definition, so a `fn`
+/// in an arm is never seen as an item. `None` when the shape is not one this
+/// scanner reads — the caller then advances one byte and the definition's
+/// braces are walked as ordinary groups, whose `fn`s are skipped only if no
+/// `fn` keyword matches there... which they would. That is why the jump is
+/// keyed on the delimiter the definition opens with, found the same way a
+/// macro call's is.
+#[cfg(feature = "syn-frontend")]
+fn skip_macro_rules(bytes: &[u8], at: usize) -> Option<usize> {
+    let mut i = skip_ws(bytes, at + b"macro_rules".len());
+    if bytes.get(i) != Some(&b'!') {
+        return None;
+    }
+    i = skip_ws(bytes, i + 1);
+    // The macro's name.
+    if bytes.get(i) == Some(&b'r') && bytes.get(i + 1) == Some(&b'#') {
+        i += 2;
+    }
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    i = skip_ws(bytes, i);
+    match bytes.get(i) {
+        Some(b'{') => match_delim(bytes, i, b'{', b'}').map(|close| close + 1),
+        Some(b'(') => skip_delimited(bytes, i, b'(', b')'),
+        Some(b'[') => skip_delimited(bytes, i, b'[', b']'),
+        _ => None,
+    }
+}
+
+/// Jump an item macro call's braced group when the `!` at `at` opens one:
+/// `name!{ ... }`, with a path (`a::b!{ ... }`) allowed before it. Only the
+/// braced form hides item braces; a parenthesised call's arguments are
+/// expressions or token trees with no item `fn` the stripper could reach,
+/// because the walk that finds `fn`s runs at item level — and a `fn` inside
+/// parentheses is a closure-less token the parser refuses there anyway, so
+/// leaving it is honest. `None` for any other `!` (a logical not, a macro in
+/// expression position whose group the walk does not enter either way: the
+/// walk enters every `{` it meets, and an expression macro's `{ fn` is not a
+/// signature — `fn_body_at` demands a parameter list, which is the guard).
+#[cfg(feature = "syn-frontend")]
+fn skip_item_macro(bytes: &[u8], at: usize) -> Option<usize> {
+    // Only a macro path's `!` jumps: the byte before it (over whitespace) is
+    // an identifier byte, `_`, `>` (a generic path's close) or `:` (the
+    // second colon of `::`). A logical not's `!` follows an operator or an
+    // opener, and its `{` — a struct literal operand, say — is walked.
+    let mut prev = at;
+    while prev > 0 && matches!(bytes[prev - 1], b' ' | b'\t' | b'\r' | b'\n') {
+        prev -= 1;
+    }
+    if prev == 0 {
+        return None;
+    }
+    let before = bytes[prev - 1];
+    if !(before.is_ascii_alphanumeric() || before == b'_' || before == b'>' || before == b':') {
+        return None;
+    }
+    let i = skip_ws(bytes, at + 1);
+    // A macro call's open may be preceded by nothing but its path; the `!{`
+    // adjacency is what this jump keys on, with whitespace allowed.
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    // Guard against `!= {` and `! {` in expression position at item level —
+    // there is no such item shape: an item cannot start with `!`. What can
+    // reach here at any depth is a macro path, and its group is token trees.
+    match_delim(bytes, i, b'{', b'}').map(|close| close + 1)
+}
+
+/// Parse and expand nothing: read one stripped body back into its tree.
+///
+/// The slice is the body's own bytes — `{ ... }` at `file` in the driver's
+/// source map, or a synthetic file's text — and `base` is the byte offset the
+/// slice starts at in that file, so every span in the tree is the file's own
+/// and a diagnostic points where it pointed when the body was parsed whole.
+/// `None` when the slice does not parse: the caller, which knows the item,
+/// reports it at the item's span, because a body that parsed whole a moment
+/// ago and does not slice-parse is this compiler's own mismatch to name.
+#[cfg(feature = "syn-frontend")]
+pub fn parse_body(file: FileId, slice: &str, diags: &mut Diags) -> Option<BodyTree> {
+    // A body is a block: `syn::parse_str::<syn::Block>` reads `{ ... }` and
+    // nothing else, which is the slice's shape by construction. The tree's
+    // spans are relative to the slice (`LineIndex` over the slice, eager: a
+    // nested block here is the program's, never a stripper's padding), and
+    // the caller rebases them by the slice's offset in its file with
+    // [`rebase_body`] — one caller, one base, every span the tree carries.
+    let lines = LineIndex::at(slice, true);
+    match syn::parse_str::<syn::Block>(slice) {
+        Ok(block) => Some(block_tree(&block, &lines, file)),
+        Err(err) => {
+            let start = err.span().start();
+            let lo = lines.offset(start.line, start.column);
+            diags.error(
+                busty_diag::Code::UNSUPPORTED,
+                Span::new(file, lo as u32, 1),
+                format!("a function body does not parse on re-read: {err}"),
+            );
+            None
+        }
+    }
+}
+
+/// Add `base` to every span in a body re-read from a slice of its file.
+///
+/// `parse_body` builds spans relative to the slice; the file's spans are the
+/// slice's plus the offset it was cut at. One walk, every span the tree
+/// carries — statements, expressions, patterns, types — because a diagnostic
+/// in a re-read body must point at the program's line, not the slice's.
+#[cfg(feature = "syn-frontend")]
+pub fn rebase_body(body: &mut BodyTree, base: u32) {
+    if base == 0 {
+        return;
+    }
+    fn shift(span: &mut Span, base: u32) {
+        if !span.is_dummy() {
+            span.lo = span.lo.saturating_add(base);
+        }
+    }
+    fn expr(e: &mut ExprTree, base: u32) {
+        shift(&mut e.span, base);
+        match &mut e.kind {
+            ExprKind::Path(p) => shift(&mut p.span, base),
+            ExprKind::QualifiedPath(p) => shift(&mut p.span, base),
+            ExprKind::Call(c) => {
+                shift(&mut c.callee_span, base);
+                for a in c.args.iter_mut() {
+                    expr(a, base);
+                }
+            }
+            ExprKind::Field(f) => {
+                shift(&mut f.field_span, base);
+                expr(&mut f.base, base);
+            }
+            ExprKind::StructLit(s) => {
+                shift(&mut s.path_span, base);
+                for (_, value, fspan) in s.fields.iter_mut() {
+                    shift(fspan, base);
+                    expr(value, base);
+                }
+            }
+            ExprKind::Unary(_, inner) => expr(inner, base),
+            ExprKind::Binary(_, l, r) => {
+                expr(l, base);
+                expr(r, base);
+            }
+            ExprKind::Ref { inner, .. } => expr(inner, base),
+            ExprKind::Array { elements } => {
+                for a in elements.iter_mut() {
+                    expr(a, base);
+                }
+            }
+            ExprKind::Tuple(items) => {
+                for a in items.iter_mut() {
+                    expr(a, base);
+                }
+            }
+            ExprKind::Repeat { value, len, len_span } => {
+                shift(len_span, base);
+                expr(value, base);
+                expr(len, base);
+            }
+            ExprKind::Index { base: b, index } => {
+                expr(b, base);
+                expr(index, base);
+            }
+            ExprKind::IndexAssign { base: b, index, value } => {
+                expr(b, base);
+                expr(index, base);
+                expr(value, base);
+            }
+            ExprKind::DerefAssign { place, value } => {
+                expr(place, base);
+                expr(value, base);
+            }
+            ExprKind::Unsafe(inner) => expr(inner, base),
+            ExprKind::Cast(c) => expr(&mut c.value, base),
+            ExprKind::Range { start, end, .. } => {
+                if let Some(x) = start {
+                    expr(x, base);
+                }
+                if let Some(x) = end {
+                    expr(x, base);
+                }
+            }
+            ExprKind::For(f) => {
+                if let Some((_, span, _)) = &mut f.binding {
+                    shift(span, base);
+                }
+                if let Some((_, span, _)) = &mut f.second {
+                    shift(span, base);
+                }
+                expr(&mut f.iter, base);
+                rebase(&mut f.body, base);
+            }
+            ExprKind::MethodCall(m) => {
+                shift(&mut m.name_span, base);
+                expr(&mut m.receiver, base);
+                for a in m.args.iter_mut() {
+                    expr(a, base);
+                }
+            }
+            ExprKind::Closure(c) => {
+                for param in c.params.iter_mut() {
+                    shift(&mut param.span, base);
+                }
+                expr(&mut c.body, base);
+            }
+            ExprKind::Match(m) => {
+                expr(&mut m.scrutinee, base);
+                for arm in m.arms.iter_mut() {
+                    shift(&mut arm.span, base);
+                    pat(&mut arm.pattern, base);
+                    if let Some(guard) = &mut arm.guard {
+                        expr(guard, base);
+                    }
+                    expr(&mut arm.body, base);
+                }
+            }
+            ExprKind::If(i) => {
+                expr(&mut i.cond, base);
+                rebase(&mut i.then, base);
+                if let Some(otherwise) = &mut i.otherwise {
+                    expr(otherwise, base);
+                }
+            }
+            ExprKind::While(w) => {
+                expr(&mut w.cond, base);
+                rebase(&mut w.body, base);
+            }
+            ExprKind::Loop(l) => rebase(&mut l.body, base),
+            ExprKind::Block(b) => rebase(b, base),
+            ExprKind::Return(Some(inner)) => expr(inner, base),
+            ExprKind::Try(inner) => expr(inner, base),
+            ExprKind::Assign(a) => {
+                shift(&mut a.place.span, base);
+                shift(&mut a.place.base_span, base);
+                expr(&mut a.value, base);
+            }
+            ExprKind::Macro(m) => {
+                if let Some(first) = &mut m.first {
+                    expr(first, base);
+                }
+                for a in m.args.iter_mut() {
+                    expr(a, base);
+                }
+            }
+            ExprKind::Fmt(f) => {
+                match &mut f.target {
+                    FmtTarget::Writer(inner) => expr(inner, base),
+                    _ => {}
+                }
+                for piece in f.pieces.iter_mut() {
+                    if let FmtPiece::Arg { expr: inner, .. } = piece {
+                        expr(inner, base);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    fn pat(p: &mut PatTree, base: u32) {
+        match p {
+            PatTree::Binding { span, .. } => shift(span, base),
+            PatTree::Literal(e) => expr(e, base),
+            PatTree::Variant { path_span, args, .. } => {
+                shift(path_span, base);
+                for a in args.iter_mut() {
+                    pat(a, base);
+                }
+            }
+            PatTree::Slice { elems, span, .. } => {
+                shift(span, base);
+                for a in elems.iter_mut() {
+                    pat(a, base);
+                }
+            }
+            PatTree::Struct { path_span, fields, .. } => {
+                shift(path_span, base);
+                for (_, sub) in fields.iter_mut() {
+                    pat(sub, base);
+                }
+            }
+            PatTree::Unsupported { span, .. } => shift(span, base),
+            PatTree::Wild => {}
+        }
+    }
+    fn rebase(b: &mut BodyTree, base: u32) {
+        for stmt in b.stmts.iter_mut() {
+            shift(&mut stmt.span, base);
+            match &mut stmt.form {
+                StmtForm::Let(l) => {
+                    shift(&mut l.name_span, base);
+                    if let Some(init) = &mut l.init {
+                        expr(init, base);
+                    }
+                }
+                StmtForm::LetPat(l) => {
+                    pat(&mut l.pattern, base);
+                    expr(&mut l.init, base);
+                    if let Some(otherwise) = &mut l.otherwise {
+                        expr(otherwise, base);
+                    }
+                }
+                StmtForm::Expr(e) => expr(e, base),
+                _ => {}
+            }
+        }
+        if let Some(tail) = &mut b.tail {
+            expr(tail, base);
+        }
+    }
+    rebase(body, base);
+}
+
 impl Frontend for SynFrontend {
     fn parse_file(&self, file: FileId, src: &str, diags: &mut Diags) -> Option<ParsedFile> {
         let (nesting, run, operators) = source_shape(src);
@@ -2124,6 +2797,15 @@ impl Frontend for SynFrontend {
             );
             return None;
         }
+        // One pass strips every function body to padding before the parser
+        // sees the file, so the tree this returns carries signatures and
+        // headers only — the bodies are the driver's to re-read, one item at
+        // a time, from the source it keeps. The stripped text is the same
+        // length as the source and newlines stay put, so every span the
+        // parser reports is a span of the source the caller retries nothing
+        // against. A file with no `fn` body strips to itself.
+        let stripped = strip_fn_bodies(src);
+        let src = &stripped;
         match syn::parse_file(src) {
             Ok(ast) => {
                 let lines = LineIndex::new(src);
@@ -2247,18 +2929,30 @@ fn collect_reference_bodies(
 struct LineIndex<'a> {
     starts: Vec<usize>,
     src: &'a str,
+    /// A per-body re-parse (`parse_body`): the slice is one body, its content
+    /// is real code, and nothing in it may be deferred again.
+    eager: bool,
 }
+
+/// The comment `strip_fn_bodies` leaves inside every padded body. It is the
+/// marker that tells a stripped `{ }` from a written one, and it costs syn
+/// nothing: a comment is whitespace.
+const BODY_SENTINEL: &str = "/*busty-body*/";
 
 #[cfg(feature = "syn-frontend")]
 impl<'a> LineIndex<'a> {
     fn new(src: &'a str) -> LineIndex<'a> {
+        LineIndex::at(src, false)
+    }
+
+    fn at(src: &'a str, eager: bool) -> LineIndex<'a> {
         let mut starts = vec![0];
         for (i, b) in src.bytes().enumerate() {
             if b == b'\n' {
                 starts.push(i + 1);
             }
         }
-        LineIndex { starts, src }
+        LineIndex { starts, src, eager }
     }
 
     fn offset(&self, line: usize, column: usize) -> usize {
@@ -2296,6 +2990,11 @@ fn fn_tree_of_sig<S: SpanSource>(
     lines: &S,
     file: FileId,
 ) -> FnTree {
+    // A stripped body arrives as `{}` at its real address (`stripped_body_span`
+    // is the front end's word for that); a macro's output arrives whole, because
+    // its text has no file to re-read. The eager tree is built only in the
+    // second case, so the common case costs no `TokenBuffer` for the body at all.
+    let stripped_body = lines.stripped_body_span(block, file);
     use syn::spanned::Spanned;
     let mut receiver = None;
     let mut params = Vec::new();
@@ -2356,7 +3055,11 @@ fn fn_tree_of_sig<S: SpanSource>(
         constness: sig.constness.is_some(),
         asyncness: sig.asyncness.is_some(),
         variadic: sig.variadic.is_some(),
-        body: block_tree(block, lines, file),
+        body: match stripped_body {
+            Some(_) => BodyTree::default(),
+            None => block_tree(block, lines, file),
+        },
+        body_span: stripped_body,
     }
 }
 
@@ -2629,12 +3332,62 @@ fn cfg_expr(meta: &syn::Meta) -> Result<Cfg, String> {
 #[cfg(feature = "syn-frontend")]
 trait SpanSource {
     fn span_of(&self, span: proc_macro2::Span, file: FileId) -> Span;
+
+    /// The `BodySpan` of a body this front end stripped out before parsing: the
+    /// block's braces in the file, when the block is one of the padded `{}`s
+    /// [`strip_fn_bodies`] left behind. `None` for a body parsed whole (a macro's
+    /// output, or a file the stripper refused), whose tree is built eagerly.
+    fn stripped_body_span(&self, _block: &syn::Block, _file: FileId) -> Option<BodySpan> {
+        None
+    }
+
+    /// Whether this attempt is a per-body [`parse_body`] re-parse, where the
+    /// file's own `{}` padding must not be re-stripped: the slice *is* a body.
+    fn eager_bodies(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(feature = "syn-frontend")]
 impl SpanSource for LineIndex<'_> {
     fn span_of(&self, span: proc_macro2::Span, file: FileId) -> Span {
         LineIndex::span_of(self, span, file)
+    }
+
+    fn stripped_body_span(&self, block: &syn::Block, file: FileId) -> Option<BodySpan> {
+        if self.eager {
+            return None;
+        }
+        // Only a block `strip_fn_bodies` padded (no statements, a brace span of
+        // at least two bytes — a genuinely empty `{}` in the source is its own
+        // span and re-reads as the same empty body, so it is carried the same
+        // way) is deferred. An empty block from any other cause keeps its tree.
+        if !block.stmts.is_empty() {
+            return None;
+        }
+        // `DelimSpan::join()` is the whole `{ ... }`: its start is the open
+        // brace, its end is just past the close — exactly the body span.
+        let brace = block.brace_token.span.join();
+        let lo = self.offset(brace.start().line, brace.start().column);
+        let hi = self.offset(brace.end().line, brace.end().column);
+        // A trait declaration's synthetic empty block (no default body) has
+        // the default brace span, whose start and end coincide: `hi == lo`
+        // here, and it is refused by this guard rather than claimed.
+        if hi < lo + 2 || hi > self.src.len() {
+            return None;
+        }
+        // The stripped text inside the braces is spaces, newlines and the one
+        // sentinel comment: a block that is not that shape was never stripped.
+        let inside = &self.src[lo + 1..hi - 1];
+        let padded = inside.bytes().all(|b| b == b' ' || b == b'\n' || b == b'\r' || b == b'\t');
+        if !padded && !inside.starts_with(BODY_SENTINEL) {
+            return None;
+        }
+        Some(BodySpan { file, lo: lo as u32, hi: hi as u32 })
+    }
+
+    fn eager_bodies(&self) -> bool {
+        self.eager
     }
 }
 
@@ -2700,6 +3453,10 @@ fn written_attrs(item: &syn::Item) -> &[syn::Attribute] {
 /// target (`itoa`'s pointer-width arms) produces only the items this build has.
 #[cfg(feature = "syn-frontend")]
 pub fn parse_items(tokens: &str, at: Span, cfg: &CfgSet) -> Result<Vec<ItemTree>, String> {
+    // Deliberately unstripped: this text has no file behind it (a macro's or a
+    // derive's output), so there is nothing to re-read a body from. The driver
+    // keeps these few bodies in their trees — derives are small, and a macro
+    // that writes a crate of functions is bounded by the expansion limits.
     let file: syn::File = syn::parse_str(tokens).map_err(|err| err.to_string())?;
     Ok(file.items.iter().filter_map(|item| item_tree_at(item, at, cfg)).collect())
 }
@@ -6636,8 +7393,46 @@ mod tests {
     }
 
     fn parsed(src: &str) -> ParsedFile {
+        // Test helper only: production `parse_file` strips bodies and the
+        // driver re-reads them at the item pass. A test reads `f.body`
+        // directly, so this helper re-reads each stripped body from the
+        // snippet it was given — the same rebase the driver applies — and
+        // hands back the eager tree the assertions were written against.
+        fn materialise(items: &mut [ItemTree], src: &str) {
+            for item in items.iter_mut() {
+                match &mut item.data {
+                    ItemData::Fn(f) => {
+                        if let Some(span) = f.body_span.take() {
+                            let slice = &src[span.lo as usize..span.hi as usize];
+                            let mut diags = Diags::new();
+                            let mut body = parse_body(span.file, slice, &mut diags).expect("the body re-reads");
+                            rebase_body(&mut body, span.lo);
+                            f.body = body;
+                        }
+                    }
+                    ItemData::Impl(tree) => {
+                        for method in &mut tree.methods {
+                            if let Some(span) = method.body_span.take() {
+                                let slice = &src[span.lo as usize..span.hi as usize];
+                                let mut diags = Diags::new();
+                                let mut body = parse_body(span.file, slice, &mut diags).expect("the body re-reads");
+                                rebase_body(&mut body, span.lo);
+                                method.body = body;
+                            }
+                        }
+                    }
+                    ItemData::Mod(tree) => {
+                        if let Some(nested) = &mut tree.items {
+                            materialise(nested, src);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         let mut diags = Diags::new();
-        let parsed = SynFrontend::default().parse_file(FileId(0), src, &mut diags).expect("parses");
+        let mut parsed = SynFrontend::default().parse_file(FileId(0), src, &mut diags).expect("parses");
+        materialise(&mut parsed.items, src);
         parsed
     }
 
@@ -6659,6 +7454,7 @@ mod tests {
     /// Expand a whole file: its item-level calls, then every body that exists
     /// afterwards — the order the driver runs this phase in.
     fn expand_all(src: &str) -> (Vec<ItemTree>, Diags) {
+        let src_for_expand = src.to_owned();
         let mut diags = Diags::new();
         let mut parsed = parsed(src);
         let mut engine = BuiltinExpansion::default();
@@ -6671,7 +7467,19 @@ mod tests {
                     // body; a helper that skipped that would read every definition as
                     // in scope.
                     engine.set_scope(item.scope.clone());
-                    if let Some(body) = engine.expand_body(&f.body, &mut diags) {
+                    // A stripped body is re-read first, the way the item pass
+                    // re-reads it: this helper mirrors the driver, so the trees
+                    // it returns are the expanded ones tests read.
+                    let source_body = match f.body_span {
+                        Some(span) => {
+                            let slice = &src_for_expand[span.lo as usize..span.hi as usize];
+                            let mut body = parse_body(span.file, slice, &mut diags).expect("the body re-reads");
+                            rebase_body(&mut body, span.lo);
+                            body
+                        }
+                        None => f.body.clone(),
+                    };
+                    if let Some(body) = engine.expand_body(&source_body, &mut diags) {
                         out.push(ItemTree {
             attrs: Default::default(),
                             span: item.span,
@@ -6704,11 +7512,33 @@ mod tests {
             .expect("the expansion finishes")
     }
 
-    fn body_of<'a>(items: &'a [ItemTree], name: &str) -> &'a BodyTree {
+    fn body_of(items: &[ItemTree], name: &str) -> BodyTree {
+        // `expand_all` (via `parsed`) materialises stripped bodies before
+        // expanding them, so the trees here are eager; a body that is still
+        // deferred is a test bug, said so rather than silently empty.
         for item in items {
             if let ItemData::Fn(f) = &item.data {
                 if f.name == name {
-                    return &f.body;
+                    if f.body_span.is_some() {
+                        panic!("function `{name}` was stripped: re-read it with reread_body(items, name, src)");
+                    }
+                    return f.body.clone();
+                }
+            }
+        }
+        panic!("no function `{name}` in the expanded file");
+    }
+
+    fn reread_body(items: &[ItemTree], name: &str, src: &str) -> BodyTree {
+        for item in items {
+            if let ItemData::Fn(f) = &item.data {
+                if f.name == name {
+                    let span = f.body_span.expect("a stripped body");
+                    let slice = &src[span.lo as usize..span.hi as usize];
+                    let mut diags = Diags::new();
+                    let mut body = parse_body(span.file, slice, &mut diags).expect("the body re-reads");
+                    rebase_body(&mut body, span.lo);
+                    return body;
                 }
             }
         }
@@ -7238,7 +8068,7 @@ mod tests {
     fn a_call_in_a_body_expands_before_the_body_is_read_again() {
         let (items, diags) = expand_all("macro_rules! seven { () => { 7 } }\nfn main() { let x = seven!(); }\n");
         assert!(!diags.has_errors(), "{:?}", diags.items());
-        assert_eq!(init_int(body_of(&items, "main"), 0), 7);
+        assert_eq!(init_int(&body_of(&items, "main"), 0), 7);
     }
 
     #[test]
@@ -7248,8 +8078,8 @@ mod tests {
         assert!(!diags.has_errors(), "{:?}", diags.items());
         let body = body_of(&items, "main");
         assert_eq!(body.stmts.len(), 2, "{:?}", body.stmts);
-        assert_eq!(init_int(body, 0), 1);
-        assert_eq!(init_int(body, 1), 2);
+        assert_eq!(init_int(&body, 0), 1);
+        assert_eq!(init_int(&body, 1), 2);
     }
 
     #[test]
@@ -7315,7 +8145,7 @@ mod tests {
     fn a_definition_shadows_the_builtin_of_the_same_name() {
         let (items, diags) = expand_all("macro_rules! println { ($x:expr) => { 42 } }\nfn main() { let x = println!(1); }\n");
         assert!(!diags.has_errors(), "{:?}", diags.items());
-        assert_eq!(init_int(body_of(&items, "main"), 0), 42);
+        assert_eq!(init_int(&body_of(&items, "main"), 0), 42);
     }
 
     #[test]
@@ -7458,13 +8288,8 @@ mod tests {
             .parse_file(FileId(1), "fn main() { let x = across!(); }\n", &mut diags)
             .expect("the caller parses");
         engine.expand_file(&mut caller.items, &mut diags);
-        let _ = engine.expand_body(
-            match &caller.items[0].data {
-                ItemData::Fn(f) => &f.body,
-                _ => panic!("the function"),
-            },
-            &mut diags,
-        );
+        let caller_body = reread_body(&caller.items, "main", "fn main() { let x = across!(); }\n");
+        let _ = engine.expand_body(&caller_body, &mut diags);
         let message = diags.items().iter().map(|d| d.message.clone()).collect::<Vec<_>>().join("\n");
         assert!(message.contains("defined in another file"), "{message}");
     }
