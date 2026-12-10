@@ -1,0 +1,317 @@
+//! Native streaming x86-64 ELF64 backend (Route B): transpile the existing
+//! `module_text` LLVM IR dialect to machine code in-process. Zero `llc`
+//! spawns, zero libLLVM linking. Memory is O(largest single item): one
+//! module text + one object buffer, both dropped per item.
+pub mod ar;
+pub mod elf64;
+pub mod lower;
+pub mod x64;
+
+use super::{Backend, CodegenItem, Object};
+use elf64::*;
+use lower::*;
+use std::collections::{HashMap, HashSet};
+
+pub struct NativeBackend {
+    triple: String,
+    #[allow(dead_code)]
+    opt_level: u8,
+    prefix: String,
+    text: Vec<u8>,
+    rodata: Vec<u8>,
+    data: Vec<u8>,
+    relas_text: Vec<Reloc>,
+    relas_rodata: Vec<Reloc>,
+    relas_data: Vec<Reloc>,
+    syms: Vec<Symbol>,
+}
+impl NativeBackend {
+    pub fn new(triple: impl Into<String>, opt_level: u8, prefix: impl Into<String>) -> NativeBackend {
+        NativeBackend { triple: triple.into(), opt_level, prefix: prefix.into(), text: Vec::new(), rodata: Vec::new(), data: Vec::new(), relas_text: Vec::new(), relas_rodata: Vec::new(), relas_data: Vec::new(), syms: Vec::new() }
+    }
+    pub fn with_llvm(triple: impl Into<String>, opt_level: u8, prefix: impl Into<String>) -> NativeBackend { Self::new(triple, opt_level, prefix) }
+}
+
+/// Emit one object from IR text. Exported for tests / driver reuse.
+pub fn build_object(module_text: &str) -> Result<Vec<u8>, String> {
+    let module = parse_module(module_text)?;
+    let layouts = Layouts { named: module.named.clone() };
+    let mut declares: HashMap<String, Declare> = HashMap::new();
+    for d in &module.declares { declares.insert(d.name.clone(), d.clone()); }
+    let mut defines_sig: HashMap<String, (Ty, Vec<Ty>, bool)> = HashMap::new();
+    for d in &module.defines {
+        let ps: Vec<Ty> = d.params.iter().map(|(t, _)| t.clone()).collect();
+        defines_sig.insert(d.name.clone(), (d.ret.clone(), ps, false));
+    }
+    let globals_set: HashSet<String> = module.globals.iter().map(|g| g.name.clone()).collect();
+
+    let mut text: Vec<u8> = Vec::new();
+    let mut rodata: Vec<u8> = Vec::new();
+    let mut data: Vec<u8> = Vec::new();
+    let mut relas_text: Vec<Reloc> = Vec::new();
+    let mut relas_rodata: Vec<Reloc> = Vec::new();
+    let mut relas_data: Vec<Reloc> = Vec::new();
+    let mut syms: Vec<Symbol> = Vec::new();
+    let mut sym_off: HashMap<String, (usize, u64)> = HashMap::new(); // name -> (section idx-user, offset)
+
+    // sections (user order): 0=.text 1=.rodata 2=.data 3=.bss 4=.note.GNU-stack
+    // globals first: classify
+    let mut data_init: Vec<u8> = Vec::new(); // bytes for .data (nonzero/non-weak globals with init + weak globals)
+    // rodata: private constants + vtable tables (private constant [N x ptr])
+    // data: linkonce_odr globals (weak) must be initialized; internal/private non-const globals -> .data
+    for g in &module.globals {
+        if matches!(g.init, Init::External) { continue; }
+        let is_weak = g.linkage == "linkonce_odr";
+        let is_ro = g.kind == "constant";
+        let (sec_idx, sec_buf) = if is_ro { (1usize, &mut rodata) } else { (2usize, &mut data_init) };
+        let off = sec_buf.len() as u64;
+        let before_ro = relas_rodata.len(); let before_data = relas_data.len();
+        sec_buf.extend(emit_global_init(g, &layouts, &mut relas_rodata, &mut relas_data, sec_idx)?);
+        for r in relas_rodata.iter_mut().skip(before_ro) { r.offset += off as u32; }
+        for r in relas_data.iter_mut().skip(before_data) { r.offset += off as u32; }
+        sym_off.insert(g.name.clone(), (sec_idx, off));
+        let bind = if is_weak { STB_WEAK } else if g.linkage == "private" || g.linkage == "internal" { STB_LOCAL } else { STB_GLOBAL };
+        syms.push(Symbol { name: g.name.clone(), bind, ty: STT_OBJECT, section: Some(sec_idx), value: off, size: global_size(g, &layouts), weak: is_weak });
+    }
+    // external globals (stderr): undefined global object symbol (shndx 0)
+    for g in &module.globals {
+        if matches!(g.init, Init::External) {
+            syms.push(Symbol { name: g.name.clone(), bind: STB_GLOBAL, ty: STT_OBJECT, section: None, value: 0, size: 8, weak: false });
+        }
+    }
+    // defined functions
+    for def in &module.defines {
+        let off = text.len() as u64;
+        let lowered = lower_define(def, &layouts, &declares, &defines_sig, &globals_set)?;
+        let base = text.len() as u32;
+        text.extend_from_slice(&lowered.code);
+        for mut r in lowered.relocs { r.offset += base; relas_text.push(r); }
+        sym_off.insert(def.name.clone(), (0, off));
+        let bind = if def.linkage == "linkonce_odr" { STB_WEAK } else if def.linkage == "internal" || def.linkage == "private" { STB_LOCAL } else { STB_GLOBAL };
+        syms.push(Symbol { name: def.name.clone(), bind, ty: STT_FUNC, section: Some(0), value: off, size: lowered.func_size, weak: def.linkage == "linkonce_odr" });
+    }
+    // declared (undefined) symbols referenced: collect from relocs + declares
+    let mut referenced: HashSet<String> = HashSet::new();
+    for r in relas_text.iter().chain(relas_rodata.iter()).chain(relas_data.iter()) { referenced.insert(r.sym.clone()); }
+    for name in &referenced {
+        if sym_off.contains_key(name) { continue; }
+        if syms.iter().any(|s| &s.name == name) { continue; }
+        // function or object? decides STT; use declare lookup
+        let ty = if declares.contains_key(name) { STT_FUNC } else if module.globals.iter().any(|g| &g.name == name) { STT_OBJECT } else { STT_FUNC };
+        syms.push(Symbol { name: name.clone(), bind: STB_GLOBAL, ty, section: None, value: 0, size: 0, weak: false });
+    }
+    // Also ensure every declare that is called gets a symbol even if reloc recorded under canonical name (calls already reloc). Done via relas.
+
+    let mut b = ElfBuilder::new();
+    b.add_section(Section { name: ".text".into(), ty: SHT_PROGBITS, flags: SHF_ALLOC | SHF_EXECINSTR, data: text, entsize: 0, link: 0, info: 0, align: 16 });
+    b.add_section(Section { name: ".rodata".into(), ty: SHT_PROGBITS, flags: SHF_ALLOC, data: rodata, entsize: 0, link: 0, info: 0, align: 8 });
+    b.add_section(Section { name: ".data".into(), ty: SHT_PROGBITS, flags: SHF_ALLOC | SHF_WRITE, data: data_init, entsize: 0, link: 0, info: 0, align: 8 });
+    b.add_section(Section { name: ".bss".into(), ty: SHT_NOBITS, flags: SHF_ALLOC | SHF_WRITE, data: Vec::new(), entsize: 0, link: 0, info: 0, align: 8 });
+    b.add_section(Section { name: ".note.GNU-stack".into(), ty: 7, flags: 0, data: Vec::new(), entsize: 0, link: 0, info: 0, align: 0 });
+    b.symbols = syms;
+    b.text_relocs = relas_text;
+    b.rodata_relocs = relas_rodata;
+    b.data_relocs = relas_data;
+    Ok(b.build())
+}
+fn global_size(g: &Global, layouts: &Layouts) -> u64 {
+    match &g.init {
+        Init::Str(b) => b.len() as u64,
+        Init::PtrList(l) => (l.len() * 8) as u64,
+        _ => { let mut s = Vec::new(); layouts.size_align(&g.ty, &mut s).0 }
+    }
+}
+fn emit_global_init(g: &Global, layouts: &Layouts, relas_ro: &mut Vec<Reloc>, relas_data: &mut Vec<Reloc>, sec_idx: usize) -> Result<Vec<u8>, String> {
+    let relas = if sec_idx == 1 { relas_ro } else { relas_data };
+    let base = match sec_idx { 1 => { /* rodata current len unknown here - caller passes via offset calc: reloc offsets computed by caller? We need current buffer len. Workaround: caller appends after; we return bytes + relocs with placeholder offsets adjusted by caller via delta. Simpler: emit_global_init receives base from closure? See build_object: relas offsets set relative to this global start (0-based) and caller fixes by adding off. */ 0u32 }, _ => 0u32 };
+    let _ = base;
+    match &g.init {
+        Init::External | Init::Zero | Init::Null => {
+            let mut v = vec![0u8; global_size(g, layouts) as usize];
+            if matches!(g.init, Init::External) { v.clear(); }
+            Ok(v)
+        }
+        Init::Int(v, _ty) => {
+            let sz = global_size(g, layouts) as usize;
+            let mut out = vec![0u8; sz.max(1)];
+            for i in 0..sz.min(16) { out[i] = ((*v >> (8 * i)) & 0xff) as u8; }
+            Ok(out)
+        }
+        Init::Str(bytes) => Ok(bytes.clone()),
+        Init::PtrList(names) => {
+            let mut out = Vec::new();
+            for (i, n) in names.iter().enumerate() {
+                if n == "null" { out.extend_from_slice(&0u64.to_le_bytes()); }
+                else {
+                    let off = (i * 8) as u32;
+                    out.extend_from_slice(&0u64.to_le_bytes());
+                    relas.push(Reloc { offset: off, kind: RelocKind::Abs64, sym: n.clone(), addend: 0 });
+                }
+            }
+            Ok(out)
+        }
+    }
+}
+
+impl Backend for NativeBackend {
+    fn codegen_item(&mut self, item: CodegenItem<'_>) -> Result<Object, String> {
+        // Reuse LlvmBackend's tested module_text (via a throwaway LlvmBackend shell).
+        let shell = super::LlvmBackend::new(self.triple.clone(), self.opt_level, self.prefix.clone());
+        let module_text = shell.module_text_for_native(&item)?;
+        let bytes = build_object(&module_text)?;
+        Ok(Object { name: format!("{}.o", item.symbol), bytes })
+    }
+    fn name(&self) -> &'static str { "native" }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn link_and_run(obj_bytes: &[u8], exe: &str) -> (i32, String) {
+        let dir = std::env::temp_dir().join(format!("busty-native-test-{}-{}", std::process::id(), exe));
+        std::fs::create_dir_all(&dir).unwrap();
+        let obj = dir.join("prog.o"); let out = dir.join(exe);
+        std::fs::write(&obj, obj_bytes).unwrap();
+        let st = std::process::Command::new("cc").arg(&obj).arg("-o").arg(&out).arg("-lm").status().unwrap();
+        assert!(st.success(), "cc link failed");
+        let r = std::process::Command::new(&out).output().unwrap();
+        (r.status.code().unwrap_or(-1), String::from_utf8_lossy(&r.stdout).to_string())
+    }
+    fn compile_ir(text: &str) -> Vec<u8> { build_object(text).expect("build_object") }
+
+    #[test]
+    fn hello_runs() {
+        let ir = r#"
+declare i64 @write(i32, ptr, i64)
+@.str.0 = private unnamed_addr constant [14 x i8] c"hello, world\0A\00"
+define i32 @main() {
+entry:
+  %w = call i64 @write(i32 1, ptr @.str.0, i64 13)
+  ret i32 0
+}
+"#;
+        let (code, out) = link_and_run(&compile_ir(ir), "hello");
+        assert_eq!(code, 0); assert_eq!(out, "hello, world\n");
+    }
+    #[test]
+    fn arithmetic_and_branch() {
+        let ir = r#"
+declare i32 @printf(ptr, ...)
+@.fmt = private unnamed_addr constant [4 x i8] c"%d\0A\00"
+define i32 @main() {
+entry:
+  %a = add i64 20, 22
+  %b = icmp eq i64 %a, 42
+  br i1 %b, label %yes, label %no
+yes:
+  %p = call i32 (ptr, ...) @printf(ptr @.fmt, i64 %a)
+  ret i32 0
+no:
+  ret i32 1
+}
+"#;
+        let (code, out) = link_and_run(&compile_ir(ir), "arith");
+        assert_eq!((code, out.as_str()), (0, "42\n"));
+    }
+    #[test]
+    fn struct_and_call() {
+        let ir = r#"
+declare i32 @printf(ptr, ...)
+@.fmt = private unnamed_addr constant [4 x i8] c"%d\0A\00"
+%S = type { i64, i64 }
+define i64 @add2({ i64, i64 } %s) {
+entry:
+  %x = extractvalue { i64, i64 } %s, 0
+  %y = extractvalue { i64, i64 } %s, 1
+  %r = add i64 %x, %y
+  ret i64 %r
+}
+define i32 @main() {
+entry:
+  %s = insertvalue { i64, i64 } undef, i64 19, 0
+  %s2 = insertvalue { i64, i64 } %s, i64 23, 1
+  %r = call i64 @add2({ i64, i64 } %s2)
+  %p = call i32 (ptr, ...) @printf(ptr @.fmt, i64 %r)
+  ret i32 0
+}
+"#;
+        let (code, out) = link_and_run(&compile_ir(ir), "structcall");
+        assert_eq!((code, out.as_str()), (0, "42\n"));
+    }
+    #[test]
+    fn unwind_style_phi() {
+        // minimal loop with phi: sum 1..=5 via head phi
+        let ir = r#"
+declare i32 @printf(ptr, ...)
+@.fmt = private unnamed_addr constant [4 x i8] c"%d\0A\00"
+define i32 @main() {
+entry:
+  br label %head
+head:
+  %i = phi i64 [ 1, %entry ], [ %inext, %body ]
+  %acc = phi i64 [ 0, %entry ], [ %accnext, %body ]
+  %done = icmp ugt i64 %i, 5
+  br i1 %done, label %exit, label %body
+body:
+  %accnext = add i64 %acc, %i
+  %inext = add i64 %i, 1
+  br label %head
+exit:
+  %p = call i32 (ptr, ...) @printf(ptr @.fmt, i64 %acc)
+  ret i32 0
+}
+"#;
+        let (code, out) = link_and_run(&compile_ir(ir), "philoop");
+        assert_eq!((code, out.as_str()), (0, "15\n"));
+    }
+    #[test]
+    fn x64_encodings() {
+        let mut a = x64::Asm::new();
+        a.push_r(x64::RBP); a.mov_r64_r64(x64::RBP, x64::RSP);
+        assert_eq!(&a.code[..a.code.len()], &[0x55, 0x48, 0x89, 0xE5]);
+        let mut b = x64::Asm::new(); b.mov_r64_imm64(x64::R8, 0x1122334455667788);
+        assert_eq!(&b.code[..2], &[0x49, 0xB8]);
+    }
+    #[test]
+    fn ar_roundtrip() {
+        let obj = compile_ir("define i32 @main() { entry: ret i32 0 }");
+        let syms = ar::symbols_of(&obj);
+        assert!(syms.iter().any(|s| s == "main"), "{syms:?}");
+        let members = vec![ar::Member { name: "main.o".into(), data: obj.clone(), mtime: 0 }];
+        let idx: Vec<(String, usize)> = syms.iter().map(|s| (s.clone(), 0)).collect();
+        let arch = ar::build_archive(&members, &idx);
+        assert!(arch.starts_with(b"!<arch>\n"));
+        // GNU ar must read it back
+        let dir = std::env::temp_dir().join(format!("busty-ar-test-{}-{}", std::process::id(), "main"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("libt.a"); std::fs::write(&p, &arch).unwrap();
+        let out = std::process::Command::new("ar").arg("t").arg(&p).output().unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).contains("main.o"), "{:?}", String::from_utf8_lossy(&out.stdout));
+        let out2 = std::process::Command::new("nm").arg(&p).output().unwrap();
+        assert!(String::from_utf8_lossy(&out2.stdout).contains("main"));
+    }
+    #[test]
+    fn elf_is_et_rel() {
+        let obj = compile_ir("define i32 @main() { entry: ret i32 0 }");
+        assert_eq!(&obj[0..4], b"\x7fELF");
+        assert_eq!(u16::from_le_bytes([obj[16], obj[17]]), 1);
+    }
+    #[test]
+    fn weak_globals_dedup() {
+        let ir = r#"
+@busty_unwind_top = linkonce_odr global ptr null
+@busty_unwinding = linkonce_odr global i8 0
+define linkonce_odr void @busty_unwind() {
+entry:
+  ret void
+}
+"#;
+        let a = compile_ir(ir); let b = compile_ir(ir);
+        let dir = std::env::temp_dir().join(format!("busty-native-weak-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.o"), &a).unwrap(); std::fs::write(dir.join("b.o"), &b).unwrap();
+        let st = std::process::Command::new("cc").arg("-shared").arg(dir.join("a.o")).arg(dir.join("b.o")).arg("-o").arg(dir.join("w.so")).status().unwrap();
+        assert!(st.success(), "weak dedup link");
+    }
+
+}

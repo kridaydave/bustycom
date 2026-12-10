@@ -54,6 +54,8 @@ use busty_syntax::{BinOp, UnOp};
 
 mod hashmap;
 mod os;
+pub mod native;
+pub use native::NativeBackend;
 
 /// The persistent assembler helper: IPC framing and the parent side, under the
 /// optional `llvm` feature.
@@ -716,7 +718,8 @@ impl LlvmBackend {
     /// One item's module, as LLVM IR text. This is the whole of this backend's
     /// context: it exists between the call and the assembler, and nothing of it
     /// survives the object.
-    fn module_text(&self, item: &CodegenItem<'_>) -> Result<String, String> {
+    pub(crate) fn module_text_for_native(&self, item: &CodegenItem<'_>) -> Result<String, String> { self.module_text(item) }
+    pub(crate) fn module_text(&self, item: &CodegenItem<'_>) -> Result<String, String> {
         // Monomorphisation replaces every parameter and every open application
         // with the instantiation it names, so a body the checker finished holds no
         // open type. One that does is this compiler's own bug, and it is refused

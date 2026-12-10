@@ -32,7 +32,7 @@
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use busty_codegen::{Backend, CodegenItem, LlvmBackend, Object};
+use busty_codegen::{Backend, CodegenItem, LlvmBackend, NativeBackend, Object};
 use busty_diag::{Code, Diags, ErrorFormat};
 use busty_mono::InstanceIndex;
 use busty_span::{FileId, Footprint, SourceMap, Span};
@@ -1525,6 +1525,37 @@ impl LoweredBody {
     }
 }
 
+
+pub fn select_backend(inv: &Invocation) -> Box<dyn Backend> {
+    match std::env::var("BUSTY_BACKEND").as_deref() {
+        Ok("native") => Box::new(NativeBackend::new(inv.target.clone(), inv.codegen.opt_level, symbol_prefix(inv))),
+        Ok("llvm") => Box::new(LlvmBackend::new(inv.target.clone(), inv.codegen.opt_level, symbol_prefix(inv))),
+        Ok(other) => Box::new(LlvmBackend::new(inv.target.clone(), inv.codegen.opt_level, symbol_prefix(inv))),
+        Err(_) => Box::new(LlvmBackend::new(inv.target.clone(), inv.codegen.opt_level, symbol_prefix(inv))),
+    }
+}
+pub fn select_linker() -> Box<dyn Linker> {
+    match std::env::var("BUSTY_BACKEND").as_deref() {
+        Ok("native") => Box::new(NativeLinker),
+        _ => Box::new(CcLinker),
+    }
+}
+pub struct NativeLinker;
+impl Linker for NativeLinker {
+    fn link(&mut self, objects: &[Object], out: &Path, inv: &Invocation) -> Result<(), String> { CcLinker.link(objects, out, inv) }
+    fn link_shared(&mut self, objects: &[Object], out: &Path, inv: &Invocation) -> Result<(), String> { CcLinker.link_shared(objects, out, inv) }
+    fn archive(&mut self, objects: &[Object], out: &Path) -> Result<(), String> {
+        let mut members: Vec<busty_codegen::native::ar::Member> = Vec::new();
+        let mut symbols: Vec<(String, usize)> = Vec::new();
+        for (i, o) in objects.iter().enumerate() {
+            for s in busty_codegen::native::ar::symbols_of(&o.bytes) { symbols.push((s, i)); }
+            members.push(busty_codegen::native::ar::Member { name: std::path::Path::new(&o.name).file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|| o.name.clone()), data: o.bytes.clone(), mtime: 0 });
+        }
+        let bytes = busty_codegen::native::ar::build_archive(&members, &symbols);
+        std::fs::write(out, bytes).map_err(|e| format!("could not write {}: {e}", out.display()))
+    }
+}
+
 impl Session {
     /// Charge one parse call's retention to the tree row.
     ///
@@ -1550,12 +1581,8 @@ impl Session {
             trace: Vec::new(),
             store: Store::new(),
             sources: SourceMap::new(),
-            backend: Box::new(LlvmBackend::new(
-                inv.target.clone(),
-                inv.codegen.opt_level,
-                symbol_prefix(inv),
-            )),
-            linker: Box::new(CcLinker),
+            backend: select_backend(inv),
+            linker: select_linker(),
             // The cfgs are `--print cfg`'s list rather than `--cfg` alone: the
             // build a program's `#[cfg]` and `cfg!` are decided against has to be
             // the build a build script was told about, or a crate gated on
