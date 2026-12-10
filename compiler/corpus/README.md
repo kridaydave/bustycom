@@ -121,6 +121,7 @@ comparison. Neither is a discovery.
 | `p49_build_script_glue` | `env::var` answering `Result<String, VarError>` with `VarError`'s `Display`, `Debug` and `==`, `String::split(char)` walked by a `for` loop and read segment by segment, a `const` declared inside a block, a function whose body ends in `process::exit` so the block types `!`, and `Option::unwrap_or_else` with a closure that answers the payload's type where the option is empty |
 | `p55_format_args` | `format_args!` as the value a `write!` and a `Display` impl carry: a `#[derive(Clone)]` struct holding a `fmt::Arguments` field, printed through its own `Display`, a bare `format_args!` printed with `{}`, and the struct moved after being cloned |
 | `p50_iter_adapters` | `Option::filter` and `into_iter`, `Vec::chain` with a vector, an `Option` and `iter::once`, and `next` leaving the rest of the elements behind it in order |
+| `p57_generic_trait` | A trait whose parameter is not `Self`: the declaration, an impl at a concrete argument, an impl whose argument is the block's own parameter (`impl<K: Mirror> Carrier<K> for Tally`), a call through a bound that names the argument (`C: Push<u8>`), a bound whose argument is another parameter of the same function, and a trait parameter with a bound of its own |
 
 <!-- /corpus:programs -->
 
