@@ -7620,7 +7620,8 @@ self.is_place(base)
                     };
                     let hint = FnSig { params: vec![seen], ret: Ty::Bool };
                     let predicate = match &args[0].kind {
-                        ExprKind::Closure { params, body, by_move, ret } => {
+                        ExprKind::Closure(payload) => {
+                            let ClosureExpr { params, body, by_move, ret } = &**payload;
                             self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
                         }
                         _ => self.check_expr(&args[0], None)?,
