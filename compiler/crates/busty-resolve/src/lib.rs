@@ -3082,29 +3082,80 @@ fn count_methods(items: &[ItemTree]) -> usize {
         .sum()
 }
 
+/// Which def lowering wrote for each item, keyed by the span the item begins at.
+///
+/// Lowering and registration used to be walked together by a position counter,
+/// which is only sound while both walks visit items in one order. Keying by span
+/// removes that requirement, so a file can be lowered as it is loaded and its
+/// trees released before the next file is parsed.
+///
+/// A key is not unique on its own: two derives on one item generate two impls
+/// that carry that item's span, so a key holds a list and each entry is claimed
+/// once, in the order lowering wrote them.
+struct DefIndex {
+    by_span: std::collections::HashMap<(busty_span::FileId, busty_span::BytePos), Vec<(Option<DefId>, u8)>>,
+}
+
+impl DefIndex {
+    fn of(store: &Store) -> Self {
+        let mut by_span: std::collections::HashMap<_, Vec<(Option<DefId>, u8)>> =
+            std::collections::HashMap::with_capacity(store.defs.len());
+        for (index, row) in store.defs.iter().enumerate() {
+            by_span.entry((row.file, row.span_lo)).or_default().push((Some(index as DefId), row.kind));
+        }
+        Self { by_span }
+    }
+
+    /// The next unclaimed def of `kind` starting at `span`, in the order lowering
+    /// wrote them.
+    fn take(&mut self, span: busty_span::Span, kind: u8) -> Option<DefId> {
+        let entries = self.by_span.get_mut(&(span.file, span.lo))?;
+        let slot = entries.iter_mut().find(|(def, row_kind)| def.is_some() && *row_kind == kind)?;
+        slot.0.take()
+    }
+}
+
+/// The def kind lowering writes for an item of this shape.
+fn def_kind_of(item: &ItemTree) -> u8 {
+    match &item.data {
+        ItemData::Fn(_) => def_kind::FN,
+        ItemData::Trait(_) => def_kind::TRAIT,
+        ItemData::Impl(_) => def_kind::IMPL,
+        ItemData::Struct(_) => def_kind::STRUCT,
+        ItemData::Enum(_) => def_kind::ENUM,
+        ItemData::Mod(_) => def_kind::MOD,
+        ItemData::Const(_) => def_kind::CONST,
+        _ => def_kind::OTHER,
+    }
+}
+
 fn register_items<'a>(
     store: &mut Store,
     res: &mut Resolution,
     items: &'a [ItemTree],
     module: ModuleId,
-    def: &mut DefId,
+    index: &mut DefIndex,
     pending: &mut Vec<(DefId, PendingItem<'a>, ModuleId)>,
     impls: &mut Vec<(DefId, &'a ImplTree, Span, bool)>,
     extern_crates: &mut Vec<(ModuleId, String, String)>,
     diags: &mut Diags,
 ) {
     for item in items {
-        res.places.push((*def, module));
-        let Some(row) = store.defs.get(*def as usize).cloned() else { continue };
+        // The def this item produced is found by the key lowering wrote it with —
+        // the item's own span — so this pass no longer depends on the two walks
+        // visiting items in the same order.
+        let Some(def) = index.take(item.span, def_kind_of(item)) else { continue };
+        res.places.push((def, module));
+        let Some(row) = store.defs.get(def as usize).cloned() else { continue };
         match (&item.data, row.kind) {
             (ItemData::Fn(f), def_kind::FN) => {
                 // An attribute on the function is decided here, once: what remains is
                 // either honoured or reported, so a body's check never refuses a
                 // class of attributes again.
                 if judge_attrs(&f.attrs, Shape::Fn, item.span, &f.name, diags) {
-                register_name(store, res, module, *def, &f.name, &f.visibility, Span::new(row.file, row.span_lo, 0), diags);
+                register_name(store, res, module, def, &f.name, &f.visibility, Span::new(row.file, row.span_lo, 0), diags);
                 if f.name == "main" && module == CRATE_ROOT && res.main.is_none() {
-                    res.main = Some(*def);
+                    res.main = Some(def);
                     // rustc's E0580: `main` is not allowed to be generic, and this
                     // build could not emit one symbol for it anyway.
                     if !f.generics.params.is_empty() {
@@ -3117,7 +3168,7 @@ fn register_items<'a>(
                 }
                 // The signature itself is built after the type names exist, because
                 // a parameter may name a struct declared below.
-                pending.push((*def, PendingItem::Fn(f), module));
+                pending.push((def, PendingItem::Fn(f), module));
                 }
             }
             // A struct or an enum named here is a type a body can resolve against,
@@ -3129,12 +3180,12 @@ fn register_items<'a>(
                 if judge_attrs(&s.attrs, shape, item.span, &s.name, diags)
                     && structure_is_plain(&s.generics, s.where_clause, item.span, diags)
                 {
-                    register_type_name(store, res, module, *def, &s.name, &s.visibility, item.span, diags);
+                    register_type_name(store, res, module, def, &s.name, &s.visibility, item.span, diags);
                     if s.style == FieldsStyle::Unit {
-                        register_name(store, res, module, *def, &s.name, &s.visibility, item.span, diags);
-                        res.unit_structs.push(*def);
+                        register_name(store, res, module, def, &s.name, &s.visibility, item.span, diags);
+                        res.unit_structs.push(def);
                     }
-                    pending.push((*def, PendingItem::Struct(s), module));
+                    pending.push((def, PendingItem::Struct(s), module));
                 }
             }
             (ItemData::Enum(e), def_kind::ENUM) => {
@@ -3145,9 +3196,9 @@ fn register_items<'a>(
                 if judge_attrs(&e.attrs, Shape::Enum, item.span, &e.name, diags)
                     && structure_is_plain(&e.generics, e.where_clause, item.span, diags)
                 {
-                    register_type_name(store, res, module, *def, &e.name, &e.visibility, item.span, diags);
-                    res.enum_variants.push((*def, e.variants.iter().map(|variant| variant.name.clone()).collect()));
-                    pending.push((*def, PendingItem::Enum(e), module));
+                    register_type_name(store, res, module, def, &e.name, &e.visibility, item.span, diags);
+                    res.enum_variants.push((def, e.variants.iter().map(|variant| variant.name.clone()).collect()));
+                    pending.push((def, PendingItem::Enum(e), module));
                 }
             }
             // A `trait` declares its own type parameters (`trait Carrier<K>`),
@@ -3170,7 +3221,7 @@ fn register_items<'a>(
                     // between this pass and the trait pass may already name one
                     // (`b: T::Buffer`); their bounds and the supertraits need
                     // traits that may be declared below, so those wait.
-                    register_type_name(store, res, module, *def, &t.name, &Vis::Public, item.span, diags);
+                    register_type_name(store, res, module, def, &t.name, &Vis::Public, item.span, diags);
                     let assoc_types = t
                         .assoc_types
                         .iter()
@@ -3182,7 +3233,7 @@ fn register_items<'a>(
                         })
                         .collect();
                     res.traits.push(TraitDef {
-                        def: *def,
+                        def: def,
                         name: t.name.clone(),
                         methods: Vec::new(),
                         consts: Vec::new(),
@@ -3192,7 +3243,7 @@ fn register_items<'a>(
                         builtin: false,
                         auto: false,
                     });
-                    pending.push((*def, PendingItem::Trait(t), module));
+                    pending.push((def, PendingItem::Trait(t), module));
                 }
             }
             // A module-level `const`/`static` is a name in the value namespace,
@@ -3209,11 +3260,11 @@ fn register_items<'a>(
                     } else if c.value.is_none() {
                         diags.error(Code::NOT_BUILT, item.span, format!("the constant `{}` has no value", c.name));
                     } else {
-                        register_name(store, res, module, *def, &c.name, &c.visibility, item.span, diags);
+                        register_name(store, res, module, def, &c.name, &c.visibility, item.span, diags);
                         if c.is_static {
-                            res.statics.push(*def);
+                            res.statics.push(def);
                         }
-                        pending.push((*def, PendingItem::Const(c), module));
+                        pending.push((def, PendingItem::Const(c), module));
                     }
                 }
             }
@@ -3222,21 +3273,18 @@ fn register_items<'a>(
                 // the impl's module: a body's paths start from there, and so does
                 // a private method's reach.
                 for method in 1..=tree.methods.len() as DefId {
-                    res.places.push((*def + method, module));
+                    res.places.push((def + method, module));
                 }
-                impls.push((*def, tree, item.span, written_by_a_builtin_derive(item.origin.as_deref())));
+                impls.push((def, tree, item.span, written_by_a_builtin_derive(item.origin.as_deref())));
             }
             (ItemData::Mod(tree), _) => {
-                let child = register_module(store, res, module, *def, tree, item.span, diags);
+                let child = register_module(store, res, module, def, tree, item.span, diags);
                 if let Some(nested) = &tree.items {
-                    // A module's def is one row; its items follow it. A module
-                    // registration refused has no scope to write into, so its items
-                    // are skipped — and their defs are still stepped over, because
-                    // the store wrote a row for each of them.
-                    *def += 1;
-                    match child {
-                        Some(child) => register_items(store, res, nested, child, def, pending, impls, extern_crates, diags),
-                        None => *def += count_items(nested) as DefId,
+                    // A module registration refused has no scope to write into, so
+                    // its items are skipped: their defs exist and are simply not
+                    // paired through this walk.
+                    if let Some(child) = child {
+                        register_items(store, res, nested, child, index, pending, impls, extern_crates, diags);
                     }
                     continue;
                 }
@@ -3261,15 +3309,9 @@ fn register_items<'a>(
                 // attribute that decides something (`#[global_allocator]` on a
                 // `static`) is named rather than lost in the item's own refusal.
                 if judge_attrs(&item.attrs, Shape::Item, item.span, "", diags) {
-                    register_name(store, res, module, *def, "", &Vis::Private, Span::DUMMY, diags);
+                    register_name(store, res, module, def, "", &Vis::Private, Span::DUMMY, diags);
                 }
             }
-        }
-        // The method rows that follow an `impl` block's own row are this item's,
-        // so the walk steps over them here; `register_impl` finds them by parent.
-        *def += 1;
-        if let ItemData::Impl(tree) = &item.data {
-            *def += tree.methods.len() as DefId;
         }
     }
 }
@@ -5160,8 +5202,8 @@ pub fn register(
     let mut pending: Vec<(DefId, PendingItem<'_>, ModuleId)> = Vec::new();
     let mut impls: Vec<(DefId, &ImplTree, Span, bool)> = Vec::new();
     let mut extern_crates: Vec<(ModuleId, String, String)> = Vec::new();
-    let mut def: DefId = 0;
-    register_items(store, &mut res, &root.items, CRATE_ROOT, &mut def, &mut pending, &mut impls, &mut extern_crates, diags);
+    let mut index = DefIndex::of(store);
+    register_items(store, &mut res, &root.items, CRATE_ROOT, &mut index, &mut pending, &mut impls, &mut extern_crates, diags);
     // After the items, because a `core` module the crate (or the driver's prelude)
     // declared is the one a path means: the floor adds the modules it lacks rather
     // than standing beside it. Before the imports, because a `use core::…` is what
