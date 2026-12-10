@@ -228,6 +228,12 @@ pub struct GenericParam {
     /// type of the instantiation. Carried so a call settles it against the impl's
     /// own binding, and refused by name where nothing can answer it.
     pub assoc: Vec<AssocBound>,
+    /// `C: Carrier<K>`: the type arguments a bound wrote on a trait that takes
+    /// them, by trait def. The def itself is in `bounds` — a bound is a promise
+    /// about the trait either way — and this is what tells `Carrier<u8>` from
+    /// `Carrier<i64>` when a call asks whether a type satisfies it. A trait may be
+    /// bounded twice at two argument lists, so this is a list and not a map.
+    pub applied: Vec<(DefId, Vec<Ty>)>,
     pub span: Span,
 }
 
@@ -359,6 +365,10 @@ pub struct ImplHeader {
     pub def: DefId,
     pub params: Vec<GenericParam>,
     pub trait_def: Option<DefId>,
+    /// The type arguments the header wrote, in the impl's parameter scope:
+    /// `Carrier<u8>` and `Carrier<K>` are two rows. Empty for a trait that takes
+    /// none, and what `implements` matches when a bound names arguments.
+    pub trait_args: Vec<Ty>,
     pub self_ty: Ty,
     pub span: Span,
     /// The associated type bindings the block declares, with the types it gave
@@ -1447,7 +1457,9 @@ impl Resolution {
             if !self.is_closed(arg) {
                 return true;
             }
-            param.bounds.iter().all(|bound| self.implements(arg, *bound))
+            self.param_bounds(param)
+                .into_iter()
+                .all(|(bound, bound_args)| self.bound_holds_in(arg, bound, bound_args, args))
         })
     }
 
@@ -2031,6 +2043,14 @@ impl Resolution {
     /// Sealed for Wrap<T>` answers `Wrap<T>: Sealed` for `impl<T: Sealed> Enc for
     /// Wrap<T>`, because `T: Sealed` is on both sides — and only then.
     pub fn implements_from(&self, ty: Ty, trait_def: DefId, own: &[GenericParam]) -> bool {
+        self.implements_args(ty, trait_def, &[], own, &[])
+    }
+
+    /// `ty: trait_def<args>` — the same question with the arguments the bound
+    /// wrote. `Carrier<u8>` is not `Carrier<i64>`, so an impl header that named
+    /// other arguments does not answer it. `subst` is the argument list of the item
+    /// that wrote the bound, applying to the bound's own `Ty::Param`s.
+    pub fn implements_args(&self, ty: Ty, trait_def: DefId, args: &[Ty], own: &[GenericParam], subst: &[Ty]) -> bool {
         let ty = ty_matched(self, ty);
         // `IntoIterator` has no `impl` blocks here and needs none: the shapes its
         // `for` lowering walks are the ones the trait is implemented for, and this
@@ -2046,9 +2066,12 @@ impl Resolution {
             // The answering impl is generic over the subject: unifying its header
             // with the open subject is the direction that records what its own
             // parameters stand for, so both directions are tried.
-            if !self.match_template(header.self_ty, ty, &mut binds)
+            if !self.match_template_in(header.self_ty, ty, &mut binds, subst)
                 && !self.match_template(ty, header.self_ty, &mut binds)
             {
+                return false;
+            }
+            if !self.trait_args_match(&header.trait_args, args, &mut binds, subst) {
                 return false;
             }
             header.params.iter().enumerate().all(|(index, param)| {
@@ -2062,9 +2085,112 @@ impl Resolution {
                         return true;
                     }
                 }
-                param.bounds.iter().all(|bound| self.bound_holds(arg, *bound))
+                self.param_answers(param, arg, &binds)
             })
         })
+    }
+
+    /// Whether one impl's parameter bounds hold for the type the header's match
+    /// bound it to — including the arguments each bound wrote, read through the
+    /// same binding.
+    fn param_answers(&self, param: &GenericParam, arg: Ty, binds: &[Option<Ty>]) -> bool {
+        let subst: Vec<Ty> = binds.iter().map(|slot| (*slot).unwrap_or(Ty::Unit)).collect();
+        self.param_bounds(param)
+            .into_iter()
+            .all(|(bound, bound_args)| self.bound_holds_in(arg, bound, bound_args, &subst))
+    }
+
+    /// Whether the arguments one impl header wrote describe the arguments a bound
+    /// asks for. An argument the header wrote with its own parameter is a slot to
+    /// bind; a concrete one has to be the same argument, once the bound's own
+    /// parameters are read through `subst`.
+    fn trait_args_match(&self, header: &[Ty], wanted: &[Ty], binds: &mut [Option<Ty>], subst: &[Ty]) -> bool {
+        if header.len() != wanted.len() {
+            return false;
+        }
+        for (wrote, asked) in header.iter().zip(wanted.iter()) {
+            let open = matches!(*wrote, Ty::Param(_) | Ty::ParamRef { .. });
+            // A subject argument the call has not settled says nothing decidable,
+            // which is the rule everywhere else here: an open type is accepted.
+            if !open && !self.closed_under(*asked, subst) {
+                continue;
+            }
+            if !self.match_template_in(*wrote, *asked, binds, subst) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether `ty` is a settled type once `subst` is applied to its parameters.
+    fn closed_under(&self, ty: Ty, subst: &[Ty]) -> bool {
+        match ty {
+            Ty::Param(index) => subst.get(index as usize).copied().is_some_and(|arg| self.closed_under(arg, &[])),
+            Ty::ParamRef { index, .. } => subst.get(index as usize).copied().is_some_and(|arg| self.closed_under(arg, &[])),
+            Ty::GenVar(_) | Ty::GenRef { .. } | Ty::Assoc(_) | Ty::AssocRef { .. } => false,
+            Ty::Adt(_) | Ty::App(_) | Ty::AppRef { .. } => match self.shape_of(ty) {
+                Some((_, args)) => args.iter().all(|arg| self.closed_under(*arg, subst)),
+                None => self.is_closed(ty),
+            },
+            _ => self.is_closed(ty),
+        }
+    }
+
+    /// Whether a trait declares a type parameter besides `Self`. A bound on one
+    /// written without arguments is rustc's `E0107`, never the bare trait.
+    pub fn trait_takes_args(&self, def: DefId) -> bool {
+        trait_param_count(self, def) > 0
+    }
+
+    /// The bounds a parameter writes, each with the type arguments it wrote:
+    /// `C: Carrier<K> + Clone` is `[(Carrier, [K]), (Clone, [])]`. A trait named
+    /// twice at two argument lists is two entries, which is what makes
+    /// `T: Carrier<u8> + Carrier<i64>` two obligations rather than one.
+    pub fn param_bounds<'a>(&'a self, param: &'a GenericParam) -> Vec<(DefId, &'a [Ty])> {
+        let mut out: Vec<(DefId, &'a [Ty])> = Vec::new();
+        for def in &param.bounds {
+            let mut wrote = param.applied.iter().filter(|entry| entry.0 == *def).peekable();
+            if wrote.peek().is_none() {
+                out.push((*def, &[][..]));
+                continue;
+            }
+            for (applied, args) in wrote {
+                out.push((*applied, args.as_slice()));
+            }
+        }
+        out
+    }
+
+    /// Whether a type satisfies one bound, at the arguments that bound wrote, with
+    /// the bound's own parameters read through `subst`.
+    pub fn bound_holds_in(&self, arg: Ty, bound: DefId, bound_args: &[Ty], subst: &[Ty]) -> bool {
+        let marker = self.trait_of(bound).is_some_and(|decl| decl.builtin);
+        if marker && self.scalar(arg) {
+            return bound_args.is_empty();
+        }
+        self.implements_args(arg, bound, bound_args, &[], subst)
+    }
+
+    /// One bound as a diagnostic writes it: `Carrier<u8>`, or `Carrier<K>` when the
+    /// argument is a parameter of the item the bound was written on.
+    pub fn bound_name(&self, def: DefId, args: &[Ty], names: &[GenericParam]) -> String {
+        let mut text = self.trait_name_of(def);
+        if !args.is_empty() {
+            let listed: Vec<String> = args
+                .iter()
+                .map(|arg| match arg {
+                    Ty::Param(index) => names
+                        .get(*index as usize)
+                        .map(|param| param.name.clone())
+                        .unwrap_or_else(|| self.ty_name(*arg)),
+                    other => self.ty_name(*other),
+                })
+                .collect();
+            text.push('<');
+            text.push_str(&listed.join(", "));
+            text.push('>');
+        }
+        text
     }
 
     /// The methods a `dyn Trait` value has, in vtable order: the trait's own, in
@@ -2246,6 +2372,24 @@ impl Resolution {
     /// Match a template type against a concrete one, recording what each of the
     /// template's parameters stands for.
     fn match_template(&self, template: Ty, actual: Ty, binds: &mut [Option<Ty>]) -> bool {
+        self.match_template_in(template, actual, binds, &[])
+    }
+
+    /// The same match, with the *actual* side's parameters read through `subst`.
+    /// A bound written on one item (`C: Carrier<K>`) is asked at a call to
+    /// another, and its `Ty::Param(0)` there means whatever that call gave the
+    /// first parameter of the item that wrote it.
+    fn match_template_in(&self, template: Ty, actual: Ty, binds: &mut [Option<Ty>], subst: &[Ty]) -> bool {
+        let actual = match actual {
+            Ty::Param(index) => subst.get(index as usize).copied().unwrap_or(actual),
+            Ty::ParamRef { index, mutable } => match subst.get(index as usize).copied() {
+                Some(Ty::Adt(def)) => Ty::Ref { def, mutable },
+                Some(Ty::App(app)) => Ty::AppRef { app, mutable },
+                Some(Ty::Param(inner)) => Ty::ParamRef { index: inner, mutable },
+                Some(_) | None => actual,
+            },
+            other => other,
+        };
         match template {
             Ty::Param(index) => match binds.get(index as usize).copied().flatten() {
                 Some(bound) => bound == actual,
@@ -2272,13 +2416,13 @@ impl Resolution {
                 (Some((ours, our_args)), Some((theirs, their_args))) => {
                     ours == theirs
                         && our_args.len() == their_args.len()
-                        && our_args.iter().zip(their_args.iter()).all(|(left, right)| self.match_template(*left, *right, binds))
+                        && our_args.iter().zip(their_args.iter()).all(|(left, right)| self.match_template_in(*left, *right, binds, subst))
                 }
                 _ => false,
             },
             Ty::Ref { def, mutable } => match actual {
                 Ty::Ref { def: theirs, mutable: mutability } if mutability == mutable => {
-                    self.match_template(Ty::Adt(def), Ty::Adt(theirs), binds)
+                    self.match_template_in(Ty::Adt(def), Ty::Adt(theirs), binds, subst)
                 }
                 _ => false,
             },
@@ -2291,6 +2435,25 @@ impl Resolution {
     /// an overlap while `Wrap<i64>` and `Wrap<bool>` are not.
     pub fn overlaps(&self, one: Ty, other: Ty) -> bool {
         self.overlaps_with(one, &[], other, &[])
+    }
+
+    /// Whether two impls of one trait can name the same type arguments. A
+    /// parameter on either side is whatever its own bounds admit; two closed
+    /// arguments meet only when they are the same type.
+    pub fn trait_args_meet(&self, one: &[Ty], one_params: &[GenericParam], other: &[Ty], other_params: &[GenericParam]) -> bool {
+        one.len() == other.len()
+            && one.iter().zip(other.iter()).all(|(left, right)| match (left, right) {
+                (Ty::Param(index), Ty::Param(_)) => one_params.get(*index as usize).is_some(),
+                (Ty::Param(index), closed) => match one_params.get(*index as usize) {
+                    Some(param) => self.param_covers(param, *closed),
+                    None => true,
+                },
+                (closed, Ty::Param(index)) => match other_params.get(*index as usize) {
+                    Some(param) => self.param_covers(param, *closed),
+                    None => true,
+                },
+                (left, right) => left == right,
+            })
     }
 
     /// Whether two impl headers can describe the same type. Either direction is
@@ -2319,7 +2482,9 @@ impl Resolution {
         if !self.is_closed(arg) {
             return true;
         }
-        mine.bounds.iter().all(|bound| self.implements(arg, *bound))
+        self.param_bounds(mine)
+            .into_iter()
+            .all(|(bound, bound_args)| self.bound_holds_in(arg, bound, bound_args, &[]))
     }
 
     fn overlaps_direction(&self, template: Ty, params: &[GenericParam], other: Ty) -> bool {
@@ -2353,15 +2518,15 @@ impl Resolution {
     /// its bounds. A template instantiated with parameters of its own (a signature
     /// inside another template) has nothing to check yet, and says so by checking
     /// nothing.
-    pub fn broken_bounds(&self, template: DefId, args: &[Ty]) -> Vec<(Ty, DefId)> {
+    pub fn broken_bounds(&self, template: DefId, args: &[Ty]) -> Vec<(Ty, DefId, Vec<Ty>)> {
         let mut broken = Vec::new();
         for (param, arg) in self.params(template).iter().zip(args.iter()) {
             if !self.is_closed(*arg) {
                 continue;
             }
-            for bound in &param.bounds {
-                if !self.implements(*arg, *bound) {
-                    broken.push((*arg, *bound));
+            for (bound, bound_args) in self.param_bounds(param) {
+                if !self.bound_holds_in(*arg, bound, bound_args, args) {
+                    broken.push((*arg, bound, bound_args.to_vec()));
                 }
             }
         }
@@ -2669,6 +2834,19 @@ fn object_trait(
         );
         return None;
     }
+    // `dyn Carrier`: a trait object's vtable is the trait's own methods at the
+    // *declaration's* parameters, and this build has no row per instantiation, so
+    // an object of a generic trait would carry the wrong method set. `dyn
+    // Carrier<K>` is already refused when its argument list is read, and the bare
+    // name is the same mistake from the other side: rustc's `E0107`.
+    if res.trait_takes_args(def) {
+        diags.error(
+            Code::GENERIC_ARGS,
+            span,
+            format!("missing generics for trait `{}`, and a `dyn` object of a trait that takes type parameters is not built here", segments.join("::")),
+        );
+        return None;
+    }
     if let Some((code, reason)) = res.object_safety_violation(store, def) {
         diags.error(
             code,
@@ -2972,10 +3150,12 @@ fn register_items<'a>(
                     pending.push((*def, PendingItem::Enum(e), module));
                 }
             }
+            // A `trait` declares its own type parameters (`trait Carrier<K>`),
+            // and every one of them is registered at pass 2 beside `Self`. The
+            // declaration is walked even when it has parameters: what a parameter
+            // constrains is decided there and in `register_trait`, not here.
             (ItemData::Trait(t), _) => {
                 if !judge_attrs(&t.attrs, Shape::Trait, item.span, &t.name, diags) {
-                } else if !t.generics.params.is_empty() {
-                    refusal(diags, item.span, "a generic `trait` declaration (a trait parameter besides `Self`)");
                 } else if let Some(text) = &t.generics.unsupported {
                     refusal(diags, item.span, text);
                 } else if t.generics.where_clause {
@@ -5027,6 +5207,12 @@ pub fn register(
                 BoundTree::Assoc { .. } => {
                     refusal(diags, t.name_span, "a supertrait with an associated-type binding (`Trait<Item = T>`)");
                 }
+                // `trait Sub: Carrier<u8>`: the bound is a promise an impl of
+                // `Sub` must keep per instantiation, and nothing here chains a
+                // supertrait through its arguments.
+                BoundTree::Applied { .. } => {
+                    refusal(diags, t.name_span, "a supertrait with type arguments (`Carrier<K>`)");
+                }
                 BoundTree::Unsupported(text) => refusal(diags, t.name_span, text),
             }
         }
@@ -5051,7 +5237,39 @@ pub fn register(
             },
             PendingItem::Struct(s) => generic_params(store, &mut res, *module, &s.generics, diags),
             PendingItem::Enum(e) => generic_params(store, &mut res, *module, &e.generics, diags),
-            PendingItem::Trait(_) => Some(vec![GenericParam { name: "Self".to_owned(), bounds: Vec::new(), markers: Vec::new(), call: None, assoc: Vec::new(), span: Span::DUMMY }]),
+            // A trait's parameter list is `Self` first and then what it declared:
+            // `trait Carrier<K: Kernel>` has two, and a method's signature names
+            // them by those positions. A declaration this build cannot read has
+            // already been refused by name; `Self` alone still goes in, so the
+            // signatures below name one mistake rather than a second one about a
+            // type the source did declare.
+            PendingItem::Trait(t) => match generic_params(store, &mut res, *module, &t.generics, diags) {
+                Some(mut params) => {
+                    where_bounds(store, &mut res, *module, &t.generics, &mut params, diags);
+                    params.insert(
+                        0,
+                        GenericParam {
+                            name: "Self".to_owned(),
+                            bounds: Vec::new(),
+                            markers: Vec::new(),
+                            call: None,
+                            assoc: Vec::new(),
+                            applied: Vec::new(),
+                            span: Span::DUMMY,
+                        },
+                    );
+                    Some(params)
+                }
+                None => Some(vec![GenericParam {
+                    name: "Self".to_owned(),
+                    bounds: Vec::new(),
+                    markers: Vec::new(),
+                    call: None,
+                    assoc: Vec::new(),
+                    applied: Vec::new(),
+                    span: Span::DUMMY,
+                }]),
+            },
             // A constant has no parameters of its own: a generic constant is a
             // construct this build refuses by name rather than guesses.
             PendingItem::Const(_) => None,
@@ -5802,6 +6020,13 @@ fn marker_name(name: &str) -> &str {
     name.rsplit_once("::").map(|(_, bare)| bare).unwrap_or(name)
 }
 
+/// How many type parameters a trait declares, `Self` not counted: `trait Show`
+/// takes none and `trait Carrier<K>` takes one. `Self` is registered at position 0
+/// of every trait's parameter list, so the count is one less than the list's.
+fn trait_param_count(res: &Resolution, def: DefId) -> usize {
+    res.params(def).len().saturating_sub(1)
+}
+
 fn generic_params(
     store: &mut Store,
     res: &mut Resolution,
@@ -5820,7 +6045,7 @@ fn generic_params(
     let all: Vec<GenericParam> = generics
         .params
         .iter()
-        .map(|param| GenericParam { name: param.name.clone(), bounds: Vec::new(), markers: Vec::new(), call: None, assoc: Vec::new(), span: param.span })
+        .map(|param| GenericParam { name: param.name.clone(), bounds: Vec::new(), markers: Vec::new(), call: None, assoc: Vec::new(), applied: Vec::new(), span: param.span })
         .collect();
     let mut params: Vec<GenericParam> = Vec::with_capacity(generics.params.len());
     for param in &generics.params {
@@ -5828,10 +6053,11 @@ fn generic_params(
         let mut markers = Vec::new();
         let mut call = None;
         let mut assoc = Vec::new();
+        let mut applied = Vec::new();
         for bound in &param.bounds {
-            apply_bound(store, res, module, &all, param.span, bound, &mut bounds, &mut markers, &mut call, &mut assoc, diags)?;
+            apply_bound(store, res, module, &all, param.span, bound, &mut bounds, &mut markers, &mut call, &mut assoc, &mut applied, diags)?;
         }
-        params.push(GenericParam { name: param.name.clone(), bounds, markers, call, assoc, span: param.span });
+        params.push(GenericParam { name: param.name.clone(), bounds, markers, call, assoc, applied, span: param.span });
     }
     Some(params)
 }
@@ -5850,6 +6076,7 @@ fn apply_bound(
     markers: &mut Vec<String>,
     call: &mut Option<CallBound>,
     assoc: &mut Vec<AssocBound>,
+    applied: &mut Vec<(DefId, Vec<Ty>)>,
     diags: &mut Diags,
 ) -> Option<()> {
     match bound {
@@ -5906,6 +6133,62 @@ fn apply_bound(
                     };
                     assoc.push(AssocBound { trait_def: def, name: assoc_name.clone(), ty });
                 }
+            }
+            None => {
+                diags.error(Code::TRAIT_NOT_FOUND, span, format!("cannot find trait `{name}` in this scope"));
+            }
+        },
+        // `C: Carrier<K>`: a bound on a trait that takes type arguments. The
+        // arguments are half of what the bound asks — `Carrier<u8>` and
+        // `Carrier<i64>` are different promises — so they are resolved here in the
+        // scope of the whole parameter list and carried beside the trait.
+        BoundTree::Applied { name, args } => match res.trait_path(store, module, name) {
+            Some(def) => {
+                // A trait this build materialises itself (`From`, `IntoIterator`,
+                // `PartialEq`) has no declared parameter list here. Reading one of
+                // its applied forms as the bare trait would answer a bound the
+                // source did not write, so it is refused by name.
+                if res.trait_of(def).is_some_and(|decl| decl.builtin || decl.prelude) {
+                    refusal(
+                        diags,
+                        span,
+                        &format!("a bound on `{name}` applied to type arguments, on a trait this build materialises itself"),
+                    );
+                    return None;
+                }
+                let expected = trait_param_count(res, def);
+                if expected != args.len() {
+                    diags.error(
+                        Code::GENERIC_ARGS,
+                        span,
+                        format!(
+                            "trait `{name}` takes {expected} generic argument{} but {} generic argument{} supplied",
+                            if expected == 1 { "" } else { "s" },
+                            args.len(),
+                            if args.len() == 1 { "" } else { "s" }
+                        ),
+                    );
+                    return None;
+                }
+                let scope = Scope::plain(all, None);
+                let mut concrete = Vec::with_capacity(args.len());
+                for arg in args {
+                    let what = format!("a type argument of the bound `{name}`");
+                    match ty_of(store, res, module, arg, &scope, &what, span, diags) {
+                        Some(ty) => concrete.push(ty),
+                        None => return None,
+                    }
+                }
+                bounds.push(def);
+                applied.push((def, concrete));
+            }
+            None if marker_bound(name) => {
+                diags.error(
+                    Code::GENERIC_ARGS,
+                    span,
+                    format!("trait `{}` takes no generic arguments", marker_name(name)),
+                );
+                return None;
             }
             None => {
                 diags.error(Code::TRAIT_NOT_FOUND, span, format!("cannot find trait `{name}` in this scope"));
@@ -5969,13 +6252,15 @@ fn where_bounds(
         let mut markers = std::mem::take(&mut params[index].markers);
         let mut call = params[index].call.take();
         let mut assoc = std::mem::take(&mut params[index].assoc);
+        let mut applied = std::mem::take(&mut params[index].applied);
         for bound in bounds {
-            apply_bound(store, res, module, &all, *span, bound, &mut bound_ids, &mut markers, &mut call, &mut assoc, diags)?;
+            apply_bound(store, res, module, &all, *span, bound, &mut bound_ids, &mut markers, &mut call, &mut assoc, &mut applied, diags)?;
         }
         params[index].bounds = bound_ids;
         params[index].markers = markers;
         params[index].call = call;
         params[index].assoc = assoc;
+        params[index].applied = applied;
     }
     Some(())
 }
@@ -7813,6 +8098,25 @@ fn register_trait(
     diags: &mut Diags,
 ) {
     let self_ty = Ty::Param(0);
+    // The trait's own parameters, `Self` first: `trait Carrier<K>` has two, and a
+    // method's signature reads `K` as the second. They were registered at pass 2,
+    // so a parameter may be named before the bound that constrains it.
+    let params = res.params(def).to_vec();
+    // An associated type of a generic trait would be bound per instantiation
+    // (`impl Carrier<u8> for X { type Out = u8; }` beside one at `i64`), and a
+    // projection is keyed on the trait, not on one of its instantiations: reading
+    // one through `T::Out` would take whichever impl answered first. Refused by
+    // name rather than resolved to the wrong type.
+    if trait_param_count(res, def) > 0 {
+        if let Some(assoc) = tree.assoc_types.first() {
+            refusal(diags, assoc.span, "an associated type in a `trait` that takes type parameters");
+            return;
+        }
+        if let Some(constant) = tree.consts.first() {
+            refusal(diags, constant.span, "an associated constant in a `trait` that takes type parameters");
+            return;
+        }
+    }
     // `Self` in a declaration is the trait's own `Self`, so `Self::Buffer` in a
     // method's signature is this trait's associated type. The bindings are empty:
     // a declaration gives none.
@@ -7843,6 +8147,10 @@ fn register_trait(
                 // refused by name rather than accepted as the bare trait.
                 BoundTree::Assoc { .. } => {
                     refusal(diags, assoc.span, "an associated-type binding in a bound on an associated type (`Trait<Item = T>`)");
+                    return;
+                }
+                BoundTree::Applied { .. } => {
+                    refusal(diags, assoc.span, "a bound on an associated type that names type arguments (`Carrier<K>`)");
                     return;
                 }
                 BoundTree::Trait(name) => match res.trait_path(store, module, name) {
@@ -7887,7 +8195,7 @@ fn register_trait(
         }),
     }
 
-    let scope = Scope { params: &[], self_ty: Some(self_ty), self_trait: Some(def), bindings: &[] };
+    let scope = Scope { params: &params, self_ty: Some(self_ty), self_trait: Some(def), bindings: &[] };
     // The constants, before the methods: a method's signature may name one as an
     // array length (`fn f(&self) -> [u8; Self::N]`), and the row a name lookup
     // reads has to carry it. They are attached before the methods are resolved and
@@ -8151,6 +8459,56 @@ fn register_impl(
     // concrete one. An inherent impl is only for a struct or an enum this crate
     // declares — a primitive has no fields to project.
     let scope = Scope::plain(&params, None);
+    // `impl<K> Carrier<K> for u64`: the header's own type arguments, resolved in
+    // the block's parameter scope so `K` is the impl's parameter. A trait that
+    // takes none is `impl Show<u8> for X` — rustc's `E0107` — and a trait that
+    // takes one is `impl Carrier for X`, the same error from the other side. An
+    // argument this build does not read (an associated-type binding) is a written
+    // refusal rather than a silently bare trait.
+    let mut trait_args: Vec<Ty> = Vec::new();
+    if let Some(def) = trait_def {
+        if let Some(text) = &tree.trait_args_unsupported {
+            refusal(diags, tree.self_ty_span, &format!("an `impl` of the trait `{text}` with an argument this build does not read"));
+            return;
+        }
+        // A trait this build materialises itself (`From`, `Display`, the
+        // comparison traits) has no declared parameter list here and its impls
+        // are keyed on the trait's name: `impl From<u32> for Metres` is an impl of
+        // `From`, which is what it was before this build read arguments. Its
+        // arity is the prelude's business, not this check's.
+        let materialised = res.trait_of(def).is_some_and(|decl| decl.builtin);
+        if !materialised {
+            let expected = trait_param_count(res, def);
+            let name = res.trait_name(store, def);
+            if expected != tree.trait_args.len() {
+                diags.error(
+                    Code::GENERIC_ARGS,
+                    tree.self_ty_span,
+                    format!(
+                        "trait `{name}` takes {expected} generic argument{} but {} generic argument{} supplied",
+                        if expected == 1 { "" } else { "s" },
+                        tree.trait_args.len(),
+                        if tree.trait_args.len() == 1 { "" } else { "s" }
+                    ),
+                );
+                return;
+            }
+            for arg in &tree.trait_args {
+                let what = format!("a type argument of the trait `{name}` in an `impl` header");
+                match ty_of(store, res, module, arg, &scope, &what, tree.self_ty_span, diags) {
+                    Some(ty) => trait_args.push(ty),
+                    None => return,
+                }
+            }
+            // What the trait's own parameters promise (`trait Carrier<K: Kernel>`)
+            // is an obligation on the impl header, exactly as a bound on the self
+            // type's wrapper is: `impl<K> Carrier<K> for u64` owes `K: Kernel`, and
+            // answers it only by writing the bound itself.
+            if !trait_arg_bounds(res, def, &trait_args, &params, tree.self_ty_span, diags) {
+                return;
+            }
+        }
+    }
     // `impl Trait for str`: `str` is unsized, and this build spells the value it is
     // reached through — `&str`, two words — as `Ty::Str`. An impl block is the one
     // other place rustc allows the bare name, so the header takes the same type its
@@ -8504,16 +8862,18 @@ fn register_impl(
     if let Some(trait_def) = trait_def {
         if let Some(trait_decl) = res.trait_of(trait_def).cloned() {
             for required in &trait_decl.methods {
-                match res.methods.iter().find(|method| method.def != 0 && method.trait_def == Some(trait_def) && method.name == required.name && res.head(method.self_ty) == res.head(self_ty)) {
-                    Some(_) => {}
-                    None => diags.error(
+                // The block's own names, not the type's: one type may implement
+                // one trait at two argument lists, and the other impl's method is
+                // not this block's answer.
+                if !declared.iter().any(|name| name == &required.name) {
+                    diags.error(
                         Code::MISSING_TRAIT_ITEM,
                         tree.self_ty_span,
                         format!(
                             "not all trait items implemented, missing: `{}` of trait `{}`",
                             required.name, trait_decl.name
                         ),
-                    ),
+                    );
                 }
             }
         }
@@ -8606,7 +8966,7 @@ fn register_impl(
         }
     }
 
-    res.impls.push(ImplHeader { def: impl_def, params, trait_def, self_ty, span, assoc: bindings, derived });
+    res.impls.push(ImplHeader { def: impl_def, params, trait_def, trait_args, self_ty, span, assoc: bindings, derived });
 }
 
 /// Walk the instantiation an `impl` header names, checking every bound the
@@ -8744,12 +9104,12 @@ fn impl_header_bounds(
     let Some((template, args)) = res.shape_of(ty) else { return true };
     let declared = res.params(template).to_vec();
     for (param, arg) in declared.iter().zip(args.iter()) {
-        for bound in &param.bounds {
+        for (bound, bound_args) in res.param_bounds(param) {
             let satisfied = match arg {
                 // An open argument is the impl's own parameter, and it satisfies the
                 // bound only by declaring it.
-                Ty::Param(open) => own.get(*open as usize).is_some_and(|mine| mine.bounds.contains(bound)),
-                concrete => res.implements(*concrete, *bound),
+                Ty::Param(open) => own.get(*open as usize).is_some_and(|mine| mine.bounds.contains(&bound)),
+                concrete => res.bound_holds_in(*concrete, bound, bound_args, args),
             };
             if !satisfied {
                 let arg_name = match arg {
@@ -8759,13 +9119,50 @@ fn impl_header_bounds(
                 diags.error(
                     Code::TRAIT_NOT_IMPLEMENTED,
                     span,
-                    format!("the trait bound `{arg_name}: {}` is not satisfied", res.trait_name(store, *bound)),
+                    format!("the trait bound `{arg_name}: {}` is not satisfied", res.bound_name(bound, bound_args, &declared)),
                 );
                 return false;
             }
         }
         if !impl_header_bounds(store, res, *arg, own, span, diags) {
             return false;
+        }
+    }
+    true
+}
+
+/// The obligations a trait's own parameters put on an `impl` header: with
+/// `trait Carrier<K: Kernel>`, `impl<K> Carrier<K> for u64` owes `K: Kernel`, and
+/// answers it only by writing the bound itself — rustc's rule for an impl header,
+/// and the reason a missing bound here is `E0277` at the header rather than a
+/// surprise at a call.
+fn trait_arg_bounds(
+    res: &Resolution,
+    trait_def: DefId,
+    args: &[Ty],
+    own: &[GenericParam],
+    span: Span,
+    diags: &mut Diags,
+) -> bool {
+    let declared = res.params(trait_def).to_vec();
+    for (param, arg) in declared.iter().skip(1).zip(args.iter()) {
+        for (bound, bound_args) in res.param_bounds(param) {
+            let satisfied = match arg {
+                Ty::Param(open) => own.get(*open as usize).is_some_and(|mine| mine.bounds.contains(&bound)),
+                concrete => res.bound_holds_in(*concrete, bound, bound_args, args),
+            };
+            if !satisfied {
+                let arg_name = match arg {
+                    Ty::Param(open) => own.get(*open as usize).map(|p| p.name.clone()).unwrap_or_else(|| res.ty_name(*arg)),
+                    other => res.ty_name(*other),
+                };
+                diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    span,
+                    format!("the trait bound `{arg_name}: {}` is not satisfied", res.bound_name(bound, bound_args, &declared)),
+                );
+                return false;
+            }
         }
     }
     true
@@ -8787,6 +9184,12 @@ fn check_coherence(store: &Store, res: &Resolution, diags: &mut Diags) {
         let Some(trait_def) = one.trait_def else { continue };
         for other in headers.iter().skip(index + 1) {
             if other.trait_def != Some(trait_def) {
+                continue;
+            }
+            // Two impls of one trait on one type conflict only where their trait
+            // *arguments* can be one type too: `impl Extend<u8> for S` and
+            // `impl Extend<i64> for S` are two legal impls in rustc.
+            if !res.trait_args_meet(&one.trait_args, &one.params, &other.trait_args, &other.params) {
                 continue;
             }
             if res.overlaps_with(one.self_ty, &one.params, other.self_ty, &other.params) {
