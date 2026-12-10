@@ -548,6 +548,280 @@ impl Builtins {
     }
 }
 
+/// A `(DefId, V)` table indexed by its key.
+///
+/// The checker asks a def-keyed question on nearly every expression it reads — a
+/// call's signature, a type's layout, a def's parameters — and a crate with
+/// thousands of instantiations makes a scan of the whole table the dominant cost
+/// of the item pass: `tier:10k` made 11 million instantiation lookups over 104
+/// seconds, every one of them a walk of the table. The rows stay the
+/// source-ordered list every reader already walks — [`Deref`] hands out that
+/// slice, so a loop over the table is unchanged — and the index remembers the
+/// position of the *first* row for a key, which is the row a scan would have
+/// found: a second row for one def is dead weight the scan never reached.
+pub struct Table<V> {
+    rows: Vec<(DefId, V)>,
+    at: HashMap<DefId, u32>,
+}
+
+impl<V> Table<V> {
+    pub fn new() -> Self {
+        Table { rows: Vec::new(), at: HashMap::new() }
+    }
+
+    /// Append a row and index its key if this is the first row for it.
+    pub fn push(&mut self, def: DefId, value: V) {
+        self.at.entry(def).or_insert(self.rows.len() as u32);
+        self.rows.push((def, value));
+    }
+
+    /// The row for `def`: the first one written for it.
+    pub fn get(&self, def: DefId) -> Option<&V> {
+        self.at.get(&def).map(|at| &self.rows[*at as usize].1)
+    }
+
+    /// The first row for `def`, to be written over. A def with no row still
+    /// answers `None`, which is what the scan this replaced reported.
+    pub fn get_mut(&mut self, def: DefId) -> Option<&mut V> {
+        match self.at.get(&def) {
+            Some(at) => self.rows.get_mut(*at as usize).map(|row| &mut row.1),
+            None => None,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, (DefId, V)> {
+        self.rows.iter()
+    }
+
+    /// The rows, for the footprint rows that price a table by its capacity.
+    pub fn capacity_bytes(&self) -> u64 {
+        busty_span::vec_capacity_bytes(&self.rows) + self.index_bytes()
+    }
+
+    /// What the index itself holds: one `(key, position)` pair and one control
+    /// byte per slot, at the capacity the map has grown to.
+    pub fn index_bytes(&self) -> u64 {
+        self.at.capacity() as u64 * (std::mem::size_of::<(DefId, u32)>() as u64 + 1)
+    }
+}
+
+impl<V> Default for Table<V> {
+    fn default() -> Self {
+        Table::new()
+    }
+}
+
+impl<V> std::ops::Deref for Table<V> {
+    type Target = [(DefId, V)];
+
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
+}
+
+impl<'a, V> IntoIterator for &'a Table<V> {
+    type Item = &'a (DefId, V);
+    type IntoIter = std::slice::Iter<'a, (DefId, V)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.rows.iter()
+    }
+}
+
+/// Every instantiation this crate made, in the order it made them, indexed by
+/// the clone def each one created.
+///
+/// [`InstanceIndex`](busty_mono) asks for a clone's row on every substituted
+/// type, which on a crate that instantiates much is tens of millions of
+/// questions across one compile.
+pub struct Instances {
+    rows: Vec<InstRow>,
+    at: HashMap<DefId, u32>,
+}
+
+impl Instances {
+    pub fn new() -> Self {
+        Instances { rows: Vec::new(), at: HashMap::new() }
+    }
+
+    pub fn push(&mut self, row: InstRow) {
+        self.at.entry(row.def).or_insert(self.rows.len() as u32);
+        self.rows.push(row);
+    }
+
+    pub fn get(&self, def: DefId) -> Option<&InstRow> {
+        self.at.get(&def).map(|at| &self.rows[*at as usize])
+    }
+
+    /// The row at `position`, for a caller that already knows where it is.
+    pub fn at(&self, position: usize) -> Option<&InstRow> {
+        self.rows.get(position)
+    }
+
+    /// Every row appended since `from`: the instantiation rows one body created,
+    /// for a caller that has already folded the ones before them.
+    pub fn rows_since(&self, from: usize) -> &[InstRow] {
+        self.rows.get(from..).unwrap_or(&[])
+    }
+
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, InstRow> {
+        self.rows.iter()
+    }
+
+    pub fn capacity_bytes(&self) -> u64 {
+        busty_span::vec_capacity_bytes(&self.rows)
+            + self.at.capacity() as u64 * (std::mem::size_of::<(DefId, u32)>() as u64 + 1)
+    }
+}
+
+impl Default for Instances {
+    fn default() -> Self {
+        Instances::new()
+    }
+}
+
+impl std::ops::Deref for Instances {
+    type Target = [InstRow];
+
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
+}
+
+impl<'a> IntoIterator for &'a Instances {
+    type Item = &'a InstRow;
+    type IntoIter = std::slice::Iter<'a, InstRow>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.rows.iter()
+    }
+}
+
+/// Every method and associated function the crate declares, indexed three ways:
+/// by the method's own def, which the item pass asks for once per body; by the
+/// self type's def, under which a name is then found; and by the head of the
+/// self type, which is what a method *call* asks about — `cell.total()` on one
+/// `Cell<Mark7, 5>` must not read the methods of every other `Cell` in the
+/// crate, and a crate that instantiates one type per item makes that scan the
+/// whole of the call's cost.
+///
+/// Each of the last two keeps a list per key rather than a map keyed by
+/// `(key, name)`, because a type carries a handful of methods and the name is
+/// already in the row: an owned copy of every method name in the crate is
+/// memory the index does not need to hold.
+pub struct Methods {
+    rows: Vec<Method>,
+    by_def: HashMap<DefId, u32>,
+    by_self: HashMap<DefId, Vec<u32>>,
+    by_head: HashMap<Ty, Vec<u32>>,
+}
+
+impl Methods {
+    pub fn new() -> Self {
+        Methods { rows: Vec::new(), by_def: HashMap::new(), by_self: HashMap::new(), by_head: HashMap::new() }
+    }
+
+    /// Append a method under the three keys it is looked up by; `head` is the
+    /// head of its self type, which the caller has already resolved.
+    pub fn push(&mut self, method: Method, head: Ty) {
+        let at = self.rows.len() as u32;
+        self.by_def.entry(method.def).or_insert(at);
+        self.by_self.entry(method.self_def).or_default().push(at);
+        self.by_head.entry(head).or_default().push(at);
+        self.rows.push(method);
+    }
+
+    /// Every method whose self type's head is `head`.
+    pub fn with_head(&self, head: Ty) -> impl Iterator<Item = &Method> {
+        self.by_head
+            .get(&head)
+            .into_iter()
+            .flatten()
+            .map(|at| &self.rows[*at as usize])
+    }
+
+    /// The method whose own def is `def`.
+    pub fn by_def(&self, def: DefId) -> Option<&Method> {
+        self.by_def.get(&def).map(|at| &self.rows[*at as usize])
+    }
+
+    /// The method `name` on the type `self_def`, if the crate has one.
+    pub fn named(&self, self_def: DefId, name: &str) -> Option<&Method> {
+        let positions = self.by_self.get(&self_def)?;
+        positions
+            .iter()
+            .map(|at| &self.rows[*at as usize])
+            .find(|method| method.name == name)
+    }
+
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, Method> {
+        self.rows.iter()
+    }
+
+    pub fn capacity_bytes(&self) -> u64 {
+        busty_span::vec_capacity_bytes(&self.rows)
+            + self.by_def.capacity() as u64 * (std::mem::size_of::<(DefId, u32)>() as u64 + 1)
+            + self
+                .by_self
+                .values()
+                .map(|positions| busty_span::vec_capacity_bytes(positions) + 16)
+                .sum::<u64>()
+            + self.by_head.capacity() as u64 * (std::mem::size_of::<(Ty, Vec<u32>)>() as u64 + 1)
+            + self
+                .by_head
+                .values()
+                .map(|positions| busty_span::vec_capacity_bytes(positions) + 16)
+                .sum::<u64>()
+    }
+}
+
+impl Default for Methods {
+    fn default() -> Self {
+        Methods::new()
+    }
+}
+
+impl std::ops::Deref for Methods {
+    type Target = [Method];
+
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
+}
+
+impl<'a> IntoIterator for &'a Methods {
+    type Item = &'a Method;
+    type IntoIter = std::slice::Iter<'a, Method>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.rows.iter()
+    }
+}
+
 pub use busty_store::Intrinsic;
 
 pub struct Resolution {
@@ -577,15 +851,32 @@ pub struct Resolution {
     /// Every function's signature, keyed by def — templates included, and every
     /// instantiation appended as its own row. A call is checked against this
     /// table, which is what makes forward and recursive references ordinary.
-    pub sigs: Vec<(DefId, FnSig)>,
+    pub sigs: Table<FnSig>,
     /// Every struct and enum, keyed by def.
-    pub adts: Vec<(DefId, AdtDef)>,
+    pub adts: Table<AdtDef>,
     /// Every ADT's layout, keyed by def and computed once.
-    pub layouts: Vec<(DefId, AdtLayout)>,
+    pub layouts: Table<AdtLayout>,
     /// Every method and associated function, inherent and through a trait.
-    pub methods: Vec<Method>,
+    pub methods: Methods,
     pub traits: Vec<TraitDef>,
     pub impls: Vec<ImplHeader>,
+    /// Where each impl sits in `impls`, by the trait it implements: the query
+    /// `ty: Trait` reads only the impls of that trait, where it used to match
+    /// its way down every impl in the crate.
+    impls_by_trait: HashMap<DefId, Vec<u32>>,
+    /// The same rows again by the head of the type they are for: `impl Kernel
+    /// for Mark7` is one row here, so asking `Mark7: Kernel` reads one impl
+    /// rather than every impl of `Kernel` the crate wrote. A crate that writes
+    /// one such impl per item — which is every generated tier — makes the
+    /// difference between a lookup per obligation and a scan of the crate.
+    impls_by_head: HashMap<(DefId, Ty), Vec<u32>>,
+    /// The impls of one trait whose self type is a bare parameter or a reference
+    /// to one: `impl<T> Trait for T`. They answer a subject of any head, so a
+    /// question about one head has to read them too.
+    blanket_impls: HashMap<DefId, Vec<u32>>,
+    /// The impls that name no trait — an inherent `impl Ty` — which no
+    /// `ty: Trait` question can answer.
+    inherent_impls: Vec<u32>,
     /// Every projection the crate wrote, by index: the self type and the name it
     /// selects. [`Ty::Assoc`] holds the index, and a projection reaches a concrete
     /// type only when its self type does.
@@ -625,9 +916,9 @@ pub struct Resolution {
     statics: Vec<DefId>,
     /// Every def's generic parameters: a function's own, an ADT's, a trait's
     /// (`Self` first), or an impl's followed by a method's.
-    pub generics: Vec<(DefId, Vec<GenericParam>)>,
+    pub generics: Table<Vec<GenericParam>>,
     /// One row per instantiation, the template it came from and its arguments.
-    pub instances: Vec<InstRow>,
+    pub instances: Instances,
     /// Applied types whose arguments are still open: `Pair<?0>` inside a body the
     /// checker has not finalised. Indices are [`Ty::App`] values.
     pub apps: Vec<(DefId, Vec<Ty>)>,
@@ -859,12 +1150,12 @@ impl Resolution {
 
     /// One function's signature, or `None` for a def that is not a function.
     pub fn sig(&self, def: DefId) -> Option<&FnSig> {
-        self.sigs.iter().find(|(id, _)| *id == def).map(|(_, sig)| sig)
+        self.sigs.get(def)
     }
 
     /// One struct or enum's definition.
     pub fn adt(&self, def: DefId) -> Option<&AdtDef> {
-        self.adts.iter().find(|(id, _)| *id == def).map(|(_, adt)| adt)
+        self.adts.get(def)
     }
 
     pub fn adt_name(&self, def: DefId) -> Option<&str> {
@@ -878,19 +1169,19 @@ impl Resolution {
     /// body has been checked.
     pub fn set_adt(&mut self, def: DefId, adt: AdtDef) {
         let layout = layout_from_adt(&adt);
-        match self.adts.iter_mut().find(|(id, _)| *id == def) {
-            Some(row) => row.1 = adt,
-            None => self.adts.push((def, adt)),
+        match self.adts.get_mut(def) {
+            Some(row) => *row = adt,
+            None => self.adts.push(def, adt),
         }
-        match self.layouts.iter_mut().find(|(id, _)| *id == def) {
-            Some(row) => row.1 = layout,
-            None => self.layouts.push((def, layout)),
+        match self.layouts.get_mut(def) {
+            Some(row) => *row = layout,
+            None => self.layouts.push(def, layout),
         }
     }
 
     /// One ADT's layout.
     pub fn layout(&self, def: DefId) -> Option<&AdtLayout> {
-        self.layouts.iter().find(|(id, _)| *id == def).map(|(_, layout)| layout)
+        self.layouts.get(def)
     }
 
     /// How a diagnostic names a type: a primitive's own spelling, or the ADT's
@@ -955,8 +1246,15 @@ impl Resolution {
     /// The method or associated function `name` on `self_def`, if the crate has
     /// one. The lookup is by name alone: this build declares no traits, so there
     /// is one method namespace per type.
+    /// Record a method under the head of its self type, which is what a call is
+    /// looked up by.
+    pub fn push_method(&mut self, method: Method) {
+        let head = self.head(method.self_ty);
+        self.methods.push(method, head);
+    }
+
     pub fn method(&self, self_def: DefId, name: &str) -> Option<&Method> {
-        self.methods.iter().find(|method| method.self_def == self_def && method.name == name)
+        self.methods.named(self_def, name)
     }
 
     /// Whether a caller in module `from` may name `method`: a private method is
@@ -1361,7 +1659,7 @@ impl Resolution {
 
     /// The parameters a def declares, or an empty slice for a non-generic one.
     pub fn params(&self, def: DefId) -> &[GenericParam] {
-        self.generics.iter().find(|(id, _)| *id == def).map(|(_, params)| params.as_slice()).unwrap_or(&[])
+        self.generics.get(def).map(|params| params.as_slice()).unwrap_or(&[])
     }
 
     /// The position a name has in a def's parameter list.
@@ -1371,7 +1669,75 @@ impl Resolution {
 
     /// The instantiation a clone def came from.
     pub fn instance(&self, def: DefId) -> Option<&InstRow> {
-        self.instances.iter().find(|row| row.def == def)
+        self.instances.get(def)
+    }
+
+    /// The impls of `trait_def`, in the order they were written: the whole of
+    /// what a `ty: Trait` question can be answered by.
+    pub fn impls_of(&self, trait_def: DefId) -> impl Iterator<Item = &ImplHeader> {
+        self.impls_by_trait
+            .get(&trait_def)
+            .into_iter()
+            .flatten()
+            .map(|at| &self.impls[*at as usize])
+    }
+
+    /// The impls of `trait_def` that could answer `ty`: the ones whose self type
+    /// has `ty`'s head, and the blanket ones, which have no head to rule them
+    /// out. A subject that is still open keeps the whole trait's list, because
+    /// nothing about it rules an impl out yet.
+    ///
+    /// The order is the impls of the head first and then the blanket ones, which
+    /// is not the source order — a question here is yes/no over all of them, so
+    /// no answer depends on which is read first.
+    pub fn implementers_of(&self, ty: Ty, trait_def: DefId) -> impl Iterator<Item = &ImplHeader> {
+        let head = self.impl_head(ty);
+        let matching = head
+            .and_then(|head| self.impls_by_head.get(&(trait_def, head)))
+            .into_iter()
+            .flatten();
+        let blanket = self.blanket_impls.get(&trait_def).into_iter().flatten();
+        let all = self.impls_by_trait.get(&trait_def).into_iter().flatten();
+        let pick: Box<dyn Iterator<Item = &u32> + '_> = match head {
+            Some(_) => Box::new(matching.chain(blanket)),
+            None => Box::new(all),
+        };
+        pick.map(|at| &self.impls[*at as usize])
+    }
+
+    /// The head a subject's impls are bucketed by, or `None` for a subject that
+    /// can be answered by an impl of any head — a parameter, a variable still
+    /// being settled, or a projection that has not resolved.
+    fn impl_head(&self, ty: Ty) -> Option<Ty> {
+        match ty {
+            Ty::IntVar(_)
+            | Ty::FloatVar(_)
+            | Ty::Param(_)
+            | Ty::ParamRef { .. }
+            | Ty::GenVar(_)
+            | Ty::GenRef { .. }
+            | Ty::Assoc(_)
+            | Ty::AssocRef { .. }
+            | Ty::ConstParam(_) => None,
+            other => Some(self.head(other)),
+        }
+    }
+
+    /// Record an impl header under the trait it implements and the head of the
+    /// type it is for, which is the index a `ty: Trait` question is answered from.
+    pub fn push_impl(&mut self, header: ImplHeader) {
+        let at = self.impls.len() as u32;
+        match header.trait_def {
+            Some(trait_def) => {
+                self.impls_by_trait.entry(trait_def).or_default().push(at);
+                match self.impl_head(header.self_ty) {
+                    Some(head) => self.impls_by_head.entry((trait_def, head)).or_default().push(at),
+                    None => self.blanket_impls.entry(trait_def).or_default().push(at),
+                }
+            }
+            None => self.inherent_impls.push(at),
+        }
+        self.impls.push(header);
     }
 
     /// Intern an applied type with open arguments: two `Pair<?0>` rows that name
@@ -1692,23 +2058,19 @@ impl Resolution {
     /// Every method or associated function named `name` whose self type's head is
     /// `recv`'s, inherent ones first. The caller picks the first that *applies* —
     /// one impl of a trait on two instantiations of a type share a head, and only
-    /// diagnostics that only need to know it is missing.
-    /// Every method or associated function named `name` whose self type's head is
-    /// `recv`'s, inherent ones first. The caller picks the first that *applies* —
-    /// one impl of a trait on two instantiations of a type share a head, and only
     /// the impl whose self type is the receiver's answers for it.
+    ///
+    /// The head is what narrows the search to the methods of one type: a crate
+    /// that instantiates one type per item has a method table as long as its item
+    /// list, and every call in it would otherwise read the whole thing.
     pub fn candidates(&self, recv: Ty, name: &str) -> Vec<Method> {
         let head = self.head(recv);
-        let mut found: Vec<Method> = self
-            .methods
-            .iter()
-            .filter(|method| method.trait_def.is_none() && self.head(method.self_ty) == head && method.name == name)
-            .cloned()
-            .collect();
+        let mut found: Vec<Method> =
+            self.methods.with_head(head).filter(|method| method.trait_def.is_none() && method.name == name).cloned().collect();
         found.extend(
             self.methods
-                .iter()
-                .filter(|method| method.trait_def.is_some() && self.head(method.self_ty) == head && method.name == name)
+                .with_head(head)
+                .filter(|method| method.trait_def.is_some() && method.name == name)
                 .cloned(),
         );
         found
@@ -1754,10 +2116,8 @@ impl Resolution {
     pub fn out_of_scope_trait(&self, store: &Store, recv: Ty, name: &str, from: ModuleId) -> Option<DefId> {
         let head = self.head(recv);
         self.methods
-            .iter()
-            .filter(|method| {
-                method.trait_def.is_some() && self.head(method.self_ty) == head && method.name == name
-            })
+            .with_head(head)
+            .filter(|method| method.trait_def.is_some() && method.name == name)
             .filter_map(|method| method.trait_def)
             .find(|trait_def| !self.trait_in_scope(store, *trait_def, from))
     }
@@ -1808,13 +2168,13 @@ impl Resolution {
     /// The row of the method whose own def is `def` — `impl_method` answers with
     /// one, and `self_def` is the *self type's* def rather than the method's.
     pub fn method_by_def(&self, def: DefId) -> Option<&Method> {
-        self.methods.iter().find(|method| method.def == def)
+        self.methods.by_def(def)
     }
 
     /// The self type of the body being checked: the impl's type for a method, with
     /// `args` substituted, and `None` for a free function.
     pub fn self_ty_of_method(&self, method_def: DefId) -> Option<Ty> {
-        self.methods.iter().find(|method| method.def == method_def).map(|method| method.self_ty)
+        self.methods.by_def(method_def).map(|method| method.self_ty)
     }
 
     /// The impl method `<ty as trait_def>::name`, with the impl's instantiation
@@ -1822,10 +2182,7 @@ impl Resolution {
     /// the trait matches the type.
     pub fn impl_method(&self, ty: Ty, trait_def: DefId, name: &str) -> Option<(DefId, Vec<Ty>)> {
         let ty = ty_matched(self, ty);
-        for header in &self.impls {
-            if header.trait_def != Some(trait_def) {
-                continue;
-            }
+        for header in self.impls_of(trait_def) {
             let mut binds: Vec<Option<Ty>> = vec![None; header.params.len()];
             if !self.match_template(header.self_ty, ty, &mut binds) {
                 continue;
@@ -1880,8 +2237,8 @@ impl Resolution {
     /// parameters of its own is left out, because its self type is not one type.
     pub fn assoc_sources(&self, trait_def: DefId, name: &str, binding: Ty) -> Vec<Ty> {
         let mut out: Vec<Ty> = Vec::new();
-        for header in &self.impls {
-            if header.trait_def != Some(trait_def) || !header.params.is_empty() {
+        for header in self.impls_of(trait_def) {
+            if !header.params.is_empty() {
                 continue;
             }
             let Some((_, bound)) = header.assoc.iter().find(|(declared, _)| declared == name) else { continue };
@@ -2071,10 +2428,7 @@ impl Resolution {
         if self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "IntoIterator") {
             return self.builtin_iter_item(ty).is_some();
         }
-        self.impls.iter().any(|header| {
-            if header.trait_def != Some(trait_def) {
-                return false;
-            }
+        self.implementers_of(ty, trait_def).any(|header| {
             let mut binds: Vec<Option<Ty>> = vec![None; header.params.len()];
             // The answering impl is generic over the subject: unifying its header
             // with the open subject is the direction that records what its own
@@ -2791,13 +3145,13 @@ impl Resolution {
                 }
                 let ret = self.subst_ty(store, sig.ret, args)?;
                 let def = store.add_def(DefRow { sig: row.sig & !busty_store::def_sig::GENERICS, ..row });
-                self.sigs.push((def, FnSig { params, ret }));
+                self.sigs.push(def, FnSig { params, ret });
                 let params: Vec<GenericParam> = self
                     .params(template)
                     .iter()
                     .map(|param| GenericParam { bounds: Vec::new(), markers: Vec::new(), assoc: Vec::new(), ..param.clone() })
                     .collect();
-                self.generics.push((def, params));
+                self.generics.push(def, params);
                 self.pending.push(InstanceJob { def, template, args: args.to_vec(), chain });
                 def
             }
@@ -2813,8 +3167,8 @@ impl Resolution {
                 }
                 let def = store.add_def(DefRow { sig: 0, ..row });
                 let adt = AdtDef { variants, ..adt };
-                self.layouts.push((def, layout_from_adt(&adt)));
-                self.adts.push((def, adt));
+                self.layouts.push(def, layout_from_adt(&adt));
+                self.adts.push(def, adt);
                 def
             }
             _ => return None,
@@ -2908,9 +3262,9 @@ impl Footprint for Resolution {
                 })
                 .sum::<u64>()
             + busty_span::vec_capacity_bytes(&self.places)
-            + busty_span::vec_capacity_bytes(&self.sigs)
+            + self.sigs.capacity_bytes()
             + self.sigs.iter().map(|(_, sig)| busty_span::vec_capacity_bytes(&sig.params)).sum::<u64>()
-            + busty_span::vec_capacity_bytes(&self.adts)
+            + self.adts.capacity_bytes()
             + self
                 .adts
                 .iter()
@@ -2925,7 +3279,7 @@ impl Footprint for Resolution {
                             .sum::<u64>()
                 })
                 .sum::<u64>()
-            + busty_span::vec_capacity_bytes(&self.layouts)
+            + self.layouts.capacity_bytes()
             + self
                 .layouts
                 .iter()
@@ -2938,14 +3292,32 @@ impl Footprint for Resolution {
                             .sum::<u64>()
                 })
                 .sum::<u64>()
-            + busty_span::vec_capacity_bytes(&self.methods)
+            + self.methods.capacity_bytes()
             + self.methods.iter().map(|method| method.name.len() as u64).sum::<u64>()
             + busty_span::vec_capacity_bytes(&self.traits)
             + busty_span::vec_capacity_bytes(&self.impls)
+            + self
+                .impls_by_trait
+                .values()
+                .map(|positions| busty_span::vec_capacity_bytes(positions) + 16)
+                .sum::<u64>()
+            + self.impls_by_trait.capacity() as u64 * (std::mem::size_of::<(DefId, Vec<u32>)>() as u64 + 1)
+            + self.impls_by_head.capacity() as u64 * (std::mem::size_of::<((DefId, Ty), Vec<u32>)>() as u64 + 1)
+            + self
+                .impls_by_head
+                .values()
+                .map(|positions| busty_span::vec_capacity_bytes(positions) + 16)
+                .sum::<u64>()
+            + self
+                .blanket_impls
+                .values()
+                .map(|positions| busty_span::vec_capacity_bytes(positions) + 16)
+                .sum::<u64>()
+            + busty_span::vec_capacity_bytes(&self.inherent_impls)
             + busty_span::vec_capacity_bytes(&self.consts)
             + busty_span::vec_capacity_bytes(&self.statics)
-            + busty_span::vec_capacity_bytes(&self.generics)
-            + busty_span::vec_capacity_bytes(&self.instances)
+            + self.generics.capacity_bytes()
+            + self.instances.capacity_bytes()
             + busty_span::vec_capacity_bytes(&self.pending)
     }
 }
@@ -3629,7 +4001,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 imported: false,
             });
             adts.insert(structure.path.clone(), def);
-            res.adts.push((
+            res.adts.push(
                 def,
                 AdtDef {
                     name: name.to_owned(),
@@ -3639,7 +4011,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                     },
                     variants: Vec::new(),
                 },
-            ));
+            );
         }
         for structure in &krate.structs {
             let Some(def) = adts.get(&structure.path).copied() else { continue };
@@ -3743,7 +4115,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 vis: Vis::Public,
                 imported: false,
             });
-            res.sigs.push((def, FnSig { params, ret: ret.unwrap() }));
+            res.sigs.push(def, FnSig { params, ret: ret.unwrap() });
             res.extern_symbols.push((def, function.symbol.clone()));
         }
     }
@@ -5153,12 +5525,16 @@ pub fn register(
         floor: Vec::new(),
         floor_roots: Vec::new(),
         main: None,
-        sigs: Vec::new(),
-        adts: Vec::new(),
-        layouts: Vec::new(),
-        methods: Vec::new(),
+        sigs: Table::new(),
+        adts: Table::new(),
+        layouts: Table::new(),
+        methods: Methods::new(),
         traits: Vec::new(),
         impls: Vec::new(),
+        impls_by_trait: HashMap::new(),
+        impls_by_head: HashMap::new(),
+        blanket_impls: HashMap::new(),
+        inherent_impls: Vec::new(),
         projections: Vec::new(),
         copies: std::collections::HashSet::new(),
         derefs: Vec::new(),
@@ -5171,8 +5547,8 @@ pub fn register(
         unit_structs: Vec::new(),
         enum_variants: Vec::new(),
         statics: Vec::new(),
-        generics: Vec::new(),
-        instances: Vec::new(),
+        generics: Table::new(),
+        instances: Instances::new(),
         apps: Vec::new(),
         clones: HashMap::new(),
         pending: Vec::new(),
@@ -5342,7 +5718,7 @@ pub fn register(
         };
         if let Some(params) = params {
             if !params.is_empty() {
-                res.generics.push((*def, params));
+                res.generics.push(*def, params);
             }
         }
     }
@@ -5376,7 +5752,7 @@ pub fn register(
             res.building.pop();
             match resolved {
                 Some(adt_def) => {
-                    res.adts.push((def, adt_def));
+                    res.adts.push(def, adt_def);
                     resolved_any = true;
                 }
                 None if scratch.has_errors() => {
@@ -5408,7 +5784,7 @@ pub fn register(
         let params = res.params(*def).to_vec();
         let scope = Scope::plain(&params, None);
         if let Some(sig) = signature_of(store, &mut res, *module, f, None, &scope, span, diags) {
-            res.sigs.push((*def, sig));
+            res.sigs.push(*def, sig);
         }
     }
 
@@ -5506,7 +5882,7 @@ pub fn register(
         let resolved = resolve_adt(store, &mut res, module, item, &scope, &mut scratch);
         res.building.pop();
         match resolved {
-            Some(adt_def) => res.adts.push((def, adt_def)),
+            Some(adt_def) => res.adts.push(def, adt_def),
             None if scratch.has_errors() => {
                 for diagnostic in scratch.items() {
                     diags.push(diagnostic.clone());
@@ -5557,7 +5933,7 @@ pub fn register(
         let resolved = resolve_adt(store, &mut res, module, item, &scope, &mut scratch);
         res.building.pop();
         match resolved {
-            Some(adt_def) => res.adts.push((def, adt_def)),
+            Some(adt_def) => res.adts.push(def, adt_def),
             None if scratch.has_errors() => {
                 for diagnostic in scratch.items() {
                     diags.push(diagnostic.clone());
@@ -5574,7 +5950,7 @@ pub fn register(
     // Every type's layout, now that every field has one. Nothing before this point
     // needs it: an impl's self type and its methods' signatures name types, and only
     // a `Copy` check, the zero-sized-use check and the backend lay one out.
-    compute_layouts(&mut res.adts, &mut res.layouts, diags);
+    compute_layouts(&res.adts, &mut res.layouts, diags);
 
     // `DerefMut` promises `Deref` as a supertrait: an impl of the mutable
     // dereference with no immutable one beside it is rustc's E0277. It is checked
@@ -8067,7 +8443,7 @@ fn layout_from_adt(adt: &AdtDef) -> AdtLayout {
 
 /// Compute every ADT's layout, and refuse a type that contains itself with no
 /// indirection (`E0072`) — the case a layout walk would otherwise never finish.
-fn compute_layouts(adts: &mut [(DefId, AdtDef)], layouts: &mut Vec<(DefId, AdtLayout)>, diags: &mut Diags) {
+fn compute_layouts(adts: &[(DefId, AdtDef)], layouts: &mut Table<AdtLayout>, diags: &mut Diags) {
     let mut done: Vec<(DefId, AdtLayout)> = Vec::with_capacity(adts.len());
     let mut state: HashMap<DefId, Visit> = HashMap::new();
     for (def, _) in adts.iter() {
@@ -8075,7 +8451,9 @@ fn compute_layouts(adts: &mut [(DefId, AdtDef)], layouts: &mut Vec<(DefId, AdtLa
             return;
         }
     }
-    layouts.extend(done);
+    for (def, layout) in done {
+        layouts.push(def, layout);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -8306,7 +8684,7 @@ fn prelude_trait(store: &mut Store, res: &mut Resolution, path: &str) -> Option<
         builtin: false,
         auto: false,
     });
-    res.generics.push((def, Vec::new()));
+    res.generics.push(def, Vec::new());
     Some(def)
 }
 
@@ -8568,7 +8946,7 @@ fn register_impl(
     if where_bounds(store, res, module, &tree.generics, &mut params, diags).is_none() {
         return;
     }
-    res.generics.push((impl_def, params.clone()));
+    res.generics.push(impl_def, params.clone());
 
     let trait_def = match &tree.trait_path {
         Some(path) => {
@@ -9085,9 +9463,9 @@ fn register_impl(
         }
         let method_scope = Scope { params: &method_params, self_ty: Some(self_ty), self_trait: trait_def, bindings: &bindings };
         let Some(sig) = signature_of(store, res, module, f, receiver_ty, &method_scope, span, diags) else { continue };
-        res.generics.push((def, method_params.clone()));
-        res.sigs.push((def, sig.clone()));
-        res.methods.push(Method {
+        res.generics.push(def, method_params.clone());
+        res.sigs.push(def, sig.clone());
+        res.push_method(Method {
             self_ty,
             self_def: match res.head(self_ty) {
                 Ty::Adt(def) => def,
@@ -9223,7 +9601,7 @@ fn register_impl(
         }
     }
 
-    res.impls.push(ImplHeader { def: impl_def, params, trait_def, trait_args, self_ty, span, assoc: bindings, derived });
+    res.push_impl(ImplHeader { def: impl_def, params, trait_def, trait_args, self_ty, span, assoc: bindings, derived });
 }
 
 /// Walk the instantiation an `impl` header names, checking every bound the
