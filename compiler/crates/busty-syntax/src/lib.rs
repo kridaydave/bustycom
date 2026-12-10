@@ -34,6 +34,7 @@ use proc_macro2::TokenStream;
 
 pub mod arena;
 pub mod census;
+pub mod fast;
 pub mod macro_rules;
 
 /// What one item contributes before lowering: where it is, what sort of item it
@@ -2164,6 +2165,75 @@ impl Frontend for SynFrontend {
                 None
             }
         }
+    }
+}
+
+/// Parse one function body — the braced `{ … }` block of a `fn` — from a source
+/// string and hand back both the `syn` front end's tree and the byte range the
+/// block occupies in `src`.
+///
+/// This is the reference seam the zero-`syn` differential test
+/// (`tests/fast_body_diff.rs`) compares against: it parses the whole file to find
+/// each function's body, builds the `syn` front end's [`BodyTree`] for it exactly
+/// as the real pipeline would, and reports the block's `[lo, hi)` so the test can
+/// slice the same bytes and run them through [`fast::body::parse_body`].
+#[cfg(feature = "syn-frontend")]
+pub fn reference_bodies(file: FileId, src: &str) -> Vec<(u32, u32, BodyTree)> {
+    let Ok(ast) = syn::parse_file(src) else { return Vec::new() };
+    let lines = LineIndex::new(src);
+    let mut out = Vec::new();
+    for item in &ast.items {
+        collect_reference_bodies(item, &lines, file, &mut out);
+    }
+    out
+}
+
+#[cfg(feature = "syn-frontend")]
+fn collect_reference_bodies(
+    item: &syn::Item,
+    lines: &LineIndex,
+    file: FileId,
+    out: &mut Vec<(u32, u32, BodyTree)>,
+) {
+    use syn::spanned::Spanned;
+    let mut push_block = |block: &syn::Block| {
+        // The `[lo, hi)` from the `syn` span, **unclamped**: `Span::hi` clamps the
+        // width to `u16::MAX`, but the differential test slices the raw source and
+        // needs the true byte range even for a body wider than 64 KiB. `LineIndex`
+        // converts the span's line/column start and end straight to byte offsets.
+        let raw = block.span();
+        let start = raw.start();
+        let end = raw.end();
+        let lo = lines.offset(start.line, start.column);
+        let hi = lines.offset(end.line, end.column).max(lo);
+        out.push((lo as u32, hi as u32, block_tree(block, lines, file)));
+    };
+    match item {
+        syn::Item::Fn(f) => push_block(&f.block),
+        syn::Item::Impl(i) => {
+            for item in &i.items {
+                if let syn::ImplItem::Fn(f) = item {
+                    push_block(&f.block);
+                }
+            }
+        }
+        syn::Item::Trait(t) => {
+            for item in &t.items {
+                if let syn::TraitItem::Fn(f) = item {
+                    if let Some(block) = &f.default {
+                        push_block(block);
+                    }
+                }
+            }
+        }
+        syn::Item::Mod(m) => {
+            if let Some((_, items)) = &m.content {
+                for item in items {
+                    collect_reference_bodies(item, lines, file, out);
+                }
+            }
+        }
+        _ => {}
     }
 }
 

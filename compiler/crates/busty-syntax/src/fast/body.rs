@@ -1,0 +1,2157 @@
+//! A recursive-descent statement parser and a precedence-climbing expression
+//! parser for one function body, building the exact [`BodyTree`] the rest of the
+//! compiler reads — no `syn`, no `proc_macro2`, one pass over the token vector.
+//!
+//! The tree this produces is deliberately identical to the one
+//! [`crate::SynFrontend`] produces for the same source, down to every `Span`. The
+//! differential test in `tests/fast_body_diff.rs` is what holds the two to it: it
+//! parses every function body in the conformance corpus both ways and asserts the
+//! trees are structurally equal, node for node and span for span.
+//!
+//! The shape of a parse is the shape of the language: a block is a statement list
+//! and a tail expression, a statement is a `let`/`use`/nested item or an
+//! expression, and an expression descends from assignment (loosest) through the
+//! binary operators by precedence climbing to a primary. Every construct this
+//! compiler's `BodyTree` can hold is built here; one it cannot is named, exactly
+//! as the `syn` front end names it, so a refusal downstream reads the same either
+//! way.
+
+use super::lex::{self, Delim, Kind, Token};
+use crate::{
+    ArmTree, ArrayLen, AssignExpr, BinOp, BodyTree, CallExpr, CastExpr, ClosureExpr, ClosureParamTree, ExprKind,
+    ExprTree, FieldExpr, ForExpr, IfExpr, LetPatStmt, LetStmt, LoopExpr, MacroExpr, MatchExpr, MethodCallExpr,
+    PatTree, PathExpr, PlaceTree, QualifiedPathExpr, StmtForm, StmtTree, StructLitExpr, TySrc, UnOp, UseLeaf,
+    WhileExpr,
+};
+use busty_span::{FileId, Span};
+use busty_store::{FieldName, FloatTy, IntTy};
+
+/// The deepest expression this build parses before refusing it — mirrors
+/// `MAX_EXPR_DEPTH` in the `syn` front end so the two refuse at the same depth.
+const MAX_EXPR_DEPTH: usize = 256;
+/// The deepest block this build parses before refusing it (mirrors `MAX_BLOCK_DEPTH`).
+const MAX_BLOCK_DEPTH: usize = 12;
+
+/// Why a body could not be parsed into this compiler's tree. The message is a
+/// reader-facing refusal, and `span` points into `file` at the byte it stopped on.
+#[derive(Clone, Debug)]
+pub struct Refusal {
+    pub span: Span,
+    pub message: String,
+}
+
+/// Parse the braced body of a function — the whole `{ … }` block — from `src`,
+/// which begins at absolute file offset `base` in `file`. Every span in the result
+/// is an absolute byte range in `file`.
+pub fn parse_body(src: &str, file: FileId, base: u32) -> Result<BodyTree, Refusal> {
+    let lexed = lex::lex(src, file, base).map_err(|e| Refusal { span: Span::new(file, e.lo, 1), message: e.message })?;
+    let mut parser = Parser {
+        src: lexed.src,
+        tokens: lexed.tokens,
+        pos: 0,
+        file,
+        expr_depth: 0,
+        block_depth: 0,
+        no_struct: false,
+        base: lexed.base,
+    };
+    parser.block_body()
+}
+
+struct Parser<'a> {
+    src: &'a str,
+    tokens: Vec<Token>,
+    pos: usize,
+    file: FileId,
+    expr_depth: usize,
+    block_depth: usize,
+    /// Set while parsing a construct whose `{` begins its body rather than a
+    /// struct literal — an `if`/`while`/`for`/`match` head.
+    no_struct: bool,
+    /// The absolute file offset of `src[0]`; token offsets are absolute.
+    base: u32,
+}
+
+/// A parsed condition, before it is lowered to the tree the checker reads. A
+/// `let` and the `&&` chain it sits in are the shapes the tree models.
+enum Cond {
+    Let { pattern: PatTree, scrutinee: ExprTree, span: Span },
+    Bin(BinOp, Box<Cond>, Box<Cond>),
+    Plain(ExprTree),
+}
+
+impl Cond {
+    fn has_let(&self) -> bool {
+        match self {
+            Cond::Let { .. } => true,
+            Cond::Bin(BinOp::And, l, r) => l.has_let() || r.has_let(),
+            Cond::Bin(_, _, _) => false,
+            Cond::Plain(_) => false,
+        }
+    }
+}
+
+impl<'a> Parser<'a> {
+    // ---- token access -------------------------------------------------------
+
+    #[inline]
+    fn tok(&self, ahead: usize) -> Token {
+        self.tokens.get(self.pos + ahead).copied().unwrap_or_else(|| *self.tokens.last().expect("Eof"))
+    }
+
+    #[inline]
+    fn cur(&self) -> Token {
+        self.tok(0)
+    }
+
+    #[inline]
+    fn text(&self, tok: Token) -> &'a str {
+        let lo = (tok.lo - self.base) as usize;
+        let hi = (tok.hi - self.base) as usize;
+        &self.src[lo..hi]
+    }
+
+    #[inline]
+    fn cur_text(&self) -> &'a str {
+        self.text(self.cur())
+    }
+
+    /// The source text covering absolute bytes `[lo, hi)`, indexed into the slice.
+    fn slice_between(&self, lo: u32, hi: u32) -> &'a str {
+        &self.src[(lo - self.base) as usize..(hi - self.base) as usize]
+    }
+
+    #[inline]
+    fn at_punct(&self, p: &str) -> bool {
+        let t = self.cur();
+        t.kind == Kind::Punct && self.text(t) == p
+    }
+
+    #[inline]
+    fn at_kw(&self, kw: &str) -> bool {
+        let t = self.cur();
+        t.kind == Kind::Ident && self.text(t) == kw
+    }
+
+    #[inline]
+    fn at_open(&self, d: Delim) -> bool {
+        matches!(self.cur().kind, Kind::Open(x) if x == d)
+    }
+
+    #[inline]
+    fn at_close(&self, d: Delim) -> bool {
+        matches!(self.cur().kind, Kind::Close(x) if x == d)
+    }
+
+    #[inline]
+    fn at_eof(&self) -> bool {
+        self.cur().kind == Kind::Eof
+    }
+
+    fn bump(&mut self) -> Token {
+        let t = self.cur();
+        if t.kind != Kind::Eof {
+            self.pos += 1;
+        }
+        t
+    }
+
+    fn eat_punct(&mut self, p: &str) -> bool {
+        if self.at_punct(p) {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn eat_kw(&mut self, kw: &str) -> bool {
+        if self.at_kw(kw) {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_punct(&mut self, p: &str) -> Result<Token, Refusal> {
+        if self.at_punct(p) {
+            Ok(self.bump())
+        } else {
+            Err(self.unexpected(&format!("`{p}`")))
+        }
+    }
+
+    fn expect_open(&mut self, d: Delim) -> Result<Token, Refusal> {
+        if self.at_open(d) {
+            Ok(self.bump())
+        } else {
+            Err(self.unexpected(&format!("`{}`", d.opening() as char)))
+        }
+    }
+
+    fn expect_close(&mut self, d: Delim) -> Result<Token, Refusal> {
+        if self.at_close(d) {
+            Ok(self.bump())
+        } else {
+            Err(self.unexpected(&format!("`{}`", d.closing() as char)))
+        }
+    }
+
+    fn expect_ident(&mut self) -> Result<&'a str, Refusal> {
+        if self.cur().kind == Kind::Ident {
+            let tok = self.bump();
+            Ok(self.text(tok))
+        } else {
+            Err(self.unexpected("an identifier"))
+        }
+    }
+
+    fn unexpected(&self, want: &str) -> Refusal {
+        let t = self.cur();
+        let got = if t.kind == Kind::Eof { "the end of the body".to_owned() } else { format!("`{}`", self.text(t)) };
+        Refusal { span: t.span(self.file), message: format!("expected {want}, found {got}") }
+    }
+
+    /// The span from token index `start` through the last token consumed (at
+    /// `pos`). This is the same byte range `syn`'s `join(first, last)` covers.
+    fn span_from(&self, start: usize) -> Span {
+        let lo = self.tokens[start].lo;
+        let hi = self.tokens[self.pos.saturating_sub(1)].hi;
+        self.span_between(lo, hi)
+    }
+
+    fn span_between(&self, lo: u32, hi: u32) -> Span {
+        let width = hi.saturating_sub(lo).min(u16::MAX as u32) as u16;
+        Span::new(self.file, lo, width)
+    }
+
+    fn tok_span(&self, tok: Token) -> Span {
+        tok.span(self.file)
+    }
+
+    /// Run `f` with struct-literal recognition disabled, restoring it after — how a
+    /// condition or scrutinee tells `if x {` from `if P { … }`.
+    fn without_struct<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let saved = self.no_struct;
+        self.no_struct = true;
+        let out = f(self);
+        self.no_struct = saved;
+        out
+    }
+
+    // ---- blocks & statements ------------------------------------------------
+
+    fn block_body(&mut self) -> Result<BodyTree, Refusal> {
+        self.expect_open(Delim::Brace)?;
+        let body = self.stmt_list()?;
+        self.expect_close(Delim::Brace)?;
+        Ok(body)
+    }
+
+    fn stmt_list(&mut self) -> Result<BodyTree, Refusal> {
+        let mut stmts: Vec<StmtTree> = Vec::new();
+        loop {
+            if self.at_close(Delim::Brace) || self.at_eof() {
+                break;
+            }
+            if self.starts_item_stmt() {
+                let start = self.pos;
+                stmts.push(self.item_stmt(start)?);
+                continue;
+            }
+            // An expression statement, or the block's tail.
+            let start = self.pos;
+            let expr = self.expr()?;
+            let is_macro = matches!(expr.kind, ExprKind::Macro(_));
+            if self.eat_punct(";") {
+                let span = self.span_from(start);
+                // A statement whose expression is a macro carries the statement's
+                // span on the inner expression too (that is how `Stmt::Macro` reads).
+                let expr = if is_macro { ExprTree { span, kind: expr.kind } } else { expr };
+                stmts.push(StmtTree { span, form: StmtForm::Expr(expr) });
+            } else if self.at_close(Delim::Brace) || self.at_eof() {
+                return Ok(BodyTree { stmts, tail: Some(Box::new(expr)) });
+            } else {
+                stmts.push(StmtTree { span: expr.span, form: StmtForm::Expr(expr) });
+            }
+        }
+        Ok(BodyTree { stmts, tail: None })
+    }
+
+    fn starts_item_stmt(&self) -> bool {
+        if self.cur().kind != Kind::Ident {
+            return false;
+        }
+        // `const { … }` is an expression, not a `const` item.
+        if self.at_kw("const") {
+            return !matches!(self.tok(1).kind, Kind::Open(Delim::Brace));
+        }
+        matches!(
+            self.cur_text(),
+            "let" | "use" | "static" | "fn" | "struct" | "enum" | "union" | "impl" | "trait" | "mod" | "type"
+                | "extern" | "macro_rules"
+        )
+    }
+
+    fn item_stmt(&mut self, start: usize) -> Result<StmtTree, Refusal> {
+        if self.at_kw("let") {
+            return self.let_stmt(start);
+        }
+        if self.at_kw("use") {
+            return self.use_stmt(start);
+        }
+        if self.at_kw("const") {
+            return self.const_stmt(start);
+        }
+        // `static`, and every other nested item, is refused by name.
+        self.skip_item();
+        Ok(StmtTree { span: self.span_from(start), form: StmtForm::Unsupported("a nested item".to_owned()) })
+    }
+
+    fn let_stmt(&mut self, start: usize) -> Result<StmtTree, Refusal> {
+        self.bump(); // let
+        let (pat, annotated) = self.let_pattern()?;
+        let single = single_binding(&pat);
+        if let Some(()) = self.eat_punct("=").then_some(()) {
+            let init = self.expr()?;
+            // `let … else { … }` (an `else` block applies only with an initializer).
+            let otherwise = if self.at_kw("else") {
+                self.bump();
+                Some(self.expr()?)
+            } else {
+                None
+            };
+            self.eat_punct(";");
+            let span = self.span_from(start);
+            if single.is_some() && otherwise.is_none() && !pat_is_pattern(&pat) {
+                let (name, name_span, mutable) = single.unwrap();
+                return Ok(StmtTree {
+                    span,
+                    form: StmtForm::Let(Box::new(LetStmt { name, name_span, mutable, ty: annotated, init: Some(init) })),
+                });
+            }
+            // An annotated pattern that is not a single name.
+            if annotated.is_some() && single.is_none() {
+                return Ok(StmtTree {
+                    span,
+                    form: StmtForm::Unsupported("a pattern with a type annotation".to_owned()),
+                });
+            }
+            Ok(StmtTree { span, form: StmtForm::LetPat(Box::new(LetPatStmt { pattern: pat, init, otherwise })) })
+        } else {
+            self.eat_punct(";");
+            let span = self.span_from(start);
+            match single {
+                Some((name, name_span, mutable)) if !pat_is_pattern(&pat) => Ok(StmtTree {
+                    span,
+                    form: StmtForm::Let(Box::new(LetStmt { name, name_span, mutable, ty: annotated, init: None })),
+                }),
+                _ => Ok(StmtTree { span, form: StmtForm::Unsupported("a binding pattern".to_owned()) }),
+            }
+        }
+    }
+
+    /// A `let` pattern, with a `: ty` annotation taken aside (syn wraps that in
+    /// `Pat::Type`; this splits it the same way).
+    fn let_pattern(&mut self) -> Result<(PatTree, Option<TySrc>), Refusal> {
+        let pat = self.pattern()?;
+        if self.eat_punct(":") {
+            let ty = self.ty()?;
+            Ok((pat, Some(ty)))
+        } else {
+            Ok((pat, None))
+        }
+    }
+
+    fn const_stmt(&mut self, start: usize) -> Result<StmtTree, Refusal> {
+        self.bump(); // const
+        let name_tok = self.cur();
+        let name = self.expect_ident()?.to_owned();
+        let name_span = self.tok_span(name_tok);
+        let ty = if self.eat_punct(":") { Some(self.ty()?) } else { None };
+        self.expect_punct("=")?;
+        let init = self.expr()?;
+        self.eat_punct(";");
+        let span = self.span_from(start);
+        Ok(StmtTree {
+            span,
+            form: StmtForm::Let(Box::new(LetStmt { name, name_span, mutable: false, ty, init: Some(init) })),
+        })
+    }
+
+    fn use_stmt(&mut self, start: usize) -> Result<StmtTree, Refusal> {
+        self.bump(); // use
+        let mut prefix: Vec<String> = Vec::new();
+        let leading_colon = self.eat_punct("::");
+        let mut out: Vec<UseLeaf> = Vec::new();
+        self.flatten_use(leading_colon, &mut prefix, &mut out)?;
+        self.eat_punct(";");
+        Ok(StmtTree { span: self.span_from(start), form: StmtForm::Use(out) })
+    }
+
+    fn flatten_use(&mut self, leading_colon: bool, prefix: &mut Vec<String>, out: &mut Vec<UseLeaf>) -> Result<(), Refusal> {
+        if self.at_punct("*") {
+            let star = self.bump();
+            out.push(UseLeaf { segments: prefix.clone(), leading_colon, alias: None, glob: true, span: self.tok_span(star) });
+            return Ok(());
+        }
+        if self.at_open(Delim::Brace) {
+            self.expect_open(Delim::Brace)?;
+            while !self.at_close(Delim::Brace) {
+                self.flatten_use(leading_colon, prefix, out)?;
+                if !self.eat_punct(",") {
+                    break;
+                }
+            }
+            self.expect_close(Delim::Brace)?;
+            return Ok(());
+        }
+        let name_tok = self.cur();
+        let name = self.expect_ident()?.to_owned();
+        prefix.push(name);
+        if self.eat_punct("::") {
+            self.flatten_use(leading_colon, prefix, out)?;
+            prefix.pop();
+            return Ok(());
+        }
+        if self.at_kw("as") {
+            self.bump();
+            let alias_tok = self.cur();
+            let alias = if self.cur().kind == Kind::Ident && self.cur_text() == "_" {
+                self.bump();
+                "_".to_owned()
+            } else {
+                self.expect_ident()?.to_owned()
+            };
+            prefix.pop();
+            out.push(UseLeaf { segments: prefix.clone(), leading_colon, alias: Some(alias), glob: false, span: self.tok_span(alias_tok) });
+            // Re-push so the caller's `pop` after the recursive call is a no-op only
+            // when this was not the leaf; here the name was already popped above.
+            return Ok(());
+        }
+        prefix.pop();
+        out.push(UseLeaf { segments: prefix.clone(), leading_colon, alias: None, glob: false, span: self.tok_span(name_tok) });
+        Ok(())
+    }
+
+    /// Skip a full nested item up to its closing `}` or `;`.
+    fn skip_item(&mut self) {
+        let mut depth = 0usize;
+        loop {
+            match self.cur().kind {
+                Kind::Eof => return,
+                Kind::Open(_) => {
+                    depth += 1;
+                    self.bump();
+                }
+                Kind::Close(_) => {
+                    if depth <= 1 {
+                        self.bump();
+                        // A trailing `;` after the closing brace, or the item ends.
+                        self.eat_punct(";");
+                        return;
+                    }
+                    depth -= 1;
+                    self.bump();
+                }
+                Kind::Punct if depth == 0 && self.cur_text() == ";" => {
+                    self.bump();
+                    return;
+                }
+                _ => {
+                    self.bump();
+                }
+            }
+        }
+    }
+
+    // ---- expressions --------------------------------------------------------
+
+    fn expr(&mut self) -> Result<ExprTree, Refusal> {
+        self.expr_depth += 1;
+        if self.expr_depth > MAX_EXPR_DEPTH {
+            let span = self.tok_span(self.cur());
+            self.expr_depth -= 1;
+            return Ok(ExprTree {
+                span,
+                kind: ExprKind::Unsupported(format!("an expression nested more than {MAX_EXPR_DEPTH} levels deep")),
+            });
+        }
+        let built = self.assign();
+        self.expr_depth -= 1;
+        built
+    }
+
+    /// Assignment is the loosest form; its operands are ranges.
+    fn assign(&mut self) -> Result<ExprTree, Refusal> {
+        let start = self.pos;
+        let lhs = self.range()?;
+        let Some(op) = self.assign_op() else { return Ok(lhs) };
+        self.bump(); // the operator
+        let rhs = self.assign()?;
+        let span = self.span_from(start);
+        Ok(self.build_assign(lhs, op, rhs, span))
+    }
+
+    fn assign_op(&self) -> Option<AssignOp> {
+        if self.cur().kind != Kind::Punct {
+            return None;
+        }
+        Some(match self.cur_text() {
+            "=" => AssignOp::Assign,
+            "+=" => AssignOp::Compound(BinOp::Add),
+            "-=" => AssignOp::Compound(BinOp::Sub),
+            "*=" => AssignOp::Compound(BinOp::Mul),
+            "/=" => AssignOp::Compound(BinOp::Div),
+            "%=" => AssignOp::Compound(BinOp::Rem),
+            "^=" => AssignOp::Compound(BinOp::BitXor),
+            "&=" => AssignOp::Compound(BinOp::BitAnd),
+            "|=" => AssignOp::Compound(BinOp::BitOr),
+            "<<=" => AssignOp::Compound(BinOp::Shl),
+            ">>=" => AssignOp::Compound(BinOp::Shr),
+            _ => return None,
+        })
+    }
+
+    fn build_assign(&mut self, lhs: ExprTree, op: AssignOp, rhs: ExprTree, span: Span) -> ExprTree {
+        match op {
+            AssignOp::Assign => self.assign_shape(lhs, rhs, span),
+            AssignOp::Compound(binop) => {
+                if !expr_side_effect_free(&lhs) {
+                    return ExprTree {
+                        span,
+                        kind: ExprKind::Unsupported(
+                            "a compound assignment to a place with a side effect (reading it twice would evaluate it twice)"
+                                .to_owned(),
+                        ),
+                    };
+                }
+                let inner = ExprTree { span, kind: ExprKind::Binary(binop, Box::new(lhs.clone()), Box::new(rhs)) };
+                self.assign_shape(lhs, inner, span)
+            }
+        }
+    }
+
+    /// `place = value`, `base[index] = value`, `*p = value` — the shape of an
+    /// assignment by the shape of its left side.
+    fn assign_shape(&mut self, lhs: ExprTree, value: ExprTree, span: Span) -> ExprTree {
+        let kind = match &lhs.kind {
+            ExprKind::Index { base, index } => {
+                ExprKind::IndexAssign { base: base.clone(), index: index.clone(), value: Box::new(value) }
+            }
+            ExprKind::Unary(UnOp::Deref, inner) => ExprKind::DerefAssign { place: inner.clone(), value: Box::new(value) },
+            _ => match place_of(&lhs) {
+                Some(place) => ExprKind::Assign(Box::new(AssignExpr { place, value: Box::new(value) })),
+                None => ExprKind::NotAValue,
+            },
+        };
+        ExprTree { span, kind }
+    }
+
+    /// A range, which binds looser than every binary operator but tighter than
+    /// assignment.
+    fn range(&mut self) -> Result<ExprTree, Refusal> {
+        let start = self.pos;
+        if self.at_punct("..") || self.at_punct("..=") {
+            let inclusive = self.at_punct("..=");
+            self.bump();
+            let end = if self.starts_expr() { Some(Box::new(self.binary(1)?)) } else { None };
+            let span = self.span_from(start);
+            return Ok(ExprTree { span, kind: ExprKind::Range { start: None, end, inclusive } });
+        }
+        let lhs = self.binary(1)?;
+        if self.at_punct("..") || self.at_punct("..=") {
+            let inclusive = self.at_punct("..=");
+            self.bump();
+            let end = if self.starts_expr() { Some(Box::new(self.binary(1)?)) } else { None };
+            let span = self.span_from(start);
+            return Ok(ExprTree { span, kind: ExprKind::Range { start: Some(Box::new(lhs)), end, inclusive } });
+        }
+        Ok(lhs)
+    }
+
+    /// Precedence climbing over the binary operators. `min` is the minimum
+    /// left-binding power accepted; each operand is a `cast`, which sits between the
+    /// binary operators and unary.
+    fn binary(&mut self, min: u8) -> Result<ExprTree, Refusal> {
+        let start = self.pos;
+        let mut lhs = self.cast()?;
+        loop {
+            let Some((op, prec)) = self.binop() else { break };
+            if prec < min {
+                break;
+            }
+            self.bump();
+            let rhs = self.binary(prec + 1)?;
+            let span = self.span_from(start);
+            lhs = ExprTree { span, kind: ExprKind::Binary(op, Box::new(lhs), Box::new(rhs)) };
+        }
+        Ok(lhs)
+    }
+
+    fn binop(&self) -> Option<(BinOp, u8)> {
+        if self.cur().kind != Kind::Punct {
+            return None;
+        }
+        Some(match self.cur_text() {
+            "||" => (BinOp::Or, 1),
+            "&&" => (BinOp::And, 2),
+            "==" => (BinOp::Eq, 3),
+            "!=" => (BinOp::Ne, 3),
+            "<" => (BinOp::Lt, 4),
+            ">" => (BinOp::Gt, 4),
+            "<=" => (BinOp::Le, 4),
+            ">=" => (BinOp::Ge, 4),
+            "|" => (BinOp::BitOr, 5),
+            "^" => (BinOp::BitXor, 6),
+            "&" => (BinOp::BitAnd, 7),
+            "<<" => (BinOp::Shl, 8),
+            ">>" => (BinOp::Shr, 8),
+            "+" => (BinOp::Add, 9),
+            "-" => (BinOp::Sub, 9),
+            "*" => (BinOp::Mul, 10),
+            "/" => (BinOp::Div, 10),
+            "%" => (BinOp::Rem, 10),
+            _ => return None,
+        })
+    }
+
+    /// `value as T`: binds tighter than the binary operators and looser than unary.
+    fn cast(&mut self) -> Result<ExprTree, Refusal> {
+        let start = self.pos;
+        let mut e = self.unary()?;
+        while self.at_kw("as") {
+            self.bump();
+            let ty = self.ty()?;
+            let span = self.span_from(start);
+            e = ExprTree { span, kind: ExprKind::Cast(Box::new(CastExpr { value: Box::new(e), ty })) };
+        }
+        Ok(e)
+    }
+
+    fn unary(&mut self) -> Result<ExprTree, Refusal> {
+        let start = self.pos;
+        if self.at_punct("-") {
+            self.bump();
+            let inner = self.unary()?;
+            let span = self.span_from(start);
+            return Ok(ExprTree { span, kind: ExprKind::Unary(UnOp::Neg, Box::new(inner)) });
+        }
+        if self.at_punct("!") {
+            self.bump();
+            let inner = self.unary()?;
+            let span = self.span_from(start);
+            return Ok(ExprTree { span, kind: ExprKind::Unary(UnOp::Not, Box::new(inner)) });
+        }
+        if self.at_punct("*") {
+            self.bump();
+            let inner = self.unary()?;
+            let span = self.span_from(start);
+            return Ok(ExprTree { span, kind: ExprKind::Unary(UnOp::Deref, Box::new(inner)) });
+        }
+        if self.at_punct("&") {
+            self.bump();
+            let mutable = self.eat_kw("mut");
+            let inner = self.unary()?;
+            let span = self.span_from(start);
+            return Ok(ExprTree { span, kind: ExprKind::Ref { mutable, inner: Box::new(inner) } });
+        }
+        self.postfix()
+    }
+
+    fn postfix(&mut self) -> Result<ExprTree, Refusal> {
+        // The span of a postfix chain starts at its leftmost token — a `(`, `[` or
+        // primary — which is *not* the returned inner tree's span when the primary
+        // was parenthesized (`(a).b` starts at the `(`). `start_lo` is that token's
+        // byte, threaded into each suffix's span.
+        let start_lo = self.tokens[self.pos].lo;
+        let mut e = self.primary()?;
+        loop {
+            if self.at_punct("?") {
+                let q = self.bump();
+                let span = self.span_between(start_lo, q.hi);
+                e = ExprTree { span, kind: ExprKind::Try(Box::new(e)) };
+            } else if self.at_punct(".") {
+                e = self.field_or_method(e, start_lo)?;
+            } else if self.at_open(Delim::Paren) {
+                e = self.call_on(e, start_lo)?;
+            } else if self.at_open(Delim::Bracket) {
+                self.bump(); // [
+                let index = self.expr()?;
+                let close = self.expect_close(Delim::Bracket)?;
+                let span = self.span_between(start_lo, close.hi);
+                e = ExprTree { span, kind: ExprKind::Index { base: Box::new(e), index: Box::new(index) } };
+            } else {
+                break;
+            }
+        }
+        Ok(e)
+    }
+
+    fn field_or_method(&mut self, receiver: ExprTree, recv_lo: u32) -> Result<ExprTree, Refusal> {
+        self.bump(); // .
+        if self.at_kw("await") {
+            let a = self.bump();
+            let span = self.span_between(recv_lo, a.hi);
+            return Ok(ExprTree { span, kind: ExprKind::Unsupported("an `.await`".to_owned()) });
+        }
+        if self.cur().kind == Kind::Int {
+            let idx_tok = self.bump();
+            let index: u32 = self.text(idx_tok).parse().unwrap_or(0);
+            let span = self.span_between(recv_lo, idx_tok.hi);
+            return Ok(ExprTree {
+                span,
+                kind: ExprKind::Field(Box::new(FieldExpr {
+                    base: Box::new(receiver),
+                    field: FieldName::Index(index),
+                    field_span: self.tok_span(idx_tok),
+                })),
+            });
+        }
+        let name_tok = self.cur();
+        let name = self.expect_ident()?.to_owned();
+        let name_span = self.tok_span(name_tok);
+        let mut type_args = Vec::new();
+        if self.at_punct("::") && self.tok(1).kind == Kind::Punct && self.text(self.tok(1)) == "<" {
+            self.bump(); // ::
+            type_args = self.generic_args()?;
+        }
+        if self.at_open(Delim::Paren) {
+            let args = self.call_args()?;
+            let span = self.span_between(recv_lo, self.tokens[self.pos - 1].hi);
+            return Ok(ExprTree {
+                span,
+                kind: ExprKind::MethodCall(Box::new(MethodCallExpr {
+                    receiver: Box::new(receiver),
+                    name,
+                    name_span,
+                    type_args,
+                    args,
+                })),
+            });
+        }
+        let end_hi = if type_args.is_empty() { name_tok.hi } else { self.tokens[self.pos - 1].hi };
+        let span = self.span_between(recv_lo, end_hi);
+        if !type_args.is_empty() {
+            return Ok(ExprTree { span, kind: ExprKind::Unsupported(format!("the method `{name}::<…>` with no call")) });
+        }
+        Ok(ExprTree {
+            span,
+            kind: ExprKind::Field(Box::new(FieldExpr { base: Box::new(receiver), field: FieldName::Named(name), field_span: name_span })),
+        })
+    }
+
+    fn call_on(&mut self, callee: ExprTree, start_lo: u32) -> Result<ExprTree, Refusal> {
+        let (segments, callee_span) = match &callee.kind {
+            ExprKind::Path(p) => (p.segments.clone(), p.span),
+            _ => {
+                return Ok(ExprTree {
+                    span: callee.span,
+                    kind: ExprKind::Unsupported("a call whose callee is not a path".to_owned()),
+                })
+            }
+        };
+        let lo = start_lo;
+        let args = self.call_args()?;
+        let span = self.span_between(lo, self.tokens[self.pos - 1].hi);
+        Ok(ExprTree {
+            span,
+            kind: ExprKind::Call(Box::new(CallExpr { callee: segments, callee_span, type_args: Vec::new(), args })),
+        })
+    }
+
+    fn call_args(&mut self) -> Result<Vec<ExprTree>, Refusal> {
+        self.expect_open(Delim::Paren)?;
+        let mut args = Vec::new();
+        while !self.at_close(Delim::Paren) {
+            args.push(self.expr()?);
+            if !self.eat_punct(",") {
+                break;
+            }
+        }
+        self.expect_close(Delim::Paren)?;
+        Ok(args)
+    }
+
+    /// `< T, U >`: a turbofish's type-argument list; consumes the closing `>`.
+    fn generic_args(&mut self) -> Result<Vec<TySrc>, Refusal> {
+        self.expect_punct("<")?;
+        let mut args = Vec::new();
+        while !self.at_close_angle() && !self.at_eof() {
+            if self.cur().kind == Kind::Lifetime {
+                self.bump();
+            } else {
+                args.push(self.ty()?);
+            }
+            if !self.eat_punct(",") {
+                break;
+            }
+        }
+        self.expect_close_angle()?;
+        Ok(args)
+    }
+
+    fn at_close_angle(&self) -> bool {
+        let t = self.cur();
+        t.kind == Kind::Punct && self.text(t).starts_with('>')
+    }
+
+    /// Consume one `>`, splitting a `>>`, `>=` or `>>=` into single `>`s exactly as
+    /// `syn` reads type-argument closers.
+    fn expect_close_angle(&mut self) -> Result<(), Refusal> {
+        let t = self.cur();
+        if t.kind == Kind::Punct && self.text(t).starts_with('>') {
+            if self.text(t).len() == 1 {
+                self.bump();
+            } else {
+                // Leave the trailing `>`-family bytes for the enclosing closer.
+                self.tokens[self.pos] = Token { kind: Kind::Punct, lo: t.lo + 1, hi: t.hi };
+            }
+            Ok(())
+        } else {
+            Err(self.unexpected("`>`"))
+        }
+    }
+
+    fn starts_expr(&self) -> bool {
+        let t = self.cur();
+        match t.kind {
+            Kind::Close(_) | Kind::Eof => false,
+            Kind::Punct => !matches!(self.text(t), ";" | "," | "=>" | "=" | ")" | "]"),
+            _ => true,
+        }
+    }
+
+    // ---- primaries ----------------------------------------------------------
+
+    fn primary(&mut self) -> Result<ExprTree, Refusal> {
+        let tok = self.cur();
+        match tok.kind {
+            Kind::Int => {
+                self.bump();
+                let (value, suffix) = parse_int(self.text(tok)).map_err(|m| Refusal { span: self.tok_span(tok), message: m })?;
+                Ok(ExprTree { span: self.tok_span(tok), kind: ExprKind::Int { value, suffix } })
+            }
+            Kind::Float => {
+                self.bump();
+                let (value, suffix) = parse_float(self.text(tok)).map_err(|m| Refusal { span: self.tok_span(tok), message: m })?;
+                Ok(ExprTree { span: self.tok_span(tok), kind: ExprKind::Float { value, suffix } })
+            }
+            Kind::Str => {
+                self.bump();
+                let value = unescape_str(inner_of(self.text(tok), 1)).map_err(|m| Refusal { span: self.tok_span(tok), message: m })?;
+                Ok(ExprTree { span: self.tok_span(tok), kind: ExprKind::Str(value) })
+            }
+            Kind::RawStr => {
+                self.bump();
+                let value = raw_str_value(self.text(tok)).map_err(|m| Refusal { span: self.tok_span(tok), message: m })?;
+                Ok(ExprTree { span: self.tok_span(tok), kind: ExprKind::Str(value) })
+            }
+            Kind::Byte => {
+                self.bump();
+                let byte = parse_byte(self.text(tok)).map_err(|m| Refusal { span: self.tok_span(tok), message: m })?;
+                Ok(ExprTree { span: self.tok_span(tok), kind: ExprKind::Int { value: (byte as i128).into(), suffix: Some(IntTy::U8) } })
+            }
+            Kind::ByteStr => {
+                self.bump();
+                let bytes = parse_byte_str(self.text(tok)).map_err(|m| Refusal { span: self.tok_span(tok), message: m })?;
+                Ok(ExprTree { span: self.tok_span(tok), kind: ExprKind::ByteStr(bytes) })
+            }
+            Kind::CStr => {
+                self.bump();
+                Ok(ExprTree { span: self.tok_span(tok), kind: ExprKind::Unsupported(format!("the literal `{}`", self.text(tok))) })
+            }
+            Kind::Char => {
+                self.bump();
+                let c = parse_char(self.text(tok)).map_err(|m| Refusal { span: self.tok_span(tok), message: m })?;
+                Ok(ExprTree { span: self.tok_span(tok), kind: ExprKind::Char(c) })
+            }
+            Kind::Ident => self.ident_primary(),
+            Kind::Open(Delim::Paren) => self.paren_or_tuple(),
+            Kind::Open(Delim::Bracket) => self.array_or_repeat(),
+            Kind::Open(Delim::Brace) => self.block_expr(),
+            Kind::Punct if self.cur_text() == "::" => self.path_expr(),
+            // `<T as Trait>::N`: an associated constant read through a trait.
+            Kind::Punct if self.cur_text() == "<" => self.qualified_path_expr(),
+            // A closure with no `move` arrives as a primary starting at `|`/`||`.
+            Kind::Punct if matches!(self.cur_text(), "|" | "||") => self.closure_expr(),
+            _ => Err(self.unexpected("an expression")),
+        }
+    }
+
+    fn ident_primary(&mut self) -> Result<ExprTree, Refusal> {
+        match self.cur_text() {
+            "true" => {
+                let t = self.bump();
+                return Ok(ExprTree { span: self.tok_span(t), kind: ExprKind::Bool(true) });
+            }
+            "false" => {
+                let t = self.bump();
+                return Ok(ExprTree { span: self.tok_span(t), kind: ExprKind::Bool(false) });
+            }
+            "if" => return self.if_expr(),
+            "while" => return self.while_expr(),
+            "loop" => return self.loop_expr(),
+            "for" => return self.for_expr(),
+            "match" => return self.match_expr(),
+            "unsafe" => return self.unsafe_expr(),
+            "return" => return self.return_expr(),
+            "break" => return self.break_expr(),
+            "continue" => return self.continue_expr(),
+            "move" if self.tok(1).kind == Kind::Punct && matches!(self.text(self.tok(1)), "|" | "||") => {
+                return self.closure_expr()
+            }
+            "const" if matches!(self.tok(1).kind, Kind::Open(Delim::Brace)) => {
+                self.bump(); // const
+                return self.block_expr();
+            }
+            _ => {}
+        }
+        if self.cur().kind == Kind::Punct && matches!(self.cur_text(), "|" | "||") {
+            return self.closure_expr();
+        }
+        self.path_expr()
+    }
+
+    fn return_expr(&mut self) -> Result<ExprTree, Refusal> {
+        let start = self.pos;
+        self.bump(); // return
+        let value = if self.starts_value() { Some(Box::new(self.expr()?)) } else { None };
+        Ok(ExprTree { span: self.span_from(start), kind: ExprKind::Return(value) })
+    }
+
+    fn break_expr(&mut self) -> Result<ExprTree, Refusal> {
+        let start = self.pos;
+        self.bump(); // break
+        if self.cur().kind == Kind::Lifetime {
+            let label = self.bump();
+            return Ok(ExprTree {
+                span: self.span_from(start),
+                kind: ExprKind::Unsupported(format!("a labelled `break` (`break {}`)", self.text(label))),
+            });
+        }
+        if self.starts_value() {
+            let vstart = self.pos;
+            let _value = self.expr()?;
+            let text = self.slice_between(self.tokens[vstart].lo, self.tokens[self.pos - 1].hi).to_owned();
+            return Ok(ExprTree {
+                span: self.span_from(start),
+                kind: ExprKind::Unsupported(format!("a `break` with a value (`break {text}`)")),
+            });
+        }
+        Ok(ExprTree { span: self.span_from(start), kind: ExprKind::Break })
+    }
+
+    fn continue_expr(&mut self) -> Result<ExprTree, Refusal> {
+        let start = self.pos;
+        self.bump(); // continue
+        if self.cur().kind == Kind::Lifetime {
+            let label = self.bump();
+            return Ok(ExprTree {
+                span: self.span_from(start),
+                kind: ExprKind::Unsupported(format!("a labelled `continue` (`continue {}`)", self.text(label))),
+            });
+        }
+        Ok(ExprTree { span: self.span_from(start), kind: ExprKind::Continue })
+    }
+
+    /// Whether the current token can begin a value (a `return`/`break` operand).
+    fn starts_value(&self) -> bool {
+        let t = self.cur();
+        match t.kind {
+            Kind::Eof | Kind::Close(_) => false,
+            Kind::Punct => !matches!(self.text(t), ";" | "}" | ")" | "]" | "," | "{"),
+            _ => true,
+        }
+    }
+
+    /// A path, or a path followed by a call, a turbofish, a struct literal or a
+    /// macro invocation.
+    /// `<T as Trait>::N`: an associated constant read through the trait that
+    /// declares it — the qualified path the `syn` front end lowers to
+    /// [`ExprKind::QualifiedPath`].
+    fn qualified_path_expr(&mut self) -> Result<ExprTree, Refusal> {
+        let start = self.pos;
+        self.expect_punct("<")?;
+        let self_ty = self.ty()?;
+        if !self.eat_kw("as") {
+            return Err(self.unexpected("`as`"));
+        }
+        let (trait_path, _l, _s) = self.pattern_path()?;
+        self.expect_close_angle()?;
+        if !self.eat_punct("::") {
+            return Err(self.unexpected("`::`"));
+        }
+        let name = self.expect_ident()?.to_owned();
+        let span = self.span_from(start);
+        // More than one item after the trait (`<T as A>::B::C`) is a shape this
+        // build does not read; refuse it by name.
+        if self.at_punct("::") && self.tok(1).kind == Kind::Ident {
+            return Ok(ExprTree { span, kind: ExprKind::Unsupported("the path `<…>::…::…`".to_owned()) });
+        }
+        Ok(ExprTree {
+            span,
+            kind: ExprKind::QualifiedPath(Box::new(QualifiedPathExpr { self_ty, trait_path, name, span })),
+        })
+    }
+
+    fn path_expr(&mut self) -> Result<ExprTree, Refusal> {
+        let start = self.pos;
+        let (segments, _leading, path_span, last_args, leading_arg_lists) = self.path_with_args()?;
+        // A macro invocation: `path ! (…)`.
+        if self.at_punct("!") {
+            self.bump();
+            return self.macro_after_path(segments, _leading, start);
+        }
+        // A struct literal: `path { … }`, unless a struct here would be the head of
+        // a block (`if x {`, `match x {`).
+        if self.at_open(Delim::Brace) && !self.no_struct && leading_arg_lists.is_empty() && last_args.is_empty() {
+            return self.struct_literal(segments, start);
+        }
+        // A call: `path (…)`, with the turbofish as its type arguments.
+        if self.at_open(Delim::Paren) {
+            let mut type_args: Vec<TySrc> = Vec::new();
+            let mut lists = 0;
+            for list in &leading_arg_lists {
+                lists += 1;
+                type_args.extend(list.iter().cloned());
+            }
+            if !last_args.is_empty() {
+                lists += 1;
+                type_args.extend(last_args.iter().cloned());
+            }
+            if lists > 1 {
+                return Ok(ExprTree {
+                    span: self.span_from(start),
+                    kind: ExprKind::Unsupported("a call whose path writes type arguments on a type as well as on the function".to_owned()),
+                });
+            }
+            let args = self.call_args()?;
+            let span = self.span_from(start);
+            return Ok(ExprTree {
+                span,
+                kind: ExprKind::Call(Box::new(CallExpr { callee: segments, callee_span: path_span, type_args, args })),
+            });
+        }
+        let span = self.span_from(start);
+        // A path with type arguments but no call is a shape this build refuses.
+        if !last_args.is_empty() || !leading_arg_lists.is_empty() {
+            return Ok(ExprTree { span, kind: ExprKind::Unsupported(format!("the path `{}`", segments.join("::"))) });
+        }
+        Ok(ExprTree { span, kind: ExprKind::Path(Box::new(PathExpr { segments, span })) })
+    }
+
+    /// Read a dotted path, collecting per-segment turbofish arguments. Returns the
+    /// segments (a leading `::` kept as a `"::"` segment), whether there was a
+    /// leading `::`, the path's span, the last segment's arguments, and every
+    /// earlier segment's argument list.
+    fn path_with_args(&mut self) -> Result<(Vec<String>, bool, Span, Vec<TySrc>, Vec<Vec<TySrc>>), Refusal> {
+        let start = self.pos;
+        let mut segments: Vec<String> = Vec::new();
+        let mut leading = false;
+        if self.at_punct("::") {
+            self.bump();
+            leading = true;
+            segments.push("::".to_owned());
+        }
+        let mut leading_arg_lists: Vec<Vec<TySrc>> = Vec::new();
+        let last_args: Vec<TySrc>;
+        loop {
+            let name = self.expect_ident()?.to_owned();
+            segments.push(name);
+            // A turbofish on this segment.
+            let mut args_here = Vec::new();
+            if self.at_punct("::") && self.tok(1).kind == Kind::Punct && self.text(self.tok(1)) == "<" {
+                self.bump(); // ::
+                args_here = self.generic_args()?;
+            }
+            if self.at_punct("::") && self.tok(1).kind == Kind::Ident {
+                // Another segment follows; this segment's args are leading.
+                if !args_here.is_empty() {
+                    leading_arg_lists.push(args_here);
+                }
+                self.bump(); // ::
+                continue;
+            }
+            last_args = args_here;
+            break;
+        }
+        let path_span = self.span_from(start);
+        Ok((segments, leading, path_span, last_args, leading_arg_lists))
+    }
+
+    fn paren_or_tuple(&mut self) -> Result<ExprTree, Refusal> {
+        let start = self.pos;
+        self.bump(); // (
+        if self.at_close(Delim::Paren) {
+            self.bump();
+            return Ok(ExprTree { span: self.span_from(start), kind: ExprKind::Unit });
+        }
+        let first = self.expr()?;
+        if self.eat_punct(",") {
+            let mut elems = vec![first];
+            loop {
+                if self.at_close(Delim::Paren) {
+                    break;
+                }
+                elems.push(self.expr()?);
+                if !self.eat_punct(",") {
+                    break;
+                }
+            }
+            self.expect_close(Delim::Paren)?;
+            return Ok(ExprTree { span: self.span_from(start), kind: ExprKind::Tuple(elems) });
+        }
+        self.expect_close(Delim::Paren)?;
+        // A parenthesized expression is the inner expression's own tree.
+        Ok(first)
+    }
+
+    fn array_or_repeat(&mut self) -> Result<ExprTree, Refusal> {
+        let start = self.pos;
+        self.bump(); // [
+        if self.at_close(Delim::Bracket) {
+            self.bump();
+            return Ok(ExprTree { span: self.span_from(start), kind: ExprKind::Array { elements: Vec::new() } });
+        }
+        let first = self.expr()?;
+        if self.eat_punct(";") {
+            let len_start = self.pos;
+            let len = self.expr()?;
+            let len_span = self.span_from(len_start);
+            self.expect_close(Delim::Bracket)?;
+            return Ok(ExprTree {
+                span: self.span_from(start),
+                kind: ExprKind::Repeat { value: Box::new(first), len: Box::new(len), len_span },
+            });
+        }
+        let mut elems = vec![first];
+        while self.eat_punct(",") {
+            if self.at_close(Delim::Bracket) {
+                break;
+            }
+            elems.push(self.expr()?);
+        }
+        self.expect_close(Delim::Bracket)?;
+        Ok(ExprTree { span: self.span_from(start), kind: ExprKind::Array { elements: elems } })
+    }
+
+    fn block_expr(&mut self) -> Result<ExprTree, Refusal> {
+        let start = self.pos;
+        self.block_depth += 1;
+        if self.block_depth > MAX_BLOCK_DEPTH {
+            let span = self.tok_span(self.cur());
+            self.block_depth -= 1;
+            return Ok(ExprTree {
+                span,
+                kind: ExprKind::Unsupported(format!("a block nested more than {MAX_BLOCK_DEPTH} levels deep")),
+            });
+        }
+        let body = self.block_body()?;
+        self.block_depth -= 1;
+        Ok(ExprTree { span: self.span_from(start), kind: ExprKind::Block(Box::new(body)) })
+    }
+
+    /// A block that is a loop/`if` body: its braces are not an `ExprKind::Block`.
+    fn block_as_body(&mut self) -> Result<BodyTree, Refusal> {
+        self.block_depth += 1;
+        if self.block_depth > MAX_BLOCK_DEPTH {
+            let span = self.tok_span(self.cur());
+            self.block_depth -= 1;
+            return Ok(BodyTree {
+                stmts: vec![StmtTree {
+                    span,
+                    form: StmtForm::Unsupported(format!("a block nested more than {MAX_BLOCK_DEPTH} levels deep")),
+                }],
+                tail: None,
+            });
+        }
+        let body = self.block_body()?;
+        self.block_depth -= 1;
+        Ok(body)
+    }
+
+    fn unsafe_expr(&mut self) -> Result<ExprTree, Refusal> {
+        let start = self.pos;
+        self.bump(); // unsafe
+        let block = self.block_expr()?;
+        Ok(ExprTree { span: self.span_from(start), kind: ExprKind::Unsafe(Box::new(block)) })
+    }
+
+    fn if_expr(&mut self) -> Result<ExprTree, Refusal> {
+        let start = self.pos;
+        self.bump(); // if
+        let cond = self.without_struct(|p| p.cond())?;
+        let then = self.block_as_body()?;
+        let otherwise = if self.at_kw("else") {
+            self.bump();
+            Some(Box::new(if self.at_kw("if") { self.if_expr()? } else { self.block_expr()? }))
+        } else {
+            None
+        };
+        let span = self.span_from(start);
+        if cond.has_let() {
+            Ok(self.condition_tree(cond, then, otherwise, span))
+        } else {
+            let cond = match cond {
+                Cond::Plain(e) => e,
+                Cond::Bin(..) | Cond::Let { .. } => unreachable!("has_let covered the let/and cases; a plain cond is Plain"),
+            };
+            Ok(ExprTree { span, kind: ExprKind::If(Box::new(IfExpr { cond: Box::new(cond), then, otherwise })) })
+        }
+    }
+
+    fn while_expr(&mut self) -> Result<ExprTree, Refusal> {
+        let start = self.pos;
+        self.bump(); // while
+        let cond = self.without_struct(|p| p.cond())?;
+        let body = self.block_as_body()?;
+        let span = self.span_from(start);
+        if cond.has_let() {
+            let leave = Some(Box::new(ExprTree { span, kind: ExprKind::Break }));
+            let test = self.condition_tree(cond, body, leave, span);
+            return Ok(ExprTree {
+                span,
+                kind: ExprKind::Loop(Box::new(LoopExpr {
+                    body: BodyTree { stmts: vec![StmtTree { span, form: StmtForm::Expr(test) }], tail: None },
+                })),
+            });
+        }
+        let cond = match cond {
+            Cond::Plain(e) => e,
+            _ => unreachable!("a plain while condition is Plain"),
+        };
+        Ok(ExprTree { span, kind: ExprKind::While(Box::new(WhileExpr { cond: Box::new(cond), body })) })
+    }
+
+    /// Parse an `if`/`while` condition, folding a `let` (and the `&&` chain it sits
+    /// in) into the [`Cond`] shape the lowering reads.
+    fn cond(&mut self) -> Result<Cond, Refusal> {
+        if self.at_kw("let") {
+            let start = self.pos;
+            self.bump(); // let
+            let pattern = self.pattern()?;
+            self.expect_punct("=")?;
+            let scrutinee = self.binary(3)?; // stop above `&&`/`||`
+            let span = self.span_from(start);
+            let lhs = Cond::Let { pattern, scrutinee, span };
+            return self.cond_tail(lhs);
+        }
+        let e = self.binary(3)?;
+        self.cond_tail(Cond::Plain(e))
+    }
+
+    fn cond_tail(&mut self, lhs: Cond) -> Result<Cond, Refusal> {
+        if self.at_punct("&&") {
+            self.bump();
+            let rhs = self.cond()?;
+            return Ok(Cond::Bin(BinOp::And, Box::new(lhs), Box::new(rhs)));
+        }
+        if self.at_punct("||") {
+            self.bump();
+            let rhs = self.cond()?;
+            return Ok(Cond::Bin(BinOp::Or, Box::new(lhs), Box::new(rhs)));
+        }
+        Ok(lhs)
+    }
+
+    /// Lower a `let`/`&&` condition to the `match` it means — mirrors the `syn`
+    /// path's `condition_tree`.
+    fn condition_tree(&mut self, cond: Cond, then: BodyTree, otherwise: Option<Box<ExprTree>>, span: Span) -> ExprTree {
+        match cond {
+            Cond::Let { pattern, scrutinee, .. } => {
+                let taken = ExprTree { span, kind: ExprKind::Block(Box::new(then)) };
+                let untaken = otherwise.unwrap_or_else(|| Box::new(ExprTree { span, kind: ExprKind::Unit }));
+                ExprTree {
+                    span,
+                    kind: ExprKind::Match(Box::new(MatchExpr {
+                        scrutinee: Box::new(scrutinee),
+                        arms: vec![
+                            ArmTree { pattern, guard: None, body: taken, span },
+                            ArmTree { pattern: PatTree::Wild, guard: None, body: *untaken, span },
+                        ],
+                    })),
+                }
+            }
+            Cond::Bin(BinOp::And, l, r) => {
+                let taken = self.condition_tree(*r, then, otherwise.clone(), span);
+                let then2 = BodyTree { stmts: Vec::new(), tail: Some(Box::new(taken)) };
+                self.condition_tree(*l, then2, otherwise, span)
+            }
+            // An `||` chain with a `let` is not a let-chain rustc reads; the plain
+            // lowering refuses the `let` by name when it meets it.
+            Cond::Bin(_, l, r) => {
+                let cond = self.cond_to_expr(*l, *r);
+                ExprTree { span, kind: ExprKind::If(Box::new(IfExpr { cond: Box::new(cond), then, otherwise })) }
+            }
+            Cond::Plain(e) => ExprTree { span, kind: ExprKind::If(Box::new(IfExpr { cond: Box::new(e), then, otherwise })) },
+        }
+    }
+
+    /// A `Cond` back into an `ExprTree` for the shapes that are not a let-chain.
+    fn cond_to_expr(&mut self, l: Cond, r: Cond) -> ExprTree {
+        let left = self.cond_leaf(l);
+        let right = self.cond_leaf(r);
+        let span = left.span.to(right.span);
+        ExprTree { span, kind: ExprKind::Binary(BinOp::Or, Box::new(left), Box::new(right)) }
+    }
+
+    fn cond_leaf(&mut self, c: Cond) -> ExprTree {
+        match c {
+            Cond::Plain(e) => e,
+            Cond::Bin(op, l, r) => {
+                let left = self.cond_leaf(*l);
+                let right = self.cond_leaf(*r);
+                let span = left.span.to(right.span);
+                ExprTree { span, kind: ExprKind::Binary(op, Box::new(left), Box::new(right)) }
+            }
+            Cond::Let { span, .. } => ExprTree { span, kind: ExprKind::Unsupported("a `let` expression (a let-chain)".to_owned()) },
+        }
+    }
+
+    fn loop_expr(&mut self) -> Result<ExprTree, Refusal> {
+        let start = self.pos;
+        self.bump(); // loop
+        let body = self.block_as_body()?;
+        Ok(ExprTree { span: self.span_from(start), kind: ExprKind::Loop(Box::new(LoopExpr { body })) })
+    }
+
+    fn for_expr(&mut self) -> Result<ExprTree, Refusal> {
+        let start = self.pos;
+        self.bump(); // for
+        let pat = self.pattern()?;
+        if !self.eat_kw("in") {
+            return Err(self.unexpected("`in`"));
+        }
+        let iter = self.without_struct(|p| p.expr())?;
+        let body = self.block_as_body()?;
+        let span = self.span_from(start);
+        let (binding, second) = match &pat {
+            PatTree::Binding { name, mutable, span } => (Some((name.clone(), *span, *mutable)), None),
+            PatTree::Variant { path, args, parens: true, .. } if path.len() == 2 && args.len() == 2 => {
+                let pair = |p: &PatTree| match p {
+                    PatTree::Binding { name, mutable, span } => Some((name.clone(), *span, *mutable)),
+                    _ => None,
+                };
+                match (pair(&args[0]), pair(&args[1])) {
+                    (Some(k), Some(v)) => (Some(k), Some(v)),
+                    _ => {
+                        return Ok(ExprTree {
+                            span,
+                            kind: ExprKind::Unsupported("a `for` loop over a pair whose elements are not both bindings".to_owned()),
+                        })
+                    }
+                }
+            }
+            PatTree::Wild => (None, None),
+            _ => {
+                return Ok(ExprTree {
+                    span,
+                    kind: ExprKind::Unsupported("a `for` loop whose pattern is not a binding".to_owned()),
+                })
+            }
+        };
+        Ok(ExprTree { span, kind: ExprKind::For(Box::new(ForExpr { binding, second, iter: Box::new(iter), body })) })
+    }
+
+    fn match_expr(&mut self) -> Result<ExprTree, Refusal> {
+        let start = self.pos;
+        self.bump(); // match
+        let scrutinee = self.without_struct(|p| p.expr())?;
+        self.expect_open(Delim::Brace)?;
+        let mut arms = Vec::new();
+        while !self.at_close(Delim::Brace) && !self.at_eof() {
+            let arm_start = self.pos;
+            let pattern = self.pattern()?;
+            if self.at_kw("if") {
+                return Ok(ExprTree {
+                    span: self.span_from(start),
+                    kind: ExprKind::Unsupported("a `match` arm with a guard (`if …`)".to_owned()),
+                });
+            }
+            self.expect_punct("=>")?;
+            let body = self.expr()?;
+            self.eat_punct(",");
+            let span = self.span_from(arm_start);
+            arms.push(ArmTree { pattern, guard: None, body, span });
+        }
+        self.expect_close(Delim::Brace)?;
+        Ok(ExprTree { span: self.span_from(start), kind: ExprKind::Match(Box::new(MatchExpr { scrutinee: Box::new(scrutinee), arms })) })
+    }
+
+    fn closure_expr(&mut self) -> Result<ExprTree, Refusal> {
+        let start = self.pos;
+        let by_move = self.eat_kw("move");
+        let mut params = Vec::new();
+        if self.cur().kind == Kind::Punct && self.cur_text() == "||" {
+            self.bump();
+        } else {
+            self.expect_punct("|")?;
+            while !self.at_punct("|") && !self.at_eof() {
+                let mutable = self.eat_kw("mut");
+                let name_tok = self.cur();
+                let name = self.expect_ident()?.to_owned();
+                let ty = if self.eat_punct(":") { Some(self.ty()?) } else { None };
+                params.push(ClosureParamTree { name, mutable, ty, span: self.tok_span(name_tok) });
+                if !self.eat_punct(",") {
+                    break;
+                }
+            }
+            self.expect_punct("|")?;
+        }
+        let ret = if self.eat_punct("->") { Some(self.ty()?) } else { None };
+        let body = self.expr()?;
+        Ok(ExprTree {
+            span: self.span_from(start),
+            kind: ExprKind::Closure(Box::new(ClosureExpr { params, body: Box::new(body), by_move, ret })),
+        })
+    }
+
+    fn struct_literal(&mut self, path: Vec<String>, start: usize) -> Result<ExprTree, Refusal> {
+        self.expect_open(Delim::Brace)?;
+        let mut fields: Vec<(FieldName, ExprTree, Span)> = Vec::new();
+        while !self.at_close(Delim::Brace) {
+            if self.at_punct("..") {
+                return Ok(ExprTree {
+                    span: self.span_from(start),
+                    kind: ExprKind::Unsupported("a struct literal with `..`".to_owned()),
+                });
+            }
+            let field_start = self.pos;
+            let (field, name_span) = if self.cur().kind == Kind::Int {
+                let t = self.bump();
+                (FieldName::Index(self.text(t).parse().unwrap_or(0)), self.tok_span(t))
+            } else {
+                let t = self.cur();
+                (FieldName::Named(self.expect_ident()?.to_owned()), self.tok_span(t))
+            };
+            if self.eat_punct(":") {
+                let value = self.expr()?;
+                fields.push((field, value, self.span_from(field_start)));
+            } else {
+                let value = ExprTree {
+                    span: name_span,
+                    kind: ExprKind::Path(Box::new(PathExpr { segments: vec![field_name_text(&field)], span: name_span })),
+                };
+                fields.push((field, value, self.span_from(field_start)));
+            }
+            if !self.eat_punct(",") {
+                break;
+            }
+        }
+        self.expect_close(Delim::Brace)?;
+        // The `syn` front end stores the whole literal's span as the path span.
+        let span = self.span_from(start);
+        Ok(ExprTree { span, kind: ExprKind::StructLit(Box::new(StructLitExpr { path, path_span: span, fields })) })
+    }
+
+    fn macro_after_path(&mut self, path: Vec<String>, leading_colon: bool, start: usize) -> Result<ExprTree, Refusal> {
+        let delim = match self.cur().kind {
+            Kind::Open(d) => d,
+            _ => return Err(self.unexpected("a macro delimiter")),
+        };
+        self.bump(); // the opening delimiter
+        let inner_start = self.pos;
+        let mut depth = 1usize;
+        while !self.at_eof() {
+            match self.cur().kind {
+                Kind::Open(_) => {
+                    depth += 1;
+                    self.bump();
+                }
+                Kind::Close(_) => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                    self.bump();
+                }
+                _ => {
+                    self.bump();
+                }
+            }
+        }
+        let inner_end = self.pos;
+        self.expect_close(delim)?;
+        let span = self.span_from(start);
+        let inner_src = if inner_start < inner_end {
+            self.slice_between(self.tokens[inner_start].lo, self.tokens[inner_end - 1].hi)
+        } else {
+            ""
+        };
+        let inner_base = if inner_start < inner_end { self.tokens[inner_start].lo } else { span.lo };
+        self.build_macro(path, leading_colon, inner_src, inner_base, span)
+    }
+
+    fn build_macro(&mut self, path: Vec<String>, leading_colon: bool, inner_src: &str, inner_base: u32, span: Span) -> Result<ExprTree, Refusal> {
+        match parse_expr_list(inner_src, self.file, inner_base) {
+            Ok(exprs) => {
+                let string_at = |index: usize| -> Option<String> {
+                    match exprs.get(index) {
+                        Some(ExprTree { kind: ExprKind::Str(s), .. }) => Some(s.clone()),
+                        _ => None,
+                    }
+                };
+                let (format, first, rest) = match (string_at(0), string_at(1)) {
+                    (Some(text), _) => (Some(text), None, 1),
+                    (None, Some(text)) => (Some(text), exprs.first().map(|e| Box::new(e.clone())), 2),
+                    (None, None) => (None, None, 0),
+                };
+                let args: Vec<ExprTree> = exprs[rest.min(exprs.len())..].to_vec();
+                Ok(ExprTree {
+                    span,
+                    kind: ExprKind::Macro(Box::new(MacroExpr {
+                        path,
+                        leading_colon,
+                        format,
+                        first,
+                        args,
+                        tokens: proc_macro2::TokenStream::new(),
+                        arguments_error: None,
+                        from_expansion: false,
+                    })),
+                })
+            }
+            Err(e) => Ok(ExprTree {
+                span,
+                kind: ExprKind::Macro(Box::new(MacroExpr {
+                    path,
+                    leading_colon,
+                    format: None,
+                    first: None,
+                    args: Vec::new(),
+                    tokens: proc_macro2::TokenStream::new(),
+                    arguments_error: Some(e),
+                    from_expansion: false,
+                })),
+            }),
+        }
+    }
+
+    // ---- patterns -----------------------------------------------------------
+
+    fn pattern(&mut self) -> Result<PatTree, Refusal> {
+        // `_` is lexed as an identifier (it is an identifier in the Rust grammar),
+        // so the wildcard is matched by text, not as punctuation.
+        if self.cur().kind == Kind::Ident && self.cur_text() == "_" {
+            self.bump();
+            return Ok(PatTree::Wild);
+        }
+        let mut mutable = false;
+        if self.at_kw("mut") {
+            self.bump();
+            mutable = true;
+        }
+        if self.at_kw("ref") {
+            let tok = self.cur();
+            self.bump();
+            let _ = self.expect_ident()?;
+            return Ok(PatTree::Unsupported { what: "a `ref` binding".to_owned(), span: self.tok_span(tok) });
+        }
+        let tok = self.cur();
+        if matches!(tok.kind, Kind::Int | Kind::Char | Kind::Str) {
+            self.bump();
+            return Ok(match tok.kind {
+                Kind::Int => match parse_int(self.text(tok)) {
+                    Ok((value, suffix)) => {
+                        PatTree::Literal(ExprTree { span: self.tok_span(tok), kind: ExprKind::Int { value, suffix } })
+                    }
+                    Err(_) => PatTree::Unsupported { what: format!("the integer literal `{}`", self.text(tok)), span: self.tok_span(tok) },
+                },
+                _ => PatTree::Unsupported { what: format!("the pattern `{}`", self.text(tok)), span: self.tok_span(tok) },
+            });
+        }
+        if tok.kind == Kind::Ident && (self.text(tok) == "true" || self.text(tok) == "false") {
+            self.bump();
+            let v = self.text(tok) == "true";
+            return Ok(PatTree::Literal(ExprTree { span: self.tok_span(tok), kind: ExprKind::Bool(v) }));
+        }
+        if self.at_punct("-") {
+            return Ok(PatTree::Unsupported { what: "a range pattern".to_owned(), span: self.tok_span(self.cur()) });
+        }
+        if self.at_open(Delim::Bracket) {
+            return self.slice_pattern();
+        }
+        let (segments, _leading, path_span) = self.pattern_path()?;
+        if self.at_open(Delim::Paren) {
+            self.bump();
+            let mut args = Vec::new();
+            while !self.at_close(Delim::Paren) {
+                args.push(self.pattern()?);
+                if !self.eat_punct(",") {
+                    break;
+                }
+            }
+            self.expect_close(Delim::Paren)?;
+            return Ok(PatTree::Variant { path: segments, path_span, args, parens: true });
+        }
+        if self.at_open(Delim::Brace) {
+            self.bump();
+            let mut fields = Vec::new();
+            let mut rest = false;
+            while !self.at_close(Delim::Brace) {
+                if self.at_punct("..") {
+                    self.bump();
+                    rest = true;
+                    self.eat_punct(",");
+                    break;
+                }
+                let fname_tok = self.cur();
+                let fname = self.expect_ident()?.to_owned();
+                let p = if self.eat_punct(":") {
+                    self.pattern()?
+                } else {
+                    PatTree::Binding { name: fname.clone(), mutable: false, span: self.tok_span(fname_tok) }
+                };
+                fields.push((fname, p));
+                if !self.eat_punct(",") {
+                    break;
+                }
+            }
+            self.expect_close(Delim::Brace)?;
+            return Ok(PatTree::Struct { path: segments, path_span, fields, rest });
+        }
+        if self.at_punct("@") {
+            self.bump();
+            // The sub-pattern is a pattern, or a `..` rest (`rest @ ..` in a slice),
+            // which `syn` reads as a rest element and the checker refuses by name.
+            if self.at_punct("..") {
+                self.bump();
+            } else {
+                let _ = self.pattern()?;
+            }
+            // `syn` renders the refusal against the whole `ident @ sub` binding, so
+            // the span reaches the end of the sub-pattern too.
+            let hi = self.tokens[self.pos.saturating_sub(1)].hi;
+            let span = self.span_between(path_span.lo, hi);
+            return Ok(PatTree::Unsupported { what: "a binding of part of a pattern".to_owned(), span });
+        }
+        if segments.len() == 1 && !segments[0].contains("::") {
+            let name = segments.into_iter().next().unwrap();
+            return Ok(PatTree::Binding { name, mutable, span: path_span });
+        }
+        Ok(PatTree::Variant { path: segments, path_span, args: Vec::new(), parens: false })
+    }
+
+    fn pattern_path(&mut self) -> Result<(Vec<String>, bool, Span), Refusal> {
+        let start = self.pos;
+        let mut segments = Vec::new();
+        let mut leading = false;
+        if self.at_punct("::") {
+            self.bump();
+            leading = true;
+            segments.push("::".to_owned());
+        }
+        segments.push(self.expect_ident()?.to_owned());
+        while self.at_punct("::") && self.tok(1).kind == Kind::Ident {
+            self.bump();
+            segments.push(self.expect_ident()?.to_owned());
+        }
+        Ok((segments, leading, self.span_from(start)))
+    }
+
+    fn slice_pattern(&mut self) -> Result<PatTree, Refusal> {
+        let start = self.pos;
+        self.bump(); // [
+        let mut elems = Vec::new();
+        let mut rest = None;
+        while !self.at_close(Delim::Bracket) {
+            if self.at_punct("..") {
+                self.bump();
+                rest = Some(elems.len());
+            } else {
+                elems.push(self.pattern()?);
+            }
+            if !self.eat_punct(",") {
+                break;
+            }
+        }
+        self.expect_close(Delim::Bracket)?;
+        Ok(PatTree::Slice { elems, rest, span: self.span_from(start) })
+    }
+
+    // ---- types --------------------------------------------------------------
+
+    fn ty(&mut self) -> Result<TySrc, Refusal> {
+        if self.at_punct("&") {
+            self.bump();
+            let mutable = self.eat_kw("mut");
+            if self.at_open(Delim::Bracket) {
+                self.bump();
+                let elem = self.ty()?;
+                self.expect_close(Delim::Bracket)?;
+                return Ok(TySrc::Slice { mutable, of: Box::new(elem) });
+            }
+            let of = self.ty()?;
+            return Ok(TySrc::Ref { mutable, of: Box::new(of) });
+        }
+        if self.at_punct("*") {
+            self.bump();
+            let mutable = if self.eat_kw("mut") {
+                true
+            } else {
+                let _ = self.eat_kw("const");
+                false
+            };
+            let of = self.ty()?;
+            return Ok(TySrc::Ptr { mutable, of: Box::new(of) });
+        }
+        if self.at_punct("!") {
+            self.bump();
+            return Ok(TySrc::Never);
+        }
+        if self.at_open(Delim::Paren) {
+            self.bump();
+            if self.at_close(Delim::Paren) {
+                self.bump();
+                return Ok(TySrc::Unit);
+            }
+            let first = self.ty()?;
+            if self.eat_punct(",") {
+                let mut elems = vec![first];
+                loop {
+                    if self.at_close(Delim::Paren) {
+                        break;
+                    }
+                    elems.push(self.ty()?);
+                    if !self.eat_punct(",") {
+                        break;
+                    }
+                }
+                self.expect_close(Delim::Paren)?;
+                return Ok(TySrc::Tuple(elems));
+            }
+            self.expect_close(Delim::Paren)?;
+            return Ok(first);
+        }
+        if self.at_open(Delim::Bracket) {
+            self.bump();
+            let elem = self.ty()?;
+            self.expect_punct(";")?;
+            let len = self.array_len()?;
+            self.expect_close(Delim::Bracket)?;
+            return Ok(TySrc::Array { elem: Box::new(elem), len });
+        }
+        if self.at_kw("fn") {
+            self.bump();
+            self.expect_open(Delim::Paren)?;
+            let mut params = Vec::new();
+            while !self.at_close(Delim::Paren) {
+                params.push(self.ty()?);
+                if !self.eat_punct(",") {
+                    break;
+                }
+            }
+            self.expect_close(Delim::Paren)?;
+            let ret = if self.eat_punct("->") { Box::new(self.ty()?) } else { Box::new(TySrc::Unit) };
+            return Ok(TySrc::Fn { params, ret });
+        }
+        if self.at_kw("dyn") {
+            self.bump();
+            let (segments, _l, _s) = self.pattern_path()?;
+            return Ok(TySrc::Dyn(segments));
+        }
+        if self.at_punct("<") {
+            return self.qualified_ty();
+        }
+        self.path_ty()
+    }
+
+    fn qualified_ty(&mut self) -> Result<TySrc, Refusal> {
+        self.expect_punct("<")?;
+        let self_ty = self.ty()?;
+        if !self.eat_kw("as") {
+            return Ok(TySrc::Unsupported("the type `<…>`".to_owned()));
+        }
+        let (trait_path, _l, _s) = self.pattern_path()?;
+        self.expect_close_angle()?;
+        if !self.eat_punct("::") {
+            return Ok(TySrc::Unsupported("the type `<…>`".to_owned()));
+        }
+        let name = self.expect_ident()?.to_owned();
+        Ok(TySrc::Qualified { self_ty: Box::new(self_ty), trait_path, name })
+    }
+
+    fn path_ty(&mut self) -> Result<TySrc, Refusal> {
+        let (segments, leading, _span) = self.pattern_path()?;
+        let mut args: Option<Vec<TySrc>> = None;
+        if self.at_punct("<") {
+            self.bump();
+            let mut list = Vec::new();
+            while !self.at_close_angle() && !self.at_eof() {
+                if self.cur().kind == Kind::Lifetime {
+                    self.bump();
+                } else {
+                    list.push(self.ty()?);
+                }
+                if !self.eat_punct(",") {
+                    break;
+                }
+            }
+            self.expect_close_angle()?;
+            args = Some(list);
+        }
+        if let Some(args) = args {
+            if segments.len() == 1 && !leading && !args.is_empty() {
+                return Ok(TySrc::App { name: segments[0].clone(), args });
+            }
+            return Ok(TySrc::Unsupported(format!("the type `{}`", segments.join("::"))));
+        }
+        if segments.len() == 1 && !leading {
+            return Ok(named_ty(&segments[0]));
+        }
+        Ok(TySrc::Path(segments))
+    }
+
+    fn array_len(&mut self) -> Result<ArrayLen, Refusal> {
+        if self.cur().kind == Kind::Int {
+            let t = self.bump();
+            if let Ok((value, None)) = parse_int(self.text(t)) {
+                if value.get() >= 0 {
+                    return Ok(ArrayLen::Lit(value.get() as u64));
+                }
+            }
+            return Ok(ArrayLen::Expr(Box::new(ExprTree {
+                span: self.tok_span(t),
+                kind: ExprKind::Unsupported(format!("the integer literal `{}`", self.text(t))),
+            })));
+        }
+        let start = self.pos;
+        // A bare name, or a two-segment associated-constant path, or a longer
+        // constant expression.
+        let save = self.pos;
+        let (segments, leading, _span) = self.pattern_path()?;
+        if segments.len() == 1 && !leading {
+            return Ok(ArrayLen::Param(segments[0].clone()));
+        }
+        if segments.len() == 2 && !leading {
+            let head = segments[0].clone();
+            let name = segments[1].clone();
+            if matches!(head.as_str(), "crate" | "self" | "super") {
+                let span = self.span_from(start);
+                return Ok(ArrayLen::Expr(Box::new(ExprTree {
+                    span,
+                    kind: ExprKind::Path(Box::new(PathExpr { segments, span })),
+                })));
+            }
+            let self_ty = if head == "Self" { TySrc::Named("Self".to_owned()) } else { named_ty(&head) };
+            return Ok(ArrayLen::Assoc { self_ty: Box::new(self_ty), trait_path: None, name });
+        }
+        // Rewind and parse a full constant expression.
+        self.pos = save;
+        let mut e = self.binary(1)?;
+        dummy_spans(&mut e);
+        Ok(ArrayLen::Expr(Box::new(e)))
+    }
+}
+
+// ---- small helpers ----------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum AssignOp {
+    Assign,
+    Compound(BinOp),
+}
+
+fn single_binding(pat: &PatTree) -> Option<(String, Span, bool)> {
+    match pat {
+        PatTree::Binding { name, mutable, span } => Some((name.clone(), *span, *mutable)),
+        _ => None,
+    }
+}
+
+/// A `PatTree::Binding` is the plain binding shape, so an annotated `let` on one is
+/// a [`LetStmt`]; every other pattern routes to [`LetPatStmt`].
+fn pat_is_pattern(pat: &PatTree) -> bool {
+    !matches!(pat, PatTree::Binding { .. })
+}
+
+fn field_name_text(field: &FieldName) -> String {
+    match field {
+        FieldName::Named(n) => n.clone(),
+        FieldName::Index(i) => i.to_string(),
+    }
+}
+
+fn named_ty(name: &str) -> TySrc {
+    if let Some(int) = IntTy::from_name(name) {
+        return TySrc::Int(int);
+    }
+    if let Some(float) = FloatTy::from_name(name) {
+        return TySrc::Float(float);
+    }
+    match name {
+        "bool" => TySrc::Bool,
+        "char" => TySrc::Char,
+        "str" => TySrc::Str,
+        _ => TySrc::Named(name.to_owned()),
+    }
+}
+
+/// The place a left-side expression denotes: a base name, leading `*` derefs, and a
+/// chain of field projections — the same shape the `syn` path's `place_tree` reads.
+fn place_of(e: &ExprTree) -> Option<PlaceTree> {
+    let mut derefs = 0u32;
+    let mut fields: Vec<FieldName> = Vec::new();
+    let mut cursor = e;
+    while let ExprKind::Unary(UnOp::Deref, inner) = &cursor.kind {
+        derefs += 1;
+        cursor = inner;
+    }
+    loop {
+        match &cursor.kind {
+            ExprKind::Path(p) if p.segments.len() == 1 => {
+                fields.reverse();
+                return Some(PlaceTree { base: p.segments[0].clone(), base_span: p.span, derefs, fields, span: e.span });
+            }
+            ExprKind::Unary(UnOp::Deref, inner) if fields.is_empty() => {
+                derefs += 1;
+                cursor = inner;
+            }
+            ExprKind::Field(f) => {
+                fields.push(f.field.clone());
+                cursor = &f.base;
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Whether reading this expression twice is the same as reading it once — mirrors
+/// the `syn` path's `side_effect_free`.
+fn expr_side_effect_free(e: &ExprTree) -> bool {
+    match &e.kind {
+        ExprKind::Int { .. } | ExprKind::Float { .. } | ExprKind::Bool(_) | ExprKind::Char(_) | ExprKind::Str(_) | ExprKind::ByteStr(_) => true,
+        ExprKind::Path(_) => true,
+        ExprKind::Field(f) => expr_side_effect_free(&f.base),
+        ExprKind::Index { base, index } => expr_side_effect_free(base) && expr_side_effect_free(index),
+        ExprKind::Cast(c) => expr_side_effect_free(&c.value),
+        ExprKind::Unary(UnOp::Deref, inner) => expr_side_effect_free(inner),
+        _ => false,
+    }
+}
+
+/// Reset every span in a constant expression to [`Span::DUMMY`] — how the `syn`
+/// path builds an array length's expression.
+fn dummy_spans(e: &mut ExprTree) {
+    e.span = Span::DUMMY;
+    match &mut e.kind {
+        ExprKind::Unary(_, a) | ExprKind::Try(a) | ExprKind::Return(Some(a)) => dummy_spans(a),
+        ExprKind::Binary(_, a, b) => {
+            dummy_spans(a);
+            dummy_spans(b);
+        }
+        ExprKind::Call(c) => {
+            c.callee_span = Span::DUMMY;
+            for a in &mut c.args {
+                dummy_spans(a);
+            }
+        }
+        ExprKind::Cast(c) => dummy_spans(&mut c.value),
+        ExprKind::Path(p) => p.span = Span::DUMMY,
+        _ => {}
+    }
+}
+
+// ---- literal parsing --------------------------------------------------------
+
+fn parse_int(text: &str) -> Result<(crate::IntValue, Option<IntTy>), String> {
+    let (digits, suffix) = split_suffix(text);
+    let suffix = if suffix.is_empty() {
+        None
+    } else {
+        match IntTy::from_name(suffix) {
+            Some(ty) => Some(ty),
+            None => return Err(format!("the integer literal `{text}`")),
+        }
+    };
+    let clean: String = digits.chars().filter(|c| *c != '_').collect();
+    let (radix, body) = if let Some(rest) = clean.strip_prefix("0x").or_else(|| clean.strip_prefix("0X")) {
+        (16, rest)
+    } else if let Some(rest) = clean.strip_prefix("0o").or_else(|| clean.strip_prefix("0O")) {
+        (8, rest)
+    } else if let Some(rest) = clean.strip_prefix("0b").or_else(|| clean.strip_prefix("0B")) {
+        (2, rest)
+    } else {
+        (10, clean.as_str())
+    };
+    let value = u128::from_str_radix(body, radix).map_err(|_| format!("the integer literal `{text}`"))?;
+    Ok((crate::IntValue::from_i128(value as i128), suffix))
+}
+
+fn parse_float(text: &str) -> Result<(f64, Option<FloatTy>), String> {
+    let (digits, suffix) = split_suffix(text);
+    let suffix = if suffix.is_empty() {
+        None
+    } else {
+        match FloatTy::from_name(suffix) {
+            Some(ty) => Some(ty),
+            None => return Err(format!("the float literal `{text}`")),
+        }
+    };
+    let clean: String = digits.chars().filter(|c| *c != '_').collect();
+    let value: f64 = clean.parse().map_err(|_| format!("the float literal `{text}`"))?;
+    Ok((value, suffix))
+}
+
+/// Split a numeric literal's digit part from its suffix (`1u64` → `1` / `u64`).
+fn split_suffix(text: &str) -> (&str, &str) {
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2 && bytes[0] == b'0' && matches!(bytes[1], b'x' | b'X' | b'o' | b'O' | b'b' | b'B') {
+        let mut i = 2;
+        while i < bytes.len() && (bytes[i].is_ascii_hexdigit() || bytes[i] == b'_') {
+            i += 1;
+        }
+        return (&text[..i], &text[i..]);
+    }
+    let mut i = 0;
+    let mut seen_dot = false;
+    let mut seen_exp = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_digit() || b == b'_' {
+            i += 1;
+        } else if b == b'.' && !seen_dot && !seen_exp {
+            seen_dot = true;
+            i += 1;
+        } else if (b == b'e' || b == b'E') && !seen_exp {
+            let next = bytes.get(i + 1).copied();
+            let signed = next == Some(b'+') || next == Some(b'-');
+            let digit_after = if signed { bytes.get(i + 2).copied() } else { next };
+            if digit_after.is_some_and(|c| c.is_ascii_digit()) {
+                seen_exp = true;
+                i += 1;
+                if signed {
+                    i += 1;
+                }
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    (&text[..i], &text[i..])
+}
+
+fn parse_char(text: &str) -> Result<u32, String> {
+    let inner = inner_of(text, 1);
+    let value = unescape_str(inner)?;
+    value.chars().next().map(|c| c as u32).ok_or_else(|| format!("the character literal `{text}`"))
+}
+
+fn parse_byte(text: &str) -> Result<u8, String> {
+    let inner = inner_of(text, 2);
+    let value = unescape_str(inner)?;
+    value.bytes().next().ok_or_else(|| format!("the byte literal `{text}`"))
+}
+
+fn parse_byte_str(text: &str) -> Result<Vec<u8>, String> {
+    let body = &text[1..]; // drop the `b`
+    if let Some(raw) = body.strip_prefix('r') {
+        return Ok(raw_string_inner(raw)?.into_bytes());
+    }
+    let inner = inner_of(body, 1);
+    Ok(unescape_str(inner)?.into_bytes())
+}
+
+fn raw_str_value(text: &str) -> Result<String, String> {
+    let body = &text[1..]; // drop the `r`
+    raw_string_inner(body)
+}
+
+fn raw_string_inner(body: &str) -> Result<String, String> {
+    let hashes = body.bytes().take_while(|b| *b == b'#').count();
+    let rest = &body[hashes..];
+    let rest = rest.strip_prefix('"').ok_or("a raw string literal")?;
+    let closing = format!("\"{}", "#".repeat(hashes));
+    let end = rest.rfind(&closing).ok_or("a raw string literal")?;
+    Ok(rest[..end].to_owned())
+}
+
+fn unescape_str(inner: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let Some(esc) = chars.next() else { return Err("a string escape".to_owned()) };
+        match esc {
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            '0' => out.push('\0'),
+            '\\' => out.push('\\'),
+            '\'' => out.push('\''),
+            '"' => out.push('"'),
+            '\n' => {
+                while chars.peek().is_some_and(|c| c.is_whitespace()) {
+                    chars.next();
+                }
+            }
+            'x' => {
+                let hi = chars.next().ok_or("a `\\x` escape")?;
+                let lo = chars.next().ok_or("a `\\x` escape")?;
+                let code = u8::from_str_radix(&format!("{hi}{lo}"), 16).map_err(|_| "a `\\x` escape".to_owned())?;
+                out.push(code as char);
+            }
+            'u' => {
+                if chars.next() != Some('{') {
+                    return Err("a `\\u` escape".to_owned());
+                }
+                let mut hex = String::new();
+                for c in chars.by_ref() {
+                    if c == '}' {
+                        break;
+                    }
+                    hex.push(c);
+                }
+                let code = u32::from_str_radix(&hex, 16).map_err(|_| "a `\\u` escape".to_owned())?;
+                if let Some(c) = char::from_u32(code) {
+                    out.push(c);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    Ok(out)
+}
+
+fn inner_of(text: &str, prefix: usize) -> &str {
+    if text.len() >= prefix + 1 {
+        &text[prefix..text.len() - 1]
+    } else {
+        ""
+    }
+}
+
+/// Re-parse macro argument tokens as a comma-separated expression list, standing
+/// in for `syn`'s `Punctuated::<Expr, Comma>` over `mac.tokens`.
+fn parse_expr_list(inner_src: &str, file: FileId, base: u32) -> Result<Vec<ExprTree>, String> {
+    let lexed = lex::lex(inner_src, file, base).map_err(|e| e.message)?;
+    let mut parser = Parser {
+        src: lexed.src,
+        tokens: lexed.tokens,
+        pos: 0,
+        file,
+        expr_depth: 0,
+        block_depth: 0,
+        no_struct: false,
+        base: lexed.base,
+    };
+    let mut exprs = Vec::new();
+    while !parser.at_eof() {
+        let e = parser.expr().map_err(|r| r.message)?;
+        exprs.push(e);
+        if !parser.eat_punct(",") {
+            break;
+        }
+    }
+    if !parser.at_eof() {
+        return Err(format!("expected the end of the macro arguments at `{}`", parser.cur_text()));
+    }
+    Ok(exprs)
+}
