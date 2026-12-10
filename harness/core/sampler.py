@@ -46,11 +46,24 @@ HWM_INTERVAL_S = 0.010
 
 
 def children(pid: int) -> list:
+    """Every child of `pid`, whichever thread forked it.
+
+    `task/<tid>/children` lists only the children that thread forked, so the main
+    thread's file misses a child spawned from a worker thread (bustc's `llc`, cargo's
+    rustc). Each thread's file is read and the union returned, with no repeats.
+    """
     try:
-        with open(f"/proc/{pid}/task/{pid}/children") as f:
-            return [int(word) for word in f.read().split()]
-    except (OSError, ValueError):
+        tids = os.listdir(f"/proc/{pid}/task")
+    except OSError:
         return []
+    found = set()
+    for tid in tids:
+        try:
+            with open(f"/proc/{pid}/task/{tid}/children") as f:
+                found.update(int(word) for word in f.read().split())
+        except (OSError, ValueError):
+            continue
+    return sorted(found)
 
 
 def _vm_kb(pid: int, pattern: re.Pattern, name: str) -> int:
