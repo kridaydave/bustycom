@@ -37,7 +37,9 @@ use busty_diag::{Code, Diags, ErrorFormat};
 use busty_mono::InstanceIndex;
 use busty_span::{FileId, Footprint, SourceMap, Span};
 use busty_store::{def_kind, def_sig, hir_kind, BodyData, Counts, DefId, DefRow, ElemTy, HirNode, Store, Ty};
-use busty_syntax::{BodyTree, Derive, Expand, ExprKind, Frontend, ItemData, ItemTree, StmtForm};
+use busty_syntax::{
+    BodyTree, Derive, Expand, ExprKind, FmtExpr, Frontend, ItemData, ItemTree, LetPatStmt, LetStmt, StmtForm,
+};
 use busty_typeck::{build_coherence, check_body, check_item_const, ParamName};
 
 use crate::cli::{CrateType, Invocation, Print};
@@ -4084,12 +4086,20 @@ fn lower_body(s: &mut Session, def: DefId, body: Option<BodyTree>, params: Vec<P
     let first_hir = s.store.hir.len() as u32;
     for statement in &body.stmts {
         let (kind, span, value) = match &statement.form {
-            StmtForm::Let { name, .. } => (hir_kind::LET_STMT, statement.span, name.clone()),
+            StmtForm::Let(payload) => {
+                let LetStmt { name, .. } = &**payload;
+(hir_kind::LET_STMT, statement.span, name.clone())
+            },
             // A pattern binding has no single name to record, so the row carries a
             // placeholder rather than a name it does not have.
-            StmtForm::LetPat { .. } => (hir_kind::LET_STMT, statement.span, String::from("<pattern>")),
+            StmtForm::LetPat(payload) => {
+                let LetPatStmt { .. } = &**payload;
+(hir_kind::LET_STMT, statement.span, String::from("<pattern>"))
+            },
             StmtForm::Expr(expr) => match &expr.kind {
-                ExprKind::Fmt { pieces, .. } => (
+                ExprKind::Fmt(payload) => {
+                    let FmtExpr { pieces, .. } = &**payload;
+(
                     hir_kind::PRINTLN_STMT,
                     statement.span,
                     pieces
@@ -4099,7 +4109,8 @@ fn lower_body(s: &mut Session, def: DefId, body: Option<BodyTree>, params: Vec<P
                             busty_syntax::FmtPiece::Arg { .. } => None,
                         })
                         .unwrap_or_default(),
-                ),
+                )
+                },
                 _ => (hir_kind::STMT, statement.span, String::new()),
             },
             // A block's `use` names nothing at run time: it is resolved where the
@@ -4314,7 +4325,11 @@ impl Session {
     /// crate with no bodies rather than a measurement that did not run.
     pub fn print_ast_census(&self) {
         let census = busty_syntax::census::snapshot();
-        let sizes = busty_syntax::census::sizes();
+        let mut sizes = busty_syntax::census::sizes();
+        // The checked tree is the second of the three a body is carried in, and
+        // the parse census cannot see it: its width is what decides whether the
+        // first one's matters.
+        sizes.extend(busty_typeck::sizes());
         let classes: Vec<String> = census
             .classes
             .iter()

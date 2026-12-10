@@ -6527,9 +6527,9 @@ fn len_value(
 ) -> Result<LenVal, LenMiss> {
     use busty_syntax::{BinOp, ExprKind as Ek, UnOp};
     match &expr.kind {
-        Ek::Int { value, .. } => Ok(LenVal::Int(*value)),
+        Ek::Int { value, .. } => Ok(LenVal::Int(value.get())),
         Ek::Bool(value) => Ok(LenVal::Bool(*value)),
-        Ek::Path { segments, .. } => len_path_value(store, res, module, segments, seen),
+        Ek::Path(path) => len_path_value(store, res, module, &path.segments, seen),
         Ek::Unary(UnOp::Neg, inner) => match len_value(store, res, module, inner, seen)? {
             LenVal::Int(value) => value.checked_neg().map(LenVal::Int).ok_or(LenMiss::Refused("its value overflows an `i128`".to_owned())),
             LenVal::Bool(_) => Err(LenMiss::Refused("this build does not negate a `bool` in a constant".to_owned())),
@@ -6544,25 +6544,25 @@ fn len_value(
             let right = len_value(store, res, module, right, seen)?;
             len_binary(*op, left, right)
         }
-        Ek::Cast { value, ty } => {
-            let value = len_value(store, res, module, value, seen)?;
-            len_cast(value, ty)
+        Ek::Cast(cast) => {
+            let value = len_value(store, res, module, &cast.value, seen)?;
+            len_cast(value, &cast.ty)
         }
-        Ek::Call { callee, type_args, args, .. } => {
+        Ek::Call(call) => {
             // A call to a `const fn` of this crate is evaluated from its body: that
             // is what `const` promises, and the arguments are folded first so a call
             // to a call is the same question one level down.
-            if args.is_empty() {
-                return len_intrinsic(store, res, module, callee, type_args, expr.span);
+            if call.args.is_empty() {
+                return len_intrinsic(store, res, module, &call.callee, &call.type_args, expr.span);
             }
-            if callee.len() == 1 {
-                let mut values = Vec::with_capacity(args.len());
-                for arg in args {
+            if call.callee.len() == 1 {
+                let mut values = Vec::with_capacity(call.args.len());
+                for arg in &call.args {
                     values.push(len_value(store, res, module, arg, seen)?);
                 }
-                return const_fn::call(res, &callee[0], values, 0);
+                return const_fn::call(res, &call.callee[0], values, 0);
             }
-            Err(LenMiss::Refused(format!("the call `{}` takes an argument", callee.join("::"))))
+            Err(LenMiss::Refused(format!("the call `{}` takes an argument", call.callee.join("::"))))
         }
         other => Err(LenMiss::Refused(format!("`{other:?}` is not a constant this build folds"))),
     }
@@ -9001,7 +9001,7 @@ fn const_expr(
 ) -> Option<ConstVal> {
     use busty_syntax::{BinOp, UnOp};
     match &expr.kind {
-        ExprKind::Int { value, .. } => Some(ConstVal::Int(*value)),
+        ExprKind::Int { value, .. } => Some(ConstVal::Int(value.get())),
         ExprKind::Bool(value) => Some(ConstVal::Bool(*value)),
         ExprKind::Float { value, .. } => Some(ConstVal::Float(*value)),
         ExprKind::Unary(UnOp::Neg, inner) => match const_expr(module, store, res, inner, self_ty, seen)? {
@@ -9033,8 +9033,8 @@ fn const_expr(
                 _ => None,
             }
         }
-        ExprKind::Path { segments, .. } if segments.len() == 2 => {
-            let (head, name) = (&segments[0], &segments[1]);
+        ExprKind::Path(path) if path.segments.len() == 2 => {
+            let (head, name) = (&path.segments[0], &path.segments[1]);
             let owner = const_owner(res, store, module, head, self_ty)?;
             let constant = res.const_by_name(owner, name)?;
             // A constant of the same type that is still being folded is a cycle:
@@ -9053,16 +9053,16 @@ fn const_expr(
         }
         // A call to a `const fn` of this crate: folded from the body it names, which
         // is what makes `const X: u32 = double(21);` a value rather than a refusal.
-        ExprKind::Call { callee, args, .. } if callee.len() == 1 => {
-            let mut values = Vec::with_capacity(args.len());
-            for arg in args {
+        ExprKind::Call(payload) if payload.callee.len() == 1 => {
+            let mut values = Vec::with_capacity(payload.args.len());
+            for arg in &payload.args {
                 values.push(match const_expr(module, store, res, arg, self_ty, seen)? {
                     ConstVal::Int(value) => LenVal::Int(value),
                     ConstVal::Bool(value) => LenVal::Bool(value),
                     ConstVal::Float(_) => return None,
                 });
             }
-            match const_fn::call(res, &callee[0], values, 0) {
+            match const_fn::call(res, &payload.callee[0], values, 0) {
                 Ok(LenVal::Int(value)) => Some(ConstVal::Int(value)),
                 Ok(LenVal::Bool(value)) => Some(ConstVal::Bool(value)),
                 Err(_) => None,
@@ -9070,10 +9070,10 @@ fn const_expr(
         }
         // `<u64 as Integer>::MAX_STR_LEN`: the trait names the constant, so the
         // path reads it even where two traits declare one of that name.
-        ExprKind::QualifiedPath { self_ty: inner, trait_path, name, .. } => {
-            let owner = const_owner_src(res, store, module, inner, self_ty)?;
-            let trait_def = res.trait_path(store, module, &trait_path.join("::"))?;
-            let constant = res.const_in_trait(owner, trait_def, name).first().copied()?.clone();
+        ExprKind::QualifiedPath(path) => {
+            let owner = const_owner_src(res, store, module, &path.self_ty, self_ty)?;
+            let trait_def = res.trait_path(store, module, &path.trait_path.join("::"))?;
+            let constant = res.const_in_trait(owner, trait_def, &path.name).first().copied()?.clone();
             if seen.iter().any(|(seen_ty, seen_name)| *seen_ty == constant.self_ty && seen_name == &constant.name) {
                 return None;
             }

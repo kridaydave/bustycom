@@ -16,7 +16,7 @@
 
 use std::collections::HashMap;
 
-use busty_syntax::{BodyTree, ExprKind, ExprTree, PatTree, StmtForm, UnOp};
+use busty_syntax::{BodyTree, ExprKind, ExprTree, LetStmt, PatTree, StmtForm, UnOp};
 
 use crate::{LenMiss, LenVal, Resolution};
 
@@ -92,7 +92,11 @@ fn body(res: &Resolution, body: &BodyTree, env: &Env, depth: usize) -> Result<Le
     let mut scope: Env = env.clone();
     for stmt in &body.stmts {
         match &stmt.form {
-            StmtForm::Let { name, init: Some(init), .. } => {
+            StmtForm::Let(payload) => {
+                let LetStmt { name, init, .. } = &**payload;
+                let Some(init) = init else {
+                    return Err(LenMiss::Refused("a `let` with no initializer in a `const fn`".to_owned()));
+                };
                 let value = expr(res, init, &mut scope, depth)?;
                 scope.push((name.clone(), value));
             }
@@ -116,15 +120,20 @@ fn body(res: &Resolution, body: &BodyTree, env: &Env, depth: usize) -> Result<Le
 
 fn expr(res: &Resolution, e: &ExprTree, env: &mut Env, depth: usize) -> Result<LenVal, LenMiss> {
     match &e.kind {
-        ExprKind::Int { value, .. } => Ok(LenVal::Int(*value)),
+        ExprKind::Int { value, .. } => Ok(LenVal::Int(value.get())),
         ExprKind::Bool(value) => Ok(LenVal::Bool(*value)),
         // A parameter or a `let` binding of this evaluation.
-        ExprKind::Path { segments, .. } if segments.len() == 1 => env
+        ExprKind::Path(payload) if payload.segments.len() == 1 => env
             .iter()
             .rev()
-            .find(|(name, _)| name == &segments[0])
+            .find(|(name, _)| name == &payload.segments[0])
             .map(|(_, value)| *value)
-            .ok_or_else(|| LenMiss::Refused(format!("the name `{}`, which this evaluation has no value for", segments[0]))),
+            .ok_or_else(|| {
+                LenMiss::Refused(format!(
+                    "the name `{}`, which this evaluation has no value for",
+                    payload.segments[0]
+                ))
+            }),
         ExprKind::Unary(op, inner) => {
             let value = expr(res, inner, env, depth)?;
             match (op, value) {
@@ -142,22 +151,22 @@ fn expr(res: &Resolution, e: &ExprTree, env: &mut Env, depth: usize) -> Result<L
             let right = expr(res, right, env, depth)?;
             crate::len_binary(*op, left, right)
         }
-        ExprKind::Cast { value, ty } => {
-            let value = expr(res, value, env, depth)?;
-            crate::len_cast(value, ty)
+        ExprKind::Cast(payload) => {
+            let value = expr(res, &payload.value, env, depth)?;
+            crate::len_cast(value, &payload.ty)
         }
-        ExprKind::If { cond, then, otherwise } => match expr(res, cond, env, depth)? {
-            LenVal::Bool(true) => body(res, then, env, depth),
-            LenVal::Bool(false) => match otherwise {
+        ExprKind::If(payload) => match expr(res, &payload.cond, env, depth)? {
+            LenVal::Bool(true) => body(res, &payload.then, env, depth),
+            LenVal::Bool(false) => match &payload.otherwise {
                 Some(other) => expr(res, other, env, depth),
                 None => Err(LenMiss::Refused("an `if` with no `else` in a constant".to_owned())),
             },
             LenVal::Int(_) => Err(LenMiss::Refused("an `if` whose condition is not a `bool`".to_owned())),
         },
         ExprKind::Block(block) => body(res, block, env, depth),
-        ExprKind::Match { scrutinee, arms } => {
-            let value = expr(res, scrutinee, env, depth)?;
-            for arm in arms {
+        ExprKind::Match(payload) => {
+            let value = expr(res, &payload.scrutinee, env, depth)?;
+            for arm in &payload.arms {
                 if arm.guard.is_some() {
                     return Err(LenMiss::Refused("a `match` arm with a guard in a constant".to_owned()));
                 }
@@ -170,12 +179,12 @@ fn expr(res: &Resolution, e: &ExprTree, env: &mut Env, depth: usize) -> Result<L
             Err(LenMiss::Refused("a `match` no arm of which this evaluation selects".to_owned()))
         }
         // A call to another `const fn` of this crate: evaluate it, the arguments first.
-        ExprKind::Call { callee, args, .. } if callee.len() == 1 => {
-            let mut values = Vec::with_capacity(args.len());
-            for arg in args {
+        ExprKind::Call(payload) if payload.callee.len() == 1 => {
+            let mut values = Vec::with_capacity(payload.args.len());
+            for arg in &payload.args {
                 values.push(expr(res, arg, env, depth)?);
             }
-            call(res, &callee[0], values, depth)
+            call(res, &payload.callee[0], values, depth)
         }
         other => Err(LenMiss::Refused(format!(
             "`{other:?}` in a `const fn` this build evaluates"
@@ -192,7 +201,7 @@ fn pat_matches(pattern: &PatTree, value: LenVal, env: &mut Env) -> Result<bool, 
             Ok(true)
         }
         PatTree::Literal(e) => match (&e.kind, value) {
-            (ExprKind::Int { value: want, .. }, LenVal::Int(have)) => Ok(*want == have),
+            (ExprKind::Int { value: want, .. }, LenVal::Int(have)) => Ok(want.get() == have),
             (ExprKind::Bool(want), LenVal::Bool(have)) => Ok(*want == have),
             _ => Err(LenMiss::Refused("a pattern this evaluation cannot compare".to_owned())),
         },

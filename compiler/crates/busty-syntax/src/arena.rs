@@ -35,7 +35,10 @@
 use busty_span::{FileId, Span};
 use busty_store::{FieldName, IntTy};
 
-use crate::{BinOp, BodyTree, ExprKind, ExprTree, PlaceTree, StmtForm, StmtTree, UnOp};
+use crate::{
+    AssignExpr, BinOp, BodyTree, CallExpr, ExprKind, ExprTree, FieldExpr, LetStmt, MethodCallExpr, PathExpr,
+    PlaceTree, StmtForm, StmtTree, UnOp,
+};
 
 /// One node's index in a [`Tree`]. `u32`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -504,13 +507,13 @@ impl Tree {
             .map(|node| {
                 let span = self.span(*node);
                 let form = match self.node(*node) {
-                    Node::Let { name, mutable, name_span, init } => StmtForm::Let {
+                    Node::Let { name, mutable, name_span, init } => StmtForm::Let(Box::new(LetStmt {
                         name: name.to_owned(),
                         name_span,
                         mutable,
                         ty: None,
                         init: init.map(|init| self.to_expr(init)),
-                    },
+                    })),
                     _ => StmtForm::Expr(self.to_expr(*node)),
                 };
                 StmtTree { span, form }
@@ -522,16 +525,16 @@ impl Tree {
     pub fn to_expr(&self, node: NodeId) -> ExprTree {
         let span = self.span(node);
         let kind = match self.node(node) {
-            Node::Int { value, suffix } => ExprKind::Int { value, suffix },
-            Node::Path { segments } => ExprKind::Path {
+            Node::Int { value, suffix } => ExprKind::Int { value: value.into(), suffix },
+            Node::Path { segments } => ExprKind::Path(Box::new(PathExpr {
                 segments: segments.into_iter().map(|segment| segment.to_owned()).collect(),
                 span,
-            },
+            })),
             Node::Binary { op, lhs, rhs } => {
                 ExprKind::Binary(op, Box::new(self.to_expr(lhs)), Box::new(self.to_expr(rhs)))
             }
             Node::Unary { op, operand } => ExprKind::Unary(op, Box::new(self.to_expr(operand))),
-            Node::Call { callee, callee_span, args } => ExprKind::Call {
+            Node::Call { callee, callee_span, args } => ExprKind::Call(Box::new(CallExpr {
                 callee: match self.node(callee) {
                     Node::Path { segments } => segments.into_iter().map(|s| s.to_owned()).collect(),
                     _ => Vec::new(),
@@ -539,32 +542,36 @@ impl Tree {
                 callee_span,
                 type_args: Vec::new(),
                 args: args.into_iter().map(|arg| self.to_expr(arg)).collect(),
-            },
-            Node::MethodCall { receiver, name, name_span, args } => ExprKind::MethodCall {
-                receiver: Box::new(self.to_expr(receiver)),
-                name: name.to_owned(),
-                name_span,
-                type_args: Vec::new(),
-                args: args.into_iter().map(|arg| self.to_expr(arg)).collect(),
-            },
-            Node::Field { base, field, field_span } => ExprKind::Field {
+            })),
+            Node::MethodCall { receiver, name, name_span, args } => {
+                ExprKind::MethodCall(Box::new(MethodCallExpr {
+                    receiver: Box::new(self.to_expr(receiver)),
+                    name: name.to_owned(),
+                    name_span,
+                    type_args: Vec::new(),
+                    args: args.into_iter().map(|arg| self.to_expr(arg)).collect(),
+                }))
+            }
+            Node::Field { base, field, field_span } => ExprKind::Field(Box::new(FieldExpr {
                 base: Box::new(self.to_expr(base)),
                 field,
                 field_span,
-            },
+            })),
             Node::Index { base, index } => {
                 ExprKind::Index { base: Box::new(self.to_expr(base)), index: Box::new(self.to_expr(index)) }
             }
-            Node::Assign { base, base_span, place_span, derefs, fields, value } => ExprKind::Assign {
-                place: PlaceTree {
-                    base: base.to_owned(),
-                    base_span,
-                    derefs,
-                    fields,
-                    span: place_span,
-                },
-                value: Box::new(self.to_expr(value)),
-            },
+            Node::Assign { base, base_span, place_span, derefs, fields, value } => {
+                ExprKind::Assign(Box::new(AssignExpr {
+                    place: PlaceTree {
+                        base: base.to_owned(),
+                        base_span,
+                        derefs,
+                        fields,
+                        span: place_span,
+                    },
+                    value: Box::new(self.to_expr(value)),
+                }))
+            }
             Node::Expr { value } => return self.to_expr(value),
             Node::Return(value) => ExprKind::Return(value.map(|value| Box::new(self.to_expr(value)))),
             Node::Unit => ExprKind::Unit,

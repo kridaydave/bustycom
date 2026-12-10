@@ -311,17 +311,17 @@ fn payload_of(kind: &ExprKind) -> u64 {
     match kind {
         ExprKind::Str(s) => s.capacity() as u64,
         ExprKind::ByteStr(bytes) => bytes.capacity() as u64,
-        ExprKind::Path { segments, .. } => segments.iter().map(|s| s.capacity() as u64).sum(),
-        ExprKind::QualifiedPath { name, trait_path, .. } => {
-            name.capacity() as u64 + trait_path.iter().map(|s| s.capacity() as u64).sum::<u64>()
+        ExprKind::Path(path) => path.segments.iter().map(|s| s.capacity() as u64).sum(),
+        ExprKind::QualifiedPath(path) => {
+            path.name.capacity() as u64 + path.trait_path.iter().map(|s| s.capacity() as u64).sum::<u64>()
         }
-        ExprKind::Call { callee, .. } => callee.iter().map(|s| s.capacity() as u64).sum(),
+        ExprKind::Call(call) => call.callee.iter().map(|s| s.capacity() as u64).sum(),
         ExprKind::Unsupported(what) => what.capacity() as u64,
         ExprKind::Panic { message } => message.capacity() as u64,
-        ExprKind::MethodCall { name, .. } => name.capacity() as u64,
-        ExprKind::Macro { path, format, .. } => {
-            path.iter().map(|s| s.capacity() as u64).sum::<u64>()
-                + format.as_ref().map(|s| s.capacity() as u64).unwrap_or(0)
+        ExprKind::MethodCall(call) => call.name.capacity() as u64,
+        ExprKind::Macro(mac) => {
+            mac.path.iter().map(|s| s.capacity() as u64).sum::<u64>()
+                + mac.format.as_ref().map(|s| s.capacity() as u64).unwrap_or(0)
         }
         _ => 0,
     }
@@ -329,7 +329,7 @@ fn payload_of(kind: &ExprKind) -> u64 {
 
 fn stmt_payload(form: &StmtForm) -> u64 {
     match form {
-        StmtForm::Let { name, .. } => name.capacity() as u64,
+        StmtForm::Let(payload) => payload.name.capacity() as u64,
         _ => 0,
     }
 }
@@ -350,21 +350,23 @@ mod tests {
     fn a_node_is_what_the_sizes_say_it_is() {
         let sizes: BTreeMap<&str, usize> = sizes().into_iter().collect();
         assert_eq!(sizes["span"], 8, "a u16 file id, a u32 start and a u16 width");
-        assert!(
-            sizes["expr_tree"] <= 176,
+        assert_eq!(
+            sizes["expr_tree"], 40,
             "an expression node is a span and a kind, and it is now {} B",
             sizes["expr_tree"]
         );
-        assert!(
-            sizes["expr_kind"] <= 168,
+        assert_eq!(
+            sizes["expr_kind"], 32,
             "the kind is one variant wide and it is now {} B",
             sizes["expr_kind"]
         );
-        // A statement is the widest node in this tree: `StmtForm::Let` holds an
-        // `Option<ExprTree>` and an `Option<TySrc>` inline, so one statement costs
-        // three expression nodes' worth of bytes before its own payload.
-        assert!(
-            sizes["stmt_tree"] <= 512,
+        // A statement node was 496 B while `StmtForm::Let` held an
+        // `Option<ExprTree>` and an `Option<TySrc>` inline and `LetPat` held two
+        // whole trees: a statement cost three expression nodes before its own
+        // payload. Both bindings are boxed now, so a statement is its span, its
+        // tag, and the one expression shape it may be.
+        assert_eq!(
+            sizes["stmt_tree"], 48,
             "a statement carries the widest form and is now {} B",
             sizes["stmt_tree"]
         );
