@@ -3064,8 +3064,9 @@ impl<'a> Checker<'a> {
     }
 
     fn instantiate_checked(&mut self, template: DefId, args: &[Ty], span: Span) -> Option<DefId> {
-        for (arg, bound) in self.res.broken_bounds(template, args) {
-            let trait_name = self.res.trait_name(self.store, bound);
+        let params = self.res.params(template).to_vec();
+        for (arg, bound, bound_args) in self.res.broken_bounds(template, args) {
+            let trait_name = self.res.bound_name(bound, &bound_args, &params);
             let arg_name = self.res.ty_name(arg);
             self.diags.error(
                 Code::TRAIT_NOT_IMPLEMENTED,
@@ -6588,6 +6589,25 @@ self.is_place(base)
         Lookup::Found(chosen, inst)
     }
 
+    /// The one generic trait that provides every candidate `name` on `ty`, when
+    /// those candidates differ only in the type arguments they were implemented at.
+    fn one_generic_trait_at_args(&self, ty: Ty, name: &str) -> Option<DefId> {
+        let candidates: Vec<busty_resolve::Method> = self
+            .res
+            .candidates(ty, name)
+            .into_iter()
+            .filter(|method| method.receiver.is_some())
+            .collect();
+        let trait_def = candidates.first()?.trait_def?;
+        if candidates.len() > 1
+            && candidates.iter().all(|method| method.trait_def == Some(trait_def))
+            && self.res.trait_takes_args(trait_def)
+        {
+            return Some(trait_def);
+        }
+        None
+    }
+
     /// The candidates whose parameters the written arguments fit, checked
     /// speculatively: rustc resolves `S::join(S { v: 1i64 }, …)` to the impl whose
     /// signature those arguments satisfy, so a bare type name with two impls is not
@@ -7841,6 +7861,33 @@ self.is_place(base)
             match self.applicable_method(base_ty, name, span, true) {
                 Lookup::Found(method, inst) => break (method, inst, base_ty),
                 Lookup::Ambiguous(undetermined) => {
+                    // Two impls of *one generic trait* at two argument lists on one
+                    // type — `impl Extend<u8> for S` beside `impl Extend<i64> for S`
+                    // — are picked by the written arguments, which is rustc's rule
+                    // and the one the associated-function path already applies. The
+                    // receiver alone cannot tell them apart, so the arguments are
+                    // tried before this lookup is called ambiguous.
+                    let fitting = self.candidates_by_args(base_ty, name, args, span, true);
+                    if fitting.len() == 1 {
+                        let method = fitting.into_iter().next().expect("one fitting candidate");
+                        let inst = self.instance_of(&method, base_ty, span);
+                        break (method, inst, base_ty);
+                    }
+                    // When the arguments fit none or several, two impls of one
+                    // trait at two argument lists is a wall this build names
+                    // rather than an E0034 "more than one impl of S" about a crate
+                    // rustc accepts.
+                    if let Some(trait_def) = self.one_generic_trait_at_args(base_ty, name) {
+                        let trait_name = self.res.trait_name(self.store, trait_def);
+                        refusal(
+                            self.diags,
+                            name_span,
+                            &format!(
+                                "a call to `{name}` of `{trait_name}` on a type the crate implements at more than one type argument, where the arguments do not pick one"
+                            ),
+                        );
+                        return Err(());
+                    }
                     let (code, message) = if undetermined {
                         (
                             Code::AMBIGUOUS_SELF_TYPE,
@@ -14238,8 +14285,9 @@ impl Finalize<'_> {
             Ty::App(id) => {
                 let Some((def, args)) = self.res.apps.get(id as usize).cloned() else { return ty };
                 let args: Vec<Ty> = args.into_iter().map(|arg| self.resolve(arg)).collect();
-                for (arg, bound) in self.res.broken_bounds(def, &args) {
-                    let trait_name = self.res.trait_name(self.store, bound);
+                let params = self.res.params(def).to_vec();
+                for (arg, bound, bound_args) in self.res.broken_bounds(def, &args) {
+                    let trait_name = self.res.bound_name(bound, &bound_args, &params);
                     let arg_name = self.res.ty_name(arg);
                     self.diags.error(
                         Code::TRAIT_NOT_IMPLEMENTED,
@@ -14252,7 +14300,6 @@ impl Finalize<'_> {
                 // The associated-type bindings the instantiation breaks, answered
                 // the same way the trait bounds above are: nothing here binds the
                 // name, or it binds a different type than the bound asks for.
-                let params = self.res.params(def).to_vec();
                 if let Some((arg, trait_def, name, want, found)) =
                     self.res.broken_assoc_bounds(self.store, &params, &args).into_iter().next()
                 {
@@ -14415,9 +14462,9 @@ impl Finalize<'_> {
             self.ok = false;
         }
         for (param, arg) in params.iter().zip(args.iter()) {
-            for bound in &param.bounds {
-                if !self.res.implements(*arg, *bound) {
-                    let trait_name = self.res.trait_name(self.store, *bound);
+            for (bound, bound_args) in self.res.param_bounds(param) {
+                if !self.res.bound_holds_in(*arg, bound, bound_args, &args) {
+                    let trait_name = self.res.bound_name(bound, bound_args, &params);
                     let arg_name = self.res.ty_name(*arg);
                     self.diags.error(
                         Code::TRAIT_NOT_IMPLEMENTED,

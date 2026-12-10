@@ -542,6 +542,11 @@ pub enum BoundTree {
     /// dropped: they are what the bound asks of a type, and a bound read without
     /// them accepts more than the source wrote.
     Assoc { name: String, bindings: Vec<(String, TySrc)> },
+    /// `C: Carrier<K>`: a bound on a trait that takes type arguments, written
+    /// positionally. The arguments are carried, because `Carrier<u8>` and
+    /// `Carrier<i64>` are different promises and a bound read as the bare name
+    /// accepts a type that implements only the other one.
+    Applied { name: String, args: Vec<TySrc> },
     /// `T: 'a`: a bound on how long a borrow lives. This build erases lifetimes, so
     /// the bound constrains nothing here and is accepted without a diagnosis.
     Lifetime(String),
@@ -743,6 +748,14 @@ pub struct ImplTree {
     /// The trait an `impl Trait for T` names. A trait this build does not
     /// declare is refused by name before any body runs.
     pub trait_path: Option<String>,
+    /// The type arguments the header writes after the trait's name:
+    /// `impl<K> Carrier<K> for u64` is one argument, the block's own `K`. They are
+    /// carried so the impl registers as `Carrier<K>` and not as "some `Carrier`".
+    pub trait_args: Vec<TySrc>,
+    /// An argument this build does not read — an associated-type binding
+    /// (`impl Iterator<Item = u8> for X`) — carried so registration refuses the
+    /// impl by name instead of reading it as the bare trait.
+    pub trait_args_unsupported: Option<String>,
     /// Whether the block was written `unsafe impl`. Only an auto trait (`Send`,
     /// `Sync`) is implemented this way, and rustc refuses the safe spelling of it.
     pub unsafety: bool,
@@ -2676,26 +2689,32 @@ fn bound_tree(bound: &syn::TypeParamBound) -> BoundTree {
                         _ => BoundTree::Unsupported(format!("the bound `{}`", quote::quote!(#trait_bound))),
                     }
                 }
-                // `I: IntoIterator<Item = Comparator>`: every argument binding an
-                // associated type is carried, because those arguments are what the
-                // bound asks of the instantiation. An argument that is not such a
-                // binding (`Foo<i64>` positionally, a lifetime argument) is a shape
-                // this build does not read, and is named rather than truncated.
+                // Two shapes of argument are read here, and they are told apart
+                // rather than mixed: `I: IntoIterator<Item = Comparator>` binds an
+                // associated type, and `C: Carrier<K>` passes a type positionally.
+                // A list that mixes them, or names a lifetime, is a shape this
+                // build does not read, and is named rather than truncated.
                 Some(syn::PathArguments::AngleBracketed(arguments)) if !arguments.args.is_empty() => {
-                    let bindings: Option<Vec<(String, TySrc)>> = arguments
+                    let mut types: Vec<TySrc> = Vec::new();
+                    let mut bindings: Vec<(String, TySrc)> = Vec::new();
+                    let mut read = true;
+                    for argument in arguments
                         .args
                         .iter()
                         .filter(|argument| !matches!(argument, syn::GenericArgument::Lifetime(_)))
-                        .map(|argument| match argument {
+                    {
+                        match argument {
+                            syn::GenericArgument::Type(ty) => types.push(ty_src(ty)),
                             syn::GenericArgument::AssocType(binding) => {
-                                Some((binding.ident.to_string(), ty_src(&binding.ty)))
+                                bindings.push((binding.ident.to_string(), ty_src(&binding.ty)))
                             }
-                            _ => None,
-                        })
-                        .collect();
-                    match bindings {
-                        Some(bindings) => BoundTree::Assoc { name, bindings },
-                        None => BoundTree::Unsupported(format!("the bound `{}`", quote::quote!(#trait_bound))),
+                            _ => read = false,
+                        }
+                    }
+                    match (read, types.is_empty(), bindings.is_empty()) {
+                        (true, false, true) => BoundTree::Applied { name, args: types },
+                        (true, true, false) => BoundTree::Assoc { name, bindings },
+                        _ => BoundTree::Unsupported(format!("the bound `{}`", quote::quote!(#trait_bound))),
                     }
                 }
                 _ => BoundTree::Trait(name),
@@ -3046,12 +3065,41 @@ fn impl_tree<S: SpanSource>(
             _ => other_items += 1,
         }
     }
+    let (trait_args, trait_args_unsupported) = match block.trait_.as_ref().and_then(|(_, path, _)| path.segments.last()) {
+        Some(segment) => match &segment.arguments {
+            syn::PathArguments::None => (Vec::new(), None),
+            syn::PathArguments::AngleBracketed(arguments) => {
+                let mut args = Vec::new();
+                let mut read = true;
+                for argument in arguments
+                    .args
+                    .iter()
+                    .filter(|argument| !matches!(argument, syn::GenericArgument::Lifetime(_)))
+                {
+                    match argument {
+                        syn::GenericArgument::Type(ty) => args.push(ty_src(ty)),
+                        _ => read = false,
+                    }
+                }
+                match read {
+                    true => (args, None),
+                    false => (Vec::new(), Some(segment.ident.to_string())),
+                }
+            }
+            syn::PathArguments::Parenthesized(_) => (Vec::new(), Some(segment.ident.to_string())),
+        },
+        None => (Vec::new(), None),
+    };
     ImplTree {
         self_ty: ty_src(&block.self_ty),
         self_ty_span: lines.span_of(block.self_ty.span(), file),
         other_items,
         trait_path: block.trait_.as_ref().map(|(_, path, _)| {
             path.segments.iter().map(|seg| seg.ident.to_string()).collect::<Vec<_>>().join("::")
+        }),
+        trait_args,
+        trait_args_unsupported: trait_args_unsupported.map(|text| {
+            format!("an `impl` whose trait names an argument this build does not read (`{text}`)")
         }),
         unsafety: block.unsafety.is_some(),
         methods,
@@ -3093,6 +3141,12 @@ fn array_len_path(path: &syn::ExprPath) -> Option<ArrayLen> {
         let items: Vec<String> = segments.iter().skip(position).map(|segment| segment.ident.to_string()).collect();
         let [name] = items.as_slice() else { return None };
         if position == 0 {
+            return None;
+        }
+        // `<T as Carrier<K>>::N` names the instantiation the binding belongs to.
+        // A projection row is keyed on the trait, not on one of its instantiations,
+        // so an argument list here is a shape this build does not read.
+        if segments.iter().take(position).any(|segment| !matches!(segment.arguments, syn::PathArguments::None)) {
             return None;
         }
         let trait_path = segments.iter().take(position).map(|segment| segment.ident.to_string()).collect();
@@ -3240,6 +3294,13 @@ fn ty_src(ty: &syn::Type) -> TySrc {
             // everything after it is the item — one segment, or a shape this build
             // does not have (`<T as A>::B::C`).
             let position = qself.position;
+            // `<T as Carrier<K>>::Item` names a trait the projection has to match
+            // against *that* instantiation: an argument list here is carried by no
+            // row this build keys a projection on, so it is refused by name rather
+            // than dropped and resolved against the bare trait.
+            if segments.iter().take(position).any(|segment| !matches!(segment.arguments, syn::PathArguments::None)) {
+                return TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty)));
+            }
             let items: Vec<String> = segments.iter().skip(position).map(|seg| seg.ident.to_string()).collect();
             match items.as_slice() {
                 [name] if position > 0 => TySrc::Qualified {
