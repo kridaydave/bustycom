@@ -44,12 +44,17 @@ master within the hour.
 
 `scripts/check_derived.py --check` enforces it, from the files themselves: a
 rendered region's marker names its renderer (`<!-- name:key (rendered from A by B)
--->`), and a whole-file artifact is listed with its producer. There is no exemption
-list — one rule over every marked block in the repository, plus the artifacts a
-writer on master owns. The one caller that is not a branch is the writer itself, and
-it says so with `--writer` rather than by titling its commit `chore(derived):`: a
-branch writes its own commit titles, so a title-matching exemption would be a branch
-exempting itself.
+-->`), and a whole-file artifact is listed with its producer. One rule over every
+marked block in the repository, with one exemption: the publisher. There is no
+exemption *list* in the rule — the only paths it will let through are the five
+`scripts/derive_publish.py` commits, named once in `PUBLISHED`, and a change set
+holding one path outside them is refused however its caller was named. The publisher
+says so with `--writer` rather than by titling its commit `chore(derived):`, and the
+workflow names it two ways — the push job's actor, and the `capy/derive` branch of
+the pull request it opens when master refuses that push — because a branch writes its
+own commit titles, so a title-matching exemption would be a branch exempting itself.
+The branch name is safe only because the path set is checked: naming `capy/derive`
+buys the five files and nothing else.
 
 So a branch that adds a corpus case now writes: the case file, and nothing else.
 
@@ -70,7 +75,11 @@ The `derive` job of `.github/workflows/busty.yml` runs only on a push to master,
 after `selftest` is green: it builds `bustc` (the build `selftest` just used), runs the
 corpus, raises both floors, writes `conformance/scoreboard.json`, re-renders the
 README block, renders the corpus page's table, and commits those five paths as
-`chore(derived):` — or does nothing when master is already what it measured. `--write`
+`chore(derived):` — or does nothing when master is already what it measured. That
+commit's first door is `git push origin HEAD:master`, which a `GITHUB_TOKEN` cannot
+get through (`GH006`: the required checks are expected), so the ordinary door is the
+`capy/derive` pull request `scripts/derive_publish.py` opens or updates with the same
+five files, merged by hand after each landing. `--write`
 refuses to run without `--as-writer`, so the habitual `./scripts/conformance.py
 --write` an agent reaches for is a message naming the writer rather than a fifth copy
 of the numbers. The hourly `derived-write.yml` this replaces is gone: a master nobody

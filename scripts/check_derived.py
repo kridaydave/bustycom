@@ -10,10 +10,17 @@ the refusal table's last line and the test's number — so any two branches land
 the same hour wrote the same lines of the same files and had to be resolved by hand.
 
 This script is the rule that makes that shape impossible rather than discouraged.
-One rule, over everything generated, with no exemption list:
+One rule, over everything generated, with one exemption — the publisher, which writes
+those files from a measurement of its own and so cannot have generated them by hand:
 
   a generated file may change in a branch only when the thing that generates it
   changes in the same branch.
+
+The exemption is not a skip. `--writer` names the publisher (`scripts/derive_publish.py`
+on master, and the `capy/derive` pull request it falls back to when master refuses the
+push), and it buys exactly the five files that script owns — `PUBLISHED` below. A
+change set holding anything else is refused, because a publisher that can carry code
+is a branch exempting itself by name; every other rule, markers included, still runs.
 
 So a branch that adds a case changes no generated file at all — the floor is a
 minimum, the scoreboard and its block are written by one writer on master, and the
@@ -80,6 +87,19 @@ MASTER_ONLY = {
 
 CORPUS_FLOOR = "compiler/corpus/floor.tsv"
 CORPUS = "compiler/corpus"
+
+# What `--writer` may publish: exactly what `scripts/derive_publish.py` commits, named
+# the same way and for the same reason. The exemption is the publisher's output and
+# nothing else — a change set that holds one line of code beside these five is a
+# branch wearing the publisher's name, which is the shape this gate exists to refuse.
+# `harness/tests/test_derived.py` holds this set equal to that script's `FILES`.
+PUBLISHED = {
+    "conformance/scoreboard.json",
+    "conformance/floor.json",
+    "README.md",
+    "compiler/corpus/floor.tsv",
+    "compiler/corpus/README.md",
+}
 
 # The regions that have a writer on master: one job re-renders them, so a branch
 # never carries one and the gate allows them to move only with their renderer. Every
@@ -195,15 +215,27 @@ def produced_here(changes, allowed):
     return False
 
 
-def judged(changes):
+def judged(changes, publisher=False):
     """The violations in one change set. Pure, so `--mutate` can feed it fictions.
 
     `changes` maps a path to `{"base_text": str|None, "head_text": str|None}`. A
     path is a violation when it is generated and the thing that generates it is not
     in the same change set, or when it raises a ratchet.
+
+    `publisher` relaxes the rule for `PUBLISHED` alone: those five files are the
+    publisher's own output, so nothing generated them by hand. Every other path in
+    the set is a violation, generated or not — the writer publishes its five files
+    and may not touch anything else.
     """
     problems = []
     for path in sorted(changes):
+        if publisher:
+            if path in PUBLISHED:
+                continue
+            problems.append("%s: the writer may publish only its own five files (%s), and this one is not among "
+                            "them. `--writer` is the publisher's exemption, not a branch's licence to skip the "
+                            "gate" % (path, ", ".join(sorted(PUBLISHED))))
+            continue
         if path in MASTER_ONLY:
             problems.append("%s is written on master, by %s from its own run's artifact: a branch that changes it "
                             "is a branch every other open branch conflicts with, and its numbers are a measurement "
@@ -293,21 +325,21 @@ def change_set(base, cwd=None):
 def check(base=None, cwd=None, writer=False):
     """The gate: what this branch changed that it may not.
 
-    `writer` is the writer itself, which is the only caller allowed to say so — the
-    workflow that owns these files, on master. It is not inferred from a commit
-    title: a branch writes its own titles, so a title is a branch exempting itself,
-    which is the shape this gate exists to refuse.
+    `writer` is the publisher itself — the `derive` job of `.github/workflows/busty.yml`
+    on master, and the `capy/derive` pull request it opens when master refuses that
+    push. It may move the five files `scripts/derive_publish.py` owns and nothing else;
+    the markers and the stale-list check below still run. It is not inferred from a
+    commit title: a branch writes its own titles, so a title is a branch exempting
+    itself, which is the shape this gate exists to refuse.
     """
     root = cwd or ROOT
-    if writer:
-        return []
     resolved = base_of(base, cwd=root)
     # Judged from where this branch diverged, not from where the base has got to: a
     # branch that is behind master holds none of master's newer lines, and a plain
     # two-dot diff from master's tip would read every one of them as this branch
     # deleting them — including the ones a generated file gained.
     resolved = git("merge-base", resolved, "HEAD", cwd=root, check=False).stdout.strip() or resolved
-    problems = judged(change_set(resolved, cwd=root))
+    problems = judged(change_set(resolved, cwd=root), publisher=writer)
     # A marker a merge left behind is the same class arriving by hand: it is not
     # code, it is a resolution nobody finished, and it reads as prose in a table.
     problems.extend("%s:%d carries a merge marker: %s" % (row["path"], row["line"], row["text"])
@@ -662,7 +694,20 @@ def mutate():
                      "-->\nx\n<!-- /compat:tree -->\n")
     compat_other = compat_region.replace("\nx\n", "\ny\n")
     other = "<!-- sim:block (rendered from sim.json by scripts/sim_render.py) -->\ny\n<!-- /sim:block -->\n"
+    corpus_region = ("<!-- corpus:programs (rendered from compiler/corpus/programs.tsv by scripts/compiler_corpus.py) "
+                     "-->\nx\n<!-- /corpus:programs -->\n")
     floor = json.dumps({"min_cases": 10, "min_passed": 9})
+    # A landing: every one of the publisher's five files moves, each the way its own
+    # writer moves it — the artifact re-measured, the block it renders re-rendered,
+    # the floor raised and the corpus page rewritten.
+    published = {
+        "conformance/scoreboard.json": {"base_text": '{"min_cases": 10}\n', "head_text": '{"min_cases": 11}\n'},
+        "conformance/floor.json": {"base_text": floor, "head_text": json.dumps({"min_cases": 11, "min_passed": 9})},
+        "README.md": {"base_text": "page\n" + scoreboard_region,
+                      "head_text": "page\n" + scoreboard_region.replace("\nx\n", "\ny\n")},
+        "compiler/corpus/floor.tsv": {"base_text": "min_programs\t51\n", "head_text": "min_programs\t52\n"},
+        "compiler/corpus/README.md": {"base_text": corpus_region, "head_text": corpus_region.replace("\nx\n", "\ny\n")},
+    }
     cases = [
         ("a rendered region edited by hand", True,
          {"README.md": {"base_text": region, "head_text": other}}),
@@ -702,10 +747,19 @@ def mutate():
         ("a refusal row appended", False,
          {"compiler/corpus/refusals.tsv": {"base_text": "a.rs\tBUSTY002\t`a`\n",
                                            "head_text": "a.rs\tBUSTY002\t`a`\nb.rs\tBUSTY002\t`b`\n"}}),
+        # The publisher's exemption, both halves: the writer's own five files move as
+        # a landing, and the same change set carrying one code file is refused. Both
+        # are needed — a rule that allowed everything would pass the first, and a rule
+        # that allowed nothing would pass the second, so together they say the rule
+        # names a set rather than a caller.
+        ("a publisher's own five files", False, published, True),
+        ("a publisher's five files plus one code file", True,
+         dict(published, **{"compiler/driver/src/main.rs": {"base_text": "fn old() {}\n",
+                                                            "head_text": "fn new() {}\n"}}), True),
     ]
     results = []
-    for name, expected, change in cases:
-        problems = judged(change)
+    for name, expected, change, *rest in cases:
+        problems = judged(change, publisher=bool(rest and rest[0]))
         results.append({"rule": name, "expected": expected, "failed": bool(problems),
                         "ok": bool(problems) == expected, "problems": problems})
     return results
@@ -735,8 +789,10 @@ def main(argv=None):
                       help="the writer: raise compiler/corpus/floor.tsv to what the corpus holds")
     ap.add_argument("--legacy", action="store_true", help="with --simulate: add what a branch had to write before")
     ap.add_argument("--writer", action="store_true",
-                    help="this caller is the writer on master (the `derive` job of .github/workflows/busty.yml); never inferred "
-                         "from a commit title, which a branch writes for itself")
+                    help="this caller publishes the derived files: the `derive` job of .github/workflows/busty.yml on "
+                         "master, and the `capy/derive` pull request it opens when master refuses the push. It may move "
+                         "only scripts/derive_publish.py's five files, never inferred from a commit title, which a "
+                         "branch writes for itself")
     ap.add_argument("--base", help="the revision to judge against (default: origin/master)")
     ap.add_argument("--repo", default=ROOT, help="the repository to simulate in")
     ap.add_argument("--text", action="store_true", help="human output; JSON is the default")

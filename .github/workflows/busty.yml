@@ -390,12 +390,20 @@ jobs:
               *) base="$(git merge-base HEAD origin/master 2>/dev/null || git rev-parse HEAD~1)" ;;
             esac
           fi
-          # The writer's own commit is the one change to these files that is not a
-          # branch. It is named by who pushed it, not by what the commit is called: a
-          # branch writes its own commit titles, so a title-matching exemption is a
-          # branch exempting itself.
+          # The publisher, which is the one caller that may move these files and only
+          # these files. Two callers are it: the push job on master, named by its actor;
+          # and the `capy/derive` pull request the push job opens when master refuses
+          # its commit (`GH006`: a `GITHUB_TOKEN` push cannot satisfy the required
+          # checks), named by its branch — that PR's CI starts when a person closes and
+          # reopens it, so the actor there is the person, not the bot. The branch-name
+          # door is safe only because `--writer` no longer skips the gate: the script
+          # refuses any change set holding a path outside the five files
+          # `scripts/derive_publish.py` owns, so naming the branch buys nothing a code
+          # change could ride in on. Never a commit title: a branch writes its own.
           writer=''
           if [ '${{ github.actor }}' = 'github-actions[bot]' ] && [ '${{ github.event_name }}' = 'push' ]; then
+            writer='--writer'
+          elif [ '${{ github.event_name }}' = 'pull_request' ] && [ '${{ github.head_ref }}' = 'capy/derive' ]; then
             writer='--writer'
           fi
           python3 scripts/check_derived.py --check --base "$base" --text $writer
