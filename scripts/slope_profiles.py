@@ -60,6 +60,14 @@ def read_artifact(path):
     rustc_fit = fits.get("rustc") or {}
     slope = bustc_fit.get("marginal_kb_per_klines") or bustc_fit.get("slope_kb_per_klines")
     rustc_slope = rustc_fit.get("marginal_kb_per_klines") or rustc_fit.get("slope_kb_per_klines")
+    # The slope a profile is compared on is the one over each arm's own
+    # `VmHWM`: exact, one high-water per process, and so the same quantity on
+    # both build profiles even when a backend child's residency differs. The
+    # whole-tree fit is a different, larger number and is carried beside it,
+    # never substituted for it.
+    tree_fits = scaling.get("tree_fits") or {}
+    tree_bustc = tree_fits.get("bustc") or {}
+    tree_rustc = tree_fits.get("rustc") or {}
     row = {
         "artifact": os.path.relpath(full, ROOT),
         "profile": profile,
@@ -67,6 +75,11 @@ def read_artifact(path):
         "lines": [s.get("lines") for s in scaling.get("series") or []],
         "bustc_kb_per_klines": slope,
         "rustc_kb_per_klines": rustc_slope,
+        "slope_basis": bustc_fit.get("basis"),
+        "bustc_tree_kb_per_klines": (tree_bustc.get("marginal_kb_per_klines")
+                                     or tree_bustc.get("slope_kb_per_klines")),
+        "rustc_tree_kb_per_klines": (tree_rustc.get("marginal_kb_per_klines")
+                                     or tree_rustc.get("slope_kb_per_klines")),
         "bustc_intercept_kb": bustc_fit.get("intercept_kb"),
         "held_out_pct": (bustc_fit.get("held_out") or {}).get("residual_pct"),
         "ratio_first": _ratio(scaling.get("ratio_first")),
@@ -83,7 +96,10 @@ def read_artifact(path):
     if not profile:
         problems.append("%s: the artifact records no build profile" % row["artifact"])
     if not slope or not rustc_slope:
-        problems.append("%s: no claimable slope in the scaling block" % row["artifact"])
+        reasons = " / ".join(r for r in (bustc_fit.get("refused"), rustc_fit.get("refused"))
+                             if r)
+        problems.append("%s: no claimable slope in the scaling block%s"
+                        % (row["artifact"], ": " + reasons if reasons else ""))
     row["problems"] = problems
     return row
 
@@ -125,12 +141,22 @@ def render(summary):
     lines.append("|---|---:|---|---:|---:|---|---:|")
     for r in summary["rows"]:
         first, last = r.get("ratio_first"), r.get("ratio_last")
-        lines.append("| %s | %s | %s | **%.1f** | %.1f | %s -> %s | %s%% |"
+        held = r.get("held_out_pct")
+        lines.append("| %s | %s | %s | **%.1f** | %.1f | %s -> %s | %s |"
                      % (r["profile"], r.get("rungs"), "-".join(str(x) for x in r.get("lines") or []),
                         r["bustc_kb_per_klines"], r["rustc_kb_per_klines"],
                         "-" if first is None else "%.2fx" % first,
                         "-" if last is None else "%.2fx" % last,
-                        r.get("held_out_pct") if r.get("held_out_pct") is not None else "-"))
+                        "-" if held is None else "%.2f%%" % held))
+    bases = sorted({r.get("slope_basis") or "an unrecorded basis" for r in summary["rows"]})
+    lines.append("")
+    lines.append("slope basis: %s. The whole-tree slopes the same artifacts carry -- %s -- "
+                 "include every process the compiler runs, so they are a larger number and "
+                 "are never read as this one."
+                 % ("; ".join(bases),
+                    ", ".join("%s %s" % (r["profile"], "-" if r.get("bustc_tree_kb_per_klines") is None
+                                         else "%.1f kB" % r["bustc_tree_kb_per_klines"])
+                              for r in summary["rows"])))
     lines += ["", summary["verdict"]]
     problems = [p for r in summary["rows"] for p in r.get("problems") or []]
     if problems:

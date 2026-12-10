@@ -103,6 +103,43 @@ class Reading(unittest.TestCase):
         self.assertIn("1757.6", text)
         self.assertIn("1406.1", text)
 
+    def test_the_slope_carries_its_basis_and_the_whole_tree_beside_it(self):
+        """`fits` is each arm's own `VmHWM`; the tree fit is a second number.
+
+        The CI memory lane failed when `scaling` published no fit at all because
+        every paired ratio on the honest whole-tree peaks was unclaimable. A
+        profile row has to say which basis its slope is on, and carry the
+        whole-tree slope beside it, without either standing in for the other.
+        """
+        payload = artifact("debug", 790.7, 2933.5)
+        payload["scaling"]["fits"]["bustc"]["basis"] = "process_peak_kb (VmHWM)"
+        payload["scaling"]["tree_fits"] = {
+            "bustc": {"marginal_kb_per_klines": 913.7, "basis": "tree_peak_kb (whole tree, 10 ms)"},
+            "rustc": {"marginal_kb_per_klines": 3246.8,
+                      "basis": "tree_peak_kb (whole tree, 10 ms)"}}
+        payload["scaling"]["series"] = [
+            {"lines": 2110, "ratio": 0.54, "ratio_claimable": False, "ratio_resolved": True},
+            {"lines": 10540, "ratio": 0.69, "ratio_claimable": False, "ratio_resolved": True},
+            {"lines": 52735, "ratio": 1.06, "ratio_claimable": True, "ratio_resolved": True}]
+        row = sp.read_artifact(self.write("debug", payload))
+        self.assertEqual(row["problems"], [])
+        self.assertEqual(row["slope_basis"], "process_peak_kb (VmHWM)")
+        self.assertEqual(row["bustc_kb_per_klines"], 790.7)
+        self.assertEqual(row["bustc_tree_kb_per_klines"], 913.7)
+        self.assertNotEqual(row["bustc_kb_per_klines"], row["bustc_tree_kb_per_klines"])
+        text = sp.render(sp.summarise([row]))
+        self.assertIn("process_peak_kb (VmHWM)", text)
+        self.assertIn("913.7", text)
+
+    def test_an_artifact_with_no_fit_names_the_fit_s_own_reason(self):
+        payload = artifact("debug", None, None)
+        payload["scaling"]["fits"] = {
+            "bustc": {"model": None, "refused": "fewer than three measured rungs"},
+            "rustc": {"model": None, "refused": "fewer than three measured rungs"}}
+        row = sp.read_artifact(self.write("debug", payload))
+        self.assertTrue(any("fewer than three measured rungs" in p for p in row["problems"]),
+                        row["problems"])
+
     def test_a_slope_that_does_not_move_is_named_as_such(self):
         rows = [sp.read_artifact(self.write("debug", artifact("debug", 1757.63, 3180.67))),
                 sp.read_artifact(self.write("release", artifact("release", 1730.0, 3180.67)))]

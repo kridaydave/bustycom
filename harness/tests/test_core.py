@@ -10,6 +10,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -28,6 +29,7 @@ from harness.core import probes, runner, stats    # noqa: E402
 from harness.core import util                     # noqa: E402
 from harness.core import cases as cases_mod       # noqa: E402
 from harness.core import pool                     # noqa: E402
+from harness.core import sampler as smp           # noqa: E402
 from harness.core.store import Store              # noqa: E402
 
 
@@ -137,6 +139,39 @@ class StatsTest(unittest.TestCase):
 
 class PeaksTest(unittest.TestCase):
     """Two peaks, two meanings: per-process maxrss and sampled tree PSS."""
+
+    @unittest.skipUnless(os.path.exists(f"/proc/self/task/{os.getpid()}/children"),
+                         "needs /proc/<pid>/task/<tid>/children")
+    def test_tree_walk_counts_a_child_forked_from_a_worker_thread(self):
+        """`task/<pid>/children` is per thread.
+
+        A child forked from a worker thread is listed only under that thread's tid,
+        so a walk that read only the main thread's file saw the root and nothing
+        under it. bustc forks `llc` from a worker thread; the tree peak missed every
+        one of them until this walk read every thread's file.
+        """
+        code = (
+            "import subprocess, sys, threading\n"
+            "def fork():\n"
+            "    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+            "    print(child.pid, flush=True)\n"
+            "    child.wait()\n"
+            "t = threading.Thread(target=fork)\n"
+            "t.start()\n"
+            "t.join()\n")
+        root = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+        child = None
+        try:
+            child = int(root.stdout.readline())
+            self.assertIn(child, smp.children(root.pid))
+            members = smp._tree_walk(root.pid, rss=lambda pid: 1, pss=lambda pid: (0, ""))[0]
+            self.assertEqual(members, 2)
+        finally:
+            if child is not None:
+                os.kill(child, signal.SIGKILL)
+            root.kill()
+            root.wait()
+            root.stdout.close()
 
     def test_tree_pss_is_shared_page_weighted(self):
         pid = os.getpid()

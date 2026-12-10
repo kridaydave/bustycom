@@ -83,10 +83,16 @@ asked for `BUSTY_PHASE_STAMPS` and `--print=busty-memory`: the phase boundary
 whose `VmHWM` is the peak, the store/sources/diags capacity bytes, and their share
 of the peak. That run never enters the ratio -- a process asked to write stamps is
 not the process the peak was measured on -- and the payload grows a `scaling`
-block: each arm's peak fitted against lines (kB per 1k lines, intercept, and the
-held-out residual on the largest rung), plus the marginal slope between the ends,
-which needs no model. That block is what answers whether the ratio holds or moves
-with scale, and which side grows faster.
+block over every measured rung: `fits`, each arm's own `VmHWM` fitted against
+lines (kB per 1k lines, intercept, and the held-out residual on the largest
+rung), and `tree_fits`, the same fit on the whole-tree sampled peak, which
+includes the backend `bustc` spawns. Neither is substituted for the other. Each
+series row keeps its own ratio and says whether that ratio cleared the noise
+floor, so a rung whose difference is real but goes against bustc is a labelled
+row rather than a reason to publish no slope: the slope is a claim about one
+arm's peak against size, and the ratio is a claim about the two arms against each
+other. The block also carries the marginal slope between the ends, which needs no
+model, and answers whether the ratio holds or moves with scale.
 
 One JSON object on stdout, also written to `<out>/head-to-head.json` beside a
 rendered `<out>/summary.md`. Exit 0 when every input measured, refused with a
@@ -515,7 +521,7 @@ def ratio_of(rustc_peaks, bustc_peaks):
     """
     pairs = [(r, b) for r, b in zip(rustc_peaks, bustc_peaks) if r and b]
     if len(pairs) < 2:
-        return {"value": None, "claimable": False,
+        return {"value": None, "claimable": False, "resolved": False,
                 "refused": "fewer than two paired reps, so no ratio is claimable"}
     ratios = sorted(r / b for r, b in pairs)
     diffs = [r - b for r, b in pairs]
@@ -540,14 +546,27 @@ def ratio_of(rustc_peaks, bustc_peaks):
         "noise_floor_kb": round(floor_kb, 1),
         "ratio_floor": round(ratio_floor, 3) if ratio_floor else None,
         "claimable": True,
+        "resolved": True,
         "refused": None,
     }
-    if statistics.median(diffs) <= floor_kb:
+    # Two different questions, and only one of them is about noise. `resolved`
+    # asks whether the difference is bigger than the floor at all; the sign says
+    # which way. A difference of -72 MB is not "inside the floor of 188 kB" --
+    # that is the reading the fixed tree sampler produced, and reporting it as
+    # unresolvable would hide a real regression behind an instrument complaint.
+    med_diff = statistics.median(diffs)
+    if abs(med_diff) <= floor_kb:
         out["claimable"] = False
+        out["resolved"] = False
         out["refused"] = (
             "the paired difference (%s kB) is inside the run-to-run floor (%s kB): "
-            "this instrument cannot resolve it" % (round(statistics.median(diffs), 1),
-                                                   round(floor_kb, 1)))
+            "this instrument cannot resolve it" % (round(med_diff, 1), round(floor_kb, 1)))
+    elif med_diff <= 0:
+        out["claimable"] = False
+        out["refused"] = (
+            "bustc's peak is %s kB above rustc's (ratio %s): the difference is resolved, "
+            "and it is the wrong way -- the bar is bustc below rustc"
+            % (round(-med_diff, 1), round(med, 3)))
     elif ratio_floor and med <= ratio_floor:
         out["claimable"] = False
         out["refused"] = ("the ratio %s is at or below the noise floor %s (1 + %s kB / %s kB)"
@@ -660,8 +679,12 @@ def measure(entries, bustc, reps, warmup, out_dir, timeout, budget, deadline,
             if attribute:
                 row["attribution"] = attribution(entry, bustc,
                                                  os.path.join(sub, "attribution"), timeout)
+            # "missed" needs a resolved difference, not a claimable one: a ratio
+            # that says bustc is above rustc was measured, and calling it
+            # "unmeasured" hides the one result a reader most needs to see.
+            resolved = row["ratio"].get("resolved", row["ratio"]["claimable"])
             row["ten_x"] = ("met" if row["ratio"]["claimable"] and row["ratio"]["value"] >= BAR
-                            else "missed" if row["ratio"]["claimable"] else "unmeasured")
+                            else "missed" if resolved else "unmeasured")
         else:
             row["ratio"] = None
             row["ten_x"] = "unmeasurable"
@@ -685,26 +708,31 @@ def _peaks(arms, basis):
     return arms["rustc"][key], arms["bustc"][key]
 
 
-def _fit(points):
+def _fit(points, basis=None):
     """peak_kb = intercept + slope_kb_per_klines * lines/1000, and its held-out error.
 
     The residual is the part that matters: a slope that cannot reproduce the
-    largest rung it was not trained on is a fit, and the block says so.
+    largest rung it was not trained on is a fit, and the block says so. `basis`
+    names the column the points came from, because two fits over the same rungs
+    -- one arm's own `VmHWM` and the whole tree's sampled peak -- are two
+    different numbers and a reader has to know which one a slope is.
     """
     pts = [(float(lines), float(peak)) for lines, peak in points if lines and peak]
-    if len(pts) < 3:
-        return {"model": None, "rungs": [int(p[0]) for p in pts],
-                "refused": "three rungs are the least a line can be fitted to"}
+    refused = None if len(pts) >= 3 else "three rungs are the least a line can be fitted to"
+    if refused:
+        return {"model": None, "rungs": [int(p[0]) for p in pts], "basis": basis,
+                "refused": refused}
     xs = [p[0] / 1000.0 for p in pts]
     ys = [p[1] for p in pts]
     n = len(xs)
     mx, my = sum(xs) / n, sum(ys) / n
     denom = sum((x - mx) ** 2 for x in xs)
     if denom == 0:
-        return {"model": None, "rungs": [int(p[0]) for p in pts],
+        return {"model": None, "rungs": [int(p[0]) for p in pts], "basis": basis,
                 "refused": "every rung has the same line count"}
     slope = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / denom
     out = {"model": "peak_kb = intercept_kb + slope_kb_per_klines * lines_klines",
+           "basis": basis,
            "slope_kb_per_klines": round(slope, 2),
            "intercept_kb": round(my - slope * mx, 1),
            "rungs": [int(p[0]) for p in pts]}
@@ -723,48 +751,110 @@ def _fit(points):
     return out
 
 
+def _measured_rungs(rows):
+    """Every rung that measured both arms, whatever its paired ratio says.
+
+    A slope and a ratio are different claims. The ratio asks whether the
+    difference between the two arms at one size clears the floor; the slope asks
+    how one arm's own peak grows against size. A rung whose difference sits
+    inside the floor, or goes against bustc, still says exactly where that arm's
+    peak was -- so it belongs in the fit, labelled by its ratio, and a run whose
+    honest whole-tree peaks put bustc above rustc must still publish its slopes.
+    """
+    kept = []
+    for row in rows:
+        if row["status"] != "measured":
+            continue
+        arms = row["arms"]
+        if not (arms["rustc"].get("median_kb") and arms["bustc"].get("median_kb")):
+            continue
+        kept.append(row)
+    return sorted(kept, key=lambda r: r["lines"])
+
+
+def _process_median_kb(arm):
+    """The arm's own `VmHWM` median, kB: one exact high-water per process."""
+    return _median(arm.get("process_peak_kb") or [])
+
+
 def scaling(rows):
-    """Ratio against size, and which side grows faster in kB per 1k lines."""
-    measured = [r for r in rows if r["status"] == "measured" and r.get("ratio")
-                and r["ratio"].get("claimable")]
-    measured = sorted(measured, key=lambda r: r["lines"])
-    if len(measured) < 2:
+    """Ratio against size, and how much each arm's peak grows per 1k lines.
+
+    Two fits, and neither is substituted for the other. `fits` is each arm's own
+    `VmHWM`, the compiler's own high-water: exact, monotone, and blind to whether
+    a child happened to be alive during a poll. `tree_fits` is the whole-tree
+    sampled peak, which now that the sampler walks every thread's children
+    includes the backend `bustc` spawns. The series keeps the tree peaks the
+    ratios are taken on, and each row carries its ratio and whether that ratio
+    cleared the noise floor, so an unclaimable ratio is a labelled row rather
+    than a reason to publish no slope at all.
+    """
+    measured = _measured_rungs(rows)
+    if len(measured) < 3:
         return {"rungs": len(measured),
-                "refused": "fewer than two claimable rungs: a ratio has no slope"}
-    basis_key = "median_kb"
+                "refused": "fewer than three measured rungs: a slope and its held-out "
+                           "residual need three"}
     series = []
     for row in measured:
         attribution = row.get("attribution") or {}
+        ratio = row.get("ratio") or {}
         series.append({
             "input": row["input"], "lines": row["lines"],
-            "ratio": row["ratio"]["value"],
-            "rustc_kb": row["arms"]["rustc"][basis_key],
-            "bustc_kb": row["arms"]["bustc"][basis_key],
+            "basis": row.get("basis"),
+            "ratio": ratio.get("value"),
+            "ratio_claimable": bool(ratio.get("claimable")),
+            "ratio_resolved": bool(ratio.get("resolved", ratio.get("claimable"))),
+            "ratio_refused": ratio.get("refused"),
+            "rustc_kb": row["arms"]["rustc"]["median_kb"],
+            "bustc_kb": row["arms"]["bustc"]["median_kb"],
+            "rustc_process_kb": _process_median_kb(row["arms"]["rustc"]),
+            "bustc_process_kb": _process_median_kb(row["arms"]["bustc"]),
+            # The tree peak minus the compiler's own peak: memory resident in the
+            # processes the compiler runs. It is why the two fits differ, and why
+            # a whole-tree ratio can sit against bustc while its own peak is far
+            # below rustc's.
+            "bustc_children_kb": max(0, row["arms"]["bustc"]["median_kb"]
+                                     - _process_median_kb(row["arms"]["bustc"])),
+            "rustc_children_kb": max(0, row["arms"]["rustc"]["median_kb"]
+                                     - _process_median_kb(row["arms"]["rustc"])),
             "peak_phase": attribution.get("peak_phase"),
             "arenas_bytes_total": attribution.get("arenas_bytes_total"),
             "arenas_share_of_peak": attribution.get("arenas_share_of_peak"),
         })
-    bustc_fit = _fit([(s["lines"], s["bustc_kb"]) for s in series])
-    rustc_fit = _fit([(s["lines"], s["rustc_kb"]) for s in series])
+    bustc_process = _fit([(s["lines"], s["bustc_process_kb"]) for s in series],
+                         basis="process_peak_kb (VmHWM)")
+    rustc_process = _fit([(s["lines"], s["rustc_process_kb"]) for s in series],
+                         basis="process_peak_kb (VmHWM)")
+    bustc_tree = _fit([(s["lines"], s["bustc_kb"]) for s in series],
+                      basis="tree_peak_kb (whole tree, 10 ms)")
+    rustc_tree = _fit([(s["lines"], s["rustc_kb"]) for s in series],
+                      basis="tree_peak_kb (whole tree, 10 ms)")
+    ratios = [s["ratio"] for s in series]
     out = {
         "rungs": len(measured),
         "series": series,
-        "fits": {"bustc": bustc_fit, "rustc": rustc_fit},
-        "ratio_first": series[0]["ratio"], "ratio_last": series[-1]["ratio"],
-        "direction": ("falls" if series[-1]["ratio"] < series[0]["ratio"] else
-                      "holds" if abs(series[-1]["ratio"] - series[0]["ratio"]) < 0.05 * series[0]["ratio"]
-                      else "rises"),
+        "fits": {"bustc": bustc_process, "rustc": rustc_process},
+        "tree_fits": {"bustc": bustc_tree, "rustc": rustc_tree},
+        "claimable_ratios": len([s for s in series if s["ratio_claimable"]]),
+        "resolved_ratios": len([s for s in series if s["ratio_resolved"]]),
+        "ratio_first": ratios[0], "ratio_last": ratios[-1],
     }
-    b_marg = bustc_fit.get("marginal_kb_per_klines")
-    r_marg = rustc_fit.get("marginal_kb_per_klines")
+    if all(r is not None for r in ratios):
+        out["direction"] = ("falls" if ratios[-1] < ratios[0] else
+                            "holds" if abs(ratios[-1] - ratios[0]) < 0.05 * ratios[0]
+                            else "rises")
+    b_marg = bustc_process.get("marginal_kb_per_klines")
+    r_marg = rustc_process.get("marginal_kb_per_klines")
     if b_marg and r_marg:
         out["marginal_ratio"] = round(b_marg / r_marg, 2)
         out["verdict"] = (
-            "the ratio %s from %.2fx at %d lines to %.2fx at %d lines: bustc's peak grows "
-            "%.0f kB per 1k lines against rustc's %.0f kB, so its marginal memory per line "
-            "is %.2fx rustc's, and a fixed rustc floor that amortises makes the ratio fall"
-            % (out["direction"], series[0]["ratio"], series[0]["lines"], series[-1]["ratio"],
-               series[-1]["lines"], b_marg, r_marg, out["marginal_ratio"]))
+            "%d of %d rungs cleared the noise floor (%s to %s on the whole-tree peaks): "
+            "bustc's own peak grows %.0f kB per 1k lines against rustc's %.0f over %d rungs, "
+            "so its marginal memory per line is %.2fx rustc's"
+            % (out["claimable_ratios"], len(series),
+               "-" if ratios[0] is None else "%.2fx" % ratios[0],
+               "-" if ratios[-1] is None else "%.2fx" % ratios[-1],
+               b_marg, r_marg, len(series), out["marginal_ratio"]))
     return out
 
 
@@ -826,26 +916,37 @@ def gate(rows):
 def summary_of(rows):
     measured = [r for r in rows if r["status"] == "measured"]
     claimable = [r for r in measured if r["ratio"] and r["ratio"]["claimable"]]
+    resolved = [r for r in measured if r["ratio"]
+                and r["ratio"].get("resolved", r["ratio"]["claimable"])]
     refused = [r for r in rows if r["status"] == "refused"]
     timed_out = [r for r in rows if r["status"] == "timeout"]
     met = [r for r in claimable if r["ratio"]["value"] >= BAR]
     if claimable and len(met) == len(claimable):
         verdict = "met"
-    elif claimable:
+    elif resolved:
         verdict = "missed"
     else:
         verdict = "unmeasurable"
+    if not measured:
+        detail = ("no input was measured: %d stopped at the input wall and %d were "
+                  "refused, so there is no head-to-head ratio to read"
+                  % (len(timed_out), len(refused)))
+    elif not resolved:
+        detail = "no measured ratio cleared the noise floor"
+    elif len(met) != len(claimable):
+        detail = ("%d of %d resolved rows are in bustc's favour and at or above %gx; the "
+                  "rest resolved with bustc's peak at or above rustc's"
+                  % (len(met), len(claimable), BAR))
+    else:
+        detail = "%d of %d claimable rows at or above %gx" % (len(met), len(claimable), BAR)
     return {
         "inputs": len(rows), "measured": len(measured), "claimable": len(claimable),
+        "resolved": len(resolved),
         "refused": len(refused), "timed_out": len(timed_out),
         "failed": len([r for r in rows if r["status"] == "failed"]),
         "bar": BAR,
         "ten_x": verdict,
-        "detail": ("no input was measured: %d stopped at the input wall and %d were "
-                   "refused, so there is no head-to-head ratio to read"
-                   % (len(timed_out), len(refused)) if not measured else
-                   "no measured ratio cleared the noise floor" if not claimable else
-                   "%d of %d claimable rows at or above %gx" % (len(met), len(claimable), BAR)),
+        "detail": detail,
         "wall_gated": False,
     }
 
@@ -860,29 +961,43 @@ def _scaling_lines(payload):
         lines += ["", "**scaling**: %s" % s["refused"]]
         return lines
     lines += ["", "#### ratio against size (one shape, language narrowed to what bustc compiles)", "",
-              "| lines | ratio | rustc peak | bustc peak | peak phase | arenas, share of peak |",
-              "|---:|---:|---:|---:|---|---:|"]
+              "| lines | ratio | claimable | rustc peak | bustc peak | bustc's own peak | "
+              "children bustc/rustc | peak phase | arenas, share of peak |",
+              "|---:|---:|---|---:|---:|---:|---|---|---:|"]
     for row in s["series"]:
         arenas = row.get("arenas_bytes_total")
         share = row.get("arenas_share_of_peak")
-        lines.append("| %d | %.2fx | %.1f MB | %.1f MB | %s | %s |"
-                     % (row["lines"], row["ratio"], row["rustc_kb"] / 1000.0,
-                        row["bustc_kb"] / 1000.0, row.get("peak_phase") or "-",
+        ratio = row.get("ratio")
+        claim = ("yes" if row.get("ratio_claimable") else
+                 "resolved" if row.get("ratio_resolved") else "inside floor")
+        lines.append("| %d | %s | %s | %.1f MB | %.1f MB | %.1f MB | %.1f / %.1f MB | %s | %s |"
+                     % (row["lines"], "-" if ratio is None else "%.2fx" % ratio, claim,
+                        row["rustc_kb"] / 1000.0, row["bustc_kb"] / 1000.0,
+                        (row.get("bustc_process_kb") or 0) / 1000.0,
+                        (row.get("bustc_children_kb") or 0) / 1000.0,
+                        (row.get("rustc_children_kb") or 0) / 1000.0,
+                        row.get("peak_phase") or "-",
                         "-" if not arenas else "%.1f MB, %.0f%%"
                         % (arenas / 1e6, 100.0 * (share or 0))))
-    fits = s.get("fits") or {}
-    for arm in ("bustc", "rustc"):
-        fit = fits.get(arm) or {}
-        if fit.get("slope_kb_per_klines") is None:
-            lines += ["", "%s: %s" % (arm, fit.get("refused") or "no fit")]
-            continue
-        held = fit.get("held_out") or {}
-        lines += ["", "%s: %s kB per 1k lines (marginal %s kB), intercept %s kB%s"
-                  % (arm, fit["slope_kb_per_klines"], fit.get("marginal_kb_per_klines"),
-                     fit["intercept_kb"],
-                     "; held-out %d-line rung predicted %s kB against %s kB measured (%.2f%%)"
-                     % (held["lines"], held["predicted_kb"], held["measured_kb"],
-                        held["residual_pct"]) if held else "")]
+    lines.append("")
+    lines.append("A ratio marked `resolved` is bigger than the run-to-run floor and goes "
+                 "against bustc; only `yes` rows count toward the 10x bar. The slopes below "
+                 "are fits over every measured rung, claimable ratio or not.")
+    for label, fits in (("own peak (VmHWM)", s.get("fits") or {}),
+                        ("whole tree (10 ms sample)", s.get("tree_fits") or {})):
+        for arm in ("bustc", "rustc"):
+            fit = fits.get(arm) or {}
+            if fit.get("slope_kb_per_klines") is None:
+                lines += ["", "%s %s: %s" % (label, arm, fit.get("refused") or "no fit")]
+                continue
+            held = fit.get("held_out") or {}
+            lines += ["", "%s %s: %s kB per 1k lines (marginal %s kB), intercept %s kB%s"
+                      % (label, arm, fit["slope_kb_per_klines"],
+                         fit.get("marginal_kb_per_klines"), fit["intercept_kb"],
+                         "; held-out %d-line rung predicted %s kB against %s kB measured "
+                         "(%.2f%%)" % (held["lines"], held["predicted_kb"],
+                                       held["measured_kb"], held["residual_pct"])
+                         if held else "")]
     if s.get("verdict"):
         lines += ["", s["verdict"]]
     return lines
@@ -983,18 +1098,28 @@ def _text(payload):
     if scaling and not scaling.get("refused"):
         out.append("")
         for row in scaling["series"]:
-            out.append("%7d lines  ratio %5.2fx  rustc %7s MB  bustc %7s MB  peak phase %s  arenas %s"
-                       % (row["lines"], row["ratio"], "%.1f" % (row["rustc_kb"] / 1000.0),
+            ratio = row.get("ratio")
+            claim = ("claimable" if row.get("ratio_claimable") else
+                     "resolved, against bustc" if row.get("ratio_resolved") else
+                     "inside the floor")
+            out.append("%7d lines  ratio %5s  rustc %7s MB  bustc %7s MB  peak phase %s  arenas %s"
+                       % (row["lines"], "-" if ratio is None else "%.2fx" % ratio,
+                          "%.1f" % (row["rustc_kb"] / 1000.0),
                           "%.1f" % (row["bustc_kb"] / 1000.0), row.get("peak_phase") or "-",
                           "-" if not row.get("arenas_bytes_total")
                           else "%.1f MB (%.0f%%)" % (row["arenas_bytes_total"] / 1e6,
                                                      100.0 * (row.get("arenas_share_of_peak") or 0))))
-        for arm in ("bustc", "rustc"):
-            fit = (scaling.get("fits") or {}).get(arm) or {}
-            if fit.get("slope_kb_per_klines") is not None:
-                out.append("%-5s %s kB per 1k lines (marginal %s), intercept %s kB"
-                           % (arm, fit["slope_kb_per_klines"], fit.get("marginal_kb_per_klines"),
-                              fit["intercept_kb"]))
+            out.append("               ratio %s; rustc's own peak %.1f MB, bustc's %.1f MB"
+                       % (claim, (row.get("rustc_process_kb") or 0) / 1000.0,
+                          (row.get("bustc_process_kb") or 0) / 1000.0))
+        for label, fits in (("own peak", scaling.get("fits") or {}),
+                            ("tree", scaling.get("tree_fits") or {})):
+            for arm in ("bustc", "rustc"):
+                fit = fits.get(arm) or {}
+                if fit.get("slope_kb_per_klines") is not None:
+                    out.append("%-5s %-9s %s kB per 1k lines (marginal %s), intercept %s kB"
+                               % (arm, label, fit["slope_kb_per_klines"],
+                                  fit.get("marginal_kb_per_klines"), fit["intercept_kb"]))
         if scaling.get("verdict"):
             out.append(scaling["verdict"])
     elif scaling and scaling.get("refused"):
