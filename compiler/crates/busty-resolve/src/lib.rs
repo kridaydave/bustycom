@@ -234,6 +234,10 @@ pub struct GenericParam {
     /// `Carrier<i64>` when a call asks whether a type satisfies it. A trait may be
     /// bounded twice at two argument lists, so this is a list and not a map.
     pub applied: Vec<(DefId, Vec<Ty>)>,
+    /// `const N: usize`: a parameter that stands for a *value*. It occupies an
+    /// argument position like a type parameter — `Cell<T, 3>` names it in that
+    /// list — and an argument there is a constant rather than a type.
+    pub is_const: bool,
     pub span: Span,
 }
 
@@ -1516,6 +1520,15 @@ impl Resolution {
         }
         match ty {
             Ty::Param(index) => args.get(index as usize).copied().unwrap_or(ty),
+            // A const parameter's value, and an array whose length is one, fold the
+            // same way they do in `subst_ty`: a literal builds its field types from
+            // this path, so a length has to become a number here too.
+            Ty::ConstParam(index) => args.get(index as usize).copied().unwrap_or(ty),
+            Ty::ArrayParam { elem, param } => match args.get(param as usize).copied() {
+                Some(Ty::Const(len)) => Ty::Array { elem, len },
+                Some(Ty::ConstParam(index)) => Ty::ArrayParam { elem, param: index },
+                _ => ty,
+            },
             Ty::Adt(def) => match self.instance(def).cloned() {
                 Some(row) => {
                     let mapped: Vec<Ty> = row.args.iter().map(|arg| self.subst_shape(store, *arg, args)).collect();
@@ -2613,6 +2626,15 @@ impl Resolution {
         }
         match ty {
             Ty::Param(index) => args.get(index as usize).copied(),
+            // A const parameter's value is the argument at its slot, and an array
+            // whose length is still a parameter becomes a concrete array once the
+            // value arrives: this is the one place a length becomes a number.
+            Ty::ConstParam(index) => args.get(index as usize).copied(),
+            Ty::ArrayParam { elem, param } => match args.get(param as usize).copied() {
+                Some(Ty::Const(len)) => Some(Ty::Array { elem, len }),
+                Some(Ty::ConstParam(index)) => Some(Ty::ArrayParam { elem, param: index }),
+                _ => Some(ty),
+            },
             Ty::Adt(def) => {
                 let row = self.instance(def).cloned();
                 match row {
@@ -5255,6 +5277,7 @@ pub fn register(
                             call: None,
                             assoc: Vec::new(),
                             applied: Vec::new(),
+                            is_const: false,
                             span: Span::DUMMY,
                         },
                     );
@@ -5267,6 +5290,7 @@ pub fn register(
                     call: None,
                     assoc: Vec::new(),
                     applied: Vec::new(),
+                    is_const: false,
                     span: Span::DUMMY,
                 }]),
             },
@@ -5849,12 +5873,15 @@ fn copyable_field(store: &Store, res: &Resolution, def: DefId, ty: Ty, args: &[T
             },
         },
         Ty::ParamRef { .. } | Ty::GenVar(_) | Ty::GenRef { .. } | Ty::App(_) | Ty::AppRef { .. } => FieldCopy::NotCopy,
+        // A constant is an argument, never a field: nothing that asks whether a
+        // field is `Copy` can be holding one.
+        Ty::Const(_) | Ty::ConstParam(_) => FieldCopy::NotCopy,
         Ty::IntVar(_) | Ty::FloatVar(_) => FieldCopy::Copy,
         Ty::Adt(def) => match res.implements_builtin(Ty::Adt(def), "Copy") {
             true => FieldCopy::Copy,
             false => FieldCopy::NotCopy,
         },
-        Ty::Array { elem, .. } | Ty::Option { elem } => match elem {
+        Ty::Array { elem, .. } | Ty::ArrayParam { elem, .. } | Ty::Option { elem } => match elem {
             ElemTy::Adt(def) => match res.implements_builtin(Ty::Adt(def), "Copy") {
                 true => FieldCopy::Copy,
                 false => FieldCopy::NotCopy,
@@ -6045,7 +6072,16 @@ fn generic_params(
     let all: Vec<GenericParam> = generics
         .params
         .iter()
-        .map(|param| GenericParam { name: param.name.clone(), bounds: Vec::new(), markers: Vec::new(), call: None, assoc: Vec::new(), applied: Vec::new(), span: param.span })
+        .map(|param| GenericParam {
+            name: param.name.clone(),
+            bounds: Vec::new(),
+            markers: Vec::new(),
+            call: None,
+            assoc: Vec::new(),
+            applied: Vec::new(),
+            is_const: param.is_const,
+            span: param.span,
+        })
         .collect();
     let mut params: Vec<GenericParam> = Vec::with_capacity(generics.params.len());
     for param in &generics.params {
@@ -6057,7 +6093,7 @@ fn generic_params(
         for bound in &param.bounds {
             apply_bound(store, res, module, &all, param.span, bound, &mut bounds, &mut markers, &mut call, &mut assoc, &mut applied, diags)?;
         }
-        params.push(GenericParam { name: param.name.clone(), bounds, markers, call, assoc, applied, span: param.span });
+        params.push(GenericParam { name: param.name.clone(), bounds, markers, call, assoc, applied, is_const: param.is_const, span: param.span });
     }
     Some(params)
 }
@@ -6481,9 +6517,97 @@ fn assoc_type_of(
     }
 }
 
-/// The length an array type wrote, as a number: a literal, or an associated
+/// One written argument at the slot the template declared for it: a type where the
+/// parameter is a type, and a value where it is a const parameter. The two slots
+/// are not interchangeable — `Cell<T, 3>` reads `3` as a length and `Cell<3, T>`
+/// as rustc's `E0747` — so a spelling in the wrong slot is refused by name here
+/// rather than carried to a phase that would read it as the other kind.
+#[allow(clippy::too_many_arguments)]
+fn arg_of(
+    store: &mut Store,
+    res: &mut Resolution,
+    module: ModuleId,
+    arg: &TySrc,
+    slot: &GenericParam,
+    owner: &str,
+    scope: &Scope<'_>,
+    what: &str,
+    span: Span,
+    diags: &mut Diags,
+) -> Option<Ty> {
+    if slot.is_const {
+        return match arg {
+            TySrc::Const(value) => Some(Ty::Const(*value)),
+            // `Cell<T, N>` inside `impl<…, const N: usize>`: the value the
+            // instantiation supplies reaches the argument position it stood in.
+            // `Cell<T, N>` inside `impl<…, const N: usize>`: the value the
+            // instantiation supplies reaches the argument position it stood in. A
+            // bare name reaches here as a `Named` type, because which of the two
+            // it is is a fact about the scope.
+            TySrc::ConstParam(name) | TySrc::Named(name) => {
+                match scope.params.iter().position(|param| &param.name == name) {
+                    Some(index) if scope.params[index].is_const => Some(Ty::ConstParam(index as u32)),
+                    _ => {
+                        refusal(
+                            diags,
+                            span,
+                            &format!(
+                                "`{name}` is not a const parameter of this item, and the `{}` of `{owner}` is one: {what}",
+                                slot.name
+                            ),
+                        );
+                        None
+                    }
+                }
+            }
+            other => {
+                refusal(
+                    diags,
+                    span,
+                    &format!(
+                        "`{}` written where the const parameter `{}` of `{owner}` expects a value: {what}",
+                        other.describe(),
+                        slot.name
+                    ),
+                );
+                None
+            }
+        };
+    }
+    match arg {
+        TySrc::Const(value) => {
+            refusal(
+                diags,
+                span,
+                &format!("the constant `{value}` written where the type parameter `{}` of `{owner}` expects a type: {what}", slot.name),
+            );
+            None
+        }
+        TySrc::ConstParam(name) => {
+            refusal(
+                diags,
+                span,
+                &format!("the const parameter `{name}` written where the type parameter `{}` of `{owner}` expects a type: {what}", slot.name),
+            );
+            None
+        }
+        other => ty_of(store, res, module, other, scope, what, span, diags),
+    }
+}
+
+/// The length an array type gave.
+///
+/// A `Value` is the number a literal or a folded constant produced. A `Param` is a
+/// const parameter of the enclosing item: `[u64; N]` in a template is an array
+/// whose length the instantiation supplies, so no number exists until then.
+enum ArrayLength {
+    Value(u64),
+    Param(u32),
+}
+
+/// The length an array type wrote, as a number: a literal, an associated
 /// constant the impl that provides it folded (`[u8; Self::N]`, `[u8; Prim::N]`,
-/// `[u8; <T as Trait>::N]`).
+/// `[u8; <T as Trait>::N]`), or a const parameter of the enclosing item.
 ///
 /// `None` with no diagnostic is a constant whose impl this pass has not read yet —
 /// a field written above the `impl` it reads from — so the field waits for the pass
@@ -6497,16 +6621,46 @@ fn array_len(
     what: &str,
     span: Span,
     diags: &mut Diags,
-) -> Option<u64> {
+) -> Option<ArrayLength> {
     use busty_syntax::ArrayLen;
     let (self_src, trait_path, name) = match len {
-        ArrayLen::Lit(value) => return Some(*value),
+        ArrayLen::Lit(value) => return Some(ArrayLength::Value(*value)),
+        // `[u64; N]`: the length names a const parameter of this item, which is a
+        // value its instantiation supplies. A name that is a *type* parameter is
+        // not a length, and one that is neither is a constant this build has not
+        // found, so each says which by name.
+        ArrayLen::Param(name) => {
+            return match scope.params.iter().position(|param| &param.name == name) {
+                Some(index) if scope.params[index].is_const => Some(ArrayLength::Param(index as u32)),
+                Some(_) => {
+                    refusal(diags, span, &format!("an array length that is the type parameter `{name}` (`[T; {name}]` needs a const parameter"));
+                    None
+                }
+                // Not a parameter of this item: a bare name here is a
+                // module-level constant, folded the way a written expression over
+                // the same name is.
+                None => {
+                    return match array_len_segments(store, res, module, std::slice::from_ref(name)) {
+                        LenFold::Value(value) => Some(ArrayLength::Value(value)),
+                        LenFold::Waiting => None,
+                        LenFold::Refused(reason) => {
+                            refusal(
+                                diags,
+                                span,
+                                &format!("an array length that is not an integer this build folds (`{name}`; {reason})"),
+                            );
+                            None
+                        }
+                    };
+                }
+            };
+        }
         // A constant expression folds against the constants this crate declared;
         // a value it cannot fold is refused here, with the reason, so the refusal
         // names the length rather than the expression's innermost node.
         ArrayLen::Expr(expr) => {
             return match array_len_value(store, res, module, expr) {
-                LenFold::Value(value) => Some(value),
+                LenFold::Value(value) => Some(ArrayLength::Value(value)),
                 // No diagnostic: the field is retried once the constants are read.
                 LenFold::Waiting => None,
                 LenFold::Refused(reason) => {
@@ -6529,7 +6683,7 @@ fn array_len(
                     if head != "Self" && res.lookup_module(store, module, head).is_some() {
                         let segments = vec![head.clone(), name.clone()];
                         return match array_len_segments(store, res, module, &segments) {
-                            LenFold::Value(value) => Some(value),
+                            LenFold::Value(value) => Some(ArrayLength::Value(value)),
                             LenFold::Waiting => None,
                             LenFold::Refused(reason) => {
                                 refusal(
@@ -6639,7 +6793,7 @@ fn array_len(
     };
     match value {
         // A length is a `usize`; a constant of another type is rustc's mismatch.
-        ConstVal::Int(value) if value >= 0 => Some(value as u64),
+        ConstVal::Int(value) if value >= 0 => Some(ArrayLength::Value(value as u64)),
         ConstVal::Int(_) => {
             diags.error(
                 Code::LITERAL_OUT_OF_RANGE,
@@ -7079,6 +7233,10 @@ fn ty_of(
         },
         TySrc::Named(name) => {
             if let Some(index) = scope.params.iter().position(|param| &param.name == name) {
+                if scope.params[index].is_const {
+                    refusal(diags, span, &format!("the const parameter `{name}` used where a type is expected: {what}"));
+                    return None;
+                }
                 return Some(Ty::Param(index as u32));
             }
             match res.lookup_type(store, module, name) {
@@ -7352,9 +7510,10 @@ fn ty_of(
                 );
                 return None;
             }
+            let slots = res.params(def).to_vec();
             let mut concrete = Vec::with_capacity(args.len());
-            for arg in args {
-                concrete.push(ty_of(store, res, module, arg, scope, what, span, diags)?);
+            for (arg, slot) in args.iter().zip(&slots) {
+                concrete.push(arg_of(store, res, module, arg, slot, name, scope, what, span, diags)?);
             }
             match res.instantiate(store, def, &concrete) {
                 Some(clone) => {
@@ -7452,6 +7611,17 @@ fn ty_of(
             },
             None => None,
         },
+        // A constant is not a type: `let x: 3` is rustc's `E0573`, and the one
+        // place a constant is written — an argument slot a const parameter named —
+        // is read before this match, not here.
+        TySrc::Const(value) => {
+            refusal(diags, span, &format!("a constant written where a type is expected (`{value}`; {what})"));
+            None
+        }
+        TySrc::ConstParam(name) => {
+            refusal(diags, span, &format!("the const parameter `{name}` used where a type is expected: {what}"));
+            None
+        }
         TySrc::Array { elem, len } => {
             let inner = ty_of(store, res, module, elem, scope, what, span, diags)?;
             let Some(len) = array_len(store, res, module, scope, len, what, span, diags) else { return None };
@@ -7465,7 +7635,13 @@ fn ty_of(
             // The length alone is not the measure: `[P; 2]` where `P` holds a
             // 40000-element array is 80000 elements to the backend, one node per
             // element of the type it lays out.
-            let elements = len.saturating_mul(aggregate_elements(res, inner).max(1));
+            let elements = match len {
+                ArrayLength::Value(len) => len,
+                // A length the instantiation supplies has no number to measure: the
+                // bound is checked on each instantiation, where the value is known.
+                ArrayLength::Param(_) => 0,
+            };
+            let elements = elements.saturating_mul(aggregate_elements(res, inner).max(1));
             if elements > busty_store::MAX_ARRAY_LEN {
                 refusal(
                     diags,
@@ -7486,7 +7662,10 @@ fn ty_of(
                     refusal(diags, span, &format!("an array of the zero-sized type `{}`", res.ty_name(inner)));
                     None
                 }
-                Some(elem) => Some(Ty::Array { elem, len }),
+                Some(elem) => Some(match len {
+                    ArrayLength::Value(len) => Ty::Array { elem, len },
+                    ArrayLength::Param(param) => Ty::ArrayParam { elem, param },
+                }),
                 None => {
                     refusal(diags, span, &format!("an array of `{}` (an array element is a number, a bool, a struct or an enum)", res.ty_name(inner)));
                     None

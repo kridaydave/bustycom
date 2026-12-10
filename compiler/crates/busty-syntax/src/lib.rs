@@ -561,6 +561,11 @@ pub struct GenericParamTree {
     pub name: String,
     pub span: Span,
     pub bounds: Vec<BoundTree>,
+    /// `const N: usize`: a parameter that stands for a *value*, not a type. It is
+    /// registered in the same list and at the same position as a type parameter,
+    /// because that is the position a call names it in (`Cell<T, 3>`), and an
+    /// argument at that position is a constant rather than a type.
+    pub is_const: bool,
 }
 
 /// The subject of one `where` predicate: what the clause puts a bound on.
@@ -804,6 +809,11 @@ pub enum TySrc {
     /// A qualified type: `shapes::Point`, `crate::shapes::Point`. Resolution walks
     /// it from the module the item is in.
     Path(Vec<String>),
+    /// `Cell<T, 3>`'s second argument: a constant written where a type argument
+    /// goes. A const parameter is the same slot spelled by name.
+    Const(u64),
+    /// `Cell<T, N>` where `N` is a const parameter of the enclosing item.
+    ConstParam(String),
     /// A type constructor applied to arguments: `Pair<i32>`, `Wrap<T>`. The
     /// arguments are types too, so a parameter inside one is a parameter.
     App { name: String, args: Vec<TySrc> },
@@ -851,6 +861,8 @@ impl TySrc {
             TySrc::Str => "the type `str`".to_owned(),
             TySrc::Named(name) => format!("the type `{name}`"),
             TySrc::Path(segments) => format!("the type `{}`", segments.join("::")),
+            TySrc::Const(value) => format!("the constant `{value}`"),
+            TySrc::ConstParam(name) => format!("the const parameter `{name}`"),
             TySrc::App { name, args } => {
                 let args: Vec<String> = args.iter().map(|arg| arg.describe()).collect();
                 format!("the type `{name}<{}>`", args.join(", "))
@@ -889,6 +901,9 @@ impl TySrc {
 #[derive(Clone, Debug)]
 pub enum ArrayLen {
     Lit(u64),
+    /// `[T; N]` where `N` is a const parameter of the item: a length the
+    /// instantiation folds, not a value registration can read.
+    Param(String),
     /// `[T; Self::N]`, `[T; Prim::N]`, `[T; P::N]` and `[T; <T as Trait>::N]`. The
     /// optional trait path is the qualified spelling's; the rest search the
     /// bounds in scope, exactly as the same path in an expression does.
@@ -907,6 +922,7 @@ impl ArrayLen {
     pub fn describe(&self) -> String {
         match self {
             ArrayLen::Lit(len) => len.to_string(),
+            ArrayLen::Param(name) => name.clone(),
             ArrayLen::Assoc { self_ty, trait_path, name } => {
                 let base = self_ty.spelling();
                 match trait_path {
@@ -984,6 +1000,8 @@ impl TySrc {
             TySrc::Str => "str".to_owned(),
             TySrc::Named(name) => name.clone(),
             TySrc::Path(segments) => segments.join("::"),
+            TySrc::Const(value) => value.to_string(),
+            TySrc::ConstParam(name) => name.clone(),
             TySrc::App { name, args } => {
                 let args: Vec<String> = args.iter().map(|arg| arg.spelling()).collect();
                 format!("{name}<{}>", args.join(", "))
@@ -2240,6 +2258,7 @@ fn fn_tree_of_sig<S: SpanSource>(
                         name: name.clone(),
                         span: lines.span_of(written.span(), file),
                         bounds,
+                        is_const: false,
                     });
                     tree.ty = TySrc::Named(name);
                 }
@@ -2734,6 +2753,56 @@ fn bound_tree(bound: &syn::TypeParamBound) -> BoundTree {
 /// a const-generic parameter or a bound this build does not resolve is carried as a
 /// name for the refusal rather than dropped: a dropped parameter is a type variable
 /// every later phase would mistake for a missing type.
+/// Whether a `const` parameter names `usize`, the one const type this build
+/// reads: an array length is a `usize`, and a const of any other type would be a
+/// value no shape here consumes.
+/// One written type-argument-list entry: a type, a constant (`Cell<T, 3>`), a
+/// const parameter by name (`Cell<T, N>`), or `None` for the two spellings this
+/// build drops — a lifetime, which it erases.
+#[cfg(feature = "syn-frontend")]
+fn generic_arg_src(argument: &syn::GenericArgument) -> Option<TySrc> {
+    match argument {
+        syn::GenericArgument::Type(ty) => Some(ty_src(ty)),
+        syn::GenericArgument::Const(expr) => const_arg_src(expr),
+        _ => None,
+    }
+}
+
+/// The value a const argument wrote: an integer literal, or the name of a const
+/// parameter. Any other expression is a spelling this build does not carry, and
+/// the caller refuses it rather than reading it as a type.
+#[cfg(feature = "syn-frontend")]
+fn const_arg_src(expr: &syn::Expr) -> Option<TySrc> {
+    match expr {
+        syn::Expr::Lit(lit) => match &lit.lit {
+            syn::Lit::Int(int) => int.base10_parse::<u64>().ok().map(TySrc::Const),
+            _ => None,
+        },
+        syn::Expr::Path(path) if path.qself.is_none() => {
+            let segments: Vec<String> = path.path.segments.iter().map(|seg| seg.ident.to_string()).collect();
+            match segments.as_slice() {
+                [name] => Some(TySrc::ConstParam(name.clone())),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+#[cfg(feature = "syn-frontend")]
+fn const_param_type(constant: &syn::ConstParam) -> Option<()> {
+    match &constant.ty {
+        syn::Type::Path(path) if path.qself.is_none() => {
+            let segments: Vec<String> = path.path.segments.iter().map(|seg| seg.ident.to_string()).collect();
+            match segments.as_slice() {
+                [name] if name == "usize" => Some(()),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 #[cfg(feature = "syn-frontend")]
 fn generics_tree<S: SpanSource>(generics: &syn::Generics, lines: &S, file: FileId) -> GenericsTree {
     let mut params = Vec::new();
@@ -2746,6 +2815,7 @@ fn generics_tree<S: SpanSource>(generics: &syn::Generics, lines: &S, file: FileI
                     name: ty.ident.to_string(),
                     span: lines.span_of(ty.ident.span(), file),
                     bounds,
+                    is_const: false,
                 });
             }
             // A lifetime parameter is a generic parameter this build accepts and
@@ -2755,10 +2825,22 @@ fn generics_tree<S: SpanSource>(generics: &syn::Generics, lines: &S, file: FileI
             // `unsupported` name, because there is nothing left for a later phase to
             // have to drop: the parameter list is what survives erasure.
             syn::GenericParam::Lifetime(_) => {}
-            syn::GenericParam::Const(constant) => {
-                let text = format!("the const parameter `{}`", quote::quote!(#constant));
-                unsupported.get_or_insert(text);
-            }
+            // `const N: usize` is a parameter standing for a value. It is the one
+            // const type this build reads: an array length and a repeat count are
+            // `usize`, and a const of any other type would be a value no shape here
+            // consumes. Another type is refused by name rather than carried.
+            syn::GenericParam::Const(constant) => match const_param_type(constant) {
+                Some(()) => params.push(GenericParamTree {
+                    name: constant.ident.to_string(),
+                    span: lines.span_of(constant.ident.span(), file),
+                    bounds: Vec::new(),
+                    is_const: true,
+                }),
+                None => {
+                    let text = format!("a const parameter that is not `usize` (`{}`)", quote::quote!(#constant));
+                    unsupported.get_or_insert(text);
+                }
+            },
         }
     }
     let where_preds = generics.where_clause.as_ref().map(|clause| where_preds_tree(clause, lines, file)).unwrap_or_default();
@@ -3076,9 +3158,9 @@ fn impl_tree<S: SpanSource>(
                     .iter()
                     .filter(|argument| !matches!(argument, syn::GenericArgument::Lifetime(_)))
                 {
-                    match argument {
-                        syn::GenericArgument::Type(ty) => args.push(ty_src(ty)),
-                        _ => read = false,
+                    match generic_arg_src(argument) {
+                        Some(src) => args.push(src),
+                        None => read = false,
                     }
                 }
                 match read {
@@ -3136,6 +3218,16 @@ fn named_ty(name: &str) -> TySrc {
 #[cfg(feature = "syn-frontend")]
 fn array_len_path(path: &syn::ExprPath) -> Option<ArrayLen> {
     let segments = &path.path.segments;
+    // A bare name is either a const parameter of the item or a module-level
+    // constant, and which one it is is a fact about the scope rather than about the
+    // spelling: the length is carried as the name and resolution decides.
+    if path.qself.is_none()
+        && path.path.leading_colon.is_none()
+        && segments.len() == 1
+        && matches!(segments[0].arguments, syn::PathArguments::None)
+    {
+        return Some(ArrayLen::Param(segments[0].ident.to_string()));
+    }
     if let Some(qself) = &path.qself {
         let position = qself.position;
         let items: Vec<String> = segments.iter().skip(position).map(|segment| segment.ident.to_string()).collect();
@@ -3228,9 +3320,9 @@ fn len_expr(expr: &syn::Expr) -> Option<ExprTree> {
                 syn::PathArguments::AngleBracketed(arguments) => {
                     let mut args = Vec::with_capacity(arguments.args.len());
                     for argument in &arguments.args {
-                        match argument {
-                            syn::GenericArgument::Type(ty) => args.push(ty_src(ty)),
-                            _ => return None,
+                        match generic_arg_src(argument) {
+                            Some(src) => args.push(src),
+                            None => return None,
                         }
                     }
                     args
@@ -3330,18 +3422,20 @@ fn ty_src(ty: &syn::Type) -> TySrc {
                     let mut args = Vec::with_capacity(arguments.args.len());
                     for argument in &arguments.args {
                         match argument {
-                            syn::GenericArgument::Type(ty) => args.push(ty_src(ty)),
                             // `Metadata<'static>` is `Metadata`: a lifetime argument
                             // names how long a borrow in the type lives, and this
                             // build erases lifetimes, so it is dropped here rather
                             // than counted as an argument of the type.
                             syn::GenericArgument::Lifetime(_) => {}
-                            _other => {
-                                // An associated-type binding or a const argument: a
-                                // type this build does not have, carried whole so the
-                                // refusal quotes it.
-                                return TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty)));
-                            }
+                            _ => match generic_arg_src(argument) {
+                                Some(src) => args.push(src),
+                                None => {
+                                    // An associated-type binding: a type this build
+                                    // does not have, carried whole so the refusal
+                                    // quotes it.
+                                    return TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty)));
+                                }
+                            },
                         }
                     }
                     // `Metadata<'a>` is `Metadata` once the lifetime is erased:
@@ -4011,17 +4105,19 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             if let Some(written) = &call.turbofish {
                 for arg in &written.args {
                     match arg {
-                        syn::GenericArgument::Type(ty) => type_args.push(ty_src(ty)),
                         syn::GenericArgument::Lifetime(_) => {}
-                        other => {
-                            return ExprTree {
-                                span,
-                                kind: ExprKind::Unsupported(format!(
-                                    "the method call `{}` (a turbofish argument that is not a type)",
-                                    quote::quote!(#call)
-                                )),
-                            };
-                        }
+                        _ => match generic_arg_src(arg) {
+                            Some(src) => type_args.push(src),
+                            None => {
+                                return ExprTree {
+                                    span,
+                                    kind: ExprKind::Unsupported(format!(
+                                        "the method call `{}` (a turbofish argument that is not a type)",
+                                        quote::quote!(#call)
+                                    )),
+                                };
+                            }
+                        },
                     }
                 }
             }
@@ -4192,14 +4288,14 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                     }
                     if let Some(arguments) = leading_args.first() {
                         for argument in &arguments.args {
-                            match argument {
-                                syn::GenericArgument::Type(ty) => type_args.push(ty_src(ty)),
-                                other => {
+                            match generic_arg_src(argument) {
+                                Some(src) => type_args.push(src),
+                                None => {
                                     return ExprTree {
                                         span,
                                         kind: ExprKind::Unsupported(format!(
                                             "a call whose type arguments include `{}`",
-                                            quote::quote!(#other)
+                                            quote::quote!(#argument)
                                         )),
                                     };
                                 }
@@ -6571,12 +6667,13 @@ mod tests {
             other => panic!("a struct, got {other:?}"),
         };
         assert_eq!(struct_ty, TySrc::Array { elem: Box::new(TySrc::Int(IntTy::U8)), len: ArrayLen::Lit(4) });
-        // A length that is a constant expression is carried for registration, which
-        // folds it against the constants it has read: `[u8; LEN]` names one.
+        // A length written as a bare name is carried *as a name*, because which of
+        // two things it is is a fact about the scope: a const parameter of the item
+        // (`[u64; N]`) or a module-level constant registration folds (`[u8; LEN]`).
         let two = parsed("fn f() -> [u8; LEN] { }\n");
         let g = fn_of(&two);
         match &g.ret {
-            TySrc::Array { len: ArrayLen::Expr(expr), .. } => assert_eq!(len_expr_spelling(expr), "LEN", "{:?}", g.ret),
+            TySrc::Array { len: ArrayLen::Param(name), .. } => assert_eq!(name, "LEN", "{:?}", g.ret),
             other => panic!("a carried length, got {other:?}"),
         }
         // A length that is a call is carried like any other shape the front end
