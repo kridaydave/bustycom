@@ -2,6 +2,7 @@
 // compiler with `--version`, read its stdout, split the answer on dots, parse a
 // number out of it — plus the child's exit code and both of its streams, which
 // is what makes the spawn part of the run observable.
+use std::ffi::OsString;
 use std::process::{Command, ExitStatus};
 use std::str;
 
@@ -43,8 +44,12 @@ fn main() {
         None => println!("short=none"),
     }
 
-    let words = ["-c", "printf out; printf err >&2; exit 4"];
-    let out = Command::new("sh").args(&words).output().unwrap();
+    // `args` takes the owned form this build declares — a vector of `OsString`,
+    // which rustc's `S: AsRef<OsStr>` bound accepts as well.
+    let mut words: Vec<OsString> = Vec::new();
+    words.push(OsString::from("-c"));
+    words.push(OsString::from("printf out; printf err >&2; exit 4"));
+    let out = Command::new("sh").args(words).output().unwrap();
     println!("code={}", code_of(out.status));
     println!("ok={}", out.status.success());
     println!("stdout={}", str::from_utf8(&out.stdout).unwrap());

@@ -946,74 +946,20 @@ impl<'a> Checker<'a> {
     /// element taken *out* of the vector, so the next call answers with the one
     /// after it. The rest shift down, which keeps the binding in its own order for
     /// anything that reads it afterwards — that is what a name is for.
+    /// `it.next()`: the first element, with every element after it moved down one
+    /// place. The shift is one backend step rather than a loop of index writes,
+    /// because a write releases what the slot held: for an element that owns a
+    /// buffer — an `OsString`, a `String` — that would release the buffer its
+    /// neighbour now owns.
     fn take_first(&mut self, it: TPlace, elem: ElemTy, span: Span) -> TBlock {
         let vec_ty = Ty::Vec { elem };
         let option = Ty::Option { elem };
-        let len = TExpr { ty: usize_ty(), span, kind: TExprKind::Len(Box::new(read_place(&it, vec_ty, span))) };
-        let empty = compare(BinOp::Eq, len.clone(), int(0, usize_ty(), span), span);
-        let nothing = TBlock {
-            stmts: Vec::new(),
-            tail: Some(Box::new(TExpr { ty: option, span, kind: TExprKind::None { elem } })),
-            ty: option,
-            diverges: false,
-        };
-        let first = self.mint(elem.ty(), false, span);
-        let i = self.mint(usize_ty(), true, span);
-        let element = TExpr {
-            ty: elem.ty(),
-            span,
-            kind: TExprKind::Index { base: it.clone(), index: Box::new(int(0, usize_ty(), span)) },
-        };
-        let next = add(read(i, usize_ty(), span), int(1, usize_ty(), span), span);
-        let more = compare(BinOp::Lt, next.clone(), len.clone(), span);
-        let moved = TExpr { ty: elem.ty(), span, kind: TExprKind::Index { base: it.clone(), index: Box::new(next) } };
-        let shift = TExpr {
-            ty: Ty::Unit,
-            span,
-            kind: TExprKind::IndexAssign {
-                base: it.clone(),
-                index: Box::new(read(i, usize_ty(), span)),
-                value: Box::new(moved),
-            },
-        };
-        let step_it = assign(i, add(read(i, usize_ty(), span), int(1, usize_ty(), span), span), span);
-        let shift_body = TBlock {
-            stmts: vec![TStmt::Expr(shift), step_it],
-            tail: None,
-            ty: Ty::Unit,
-            diverges: false,
-        };
-        let shifted = TExpr { ty: Ty::Unit, span, kind: TExprKind::While { cond: Box::new(more), body: shift_body } };
-        let popped = TExpr {
-            ty: Ty::Option { elem },
-            span,
-            kind: TExprKind::VecPop(Box::new(read_place(&it, vec_ty, span))),
-        };
-        let taken = TBlock {
-            stmts: vec![
-                TStmt::Let { local: first, init: Some(element) },
-                TStmt::Let { local: i, init: Some(int(0, usize_ty(), span)) },
-                TStmt::Expr(shifted),
-                TStmt::Expr(popped),
-            ],
-            tail: Some(Box::new(TExpr {
-                ty: option,
-                span,
-                kind: TExprKind::Some(Box::new(read(first, elem.ty(), span))),
-            })),
-            ty: option,
-            diverges: false,
-        };
         TBlock {
             stmts: Vec::new(),
             tail: Some(Box::new(TExpr {
                 ty: option,
                 span,
-                kind: TExprKind::If {
-                    cond: Box::new(empty),
-                    then: nothing,
-                    otherwise: Some(Box::new(TExpr { ty: option, span, kind: TExprKind::Block(taken) })),
-                },
+                kind: TExprKind::VecNext(Box::new(read_place(&it, vec_ty, span))),
             })),
             ty: option,
             diverges: false,

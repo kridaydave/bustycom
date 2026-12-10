@@ -1423,6 +1423,7 @@ pub mod std {
     }
 
     pub mod process {
+        use crate::std::ffi::OsString;
         use crate::std::io::Error;
         use crate::std::result::Result;
 
@@ -1463,7 +1464,18 @@ pub mod std {
             }
 
             /// Every argument in `args`, in order.
-            pub fn args(&mut self, args: &[&str]) -> &mut Command {
+            ///
+            /// rustc's takes `I: IntoIterator<Item = S>` for any `S: AsRef<OsStr>`,
+            /// which admits a borrowed slice of `&str` and an owned vector alike.
+            /// This build lays a `&str` and an `OsString` out at different widths
+            /// and has no `AsRef` dispatch to read an item with, so it declares the
+            /// owned form: a `Vec<OsString>` or an array of them, consumed by value.
+            /// A borrowed slice of `&str` is refused by name rather than answered
+            /// with the wrong stride.
+            pub fn args<I>(&mut self, args: I) -> &mut Command
+            where
+                I: IntoIterator<Item = OsString>,
+            {
                 loop {}
             }
 
@@ -1624,13 +1636,14 @@ pub fn classify(store: &mut busty_store::Store, res: &busty_resolve::Resolution,
         diags.not_built(span, "the prelude's `std` module did not register");
         return false;
     };
-    let (Some(fs), Some(io), Some(str_mod), Some(result_mod), Some(option_mod), Some(env_mod)) = (
+    let (Some(fs), Some(io), Some(str_mod), Some(result_mod), Some(option_mod), Some(env_mod), Some(iter_mod)) = (
         module(std_mod, "fs"),
         module(std_mod, "io"),
         module(std_mod, "str"),
         module(std_mod, "result"),
         module(std_mod, "option"),
         module(std_mod, "env"),
+        module(std_mod, "iter"),
     ) else {
         diags.not_built(span, "a prelude module did not register");
         return false;
@@ -1663,6 +1676,7 @@ pub fn classify(store: &mut busty_store::Store, res: &busty_resolve::Resolution,
     let fs_create_dir = item(fs, "create_dir", false);
     let fs_remove_dir = item(fs, "remove_dir", false);
     let str_error = item(io, "__busty_strerror", false);
+    let iter_once = item(iter_mod, "once", false);
     let fs_create_dir_all = item(fs, "create_dir_all", false);
     let fs_remove_file = item(fs, "remove_file", false);
     let fs_write = item(fs, "write", false);
@@ -1795,6 +1809,7 @@ pub fn classify(store: &mut busty_store::Store, res: &busty_resolve::Resolution,
         seek_from,
         utf8_error,
         split,
+        iter_once,
         parse_error,
         command,
         output,

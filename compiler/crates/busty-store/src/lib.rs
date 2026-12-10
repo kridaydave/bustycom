@@ -491,6 +491,9 @@ pub struct Prelude {
     /// `std::str::Split`: what `split(char)` answers, and the type `next` is
     /// found on.
     pub split: DefId,
+    /// `std::iter::once`: the one-item vector a build script chains with, and a
+    /// call the checker rewrites rather than a body it checks.
+    pub iter_once: DefId,
     /// `std::str::ParseIntError`: the `Err` arm of an integer `parse`.
     pub parse_error: DefId,
     /// `std::process::{Command, Output, ExitStatus}`.
@@ -1565,6 +1568,14 @@ impl Store {
     pub fn intrinsic(&self, def: DefId) -> Option<Intrinsic> {
         let (_, code) = self.intrinsics.iter().find(|(id, _)| *id == def).copied()?;
         Intrinsic::from_code(code)
+    }
+
+    /// The code an intrinsic def was registered under. An instantiation of an
+    /// intrinsic is the same primitive under a new def, so the checker registers the
+    /// instance here and every later phase — MIR lowers the call to
+    /// [`busty_mir::Callee::Intrinsic`] — finds it by the same lookup.
+    pub fn intrinsic_code(&self, def: DefId) -> Option<u8> {
+        self.intrinsics.iter().find(|(id, _)| *id == def).map(|(_, code)| *code)
     }
 
     /// One def's name, as lowering interned it.

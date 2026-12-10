@@ -226,6 +226,12 @@ pub enum Rvalue {
     /// The tag is what the result's `Option<T>` is; the length shrinks by one when
     /// it does.
     Pop(Place),
+    /// `v.next()`: the first live element, and the elements after it moved down
+    /// one place so the vector holds the rest of a materialised iterator. The tag
+    /// is what the result's `Option<T>` is, and the length shrinks by one when it
+    /// is set. The vacated last slot is past the new length, so no glue runs over
+    /// it — the element it held was moved down by the copy, not copied.
+    PopFront(Place),
     /// `Some(value)`: the tag set, the payload written.
     OptionSome(Operand),
     /// `None`: the tag alone.
@@ -361,7 +367,8 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         | Rvalue::OptionNone { .. }
         | Rvalue::VecNew { .. }
         | Rvalue::Capacity(_)
-        | Rvalue::Pop(_) => Vec::new(),
+        | Rvalue::Pop(_)
+        | Rvalue::PopFront(_) => Vec::new(),
     }
 }
 
@@ -1419,6 +1426,12 @@ impl Builder<'_> {
                 self.assign(temp, Rvalue::Pop(place));
                 Ok(Operand::Copy(temp))
             }
+            TExprKind::VecNext(inner) => {
+                let place = self.receiver_place(inner)?.0;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::PopFront(place));
+                Ok(Operand::Copy(temp))
+            }
             TExprKind::VecClear(base) => {
                 self.emit(Statement::Clear { base: self.place(base) });
                 Ok(Operand::Unit)
@@ -1761,6 +1774,84 @@ impl Builder<'_> {
                 self.switch_to(join);
                 Ok(Operand::Copy(dest))
             }
+            // `o.filter(f)`: the tag decides, and the predicate runs only where
+            // there is a payload to test.
+            TExprKind::OptionFilter { option, predicate } => {
+                let value = self.lower_expr(option)?;
+                let held = self.temp(option.ty);
+                self.assign(held, Rvalue::Use(value));
+                let callee = self.lower_expr(predicate)?;
+                let callee_ty = predicate.ty;
+                let Ty::Option { elem } = option.ty else { return Err(()) };
+                let some_bb = self.new_block();
+                let none_bb = self.new_block();
+                let keep_bb = self.new_block();
+                let join = self.new_block();
+                let dest = self.temp(expr.ty);
+                let tag = self.temp(Ty::Bool);
+                self.assign(tag, Rvalue::OptionTag { value: Operand::Copy(held), negated: false });
+                self.terminate(Terminator::Switch { cond: Operand::Copy(tag), then_bb: some_bb, else_bb: none_bb });
+                self.switch_to(some_bb);
+                let payload = self.temp(elem.ty());
+                self.assign(payload, Rvalue::OptionPayload(Operand::Copy(held)));
+                let borrowed_ty = match elem {
+                    busty_store::ElemTy::Adt(def) => Ty::Ref { def, mutable: false },
+                    other => Ty::PrimRef { elem: other, mutable: false },
+                };
+                let borrowed = self.temp(borrowed_ty);
+                self.assign(borrowed, Rvalue::Borrow(Place { local: payload, projections: Vec::new() }));
+                let callee = match callee_ty {
+                    Ty::FnItem(def) => Callee::Func(def),
+                    Ty::FnPtr(_) => Callee::Ptr(callee),
+                    Ty::Closure(_) => Callee::Closure(callee),
+                    _ => return Err(()),
+                };
+                let keeps = self.temp(Ty::Bool);
+                self.assign(keeps, Rvalue::Call { callee, args: vec![Operand::Copy(borrowed)] });
+                self.terminate(Terminator::Switch { cond: Operand::Copy(keeps), then_bb: keep_bb, else_bb: none_bb });
+                self.switch_to(keep_bb);
+                self.assign(dest, Rvalue::OptionSome(Operand::Copy(payload)));
+                self.terminate(Terminator::Goto(join));
+                self.switch_to(none_bb);
+                self.assign(dest, Rvalue::OptionNone { elem });
+                self.terminate(Terminator::Goto(join));
+                self.switch_to(join);
+                Ok(Operand::Copy(dest))
+            }
+            // `o.into_iter()`: a vector of one, or an empty one.
+            TExprKind::OptionIntoIter { option } => {
+                let value = self.lower_expr(option)?;
+                let held = self.temp(option.ty);
+                self.assign(held, Rvalue::Use(value));
+                let Ty::Option { elem } = option.ty else { return Err(()) };
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::VecNew { elem });
+                let some_bb = self.new_block();
+                let join = self.new_block();
+                let tag = self.temp(Ty::Bool);
+                self.assign(tag, Rvalue::OptionTag { value: Operand::Copy(held), negated: false });
+                self.terminate(Terminator::Switch { cond: Operand::Copy(tag), then_bb: some_bb, else_bb: join });
+                self.switch_to(some_bb);
+                let payload = self.temp(elem.ty());
+                self.assign(payload, Rvalue::OptionPayload(Operand::Copy(held)));
+                self.emit(Statement::Push { base: Place { local: dest, projections: Vec::new() }, value: Operand::Copy(payload) });
+                self.terminate(Terminator::Goto(join));
+                self.switch_to(join);
+                Ok(Operand::Copy(dest))
+            }
+            // `a.chain(b)`: one vector holding `a`'s elements and then `b`'s. Both
+            // are consumed — the elements are read out by index, which is the copy
+            // a by-value `for` makes, and the buffers go back without element glue.
+            // `iter::once(v)`: a vector with one element in it.
+            TExprKind::VecOnce { value } => {
+                let Ty::Vec { elem } = expr.ty else { return Err(()) };
+                let inner = self.lower_expr(value)?;
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::VecWithCapacity { elem, cap: Operand::Int(1, Ty::Int(IntTy::Usize)) });
+                self.emit(Statement::Push { base: Place { local: dest, projections: Vec::new() }, value: inner });
+                Ok(Operand::Copy(dest))
+            }
+            TExprKind::VecChain { first, second } => self.lower_vec_chain(expr, first, second),
             TExprKind::StrSplit { value, sep } => {
                 let text = self.lower_expr(value)?;
                 let separator = self.lower_expr(sep)?;
@@ -2886,6 +2977,60 @@ impl Builder<'_> {
         Ok(Operand::Unit)
     }
 
+    /// `a.chain(b)` over two vectors: `a`'s elements, then `b`'s, in one buffer.
+    fn lower_vec_chain(&mut self, expr: &TExpr, first: &TExpr, second: &TExpr) -> Result<Operand, ()> {
+        let Ty::Vec { elem } = expr.ty else { return Err(()) };
+        let one = self.lower_expr(first)?;
+        let left = self.temp(first.ty);
+        self.assign(left, Rvalue::Use(one));
+        let two = self.lower_expr(second)?;
+        let right = self.temp(second.ty);
+        self.assign(right, Rvalue::Use(two));
+        let left_place = Place { local: left, projections: Vec::new() };
+        let right_place = Place { local: right, projections: Vec::new() };
+        let usize_ty = Ty::Int(IntTy::Usize);
+        let cap = self.temp(usize_ty);
+        let left_len = self.temp(usize_ty);
+        self.assign(left_len, Rvalue::Len(left_place.clone()));
+        let right_len = self.temp(usize_ty);
+        self.assign(right_len, Rvalue::Len(right_place.clone()));
+        self.assign(cap, Rvalue::Binary(BinOp::Add, Operand::Copy(left_len), Operand::Copy(right_len)));
+        let dest = self.temp(expr.ty);
+        self.assign(dest, Rvalue::VecWithCapacity { elem, cap: Operand::Copy(cap) });
+        let dest_place = Place { local: dest, projections: Vec::new() };
+        // Both halves are released without element glue: every element moved into
+        // the result, which is the contract a by-value `for` uses.
+        self.drops.push(left);
+        self.drops.push(right);
+        for (source, len) in [(left_place.clone(), left_len), (right_place.clone(), right_len)] {
+            let index = self.temp(usize_ty);
+            self.assign(index, Rvalue::Use(Operand::Int(0, usize_ty)));
+            let head = self.new_block();
+            let body = self.new_block();
+            let step = self.new_block();
+            let exit = self.new_block();
+            self.terminate(Terminator::Goto(head));
+            self.switch_to(head);
+            let cond = self.temp(Ty::Bool);
+            self.assign(cond, Rvalue::Binary(BinOp::Lt, Operand::Copy(index), Operand::Copy(len)));
+            self.terminate(Terminator::Switch { cond: Operand::Copy(cond), then_bb: body, else_bb: exit });
+            self.switch_to(body);
+            let element = self.temp(elem.ty());
+            self.assign(element, Rvalue::Index { base: source, index: Operand::Copy(index) });
+            self.emit(Statement::Push { base: dest_place.clone(), value: Operand::Copy(element) });
+            self.terminate(Terminator::Goto(step));
+            self.switch_to(step);
+            self.assign(index, Rvalue::Binary(BinOp::Add, Operand::Copy(index), Operand::Int(1, usize_ty)));
+            self.terminate(Terminator::Goto(head));
+            self.switch_to(exit);
+        }
+        self.drops.pop();
+        self.drops.pop();
+        self.emit(Statement::ReleaseVec { base: left_place });
+        self.emit(Statement::ReleaseVec { base: right_place });
+        Ok(Operand::Copy(dest))
+    }
+
     /// `for part in text.split(c)`: one `Split::next` per turn, borrowed as the
     /// `&mut Split` that call takes, and the turn is over when it answers `None`.
     fn lower_for_split(&mut self, var: busty_typeck::LocalId, split: &TExpr, body: &TBlock) -> Result<Operand, ()> {
@@ -3369,7 +3514,9 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                         Rvalue::StrLit { .. } => {}
                         Rvalue::VecNew { .. } => {}
                         Rvalue::VecWithCapacity { cap, .. } => read.extend(operand_local(cap)),
-                        Rvalue::Capacity(place) | Rvalue::Pop(place) => read.push(place.local),
+                        Rvalue::Capacity(place) | Rvalue::Pop(place) | Rvalue::PopFront(place) => {
+                            read.push(place.local)
+                        }
                         Rvalue::OptionTag { value, .. } => read.extend(operand_local(value)),
                     }
                 }
