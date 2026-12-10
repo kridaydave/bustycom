@@ -227,3 +227,4 @@ generic_trait_object.rs	E0107	missing generics for trait `Push`
 const_argument_at_type_slot.rs	BUSTY002	written where the type parameter `T` of `Buf` expects a type
 const_parameter_at_type_slot.rs	BUSTY002	used where a type is expected
 const_parameter_as_value.rs	BUSTY002	reads the const parameter `N` as a value
+compound_assignment_to_a_call.rs	BUSTY002	a compound assignment to `slots [index_of ()]`

@@ -4228,6 +4228,36 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             value: Box::new(expr_tree(&cast.expr, lines, file)),
             ty: ty_src(&cast.ty),
         })),
+        syn::Expr::Binary(binary) if assign_op(&binary.op).is_some() => {
+            // `a op= b` is `a = a op b`, and that desugaring reads the place twice
+            // where rustc reads it once. It is exact for a place with no side
+            // effect, so a place that has one is refused by name rather than
+            // evaluated twice: a silently different program is the one thing worse
+            // than a refusal.
+            if !side_effect_free(&binary.left) {
+                let place = &binary.left;
+                return ExprTree {
+                    span,
+                    kind: ExprKind::Unsupported(format!(
+                        "a compound assignment to `{}` (reading that place twice would evaluate it twice)",
+                        quote::quote!(#place)
+                    )),
+                };
+            }
+            let op = assign_op(&binary.op).expect("guarded above");
+            let desugared = syn::Expr::Assign(syn::ExprAssign {
+                attrs: Vec::new(),
+                left: binary.left.clone(),
+                eq_token: Default::default(),
+                right: Box::new(syn::Expr::Binary(syn::ExprBinary {
+                    attrs: Vec::new(),
+                    left: binary.left.clone(),
+                    op,
+                    right: binary.right.clone(),
+                })),
+            });
+            return expr_tree(&desugared, lines, file);
+        }
         syn::Expr::Binary(binary) => {
             let Some(op) = binop(binary.op) else {
                 return ExprTree {
@@ -7696,6 +7726,45 @@ fn arena_shape(expr: &syn::Expr) -> &'static str {
         syn::Expr::While(_) => "a while loop",
         syn::Expr::Yield(_) => "a yield",
         _ => "an expression",
+    }
+}
+
+/// The plain operator a compound assignment stands for: `^=` is `^`, and the
+/// desugaring below writes `a = a ^ b`.
+#[cfg(feature = "syn-frontend")]
+fn assign_op(op: &syn::BinOp) -> Option<syn::BinOp> {
+    Some(match op {
+        syn::BinOp::AddAssign(_) => syn::BinOp::Add(Default::default()),
+        syn::BinOp::SubAssign(_) => syn::BinOp::Sub(Default::default()),
+        syn::BinOp::MulAssign(_) => syn::BinOp::Mul(Default::default()),
+        syn::BinOp::DivAssign(_) => syn::BinOp::Div(Default::default()),
+        syn::BinOp::RemAssign(_) => syn::BinOp::Rem(Default::default()),
+        syn::BinOp::BitXorAssign(_) => syn::BinOp::BitXor(Default::default()),
+        syn::BinOp::BitAndAssign(_) => syn::BinOp::BitAnd(Default::default()),
+        syn::BinOp::BitOrAssign(_) => syn::BinOp::BitOr(Default::default()),
+        syn::BinOp::ShlAssign(_) => syn::BinOp::Shl(Default::default()),
+        syn::BinOp::ShrAssign(_) => syn::BinOp::Shr(Default::default()),
+        _ => return None,
+    })
+}
+
+/// Whether reading this expression twice is the same as reading it once. A name, a
+/// field of one, an index of them, a dereference and a cast are; a call, a method
+/// call, a block or an assignment is not.
+#[cfg(feature = "syn-frontend")]
+fn side_effect_free(expr: &syn::Expr) -> bool {
+    match expr {
+        syn::Expr::Lit(_) => true,
+        syn::Expr::Path(path) => {
+            path.qself.is_none()
+                && path.path.segments.iter().all(|segment| matches!(segment.arguments, syn::PathArguments::None))
+        }
+        syn::Expr::Field(field) => side_effect_free(&field.base),
+        syn::Expr::Index(index) => side_effect_free(&index.expr) && side_effect_free(&index.index),
+        syn::Expr::Paren(paren) => side_effect_free(&paren.expr),
+        syn::Expr::Cast(cast) => side_effect_free(&cast.expr),
+        syn::Expr::Unary(unary) => matches!(unary.op, syn::UnOp::Deref(_)) && side_effect_free(&unary.expr),
+        _ => false,
     }
 }
 
