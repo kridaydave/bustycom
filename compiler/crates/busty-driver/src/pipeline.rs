@@ -1507,21 +1507,38 @@ pub struct Session {
     pub tree_live: u64,
 }
 
-/// One lowered body: the statement tree the item pass reads, and the names its
-/// parameters were declared with.
+/// One lowered body: where its bytes live, and the names its parameters were
+/// declared with.
+///
+/// A body the front end stripped arrives as a twelve-byte span into a source
+/// the session keeps for the whole compile; the item pass re-reads it — one
+/// body at a time — and drops the tree before the next item, so no body's AST
+/// is resident while another's is checked, templates included. A body with no
+/// source behind it (a macro's or a derive's output, or a `const fn` the
+/// evaluator needs before the item pass) keeps its tree here, and only those.
 #[derive(Clone)]
 pub struct LoweredBody {
+    pub span: Option<busty_syntax::BodySpan>,
     pub ast: BodyTree,
     pub params: Vec<ParamName>,
+    /// The macro scope of the item this body belongs to, recorded at lowering:
+    /// the scope the expander must be pointed at before this body's macros are
+    /// expanded in the item pass, which is where a deferred body's expansion
+    /// now happens. `None` for an eagerly expanded body.
+    pub scope: Option<busty_syntax::MacroScope>,
 }
 
 impl LoweredBody {
     /// What this body holds, as capacity bytes — a **lower bound**, and labelled
-    /// as one. The tree's share is [`BodyTree::capacity_bytes`], the same formula
-    /// the parsed tree's own row is counted with, so the copy a lowering that
-    /// cloned would leave behind and the body table it writes are one basis.
+    /// as one. A deferred body's tree is empty and its cost is its span and its
+    /// parameter names; an eager body's share is [`BodyTree::capacity_bytes`],
+    /// the same formula the parsed tree's own row is counted with, so the copy
+    /// a lowering that cloned would leave behind and the body table it writes
+    /// are one basis.
     pub fn resident_bytes(&self) -> u64 {
-        self.ast.capacity_bytes() + busty_span::vec_capacity_bytes(&self.params)
+        self.ast.capacity_bytes()
+            + busty_span::vec_capacity_bytes(&self.params)
+            + self.span.map(|_| std::mem::size_of::<busty_syntax::BodySpan>() as u64).unwrap_or(0)
     }
 }
 
@@ -1950,10 +1967,16 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // still hold their `const fn` bodies; read after it, while signatures register.
     let const_fns;
     {
-        // Every body, in every module: an `impl` block's functions are bodies like
-        // any other, and a macro in one has to be expanded or refused before a
-        // later phase sees it. The expansion writes each body back in place, so a
-        // refusal is the only thing that can stop the phase.
+        // Every body this phase expands, in every module: an `impl` block's
+        // functions are bodies like any other, and a macro in one has to be
+        // expanded or refused before a later phase sees it. Bodies the front
+        // end stripped (`body_span` set) are the exception: their trees are
+        // empty here, and the item pass re-reads and expands each one as it
+        // reaches it — one at a time, dropped before the next — which is
+        // also where a refusal in a deferred body stops the pass. `const fn`
+        // bodies are materialised eagerly just below, because the evaluator
+        // reads them while signatures register, and expanding them here is
+        // what keeps that read honest.
         let ok = expand_bodies(&mut parsed.items, &mut *s.expansion, &mut s.diags);
         accounted_ast(s, &parsed.items);
         s.stamps.stamp(Phase::Expand, &s.store, &s.preludes());
@@ -1975,7 +1998,12 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         }
         // The `const fn` bodies are read while signatures register, and lowering
         // moves every body out of the parsed tree first: the table is taken here,
-        // from the last point at which the trees still hold their bodies.
+        // from the last point at which the trees still hold their bodies. A
+        // stripped `const fn` body is re-read here, once, and kept eager: it is
+        // the one body shape the evaluator needs before the item pass exists.
+        if !materialise_const_fns(s, &mut parsed.items) {
+            return stop_at(s, inv, Phase::Expand, input_path.as_deref());
+        }
         const_fns = busty_resolve::const_fns(&parsed.items);
         // The token streams are what a `macro_rules!` matcher reads, and expansion
         // is over: nothing below this line looks at an item's source again, so the
@@ -2216,14 +2244,21 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         if s.store.defs.get(job.instance as usize).map(|row| Some(row.file) != s.prelude_file).unwrap_or(true) {
             s.items_checked += 1;
         }
-        // A non-generic body is taken out of the session and dropped when its
-        // object exists. A *template* is cloned instead, because the next call site
-        // checks it again: its AST is therefore resident for the whole compilation,
-        // which is the one residency cost generics add and is stated in
-        // `docs/busty-compiler-architecture.md` rather than hidden here.
+        // One body at a time. A deferred body is re-read from its span in the
+        // source the session keeps, expanded under its item's scope, and
+        // dropped with its object — for a template too, which re-reads the
+        // same bytes per instantiation instead of keeping its tree resident
+        // for the compile. An eager body (a macro's, a derive's, a `const fn`
+        // materialised for its evaluator) is taken out of its slot, or cloned
+        // for a template, exactly as bodies were before spans existed.
         // The parameter names lowering carried: read before the body is taken,
         // because a body taken out of its slot takes them with it.
-        let Some(params) = s.bodies.get(job.body as usize).and_then(|slot| slot.as_ref()).map(|lowered| lowered.params.clone()) else {
+        let Some((params, deferred, scope)) = s
+            .bodies
+            .get(job.body as usize)
+            .and_then(|slot| slot.as_ref())
+            .map(|lowered| (lowered.params.clone(), lowered.span, lowered.scope.clone()))
+        else {
             s.diags.error(
                 Code::NOT_BUILT,
                 Span::DUMMY,
@@ -2231,28 +2266,56 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             );
             return finish(s, inv, input_path.as_deref());
         };
-        let ast = match job.args.is_empty() {
-            true => match s.bodies.get_mut(job.body as usize).and_then(|slot| slot.take()) {
-                Some(lowered) => lowered.ast,
-                None => {
-                    s.diags.error(
-                        Code::NOT_BUILT,
-                        Span::DUMMY,
-                        format!("body {} was lowered and has no statement tree: lowering and the body table disagree", job.body),
-                    );
+        let ast = match deferred {
+            Some(span) => {
+                let Some(src) = s.sources.get(span.file).map(|file| file.src[span.lo as usize..span.hi as usize].to_owned()) else {
+                    s.diags.error(Code::NOT_BUILT, Span::DUMMY, format!("body {} names a file the session does not hold", job.body));
                     return finish(s, inv, input_path.as_deref());
+                };
+                let mut body = match busty_syntax::parse_body(span.file, &src, &mut s.diags) {
+                    Some(body) => body,
+                    None => {
+                        s.diags.error(
+                            Code::NOT_BUILT,
+                            Span::DUMMY,
+                            format!("body {} does not re-read from its span: stripping and the item pass disagree", job.body),
+                        );
+                        return finish(s, inv, input_path.as_deref());
+                    }
+                };
+                busty_syntax::rebase_body(&mut body, span.lo);
+                // The body's macros expand here, under the scope of the item
+                // that wrote them — the expansion the crate-wide pass used to
+                // do while every tree was resident.
+                s.expansion.set_scope(scope);
+                match s.expansion.expand_body(&body, &mut s.diags) {
+                    Some(expanded) => expanded,
+                    None => return finish(s, inv, input_path.as_deref()),
                 }
-            },
-            false => match s.bodies.get(job.body as usize).and_then(|slot| slot.as_ref()) {
-                Some(lowered) => lowered.ast.clone(),
-                None => {
-                    s.diags.error(
-                        Code::NOT_BUILT,
-                        Span::DUMMY,
-                        format!("body {} was lowered and has no statement tree: lowering and the body table disagree", job.body),
-                    );
-                    return finish(s, inv, input_path.as_deref());
-                }
+            }
+            None => match job.args.is_empty() {
+                true => match s.bodies.get_mut(job.body as usize).and_then(|slot| slot.take()) {
+                    Some(lowered) => lowered.ast,
+                    None => {
+                        s.diags.error(
+                            Code::NOT_BUILT,
+                            Span::DUMMY,
+                            format!("body {} was lowered and has no statement tree: lowering and the body table disagree", job.body),
+                        );
+                        return finish(s, inv, input_path.as_deref());
+                    }
+                },
+                false => match s.bodies.get(job.body as usize).and_then(|slot| slot.as_ref()) {
+                    Some(lowered) => lowered.ast.clone(),
+                    None => {
+                        s.diags.error(
+                            Code::NOT_BUILT,
+                            Span::DUMMY,
+                            format!("body {} was lowered and has no statement tree: lowering and the body table disagree", job.body),
+                        );
+                        return finish(s, inv, input_path.as_deref());
+                    }
+                },
             },
         };
         let self_ty = match resolution.self_ty_of_method(job.template) {
@@ -3286,8 +3349,11 @@ fn append_test_harness(s: &mut Session, items: &mut Vec<ItemTree>) -> bool {
         return false;
     };
     // The harness is parsed after the crate has been expanded, so its own
-    // `println!`s are expanded here — this pass is the only expander that will
-    // see them.
+    // `println!`s would once have been expanded here. They are deferred bodies
+    // now (stripped parses), so the item pass expands them like any other body
+    // under their (empty) scope; this call expands only eager bodies among
+    // them, of which there are none, and stays as the refusal check for a
+    // harness shape that arrives eager.
     if !expand_bodies(&mut parsed.items, &mut *s.expansion, &mut s.diags) {
         return false;
     }
@@ -3655,7 +3721,8 @@ fn lower(s: &mut Session, items: &mut [ItemTree]) {
                         span: param.span,
                     })
                     .collect();
-                lower_body(s, def, Some(std::mem::take(&mut f.body)), params);
+                let scope = item.scope.clone();
+                lower_body(s, def, f, params, scope);
             }
             ItemData::Trait(tree) => {
                 // A trait declares names and promises bodies it has none of: the
@@ -3711,8 +3778,8 @@ fn lower(s: &mut Session, items: &mut [ItemTree]) {
                         mutable: param.mutable,
                         span: param.span,
                     }));
-                    let body = Some(std::mem::take(&mut method.body));
-                    lower_body(s, method_def, body, params);
+                    let scope = item.scope.clone();
+                    lower_body(s, method_def, method, params, scope);
                 }
             }
             ItemData::Struct(structure) => {
@@ -3803,12 +3870,19 @@ fn expand_bodies(items: &mut [ItemTree], expansion: &mut dyn Expand, diags: &mut
         // The item's place is the scope its body's calls resolve in.
         expansion.set_scope(item.scope.clone());
         match &mut item.data {
-            ItemData::Fn(f) => match expansion.expand_body(&f.body, diags) {
+            // A deferred body has no tree to expand yet: the item pass
+            // re-reads it and expands it there, under this item's scope.
+            // Expanding an empty tree here would expand nothing and claim
+            // the work was done.
+            ItemData::Fn(f) if f.body_span.is_none() => match expansion.expand_body(&f.body, diags) {
                 Some(body) => f.body = body,
                 None => ok = false,
             },
             ItemData::Impl(tree) => {
                 for method in &mut tree.methods {
+                    if method.body_span.is_some() {
+                        continue;
+                    }
                     match expansion.expand_body(&method.body, diags) {
                         Some(body) => method.body = body,
                         None => ok = false,
@@ -4088,40 +4162,63 @@ fn sig_bits(f: &busty_syntax::FnTree) -> u8 {
 
 /// One body's rows and its statement tree: the part of lowering that a function
 /// and a method share.
-fn lower_body(s: &mut Session, def: DefId, body: Option<BodyTree>, params: Vec<ParamName>) {
-    let Some(body) = body else {
-        // A body whose expansion failed: no body row, and no entry in the body
-        // table. The table is indexed by `BodyId`, so it grows only where a body
-        // row does.
-        return;
-    };
+fn lower_body(
+    s: &mut Session,
+    def: DefId,
+    f: &mut busty_syntax::FnTree,
+    params: Vec<ParamName>,
+    scope: Option<busty_syntax::MacroScope>,
+) -> Option<usize> {
+    // A deferred body (the front end stripped it) writes one HIR row for the
+    // body itself — the item row's span, the body span's file — and no
+    // per-statement rows: those rows described statements of a tree this
+    // phase no longer holds, and a count of rows nobody reads for a body
+    // that is re-read where it is checked. `BodyData.stmts` is that body's
+    // unknown statement count, recorded as 0 and filled at the item pass
+    // when the tree is in hand; the counts the stamps publish are bodies
+    // and defs, which are exact either way.
+    //
+    // An eager body (a macro's or derive's output, a `const fn` the driver
+    // materialised for its evaluator) keeps the per-statement rows it always
+    // wrote, because its tree is here to write them from.
+    if let Some(span) = f.body_span.take() {
+        let first_hir = s.store.hir.len() as u32;
+        let value = s.store.intern_str("");
+        s.store.push_hir(HirNode { kind: hir_kind::STMT, span: span.span(), def: value });
+        let end_hir = s.store.hir.len() as u32;
+        let body_id = s.store.add_body(BodyData { owner: def, first_hir, end_hir, stmts: 0 });
+        debug_assert_eq!(body_id as usize, s.bodies.len());
+        s.bodies.push(Some(LoweredBody { span: Some(span), ast: BodyTree::default(), params, scope }));
+        return Some(body_id as usize);
+    }
+    let body = std::mem::take(&mut f.body);
     let first_hir = s.store.hir.len() as u32;
     for statement in &body.stmts {
         let (kind, span, value) = match &statement.form {
             StmtForm::Let(payload) => {
                 let LetStmt { name, .. } = &**payload;
-(hir_kind::LET_STMT, statement.span, name.clone())
+                (hir_kind::LET_STMT, statement.span, name.clone())
             },
             // A pattern binding has no single name to record, so the row carries a
             // placeholder rather than a name it does not have.
             StmtForm::LetPat(payload) => {
                 let LetPatStmt { .. } = &**payload;
-(hir_kind::LET_STMT, statement.span, String::from("<pattern>"))
+                (hir_kind::LET_STMT, statement.span, String::from("<pattern>"))
             },
             StmtForm::Expr(expr) => match &expr.kind {
                 ExprKind::Fmt(payload) => {
                     let FmtExpr { pieces, .. } = &**payload;
-(
-                    hir_kind::PRINTLN_STMT,
-                    statement.span,
-                    pieces
-                        .iter()
-                        .find_map(|piece| match piece {
-                            busty_syntax::FmtPiece::Lit(text) => Some(text.clone()),
-                            busty_syntax::FmtPiece::Arg { .. } => None,
-                        })
-                        .unwrap_or_default(),
-                )
+                    (
+                        hir_kind::PRINTLN_STMT,
+                        statement.span,
+                        pieces
+                            .iter()
+                            .find_map(|piece| match piece {
+                                busty_syntax::FmtPiece::Lit(text) => Some(text.clone()),
+                                busty_syntax::FmtPiece::Arg { .. } => None,
+                            })
+                            .unwrap_or_default(),
+                    )
                 },
                 _ => (hir_kind::STMT, statement.span, String::new()),
             },
@@ -4145,7 +4242,77 @@ fn lower_body(s: &mut Session, def: DefId, body: Option<BodyTree>, params: Vec<P
     // The table and the store's body rows are the same length by construction;
     // a body the item pass cannot find is this compiler's own bug and says so.
     debug_assert_eq!(body_id as usize, s.bodies.len());
-    s.bodies.push(Some(LoweredBody { ast: body, params }));
+    s.bodies.push(Some(LoweredBody { span: None, ast: body, params, scope }));
+    Some(body_id as usize)
+}
+
+/// Re-read every stripped `const fn` body in the tree, in place, and expand it.
+///
+/// A `const fn` is the one body the item pass may not defer: the constant
+/// folders evaluate it while signatures register, before any item is checked,
+/// and an evaluator handed an empty tree would answer a wrong number rather
+/// than refuse. So the driver re-reads those bodies here — still one at a
+/// time, from their spans — expands each under its item's scope, and clears
+/// the span so lowering treats the body as eager and the item pass checks the
+/// tree that is here. Every other deferred body stays a span.
+fn materialise_const_fns(s: &mut Session, items: &mut [ItemTree]) -> bool {
+    fn one(s: &mut Session, f: &mut busty_syntax::FnTree, scope: &Option<busty_syntax::MacroScope>) -> bool {
+        if !f.constness {
+            return true;
+        }
+        let Some(span) = f.body_span else {
+            return true;
+        };
+        let Some(src) = s.sources.get(span.file).map(|file| file.src.clone()) else {
+            s.diags.error(Code::NOT_BUILT, Span::DUMMY, "a `const fn` body names a file the session does not hold");
+            return false;
+        };
+        let slice = &src[span.lo as usize..span.hi as usize];
+        // A scratch diagnostic bag, merged back: `s.diags` is borrowed by
+        // nothing here, but the expansion below borrows `s.expansion`, and
+        // two field borrows through `s` need the bag apart from the session.
+        let mut scratch = Diags::new();
+        let parsed_body = busty_syntax::parse_body(span.file, slice, &mut scratch);
+        for d in scratch.items() {
+            s.diags.push(d.clone());
+        }
+        let Some(mut body) = parsed_body else {
+            return false;
+        };
+        busty_syntax::rebase_body(&mut body, span.lo);
+        s.expansion.set_scope(scope.clone());
+        let expanded = s.expansion.expand_body(&body, &mut s.diags);
+        match expanded {
+            Some(expanded) => {
+                f.body = expanded;
+                f.body_span = None;
+                true
+            }
+            None => false,
+        }
+    }
+    fn walk(s: &mut Session, items: &mut [ItemTree]) -> bool {
+        let mut ok = true;
+        for item in items.iter_mut() {
+            let scope = item.scope.clone();
+            match &mut item.data {
+                ItemData::Fn(f) => ok &= one(s, f, &scope),
+                ItemData::Impl(tree) => {
+                    for method in &mut tree.methods {
+                        ok &= one(s, method, &scope);
+                    }
+                }
+                ItemData::Mod(tree) => {
+                    if let Some(nested) = &mut tree.items {
+                        ok &= walk(s, nested);
+                    }
+                }
+                _ => {}
+            }
+        }
+        ok
+    }
+    walk(s, items)
 }
 
 fn item_kind(kind: busty_syntax::ItemKind) -> u8 {
@@ -4803,16 +4970,20 @@ mod tests {
         }
     }
 
-    /// A `println!` whose literal carries a NUL is refused in expansion, before a
-    /// body reaches the checker: `printf` stops at the NUL, so the object would
-    /// hold the bytes and the program would still print the wrong line.
+    /// A `println!` whose literal carries a NUL is refused in expansion: `printf`
+    /// stops at the NUL, so the object would hold the bytes and the program would
+    /// still print the wrong line. The refusal now happens where the body's
+    /// expansion happens — in the item pass, when the body is re-read — so the
+    /// body *reaches* the pass and is refused there, before any check of it:
+    /// `items_checked` counts it, and nothing is emitted for it.
     #[test]
     fn a_println_of_a_nul_literal_is_refused_in_expansion() {
         let path = write_crate("fn main() { println!(\"a\\0b\"); }\n");
         let inv = inv_for(&path, "--emit=metadata");
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Failure);
-        assert_eq!(s.items_checked, 0, "the body never reached the item pass");
+        assert_eq!(s.items_checked, 1, "the body reached the item pass, where its expansion refused it");
+        assert_eq!(s.objects, 0, "nothing was emitted for it");
         let first = first_error(&s);
         assert_eq!(first.code, Some(Code::UNSUPPORTED));
         assert!(first.message.contains("NUL byte"), "{}", first.message);
@@ -5502,9 +5673,11 @@ mod tests {
         assert!(first_error(&s).message.contains("recursive type `Node`"), "{}", first_error(&s).message);
     }
 
-    /// Lowering moves each body's tree into the body table. The invariant is the
-    /// empty tree it leaves behind: a copy left in the parsed list is the whole
-    /// AST resident twice until codegen, which is the retention this pins.
+    /// Lowering leaves no body's tree behind. The invariant is the empty tree
+    /// the parsed list carries *and* the empty tree in the body table: a
+    /// stripped body is twelve bytes of span in the table, not a tree, and a
+    /// copy left in the parsed list is the whole AST resident twice until
+    /// codegen, which is the retention this pins.
     #[test]
     fn lowering_moves_each_body_out_of_the_parsed_tree() {
         let path = write_crate("fn main() { println!(\"x\"); }\nfn twice(x: u64) -> u64 { x * 2 }\n");
@@ -5513,14 +5686,25 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         let file = s.sources.add(path.display().to_string(), text.clone()).unwrap();
         let mut parsed = s.frontend.parse_file(file, &text, &mut s.diags).expect("the crate parses");
-        assert!(busty_syntax::body_bytes(&parsed.items) > 0, "the parser builds the bodies");
+        assert_eq!(busty_syntax::body_bytes(&parsed.items), 0, "the parser strips the bodies: no tree is built for them");
         lower(&mut s, &mut parsed.items);
-        assert_eq!(busty_syntax::body_bytes(&parsed.items), 0, "every body's tree moved to the body table");
+        assert_eq!(busty_syntax::body_bytes(&parsed.items), 0, "and lowering leaves none behind");
         assert_eq!(s.bodies.len(), 2, "and the table holds both");
         assert!(
-            s.bodies.iter().flatten().all(|body| body.ast.capacity_bytes() > 0),
-            "and each one's statements moved with it, not just its parameters"
+            s.bodies.iter().flatten().all(|body| body.span.is_some() && body.ast.capacity_bytes() == 0),
+            "and each one is a span with an empty tree, its parameters carried beside it"
         );
+        assert_eq!(s.bodies[1].as_ref().expect("the second body").params[0].name, "x", "parameter names ride in the slot");
+        // And the span re-reads: the body the item pass will check is the body
+        // the source wrote, at the file's own offsets.
+        let slot = s.bodies[1].as_ref().expect("the second body");
+        let span = slot.span.expect("a deferred body");
+        let slice = &text[span.lo as usize..span.hi as usize];
+        assert!(slice.starts_with('{') && slice.ends_with('}'), "the span is the body's braces: {slice:?}");
+        let mut body = busty_syntax::parse_body(span.file, slice, &mut s.diags).expect("the body re-reads");
+        busty_syntax::rebase_body(&mut body, span.lo);
+        let tail_lo = body.tail.as_ref().map(|tail| tail.span.lo).expect("`x * 2` is the tail");
+        assert!(tail_lo > span.lo && tail_lo < span.hi, "the tail lands inside the file span, not the slice's");
     }
 
     /// The budget rows the document publishes are rows this session can be asked
