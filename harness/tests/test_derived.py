@@ -102,6 +102,21 @@ class ListTest(unittest.TestCase):
         """A generated file this list does not name is a file nothing guards."""
         self.assertEqual(check_derived.check(base="HEAD"), [])
 
+    def test_the_published_set_is_the_publisher_s_own_file_list(self):
+        """One list, two readers: the gate and the script that lands the files.
+
+        `--writer` exempts exactly what `scripts/derive_publish.py` commits. If the
+        two drift, either the gate refuses a landing the publisher makes or it allows
+        a file the publisher never writes — so the test imports that script and holds
+        the two names equal.
+        """
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "derive_publish", os.path.join(ROOT, "scripts", "derive_publish.py"))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.assertEqual(sorted(check_derived.PUBLISHED), sorted(module.FILES))
+
 
 class GateEndToEndTest(unittest.TestCase):
     """The rule end to end: git plumbing, the diff, and the finding.
@@ -111,6 +126,14 @@ class GateEndToEndTest(unittest.TestCase):
     git is the half that can be wrong in a way a pure function cannot.
     """
 
+    # The two rendered blocks among the publisher's five files, in the shape their
+    # markers name (`<!-- name:key (rendered from A by B) -->`), so the branch and
+    # publisher cases are about the real writers and not about a plain prose edit.
+    SCOREBOARD = ("<!-- conformance:scoreboard (rendered from conformance/scoreboard.json by "
+                  "scripts/conformance.py) -->\n10 of 10 passed\n<!-- /conformance:scoreboard -->\n")
+    CORPUS = ("<!-- corpus:programs (rendered from compiler/corpus/programs.tsv by "
+              "scripts/compiler_corpus.py) -->\n51 programs\n<!-- /corpus:programs -->\n")
+
     def setUp(self):
         import subprocess
         import tempfile
@@ -119,10 +142,18 @@ class GateEndToEndTest(unittest.TestCase):
         subprocess.run(["git", "init", "-q"], cwd=self.dir, check=True)
         os.makedirs(os.path.join(self.dir, "conformance"))
         os.makedirs(os.path.join(self.dir, "scripts"))
+        os.makedirs(os.path.join(self.dir, "compiler", "corpus"))
+        os.makedirs(os.path.join(self.dir, "compiler", "driver", "src"))
         with open(os.path.join(self.dir, "conformance", "scoreboard.json"), "w") as f:
             f.write('{"host": "here"}\n')
         with open(os.path.join(self.dir, "scripts", "conformance.py"), "w") as f:
             f.write("# the renderer\n")
+        # The publisher's five files, each shaped the way its writer makes it: one
+        # artifact, the block it renders, two ratchets and the corpus page.
+        self.edit("conformance/floor.json", '{"min_cases": 10, "min_passed": 9}\n')
+        self.edit("compiler/corpus/floor.tsv", "min_programs\t51\n")
+        self.edit("README.md", self.SCOREBOARD)
+        self.edit("compiler/corpus/README.md", self.CORPUS)
         # Every artifact the check lists, so the list is not stale in this repository:
         # that rule is asserted on the real tree by ListTest.
         for path in check_derived.DERIVED_FILES:
@@ -208,6 +239,40 @@ class GateEndToEndTest(unittest.TestCase):
         self.commit("the same edit, on the branch")
         problems = check_derived.check(base="master", cwd=self.dir)
         self.assertTrue(any("sim:block" in problem for problem in problems), problems)
+
+
+        problems = check_derived.check(base="master", cwd=self.dir)
+        self.assertTrue(any("sim:block" in problem for problem in problems), problems)
+
+    def publish(self):
+        """The publisher's landing: its five files, each moved the way its writer moves it."""
+        self.edit("conformance/scoreboard.json", '{"host": "here", "min_cases": 11}\n')
+        self.edit("conformance/floor.json", '{"min_cases": 11, "min_passed": 10}\n')
+        self.edit("README.md", self.SCOREBOARD.replace("10 of 10", "11 of 11"))
+        self.edit("compiler/corpus/floor.tsv", "min_programs\t52\n")
+        self.edit("compiler/corpus/README.md", self.CORPUS.replace("51 programs", "52 programs"))
+        self.commit("chore(derived): re-measure")
+
+    def test_the_publisher_may_land_its_own_five_files(self):
+        self.publish()
+        self.assertEqual(check_derived.check(base="HEAD~1", cwd=self.dir, writer=True), [])
+
+    def test_the_publisher_may_not_land_a_code_change(self):
+        self.publish()
+        self.edit("compiler/driver/src/main.rs", "fn main() {}\n")
+        self.commit("the publisher's branch, carrying one code file")
+        problems = check_derived.check(base="HEAD~1", cwd=self.dir, writer=True)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("compiler/driver/src/main.rs", problems[0])
+        self.assertIn("publish only its own five files", problems[0])
+
+    def test_a_branch_carrying_the_same_five_files_still_fails(self):
+        self.publish()
+        problems = check_derived.check(base="HEAD~1", cwd=self.dir)
+        for path in ("conformance/scoreboard.json", "conformance/floor.json", "compiler/corpus/floor.tsv"):
+            self.assertTrue(any(path in problem for problem in problems), "%s passed on a branch: %s"
+                            % (path, problems))
+        self.assertTrue(any("conformance:scoreboard" in problem for problem in problems), problems)
 
 
 class MarkerTest(unittest.TestCase):
