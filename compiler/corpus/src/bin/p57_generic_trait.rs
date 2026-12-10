@@ -24,11 +24,13 @@ struct Tally {
     total: i64,
 }
 
-struct Plain;
+struct Plain {
+    n: i64,
+}
 
 impl Mirror for Plain {
     fn mark(&self) -> i64 {
-        5
+        self.n + 5
     }
 }
 
@@ -72,5 +74,7 @@ fn main() {
     add(&mut tally, 4);
     println!("{}", tally.total);
 
-    println!("{}", combine(&Plain, Tally { total: 40 }));
+    let key = Plain { n: 0 };
+    let sealed = Tally { total: 40 };
+    println!("{}", combine(&key, sealed));
 }
