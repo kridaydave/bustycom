@@ -312,7 +312,8 @@ def _run_arm(compiler, entry, index, out_dir, timeout):
     if os.path.exists(path):
         os.remove(path)
     rec = ex.run(argv_for(compiler, entry, path), cwd=COMPILER_DIR, timeout=timeout,
-                 monitor_tree=True, rss_interval_s=SAMPLE_INTERVAL_S, capture_head=CAPTURE)
+                 monitor_tree=True, rss_interval_s=SAMPLE_INTERVAL_S, capture_head=CAPTURE,
+                 stderr_keep_path=os.path.join(out_dir, "stderr%d.txt" % index))
     # The process peak is the child's own `VmHWM`, not `ru_maxrss`: that figure
     # carries this harness's resident set at fork as a floor. The floor is kept
     # on the row so a reader can see how much of it was the harness.
@@ -330,7 +331,12 @@ def _run_arm(compiler, entry, index, out_dir, timeout):
         "tree_samples": rec.get("tree_samples"),
         "wall_ms": rec.get("wall_ms"),
         "bytes": os.path.getsize(path) if os.path.exists(path) else None,
+        # The head, for a reader, and the path to the whole stream, which is what
+        # `refusal_of` reads: a 10k-line crate earns tens of thousands of warnings
+        # before the compiler says no, and a refusal past the 64 KiB capture is
+        # still a refusal.
         "stderr": rec.get("stderr_head") or "",
+        "stderr_path": rec.get("stderr_full_path"),
     }
 
 
@@ -402,9 +408,25 @@ def _arm_summary(runs):
 
 
 def refusal_of(runs):
-    """The first error line a refusing compiler printed, and how many followed."""
+    """The first error line a refusing compiler printed, and how many followed.
+
+    Read from the whole stream, not from the 64 KiB head the record keeps: a refusal
+    is written after every warning the crate earned, and a rung large enough to be
+    worth measuring earns enough warnings to fill the capture before `bustc` reaches
+    the construct it refuses. Reading only the head made such a refusal invisible,
+    and the gate below refuses a compiler that "dies silently" -- so the row that
+    moved the wall later read as a silent death rather than as a refusal.
+    """
     text = ""
     for rec in runs:
+        path = rec.get("stderr_path")
+        if path and os.path.exists(path):
+            try:
+                with open(path, "r", errors="replace") as f:
+                    text += f.read()
+                continue
+            except OSError:
+                pass
         text += rec.get("stderr") or ""
     lines = [l.strip() for l in text.splitlines() if FIRST_ERROR.match(l)]
     codes = sorted(set(BUSTY_CODE.findall(text)))
