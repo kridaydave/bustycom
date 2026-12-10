@@ -255,7 +255,7 @@ jobs:
     # the feature and holds the whole conformance corpus to rustc with that binary.
     # The default (subprocess) build is unchanged and its own bar stays `selftest`.
     if: github.event_name == 'pull_request'
-    runs-on: fromJSON('["self-hosted","poopmachine"]')
+    runs-on: ${{ github.event_name == 'pull_request' && fromJSON('["self-hosted","poopmachine"]') || 'ubuntu-24.04' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
