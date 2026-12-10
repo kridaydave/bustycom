@@ -613,6 +613,8 @@ pub enum IntMethod {
     CheckedDiv,
     TrailingZeros,
     LeadingZeros,
+    RotateLeft,
+    RotateRight,
 }
 
 impl IntMethod {
@@ -631,6 +633,8 @@ impl IntMethod {
             "checked_div" => IntMethod::CheckedDiv,
             "trailing_zeros" => IntMethod::TrailingZeros,
             "leading_zeros" => IntMethod::LeadingZeros,
+            "rotate_left" => IntMethod::RotateLeft,
+            "rotate_right" => IntMethod::RotateRight,
             _ => return None,
         })
     }
@@ -3056,9 +3060,13 @@ impl<'a> Checker<'a> {
             );
             return None;
         }
+        // Each written argument is read at the slot the template declared for it:
+        // `Cell::<Mark, 3>::filled(..)` names a type and then a value, and a slot
+        // read by spelling would refuse the length it exists to carry.
+        let slots = self.res.params(def).to_vec();
         let mut concrete = Vec::with_capacity(type_args.len());
-        for argument in type_args {
-            concrete.push(self.ty_of(argument, span)?);
+        for (argument, slot) in type_args.iter().zip(&slots) {
+            concrete.push(self.arg_of(argument, slot, name, span)?);
         }
         self.instantiate_checked(def, &concrete, span).map(Ty::Adt)
     }
@@ -7897,7 +7905,10 @@ self.is_place(base)
                             // argument is the receiver's own type, which is rustc's
                             // signature for each of them.
                             let arg_ty = match op {
-                                IntMethod::WrappingShl | IntMethod::WrappingShr => Ty::Int(IntTy::U32),
+                                IntMethod::WrappingShl
+                                | IntMethod::WrappingShr
+                                | IntMethod::RotateLeft
+                                | IntMethod::RotateRight => Ty::Int(IntTy::U32),
                                 _ => Ty::Int(int),
                             };
                             let arg = self.check_expr(&args[0], Some(arg_ty))?;
@@ -7940,6 +7951,10 @@ self.is_place(base)
             let base_ty = match receiver_ty {
                 Ty::Ref { def, .. } => Ty::Adt(def),
                 Ty::AppRef { app, .. } => Ty::App(app),
+                // `&u64` is looked up as `u64`, the same rule the first `base_ty`
+                // states: a borrow of a number is the number's own method set, and
+                // `impl Step for u64 { fn bump(&mut self) }` is reached through it.
+                Ty::PrimRef { elem, .. } => elem.ty(),
                 Ty::Box(id) => match self.store.pointee_of(id) {
                     Some(pointee) => pointee,
                     None => Ty::Unit,
@@ -8134,7 +8149,11 @@ self.is_place(base)
             // A reference receiver passes straight through when the method takes
             // one; a by-value method reached through a reference would move the
             // referent out, which rustc refuses (E0507) and this build cannot emit.
-            Ty::Ref { mutable, .. } | Ty::AppRef { mutable, .. } => match kind {
+            // A borrow of a number passes through exactly as a borrow of a struct
+            // does: `fn twice<S: Step>(s: &mut S)` called at `u64` has `s: &mut u64`,
+            // and `s.bump()` is the method's own `&mut self` receiver, not a second
+            // borrow of the binding.
+            Ty::Ref { mutable, .. } | Ty::AppRef { mutable, .. } | Ty::PrimRef { mutable, .. } => match kind {
                 busty_syntax::ReceiverKind::Value => {
                     self.diags.error(
                         Code::MOVE_OUT_OF_REF,

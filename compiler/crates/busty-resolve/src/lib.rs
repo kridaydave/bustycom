@@ -9007,12 +9007,48 @@ fn register_impl(
                     // `impl Trait for str`: `&self` is the `&str` view, which is the
                     // value this build already has for it. `&mut str` stays refused.
                     (ReceiverKind::Ref, Ty::Str) => Ty::Str,
+                    // `impl<K: Kernel> Carrier<K> for u64` with `fn carry(&self)`:
+                    // a borrow of a number, a `bool`, a `char` or a tuple is the
+                    // address of the value, which is what `&0` already is here
+                    // ([`Ty::PrimRef`]) and what `*self` reads back through.
+                    (ReceiverKind::Ref, other) => match ElemTy::of(other) {
+                        Some(elem) if !elem.is_open() => Ty::PrimRef { elem, mutable: false },
+                        Some(_) => {
+                            refusal(diags, f.name_span, "a `&self` receiver on a type the checker has not settled");
+                            return;
+                        }
+                        None => {
+                            refusal(
+                                diags,
+                                f.name_span,
+                                &format!(
+                                    "a `&self`/`&mut self` receiver on `{}` (this build has references only to a struct, an enum or a number)",
+                                    res.ty_name(other)
+                                ),
+                            );
+                            return;
+                        }
+                    },
+                    (ReceiverKind::MutRef, other) => match ElemTy::of(other) {
+                        Some(elem) if !elem.is_open() => Ty::PrimRef { elem, mutable: true },
+                        _ => {
+                            refusal(
+                                diags,
+                                f.name_span,
+                                &format!(
+                                    "a `&mut self` receiver on `{}` (this build has references only to a struct, an enum or a number)",
+                                    res.ty_name(other)
+                                ),
+                            );
+                            return;
+                        }
+                    },
                     (_, other) => {
                         refusal(
                             diags,
                             f.name_span,
                             &format!(
-                                "a `&self`/`&mut self` receiver on `{}` (this build has references only to a struct or an enum)",
+                                "a `self` receiver on `{}` (a by-value receiver is of a struct or an enum)",
                                 res.ty_name(other)
                             ),
                         );
