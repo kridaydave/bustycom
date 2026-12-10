@@ -190,13 +190,14 @@ def measure_shape(shape, sizes, bustc, reps, warmup, out_dir, timeout, budget, d
         sub = os.path.join(out_dir, "runs", shape, size)
         r_runs, b_runs, outcome = h2h.sweep(entry, "rustc", bustc, reps, warmup, sub,
                                            timeout, budget, deadline)
-        status = {"refused": "refused", "failed": "failed", "budget": "budget"}.get(outcome,
-                                                                                  "measured")
+        # One mapping, in `h2h`: a local default of `measured` here let a rung this
+        # harness stopped at its wall enter the slope with a partial peak.
+        status = h2h.status_of(outcome)
         rung = {"size": size, "lines": entry["lines"], "files": entry["files"],
                 "source_sha256": entry["sha256"], "dir": entry["dir"], "status": status,
                 "arms": {"rustc": h2h._arm_summary(r_runs), "bustc": h2h._arm_summary(b_runs)}}
-        if status == "refused":
-            rung["refused"] = h2h.refusal_of(b_runs)
+        if status in ("refused", "timeout"):
+            rung[status] = h2h.refusal_of(b_runs)
         if status == "measured":
             rung["ratio"] = h2h.ratio_of([r.get("tree_peak_kb") or r.get("process_peak_kb")
                                           for r in r_runs if not r.get("warm")],
