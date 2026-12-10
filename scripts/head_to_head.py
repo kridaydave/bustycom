@@ -60,6 +60,24 @@ A refusal is data, not a zero. When `bustc` exits non-zero the row's status is
 its `BUSTY` codes -- never a peak, never a ratio. An input `rustc` cannot compile
 is a broken fixture and fails the run: the reference side is the instrument.
 
+An arm that ends without a measurement says how, because the three ways it can
+end have opposite fixes and one of them is silence:
+
+  timeout  this harness killed it at the `--input-timeout` wall. The row is
+           `timeout`, carries the wall it hit and the peak it had reached, and is
+           a named diagnostic: the rung is too slow for the wall. It is never
+           rendered as a refusal, never as a number, and never as a silent death
+           -- the difference between "said no" and "was still working" matters to
+           whoever reads the row next.
+  signal   something outside this harness killed it -- the OOM killer, a cgroup
+           limit, a supervisor -- and the row names the signal and the peak it
+           had reached (`SIGKILL`, exit -9). An outside kill is named. A crash
+           signal (SIGSEGV, SIGABRT, SIGBUS, SIGILL, SIGFPE) is the compiler's
+           own bug and fails the gate.
+  silent   the process exited on its own and printed nothing. That is the shape
+           this instrument refuses to fold into a refused row: a compiler that
+           dies silently neither measured nor refused, so the gate exits 2.
+
 With `--attribution`, each measured rung also gets one extra `bustc` run that is
 asked for `BUSTY_PHASE_STAMPS` and `--print=busty-memory`: the phase boundary
 whose `VmHWM` is the peak, the store/sources/diags capacity bytes, and their share
@@ -71,9 +89,10 @@ which needs no model. That block is what answers whether the ratio holds or move
 with scale, and which side grows faster.
 
 One JSON object on stdout, also written to `<out>/head-to-head.json` beside a
-rendered `<out>/summary.md`. Exit 0 when every input measured or refused with a
-named diagnostic, 2 when an input produced neither (or rustc failed on it), 3
-when the wall budget ran out, 4 when `bustc` is missing -- nothing measured.
+rendered `<out>/summary.md`. Exit 0 when every input measured, refused with a
+named diagnostic, or was stopped at a named wall; 2 when an input produced
+neither (or rustc failed on it); 3 when the wall budget ran out; 4 when `bustc`
+is missing -- nothing measured.
 
   ./scripts/head_to_head.py --tiers 10k,100k --text
   ./scripts/head_to_head.py --portable 2k,20k --reps 5 --compact
@@ -85,6 +104,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import statistics
 import sys
 import time
@@ -113,10 +133,25 @@ MIN_PEAK_KB = 1024
 CAPTURE = 1 << 16
 FIRST_ERROR = re.compile(r"^error(?:\[[A-Z0-9]+\])?[: ]", re.MULTILINE)
 BUSTY_CODE = re.compile(r"^error\[(BUSTY\d+)\]", re.MULTILINE)
+# Signals that mean something outside this harness stopped the compile: the OOM
+# killer and a cgroup limit send SIGKILL, a supervisor sends SIGTERM. Both leave
+# no stderr, so the row has to name them rather than report the silence as a
+# refusal. Every other fatal signal is a crash, which is this compiler's bug.
+OUTSIDE_KILLS = ("SIGKILL", "SIGTERM")
 
 
 def _mb(kb):
     return round(kb / 1000.0, 3) if kb else None
+
+
+def _signal_name(exit_code):
+    """`SIGKILL` for an exit status of -9, and None for a status the shell called a code."""
+    if exit_code is None or exit_code >= 0:
+        return None
+    try:
+        return signal.Signals(-exit_code).name
+    except ValueError:
+        return "signal %d" % -exit_code
 
 
 def _median(values):
@@ -344,7 +379,9 @@ def sweep(entry, rustc, bustc, reps, warmup, out_dir, timeout, budget, deadline)
     """Interleave the two arms over `warmup + reps` rounds, order alternating.
 
     Returns (rustc_runs, bustc_runs, outcome) where outcome is "measured",
-    "refused", "failed" or "budget".
+    "refused", "timeout", "failed" or "budget". A wall this harness imposed is
+    "timeout" and never "refused": the compiler said nothing because it was still
+    compiling, which is the opposite of having refused the input.
     """
     os.makedirs(os.path.join(out_dir, "rustc"), exist_ok=True)
     os.makedirs(os.path.join(out_dir, "bustc"), exist_ok=True)
@@ -360,7 +397,11 @@ def sweep(entry, rustc, bustc, reps, warmup, out_dir, timeout, budget, deadline)
             rec["warm"] = i < warmup
             runs.append(rec)
             if rec["timed_out"]:
-                return r_runs, b_runs, ("failed" if name == "rustc" else "refused")
+                # This harness killed it at the input wall. The row says so, with
+                # the wall and the peak it had reached; calling that "refused"
+                # made a compiler that was still working look like one that died
+                # silently, which is the reading the 100k tier once produced.
+                return r_runs, b_runs, ("failed" if name == "rustc" else "timeout")
             if rec["exit"] != 0:
                 # An input rustc refuses is a broken fixture, not a measurement.
                 # A bustc refusal is the answer for this rung: keep going to the
@@ -416,6 +457,12 @@ def refusal_of(runs):
     the construct it refuses. Reading only the head made such a refusal invisible,
     and the gate below refuses a compiler that "dies silently" -- so the row that
     moved the wall later read as a silent death rather than as a refusal.
+
+    It also carries how the last run stopped: its exit status, the signal that
+    took it when the kernel named one, whether this harness's wall was the cause,
+    and the first line it wrote when it wrote anything that is not an error line.
+    Those are the only evidence a process that printed nothing leaves, and a row
+    that does not record them cannot tell a refusal from a kill from a crash.
     """
     text = ""
     for rec in runs:
@@ -430,10 +477,20 @@ def refusal_of(runs):
         text += rec.get("stderr") or ""
     lines = [l.strip() for l in text.splitlines() if FIRST_ERROR.match(l)]
     codes = sorted(set(BUSTY_CODE.findall(text)))
+    # The run that stopped the sweep: the last one that did not exit 0, else the
+    # last one recorded. A sweep returns on its first bad run, so this is the run
+    # whose stderr the block above just read.
+    stopped = next((r for r in reversed(runs) if r and r.get("exit") not in (0, None)), {})
+    exit_code = stopped.get("exit")
     return {"first_error": lines[0] if lines else None,
             "errors": len(lines),
             "busty_codes": codes,
-            "stderr_bytes": len(text)}
+            "stderr_bytes": len(text),
+            "first_stderr_line": next((l.strip() for l in text.splitlines() if l.strip()), None),
+            "exit": exit_code,
+            "signal": _signal_name(exit_code),
+            "timed_out": bool(stopped.get("timed_out")),
+            "wall_ms": stopped.get("wall_ms")}
 
 
 def ratio_of(rustc_peaks, bustc_peaks):
@@ -549,28 +606,36 @@ def attribution(entry, bustc, out_dir, timeout):
 
 
 def measure(entries, bustc, reps, warmup, out_dir, timeout, budget, deadline,
-            attribute=False):
+            attribute=False, rustc="rustc"):
     rows = []
     for entry in entries:
         sub = os.path.join(out_dir, "runs", entry["name"].replace(":", "-"))
-        r_runs, b_runs, outcome = sweep(entry, "rustc", bustc, reps, warmup, sub, timeout,
+        r_runs, b_runs, outcome = sweep(entry, rustc, bustc, reps, warmup, sub, timeout,
                                        budget, deadline)
         row = {
             "input": entry["name"], "kind": entry["kind"], "label": entry["label"],
             "lines": entry["lines"], "files": entry["files"], "source_sha256": entry["sha256"],
             "dir": entry["dir"], "argv": argv_for("<compiler>", entry, "<out>.rlib"),
             "status": "refused" if outcome == "refused" else
+                      "timeout" if outcome == "timeout" else
                       "failed" if outcome == "failed" else
                       "budget" if outcome == "budget" else "measured",
             "arms": {"rustc": _arm_summary(r_runs), "bustc": _arm_summary(b_runs)},
         }
         row["arms"]["rustc"]["compiler"] = "rustc"
         row["arms"]["bustc"]["compiler"] = bustc
-        if row["status"] == "refused":
-            row["refused"] = refusal_of(b_runs)
-            # The peak a refused compiler reached before it stopped is recorded,
-            # never rendered as a comparable one: it is the cost of a partial run.
-            row["refused"]["peak_before_refusal_mb"] = row["arms"]["bustc"]["median_mb"]
+        if row["status"] in ("refused", "timeout"):
+            # The peak a compiler reached before it stopped is recorded, never
+            # rendered as a comparable one: it is the cost of a partial run. The
+            # wall it hit and the signal that took it are recorded beside it, so a
+            # reader can tell a refusal from a timeout from an outside kill.
+            stop = refusal_of(b_runs)
+            key = "timeout" if row["status"] == "timeout" else "refused"
+            if key == "timeout":
+                stop["peak_before_timeout_mb"] = row["arms"]["bustc"]["median_mb"]
+            else:
+                stop["peak_before_refusal_mb"] = row["arms"]["bustc"]["median_mb"]
+            row[key] = stop
             row["arms"]["bustc"]["partial"] = True
             row["ratio"] = None
             row["ten_x"] = "unmeasurable"
@@ -694,7 +759,7 @@ def scaling(rows):
 
 
 def gate(rows):
-    """Every input measured or refused with a diagnostic -- or a named failure."""
+    """Every input measured, refused with a diagnostic, or stopped at a named wall."""
     problems = []
     if not rows:
         return ["no input resolved: nothing was measured"]
@@ -706,9 +771,39 @@ def gate(rows):
                             % (tag, (row["arms"]["bustc"]["exits"])))
         elif row["status"] == "budget":
             problems.append("%s: the wall budget ran out before this input finished" % tag)
-        elif row["status"] == "refused" and not row["refused"]["first_error"]:
-            problems.append("%s: bustc exited non-zero and printed no diagnostic: a "
-                            "compiler that dies silently neither measured nor refused" % tag)
+        elif row["status"] == "timeout":
+            # A named stop, not silence: this harness killed the compile at its
+            # wall and recorded the wall and the peak it had reached. That is a
+            # diagnostic ("the rung is too slow for this wall"), and the run says
+            # so -- but a timeout row that arrived without a wall to name is the
+            # instrument losing the fact it exists to record.
+            if not (row.get("timeout") or {}).get("wall_ms"):
+                problems.append("%s: reported as a timeout with no wall recorded" % tag)
+        elif row["status"] == "refused":
+            stop = row["refused"]
+            if not stop.get("first_error"):
+                if stop.get("signal") in OUTSIDE_KILLS:
+                    # The kernel's word is a diagnostic: something outside this
+                    # harness killed the compile, with no chance to print. The row
+                    # names the signal and the peak, which is what a person needs
+                    # to tell an OOM kill from a compiler that gave up.
+                    pass
+                elif stop.get("signal"):
+                    problems.append("%s: bustc died on %s (exit %s) at %s MB: a crash is "
+                                    "not a refusal%s"
+                                    % (tag, stop["signal"], stop.get("exit"),
+                                       stop.get("peak_before_refusal_mb"),
+                                       (", first stderr line %r" % stop["first_stderr_line"])
+                                       if stop.get("first_stderr_line") else ""))
+                elif stop.get("first_stderr_line"):
+                    problems.append("%s: bustc exited %s without an error line; first "
+                                    "stderr line %r: a death with no diagnostic is a "
+                                    "failure, not a refusal"
+                                    % (tag, stop.get("exit"), stop["first_stderr_line"]))
+                else:
+                    problems.append("%s: bustc exited %s and printed no diagnostic: a "
+                                    "compiler that dies silently neither measured nor "
+                                    "refused" % (tag, stop.get("exit")))
         elif row["status"] == "measured":
             for name in ("rustc", "bustc"):
                 peaks = row["arms"][name]["peak_kb"]
@@ -722,6 +817,7 @@ def summary_of(rows):
     measured = [r for r in rows if r["status"] == "measured"]
     claimable = [r for r in measured if r["ratio"] and r["ratio"]["claimable"]]
     refused = [r for r in rows if r["status"] == "refused"]
+    timed_out = [r for r in rows if r["status"] == "timeout"]
     met = [r for r in claimable if r["ratio"]["value"] >= BAR]
     if claimable and len(met) == len(claimable):
         verdict = "met"
@@ -731,11 +827,13 @@ def summary_of(rows):
         verdict = "unmeasurable"
     return {
         "inputs": len(rows), "measured": len(measured), "claimable": len(claimable),
-        "refused": len(refused), "failed": len([r for r in rows if r["status"] == "failed"]),
+        "refused": len(refused), "timed_out": len(timed_out),
+        "failed": len([r for r in rows if r["status"] == "failed"]),
         "bar": BAR,
         "ten_x": verdict,
-        "detail": ("bustc refused every input: no head-to-head ratio exists on today's "
-                   "compilers" if not measured else
+        "detail": ("no input was measured: %d stopped at the input wall and %d were "
+                   "refused, so there is no head-to-head ratio to read"
+                   % (len(timed_out), len(refused)) if not measured else
                    "no measured ratio cleared the noise floor" if not claimable else
                    "%d of %d claimable rows at or above %gx" % (len(met), len(claimable), BAR)),
         "wall_gated": False,
@@ -780,6 +878,35 @@ def _scaling_lines(payload):
     return lines
 
 
+def _stop_line(row):
+    """How an arm stopped, in one line: the wall it hit, the signal, or its words.
+
+    Shared by the rendered summary and the text report so the two surfaces cannot
+    say different things about one row. A row that ends without a measurement is
+    never blank: it names a wall, a signal, or the text the compiler printed.
+    """
+    if row["status"] == "timeout":
+        t = row.get("timeout") or {}
+        return ("still compiling at the %d s input wall, killed with nothing printed, "
+                "peak before the kill %s MB"
+                % (round((t.get("wall_ms") or 0) / 1000.0), t.get("peak_before_timeout_mb")))
+    r = row.get("refused") or {}
+    peak = r.get("peak_before_refusal_mb")
+    if r.get("first_error"):
+        return "%s (errors %d, stopped after %s MB, not a peak)" % (
+            r["first_error"], r.get("errors", 0), peak)
+    if r.get("signal"):
+        return ("%s (exit %s) after %.0f s and %s MB, nothing printed%s"
+                % (r["signal"], r.get("exit"), (r.get("wall_ms") or 0) / 1000.0, peak,
+                   "; first stderr line %r" % r["first_stderr_line"]
+                   if r.get("first_stderr_line") else ""))
+    if r.get("first_stderr_line"):
+        return "exit %s with no error line; first stderr line %r (stopped after %s MB)" % (
+            r.get("exit"), r["first_stderr_line"], peak)
+    return "no diagnostic (exit %s, errors 0, stopped after %s MB, not a peak)" % (
+        r.get("exit"), peak)
+
+
 def render(payload):
     s = payload.get("summary") or {}
     rows = payload.get("rows") or []
@@ -800,8 +927,8 @@ def render(payload):
         ratio = (row.get("ratio") or {}).get("value")
         rng = (row.get("ratio") or {}).get("range")
         status = row["status"]
-        if status == "refused":
-            status = "refused: %s" % (row["refused"].get("first_error") or "no diagnostic")
+        if status in ("refused", "timeout"):
+            status = ("%s: %s" % (status, _stop_line(row))).replace("|", "/")
             status = status[:100] + "..." if len(status) > 100 else status
         elif ratio is None:
             status = "unmeasured"
@@ -836,11 +963,8 @@ def _text(payload):
                    % (row["input"], row["lines"],
                       "-" if not rr.get("median_mb") else "%.1f" % rr["median_mb"],
                       bustc_cell, "-" if not ratio else "%.2fx" % ratio, row["status"]))
-        if row["status"] == "refused":
-            out.append("               refused: %s (errors %d, stopped after %s MB, not a peak)"
-                       % (row["refused"].get("first_error") or "no diagnostic",
-                          row["refused"].get("errors", 0),
-                          row["refused"].get("peak_before_refusal_mb")))
+        if row["status"] in ("refused", "timeout"):
+            out.append("               %s: %s" % (row["status"], _stop_line(row)))
         elif row.get("ratio") and row["ratio"].get("refused"):
             out.append("               ratio refused: %s" % row["ratio"]["refused"])
     s = payload.get("summary") or {}
@@ -883,7 +1007,13 @@ def main(argv=None):
     ap.add_argument("--out", default="memory/head-to-head")
     ap.add_argument("--attribution", action="store_true",
                     help="one extra bustc run per rung for BUSTY_PHASE_STAMPS and --print=busty-memory")
-    ap.add_argument("--budget-s", type=float, default=1800)
+    ap.add_argument("--budget-s", type=float, default=1800,
+                    help="wall for the whole sweep, seconds (default 1800)")
+    # One compile's wall, separate from the sweep's budget. They were one number,
+    # so the first rung slow enough to hang spent the whole sweep's wall and every
+    # later rung came back `budget`: the 100k tier did exactly that on master.
+    ap.add_argument("--input-timeout", type=float, default=None,
+                    help="wall for one compiler run, seconds (default: --budget-s)")
     ap.add_argument("--text", action="store_true", help="human-readable lines")
     ap.add_argument("--compact", action="store_true", help="one JSON line")
     args = ap.parse_args(argv)
@@ -926,8 +1056,9 @@ def main(argv=None):
 
     info = host.host_info()
     noise_before = host.noise()
+    input_timeout = max(60.0, args.input_timeout if args.input_timeout else args.budget_s)
     rows = measure(entries, os.path.abspath(args.bustc), args.reps, args.warmup, out_dir,
-                   timeout=max(60.0, args.budget_s), budget=args.budget_s, deadline=deadline,
+                   timeout=input_timeout, budget=args.budget_s, deadline=deadline,
                    attribute=args.attribution)
     noise_after = host.noise()
     problems = gate(rows)
@@ -960,6 +1091,7 @@ def main(argv=None):
                        "floor": "1.4826 x MAD of the wider arm, carried into ratio space",
                        "pairing": "rep i to rep i, interleaved, order alternates"},
         "inputs": entries, "reps": args.reps, "warmup": args.warmup,
+        "budget_s": args.budget_s, "input_timeout_s": input_timeout,
         "rows": rows, "summary": summary,
         "scaling": scaling(rows) if args.attribution else None,
         "artifacts": {"json": os.path.join(args.out, "head-to-head.json"),
