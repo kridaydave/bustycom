@@ -176,6 +176,113 @@ class StopClassification(unittest.TestCase):
             self.assertNotEqual(h2h.status_of(outcome), "measured", outcome)
 
 
+def _rung(lines, rustc_tree, bustc_tree, rustc_process, bustc_process):
+    """One measured rung, with the peaks the two bases report.
+
+    The numbers are the shapes the CI memory lane produced once the sampler
+    started walking every thread's children: `llc` is a real resident set, so
+    bustc's whole tree is above rustc's at three of the four rungs while its own
+    `VmHWM` stays below. Both are honest measurements of different things.
+    """
+    ratio = h2h.ratio_of([rustc_tree, rustc_tree - 40], [bustc_tree, bustc_tree - 40])
+    resolved = ratio.get("resolved", ratio["claimable"])
+    return {
+        "input": "portable:%x" % lines, "lines": lines, "status": "measured",
+        "basis": "tree", "ratio": ratio,
+        "ten_x": ("met" if ratio["claimable"] and ratio["value"] >= h2h.BAR
+                  else "missed" if resolved else "unmeasured"),
+        "arms": {
+            "rustc": {"median_kb": rustc_tree, "process_peak_kb": [rustc_process] * 2,
+                      "tree_peak_kb": [rustc_tree] * 2},
+            "bustc": {"median_kb": bustc_tree, "process_peak_kb": [bustc_process] * 2,
+                      "tree_peak_kb": [bustc_tree] * 2},
+        },
+    }
+
+
+def _ladder():
+    """The CI ladder's shape: 0.54x, 0.69x, 0.79x on the tree, 1.06x at 50k."""
+    return [_rung(2110, 83800, 156200, 82000, 98000),
+            _rung(10540, 115600, 168300, 113000, 110000),
+            _rung(21068, 144900, 183300, 142000, 125000),
+            _rung(52735, 244200, 230300, 240000, 172000)]
+
+
+class ScalingFromMeasuredRungs(unittest.TestCase):
+    """A slope is one arm against size; a ratio is the arms against each other.
+
+    The fixed tree sampler made three of the CI ladder's four pairings resolve
+    *against* bustc, and `scaling()` used to read that as "no slope": it filtered
+    the rungs on `ratio.claimable` and refused with "fewer than two claimable
+    rungs", leaving `slope_profiles.py` no fit and failing the memory lane. These
+    pin the two claims apart and pin the refusal wording, so a resolved 72 MB
+    difference can never be described as noise again.
+    """
+
+    def test_a_resolved_difference_against_bustc_is_not_called_noise(self):
+        ratio = h2h.ratio_of([83800, 83760], [156200, 156160])
+        self.assertLess(ratio["value"], 1.0)
+        self.assertFalse(ratio["claimable"])
+        self.assertTrue(ratio["resolved"])
+        self.assertNotIn("inside the run-to-run floor", ratio["refused"])
+        self.assertIn("above rustc's", ratio["refused"])
+
+    def test_a_difference_inside_the_floor_is_still_called_noise(self):
+        ratio = h2h.ratio_of([83800, 83820], [83810, 83790])
+        self.assertFalse(ratio["claimable"])
+        self.assertFalse(ratio["resolved"])
+        self.assertIn("inside the run-to-run floor", ratio["refused"])
+
+    def test_every_measured_rung_yields_a_slope_though_three_ratios_lost(self):
+        block = h2h.scaling(_ladder())
+        self.assertNotIn("refused", block)
+        self.assertEqual(block["claimable_ratios"], 1)
+        self.assertEqual(block["resolved_ratios"], len(block["series"]))
+        self.assertIsNotNone(block["fits"]["bustc"]["marginal_kb_per_klines"])
+        self.assertIsNotNone(block["fits"]["rustc"]["marginal_kb_per_klines"])
+
+    def test_the_slope_is_fitted_on_each_arm_s_own_peak(self):
+        block = h2h.scaling(_ladder())
+        self.assertEqual(block["fits"]["bustc"]["basis"], "process_peak_kb (VmHWM)")
+        self.assertEqual(block["tree_fits"]["bustc"]["basis"],
+                         "tree_peak_kb (whole tree, 10 ms)")
+        # The fixture's process peaks grow more slowly than its tree peaks, so a
+        # fit that silently used the tree would state the wrong slope.
+        self.assertNotEqual(block["fits"]["bustc"]["slope_kb_per_klines"],
+                            block["tree_fits"]["bustc"]["slope_kb_per_klines"])
+        series = block["series"][0]
+        self.assertEqual(series["bustc_process_kb"], 98000)
+        self.assertEqual(series["bustc_kb"], 156200)
+
+    def test_a_rung_whose_ratio_lost_keeps_it_in_the_series(self):
+        block = h2h.scaling(_ladder())
+        unclaimable = [r for r in block["series"] if not r["ratio_claimable"]]
+        self.assertEqual(len(unclaimable), 3)
+        for row in unclaimable:
+            self.assertIsNotNone(row["ratio"])
+            self.assertTrue(row["ratio_resolved"])
+            self.assertIn("above rustc's", row["ratio_refused"])
+
+    def test_two_measured_rungs_are_not_enough_for_a_slope(self):
+        block = h2h.scaling(_ladder()[:2])
+        self.assertIn("fewer than three measured rungs", block["refused"])
+
+    def test_a_resolved_loss_reads_as_missed_not_unmeasured(self):
+        rows = _ladder()
+        summary = h2h.summary_of(rows)
+        self.assertEqual(summary["ten_x"], "missed")
+        self.assertEqual(summary["resolved"], 4)
+        self.assertEqual([r["ten_x"] for r in rows], ["missed"] * 4)
+
+    def test_the_rendered_block_names_both_fits_and_claimability(self):
+        rows = _ladder()
+        text = h2h.render({"rows": rows, "summary": h2h.summary_of(rows),
+                           "scaling": h2h.scaling(rows)})
+        self.assertIn("resolved", text)
+        self.assertIn("own peak (VmHWM)", text)
+        self.assertIn("whole tree (10 ms sample)", text)
+
+
 class LaneWiring(unittest.TestCase):
     def test_the_gate_runs_in_the_lane_every_merge_waits_on(self):
         with open(LANES) as f:
