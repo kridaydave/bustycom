@@ -3455,6 +3455,20 @@ self.is_place(base)
         }
     }
 
+    /// The value a const parameter stands for in this body, read from the
+    /// instantiation the body is checked at: `[v; N]`, `N as u64`, `while i < N`.
+    /// `None` when the name is no const parameter of the item the body belongs to,
+    /// and `None` when the instantiation left it unsupplied — which a body that
+    /// reached here cannot have done, since a template's body is not checked.
+    fn const_param_value(&self, name: &str) -> Option<u64> {
+        let params = self.res.params(self.param_owner);
+        let index = params.iter().position(|param| param.name == name && param.is_const)?;
+        match self.subst.get(index) {
+            Some(Ty::Const(value)) => Some(*value),
+            _ => None,
+        }
+    }
+
     fn local_of(&mut self, name: &str, span: Span) -> Result<LocalId, ()> {
         match self.lookup_local(name) {
             Some(local) => Ok(local),
@@ -13143,6 +13157,10 @@ self.function_item_of(segments)
                         // `let f = helper;` — a function item used as a value. Its
                         // type is the function's own and its value is its address.
                         (Ty::FnItem(def), TExprKind::FnItem(def))
+                    } else if let Some(value) = self.const_param_value(&name) {
+                        // `N` as a value: the instantiation's own length, which is a
+                        // `usize` and a constant of this body.
+                        (Ty::Int(IntTy::Usize), TExprKind::Int(value as i128))
                     } else if let Some(item) = self
                         .lookup_value(&name)
                         .and_then(|def| self.res.value_item(def))
@@ -13443,6 +13461,13 @@ self.function_item_of(segments)
                         } else {
                             self.repeat_assoc_len(head, name, segments, *len_span)?
                         }
+                    }
+                    // `[v; N]` where `N` is a const parameter of the enclosing item:
+                    // the length is the one the instantiation supplied, which is
+                    // known where the body is checked and is no longer a template's
+                    // question.
+                    ExprKind::Path(payload) if payload.segments.len() == 1 && self.const_param_value(&payload.segments[0]).is_some() => {
+                        self.const_param_value(&payload.segments[0]).expect("guarded above") as i128
                     }
                     // Any other constant expression — `[x; N]` for a module-level
                     // `const`, `[v; 2 * 3]`, `[v; BITS / 8]` — folds by the folder an
