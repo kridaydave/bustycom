@@ -288,7 +288,9 @@ jobs:
         shell: bash
         env:
           TMPDIR: ${{ runner.temp }}
-        run: ./scripts/conformance.py --run --bustc compiler/target/release/bustc
+        # The build above is the debug profile (no `--release`), and the conformance
+        # rig assembles every case with exactly this binary, so both name the same path.
+        run: ./scripts/conformance.py --run --bustc compiler/target/debug/bustc
 
   selftest:
     # The merge bar, in one job and three lanes: the harness's own tests and the
