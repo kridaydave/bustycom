@@ -9433,16 +9433,65 @@ fn self_ty_head(ty: Ty) -> DefId {
     }
 }
 
+/// The bucket an impl's self type belongs to when coherence looks for a partner.
+///
+/// A `Nominal` head is the type constructor `overlaps_direction` has to match
+/// against the other side; a `Plain` one has no constructor to match, so only an
+/// identical self type can overlap it; `Blanket` is `impl … for T`, whose
+/// parameter admits every type and so still meets every impl of its trait.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ImplHead {
+    Blanket,
+    Nominal(DefId),
+    Plain(Ty),
+}
+
 /// Two impls of one trait conflict when their self types describe the same type and
 /// the reading impl's bounds can hold for the arguments they took: rustc's E0119.
+///
+/// Every impl of a trait used to be compared with every later impl of that trait,
+/// which is quadratic in the crate: a generated crate with 14 thousand impls spent
+/// minutes here before the front end could finish. The pairs that can conflict are
+/// the ones that share a nominal head, plus every pair a blanket impl is in, so
+/// the impls are bucketed by that head first. The pairs are then visited in the
+/// order the flat loop visited them — an index ascending, its partner ascending —
+/// so a refusal is still reported for the same pair of impls as before.
 fn check_coherence(store: &Store, res: &Resolution, diags: &mut Diags) {
     let headers = res.impls.clone();
+    let head = |ty: Ty| match ty {
+        Ty::Param(_) => ImplHead::Blanket,
+        other => match res.shape_of(other) {
+            Some((def, _)) => ImplHead::Nominal(def),
+            None => ImplHead::Plain(other),
+        },
+    };
+    let heads: Vec<ImplHead> = headers.iter().map(|row| head(row.self_ty)).collect();
+    let mut buckets: HashMap<(DefId, ImplHead), Vec<usize>> = HashMap::new();
+    let mut in_trait: HashMap<DefId, Vec<usize>> = HashMap::new();
+    for (index, row) in headers.iter().enumerate() {
+        let Some(trait_def) = row.trait_def else { continue };
+        in_trait.entry(trait_def).or_default().push(index);
+        if heads[index] != ImplHead::Blanket {
+            buckets.entry((trait_def, heads[index])).or_default().push(index);
+        }
+    }
+    let bucket = |trait_def: DefId, head: ImplHead| buckets.get(&(trait_def, head)).map(Vec::as_slice).unwrap_or(&[]);
     for (index, one) in headers.iter().enumerate() {
         let Some(trait_def) = one.trait_def else { continue };
-        for other in headers.iter().skip(index + 1) {
-            if other.trait_def != Some(trait_def) {
-                continue;
-            }
+        // A blanket impl reaches every type, so it is paired with the whole trait
+        // rather than with a head of its own; every other impl is paired with its
+        // own head and with the blanket ones.
+        let mut partners: Vec<usize> = if heads[index] == ImplHead::Blanket {
+            in_trait.get(&trait_def).map(Vec::as_slice).unwrap_or(&[]).iter().copied().filter(|other| *other > index).collect()
+        } else {
+            bucket(trait_def, heads[index]).iter().copied().filter(|other| *other > index).collect()
+        };
+        if heads[index] != ImplHead::Blanket {
+            partners.extend(bucket(trait_def, ImplHead::Blanket).iter().copied().filter(|other| *other > index));
+            partners.sort_unstable();
+        }
+        for other_index in partners {
+            let other = &headers[other_index];
             // Two impls of one trait on one type conflict only where their trait
             // *arguments* can be one type too: `impl Extend<u8> for S` and
             // `impl Extend<i64> for S` are two legal impls in rustc.
