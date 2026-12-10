@@ -1084,6 +1084,24 @@ impl BodyTree {
     }
 }
 
+/// Release every item's token stream, and its modules' too.
+///
+/// An item keeps its own `to_token_stream()` from the parse onward because a
+/// `macro_rules!` matcher reads token trees and nothing reads source text. Once
+/// expansion is over, no phase looks at an item's source again — lowering reads the
+/// typed tree, registration reads signatures — so what is left is a second copy of
+/// the crate held to the end of the compile for no reader.
+pub fn drop_tokens(items: &mut [ItemTree]) {
+    for item in items.iter_mut() {
+        item.tokens = proc_macro2::TokenStream::new();
+        if let ItemData::Mod(tree) = &mut item.data {
+            if let Some(inner) = &mut tree.items {
+                drop_tokens(inner);
+            }
+        }
+    }
+}
+
 /// Inline bytes of the token streams this item list still holds: the whole crate's
 /// source, kept as token trees.
 ///
@@ -2402,11 +2420,20 @@ fn item_tree_spans<S: SpanSource>(item: &syn::Item, spans: &S, file: FileId, cfg
     // blanket refusal the first shape had: `#[inline]` on a function and
     // `#[rustfmt::skip]` on a module are the same decision.
     let attrs = attrs_of(written_attrs(item), cfg)?;
+    let kind = kind_of(item);
     Some(ItemTree {
         span: spans.span_of(item.span(), file),
         scope: None,
-        kind: kind_of(item),
-        tokens: item.to_token_stream(),
+        kind,
+        // Only a `macro_rules!` definition and an item-level macro invocation are
+        // ever read as tokens — a matcher needs token trees, and everything else
+        // is read as the typed tree built below. Keeping `to_token_stream()` for
+        // every item held a second copy of the crate, with an identifier or
+        // literal string inside it for every name written, for no reader.
+        tokens: match kind {
+            ItemKind::MacroDef | ItemKind::MacroCall => item.to_token_stream(),
+            _ => proc_macro2::TokenStream::new(),
+        },
         attrs: attrs.clone(),
         data: match item {
             syn::Item::Fn(f) => {

@@ -1962,6 +1962,11 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // moves every body out of the parsed tree first: the table is taken here,
         // from the last point at which the trees still hold their bodies.
         const_fns = busty_resolve::const_fns(&parsed.items);
+        // The token streams are what a `macro_rules!` matcher reads, and expansion
+        // is over: nothing below this line looks at an item's source again, so the
+        // copy of the crate held as token trees goes back here rather than at the
+        // end of the compile. It is the largest thing the parsed list holds.
+        busty_syntax::drop_tokens(&mut parsed.items);
         // 4. Lower into the flat store. One item, one row; the store's arenas are
         //    the budget, and nothing here is kept per file.
         s.trace.push(Phase::Lower);
