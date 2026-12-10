@@ -1469,6 +1469,11 @@ pub struct Session {
     /// the crate root before the std prelude. Its rows are the compiler's, not the
     /// program's, for the same reason the std prelude's are.
     pub core_file: Option<busty_span::FileId>,
+    /// The files the crate is made of — its root and every file a `mod name;`
+    /// named — in the order they were read. A synthesised source is not one of
+    /// them: this is the text `names_the_prelude` reads to decide whether the
+    /// preludes have to be parsed at all.
+    pub crate_files: Vec<busty_span::FileId>,
     /// Bodies that went through the item pass.
     pub items_checked: u32,
     /// Objects the backend produced.
@@ -1566,6 +1571,7 @@ impl Session {
             stamps: PhaseStamps::from_env(),
             prelude_file: None,
             core_file: None,
+            crate_files: Vec::new(),
             items_checked: 0,
             objects: 0,
             written: Vec::new(),
@@ -1829,6 +1835,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         s.diags.error(Code::UNSUPPORTED, Span::DUMMY, "more than 65,535 source files");
         return finish(s, inv, input_path.as_deref());
     };
+    s.crate_files.push(file);
     let text = s.sources.get(file).map(|f| f.src.clone()).unwrap_or_default();
 
     // 2. Parse the crate root, then every file a `mod name;` names. A module
@@ -1845,41 +1852,6 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     };
     s.account_parse(before_parse);
     accounted_ast(s, &parsed.items);
-    // The crate's own `core`/`std` floor, shipped as source and parsed beside the
-    // crate root. It is what `use core::fmt::…` resolves against: this build reads
-    // no dependency's metadata, so the formatting traits, the `Formatter` and the
-    // `Result` they return have to exist somewhere. Parsing it here rather than
-    // registering it by hand keeps one registration path for every item.
-    if let Some(prelude_file) = s.sources.add("<core>".to_owned(), CORE_PRELUDE.to_owned()) {
-        s.core_file = Some(prelude_file);
-        let before_prelude = crate::accounting::live();
-        // The prelude is this compiler's own source, not the crate's: the census
-        // covers the crate's tree, so it stops for the prelude's parse. `resume`
-        // sits immediately after the parse rather than in the `Some` arm below, so
-        // a prelude that fails to parse cannot leave the census paused for the rest
-        // of the compile and halve every count after it.
-        busty_syntax::census::pause();
-        let parsed_prelude = s.frontend.parse_file(prelude_file, CORE_PRELUDE, &mut s.diags);
-        busty_syntax::census::resume();
-        s.account_parse(before_prelude);
-        match parsed_prelude {
-            Some(prelude) => {
-                s.core_file = Some(prelude_file);
-                // In front of the crate's own items, for the same reason the `std`
-                // prelude goes in front: a field may name a generic floor type
-                // (`NonNull<u8>` in a container's representation), and the field
-                // pass builds `NonNull`'s template before it reads the field that
-                // instantiates it.
-                let mut items = prelude.items;
-                items.append(&mut parsed.items);
-                parsed.items = items;
-            }
-            None => {
-                s.stamps.stamp(Phase::Parse, &s.store, &s.preludes());
-                return finish(s, inv, input_path.as_deref());
-            }
-        }
-    }
     if !apply_inner_attrs(s, file, &parsed.attrs, "") {
         s.stamps.stamp(Phase::Parse, &s.store, &s.preludes());
         return finish(s, inv, input_path.as_deref());
@@ -1900,21 +1872,66 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // this is the first reading of the parsed rows that describes the whole crate
     // rather than its root.
     accounted_ast(s, &parsed.items);
-    // The standard library's surface is a module of the crate: the same Rust, read
-    // by the same front end, so a program's `use std::fs::File` resolves like any
-    // other path. It goes in front of the crate root's items, because a program
-    // that named a `mod std` of its own would otherwise shadow it.
-    let Session { sources, frontend, diags, .. } = s;
-    // The standard surface is this compiler's source too, so it is outside the
-    // census for the same reason the prelude is: the rows are about the crate.
-    busty_syntax::census::pause();
-    let spliced = crate::prelude::splice(sources, &**frontend, diags, &mut parsed.items);
-    busty_syntax::census::resume();
-    match spliced {
-        Some(file) => s.prelude_file = Some(file),
-        None => {
-            s.stamps.stamp(Phase::Parse, &s.store, &s.preludes());
-            return stop_at(s, inv, Phase::Parse, input_path.as_deref());
+    // The crate's own `core`/`std` floor, shipped as source and parsed beside the
+    // crate root. It is what `use core::fmt::…` resolves against: this build reads
+    // no dependency's metadata, so the formatting traits, the `Formatter` and the
+    // `Result` they return have to exist somewhere. Parsing it here rather than
+    // registering it by hand keeps one registration path for every item.
+    //
+    // Both are read only when this crate can reach them: the crate's own text is
+    // all in the map by now, which is the whole of what the decision needs. On an
+    // empty crate the two parses are the entire front-end peak — 84 kB of Rust
+    // through the front end costs about 4 MB, almost all of it the parse's own
+    // transient tree — and a program that names nothing in them keeps nothing.
+    // A test build writes a harness of its own over this crate, and that harness is
+    // this compiler's source like the preludes are: it forces them.
+    if inv.test || names_the_prelude(s) {
+        if let Some(prelude_file) = s.sources.add("<core>".to_owned(), CORE_PRELUDE.to_owned()) {
+            s.core_file = Some(prelude_file);
+            let before_prelude = crate::accounting::live();
+            // The prelude is this compiler's own source, not the crate's: the census
+            // covers the crate's tree, so it stops for the prelude's parse. `resume`
+            // sits immediately after the parse rather than in the `Some` arm below, so
+            // a prelude that fails to parse cannot leave the census paused for the rest
+            // of the compile and halve every count after it.
+            busty_syntax::census::pause();
+            let parsed_prelude = s.frontend.parse_file(prelude_file, CORE_PRELUDE, &mut s.diags);
+            busty_syntax::census::resume();
+            s.account_parse(before_prelude);
+            match parsed_prelude {
+                Some(prelude) => {
+                    s.core_file = Some(prelude_file);
+                    // In front of the crate's own items, for the same reason the `std`
+                    // prelude goes in front: a field may name a generic floor type
+                    // (`NonNull<u8>` in a container's representation), and the field
+                    // pass builds `NonNull`'s template before it reads the field that
+                    // instantiates it.
+                    let mut items = prelude.items;
+                    items.append(&mut parsed.items);
+                    parsed.items = items;
+                }
+                None => {
+                    s.stamps.stamp(Phase::Parse, &s.store, &s.preludes());
+                    return finish(s, inv, input_path.as_deref());
+                }
+            }
+        }
+        // The standard library's surface is a module of the crate: the same Rust, read
+        // by the same front end, so a program's `use std::fs::File` resolves like any
+        // other path. It goes in front of the crate root's items, because a program
+        // that named a `mod std` of its own would otherwise shadow it.
+        let Session { sources, frontend, diags, .. } = s;
+        // The standard surface is this compiler's source too, so it is outside the
+        // census for the same reason the prelude is: the rows are about the crate.
+        busty_syntax::census::pause();
+        let spliced = crate::prelude::splice(sources, &**frontend, diags, &mut parsed.items);
+        busty_syntax::census::resume();
+        match spliced {
+            Some(file) => s.prelude_file = Some(file),
+            None => {
+                s.stamps.stamp(Phase::Parse, &s.store, &s.preludes());
+                return stop_at(s, inv, Phase::Parse, input_path.as_deref());
+            }
         }
     }
     s.stamps.stamp(Phase::Parse, &s.store, &s.preludes());
@@ -2013,8 +2030,14 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         }
     }
     // Which prelude routine each def is, and which prelude type is which: `?`,
-    // the `for` loop and the backend all read this table rather than a name.
-    if !s.diags.has_errors() && !crate::prelude::classify(&mut s.store, &resolution, &mut s.diags) {
+    // the `for` loop and the backend all read this table rather than a name. A
+    // crate that reached no prelude item has no rows to classify, and a table with
+    // no rows is the answer rather than a defect: every phase that needs one asks
+    // `Store::prelude`, which is `None`.
+    if !s.diags.has_errors()
+        && !s.preludes().is_empty()
+        && !crate::prelude::classify(&mut s.store, &resolution, &mut s.diags)
+    {
         return stop_at(s, inv, Phase::Resolve, input_path.as_deref());
     }
     if s.accounting {
@@ -2307,9 +2330,11 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // for this pass, so a call from a call is monomorphised the same way.
         for instance in std::mem::take(&mut resolution.pending) {
             let template = instance.template;
-            let Some(body) = (0..s.store.counts().bodies as busty_store::BodyId)
-                .find(|body| s.store.bodies.get(*body as usize).is_some_and(|row| row.owner == template))
-            else {
+            // `body_of` is the one row per def this pass already built at seeding
+            // time. The flat scan it replaces read every body in the crate for
+            // every instantiation a template asked for, which is quadratic on a
+            // crate that instantiates much — `tier:100k` instantiates thousands.
+            let Some(body) = body_of.get(&template).copied() else {
                 s.diags.error(
                     Code::NOT_BUILT,
                     Span::DUMMY,
@@ -3938,6 +3963,113 @@ fn apply_inner_attrs(s: &mut Session, file: FileId, attrs: &[String], site: &str
     accepted
 }
 
+/// Whether this crate can name anything the two synthesised preludes declare.
+///
+/// The preludes are 84 kB of Rust read through the same front end as the crate,
+/// and on an empty crate that read is the whole front-end peak: about 4 MB, nearly
+/// all of it the parse's own transient tree, which the program then keeps none of.
+/// So a crate that cannot reach a prelude item does not pay for it.
+///
+/// The question is asked of the crate's own text, which is conservative in the one
+/// direction that matters: the answer is `true` when a word either prelude declares
+/// appears, and when a shape whose *resolution* reads the prelude appears — a
+/// method call, a macro, `?`, `for`, `impl`, `trait`, `dyn`, `as` and a closure. A
+/// crate the answer is `false` for names no prelude item in any way, and every
+/// phase that would need one refuses by name (`Store::prelude` is `None`), so a
+/// missing shape can be a wrong refusal but never a program compiled unchecked.
+fn names_the_prelude(s: &Session) -> bool {
+    let files: Vec<&str> = s
+        .crate_files
+        .iter()
+        .filter_map(|file| s.sources.get(*file))
+        .map(|file| file.src.as_str())
+        .collect();
+    // The shapes are asked first because they cost nothing and the word list is a
+    // few hundred kB of its own: a crate that writes a method call or a macro is
+    // answered without building it.
+    if files.iter().any(|text| writes_a_shape(text)) {
+        return true;
+    }
+    let words = prelude_words();
+    files.iter().any(|text| names_a_word(text, words))
+}
+
+/// Whether a file writes a form whose *resolution* reads a prelude item: a method
+/// call, a macro, `?`, a closure, a `for` walk, or the header of an `impl`/`trait`
+/// — and `derive`, whose expansion is written by the compiler and may name any of
+/// them.
+fn writes_a_shape(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte.is_ascii_alphanumeric() || byte == b'_' {
+            let start = index;
+            while index < bytes.len() && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_') {
+                index += 1;
+            }
+            if matches!(&text[start..index], "for" | "impl" | "trait" | "dyn" | "as" | "derive") {
+                return true;
+            }
+            continue;
+        }
+        if matches!(byte, b'.' | b'!' | b'?' | b'|') {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+/// Whether a file names one of the words the preludes hold.
+fn names_a_word(text: &str, words: &std::collections::HashSet<&'static str>) -> bool {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte.is_ascii_alphanumeric() || byte == b'_' {
+            let start = index;
+            while index < bytes.len() && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_') {
+                index += 1;
+            }
+            if words.contains(&text[start..index]) {
+                return true;
+            }
+            continue;
+        }
+        index += 1;
+    }
+    false
+}
+
+/// Every word the two synthesised preludes hold, read from their own text so the
+/// list cannot drift from the source it describes. A superset of the identifiers
+/// they declare — the comments' words are in it too, which only makes the answer
+/// above more eager, never less.
+fn prelude_words() -> &'static std::collections::HashSet<&'static str> {
+    static WORDS: std::sync::OnceLock<std::collections::HashSet<&'static str>> = std::sync::OnceLock::new();
+    WORDS.get_or_init(|| {
+        let mut words = std::collections::HashSet::new();
+        for source in [CORE_PRELUDE, crate::prelude::SOURCE] {
+            let bytes = source.as_bytes();
+            let mut index = 0;
+            while index < bytes.len() {
+                let byte = bytes[index];
+                if byte.is_ascii_alphanumeric() || byte == b'_' {
+                    let start = index;
+                    while index < bytes.len() && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_') {
+                        index += 1;
+                    }
+                    words.insert(&source[start..index]);
+                    continue;
+                }
+                index += 1;
+            }
+        }
+        words
+    })
+}
+
 /// Read every `mod name;` under `items` into the module that declares it, and
 /// recurse into the files this pulls in.
 fn load_modules(s: &mut Session, inv: &Invocation, items: &mut [ItemTree], dir: Option<&Path>, depth: usize) -> bool {
@@ -4053,6 +4185,7 @@ fn load_module(
         s.diags.error(Code::UNSUPPORTED, Span::DUMMY, "more than 65,535 source files");
         return None;
     };
+    s.crate_files.push(file);
     let text = s.sources.get(file).map(|f| f.src.clone()).unwrap_or_default();
     let before_parse = crate::accounting::live();
     let parsed_now = s.frontend.parse_file(file, &text, &mut s.diags);
@@ -4519,6 +4652,30 @@ mod tests {
         let hir = s.store.hir.iter().filter(|row| !of_prelude(row.span.file)).count() as u32;
         let bodies = s.store.bodies.iter().filter(|body| !owner_of(body.owner).is_some_and(of_prelude)).count() as u32;
         (defs, bodies, hir)
+    }
+
+    /// The preludes are read only when the crate can reach them. An empty crate
+    /// names nothing in them, and parsing 84 kB of prelude to compile nothing is
+    /// the whole of that crate's floor: about 4 MB of `syn` tree the program keeps
+    /// none of.
+    #[test]
+    fn an_empty_crate_reads_no_prelude() {
+        let path = write_crate("");
+        let inv = inv_for(&path, "--crate-type lib --emit=metadata,link");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Success);
+        assert!(s.preludes().is_empty(), "an empty crate parsed a prelude");
+    }
+
+    /// And a crate that names one still gets both, because the words the decision
+    /// is made on are the preludes' own text.
+    #[test]
+    fn a_crate_that_names_the_prelude_reads_it() {
+        let path = write_crate("fn main() {\n    let x: u64 = 1;\n    let _ = x;\n}\n");
+        let inv = inv_for(&path, "");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Success);
+        assert_eq!(s.preludes().len(), 2, "a crate naming `u64` read no prelude");
     }
 
     /// The order is the deliverable: an empty crate runs every phase in the
