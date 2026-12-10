@@ -839,6 +839,20 @@ pub enum Ty {
     OptRef { elem: ElemTy, mutable: bool },
     /// `[T; N]`, by value: `N` elements laid out back to back.
     Array { elem: ElemTy, len: u64 },
+    /// `[T; N]` where `N` is the const parameter at `param` of the enclosing item.
+    /// It exists only in a *template* — a declared field or signature — and
+    /// [`busty_resolve::Resolution::instantiate`] replaces it with a [`Ty::Array`]
+    /// once the application supplies the value, so nothing downstream sees one.
+    /// It is open in the same sense [`Ty::Param`] is: a pass that has to know the
+    /// size cannot answer for it and must refuse rather than guess.
+    ArrayParam { elem: ElemTy, param: u32 },
+    /// A constant written where a type argument goes: the `3` in `Cell<Mark, 3>`.
+    /// It only ever sits in an instantiation's argument list, where it is the value
+    /// a const parameter of the template stands for.
+    Const(u64),
+    /// `Cell<T, N>` where `N` is a const parameter of the enclosing item: the value
+    /// a template hands to an argument slot that instantiation fills.
+    ConstParam(u32),
     /// `&[T]` / `&mut [T]`: a pointer to the first element and a length, which is
     /// what `&arr` coerces to and what an index is bounds-checked against.
     Slice { elem: ElemTy, mutable: bool },
@@ -975,6 +989,9 @@ impl Ty {
             Ty::OptRef { elem, mutable: false } => format!("Option<&{}>", elem.name()),
             Ty::OptRef { elem, mutable: true } => format!("Option<&mut {}>", elem.name()),
             Ty::Array { elem, len } => format!("[{}; {len}]", elem.name()),
+            Ty::ArrayParam { elem, .. } => format!("[{}; {{const parameter}}]", elem.name()),
+            Ty::Const(value) => format!("const {value}"),
+            Ty::ConstParam(_) => "{const parameter}".to_owned(),
             Ty::Slice { elem, mutable: false } => format!("&[{}]", elem.name()),
             Ty::Slice { elem, mutable: true } => format!("&mut [{}]", elem.name()),
             Ty::Str => "&str".to_owned(),
@@ -1104,7 +1121,14 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) -> 
         // A projection is replaced by its binding before codegen: it is here for the
         // same reason the other open types are, so a body that reaches this with one
         // reads a word rather than failing to compile this table.
-        Ty::IntVar(_) | Ty::FloatVar(_) | Ty::Param(_) | Ty::App(_) | Ty::GenVar(_) => 8,
+        Ty::IntVar(_)
+        | Ty::FloatVar(_)
+        | Ty::Param(_)
+        | Ty::App(_)
+        | Ty::GenVar(_)
+        | Ty::ArrayParam { .. }
+        | Ty::Const(_)
+        | Ty::ConstParam(_) => 8,
         Ty::ParamRef { .. } | Ty::GenRef { .. } | Ty::AppRef { .. } => 8,
         Ty::Assoc(_) | Ty::AssocRef { .. } => 8,
     }

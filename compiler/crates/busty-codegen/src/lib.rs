@@ -207,7 +207,13 @@ impl<'a> CodegenItem<'a> {
             | Ty::ParamRef { .. }
             | Ty::GenRef { .. }
             | Ty::Assoc(_)
-            | Ty::AssocRef { .. } => "i32".to_owned(),
+            | Ty::AssocRef { .. }
+            // An array whose length is still a parameter is open for the same
+            // reason: instantiation rewrites the length to a number, and one that
+            // arrived here means this compiler failed to.
+            | Ty::ArrayParam { .. }
+            | Ty::Const(_)
+            | Ty::ConstParam(_) => "i32".to_owned(),
         }
     }
 
@@ -327,7 +333,10 @@ fn is_open(ty: Ty, pointees: &[Ty]) -> bool {
         // projection nothing settled, and `llvm`'s fallback for an open type would
         // emit `i32` for it rather than say so.
         | Ty::Assoc(_)
-        | Ty::AssocRef { .. } => true,
+        | Ty::AssocRef { .. }
+        | Ty::ArrayParam { .. }
+        | Ty::Const(_)
+        | Ty::ConstParam(_) => true,
         // An array whose element the checker left open has no length-by-element
         // to emit: it would be an `[4 x i32]` the array's own type never named.
         Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Vec { elem } | Ty::Option { elem } => elem.is_open(),

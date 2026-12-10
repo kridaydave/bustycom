@@ -3455,6 +3455,20 @@ self.is_place(base)
             None if self.capture(name, span).is_some() => Ok(self.locals.len() as LocalId - 1),
             None if self.suppressed => Err(()),
             None => {
+                // A const parameter is a value only at the instantiation that
+                // supplies it, and this build reads one where a type's length is
+                // written rather than inside a body: `self.items[N - 1]` is the
+                // wall this names, rather than pretending the name is a missing
+                // binding.
+                let params = self.res.params(self.param_owner).to_vec();
+                if params.iter().any(|param| param.name == name && param.is_const) {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!("a body that reads the const parameter `{name}` as a value"),
+                    );
+                    return Err(());
+                }
                 if !self.ambiguous_name(name, Namespace::Value, span) {
                     self.diags.error(Code::NAME_NOT_FOUND, span, format!("cannot find value `{name}` in this scope"));
                 }
@@ -3797,8 +3811,66 @@ self.is_place(base)
         }
     }
 
+    /// One written argument at the slot the template declared for it: a type where
+    /// the parameter is a type, and a value where it is a const parameter. The two
+    /// slots are not interchangeable, so a spelling in the wrong one is refused by
+    /// name rather than read as the other kind.
+    fn arg_of(&mut self, arg: &TySrc, slot: &busty_resolve::GenericParam, owner: &str, span: Span) -> Option<Ty> {
+        if slot.is_const {
+            let value = match arg {
+                TySrc::Const(value) => Some(Ty::Const(*value)),
+                // A bare name at a const slot is the parameter the item declares,
+                // which the scope — not the spelling — says.
+                TySrc::ConstParam(name) | TySrc::Named(name) => {
+                    let params = self.res.params(self.param_owner).to_vec();
+                    match params.iter().position(|param| &param.name == name) {
+                        Some(index) if params[index].is_const => Some(Ty::ConstParam(index as u32)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if value.is_none() {
+                refusal(
+                    self.diags,
+                    span,
+                    &format!(
+                        "`{}` written where the const parameter `{}` of `{owner}` expects a value",
+                        arg.describe(),
+                        slot.name
+                    ),
+                );
+            }
+            return value;
+        }
+        if matches!(arg, TySrc::Const(_) | TySrc::ConstParam(_)) {
+            refusal(
+                self.diags,
+                span,
+                &format!(
+                    "{} written where the type parameter `{}` of `{owner}` expects a type",
+                    arg.describe(),
+                    slot.name
+                ),
+            );
+            return None;
+        }
+        self.ty_of(arg, span)
+    }
+
     fn ty_of(&mut self, ty: &TySrc, span: Span) -> Option<Ty> {
         match ty {
+            // A constant is not a type: the one place a constant is written is an
+            // argument slot a const parameter named, which the call path reads
+            // before it lowers a type.
+            TySrc::Const(value) => {
+                refusal(self.diags, span, &format!("a constant written where a type is expected (`{value}`)"));
+                None
+            }
+            TySrc::ConstParam(name) => {
+                refusal(self.diags, span, &format!("the const parameter `{name}` used where a type is expected"));
+                None
+            }
             TySrc::Unit => Some(Ty::Unit),
             TySrc::Never => Some(Ty::Never),
             TySrc::Tuple(elements) => {
@@ -4079,9 +4151,10 @@ self.is_place(base)
                     );
                     return None;
                 }
+                let slots = self.res.params(def).to_vec();
                 let mut concrete = Vec::with_capacity(args.len());
-                for arg in args {
-                    concrete.push(self.ty_of(arg, span)?);
+                for (arg, slot) in args.iter().zip(&slots) {
+                    concrete.push(self.arg_of(arg, slot, name, span)?);
                 }
                 self.instantiate_checked(def, &concrete, span).map(Ty::Adt)
             }
@@ -6082,6 +6155,26 @@ self.is_place(base)
         use busty_syntax::ArrayLen;
         let (self_src, trait_path, name) = match len {
             ArrayLen::Lit(value) => return Some(*value),
+            // A template's field type is lowered by registration and reaches a body
+            // already substituted, so a length that is still a parameter here was
+            // written in the body itself: `let a: [u64; N]` inside the item that
+            // declares `N`. Naming it is better than folding it to a number that
+            // only one instantiation would have.
+            ArrayLen::Param(name) => {
+                // A bare name is a const parameter of the item or a module-level
+                // constant, and only the scope can say which. One that folds as a
+                // constant is a constant.
+                match busty_resolve::array_len_segments(self.store, self.res, self.module, std::slice::from_ref(name)) {
+                    busty_resolve::LenFold::Value(value) => return Some(value),
+                    _ => {}
+                }
+                refusal(
+                    self.diags,
+                    span,
+                    &format!("an array length that is the const parameter `{name}` written in a body (`[T; {name}]` here): the length is known per instantiation, and a body annotation this build does not fold"),
+                );
+                return None;
+            }
             // The same folder registration uses, so an annotation and a field type
             // read one constant the same way.
             ArrayLen::Expr(expr) => {

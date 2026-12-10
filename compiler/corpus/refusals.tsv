@@ -224,3 +224,6 @@ where_self_sized.rs	BUSTY002	a `where` clause on `Self` (`where Self: …`)
 type_args_both_lists.rs	BUSTY002	writes type arguments on a type
 generic_trait_two_arguments.rs	BUSTY002	on a type the crate implements at more than one type argument
 generic_trait_object.rs	E0107	missing generics for trait `Push`
+const_argument_at_type_slot.rs	BUSTY002	written where the type parameter `T` of `Buf` expects a type
+const_parameter_at_type_slot.rs	BUSTY002	used where a type is expected
+const_parameter_as_value.rs	BUSTY002	reads the const parameter `N` as a value
