@@ -22,3 +22,9 @@ busty-typeck.workspace = true
 [[bin]]
 name = "bustc"
 path = "src/main.rs"
+
+[features]
+default = []
+# Assemble IR inside the compiler process by linking LLVM (needs its dev headers).
+# The default build keeps the subprocess assembler and needs no LLVM headers.
+llvm = ["busty-codegen/llvm"]

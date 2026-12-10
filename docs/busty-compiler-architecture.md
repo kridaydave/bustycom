@@ -721,9 +721,20 @@ cites, and moving them is out of scope.
 | `busty-macro-host` | the proc-macro host binary | a separate process, by decision |
 | `busty-driver` | the CLI, the phase order, the link; bin `bustc` | the only crate that knows the order |
 
-The LLVM binding is a feature, not a dependency: `cargo test` is green on a
-machine with no `llvm-sys`, and the driver refuses at codegen with `BUSTY001`
-rather than failing to build. That is what makes the skeleton testable today.
+The default build lowers IR by shelling each module out to the system `llc` (or
+`clang -x ir`): no `llvm-sys`, so `cargo test` is green on a machine with no LLVM
+development headers, and a machine with no assembler either refuses at codegen with
+`BUSTY001` rather than failing to build. That child is a fixed LLVM-initialisation
+floor per invocation — the same for an empty module as for a full one — which batching
+cannot remove, because codegen is sequential and one assembler is resident at a time
+(BUST-134).
+
+The `llvm` feature links LLVM instead and assembles each module in-process. It needs
+LLVM's development headers to build and the matching `libLLVM` at run time, so it is
+opt-in: `cargo build -p busty-driver --features llvm`. Against the pinned `llvm-sys`
+the in-process path emits **byte-identical**
+objects to the subprocess path (same target machine, same default CPU), so the feature
+changes what the build costs, not what it produces.
 
 ### The interfaces between phases
 
