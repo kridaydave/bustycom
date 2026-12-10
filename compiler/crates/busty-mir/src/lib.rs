@@ -2044,22 +2044,30 @@ impl Builder<'_> {
                     }
                     Some(_) => {
                         let (mut place, owned) = self.receiver_place(receiver)?;
-                        let referent = match receiver.ty {
-                            Ty::Adt(def) => def,
-                            Ty::Ref { def, .. } => def,
+                        let mutable = autoref.unwrap_or(false);
+                        // The type of the borrow the call is handed, which is the
+                        // receiver's own type under a reference. A struct is a
+                        // `Ty::Ref` by its def; a number, a `bool`, a `char` or a
+                        // tuple is a `Ty::PrimRef`, the address of the value — the
+                        // shape `&0` already has, and what `impl Trait for u64`
+                        // with `fn m(&self)` asks for.
+                        let ty = match receiver.ty {
+                            Ty::Adt(def) | Ty::Ref { def, .. } => Ty::Ref { def, mutable },
                             // A method reached through a box borrows the value on
                             // the heap: the receiver place walks the box's address
                             // before it is borrowed.
                             Ty::Box(id) => match self.store.pointee_of(id) {
                                 Some(Ty::Adt(def)) => {
                                     place.projections.push(Projection::Deref);
-                                    def
+                                    Ty::Ref { def, mutable }
                                 }
                                 _ => return Err(()),
                             },
-                            _ => return Err(()),
+                            other => match ElemTy::of(other) {
+                                Some(elem) if !elem.is_open() => Ty::PrimRef { elem, mutable },
+                                _ => return Err(()),
+                            },
                         };
-                        let ty = Ty::Ref { def: referent, mutable: autoref.unwrap_or(false) };
                         let temp = self.temp(ty);
                         self.assign(temp, Rvalue::Borrow(place));
                         borrowed_temp = owned;

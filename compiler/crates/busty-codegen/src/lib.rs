@@ -4269,6 +4269,24 @@ fn cast_value(
 /// One integer method. `wrapping_*` is the arithmetic at the type's own width —
 /// the width is the definition, so no `nsw`/`nuw` is set — `checked_*` reports
 /// the overflow LLVM's own intrinsics see, and the zero counts are `cttz`/`ctlz`.
+/// A shift or rotation count is a `u32` in the source and has to be the receiver's
+/// own width in LLVM, which wants both sides of a shift at one width.
+fn widen_count(temps: &mut TempCounter, ir: &mut String, llvm_ty: &str, bits: u32, arg: &str) -> String {
+    match bits.cmp(&32) {
+        std::cmp::Ordering::Equal => arg.to_owned(),
+        std::cmp::Ordering::Less => {
+            let narrowed = temps.next();
+            ir.push_str(&format!("  %{narrowed} = trunc i32 {arg} to {llvm_ty}\n"));
+            format!("%{narrowed}")
+        }
+        std::cmp::Ordering::Greater => {
+            let widened = temps.next();
+            ir.push_str(&format!("  %{widened} = zext i32 {arg} to {llvm_ty}\n"));
+            format!("%{widened}")
+        }
+    }
+}
+
 fn int_method(
     item: &CodegenItem<'_>,
     temps: &mut TempCounter,
@@ -4304,21 +4322,7 @@ fn int_method(
             // rustc defines a wrapping shift as one by the count masked to the
             // type's width, which is also what keeps LLVM out of its own
             // undefined behaviour for a count at or above the width.
-            // LLVM wants both sides of a shift at one width, and the count is a
-            // `u32` whatever the receiver is.
-            let count = match bits.cmp(&32) {
-                std::cmp::Ordering::Equal => arg.clone(),
-                std::cmp::Ordering::Less => {
-                    let narrowed = temps.next();
-                    ir.push_str(&format!("  %{narrowed} = trunc i32 {arg} to {llvm_ty}\n"));
-                    format!("%{narrowed}")
-                }
-                std::cmp::Ordering::Greater => {
-                    let widened = temps.next();
-                    ir.push_str(&format!("  %{widened} = zext i32 {arg} to {llvm_ty}\n"));
-                    format!("%{widened}")
-                }
-            };
+            let count = widen_count(temps, ir, &llvm_ty, bits, &arg);
             let masked = temps.next();
             ir.push_str(&format!("  %{masked} = and {llvm_ty} {count}, {}\n", bits - 1));
             let step = match (op, int.signed()) {
@@ -4327,6 +4331,31 @@ fn int_method(
                 (_, false) => "lshr",
             };
             ir.push_str(&format!("  %{temp} = {step} {llvm_ty} {value}, %{masked}\n"));
+            Ok(format!("%{temp}"))
+        }
+        IntMethod::RotateLeft | IntMethod::RotateRight => {
+            let arg = typed_arg.ok_or_else(|| "a rotation with no count".to_owned())?;
+            let count = widen_count(temps, ir, &llvm_ty, bits, &arg);
+            // rustc masks a rotation's count to the width, and a rotation by zero
+            // must be the value rather than a shift by the whole width, which LLVM
+            // makes undefined. Masking the complement as well gives both: with
+            // `n = 0` the second shift is by `bits & (bits - 1)` = 0, so the two
+            // halves are the value twice.
+            let left = temps.next();
+            let right = temps.next();
+            let masked = temps.next();
+            let complement = temps.next();
+            let wrapped = temps.next();
+            ir.push_str(&format!("  %{masked} = and {llvm_ty} {count}, {}\n", bits - 1));
+            ir.push_str(&format!("  %{complement} = sub {llvm_ty} {bits}, %{masked}\n"));
+            ir.push_str(&format!("  %{wrapped} = and {llvm_ty} %{complement}, {}\n", bits - 1));
+            let (out_count, in_count) = match op {
+                IntMethod::RotateLeft => (format!("%{masked}"), format!("%{wrapped}")),
+                _ => (format!("%{wrapped}"), format!("%{masked}")),
+            };
+            ir.push_str(&format!("  %{left} = shl {llvm_ty} {value}, {out_count}\n"));
+            ir.push_str(&format!("  %{right} = lshr {llvm_ty} {value}, {in_count}\n"));
+            ir.push_str(&format!("  %{temp} = or {llvm_ty} %{left}, %{right}\n"));
             Ok(format!("%{temp}"))
         }
         IntMethod::WrappingNeg => {
