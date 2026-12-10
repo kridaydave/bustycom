@@ -6667,12 +6667,13 @@ mod tests {
             other => panic!("a struct, got {other:?}"),
         };
         assert_eq!(struct_ty, TySrc::Array { elem: Box::new(TySrc::Int(IntTy::U8)), len: ArrayLen::Lit(4) });
-        // A length that is a constant expression is carried for registration, which
-        // folds it against the constants it has read: `[u8; LEN]` names one.
+        // A length written as a bare name is carried *as a name*, because which of
+        // two things it is is a fact about the scope: a const parameter of the item
+        // (`[u64; N]`) or a module-level constant registration folds (`[u8; LEN]`).
         let two = parsed("fn f() -> [u8; LEN] { }\n");
         let g = fn_of(&two);
         match &g.ret {
-            TySrc::Array { len: ArrayLen::Expr(expr), .. } => assert_eq!(len_expr_spelling(expr), "LEN", "{:?}", g.ret),
+            TySrc::Array { len: ArrayLen::Param(name), .. } => assert_eq!(name, "LEN", "{:?}", g.ret),
             other => panic!("a carried length, got {other:?}"),
         }
         // A length that is a call is carried like any other shape the front end
