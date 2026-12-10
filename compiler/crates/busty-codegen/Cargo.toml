@@ -17,7 +17,14 @@ busty-mir.workspace = true
 # process by linking LLVM, and the default build keeps the subprocess assembler so
 # `cargo test` stays green on a machine with no LLVM development headers.
 llvm-sys = { version = "=231.0.4", optional = true }
+# `poll` for the helper's read deadline; a pipe has no receive timeout of its own.
+libc = { version = "0.2", optional = true }
 
 [features]
 default = []
-llvm = ["dep:llvm-sys"]
+llvm = ["dep:llvm-sys", "dep:libc"]
+
+[[bin]]
+name = "busty-asm"
+path = "src/bin/busty_asm.rs"
+required-features = ["llvm"]

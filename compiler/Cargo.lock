@@ -18,6 +18,7 @@ dependencies = [
  "busty-span",
  "busty-store",
  "busty-syntax",
+ "libc",
  "llvm-sys",
 ]
 

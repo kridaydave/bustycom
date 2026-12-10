@@ -55,6 +55,11 @@ use busty_syntax::{BinOp, UnOp};
 mod hashmap;
 mod os;
 
+/// The persistent assembler helper: IPC framing and the parent side, under the
+/// optional `llvm` feature.
+#[cfg(feature = "llvm")]
+pub mod helper;
+
 /// One item's worth of work: the body, the instantiations it needs, and the
 /// crate's signatures (a call declares its callee, and a declaration is a type).
 pub struct CodegenItem<'a> {
@@ -492,6 +497,10 @@ pub struct LlvmBackend {
     /// only by the `llvm` feature.
     #[cfg(feature = "llvm")]
     inproc: Option<inprocess::Assembler>,
+    /// The persistent `busty-asm` helper, when `BUSTY_ASM_HELPER` selected it: one
+    /// child per build, LLVM resident in its own process so the peak stays a max.
+    #[cfg(feature = "llvm")]
+    helper: Option<helper::HelperAssembler>,
     pool: ContextPool,
     opt_level: u8,
     triple: String,
@@ -611,6 +620,8 @@ impl LlvmBackend {
             prefix: prefix.into(),
             #[cfg(feature = "llvm")]
             inproc: None,
+            #[cfg(feature = "llvm")]
+            helper: None,
         }
     }
 
@@ -638,13 +649,26 @@ impl Backend for LlvmBackend {
         let module = self.module_text(&item)?;
         #[cfg(feature = "llvm")]
         let result = {
-            if self.inproc.is_none() {
-                match inprocess::Assembler::new(&self.triple, self.opt_level) {
-                    Ok(assembler) => self.inproc = Some(assembler),
+            if self.helper.is_none() && self.inproc.is_none() && helper::HelperAssembler::requested() {
+                match helper::HelperAssembler::start(&self.triple, self.opt_level) {
+                    Ok(started) => self.helper = Some(started),
                     Err(reason) => return Err(reason),
                 }
             }
-            self.inproc.as_ref().map(|a| a.assemble(&module)).unwrap_or_else(|| Err("the in-process assembler did not start".to_owned()))
+            if let Some(assembler) = self.helper.as_mut() {
+                assembler.assemble(&module)
+            } else {
+                if self.inproc.is_none() {
+                    match inprocess::Assembler::new(&self.triple, self.opt_level) {
+                        Ok(assembler) => self.inproc = Some(assembler),
+                        Err(reason) => return Err(reason),
+                    }
+                }
+                self.inproc
+                    .as_ref()
+                    .map(|a| a.assemble(&module))
+                    .unwrap_or_else(|| Err("the in-process assembler did not start".to_owned()))
+            }
         };
         #[cfg(not(feature = "llvm"))]
         let result = assemble(&assembler, &module, self.opt_level, &self.triple);
@@ -4711,7 +4735,7 @@ fn binary_op(
 /// architecture's §11 choice was that `cargo test` stay green on a machine with
 /// none, and that promise is kept by keeping this path optional.
 #[cfg(feature = "llvm")]
-mod inprocess {
+pub mod inprocess {
     use std::ffi::{CStr, CString};
     use std::os::raw::c_char;
     use std::sync::Once;
@@ -5741,6 +5765,10 @@ mod tests {
     fn backend() -> LlvmBackend {
         LlvmBackend {
             assembler: Some(Err("test".to_owned())),
+            #[cfg(feature = "llvm")]
+            inproc: None,
+            #[cfg(feature = "llvm")]
+            helper: None,
             pool: ContextPool::default(),
             opt_level: 0,
             triple: "x86_64-unknown-linux-gnu".to_owned(),
