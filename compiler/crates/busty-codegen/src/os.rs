@@ -1409,7 +1409,7 @@ fn c_path(
     // the copy length is clamped, so the kernel is handed a shorter path and
     // answers `ENOENT`, which the caller reads as an error like any other.
     let copy = temps.next();
-    ir.push_str(&format!("  %{copy} = call i64 @llvm.umin.i64(i64 {len}, i64 {})", PATH_BUF - 1));
+    ir.push_str(&format!("  %{copy} = call i64 @llvm.umin.i64(i64 {len}, i64 {})\n", PATH_BUF - 1));
     ir.push_str(&format!("  call void @llvm.memcpy.p0.p0.i64(ptr %{base}, ptr {data}, i64 %{copy}, i1 false)\n"));
     let end = temps.next();
     ir.push_str(&format!("  %{end} = getelementptr i8, ptr %{base}, i64 %{copy}\n"));
