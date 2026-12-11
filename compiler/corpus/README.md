@@ -144,6 +144,8 @@ comparison. Neither is a discovery.
 | `tup_ref_field` | tuple fields read through a `&(u64, u64)`: `.0`/`.1` on a reference and through a slice index |
 | `ptr_arith` | raw-pointer `add`/`sub`/`offset` and `ptr::copy`/`copy_nonoverlapping`: overlapping shifts copy as if through a temporary |
 | `string_as_bytes` | a `String` passed where `&[u8]` is wanted (`fs::write`): the owned text is its own bytes, written whole |
+| `pattern_moves_payload` | a variant payload bound through a `&` scrutinee binds as `&payload` (rustc's default binding mode), so a field read on the binding goes through the reference; a `Copy` payload still binds by value |
+| `path_attr` | a `#[path = "..."]` module: the file the attribute names, beside the declaring file, is read instead of the by-name search (`name.rs` / `name/mod.rs`) |
 
 <!-- /corpus:programs -->
 
