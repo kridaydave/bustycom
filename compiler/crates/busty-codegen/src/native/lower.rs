@@ -844,6 +844,7 @@ pub struct FnCtx<'a> {
     pub ret_ty: Ty,
     pub label_prefix: String, // fn name sanitized unique per fn
     pub tmp_counter: u32,
+    pub label_counter: u32,
     // varargs/external knowledge
     pub declares: HashMap<String, Declare>,
     pub defines_sig: HashMap<String, (Ty, Vec<Ty>, bool)>, // name -> (ret, params, variadic)
@@ -862,7 +863,7 @@ impl<'a> FnCtx<'a> {
     pub fn al(&self, t: &Ty) -> u64 { let mut s=Vec::new(); self.layouts.size_align(t,&mut s).1 }
     pub fn slot(&self, name: &str) -> i32 { *self.slots.get(name).unwrap_or(&0) }
     pub fn tmp(&mut self) -> String { self.tmp_counter+=1; format!("__ntmp{}", self.tmp_counter) }
-    pub fn fresh_label(&mut self) -> String { self.tmp_counter+=1; format!("{}.L{}", self.label_prefix, self.tmp_counter) }
+    pub fn fresh_label(&mut self) -> String { self.label_counter+=1; format!("{}.L{}", self.label_prefix, self.label_counter) }
     pub fn is_agg(&self, t: &Ty) -> bool {
         match t { Ty::Void => false, Ty::Float|Ty::Double => false, Ty::Ptr => false,
             Ty::I1|Ty::I8|Ty::I16|Ty::I32|Ty::I64 => false,
@@ -1260,26 +1261,36 @@ fn lower_define_pass(def: &Define, layouts: &Layouts, declares: &HashMap<String,
     // the one that ships -- sizes each slot by its own max materialized
     // width, so a [0;10000] array through one temp costs one wide slot, not
     // a wide slot times every temp the function asks for.
+    // A slot the counting pass never materialized into holds nothing on the
+    // shipping pass either (temps are created deterministically), so it gets
+    // the 16-byte floor below rather than `max_sz`: sizing every pool slot by
+    // the function's widest aggregate put 80 KiB behind each of ~100 slots
+    // for two `[i64; 10000]` locals and inflated the frame past the process
+    // stack limit. Direct writes into a temp (prologue snapshots) are
+    // recorded in `note_tmp_size` callers/`tmp_sizes` via materialization;
+    // any slot a later pass asks for more than this layout gives is a loud
+    // error in `lower_define`, never a silent overlap.
     let tmp_base = frame;
+    let counting_pass = tmp_sizes.is_empty();
     for i in 1..=pool {
-        let need = tmp_sizes.get(&(i as u32)).copied().unwrap_or(max_sz).max(16);
+        let need = tmp_sizes.get(&(i as u32)).copied().unwrap_or(if counting_pass { max_sz } else { 16 }).max(16);
         let sz = need.next_multiple_of(16).max(16) as i32;
         frame += sz;
         slots.insert(format!("__ntmp{i}"), -frame);
         slot_ty.insert(format!("__ntmp{i}"), Ty::Array(need, Box::new(Ty::I8)));
     }
-    let _ = tmp_base;
+    let _ = (tmp_base, max_sz);
     // hidden sret / incoming aggregate param slots handled via param classification in prologue (params that are agg ptrs stored)
     frame = align_up(frame as u64, 16) as i32;
     let frame_size = frame;
     let is_main = def.name == "main";
     let ret_agg = is_main == false && is_agg_ty(&def.ret, layouts);
     let label_prefix = sanitize_label(&def.name);
-    let mut ctx = FnCtx { asm: &mut asm, layouts: Layouts{ named: layouts.named.clone() }, slots, slot_ty, frame_size, is_main, sret_off: None, ret_ty: def.ret.clone(), label_prefix: label_prefix.clone(), tmp_counter: 100, tmp_sizes: std::collections::HashMap::new(), declares: declares.clone(), defines_sig: defines_sig.clone(), globals_set: globals_set.clone(), phi_map: std::collections::HashMap::new(), cur_block: String::new(), alloca_vars: def.blocks.iter().flat_map(|b| b.instrs.iter()).filter_map(|i| if let Instr::Alloca{dest,..}=i {Some(dest.clone())} else {None}).collect() };
+    let mut ctx = FnCtx { asm: &mut asm, layouts: Layouts{ named: layouts.named.clone() }, slots, slot_ty, frame_size, is_main, sret_off: None, ret_ty: def.ret.clone(), label_prefix: label_prefix.clone(), tmp_counter: 100, label_counter: 100, tmp_sizes: std::collections::HashMap::new(), declares: declares.clone(), defines_sig: defines_sig.clone(), globals_set: globals_set.clone(), phi_map: std::collections::HashMap::new(), cur_block: String::new(), alloca_vars: def.blocks.iter().flat_map(|b| b.instrs.iter()).filter_map(|i| if let Instr::Alloca{dest,..}=i {Some(dest.clone())} else {None}).collect() };
     // prologue
     ctx.asm.push_r(RBP);
     ctx.asm.mov_r64_r64(RBP, RSP);
-    if frame_size > 0 { ctx.asm.sub_rsp_imm(frame_size); }
+    if frame_size > 0 { ctx.asm.emit_probe_sub_rsp(frame_size); }
     emit_prologue_params(&mut ctx, def, ret_agg)?;
     for block in &def.blocks {
         for ins in &block.instrs {

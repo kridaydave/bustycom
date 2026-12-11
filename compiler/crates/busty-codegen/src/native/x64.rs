@@ -208,6 +208,26 @@ impl Asm {
     pub fn mov_rsp_rbp(&mut self) { self.raw(&[0x48, 0x89, 0xEC]); }
     pub fn add_rsp_imm(&mut self, v: i32) { if v == 0 { return; } if (-128..=127).contains(&v) { self.raw(&[0x48, 0x83, 0xC4, v as u8]); } else { self.raw(&[0x48, 0x81, 0xC4]); self.code.extend_from_slice(&v.to_le_bytes()); } }
     pub fn sub_rsp_imm(&mut self, v: i32) { if v == 0 { return; } if (-128..=127).contains(&v) { self.raw(&[0x48, 0x83, 0xEC, v as u8]); } else { self.raw(&[0x48, 0x81, 0xEC]); self.code.extend_from_slice(&v.to_le_bytes()); } }
+    // `test dword ptr [rsp], 0` (F7 /0, imm32 0): touches the page without
+    // writing it, so probing never disturbs a slot's soon-to-be value.
+    pub fn test_mem_rsp(&mut self) { self.raw(&[0xF7, 0x04, 0x24, 0x00, 0x00, 0x00, 0x00]); }
+    /// Subtract `v` from rsp, touching every 4 KiB page on the way when the
+    /// frame is at least one page. A single `sub rsp, huge` can jump past
+    /// the Linux stack guard region without touching the intermediate
+    /// pages, so the first real stack access faults instead of growing the
+    /// stack; probing page by page grows it, as rustc's `__rust_probestack`
+    /// does. Straight-line (the loop is unrolled at emit time): no register
+    /// is clobbered and no label fixup is needed in the prologue.
+    pub fn emit_probe_sub_rsp(&mut self, v: i32) {
+        if v <= 0 { return; }
+        let mut remaining = v;
+        while remaining >= 4096 {
+            self.sub_rsp_imm(4096);
+            self.test_mem_rsp();
+            remaining -= 4096;
+        }
+        if remaining > 0 { self.sub_rsp_imm(remaining); }
+    }
     pub fn xor_eax_eax(&mut self) { self.raw(&[0x31, 0xC0]); }
     pub fn xor_r64_r64(&mut self, d: u32, s: u32) { self.alu_rr(0x31, true, d, s); }
     pub fn add_r64_imm32(&mut self, d: u32, v: i32) { self.rex(true, false, false, (d>>3)&1==1); if (-128..=127).contains(&v) { self.b(0x83); self.reg_reg(0, d); self.b(v as u8); } else { self.b(0x81); self.reg_reg(0, d); self.code.extend_from_slice(&v.to_le_bytes()); } }

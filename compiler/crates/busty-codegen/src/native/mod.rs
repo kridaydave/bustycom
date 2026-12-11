@@ -273,6 +273,55 @@ exit:
         assert_eq!(&b.code[..2], &[0x49, 0xB8]);
     }
     #[test]
+    fn large_frame_is_probed_page_by_page() {
+        // Above one page the prologue touches every 4 KiB page it allocates:
+        // `sub rsp, 4096; test dword ptr [rsp], 0` repeated, remainder last.
+        let mut a = x64::Asm::new();
+        a.emit_probe_sub_rsp(9000);
+        let sub4096: &[u8] = &[0x48, 0x81, 0xEC, 0x00, 0x10, 0x00, 0x00];
+        let test_rsp: &[u8] = &[0xF7, 0x04, 0x24, 0x00, 0x00, 0x00, 0x00];
+        let count = |pat: &[u8]| a.code.windows(pat.len()).filter(|w| *w == pat).count();
+        assert_eq!(count(sub4096), 2);
+        assert_eq!(count(test_rsp), 2);
+        // 9000 = 4096 + 4096 + 808: the remainder is a plain sub, unprobed.
+        assert!(a.code.windows(7).any(|w| w == [0x48, 0x81, 0xEC, 0x28, 0x03, 0x00, 0x00]), "{:02x?}", a.code);
+        // Below one page there is nothing to grow through: a plain sub.
+        let mut b = x64::Asm::new();
+        b.emit_probe_sub_rsp(4095);
+        assert_eq!(b.code.windows(2).filter(|w| *w == test_rsp).count(), 0);
+        assert!(b.code.starts_with(&[0x48, 0x81, 0xEC]), "{:02x?}", b.code);
+    }
+    #[test]
+    fn two_large_arrays_run_on_a_default_stack() {
+        // Two 80 KiB locals once segfaulted: every temp-pool slot was laid
+        // out at the widest aggregate (80 KiB) and the resulting ~8.6 MiB
+        // frame exceeded the default 8 MiB stack. The frame now holds the
+        // two arrays, their wide temps, and small slots for the rest.
+        let ir = r#"
+declare i32 @printf(ptr, ...)
+@.fmt = private unnamed_addr constant [6 x i8] c"%d %d\0A\00"
+define i32 @main() {
+entry:
+  %a = alloca [10000 x i64]
+  %b = alloca [10000 x i64]
+  %z1 = insertvalue [10000 x i64] undef, i64 0, 0
+  store [10000 x i64] %z1, ptr %a
+  %z2 = insertvalue [10000 x i64] undef, i64 0, 0
+  store [10000 x i64] %z2, ptr %b
+  %pa = getelementptr inbounds [10000 x i64], ptr %a, i64 0, i64 9999
+  store i64 1, ptr %pa
+  %pb = getelementptr inbounds [10000 x i64], ptr %b, i64 0, i64 9999
+  store i64 2, ptr %pb
+  %va = load i64, ptr %pa
+  %vb = load i64, ptr %pb
+  %p = call i32 (ptr, ...) @printf(ptr @.fmt, i64 %va, i64 %vb)
+  ret i32 0
+}
+"#;
+        let (code, out) = link_and_run(&compile_ir(ir), "twoarrays");
+        assert_eq!((code, out.as_str()), (0, "1 2\n"));
+    }
+    #[test]
     fn ar_roundtrip() {
         let obj = compile_ir("define i32 @main() { entry: ret i32 0 }");
         let syms = ar::symbols_of(&obj);
