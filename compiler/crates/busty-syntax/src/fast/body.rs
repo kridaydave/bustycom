@@ -433,6 +433,32 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    /// Skip one balanced group starting at the current open token, consuming its
+    /// match. Used where a refusal must still make progress: returning without
+    /// consuming leaves the caller looping on the same token forever.
+    fn skip_balanced(&mut self) {
+        let mut depth = 0usize;
+        loop {
+            match self.cur().kind {
+                Kind::Eof => return,
+                Kind::Open(_) => {
+                    depth += 1;
+                    self.bump();
+                }
+                Kind::Close(_) => {
+                    depth = depth.saturating_sub(1);
+                    self.bump();
+                    if depth == 0 {
+                        return;
+                    }
+                }
+                _ => {
+                    self.bump();
+                }
+            }
+        }
+    }
+
     /// Skip a full nested item up to its closing `}` or `;`.
     fn skip_item(&mut self) {
         let mut depth = 0usize;
@@ -471,6 +497,14 @@ impl<'a> Parser<'a> {
         if self.expr_depth > MAX_EXPR_DEPTH {
             let span = self.tok_span(self.cur());
             self.expr_depth -= 1;
+            // Consume the refused expression: syn's walk builds the whole tree
+            // before refusing a level, and returning unconsumed here would spin
+            // the enclosing statement loop on the same token.
+            if matches!(self.cur().kind, Kind::Open(_)) {
+                self.skip_balanced();
+            } else {
+                self.bump();
+            }
             return Ok(ExprTree {
                 span,
                 kind: ExprKind::Unsupported(format!("an expression nested more than {MAX_EXPR_DEPTH} levels deep")),
@@ -519,10 +553,10 @@ impl<'a> Parser<'a> {
                 if !expr_side_effect_free(&lhs) {
                     return ExprTree {
                         span,
-                        kind: ExprKind::Unsupported(
-                            "a compound assignment to a place with a side effect (reading it twice would evaluate it twice)"
-                                .to_owned(),
-                        ),
+                        kind: ExprKind::Unsupported(format!(
+                            "a compound assignment to `{}` (reading that place twice would evaluate it twice)",
+                            render_place(&lhs)
+                        )),
                     };
                 }
                 let inner = ExprTree { span, kind: ExprKind::Binary(binop, Box::new(lhs.clone()), Box::new(rhs)) };
@@ -541,6 +575,15 @@ impl<'a> Parser<'a> {
             ExprKind::Unary(UnOp::Deref, inner) => ExprKind::DerefAssign { place: inner.clone(), value: Box::new(value) },
             _ => match place_of(&lhs) {
                 Some(place) => ExprKind::Assign(Box::new(AssignExpr { place, value: Box::new(value) })),
+                // As the syn path names them: a field of an indexed value, and a
+                // field of a temporary, are places this build does not project
+                // into — refused by name rather than as an invalid left-hand side.
+                None if field_base_is_index(&lhs) => {
+                    ExprKind::Unsupported("an assignment to a field of an indexed value (`a[i].f = …`)".to_owned())
+                }
+                None if matches!(lhs.kind, ExprKind::Field(_)) => {
+                    ExprKind::Unsupported("an assignment to a field of a temporary (`make().n = 2`)".to_owned())
+                }
                 None => ExprKind::NotAValue,
             },
         };
@@ -574,7 +617,13 @@ impl<'a> Parser<'a> {
     /// binary operators and unary.
     fn binary(&mut self, min: u8) -> Result<ExprTree, Refusal> {
         let start = self.pos;
-        let mut lhs = self.cast()?;
+        // Whether the leftmost primary was parenthesized: syn wraps it in an
+        // `Expr::Paren`, which breaks a comparison chain and lets an operator
+        // attach to a block-like; the unwrapped tree cannot tell, so the token
+        // is remembered here for both decisions.
+        let lhs_from_paren = matches!(self.tokens.get(self.pos).map(|t| t.kind), Some(Kind::Open(Delim::Paren)));
+        let spine_start = self.expr_depth;
+        let mut lhs = self.cast()?;;
         // A block-like primary (`if`/`match`/loop/… or a bare block) ends the
         // enclosing expression: no infix operator may attach to it — the grammar
         // that makes `if … { … } -100` a statement followed by a tail, exactly as
@@ -590,10 +639,47 @@ impl<'a> Parser<'a> {
                 break;
             }
             self.bump();
+            // A chained comparison (`a < b < c`) is a syntax error in the grammar
+            // syn reads — but only unparenthesized: syn keeps an `Expr::Paren`
+            // node, so `(a < b) == true` is legal there and here. The fast tree
+            // unwraps parens (as syn's lowering does), so the distinction has to
+            // be made at the token level: the left operand is a chain exactly
+            // when its first token is the token this loop started at and it was
+            // not parenthesized. Track that with `lhs_from_paren` below.
+            if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge)
+                && !lhs_from_paren
+                && matches!(&lhs.kind, ExprKind::Binary(inner, _, _) if matches!(inner, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge))
+            {
+                return Err(Refusal { span: lhs.span, message: "comparison operators cannot be chained".to_owned() });
+            }
+            // Depth accounting as the syn walk counts it: syn recurses into the
+            // left operand, so a left-associative chain (`1 + 1 + …`) nests one
+            // level per operator and refuses at MAX_EXPR_DEPTH. The fast loop is
+            // iterative, so the count is accumulated along the spine: it goes up
+            // by one per operator folded here and comes back down only when the
+            // enclosing `expr()` that started this binary parse returns.
+            self.expr_depth += 1;
+            if self.expr_depth > MAX_EXPR_DEPTH {
+                self.expr_depth -= 1;
+                return Ok(ExprTree {
+                    span: lhs.span,
+                    kind: ExprKind::Unsupported(format!("an expression nested more than {MAX_EXPR_DEPTH} levels deep")),
+                });
+            }
             let rhs = self.binary(prec + 1)?;
             let span = self.span_from(start);
             lhs = ExprTree { span, kind: ExprKind::Binary(op, Box::new(lhs), Box::new(rhs)) };
+            // An operator folded here stays folded into the spine this call
+            // returns; the enclosing `expr()` frame owns the depth it entered
+            // with, so hand it back only up to there.
+            let _ = spine_start;
         }
+        // Restore the depth this call entered with: operators folded above were
+        // counted against this frame's budget, and the caller (`expr()`) will
+        // account its own level. Without this, sibling expressions accumulate.
+        // (The count is per-spine via the loop; nested `binary` calls for right
+        // operands restore to what they entered with, which is one level in.)
+        self.expr_depth = self.expr_depth.min(spine_start + 1).max(spine_start);
         Ok(lhs)
     }
 
@@ -1029,6 +1115,9 @@ impl<'a> Parser<'a> {
                 type_args.extend(last_args.iter().cloned());
             }
             if lists > 1 {
+                // Consume the call we refuse: `postfix` would otherwise re-enter
+                // on the same `(` forever.
+                let _ = self.call_args();
                 return Ok(ExprTree {
                     span: self.span_from(start),
                     kind: ExprKind::Unsupported("a call whose path writes type arguments on a type as well as on the function".to_owned()),
@@ -1150,8 +1239,11 @@ impl<'a> Parser<'a> {
         if self.block_depth > MAX_BLOCK_DEPTH {
             let span = self.tok_span(self.cur());
             self.block_depth -= 1;
+            // Consume the block we refuse: the `syn` walk never descends here,
+            // and returning unconsumed spins the enclosing statement loop.
+            self.skip_balanced();
             return Ok(ExprTree {
-                span,
+                span: self.span_from(start),
                 kind: ExprKind::Unsupported(format!("a block nested more than {MAX_BLOCK_DEPTH} levels deep")),
             });
         }
@@ -1162,10 +1254,13 @@ impl<'a> Parser<'a> {
 
     /// A block that is a loop/`if` body: its braces are not an `ExprKind::Block`.
     fn block_as_body(&mut self) -> Result<BodyTree, Refusal> {
+        let start = self.pos;
         self.block_depth += 1;
         if self.block_depth > MAX_BLOCK_DEPTH {
             let span = self.tok_span(self.cur());
             self.block_depth -= 1;
+            self.skip_balanced();
+            let span = self.span_from(start);
             return Ok(BodyTree {
                 stmts: vec![StmtTree {
                     span,
@@ -1910,6 +2005,42 @@ fn place_of(e: &ExprTree) -> Option<PlaceTree> {
             }
             _ => return None,
         }
+    }
+}
+
+/// Whether a field chain bottoms out in an index (`a[i].f`), mirroring the syn
+/// path's `field_base_is_index`.
+fn field_base_is_index(e: &ExprTree) -> bool {
+    let mut cursor = e;
+    while let ExprKind::Field(f) = &cursor.kind {
+        cursor = &f.base;
+    }
+    matches!(cursor.kind, ExprKind::Index { .. })
+}
+
+/// Render a place the way `quote!` spells the syn tree in the compound-assignment
+/// refusal: `slots [index_of ()]` for an index of a call.
+fn render_place(e: &ExprTree) -> String {
+    match &e.kind {
+        ExprKind::Path(p) => p.segments.join(" :: "),
+        ExprKind::Field(f) => {
+            let name = match &f.field {
+                FieldName::Named(n) => n.clone(),
+                FieldName::Index(i) => i.to_string(),
+            };
+            format!("{} . {}", render_place(&f.base), name)
+        }
+        ExprKind::Index { base, index } => format!("{} [{}]", render_place(base), render_place(index)),
+        ExprKind::Call(c) => format!(
+            "{} ({})",
+            c.callee.join(" :: "),
+            c.args.iter().map(render_place).collect::<Vec<_>>().join(" , ")
+        ),
+        ExprKind::Unary(UnOp::Deref, inner) => format!("* {}", render_place(inner)),
+        ExprKind::Int { value, .. } => format!("{value}"),
+        ExprKind::Str(s) => format!("\"{s}\""),
+        ExprKind::Bool(b) => b.to_string(),
+        _ => "…".to_owned(),
     }
 }
 
