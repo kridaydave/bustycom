@@ -1697,21 +1697,26 @@ impl<'a> Parser<'a> {
         if self.at_open(Delim::Bracket) {
             return self.slice_pattern();
         }
-        // A tuple pattern is an `Unsupported` node in both parsers (the
-        // checker refuses it by name): consume the parenthesised elements so
-        // the tree matches `syn`'s `Pat::Tuple` arm rather than erroring.
-        // `for_expr` re-reads a leading paren head itself, since a `(k, v)`
-        // there is a pair binding, not this refusal.
+        // A tuple pattern: the elements in order, exactly as `syn`'s
+        // `Pat::Tuple` arm builds them (a `..` rest is the `Unsupported` the
+        // syn fallback names). `for_expr` re-reads a leading paren head
+        // itself, since a `(k, v)` there is a pair binding.
         if self.at_open(Delim::Paren) {
             let start = self.pos;
             self.bump();
+            let mut elems = Vec::new();
             while !self.at_close(Delim::Paren) {
-                if self.at_punct("..") { self.bump(); } else { let _ = self.pattern()?; }
+                if self.at_punct("..") {
+                    let tok = self.bump();
+                    elems.push(PatTree::Unsupported { what: "the pattern `..`".to_owned(), span: self.tok_span(tok) });
+                } else {
+                    elems.push(self.pattern()?);
+                }
                 if !self.eat_punct(",") { break; }
             }
             self.expect_close(Delim::Paren)?;
             let span = self.span_from(start);
-            return Ok(PatTree::Unsupported { what: "a tuple pattern".to_owned(), span });
+            return Ok(PatTree::Tuple { elems, span });
         }
         let (segments, _leading, path_span) = self.pattern_path()?;
         if self.at_open(Delim::Paren) {
