@@ -15,6 +15,21 @@ members = [
     "crates/busty-macro-host",
 ]
 
+# The release binary's own footprint is part of every peak this compiler
+# reports: its mapped text is resident before the first source byte is read,
+# so the floor every rung stands on is the binary's size plus libc. Size
+# optimisations, thin LTO across the workspace, one codegen unit and stripped
+# symbols take the release `bustc` from 7.9 MB to about 3.9 MB and the empty
+# crate's peak from 5,772 kB to about 4,680 kB. Panic stays `unwind`: the
+# worker thread's join in `busty-driver`'s `main` is the one place that turns
+# an internal panic into rustc's exit 101, and `panic = "abort"` would trade
+# that for a signal to gain only a few hundred kB.
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
