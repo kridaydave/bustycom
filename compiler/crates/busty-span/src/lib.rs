@@ -91,6 +91,32 @@ impl SourceMap {
         self.files.get(file.0 as usize)
     }
 
+    pub fn get_mut(&mut self, file: FileId) -> Option<&mut SourceFile> {
+        self.files.get_mut(file.0 as usize)
+    }
+
+    /// Free one file's text, keeping its name. The driver calls this for every
+    /// crate file once the parsed tree is dropped: nothing below the item pass
+    /// re-reads a body slice from the crate's own sources (deferred bodies are
+    /// re-read inside that pass), and holding the whole crate's text — about
+    /// 2.7 MB at `tier:100k` — plus its allocator slack through codegen and the
+    /// archive is pure peak. Diagnostics after this point lose the line/column
+    /// of a span into a dropped file (the name remains), which is the same
+    /// trade a stop-after phase makes; the item pass's own refusal paths use
+    /// dummy spans, and a body that cannot be re-read is refused by name
+    /// before this point matters.
+    pub fn drop_text(&mut self, file: FileId) {
+        if let Some(f) = self.files.get_mut(file.0 as usize) {
+            f.src.clear();
+            f.src.shrink_to_fit();
+        }
+    }
+
+    /// Whether a file's text is still held. See [`SourceMap::drop_text`].
+    pub fn has_text(&self, file: FileId) -> bool {
+        self.files.get(file.0 as usize).is_some_and(|f| !f.src.is_empty())
+    }
+
     pub fn spans(&self) -> SpanMap<'_> {
         SpanMap { map: self }
     }

@@ -37,7 +37,7 @@ pub fn is_btree(intrinsic: Intrinsic) -> bool {
 }
 
 pub fn is_btree_adt(item: &CodegenItem<'_>, def: busty_store::DefId) -> bool {
-    item.builtin.iter().any(|row| row.def == def && row.kind == BuiltinKind::BTreeMap)
+    item.builtin_kind(def) == Some(BuiltinKind::BTreeMap)
 }
 
 /// The key's and value's types behind a `BTreeMap<K, V>`.
@@ -45,7 +45,7 @@ fn map_parts(item: &CodegenItem<'_>, ty: Ty) -> Result<(Ty, Ty), String> {
     let Ty::Adt(def) = ty else {
         return Err(format!("a map operation over `{}`, which is not a map", ty.name()));
     };
-    let row = item.builtin.iter().find(|row| row.def == def && row.kind == BuiltinKind::BTreeMap);
+    let row = item.builtin_row(def).filter(|row| row.kind == BuiltinKind::BTreeMap);
     let Some(row) = row else {
         return Err("a map operation over a type that is not the prelude's `BTreeMap`".to_owned());
     };

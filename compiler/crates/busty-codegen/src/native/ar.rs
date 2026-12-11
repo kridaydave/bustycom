@@ -65,7 +65,7 @@ pub fn build_archive(members: &[Member], symbols: &[(String, usize)]) -> Vec<u8>
 /// resident while the archive is written. `bytes` is the fallback payload for
 /// members that never reached a file (unit tests).
 pub struct MemberRef<'a> {
-    pub name: String,
+    pub name: &'a str,
     pub path: Option<&'a str>,
     pub bytes: &'a [u8],
     pub mtime: u64,
@@ -147,26 +147,86 @@ impl MemberRef<'_> {
 /// the symbol/index tables are resident at any time, however many members
 /// the archive has.
 pub fn archive_files_to(out: &std::path::Path, members: &[MemberRef<'_>]) -> std::io::Result<()> {
+    // Harvest symbols without materialising any object: read only the ELF
+    // header, section headers, symbol table and its string table — the
+    // sections that name the globals — instead of `read_to_end` on every
+    // member (the previous pass-1 held one whole object at a time, but worse,
+    // its `Vec` grew to the largest object and stayed resident, and the
+    // `symbols` table itself is sized by the member count). The tables below
+    // are O(symbols + members) in name bytes only.
     let mut symbols: Vec<(String, u32)> = Vec::new();
-    {
-        let mut buf: Vec<u8> = Vec::new();
-        for (i, m) in members.iter().enumerate() {
-            buf.clear();
-            match m.path {
-                Some(path) if std::path::Path::new(path).is_file() => {
-                    use std::io::Read;
-                    let mut f = std::fs::File::open(path)?;
-                    f.read_to_end(&mut buf)?;
-                }
-                _ => buf.extend_from_slice(m.bytes),
+    for (i, m) in members.iter().enumerate() {
+        match m.path {
+            Some(path) if std::path::Path::new(path).is_file() => {
+                for s in symbols_of_file(path)? { symbols.push((s, i as u32)); }
             }
-            for s in symbols_of(&buf) { symbols.push((s, i as u32)); }
+            _ => {
+                for s in symbols_of(m.bytes) { symbols.push((s, i as u32)); }
+            }
         }
     }
     let file = std::fs::File::create(out)?;
     let mut writer = BufWriter::new(file);
     write_archive_streaming(&mut writer, members, &symbols)?;
     writer.flush()
+}
+
+/// [`symbols_of`] over a file, reading only what the symbol harvest needs:
+/// the 64-byte ELF header, every section header, the `.symtab` and its
+/// linked `.strtab`. Buffers are sized by those sections, never by the
+/// object's `.text`.
+fn symbols_of_file(path: &str) -> std::io::Result<Vec<String>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path)?;
+    let mut ehdr = [0u8; 64];
+    f.read_exact(&mut ehdr)?;
+    if ehdr[0..4] != [0x7f, b'E', b'L', b'F'] { return Ok(Vec::new()); }
+    let rd16 = |o: usize| u16::from_le_bytes([ehdr[o], ehdr[o + 1]]);
+    let rd64 = |o: usize| u64::from_le_bytes(ehdr[o..o + 8].try_into().unwrap());
+    let shoff = rd64(40) as usize;
+    let shentsize = rd16(58) as usize;
+    let shnum = rd16(60) as usize;
+    if shoff == 0 || shentsize == 0 { return Ok(Vec::new()); }
+    let mut shdrs = vec![0u8; shnum * shentsize];
+    f.seek(SeekFrom::Start(shoff as u64))?;
+    f.read_exact(&mut shdrs)?;
+    let s32 = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+    let s64 = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+    let mut out = Vec::new();
+    for i in 0..shnum {
+        let b = i * shentsize;
+        if s32(&shdrs, b + 4) != 2 { continue; } // SHT_SYMTAB
+        let link = s32(&shdrs, b + 40) as usize;
+        let (soff, ssize, sent) = (
+            s64(&shdrs, b + 24) as usize,
+            s64(&shdrs, b + 32) as usize,
+            s64(&shdrs, b + 56) as usize,
+        );
+        if sent == 0 || link >= shnum { continue; }
+        let lb = link * shentsize;
+        let (loff, lsize) = (s64(&shdrs, lb + 24) as usize, s64(&shdrs, lb + 32) as usize);
+        let mut symtab = vec![0u8; ssize];
+        f.seek(SeekFrom::Start(soff as u64))?;
+        f.read_exact(&mut symtab)?;
+        let mut strtab = vec![0u8; lsize];
+        f.seek(SeekFrom::Start(loff as u64))?;
+        f.read_exact(&mut strtab)?;
+        for j in 0..ssize / sent {
+            let s = j * sent;
+            if s + 24 > symtab.len() { break; }
+            let name_off = s32(&symtab, s) as usize;
+            let bind = symtab[s + 4] >> 4;
+            if bind == 0 { continue; }
+            let shndx = u16::from_le_bytes([symtab[s + 6], symtab[s + 7]]);
+            if shndx == 0 || name_off == 0 || name_off >= strtab.len() { continue; }
+            let start = name_off;
+            let end = strtab[start..].iter().position(|&c| c == 0).map(|p| start + p).unwrap_or(strtab.len());
+            if let Ok(name) = std::str::from_utf8(&strtab[start..end]) {
+                if !name.is_empty() { out.push(name.to_string()); }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Extract global symbols from an ELF object we emitted (parse symtab/strtab).

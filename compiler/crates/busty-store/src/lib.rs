@@ -626,7 +626,7 @@ pub struct BodyData {
 /// longer ones, which is why `compiler/corpus/README.md` names the bound.
 pub const MAX_ARRAY_LEN: u64 = 65535;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum TyKind {
     Bool,
     Char,
@@ -1255,7 +1255,7 @@ pub fn align_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) ->
 /// One function's signature: what a call is checked against, and what codegen
 /// declares. Built by registration, before any body is checked, which is what
 /// makes a call to a later item and a recursive call both ordinary.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FnSig {
     pub params: Vec<Ty>,
     pub ret: Ty,
@@ -1323,7 +1323,7 @@ pub struct ClosureRow {
     pub name: String,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TyData {
     pub kind: TyKind,
     pub arg0: TyId,
@@ -1360,7 +1360,7 @@ pub struct ImplRow {
 /// that call — the dropper does not ask whether the object owns its value,
 /// because only an owning object's drop site calls it at all: an `&dyn` receiver
 /// is a borrow, so nothing drops it and slot 0 goes uncalled.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct VTableRow {
     /// The trait the object's type named (`dyn Trait`'s `Trait`), which is what
     /// a reader asking "which trait is this a table of" wants.
@@ -1608,6 +1608,17 @@ pub struct Store {
     /// The prelude's own types, once registration has resolved them.
     pub prelude: Option<Prelude>,
     strings: StringInterner,
+    // Hash indexes over the interned tables above. The Vec is the canonical
+    // storage (ids are Vec indices); these maps only turn the old linear
+    // `position` scan per intern into a probe — that scan made checking a
+    // crate quadratic in its distinct types. A map whose length disagrees
+    // with its Vec was dropped by `drop_intern_indexes` and is rebuilt on
+    // next use, so dropping them stays safe at any point.
+    ty_index: std::collections::HashMap<TyData, u32>,
+    pointee_index: std::collections::HashMap<Ty, u32>,
+    fn_ptr_index: std::collections::HashMap<FnSig, u32>,
+    tuple_index: std::collections::HashMap<Box<[Ty]>, u32>,
+    vtable_index: std::collections::HashMap<VTableRow, u32>,
 }
 
 impl Store {
@@ -1698,23 +1709,31 @@ impl Store {
     }
 
     pub fn intern_ty(&mut self, ty: TyData) -> TyId {
-        if let Some(i) = self.types.iter().position(|t| same_ty(t, &ty)) {
-            return i as TyId;
+        if self.ty_index.len() != self.types.len() {
+            self.ty_index = self.types.iter().enumerate().map(|(i, row)| (*row, i as u32)).collect();
         }
+        if let Some(&i) = self.ty_index.get(&ty) {
+            return i;
+        }
+        let id = self.types.len() as TyId;
         self.types.push(ty);
-        (self.types.len() - 1) as TyId
+        self.ty_index.insert(ty, id);
+        id
     }
 
     /// The index of a pointee for [`Ty::Ptr`], interned so two addresses of the
     /// same type are the same type.
     pub fn intern_pointee(&mut self, ty: Ty) -> u32 {
-        match self.pointees.iter().position(|row| *row == ty) {
-            Some(index) => index as u32,
-            None => {
-                self.pointees.push(ty);
-                (self.pointees.len() - 1) as u32
-            }
+        if self.pointee_index.len() != self.pointees.len() {
+            self.pointee_index = self.pointees.iter().enumerate().map(|(i, row)| (*row, i as u32)).collect();
         }
+        if let Some(&i) = self.pointee_index.get(&ty) {
+            return i;
+        }
+        let id = self.pointees.len() as u32;
+        self.pointees.push(ty);
+        self.pointee_index.insert(ty, id);
+        id
     }
 
     /// `Box<pointee>`, with the pointee interned in the same table an address
@@ -1732,13 +1751,17 @@ impl Store {
     /// The index of a tuple type for [`Ty::Tuple`]: the element types in order,
     /// interned so one list is one type.
     pub fn intern_tuple(&mut self, elements: &[Ty]) -> u32 {
-        match self.tuples.iter().position(|row| &row[..] == elements) {
-            Some(index) => index as u32,
-            None => {
-                self.tuples.push(elements.to_vec().into_boxed_slice());
-                (self.tuples.len() - 1) as u32
-            }
+        if self.tuple_index.len() != self.tuples.len() {
+            self.tuple_index = self.tuples.iter().enumerate().map(|(i, row)| (row.clone(), i as u32)).collect();
         }
+        if let Some(&i) = self.tuple_index.get(elements) {
+            return i;
+        }
+        let id = self.tuples.len() as u32;
+        let row: Box<[Ty]> = elements.to_vec().into_boxed_slice();
+        self.tuples.push(row.clone());
+        self.tuple_index.insert(row, id);
+        id
     }
 
     /// A tuple type's elements, by [`Ty::Tuple`]'s index.
@@ -1748,31 +1771,93 @@ impl Store {
 
     /// The index of a `fn(..) -> ..` signature for [`Ty::FnPtr`].
     pub fn intern_fn_ptr(&mut self, sig: FnSig) -> u32 {
-        match self.fn_ptrs.iter().position(|row| *row == sig) {
-            Some(index) => index as u32,
-            None => {
-                self.fn_ptrs.push(sig);
-                (self.fn_ptrs.len() - 1) as u32
-            }
+        if self.fn_ptr_index.len() != self.fn_ptrs.len() {
+            self.fn_ptr_index = self.fn_ptrs.iter().enumerate().map(|(i, row)| (row.clone(), i as u32)).collect();
         }
+        if let Some(&i) = self.fn_ptr_index.get(&sig) {
+            return i;
+        }
+        let id = self.fn_ptrs.len() as u32;
+        self.fn_ptrs.push(sig.clone());
+        self.fn_ptr_index.insert(sig, id);
+        id
     }
 
     /// The index of a vtable row: the pair is interned, so one (concrete type,
     /// trait) pair is one table however many sites build it — two bodies that
     /// build the same object share the constant rather than emitting it twice.
     pub fn intern_vtable(&mut self, row: VTableRow) -> u32 {
-        match self.vtables.iter().position(|existing| *existing == row) {
-            Some(index) => index as u32,
-            None => {
-                self.vtables.push(row);
-                (self.vtables.len() - 1) as u32
-            }
+        if self.vtable_index.len() != self.vtables.len() {
+            self.vtable_index = self.vtables.iter().enumerate().map(|(i, row)| (row.clone(), i as u32)).collect();
         }
+        if let Some(&i) = self.vtable_index.get(&row) {
+            return i;
+        }
+        let id = self.vtables.len() as u32;
+        self.vtables.push(row.clone());
+        self.vtable_index.insert(row, id);
+        id
+    }
+
+    /// Free the hash indexes over the interned tables. Only resolve and
+    /// typeck intern, and both are done by the time the driver calls this;
+    /// a late intern rebuilds its map from the Vec (see `intern_ty`), so
+    /// dropping is never a correctness hazard, only a space trade.
+    pub fn drop_intern_indexes(&mut self) {
+        self.ty_index.clear();
+        self.ty_index.shrink_to_fit();
+        self.pointee_index.clear();
+        self.pointee_index.shrink_to_fit();
+        self.fn_ptr_index.clear();
+        self.fn_ptr_index.shrink_to_fit();
+        self.tuple_index.clear();
+        self.tuple_index.shrink_to_fit();
+        self.vtable_index.clear();
+        self.vtable_index.shrink_to_fit();
     }
 
     pub fn add_closure(&mut self, row: ClosureRow) -> u32 {
         self.closures.push(row);
         (self.closures.len() - 1) as u32
+    }
+
+    /// Return every arena's growth slack to the allocator. Lowering doubles
+    /// these `Vec`s, so their capacities can sit near 2x live length through
+    /// the whole compile; the driver calls this after lowering and again
+    /// before the archive, where the pass has finished appending.
+    pub fn shrink_to_fit(&mut self) {
+        self.files.shrink_to_fit();
+        self.defs.shrink_to_fit();
+        self.hir.shrink_to_fit();
+        self.bodies.shrink_to_fit();
+        self.types.shrink_to_fit();
+        self.impls.shrink_to_fit();
+        self.closures.shrink_to_fit();
+        for row in &mut self.closures {
+            row.captures.shrink_to_fit();
+            row.sig.params.shrink_to_fit();
+            row.name.shrink_to_fit();
+        }
+        self.pointees.shrink_to_fit();
+        self.fn_ptrs.shrink_to_fit();
+        for sig in &mut self.fn_ptrs {
+            sig.params.shrink_to_fit();
+        }
+        self.tuples.shrink_to_fit();
+        self.vtables.shrink_to_fit();
+        self.intrinsics.shrink_to_fit();
+        self.strings.bytes.shrink_to_fit();
+        self.strings.table.shrink_to_fit();
+        self.strings.hashes.shrink_to_fit();
+        self.ty_index.shrink_to_fit();
+        self.pointee_index.shrink_to_fit();
+        self.fn_ptr_index.shrink_to_fit();
+        self.tuple_index.shrink_to_fit();
+        self.vtable_index.shrink_to_fit();
+        self.strings.by_hash.shrink_to_fit();
+        for ids in self.strings.by_hash.values_mut() {
+            ids.shrink_to_fit();
+        }
     }
 
     pub fn counts(&self) -> Counts {
@@ -1788,30 +1873,48 @@ impl Store {
     }
 }
 
-fn same_ty(a: &TyData, b: &TyData) -> bool {
-    a.kind == b.kind && a.arg0 == b.arg0 && a.arg1 == b.arg1 && a.def == b.def
-}
-
 /// Strings are interned once and referenced by `u32`; the row is budgeted at
 /// 5.31 MB for 76,559 distinct strings at 1M lines (measured).
 #[derive(Default)]
 pub struct StringInterner {
     bytes: Vec<u8>,
     table: Vec<(u32, u32)>,
+    /// Hash of each string's bytes (FNV-1a), parallel to `table`, so a repeat
+    /// intern is a hash probe instead of a scan of every distinct string this
+    /// crate has named — that scan made interning quadratic in the crate size.
+    hashes: Vec<u64>,
+    /// `hash -> [StrId]`, for the probe's candidates. Kept in step with
+    /// `table` by `intern`; a bucket holds ids whose hashes collide.
+    by_hash: std::collections::HashMap<u64, Vec<u32>>,
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    h
 }
 
 impl StringInterner {
     pub fn intern(&mut self, s: &str) -> StrId {
-        if let Some(i) = self.table.iter().position(|(off, len)| {
-            let (off, len) = (*off as usize, *len as usize);
-            self.bytes.get(off..off + len) == Some(s.as_bytes())
-        }) {
-            return i as StrId;
+        let hash = fnv1a(s.as_bytes());
+        if let Some(ids) = self.by_hash.get(&hash) {
+            for &i in ids {
+                let (off, len) = self.table[i as usize];
+                if self.bytes.get(off as usize..(off + len) as usize) == Some(s.as_bytes()) {
+                    return i;
+                }
+            }
         }
         let off = self.bytes.len() as u32;
         self.bytes.extend_from_slice(s.as_bytes());
+        let id = self.table.len() as StrId;
         self.table.push((off, s.len() as u32));
-        (self.table.len() - 1) as StrId
+        self.hashes.push(hash);
+        self.by_hash.entry(hash).or_default().push(id);
+        id
     }
 
     pub fn get(&self, id: StrId) -> Option<&str> {
@@ -1848,6 +1951,14 @@ impl Footprint for Store {
             + self.fn_ptrs.iter().map(|sig| busty_span::vec_capacity_bytes(&sig.params)).sum::<u64>()
             + self.strings.bytes.capacity() as u64
             + busty_span::vec_capacity_bytes(&self.strings.table)
+            + busty_span::vec_capacity_bytes(&self.strings.hashes)
+            + self.ty_index.capacity() as u64 * 32
+            + self.pointee_index.capacity() as u64 * 24
+            + self.fn_ptr_index.capacity() as u64 * 32
+            + self.tuple_index.capacity() as u64 * 32
+            + self.vtable_index.capacity() as u64 * 48
+            + self.strings.by_hash.capacity() as u64 * 32
+            + self.strings.by_hash.values().map(busty_span::vec_capacity_bytes).sum::<u64>()
     }
 }
 

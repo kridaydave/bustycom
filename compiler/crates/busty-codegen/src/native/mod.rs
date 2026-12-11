@@ -363,8 +363,8 @@ entry:
         let expected = ar::build_archive(&members, &idx);
         let slot2 = format!("{}/{}", dir.display(), "a_very_long_member_name_here.o");
         let mrefs = vec![
-            ar::MemberRef { name: "main.o".into(), path: Some(f1.to_str().unwrap()), bytes: &[], mtime: 0 },
-            ar::MemberRef { name: "a_very_long_member_name_here.o".into(), path: Some(slot2.as_str()), bytes: &[], mtime: 0 },
+            ar::MemberRef { name: "main.o", path: Some(f1.to_str().unwrap()), bytes: &[], mtime: 0 },
+            ar::MemberRef { name: "a_very_long_member_name_here.o", path: Some(slot2.as_str()), bytes: &[], mtime: 0 },
         ];
         let out_path = dir.join("libstream.a");
         ar::archive_files_to(&out_path, &mrefs).unwrap();

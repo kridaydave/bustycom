@@ -91,6 +91,18 @@ impl<V> ByDef<V> {
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
     }
+
+    pub fn shrink_to_fit(&mut self) {
+        self.rows.shrink_to_fit();
+        self.at.shrink_to_fit();
+    }
+
+    pub fn clear(&mut self) {
+        self.rows.clear();
+        self.rows.shrink_to_fit();
+        self.at.clear();
+        self.at.shrink_to_fit();
+    }
 }
 
 impl<V> Default for ByDef<V> {
@@ -3650,7 +3662,7 @@ fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
             if item.builtin_row(def).is_some_and(|row| row.kind == busty_store::BuiltinKind::HashMap) {
                 return true;
             }
-            if item.builtin.iter().any(|row| row.def == def && row.kind == busty_store::BuiltinKind::BTreeMap) {
+            if item.builtin_kind(def) == Some(busty_store::BuiltinKind::BTreeMap) {
                 return true;
             }
             match item.layout(def) {
@@ -3822,7 +3834,7 @@ fn emit_adt_glue(
         ir.push_str(&format!("  %{block} = load ptr, ptr {pointer}\n"));
         ir.push_str(&format!("  call void @busty_map_free(ptr noundef %{block})\n"));
     }
-    if item.builtin.iter().any(|row| row.def == def && row.kind == busty_store::BuiltinKind::BTreeMap) {
+    if item.builtin_kind(def) == Some(busty_store::BuiltinKind::BTreeMap) {
         let block = temps.next();
         ir.push_str(&format!("  %{block} = load ptr, ptr {pointer}\n"));
         ir.push_str(&format!("  call void @busty_btree_free(ptr noundef %{block})\n"));
@@ -4215,7 +4227,7 @@ fn emit_btree_entry(
     let Ty::Adt(def) = dest_ty else {
         return Err(format!("an entry built into a `{}`", dest_ty.name()));
     };
-    let from_builtin = item.builtin.iter().find(|row| row.def == def).map(|row| row.args.clone()).unwrap_or_default();
+    let from_builtin = item.builtin_row(def).map(|row| row.args.clone()).unwrap_or_default();
     let params = if from_builtin.is_empty() {
         item.instance_types(def).map(|args| args.to_vec()).unwrap_or_default()
     } else {
@@ -4256,7 +4268,7 @@ fn emit_btree_or_insert(
     let Ty::Adt(def) = entry_ty else {
         return Err(format!("an `or_insert` over a `{}`", entry_ty.name()));
     };
-    let from_builtin = item.builtin.iter().find(|row| row.def == def).map(|row| row.args.clone()).unwrap_or_default();
+    let from_builtin = item.builtin_row(def).map(|row| row.args.clone()).unwrap_or_default();
     let params = if from_builtin.is_empty() {
         item.instance_types(def).map(|args| args.to_vec()).unwrap_or_default()
     } else {
