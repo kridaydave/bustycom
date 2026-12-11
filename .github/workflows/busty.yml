@@ -44,15 +44,16 @@ jobs:
     # builds the test binaries as well as `bustc`, so the gate below runs them
     # instead of building them.
     #
-    # A pull request runs on the two self-hosted workers on Kriday's box: they
-    # have a warm disk and no queue, which is the difference between a fold that
-    # waits forty minutes for a hosted worker and one that waits for nothing.
-    # Master keeps the hosted runner, because the full measurement matrix runs
-    # beside this job and the box is small. `timeout-minutes` is deliberately
-    # short: a hung build must fail the check in minutes, not hold a merge open.
-    # (It does not cover a worker that is offline — a queued job has no timeout —
-    # so an offline box is an alerting problem, not a workflow one.)
-    runs-on: ${{ github.event_name == 'pull_request' && fromJSON('["self-hosted","poopmachine"]') || 'ubuntu-24.04' }}
+    # Hosted `ubuntu-24.04` for master and pull requests alike: `poopmachine` is
+    # offline while Kriday records, and a job queued on it fails at step one with
+    # `rustup: command not found`. Restore the pull-request lane — a warm disk and
+    # no queue — with
+    # `runs-on: ${{ github.event_name == 'pull_request' && fromJSON('["self-hosted","poopmachine"]') || 'ubuntu-24.04' }}`.
+    # `timeout-minutes` is deliberately short: a hung build must fail the check in
+    # minutes, not hold a merge open. (It does not cover a worker that is offline —
+    # a queued job has no timeout — so an offline box is an alerting problem, not
+    # a workflow one.)
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -254,8 +255,12 @@ jobs:
     # The check is what keeps the in-process path real: it builds the compiler with
     # the feature and holds the whole conformance corpus to rustc with that binary.
     # The default (subprocess) build is unchanged and its own bar stays `selftest`.
-    if: github.event_name == 'pull_request'
-    runs-on: ${{ github.event_name == 'pull_request' && fromJSON('["self-hosted","poopmachine"]') || 'ubuntu-24.04' }}
+    # Disabled while `poopmachine` is offline: it needs LLVM 23 headers, and hosted
+    # `ubuntu-24.04` ships LLVM 18. Restoring the check is these two lines:
+    # `if: github.event_name == 'pull_request'` and
+    # `runs-on: ${{ github.event_name == 'pull_request' && fromJSON('["self-hosted","poopmachine"]') || 'ubuntu-24.04' }}`
+    if: false
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -313,7 +318,10 @@ jobs:
     # at once on this runner — the wall is what a fold pays, and three runners
     # were three queues. The name is the required check; branch protection wants
     # exactly `selftest` and `memory`.
-    runs-on: ${{ github.event_name == 'pull_request' && fromJSON('["self-hosted","poopmachine"]') || 'ubuntu-24.04' }}
+    # Hosted for pull requests too while `poopmachine` is offline; restore
+    # `runs-on: ${{ github.event_name == 'pull_request' && fromJSON('["self-hosted","poopmachine"]') || 'ubuntu-24.04' }}`
+    # once the workers are back.
+    runs-on: ubuntu-24.04
     needs: build
     timeout-minutes: 30
     env:
