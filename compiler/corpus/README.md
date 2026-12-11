@@ -126,6 +126,24 @@ comparison. Neither is a discovery.
 | `p59_primitive_receiver` | a number as a receiver: `impl<K: Kernel> Carrier<K> for u64` with `fn carry(&self)`, `&mut self`/`&self`/`self` receivers on `u64` beside the same trait on a struct, one generic body checked at both, and `rotate_left`/`rotate_right` at three widths including a rotation by zero |
 | `p60_compound_assignment` | all ten compound operators on one place, a field of a struct, an index at a constant and an index at a name — each `a op= b` desugared to `a = a op b` where the place may be read twice |
 | `p61_const_parameter_values` | a const parameter read as a value in one body: `[value; N]` as a repeat's count, `while i < N`, `N as u64` and `N - 1`, checked at two widths that answer differently (`24` against `25`) |
+| `index_borrow` | A borrow of an indexed place (`&ps[0]`): the element is named bounds-checked, as an index read is, and the callee reads it through the reference |
+| `tuple_pattern` | A tuple pattern (`let (a, b) = pair;`): the elements bind apart by their fields |
+| `utf8_unchecked` | `str::from_utf8_unchecked` in both homes, core's and std's: the bytes come back as text with no validation |
+| `fat_ptr_cast` | A fat raw pointer (`*const [u8]`): a slice cast keeps its length word and `&*` over it is the slice itself |
+| `int_try_into` | Integer `try_into` in its chain forms: plain `Result`, `unwrap`, `expect`, `unwrap_or`, range-checked at the width the position names |
+| `const_generic_expr` | A const argument written as an expression in braces: a literal, arithmetic over a module constant, a primitive's associated constant |
+| `rev_range` | A reversed range (`(1..4).rev()`, `(1..=3).rev()`, an empty reversed range) walked by a `for` loop |
+| `i128_compare` | Signed 128-bit compares with equal high words: the low words decide as magnitudes |
+| `index_place_write` | A `&mut self` method on an indexed element (`buf[i].write(v)`) writes the element itself |
+| `unsafe_fn` | An `unsafe fn` called under an `unsafe` block, its raw-pointer read inside it |
+| `as_ptr_cast` | `as_mut_ptr().cast::<[T; N]>()` written through `&mut *ptr` |
+| `float_bits` | float `to_bits`/`from_bits` round-trips at both widths, through a variable and a literal pattern |
+| `str_replace` | `str::replace` with overlapping matches, an empty replacement, and a miss: non-overlapping, left to right |
+| `cfg_args` | `#[cfg]` on a statement and on a call argument: only the host arm is kept, the other dropped before checking |
+| `maybe_uninit_ptr` | `MaybeUninit::as_ptr`/`as_mut_ptr` with `ptr::write`/`ptr::read`: the slot's address, not a copy |
+| `tup_ref_field` | tuple fields read through a `&(u64, u64)`: `.0`/`.1` on a reference and through a slice index |
+| `ptr_arith` | raw-pointer `add`/`sub`/`offset` and `ptr::copy`/`copy_nonoverlapping`: overlapping shifts copy as if through a temporary |
+| `string_as_bytes` | a `String` passed where `&[u8]` is wanted (`fs::write`): the owned text is its own bytes, written whole |
 
 <!-- /corpus:programs -->
 
