@@ -114,7 +114,6 @@ write_through_shared_field.rs	E0594	which is behind a `&` reference
 mut_field_through_shared.rs	E0596	as it is behind a `&` reference
 array_too_long.rs	BUSTY002	an annotated array holding
 array_type_too_long.rs	BUSTY002	an array holding
-borrow_of_indexed_place.rs	BUSTY002	a borrow of an indexed place
 array_too_long_by_one.rs	BUSTY002	a repeat longer than
 array_literal_too_long.rs	BUSTY002	an array literal longer than
 array_field_too_long.rs	BUSTY002	an array holding
@@ -198,7 +197,6 @@ glob_of_a_struct.rs	E0432	names a struct or a trait, not a module
 glob_ambiguous_module.rs	E0659	`deep` is ambiguous
 tuple_ordering.rs	BUSTY002	an ordering comparison (`<`, `<=`, `>`, `>=`) between two tuples
 tuple_clone_owned.rs	BUSTY002	a `clone` of a tuple whose elements own something
-tuple_pattern.rs	BUSTY002	a tuple pattern
 tuple_field_name.rs	E0609	no field `x` on type
 wide_literal_overflow.rs	BUSTY003	literal out of range for `i128`
 impl_trait_return.rs	BUSTY002	the return type of `make` is the type

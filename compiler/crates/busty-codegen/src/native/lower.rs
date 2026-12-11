@@ -2210,7 +2210,7 @@ pub fn is_internal_busty(ctx: &FnCtx, name: &str) -> bool {
     // libc list explicitly:
     const LIBC: &[&str] = &["malloc","realloc","free","abort","exit","printf","fprintf","snprintf","fputs","write","read","open","close","lseek","stat","fsstat","mkdir","unlink","rmdir","opendir","readdir","closedir","getenv","setenv","unsetenv","memcpy","memset","memcmp","strlen","strerror","__errno_location","fork","dup2","pipe","poll","waitpid","execvp","_exit","fmod","fmodf","__divti3","__modti3","__udivti3","__umodti3","__multi3","__fixdfti","__fixunsdfti","__fixsfti","__fixunsfti","__fixdfdi","__fixunsdfdi","__floatdidf","__floatundidf","__floattidf","__floattisf","__floatuntidf","__floatuntisf","__floatditf","__floatunditf","__fixsftdi","stderr"];
     if LIBC.contains(&name) { return false; }
-    if name.starts_with("llvm.memcpy") || name.starts_with("llvm.memset") { return false; }
+    if name.starts_with("llvm.memcpy") || name.starts_with("llvm.memmove") || name.starts_with("llvm.memset") { return false; }
     if name.starts_with("busty_map_") { return false; }
     // anything else (busty items, glue, fmt, unwind, panic helpers, __rust_procmacro bridge fns defined here are in defines_sig; external bridge helpers?) -> internal
     // NOTE: bridge functions defined here are in defines_sig -> internal path handles them uniformly, which is wrong for proc-macro ABI (PR2 risk, flagged).
@@ -2226,6 +2226,16 @@ fn lower_call(ctx: &mut FnCtx, dest: Option<&str>, ret: &Ty, callee: &Callee, ar
             ctx.load_val(&args[2].1, &Ty::I64); ctx.mov_to_reg(RCX,RAX);
             ctx.mov_to_reg(RDI,R11);
             ctx.asm.raw(&[0xF3,0xA4]);
+            if let Some(d)=dest { ctx.store_rax_to_slot(d,&Ty::Void); }
+            return Ok(());
+        }
+        Callee::Sym(name) if name.starts_with("llvm.memmove") => {
+            // (dst, src, len, isvolatile): regions may overlap, and libc's
+            // `memmove` is exactly the `ptr::copy` semantics needed.
+            ctx.load_ptr_operand(&args[0].1)?; ctx.mov_to_reg(RDI,RAX);
+            ctx.load_ptr_operand(&args[1].1)?; ctx.mov_to_reg(RSI,RAX);
+            ctx.load_val(&args[2].1, &Ty::I64); ctx.mov_to_reg(RDX,RAX);
+            ctx.asm.call_sym("memmove");
             if let Some(d)=dest { ctx.store_rax_to_slot(d,&Ty::Void); }
             return Ok(());
         }
@@ -2667,11 +2677,15 @@ fn lower_icmp128(ctx: &mut FnCtx, dest: &str, pred: &str, a: &Operand, b: &Opera
     load128_pair(ctx,b); ctx.mov_to_reg(R10,RAX); ctx.mov_to_reg(R11,RDX);
     load128_pair(ctx,a);
     let ldone = ctx.fresh_label();
+    // When the high words are equal the low words decide as *unsigned*
+    // magnitudes, signed predicates included: the sign of a 128-bit value
+    // lives in its high word, so `slt` over `(hi=0, lo=u64::MAX)` against
+    // zero is false, which a signed low compare answered true.
     let (cc_low, cc_high) = match pred {
         "ult" => (cc_b(), cc_b()), "ule" => (cc_be(), cc_be()),
         "ugt" => (cc_a(), cc_a()), "uge" => (cc_ae(), cc_ae()),
-        "slt" => (cc_l(), cc_l()), "sle" => (cc_le(), cc_le()),
-        "sgt" => (cc_g(), cc_g()), "sge" => (cc_ge(), cc_ge()),
+        "slt" => (cc_b(), cc_l()), "sle" => (cc_be(), cc_le()),
+        "sgt" => (cc_a(), cc_g()), "sge" => (cc_ae(), cc_ge()),
         _ => (cc_e(), cc_e()),
     };
     match pred {

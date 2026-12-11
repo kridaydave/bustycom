@@ -161,7 +161,7 @@ fn expr(res: &Resolution, e: &ExprTree, env: &mut Env, depth: usize) -> Result<L
                 Some(other) => expr(res, other, env, depth),
                 None => Err(LenMiss::Refused("an `if` with no `else` in a constant".to_owned())),
             },
-            LenVal::Int(_) => Err(LenMiss::Refused("an `if` whose condition is not a `bool`".to_owned())),
+            LenVal::Int(_) | LenVal::Unit => Err(LenMiss::Refused("an `if` whose condition is not a `bool`".to_owned())),
         },
         ExprKind::Block(block) => body(res, block, env, depth),
         ExprKind::Match(payload) => {

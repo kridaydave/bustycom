@@ -20,7 +20,7 @@ use super::lex::{self, Delim, Kind, Token};
 use crate::{
     ArmTree, ArrayLen, AssignExpr, BinOp, BodyTree, CallExpr, CastExpr, ClosureExpr, ClosureParamTree, ExprKind,
     ExprTree, FieldExpr, ForExpr, IfExpr, LetPatStmt, LetStmt, LoopExpr, MacroExpr, MatchExpr, MethodCallExpr,
-    PatTree, PathExpr, PlaceTree, QualifiedPathExpr, StmtForm, StmtTree, StructLitExpr, TySrc, UnOp, UseLeaf,
+    ConstArgExpr, PatTree, PathExpr, PlaceTree, QualifiedPathExpr, StmtForm, StmtTree, StructLitExpr, TySrc, UnOp, UseLeaf,
     WhileExpr,
 };
 use busty_span::{FileId, Span};
@@ -775,12 +775,31 @@ impl<'a> Parser<'a> {
     }
 
     /// `< T, U >`: a turbofish's type-argument list; consumes the closing `>`.
+    /// A `{ expr }` argument is a const expression, read whole for the folder
+    /// registration runs — the same shapes `const_arg_src` carries on the syn
+    /// side, so the two front ends build the same `TySrc`.
     fn generic_args(&mut self) -> Result<Vec<TySrc>, Refusal> {
         self.expect_punct("<")?;
         let mut args = Vec::new();
         while !self.at_close_angle() && !self.at_eof() {
             if self.cur().kind == Kind::Lifetime {
                 self.bump();
+            } else if self.cur().kind == Kind::Open(Delim::Brace) {
+                let block = self.block_expr()?;
+                let tail = match &block.kind {
+                    ExprKind::Block(body) if body.stmts.is_empty() => body.tail.as_ref(),
+                    _ => None,
+                };
+                let folded = tail.and_then(|tail| const_arg_from_tree(tail));
+                match folded {
+                    Some(expr) => args.push(TySrc::ConstExpr(Box::new(expr))),
+                    None => {
+                        return Err(Refusal {
+                            span: block.span,
+                            message: "a const argument this build cannot read".to_owned(),
+                        })
+                    }
+                }
             } else {
                 args.push(self.ty()?);
             }
@@ -2154,4 +2173,30 @@ fn parse_expr_list(inner_src: &str, file: FileId, base: u32) -> Result<Vec<ExprT
         return Err(format!("expected the end of the macro arguments at `{}`", parser.cur_text()));
     }
     Ok(exprs)
+}
+
+
+/// An `ExprTree` in the shapes [`ConstArgExpr`] carries — a literal, a path,
+/// unary/binary arithmetic and casts over those — read back into the small
+/// tree, mirroring `const_arg_expr` on the syn side. Anything wider is `None`
+/// and the argument is refused where it is read.
+fn const_arg_from_tree(expr: &ExprTree) -> Option<ConstArgExpr> {
+    match &expr.kind {
+        ExprKind::Int { value, .. } => Some(ConstArgExpr::Int(value.get())),
+        ExprKind::Path(path) => Some(ConstArgExpr::Path(path.segments.clone())),
+        ExprKind::Unary(op, inner) if matches!(op, UnOp::Neg | UnOp::Not) => {
+            Some(ConstArgExpr::Unary(*op, Box::new(const_arg_from_tree(inner)?)))
+        }
+        ExprKind::Binary(op, left, right) => Some(ConstArgExpr::Binary(
+            *op,
+            Box::new(const_arg_from_tree(left)?),
+            Box::new(const_arg_from_tree(right)?),
+        )),
+        ExprKind::Cast(cast) => Some(ConstArgExpr::Cast(
+            Box::new(const_arg_from_tree(&cast.value)?),
+            Box::new(cast.ty.clone()),
+        )),
+        ExprKind::Block(body) if body.stmts.is_empty() => body.tail.as_deref().and_then(const_arg_from_tree),
+        _ => None,
+    }
 }

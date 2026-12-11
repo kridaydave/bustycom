@@ -55,6 +55,9 @@ pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
         Intrinsic::DirEntryFileName => &["strlen"],
         Intrinsic::ReadDirNext => &["readdir", "llvm.memcpy", "strlen", "__errno_location"],
         Intrinsic::StrFromUtf8 => &[],
+        // Never called through here: MIR turns it into its slice's own pair of
+        // words, the way it builds the checked sibling's payload.
+        Intrinsic::StrFromUtf8Unchecked => &[],
         Intrinsic::EnvVar => &["getenv", "strlen"],
         Intrinsic::EnvVarOs => &["getenv", "strlen"],
         Intrinsic::SplitNext => &[],
@@ -163,6 +166,7 @@ pub fn emit(
         | Intrinsic::WriteString
         | Intrinsic::WriteStringDebug
         | Intrinsic::Exit => Err(format!("{intrinsic:?}, which is a `core::fmt` leaf and not a kernel call")),
+        Intrinsic::StrFromUtf8Unchecked => Err(format!("{intrinsic:?}, which MIR lowers to `MakeStr` and never calls")),
         // The map table's calls are `hashmap`'s, and the caller dispatches them
         // there: no map operation is a kernel call.
         Intrinsic::MapNew

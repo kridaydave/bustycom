@@ -805,7 +805,7 @@ impl LlvmBackend {
             for statement in &block.statements {
                 let Statement::Assign(_, rvalue) = statement else { continue };
                 match rvalue {
-                    Rvalue::StringFrom(_) | Rvalue::StrPush { .. } => uses_string_heap = true,
+                    Rvalue::StringFrom(_) | Rvalue::StrPush { .. } | Rvalue::StrReplace { .. } => uses_string_heap = true,
                     Rvalue::CharPush { .. } => {
                         uses_string_heap = true;
                         uses_char_encode = true;
@@ -877,6 +877,18 @@ impl LlvmBackend {
                 }
                 if matches!(rvalue, Rvalue::PopFront(_)) && !needed_libc.contains(&"llvm.memcpy") {
                     needed_libc.push("llvm.memcpy");
+                }
+                if matches!(rvalue, Rvalue::StrReplace { .. }) && !needed_libc.contains(&"memcmp") {
+                    needed_libc.push("memcmp");
+                }
+                match rvalue {
+                    Rvalue::PtrCopy { overlapping: true, .. } if !needed_libc.contains(&"llvm.memmove") => {
+                        needed_libc.push("llvm.memmove");
+                    }
+                    Rvalue::PtrCopy { .. } if !needed_libc.contains(&"llvm.memcpy") => {
+                        needed_libc.push("llvm.memcpy");
+                    }
+                    _ => {}
                 }
                 let Rvalue::Call { callee, .. } = rvalue else { continue };
                 match callee {
@@ -990,6 +1002,7 @@ impl LlvmBackend {
                     Rvalue::Aggregate { fields, .. } => fields.iter().collect(),
                     Rvalue::Index { index, .. } | Rvalue::ElementRef { index, .. } => vec![index],
                     Rvalue::SliceRange { start, end, .. } => vec![start, end],
+                    Rvalue::SliceDataPtr(operand) => vec![operand],
                     Rvalue::ArrayLiteral(elements) => elements.iter().collect(),
                     Rvalue::ArrayRepeat { value, .. } => vec![value],
                     Rvalue::VecWithCapacity { cap, .. } => vec![cap],
@@ -1005,6 +1018,10 @@ impl LlvmBackend {
                         Some(arg) => vec![value, arg],
                         None => vec![value],
                     },
+                    Rvalue::FloatToBits(operand) | Rvalue::FloatFromBits(operand) => vec![operand],
+                    Rvalue::StrReplace { value, from, to } => vec![value, from, to],
+                    Rvalue::PtrOffset { value, count } => vec![value, count],
+                    Rvalue::PtrCopy { src, dst, count, .. } => vec![src, dst, count],
                     Rvalue::OptionSome(value) | Rvalue::OptionPayload(value) => vec![value],
                     Rvalue::OptionUnwrapOr { option, default } => vec![option, default],
                     Rvalue::Read(_)
@@ -2057,6 +2074,10 @@ impl LlvmBackend {
                         ));
                         ir.push_str(&format!("  store {{ ptr, i64 }} %{done}, ptr %l{}\n", dest.0));
                     }
+                    Rvalue::SliceDataPtr(value) => {
+                        let (data, _, _) = sequence_parts_of_value(item, value, &mut temps, &mut ir)?;
+                        ir.push_str(&format!("  store ptr {data}, ptr %l{}\n", dest.0));
+                    }
                     Rvalue::SliceRange { base, start, end, inclusive } => {
                         let (data, len, elem) = sequence_parts(item, base, &mut temps, &mut ir)?;
                         let (start_value, _) = value_of(item, start, &mut temps, &mut ir)?;
@@ -2227,6 +2248,84 @@ impl LlvmBackend {
                         let rendered = int_method(item, &mut temps, &mut ir, *op, &value, ty, arg.as_ref())?;
                         if item.llvm(dest_ty) != "void" {
                             ir.push_str(&format!("  store {} {rendered}, ptr %l{}\n", item.llvm(dest_ty), dest.0));
+                        }
+                    }
+                    Rvalue::FloatToBits(value) => {
+                        let (text, from) = value_of(item, value, &mut temps, &mut ir)?;
+                        let converted = float_bitcast(&mut temps, &mut ir, item, &text, from, dest_ty)?;
+                        if item.llvm(dest_ty) != "void" {
+                            ir.push_str(&format!("  store {} {converted}, ptr %l{}\n", item.llvm(dest_ty), dest.0));
+                        }
+                    }
+                    Rvalue::FloatFromBits(value) => {
+                        let (text, from) = value_of(item, value, &mut temps, &mut ir)?;
+                        let converted = float_bitcast(&mut temps, &mut ir, item, &text, from, dest_ty)?;
+                        if item.llvm(dest_ty) != "void" {
+                            ir.push_str(&format!("  store {} {converted}, ptr %l{}\n", item.llvm(dest_ty), dest.0));
+                        }
+                    }
+                    Rvalue::StrReplace { value, from, to } => {
+                        emit_str_replace(item, &Place { local: *dest, projections: Vec::new() }, value, from, to, &mut temps, &mut ir)?;
+                    }
+                    Rvalue::PtrOffset { value, count } => {
+                        let (base, _) = value_of(item, value, &mut temps, &mut ir)?;
+                        let (n, n_ty) = value_of(item, count, &mut temps, &mut ir)?;
+                        let elem = match dest_ty {
+                            Ty::RawPtr { elem, .. } => elem,
+                            other => return Err(format!("an offset of a `{}`, which is not a raw pointer", other.name())),
+                        };
+                        let widened = match n_ty {
+                            Ty::Int(busty_store::IntTy::Usize) => n,
+                            t => {
+                                let temp = temps.next();
+                                let from = item.llvm(t);
+                                ir.push_str(&format!("  %{temp} = sext {from} {n} to i64\n"));
+                                format!("%{temp}")
+                            }
+                        };
+                        let advanced = temps.next();
+                        ir.push_str(&format!(
+                            "  %{advanced} = getelementptr inbounds {}, ptr {base}, i64 {widened}\n",
+                            item.llvm(elem.ty())
+                        ));
+                        ir.push_str(&format!("  store ptr %{advanced}, ptr %l{}\n", dest.0));
+                    }
+                    Rvalue::PtrCopy { src, dst, count, overlapping } => {
+                        let (from, _) = value_of(item, src, &mut temps, &mut ir)?;
+                        let (to, _) = value_of(item, dst, &mut temps, &mut ir)?;
+                        let (n, _) = value_of(item, count, &mut temps, &mut ir)?;
+                        let elem = match dest_ty {
+                            Ty::Unit => {
+                                // The count's element is the source's; the
+                                // destination unit carries none of its own.
+                                match operand_ty(item, src) {
+                                    Some(Ty::RawPtr { elem, .. }) => elem,
+                                    _ => ElemTy::Int(busty_store::IntTy::U8),
+                                }
+                            }
+                            Ty::RawPtr { elem, .. } => elem,
+                            other => return Err(format!("a copy into a `{}`, which is not a raw pointer", other.name())),
+                        };
+                        let size = elem_bytes(item, elem);
+                        let bytes = temps.next();
+                        if size == 1 {
+                            ir.push_str(&format!("  %{bytes} = mul i64 {n}, 1\n"));
+                        } else {
+                            ir.push_str(&format!("  %{bytes} = mul i64 {n}, {size}\n"));
+                        }
+                        // `copy` may overlap (ryu shifts its own buffer by
+                        // one), so it lowers to `memmove`; `copy_nonoverlapping`
+                        // promises disjoint regions and lowers to `memcpy`. The
+                        // checker has already refused a count or element
+                        // mismatch.
+                        if *overlapping {
+                            ir.push_str(&format!(
+                                "  call void @llvm.memmove.p0.p0.i64(ptr {to}, ptr {from}, i64 %{bytes}, i1 false)\n"
+                            ));
+                        } else {
+                            ir.push_str(&format!(
+                                "  call void @llvm.memcpy.p0.p0.i64(ptr {to}, ptr {from}, i64 %{bytes}, i1 false)\n"
+                            ));
                         }
                     }
                     Rvalue::Use(operand) => {
@@ -3958,6 +4057,197 @@ fn emit_char_push(
     Ok(())
 }
 
+/// `s.replace(from, to)`: one allocation sized for the answer, then a left to
+/// right byte scan. The size is the source length with each hit traded for
+/// `to`'s length; the scan copies the gap before a hit, then `to`. An empty
+/// `from` is refused by the checker, so the scan never divides by a zero step.
+fn emit_str_replace(
+    item: &CodegenItem<'_>,
+    base: &Place,
+    value: &Operand,
+    from: &Operand,
+    to: &Operand,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let (_, len_slot, cap_slot, ptr_slot) = vec_words(item, base, temps, ir)?;
+    let (hay, hay_len, hay_ty) = sequence_parts_of_value(item, value, temps, ir)?;
+    let (needle, needle_len, needle_ty) = sequence_parts_of_value(item, from, temps, ir)?;
+    let (replacement, replacement_len, replacement_ty) = sequence_parts_of_value(item, to, temps, ir)?;
+    if hay_ty != Ty::Str || needle_ty != Ty::Str || replacement_ty != Ty::Str {
+        return Err("a `replace` over a value that is not a `&str`".to_owned());
+    }
+    // The destination's words start empty: an answer of no bytes takes the
+    // empty arm and never writes them, and a slot left holding whatever the
+    // frame found there is a free of a pointer nobody allocated.
+    ir.push_str(&format!("  store {{ ptr, i64, i64 }} zeroinitializer, ptr %l{}\n", base.local.0));
+
+    // Pass one: count the non-overlapping hits, so the buffer is the answer's
+    // exact size. A hit steps by the pattern, a miss by one byte.
+    let scan = temps.slot("i64");
+    ir.push_str(&format!("  store i64 0, ptr %{scan}\n"));
+    let hits = temps.slot("i64");
+    ir.push_str(&format!("  store i64 0, ptr %{hits}\n"));
+    let head = temps.next();
+    let room = temps.next();
+    let body = temps.next();
+    let step = temps.next();
+    let count_done = temps.next();
+    ir.push_str(&format!("  br label %{head}\n"));
+    ir.push_str(&format!("{head}:\n"));
+    let at = temps.next();
+    ir.push_str(&format!("  %{at} = load i64, ptr %{scan}\n"));
+    let room_text = temps.next();
+    ir.push_str(&format!("  %{room_text} = sub i64 {hay_len}, {needle_len}\n"));
+    let have_room = temps.next();
+    ir.push_str(&format!("  %{have_room} = icmp ule i64 %{at}, %{room_text}\n"));
+    ir.push_str(&format!("  br i1 %{have_room}, label %{room}, label %{count_done}\n"));
+    ir.push_str(&format!("{room}:\n"));
+    let hay_at = temps.next();
+    ir.push_str(&format!("  %{hay_at} = getelementptr inbounds i8, ptr {hay}, i64 %{at}\n"));
+    let compared = temps.next();
+    ir.push_str(&format!(
+        "  %{compared} = call i32 @memcmp(ptr %{hay_at}, ptr {needle}, i64 {needle_len})\n"
+    ));
+    let hit = temps.next();
+    ir.push_str(&format!("  %{hit} = icmp eq i32 %{compared}, 0\n"));
+    ir.push_str(&format!("  br i1 %{hit}, label %{body}, label %{step}\n"));
+    ir.push_str(&format!("{body}:\n"));
+    let seen = temps.next();
+    ir.push_str(&format!("  %{seen} = load i64, ptr %{hits}\n"));
+    let bumped = temps.next();
+    ir.push_str(&format!("  %{bumped} = add i64 %{seen}, 1\n"));
+    ir.push_str(&format!("  store i64 %{bumped}, ptr %{hits}\n"));
+    let past = temps.next();
+    ir.push_str(&format!("  %{past} = add i64 %{at}, {needle_len}\n"));
+    ir.push_str(&format!("  store i64 %{past}, ptr %{scan}\n"));
+    ir.push_str(&format!("  br label %{head}\n"));
+    ir.push_str(&format!("{step}:\n"));
+    let next_at = temps.next();
+    ir.push_str(&format!("  %{next_at} = add i64 %{at}, 1\n"));
+    ir.push_str(&format!("  store i64 %{next_at}, ptr %{scan}\n"));
+    ir.push_str(&format!("  br label %{head}\n"));
+    ir.push_str(&format!("{count_done}:\n"));
+    // Sizing: hay_len - hits*needle_len + hits*replacement_len.
+    let hit_count = temps.next();
+    ir.push_str(&format!("  %{hit_count} = load i64, ptr %{hits}\n"));
+    let traded_out = temps.next();
+    ir.push_str(&format!("  %{traded_out} = mul i64 %{hit_count}, {needle_len}\n"));
+    let traded_in = temps.next();
+    ir.push_str(&format!("  %{traded_in} = mul i64 %{hit_count}, {replacement_len}\n"));
+    let shrunk = temps.next();
+    ir.push_str(&format!("  %{shrunk} = sub i64 {hay_len}, %{traded_out}\n"));
+    let total = temps.next();
+    ir.push_str(&format!("  %{total} = add i64 %{shrunk}, %{traded_in}\n"));
+    let empty = temps.next();
+    ir.push_str(&format!("  %{empty} = icmp eq i64 %{total}, 0\n"));
+    let (alloc_bb, fill_bb, finish_bb) = (temps.next(), temps.next(), temps.next());
+    ir.push_str(&format!("  br i1 %{empty}, label %{finish_bb}, label %{alloc_bb}\n"));
+    ir.push_str(&format!("{alloc_bb}:\n"));
+    let buffer = temps.next();
+    ir.push_str(&format!("  %{buffer} = call ptr @malloc(i64 noundef %{total})\n"));
+    checked_allocation(&format!("%{buffer}"), temps, ir);
+    ir.push_str(&format!("  store ptr %{buffer}, ptr {ptr_slot}\n"));
+    ir.push_str(&format!("  store i64 %{total}, ptr {len_slot}\n"));
+    ir.push_str(&format!("  store i64 %{total}, ptr {cap_slot}\n"));
+    ir.push_str(&format!("  br label %{fill_bb}\n"));
+    // Pass two: replay the walk. `gap` is where the current unmatched run
+    // starts; a hit copies the run, then the replacement, then restarts the
+    // run past the pattern. The tail after the last hit copies at the end.
+    ir.push_str(&format!("{fill_bb}:\n"));
+    let out = temps.slot("i64");
+    ir.push_str(&format!("  store i64 0, ptr %{out}\n"));
+    let cursor = temps.slot("i64");
+    ir.push_str(&format!("  store i64 0, ptr %{cursor}\n"));
+    let gap = temps.slot("i64");
+    ir.push_str(&format!("  store i64 0, ptr %{gap}\n"));
+    let fill_head = temps.next();
+    let fill_room = temps.next();
+    let fill_body = temps.next();
+    let fill_step = temps.next();
+    let fill_done = temps.next();
+    ir.push_str(&format!("  br label %{fill_head}\n"));
+    ir.push_str(&format!("{fill_head}:\n"));
+    let cursor_at = temps.next();
+    ir.push_str(&format!("  %{cursor_at} = load i64, ptr %{cursor}\n"));
+    let fill_room_text = temps.next();
+    ir.push_str(&format!("  %{fill_room_text} = sub i64 {hay_len}, {needle_len}\n"));
+    let fill_have_room = temps.next();
+    ir.push_str(&format!("  %{fill_have_room} = icmp ule i64 %{cursor_at}, %{fill_room_text}\n"));
+    ir.push_str(&format!("  br i1 %{fill_have_room}, label %{fill_room}, label %{fill_done}\n"));
+    ir.push_str(&format!("{fill_room}:\n"));
+    let fill_hay_at = temps.next();
+    ir.push_str(&format!("  %{fill_hay_at} = getelementptr inbounds i8, ptr {hay}, i64 %{cursor_at}\n"));
+    let fill_compared = temps.next();
+    ir.push_str(&format!(
+        "  %{fill_compared} = call i32 @memcmp(ptr %{fill_hay_at}, ptr {needle}, i64 {needle_len})\n"
+    ));
+    let fill_hit = temps.next();
+    ir.push_str(&format!("  %{fill_hit} = icmp eq i32 %{fill_compared}, 0\n"));
+    ir.push_str(&format!("  br i1 %{fill_hit}, label %{fill_body}, label %{fill_step}\n"));
+    ir.push_str(&format!("{fill_body}:\n"));
+    let gap_at = temps.next();
+    ir.push_str(&format!("  %{gap_at} = load i64, ptr %{gap}\n"));
+    let gap_len = temps.next();
+    ir.push_str(&format!("  %{gap_len} = sub i64 %{cursor_at}, %{gap_at}\n"));
+    let dest = temps.next();
+    ir.push_str(&format!("  %{dest} = load ptr, ptr {ptr_slot}\n"));
+    let out_at = temps.next();
+    ir.push_str(&format!("  %{out_at} = load i64, ptr %{out}\n"));
+    let dest_gap = temps.next();
+    ir.push_str(&format!("  %{dest_gap} = getelementptr inbounds i8, ptr %{dest}, i64 %{out_at}\n"));
+    let hay_gap = temps.next();
+    ir.push_str(&format!("  %{hay_gap} = getelementptr inbounds i8, ptr {hay}, i64 %{gap_at}\n"));
+    ir.push_str(&format!(
+        "  call void @llvm.memcpy.p0.p0.i64(ptr %{dest_gap}, ptr %{hay_gap}, i64 %{gap_len}, i1 false)\n"
+    ));
+    let after_gap = temps.next();
+    ir.push_str(&format!("  %{after_gap} = add i64 %{out_at}, %{gap_len}\n"));
+    ir.push_str(&format!("  store i64 %{after_gap}, ptr %{out}\n"));
+    let dest_out = temps.next();
+    ir.push_str(&format!("  %{dest_out} = load ptr, ptr {ptr_slot}\n"));
+    let out_now = temps.next();
+    ir.push_str(&format!("  %{out_now} = load i64, ptr %{out}\n"));
+    let dest_at = temps.next();
+    ir.push_str(&format!("  %{dest_at} = getelementptr inbounds i8, ptr %{dest_out}, i64 %{out_now}\n"));
+    ir.push_str(&format!(
+        "  call void @llvm.memcpy.p0.p0.i64(ptr %{dest_at}, ptr {replacement}, i64 {replacement_len}, i1 false)\n"
+    ));
+    let after_to = temps.next();
+    ir.push_str(&format!("  %{after_to} = add i64 %{out_now}, {replacement_len}\n"));
+    ir.push_str(&format!("  store i64 %{after_to}, ptr %{out}\n"));
+    let past_pattern = temps.next();
+    ir.push_str(&format!("  %{past_pattern} = add i64 %{cursor_at}, {needle_len}\n"));
+    ir.push_str(&format!("  store i64 %{past_pattern}, ptr %{cursor}\n"));
+    ir.push_str(&format!("  store i64 %{past_pattern}, ptr %{gap}\n"));
+    ir.push_str(&format!("  br label %{fill_head}\n"));
+    ir.push_str(&format!("{fill_step}:\n"));
+    let fill_next = temps.next();
+    ir.push_str(&format!("  %{fill_next} = add i64 %{cursor_at}, 1\n"));
+    ir.push_str(&format!("  store i64 %{fill_next}, ptr %{cursor}\n"));
+    ir.push_str(&format!("  br label %{fill_head}\n"));
+    ir.push_str(&format!("{fill_done}:\n"));
+    let tail_start = temps.next();
+    ir.push_str(&format!("  %{tail_start} = load i64, ptr %{gap}\n"));
+    let tail_len = temps.next();
+    ir.push_str(&format!("  %{tail_len} = sub i64 {hay_len}, %{tail_start}\n"));
+    let tail_dest = temps.next();
+    ir.push_str(&format!("  %{tail_dest} = load ptr, ptr {ptr_slot}\n"));
+    let tail_out = temps.next();
+    ir.push_str(&format!("  %{tail_out} = load i64, ptr %{out}\n"));
+    let tail_at = temps.next();
+    ir.push_str(&format!("  %{tail_at} = getelementptr inbounds i8, ptr %{tail_dest}, i64 %{tail_out}\n"));
+    let hay_tail = temps.next();
+    ir.push_str(&format!("  %{hay_tail} = getelementptr inbounds i8, ptr {hay}, i64 %{tail_start}\n"));
+    ir.push_str(&format!(
+        "  call void @llvm.memcpy.p0.p0.i64(ptr %{tail_at}, ptr %{hay_tail}, i64 %{tail_len}, i1 false)\n"
+    ));
+    ir.push_str(&format!("  br label %{finish_bb}\n"));
+    ir.push_str(&format!("{finish_bb}:\n"));
+    let _ = (base, &hay, &needle, &replacement);
+    Ok(())
+}
+
 /// A `&str` an instruction carries as an operand: its two words and their count.
 /// A literal is a constant pair; anything else is loaded from the local it lives
 /// in.
@@ -4142,6 +4432,17 @@ fn place_address(
                 ty = pointee;
             }
             Projection::Field(index) => {
+                // A field of a tuple reached through one reference: the place
+                // walk's `Deref` was the checker's, and this backend's place
+                // for `TABLE.get_unchecked(i).0` arrives as a `PrimRef` local
+                // with no `Deref` projection — one word to the tuple, walked
+                // here exactly as the `Deref` arm walks a `PrimRef`.
+                if let Ty::PrimRef { elem, .. } = ty {
+                    let temp = temps.next();
+                    ir.push_str(&format!("  %{temp} = load ptr, ptr {pointer}\n"));
+                    pointer = format!("%{temp}");
+                    ty = elem.ty();
+                }
                 // A tuple's field is its position in the tuple's own LLVM struct.
                 if let Ty::Tuple(row) = ty {
                     let elements = item.tuples.get(row as usize).cloned().unwrap_or_default();
@@ -4220,6 +4521,45 @@ pub(crate) fn value_of(
             Ok((format!("%{temp}"), ty))
         }
     }
+}
+
+/// A float's bit pattern: `to_bits` and `from_bits` are bitcasts, where the
+/// `as` pairs in [`cast_value`] are numeric conversions.
+fn float_bitcast(
+    temps: &mut TempCounter,
+    ir: &mut String,
+    item: &CodegenItem<'_>,
+    text: &str,
+    from: Ty,
+    to: Ty,
+) -> Result<String, String> {
+    let settle = |ty: Ty| match ty {
+        Ty::IntVar(_) => Ty::Int(busty_store::IntTy::I32),
+        Ty::FloatVar(_) => Ty::Float(FloatTy::F64),
+        other => other,
+    };
+    let (from, to) = (settle(from), settle(to));
+    let pair = matches!(
+        (from, to),
+        (Ty::Float(FloatTy::F32), Ty::Int(IntTy::U32))
+            | (Ty::Float(FloatTy::F64), Ty::Int(IntTy::U64))
+            | (Ty::Int(IntTy::U32), Ty::Float(FloatTy::F32))
+            | (Ty::Int(IntTy::U64), Ty::Float(FloatTy::F64))
+    );
+    if !pair {
+        return Err(format!(
+            "a bitcast between `{}` and `{}`, which is not a float bit pattern",
+            from.name(),
+            to.name()
+        ));
+    }
+    let temp = temps.next();
+    ir.push_str(&format!(
+        "  %{temp} = bitcast {} {text} to {}\n",
+        item.llvm(from),
+        item.llvm(to)
+    ));
+    Ok(format!("%{temp}"))
 }
 
 /// One `as` conversion, over the pairs the checker admits. The operand's text is
@@ -4305,6 +4645,15 @@ fn cast_value(
         (Ty::RawPtr { .. } | Ty::PrimRef { .. }, Ty::RawPtr { .. } | Ty::PrimRef { .. }) => {
             return Ok(text.to_owned())
         }
+        // A reference to a struct and a raw pointer to it are the same word:
+        // `bytes.as_mut_ptr()` borrows the place and renames the reference.
+        (
+            Ty::Ref { .. } | Ty::AppRef { .. } | Ty::RefTo { .. } | Ty::Ptr(_) | Ty::RawPtr { .. },
+            Ty::Ref { .. } | Ty::AppRef { .. } | Ty::RefTo { .. } | Ty::Ptr(_) | Ty::RawPtr { .. } | Ty::PrimRef { .. },
+        ) => return Ok(text.to_owned()),
+        // A fat pointer cast to a fat pointer (`&[MaybeUninit<u8>] as *const
+        // [u8]`): the same `{ptr, i64}` pair either way, so nothing moves.
+        (Ty::Slice { .. }, Ty::Slice { .. }) | (Ty::Str, Ty::Str) => return Ok(text.to_owned()),
         (from, to) => {
             return Err(format!(
                 "the cast `{}` as `{}`, which the checker admits and this backend has no lowering for",
@@ -4408,6 +4757,20 @@ fn int_method(
             ir.push_str(&format!("  %{temp} = or {llvm_ty} %{left}, %{right}\n"));
             Ok(format!("%{temp}"))
         }
+        IntMethod::Abs | IntMethod::UnsignedAbs => {
+            // `x < 0 ? -x : x` at the receiver's own width. For `unsigned_abs`
+            // the result bits are the unsigned counterpart's — same width, so
+            // the same IR; the destination type carries the unsigned reading.
+            // `MIN.abs()` wraps to `MIN`, which is this build's wrapping
+            // arithmetic (rustc panics on it in debug builds).
+            let negated = temps.next();
+            ir.push_str(&format!("  %{negated} = sub {llvm_ty} 0, {value}\n"));
+            let negative = temps.next();
+            ir.push_str(&format!("  %{negative} = icmp slt {llvm_ty} {value}, 0\n"));
+            let picked = temps.next();
+            ir.push_str(&format!("  %{picked} = select i1 %{negative}, {llvm_ty} %{negated}, {llvm_ty} {value}\n"));
+            Ok(format!("%{picked}"))
+        }
         IntMethod::WrappingNeg => {
             ir.push_str(&format!("  %{temp} = sub {llvm_ty} 0, {value}\n"));
             Ok(format!("%{temp}"))
@@ -4471,6 +4834,66 @@ fn int_method(
             ir.push_str(&format!("  %{ok} = xor i1 %{empty}, true\n"));
             wrap_option(temps, ir, &llvm_ty, &ok, &quotient)
         }
+        IntMethod::Ilog10 => {
+            // Floor log10 by unrolled threshold division, largest power first:
+            // `if x >= 10^k { count += k; x /= 10^k }`. There is no LLVM
+            // intrinsic for it and no loop can be opened mid-expression without
+            // naming the enclosing block, so the unroll is the whole lowering.
+            // A zero (or, signed, negative) receiver has no log10 — rustc
+            // panics there; this build answers 0 rather than digits of the
+            // two's-complement pattern, which is wrong only for a program
+            // rustc would not let finish.
+            let unsigned = match int.signed() {
+                true => format!("icmp sge {llvm_ty} {value}, 0"),
+                false => format!("icmp ne {llvm_ty} {value}, 0"),
+            };
+            let valid = temps.next();
+            ir.push_str(&format!("  %{valid} = {unsigned}\n"));
+            let mut rest = value.to_owned();
+            let zero = temps.next();
+            ir.push_str(&format!("  %{zero} = add {llvm_ty} 0, 0\n"));
+            let mut count = format!("%{zero}");
+            // Thresholds largest first, so a division shrinks `rest` below every
+            // threshold still to come only after its own digit is counted.
+            let mut thresholds: Vec<(u32, u128)> = Vec::new();
+            let mut power: u128 = 10;
+            let mut step = 1u32;
+            while power < (1u128 << bits.min(127)) {
+                thresholds.push((step, power));
+                step += 1;
+                match power.checked_mul(10) {
+                    Some(next) => power = next,
+                    None => break,
+                }
+            }
+            for (step, power) in thresholds.into_iter().rev() {
+                let big = temps.next();
+                ir.push_str(&format!("  %{big} = icmp uge {llvm_ty} {rest}, {power}\n"));
+                let quotient = temps.next();
+                ir.push_str(&format!("  %{quotient} = udiv {llvm_ty} {rest}, {power}\n"));
+                let next_rest = temps.next();
+                ir.push_str(&format!("  %{next_rest} = select i1 %{big}, {llvm_ty} %{quotient}, {llvm_ty} {rest}\n"));
+                rest = format!("%{next_rest}");
+                let added = temps.next();
+                ir.push_str(&format!("  %{added} = add {llvm_ty} {count}, {step}\n"));
+                let next_count = temps.next();
+                ir.push_str(&format!("  %{next_count} = select i1 %{big}, {llvm_ty} %{added}, {llvm_ty} {count}\n"));
+                count = format!("%{next_count}");
+            }
+            let guarded = temps.next();
+            ir.push_str(&format!("  %{guarded} = select i1 %{valid}, {llvm_ty} {count}, {llvm_ty} 0\n"));
+            // `ilog10` is a `u32` whatever the receiver's width is.
+            if bits == 32 {
+                return Ok(format!("%{guarded}"));
+            }
+            let widened = temps.next();
+            let op = match bits > 32 {
+                true => "trunc",
+                false => "zext",
+            };
+            ir.push_str(&format!("  %{widened} = {op} {llvm_ty} %{guarded} to i32\n"));
+            Ok(format!("%{widened}"))
+        }
         IntMethod::TrailingZeros | IntMethod::LeadingZeros => {
             let name = match op {
                 IntMethod::TrailingZeros => "cttz",
@@ -4519,6 +4942,7 @@ fn libc_declaration(name: &str) -> &'static str {
     match name {
         "llvm.umin" => "declare i64 @llvm.umin.i64(i64, i64)\n",
         "llvm.memcpy" => "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n",
+        "llvm.memmove" => "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\n",
         "open" => "declare i32 @open(ptr noundef, i32 noundef, i32 noundef)\n",
         "close" => "declare i32 @close(i32 noundef)\n",
         "read" => "declare i64 @read(i32 noundef, ptr noundef, i64 noundef)\n",

@@ -154,6 +154,18 @@ pub enum Rvalue {
     UnwrapOr { value: Operand, default: Operand },
     /// An integer's own method. `arg` is absent for the ones that take none.
     IntMethod { op: IntMethod, value: Operand, arg: Option<Operand> },
+    /// `f.to_bits()`: a bitcast to the pattern width. Distinct from `Cast`,
+    /// whose float-to-integer pairs are numeric conversions.
+    FloatToBits(Operand),
+    /// `f32::from_bits(x)`: the inverse bitcast.
+    FloatFromBits(Operand),
+    /// `s.replace(from, to)`: a fresh string with every match swapped.
+    StrReplace { value: Operand, from: Operand, to: Operand },
+    /// `ptr.add(n)` / `ptr.offset(n)`: `n` elements on from the pointer.
+    PtrOffset { value: Operand, count: Operand },
+    /// `ptr::copy[_nonoverlapping](src, dst, count)`; `overlapping` is the
+    /// `copy` spelling, whose regions may overlap.
+    PtrCopy { src: Operand, dst: Operand, count: Operand, overlapping: bool },
     Call { callee: Callee, args: Vec<Operand> },
     /// A struct or enum value. `variant` is `Some` for an enum constructor, and
     /// `fields` are the payload in declaration order; codegen places each field
@@ -190,6 +202,9 @@ pub enum Rvalue {
     MakeSlice { place: Place, elem: ElemTy, len: u64 },
     /// `&arr[start..end]`: a subslice of an array or of another slice.
     SliceRange { base: Place, start: Operand, end: Operand, inclusive: bool },
+    /// The data word of a slice operand: the address its first element lives
+    /// at, read out of the fat pointer's first word.
+    SliceDataPtr(Operand),
     /// The length of an array or a slice, as a `usize`.
     Len(Place),
     /// `&str` from the bytes of a slice: the same two words, read as text.
@@ -342,10 +357,15 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
             Some(arg) => vec![value, arg],
             None => vec![value],
         },
+        Rvalue::FloatToBits(operand) | Rvalue::FloatFromBits(operand) => vec![operand],
+        Rvalue::StrReplace { value, from, to } => vec![value, from, to],
+        Rvalue::PtrOffset { value, count } => vec![value, count],
+        Rvalue::PtrCopy { src, dst, count, .. } => vec![src, dst, count],
         Rvalue::ArrayLiteral(items) => items.iter().collect(),
         Rvalue::ArrayRepeat { value, .. } => vec![value],
         Rvalue::Index { index, .. } | Rvalue::ElementRef { index, .. } => vec![index],
         Rvalue::SliceRange { start, end, .. } => vec![start, end],
+        Rvalue::SliceDataPtr(operand) => vec![operand],
         Rvalue::VecWithCapacity { cap, .. } => vec![cap],
         Rvalue::OptionTag { value, .. } => vec![value],
         Rvalue::OptionPayload(value) => vec![value],
@@ -1158,6 +1178,21 @@ impl Builder<'_> {
         match &expr.kind {
             TExprKind::Local(local) => Ok((Place { local: Local(*local), projections: Vec::new() }, None)),
             TExprKind::Read { place } => Ok((self.place(place), None)),
+            // An indexed element (`buf[i].write(v)`): the element's address is
+            // the borrow — `ElementRef` computes it bounds-checked, and the
+            // place is that address dereferenced, so an autoref borrows the
+            // element itself rather than the copy an index read would make.
+            TExprKind::Index { base, index } => {
+                let place = self.place(base);
+                let index = self.lower_expr(index)?;
+                let elem = match ElemTy::of(expr.ty) {
+                    Some(elem) if !elem.is_open() => elem,
+                    _ => return Err(()),
+                };
+                let temp = self.temp(Ty::PrimRef { elem, mutable: false });
+                self.assign(temp, Rvalue::ElementRef { base: place, index });
+                Ok((Place { local: temp, projections: vec![Projection::Deref] }, None))
+            }
             _ => {
                 let value = self.lower_expr(expr)?;
                 let temp = self.temp(expr.ty);
@@ -1610,8 +1645,8 @@ impl Builder<'_> {
                 self.assign(temp, Rvalue::SliceRange { base, start, end, inclusive: *inclusive });
                 Ok(Operand::Copy(temp))
             }
-            TExprKind::ForRange { var, start, end, inclusive, body } => {
-                self.lower_for_range(*var, start, end, *inclusive, body)
+            TExprKind::ForRange { var, start, end, inclusive, reversed, body } => {
+                self.lower_for_range(*var, start, end, *inclusive, *reversed, body)
             }
             TExprKind::ForSlice { var, slice, by_ref, body } => self.lower_for_slice(*var, slice, *by_ref, body),
             TExprKind::ForChars { var, string, body } => self.lower_for_chars(*var, string, body),
@@ -1664,6 +1699,19 @@ impl Builder<'_> {
                 self.assign(temp, Rvalue::ElementGet { base: place, index, checked: *checked });
                 Ok(Operand::Copy(temp))
             }
+            TExprKind::SliceDataPtr { value } => {
+                let value = self.lower_expr(value)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::SliceDataPtr(value));
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::IndexRef { base, index, .. } => {
+                let place = self.place(base);
+                let index = self.lower_expr(index)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::ElementRef { base: place, index });
+                Ok(Operand::Copy(temp))
+            }
             TExprKind::UnwrapOr { value, default } => {
                 let value = self.lower_expr(value)?;
                 let default = self.lower_expr(default)?;
@@ -1679,6 +1727,41 @@ impl Builder<'_> {
                 };
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::IntMethod { op: *op, value, arg });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::FloatToBits(value) => {
+                let value = self.lower_expr(value)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::FloatToBits(value));
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::FloatFromBits(value) => {
+                let value = self.lower_expr(value)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::FloatFromBits(value));
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::StrReplace { value, from, to } => {
+                let value = self.lower_expr(value)?;
+                let from = self.lower_expr(from)?;
+                let to = self.lower_expr(to)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::StrReplace { value, from, to });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::PtrOffset { value, count } => {
+                let value = self.lower_expr(value)?;
+                let count = self.lower_expr(count)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::PtrOffset { value, count });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::PtrCopy { src, dst, count, overlapping } => {
+                let src = self.lower_expr(src)?;
+                let dst = self.lower_expr(dst)?;
+                let count = self.lower_expr(count)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::PtrCopy { src, dst, count, overlapping: *overlapping });
                 Ok(Operand::Copy(temp))
             }
             TExprKind::Borrow { place, .. } => {
@@ -2246,27 +2329,64 @@ impl Builder<'_> {
     ///
     /// An inclusive range stops at its end rather than stepping past it: `255u8`
     /// incremented is `0`, and `0 <= 255` would run the loop forever.
-    fn lower_for_range(&mut self, var: busty_typeck::LocalId, start: &TExpr, end: &TExpr, inclusive: bool, body: &TBlock) -> Result<Operand, ()> {
+    fn lower_for_range(&mut self, var: busty_typeck::LocalId, start: &TExpr, end: &TExpr, inclusive: bool, reversed: bool, body: &TBlock) -> Result<Operand, ()> {
         let start_value = self.lower_expr(start)?;
         let end_value = self.lower_expr(end)?;
         let ty = start.ty;
         let counter = self.temp(ty);
-        self.assign(counter, Rvalue::Use(start_value));
         let end_local = self.temp(end.ty);
         self.assign(end_local, Rvalue::Use(end_value));
+        let start_local = self.temp(start.ty);
+        self.assign(start_local, Rvalue::Use(start_value));
+        if reversed {
+            // The counter starts at the range's last value: `end` itself for
+            // an inclusive range, `end - 1` otherwise. An empty range is
+            // settled by the head test below before the counter is read, so
+            // the borrow of `end - 1` at the type's minimum never runs.
+            let last = match inclusive {
+                true => Operand::Copy(end_local),
+                false => {
+                    let before = self.temp(ty);
+                    self.assign(before, Rvalue::Binary(BinOp::Sub, Operand::Copy(end_local), Operand::Int(1, ty)));
+                    Operand::Copy(before)
+                }
+            };
+            self.assign(counter, Rvalue::Use(last));
+        } else {
+            self.assign(counter, Rvalue::Use(Operand::Copy(start_local)));
+        }
         let head = self.new_block();
         let body_bb = self.new_block();
         let step = self.new_block();
         let exit = self.new_block();
         self.terminate(Terminator::Goto(head));
         self.switch_to(head);
-        let op = match inclusive {
-            true => BinOp::Le,
-            false => BinOp::Lt,
-        };
         let cond = self.temp(Ty::Bool);
-        self.assign(cond, Rvalue::Binary(op, Operand::Copy(counter), Operand::Copy(end_local)));
-        self.terminate(Terminator::Switch { cond: Operand::Copy(cond), then_bb: body_bb, else_bb: exit });
+        if reversed {
+            // `counter >= start`, and the range must have had a first value
+            // before the counter's own test means anything (`end - 1` of an
+            // empty range wraps past `start`). Two tests in sequence, because
+            // `&&` is control flow in this build, never a binary op.
+            let nonempty_op = match inclusive {
+                true => BinOp::Le,
+                false => BinOp::Lt,
+            };
+            let nonempty = self.temp(Ty::Bool);
+            self.assign(nonempty, Rvalue::Binary(nonempty_op, Operand::Copy(start_local), Operand::Copy(end_local)));
+            let in_range_bb = self.new_block();
+            self.terminate(Terminator::Switch { cond: Operand::Copy(nonempty), then_bb: in_range_bb, else_bb: exit });
+            self.switch_to(in_range_bb);
+            let in_range = self.temp(Ty::Bool);
+            self.assign(in_range, Rvalue::Binary(BinOp::Ge, Operand::Copy(counter), Operand::Copy(start_local)));
+            self.terminate(Terminator::Switch { cond: Operand::Copy(in_range), then_bb: body_bb, else_bb: exit });
+        } else {
+            let op = match inclusive {
+                true => BinOp::Le,
+                false => BinOp::Lt,
+            };
+            self.assign(cond, Rvalue::Binary(op, Operand::Copy(counter), Operand::Copy(end_local)));
+            self.terminate(Terminator::Switch { cond: Operand::Copy(cond), then_bb: body_bb, else_bb: exit });
+        }
         self.switch_to(body_bb);
         // The binding is this turn's value, not the counter: `i = 100` in the body
         // writes the binding, as rustc's does.
@@ -2278,19 +2398,30 @@ impl Builder<'_> {
             self.terminate(Terminator::Goto(step));
         }
         self.switch_to(step);
-        match inclusive {
-            // At the end there is nothing left to count, and stepping past it could
-            // wrap.
-            true => {
-                let at_end = self.temp(Ty::Bool);
-                self.assign(at_end, Rvalue::Binary(BinOp::Eq, Operand::Copy(counter), Operand::Copy(end_local)));
-                let advance = self.new_block();
-                self.terminate(Terminator::Switch { cond: Operand::Copy(at_end), then_bb: exit, else_bb: advance });
-                self.switch_to(advance);
+        if reversed {
+            // At the start there is nothing left to count down to, and stepping
+            // past it could wrap.
+            let at_start = self.temp(Ty::Bool);
+            self.assign(at_start, Rvalue::Binary(BinOp::Eq, Operand::Copy(counter), Operand::Copy(start_local)));
+            let advance = self.new_block();
+            self.terminate(Terminator::Switch { cond: Operand::Copy(at_start), then_bb: exit, else_bb: advance });
+            self.switch_to(advance);
+            self.assign(counter, Rvalue::Binary(BinOp::Sub, Operand::Copy(counter), Operand::Int(1, ty)));
+        } else {
+            match inclusive {
+                // At the end there is nothing left to count, and stepping past it could
+                // wrap.
+                true => {
+                    let at_end = self.temp(Ty::Bool);
+                    self.assign(at_end, Rvalue::Binary(BinOp::Eq, Operand::Copy(counter), Operand::Copy(end_local)));
+                    let advance = self.new_block();
+                    self.terminate(Terminator::Switch { cond: Operand::Copy(at_end), then_bb: exit, else_bb: advance });
+                    self.switch_to(advance);
+                }
+                false => {}
             }
-            false => {}
+            self.assign(counter, Rvalue::Binary(BinOp::Add, Operand::Copy(counter), Operand::Int(1, ty)));
         }
-        self.assign(counter, Rvalue::Binary(BinOp::Add, Operand::Copy(counter), Operand::Int(1, ty)));
         self.terminate(Terminator::Goto(head));
         self.switch_to(exit);
         Ok(Operand::Unit)
@@ -2692,6 +2823,21 @@ impl Builder<'_> {
     /// turned into the error variant here.
     fn lower_intrinsic(&mut self, intrinsic: Intrinsic, declared: Ty, args: Vec<Operand>) -> Result<Operand, ()> {
         let Some(prelude) = self.store.prelude else { return Err(()) };
+        if intrinsic == Intrinsic::StrFromUtf8Unchecked {
+            // The same pair of words the checked sibling validates, handed back
+            // as `&str` with no validation call at all.
+            let place = match args.first() {
+                Some(Operand::Copy(local)) => Place { local: *local, projections: Vec::new() },
+                Some(other) => {
+                    let local = self.materialise(other.clone(), Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false });
+                    Place { local, projections: Vec::new() }
+                }
+                None => return Err(()),
+            };
+            let value = self.temp(Ty::Str);
+            self.assign(value, Rvalue::MakeStr(place));
+            return Ok(Operand::Copy(value));
+        }
         match self.res.decompose(declared) {
             Some((template, result_args)) if template == prelude.result && result_args.len() == 2 => {
                 let (payload, error) = (result_args[0], result_args[1]);
@@ -3463,6 +3609,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                                 | Callee::Vtable { .. } => {}
                             }
                         }
+                        Rvalue::SliceDataPtr(operand) => read.extend(operand_local(operand)),
                         Rvalue::OptionSome(operand) | Rvalue::OptionPayload(operand) => {
                             read.extend(operand_local(operand))
                         }
@@ -3494,6 +3641,23 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                             if let Some(arg) = arg {
                                 read.extend(operand_local(arg));
                             }
+                        }
+                        Rvalue::FloatToBits(operand) | Rvalue::FloatFromBits(operand) => {
+                            read.extend(operand_local(operand));
+                        }
+                        Rvalue::StrReplace { value, from, to } => {
+                            read.extend(operand_local(value));
+                            read.extend(operand_local(from));
+                            read.extend(operand_local(to));
+                        }
+                        Rvalue::PtrOffset { value, count } => {
+                            read.extend(operand_local(value));
+                            read.extend(operand_local(count));
+                        }
+                        Rvalue::PtrCopy { src, dst, count, .. } => {
+                            read.extend(operand_local(src));
+                            read.extend(operand_local(dst));
+                            read.extend(operand_local(count));
                         }
                         Rvalue::MakeSlice { place, .. } => read.push(place.local),
                         Rvalue::SliceRange { base, start, end, .. } => {
