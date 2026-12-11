@@ -112,6 +112,10 @@ pub enum Statement {
     FreeBox(Place),
     /// A write through an index (`a[i] = v`), bounds-checked the way a read is.
     StoreIndex { base: Place, index: Operand, value: Operand },
+    /// `v.extend(o)`: every element of `o` pushed onto `v` in order.
+    VecExtend { base: Place, other: Place },
+    /// `v.sort()`: the live elements bubble-sorted in place.
+    VecSort { base: Place, elem: ElemTy },
     /// `v.push(x)`: the value goes at the length, and the buffer is grown first
     /// when the length has caught the capacity. The growth policy is codegen's,
     /// because it is the one place that knows the element's size.
@@ -251,6 +255,13 @@ pub enum Rvalue {
     FloatFromBits { value: Operand, float: busty_store::FloatTy },
     /// `s.replace(from, to)`: the runtime answers the new `String`'s words.
     StrReplace { base: Operand, from: Operand, to: Operand },
+    /// `s.trim()`: the text with ASCII whitespace stripped from both ends.
+    StrTrim(Operand),
+    /// `s.starts_with(p)` (`kind` 0), `ends_with` (1), `contains` (2): a
+    /// byte-wise test, answered as a `bool`.
+    StrTest { base: Operand, pat: Operand, kind: u8 },
+    /// `c.into_owned()`: the owned half's words, or a copy of the borrowed text.
+    CowIntoOwned(Operand),
     /// `s.to_string()` on a `&str`: a copy of the text as a `String`.
     StrToString(Operand),
     /// `BTreeMap::new()`: the runtime's block, keyed and valued at these widths.
@@ -389,7 +400,8 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         Rvalue::OptionUnwrapOr { option, default } => vec![option, default],
         Rvalue::FloatMethod { value, .. } | Rvalue::FloatFromBits { value, .. } => vec![value],
         Rvalue::StrReplace { base, from, to } => vec![base, from, to],
-        Rvalue::StrToString(operand) | Rvalue::CowView(operand) => vec![operand],
+        Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim(operand) | Rvalue::CowIntoOwned(operand) => vec![operand],
+                    Rvalue::StrTest { base, pat, .. } => vec![base, pat],
         Rvalue::BTreeNew { .. } | Rvalue::BTreeLen(_) => Vec::new(),
         Rvalue::BTreeInsert { key, value, .. } => vec![key, value],
         Rvalue::BTreeGet { key, .. } | Rvalue::BTreeContains { key, .. } | Rvalue::BTreeRemove { key, .. } => vec![key],
@@ -441,6 +453,7 @@ pub fn callees(mir: &MirBody) -> Vec<DefId> {
                 },
                 Statement::Store { value, .. } | Statement::StoreIndex { value, .. } => vec![value],
                 Statement::Push { value, .. } => vec![value],
+                Statement::VecExtend { .. } | Statement::VecSort { .. } => Vec::new(),
                 Statement::Clear { .. }
                 | Statement::DropVec { .. }
                 | Statement::ReleaseVec { .. }
@@ -798,6 +811,55 @@ impl Builder<'_> {
                     self.append_lit(formatter, ")");
                     self.terminate(Terminator::Goto(join));
                     self.switch_to(join);
+                }
+                TFmtPart::VecDbg { expr: value, elem } => {
+                    // `[a, b, c]`: MIR has no phi nodes, so the loop is built
+                    // the way `lower_option_map` builds its arms — a head
+                    // block, a body block that leaves its tail in locals the
+                    // head re-reads, and a done block. The index and the
+                    // first-flag are locals assigned before the head and
+                    // after each element; the head joins them by reading the
+                    // locals (a back-edge in this IR is a Goto to the head,
+                    // and locals carry the state across it, as a `for` loop's
+                    // counter does).
+                    let operand = self.lower_expr(value)?;
+                    let held = self.materialise(operand, value.ty);
+                    let place = Place { local: held, projections: Vec::new() };
+                    self.append_lit(formatter, "[");
+                    let len = self.temp(Ty::Int(IntTy::Usize));
+                    self.assign(len, Rvalue::Len(place.clone()));
+                    let idx = self.temp(Ty::Int(IntTy::Usize));
+                    self.assign(idx, Rvalue::Use(Operand::Int(0, Ty::Int(IntTy::Usize))));
+                    let join_bb = self.new_block();
+                    let head_bb = self.new_block();
+                    let elem_bb = self.new_block();
+                    let done_bb = self.new_block();
+                    self.terminate(Terminator::Goto(head_bb));
+                    self.switch_to(head_bb);
+                    let has = self.temp(Ty::Bool);
+                    self.assign(has, Rvalue::Binary(BinOp::Lt, Operand::Copy(idx), Operand::Copy(len)));
+                    self.terminate(Terminator::Switch { cond: Operand::Copy(has), then_bb: elem_bb, else_bb: done_bb });
+                    self.switch_to(elem_bb);
+                    let sep_bb = self.new_block();
+                    let write_bb = self.new_block();
+                    let nonfirst = self.temp(Ty::Bool);
+                    self.assign(nonfirst, Rvalue::Binary(BinOp::Gt, Operand::Copy(idx), Operand::Int(0, Ty::Int(IntTy::Usize))));
+                    self.terminate(Terminator::Switch { cond: Operand::Copy(nonfirst), then_bb: sep_bb, else_bb: write_bb });
+                    self.switch_to(sep_bb);
+                    self.append_lit(formatter, ", ");
+                    self.terminate(Terminator::Goto(write_bb));
+                    self.switch_to(write_bb);
+                    let element = self.temp(elem.ty());
+                    self.assign(element, Rvalue::Index { base: place.clone(), index: Operand::Copy(idx) });
+                    self.write_debug_payload(formatter, Operand::Copy(element), elem.ty())?;
+                    let next = self.temp(Ty::Int(IntTy::Usize));
+                    self.assign(next, Rvalue::Binary(BinOp::Add, Operand::Copy(idx), Operand::Int(1, Ty::Int(IntTy::Usize))));
+                    self.assign(idx, Rvalue::Use(Operand::Copy(next)));
+                    self.terminate(Terminator::Goto(head_bb));
+                    self.switch_to(done_bb);
+                    self.append_lit(formatter, "]");
+                    self.terminate(Terminator::Goto(join_bb));
+                    self.switch_to(join_bb);
                 }
                 TFmtPart::OptionDbg { expr: value, elem } => {
                     let operand = self.lower_expr(value)?;
@@ -2003,6 +2065,20 @@ impl Builder<'_> {
             }
             // `o.into_iter()`: a vector of one, or an empty one.
             TExprKind::OptionMap { option, f } => self.lower_option_map(expr, option, f),
+            TExprKind::OptionAndThen { option, f } => self.lower_option_and_then(expr, option, f),
+            TExprKind::OptionOkOr { option, err } => self.lower_option_ok_or(expr, option, err),
+            TExprKind::ResultAndThen { value, f } => self.lower_result_and_then(expr, value, f),
+            TExprKind::ResultUnwrapOrElse { value, f } => self.lower_result_unwrap_or_else(expr, value, f),
+            TExprKind::VecExtend { base, other } => {
+                let lowered = self.lower_expr(other)?;
+                let held = self.materialise(lowered, other.ty);
+                self.emit(Statement::VecExtend { base: self.place(base), other: Place { local: held, projections: Vec::new() } });
+                Ok(Operand::Unit)
+            }
+            TExprKind::VecSort { base, elem } => {
+                self.emit(Statement::VecSort { base: self.place(base), elem: *elem });
+                Ok(Operand::Unit)
+            }
             TExprKind::ResultMap { value, f } => self.lower_result_map(expr, value, f, false),
             TExprKind::ResultMapErr { value, f } => self.lower_result_map(expr, value, f, true),
             TExprKind::StrReplace { base, from, to } => {
@@ -2011,6 +2087,25 @@ impl Builder<'_> {
                 let to = self.lower_expr(to)?;
                 let dest = self.temp(expr.ty);
                 self.assign(dest, Rvalue::StrReplace { base, from, to });
+                Ok(Operand::Copy(dest))
+            }
+            TExprKind::StrTrim(inner) => {
+                let value = self.lower_expr(inner)?;
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::StrTrim(value));
+                Ok(Operand::Copy(dest))
+            }
+            TExprKind::StrTest { base, pat, kind } => {
+                let base = self.lower_expr(base)?;
+                let pat = self.lower_expr(pat)?;
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::StrTest { base, pat, kind: *kind });
+                Ok(Operand::Copy(dest))
+            }
+            TExprKind::CowIntoOwned(value) => {
+                let value = self.lower_expr(value)?;
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::CowIntoOwned(value));
                 Ok(Operand::Copy(dest))
             }
             TExprKind::StrToString(inner) => {
@@ -2632,6 +2727,15 @@ impl Builder<'_> {
     /// registration fixed. A `Result` payload is read through it, so the index
     /// here and the index the backend writes come from one table.
     fn payload_slot(&self, ty: Ty, variant: u32) -> Result<u32, ()> {
+        // An application (`Result<i64, _>` before finalisation) names its
+        // layout through its template, exactly as `decompose` reads it.
+        let ty = match ty {
+            Ty::App(app) => match self.res.decompose(Ty::App(app)) {
+                Some((template, _)) => Ty::Adt(template),
+                None => ty,
+            },
+            other => other,
+        };
         let Ty::Adt(def) = ty else { return Err(()) };
         let layout = self.res.layout(def).ok_or(())?;
         let variant_row = layout.variants.get(variant as usize).ok_or(())?;
@@ -2866,6 +2970,127 @@ impl Builder<'_> {
 
     /// `o.map(f)`: build `f`, branch on the tag, call it on the payload where
     /// it is set and answer `None` where it is not.
+    /// `o.and_then(f)`: `f(payload)` where there is a payload. The closure
+    /// answers the result `Option` whole, so the `Some` arm is its answer.
+    fn lower_option_and_then(&mut self, expr: &TExpr, option: &TExpr, f: &TExpr) -> Result<Operand, ()> {
+        let value = self.lower_expr(option)?;
+        let held = self.temp(option.ty);
+        self.assign(held, Rvalue::Use(value));
+        let callee = self.lower_expr(f)?;
+        let callee_ty = f.ty;
+        let Ty::Option { elem } = option.ty else { return Err(()) };
+        let Ty::Option { elem: out_elem } = expr.ty else { return Err(()) };
+        let _ = out_elem;
+        let some_bb = self.new_block();
+        let none_bb = self.new_block();
+        let join = self.new_block();
+        let dest = self.temp(expr.ty);
+        let tag = self.temp(Ty::Bool);
+        self.assign(tag, Rvalue::OptionTag { value: Operand::Copy(held), negated: false });
+        self.terminate(Terminator::Switch { cond: Operand::Copy(tag), then_bb: some_bb, else_bb: none_bb });
+        self.switch_to(some_bb);
+        let payload = self.temp(elem.ty());
+        self.assign(payload, Rvalue::OptionPayload(Operand::Copy(held)));
+        let callee_kind = self.callable_callee(callee, callee_ty)?;
+        self.assign(dest, Rvalue::Call { callee: callee_kind, args: vec![Operand::Copy(payload)] });
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(none_bb);
+        self.assign(dest, Rvalue::OptionNone { elem: out_elem });
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(join);
+        Ok(Operand::Copy(dest))
+    }
+
+    /// `o.ok_or(e)`: `Ok(payload)` where there is a payload, else `Err(e)`.
+    fn lower_option_ok_or(&mut self, expr: &TExpr, option: &TExpr, err: &TExpr) -> Result<Operand, ()> {
+        let value = self.lower_expr(option)?;
+        let held = self.temp(option.ty);
+        self.assign(held, Rvalue::Use(value));
+        let err = self.lower_expr(err)?;
+        let Ty::Option { elem } = option.ty else { return Err(()) };
+        let prelude = self.store.prelude.ok_or(())?;
+        let (ok_bb, err_bb, join) = (self.new_block(), self.new_block(), self.new_block());
+        let dest = self.temp(expr.ty);
+        let tag = self.temp(Ty::Bool);
+        self.assign(tag, Rvalue::OptionTag { value: Operand::Copy(held), negated: false });
+        self.terminate(Terminator::Switch { cond: Operand::Copy(tag), then_bb: ok_bb, else_bb: err_bb });
+        self.switch_to(ok_bb);
+        let payload = self.temp(elem.ty());
+        self.assign(payload, Rvalue::OptionPayload(Operand::Copy(held)));
+        self.assign(dest, Rvalue::Aggregate { variant: Some(prelude.ok), fields: vec![Operand::Copy(payload)] });
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(err_bb);
+        self.assign(dest, Rvalue::Aggregate { variant: Some(prelude.err), fields: vec![err] });
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(join);
+        Ok(Operand::Copy(dest))
+    }
+
+    /// `r.and_then(f)`: `f(value)` where `Ok`, else the `Err` carried whole.
+    /// The closure answers a `Result` whole, so the `Ok` arm is its answer.
+    fn lower_result_and_then(&mut self, expr: &TExpr, value: &TExpr, f: &TExpr) -> Result<Operand, ()> {
+        let operand = self.lower_expr(value)?;
+        let local = self.materialise(operand, value.ty);
+        let place = Place { local, projections: Vec::new() };
+        let prelude = self.store.prelude.ok_or(())?;
+        let err_slot = self.payload_slot(value.ty, prelude.err)?;
+        let callee = self.lower_expr(f)?;
+        let callee_kind = self.callable_callee(callee, f.ty)?;
+        let (_, in_args) = self.res.decompose(value.ty).ok_or(())?;
+        let tag = self.temp(Ty::Int(IntTy::I32));
+        self.assign(tag, Rvalue::Discriminant(place));
+        let is_ok = self.temp(Ty::Bool);
+        self.assign(is_ok, Rvalue::Binary(BinOp::Eq, Operand::Copy(tag), Operand::Int(prelude.ok as i128, Ty::Int(IntTy::I32))));
+        let (ok_bb, err_bb, join) = (self.new_block(), self.new_block(), self.new_block());
+        let dest = self.temp(expr.ty);
+        self.terminate(Terminator::Switch { cond: Operand::Copy(is_ok), then_bb: ok_bb, else_bb: err_bb });
+        self.switch_to(ok_bb);
+        let ok_slot = self.payload_slot(value.ty, prelude.ok)?;
+        let payload = self.temp(in_args[0]);
+        self.assign(payload, Rvalue::Read(Place { local, projections: vec![Projection::Field(ok_slot)] }));
+        self.assign(dest, Rvalue::Call { callee: callee_kind, args: vec![Operand::Copy(payload)] });
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(err_bb);
+        let carried = self.temp(in_args[1]);
+        self.assign(carried, Rvalue::Read(Place { local, projections: vec![Projection::Field(err_slot)] }));
+        self.assign(dest, Rvalue::Aggregate { variant: Some(prelude.err), fields: vec![Operand::Copy(carried)] });
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(join);
+        Ok(Operand::Copy(dest))
+    }
+
+    /// `r.unwrap_or_else(f)`: the `Ok` payload, or `f(error)`.
+    fn lower_result_unwrap_or_else(&mut self, expr: &TExpr, value: &TExpr, f: &TExpr) -> Result<Operand, ()> {
+        let operand = self.lower_expr(value)?;
+        let local = self.materialise(operand, value.ty);
+        let place = Place { local, projections: Vec::new() };
+        let prelude = self.store.prelude.ok_or(())?;
+        let ok_slot = self.payload_slot(value.ty, prelude.ok)?;
+        let err_slot = self.payload_slot(value.ty, prelude.err)?;
+        let callee = self.lower_expr(f)?;
+        let callee_kind = self.callable_callee(callee, f.ty)?;
+        let (_, in_args) = self.res.decompose(value.ty).ok_or(())?;
+        let tag = self.temp(Ty::Int(IntTy::I32));
+        self.assign(tag, Rvalue::Discriminant(place));
+        let is_ok = self.temp(Ty::Bool);
+        self.assign(is_ok, Rvalue::Binary(BinOp::Eq, Operand::Copy(tag), Operand::Int(prelude.ok as i128, Ty::Int(IntTy::I32))));
+        let (ok_bb, err_bb, join) = (self.new_block(), self.new_block(), self.new_block());
+        let dest = self.temp(expr.ty);
+        self.terminate(Terminator::Switch { cond: Operand::Copy(is_ok), then_bb: ok_bb, else_bb: err_bb });
+        self.switch_to(ok_bb);
+        let payload = self.temp(in_args[0]);
+        self.assign(payload, Rvalue::Read(Place { local, projections: vec![Projection::Field(ok_slot)] }));
+        self.assign(dest, Rvalue::Use(Operand::Copy(payload)));
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(err_bb);
+        let carried = self.temp(in_args[1]);
+        self.assign(carried, Rvalue::Read(Place { local, projections: vec![Projection::Field(err_slot)] }));
+        self.assign(dest, Rvalue::Call { callee: callee_kind, args: vec![Operand::Copy(carried)] });
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(join);
+        Ok(Operand::Copy(dest))
+    }
+
     fn lower_option_map(&mut self, expr: &TExpr, option: &TExpr, f: &TExpr) -> Result<Operand, ()> {
         let value = self.lower_expr(option)?;
         let held = self.temp(option.ty);
@@ -4028,7 +4253,8 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                             read.extend(operand_local(from));
                             read.extend(operand_local(to));
                         }
-                        Rvalue::StrToString(operand) | Rvalue::CowView(operand) => read.extend(operand_local(operand)),
+                        Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim(operand) | Rvalue::CowIntoOwned(operand) => read.extend(operand_local(operand)),
+                        Rvalue::StrTest { base, pat, .. } => { read.extend(operand_local(base)); read.extend(operand_local(pat)); }
                         Rvalue::BTreeNew { .. } => {}
                         Rvalue::BTreeInsert { map, key, value } => {
                             read.push(map.local);
@@ -4077,6 +4303,11 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                     read.push(from.local);
                     read.push(*to);
                 }
+                Statement::VecExtend { base, other } => {
+                    read.push(base.local);
+                    read.push(other.local);
+                }
+                Statement::VecSort { base, .. } => read.push(base.local),
             }
             for local in read {
                 if local.0 >= locals {
