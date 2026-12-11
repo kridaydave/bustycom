@@ -1566,17 +1566,17 @@ impl Linker for NativeLinker {
     fn link_shared(&mut self, objects: &[Object], out: &Path, inv: &Invocation) -> Result<(), String> { CcLinker.link_shared(objects, out, inv) }
     fn archive(&mut self, objects: &[Object], out: &Path) -> Result<(), String> {
         // write_object empties Object.bytes and leaves the bytes in the .o file
-        // named by Object.name, so read each member back from disk; fall back
-        // to the in-memory bytes when the file is absent (unit tests).
-        let mut members: Vec<busty_codegen::native::ar::Member> = Vec::new();
-        let mut symbols: Vec<(String, usize)> = Vec::new();
-        for (i, o) in objects.iter().enumerate() {
-            let data = std::fs::read(&o.name).unwrap_or_else(|_| o.bytes.clone());
-            for s in busty_codegen::native::ar::symbols_of(&data) { symbols.push((s, i)); }
-            members.push(busty_codegen::native::ar::Member { name: std::path::Path::new(&o.name).file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|| o.name.clone()), data, mtime: 0 });
-        }
-        let bytes = busty_codegen::native::ar::build_archive(&members, &symbols);
-        std::fs::write(out, bytes).map_err(|e| format!("could not write {}: {e}", out.display()))
+        // named by Object.name. The archive streams those files straight to
+        // the output -- one object resident at a time -- so a crate's .rlib
+        // costs its objects' bytes on disk, never two copies in RAM. Objects
+        // with no file (unit tests) fall back to their in-memory bytes.
+        let members: Vec<busty_codegen::native::ar::MemberRef<'_>> = objects.iter().map(|o| busty_codegen::native::ar::MemberRef {
+            name: std::path::Path::new(&o.name).file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|| o.name.clone()),
+            path: if std::path::Path::new(&o.name).is_file() { Some(o.name.as_str()) } else { None },
+            bytes: &o.bytes,
+            mtime: 0,
+        }).collect();
+        busty_codegen::native::ar::archive_files_to(out, &members).map_err(|e| format!("could not write {}: {e}", out.display()))
     }
 }
 

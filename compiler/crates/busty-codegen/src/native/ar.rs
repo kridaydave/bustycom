@@ -1,6 +1,7 @@
 //! In-process GNU `ar` writer (`!<arch>\n`, `/` symbol index, BSD long names
 //! avoided via SysV `//` string table). No `ar` subprocess for `.rlib`s.
 use std::collections::BTreeMap;
+use std::io::{BufWriter, Write};
 
 pub struct Member { pub name: String, pub data: Vec<u8>, pub mtime: u64 }
 
@@ -57,6 +58,115 @@ pub fn build_archive(members: &[Member], symbols: &[(String, usize)]) -> Vec<u8>
         out.extend_from_slice(&m.data); pad(&mut out);
     }
     out
+}
+
+
+/// One archive member whose bytes stay on disk: only its name and size are
+/// resident while the archive is written. `bytes` is the fallback payload for
+/// members that never reached a file (unit tests).
+pub struct MemberRef<'a> {
+    pub name: String,
+    pub path: Option<&'a str>,
+    pub bytes: &'a [u8],
+    pub mtime: u64,
+}
+
+/// Write a GNU ar archive to `writer`, streaming each member's payload from
+/// disk (or its in-memory fallback) instead of holding every object in RAM.
+/// Byte-for-byte the same archive `build_archive` produces for the same
+/// members and symbols: names, sizes, symbol index and string table are all
+/// computed from pass-1 metadata before any payload is copied.
+pub fn write_archive_streaming<W: Write>(
+    writer: &mut W,
+    members: &[MemberRef<'_>],
+    symbols: &[(String, u32)],
+) -> std::io::Result<()> {
+    // Long-name string table if any name > 15 chars or contains space.
+    let needs_strtab = members.iter().any(|m| m.name.len() > 15 || m.name.contains(' '));
+    let mut strtab: Vec<u8> = Vec::new();
+    let mut name_off: Vec<usize> = Vec::new();
+    if needs_strtab {
+        for m in members { name_off.push(strtab.len()); strtab.extend_from_slice(m.name.as_bytes()); strtab.extend_from_slice(b"/\n"); }
+    } else { name_off = vec![0; members.len()]; }
+    let sizes: Vec<usize> = members.iter().map(|m| m.size()).collect();
+    writer.write_all(b"!<arch>\n")?;
+    if !symbols.is_empty() {
+        let mut strings: Vec<u8> = Vec::new();
+        for (s, _) in symbols { strings.extend_from_slice(s.as_bytes()); strings.push(0); }
+        let index_data_len = 4 + 4 * symbols.len() + strings.len();
+        // Member offsets depend on the index size, which is fixed-point known
+        // before any offset: header(8) + index member + strtab member.
+        let mut off = 8usize + 60 + index_data_len + (index_data_len % 2);
+        let mut member_offsets: Vec<usize> = Vec::new();
+        if needs_strtab { off += 60 + strtab.len() + (strtab.len() % 2); }
+        for sz in &sizes { member_offsets.push(off); off += 60 + sz + (sz % 2); }
+        let mut data: Vec<u8> = Vec::new();
+        data.extend_from_slice(&(symbols.len() as u32).to_be_bytes());
+        for (_, mi) in symbols { data.extend_from_slice(&(member_offsets[*mi as usize] as u32).to_be_bytes()); }
+        data.extend_from_slice(&strings);
+        writer.write_all(&header("/", data.len(), 0))?;
+        writer.write_all(&data)?;
+        if data.len() % 2 == 1 { writer.write_all(b"\n")?; }
+    }
+    if needs_strtab {
+        writer.write_all(&header("//", strtab.len(), 0))?;
+        writer.write_all(&strtab)?;
+        if strtab.len() % 2 == 1 { writer.write_all(b"\n")?; }
+    }
+    for (i, m) in members.iter().enumerate() {
+        let field = if needs_strtab { format!("/{}", name_off[i]) } else if m.name.len() <= 15 && !m.name.contains(' ') { format!("{}/", m.name) } else { format!("/{}", name_off[i]) };
+        writer.write_all(&header(&field, sizes[i], m.mtime))?;
+        m.write_payload_to(writer)?;
+        if sizes[i] % 2 == 1 { writer.write_all(b"\n")?; }
+    }
+    Ok(())
+}
+
+impl MemberRef<'_> {
+    fn size(&self) -> usize {
+        match self.path {
+            Some(path) => std::fs::metadata(path).map(|m| m.len() as usize).unwrap_or(self.bytes.len()),
+            None => self.bytes.len(),
+        }
+    }
+    fn write_payload_to<W: Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        match self.path {
+            Some(path) => {
+                let mut f = std::fs::File::open(path)?;
+                std::io::copy(&mut f, writer)?;
+                Ok(())
+            }
+            None => writer.write_all(self.bytes),
+        }
+    }
+}
+
+/// Stream an archive of on-disk objects to `out`: pass 1 reads each object
+/// once to harvest its symbols (one buffer, reused), pass 2 copies each
+/// object straight from its file into the archive. At most one object plus
+/// the symbol/index tables are resident at any time, however many members
+/// the archive has.
+pub fn archive_files_to(out: &std::path::Path, members: &[MemberRef<'_>]) -> std::io::Result<()> {
+    let mut symbols: Vec<(String, u32)> = Vec::new();
+    {
+        let mut buf: Vec<u8> = Vec::new();
+        for (i, m) in members.iter().enumerate() {
+            buf.clear();
+            match m.path {
+                Some(path) if std::path::Path::new(path).is_file() => {
+                    use std::io::Read;
+                    let mut f = std::fs::File::open(path)?;
+                    f.read_to_end(&mut buf)?;
+                }
+                _ => buf.extend_from_slice(m.bytes),
+            }
+            for s in symbols_of(&buf) { symbols.push((s, i as u32)); }
+        }
+    }
+    let file = std::fs::File::create(out)?;
+    let mut writer = BufWriter::new(file);
+    write_archive_streaming(&mut writer, members, &symbols)?;
+    writer.flush()
 }
 
 /// Extract global symbols from an ELF object we emitted (parse symtab/strtab).

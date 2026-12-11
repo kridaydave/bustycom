@@ -291,6 +291,42 @@ exit:
         assert!(String::from_utf8_lossy(&out2.stdout).contains("main"));
     }
     #[test]
+    fn ar_streaming_matches_in_memory() {
+        // The disk-to-disk writer must produce byte-for-byte the archive the
+        // in-memory builder produces, for short and long member names alike:
+        // the streaming offsets are computed from metadata, not payloads.
+        let obj = compile_ir("define i32 @main() { entry: ret i32 0 }");
+        let obj2 = compile_ir("define i32 @second_function() { entry: ret i32 7 }");
+        let syms1 = ar::symbols_of(&obj);
+        let syms2 = ar::symbols_of(&obj2);
+        let dir = std::env::temp_dir().join(format!("busty-ar-stream-{}-{}", std::process::id(), "x"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("main.o"); let f2 = dir.join("a_very_long_member_name_here.o");
+        std::fs::write(&f1, &obj).unwrap();
+        std::fs::write(&f2, &obj2).unwrap();
+        let members = vec![
+            ar::Member { name: "main.o".into(), data: obj.clone(), mtime: 0 },
+            ar::Member { name: "a_very_long_member_name_here.o".into(), data: obj2.clone(), mtime: 0 },
+        ];
+        let mut idx: Vec<(String, usize)> = Vec::new();
+        for s in &syms1 { idx.push((s.clone(), 0)); }
+        for s in &syms2 { idx.push((s.clone(), 1)); }
+        let expected = ar::build_archive(&members, &idx);
+        let slot2 = format!("{}/{}", dir.display(), "a_very_long_member_name_here.o");
+        let mrefs = vec![
+            ar::MemberRef { name: "main.o".into(), path: Some(f1.to_str().unwrap()), bytes: &[], mtime: 0 },
+            ar::MemberRef { name: "a_very_long_member_name_here.o".into(), path: Some(slot2.as_str()), bytes: &[], mtime: 0 },
+        ];
+        let out_path = dir.join("libstream.a");
+        ar::archive_files_to(&out_path, &mrefs).unwrap();
+        let got = std::fs::read(&out_path).unwrap();
+        assert_eq!(got, expected, "streaming archive differs from in-memory archive");
+        // ...and GNU ar still reads the streamed form back.
+        let out = std::process::Command::new("ar").arg("t").arg(&out_path).output().unwrap();
+        let listing = String::from_utf8_lossy(&out.stdout);
+        assert!(listing.contains("main.o") && listing.contains("a_very_long_member_name_here.o"), "{listing}");
+    }
+    #[test]
     fn small_adt_in_field_keeps_its_bytes() {
         // A struct of eight bytes or less is a value, not a pointer: the bytes of
         // its fields are what a read of the containing struct must find.
