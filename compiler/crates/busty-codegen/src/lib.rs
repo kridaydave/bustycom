@@ -62,6 +62,61 @@ pub use native::NativeBackend;
 #[cfg(feature = "llvm")]
 pub mod helper;
 
+/// A `(DefId, V)` table with the same semantics as [`busty_resolve::Table`]:
+/// the first row for a def wins. Codegen asks these questions per call, per
+/// field and per local, so a linear scan of the crate's whole table per
+/// question is quadratic in the crate size — on `tier:100k` it was the item
+/// pass's dominant cost. The driver builds each index once, beside the table
+/// it replaces, and the rows it holds are the same rows.
+pub struct ByDef<V> {
+    rows: Vec<(DefId, V)>,
+    at: std::collections::HashMap<DefId, u32>,
+}
+
+impl<V> ByDef<V> {
+    pub fn new() -> Self {
+        ByDef { rows: Vec::new(), at: std::collections::HashMap::new() }
+    }
+
+    pub fn push(&mut self, def: DefId, value: V) {
+        self.at.entry(def).or_insert(self.rows.len() as u32);
+        self.rows.push((def, value));
+    }
+
+    pub fn get(&self, def: DefId) -> Option<&V> {
+        self.at.get(&def).map(|at| &self.rows[*at as usize].1)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+}
+
+impl<V> Default for ByDef<V> {
+    fn default() -> Self {
+        ByDef::new()
+    }
+}
+
+impl<V> FromIterator<(DefId, V)> for ByDef<V> {
+    fn from_iter<T: IntoIterator<Item = (DefId, V)>>(iter: T) -> Self {
+        let mut table = ByDef::new();
+        for (def, value) in iter {
+            table.push(def, value);
+        }
+        table
+    }
+}
+
+impl<'a, V> IntoIterator for &'a ByDef<V> {
+    type Item = &'a (DefId, V);
+    type IntoIter = std::slice::Iter<'a, (DefId, V)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.rows.iter()
+    }
+}
+
 /// One item's worth of work: the body, the instantiations it needs, and the
 /// crate's signatures (a call declares its callee, and a declaration is a type).
 pub struct CodegenItem<'a> {
@@ -69,10 +124,10 @@ pub struct CodegenItem<'a> {
     pub symbol: &'a str,
     pub mir: &'a MirBody,
     pub instances: &'a [Instance],
-    pub sigs: &'a [(DefId, FnSig)],
+    pub sigs: &'a busty_resolve::Table<FnSig>,
     /// Every ADT's layout, keyed by def. A struct's LLVM type *is* this layout, so
     /// the module and the type checker cannot disagree about where a field is.
-    pub layouts: &'a [(DefId, AdtLayout)],
+    pub layouts: &'a busty_resolve::Table<AdtLayout>,
     /// Every tuple type's elements, by [`Ty::Tuple`]'s row: a tuple has no def, so
     /// its layout and its field types are read from this table instead.
     pub tuples: &'a [Box<[Ty]>],
@@ -95,39 +150,47 @@ pub struct CodegenItem<'a> {
     /// The standard library primitives this crate's calls reach, by def and by the
     /// name the prelude gave them: a call to one of these is emitted as the
     /// instructions it names rather than as a call.
-    pub intrinsics: &'a [(DefId, String)],
+    pub intrinsics: &'a ByDef<String>,
     /// The standard library types the crate names, so a smart pointer's word can be
     /// told from an ordinary struct's.
-    pub builtin: &'a [busty_store::BuiltinAdt],
+    pub builtin: &'a ByDef<busty_store::BuiltinAdt>,
     /// Every type's `Drop::drop` method, keyed by the ADT def: the body drop glue
     /// calls before it releases a value's fields.
-    pub drops: &'a [(DefId, DefId)],
+    pub drops: &'a ByDef<DefId>,
     /// The defs this crate names from a dependency, and the symbol that
     /// dependency exported each under. A symbol cannot be derived here: it was
     /// chosen when the dependency was compiled, from that crate's own def ids.
-    pub externs: &'a [(DefId, String)],
+    pub externs: &'a ByDef<String>,
     /// The type arguments each instantiation was built with, by the instantiated
     /// def. A crate intrinsic is emitted at its call site, so the size of a `T`
     /// is not a number a signature can carry — `size_of::<[u8; 24]>` and
     /// `size_of::<u8>` have the same shape — and the argument the instantiation
     /// recorded is where the type is written down.
-    pub instance_args: &'a [(DefId, Vec<Ty>)],
+    pub instance_args: &'a ByDef<Vec<Ty>>,
 }
 
 impl<'a> CodegenItem<'a> {
+    fn sig(&self, def: DefId) -> Option<&FnSig> {
+        self.sigs.get(def)
+    }
+
     /// The type arguments an instantiation was built with, when the def is one.
     fn instance_types(&self, def: DefId) -> Option<&[Ty]> {
-        self.instance_args.iter().find(|(id, _)| *id == def).map(|(_, args)| args.as_slice())
+        self.instance_args.get(def).map(|args| args.as_slice())
     }
 
     /// The intrinsic name a callee was declared with, when it is one.
     fn intrinsic(&self, def: DefId) -> Option<&str> {
-        self.intrinsics.iter().find(|(id, _)| *id == def).map(|(_, name)| name.as_str())
+        self.intrinsics.get(def).map(|name| name.as_str())
     }
 
     /// What standard library type a def is, if it is one.
     fn builtin_kind(&self, def: DefId) -> Option<busty_store::BuiltinKind> {
-        self.builtin.iter().find(|row| row.def == def).map(|row| row.kind)
+        self.builtin.get(def).map(|row| row.kind)
+    }
+
+    fn builtin_row(&self, def: DefId) -> Option<&busty_store::BuiltinAdt> {
+        self.builtin.get(def)
     }
 
     /// The linker symbol for a def, spelled with the *item's* prefix: what an
@@ -137,7 +200,7 @@ impl<'a> CodegenItem<'a> {
     }
 
     fn layout(&self, def: DefId) -> Option<&AdtLayout> {
-        self.layouts.iter().find(|(id, _)| *id == def).map(|(_, layout)| layout)
+        self.layouts.get(def)
     }
 
     /// The LLVM type of one of this compiler's types. A zero-sized struct has no
@@ -243,7 +306,7 @@ impl<'a> CodegenItem<'a> {
             let Some(table) = self.vtables.get(row as usize) else { continue };
             self.collect_adts(Ty::Adt(table.concrete), &mut order);
             for method in &table.methods {
-                let Some(sig) = self.sigs.iter().find(|(id, _)| id == method).map(|(_, sig)| sig) else { continue };
+                let Some(sig) = self.sig(*method) else { continue };
                 for ty in &sig.params {
                     self.collect_adts(*ty, &mut order);
                 }
@@ -257,7 +320,7 @@ impl<'a> CodegenItem<'a> {
         for block in &self.mir.blocks {
             for statement in &block.statements {
                 let Statement::Assign(_, Rvalue::Call { callee: Callee::Func(def), .. }) = statement else { continue };
-                let Some(sig) = self.sigs.iter().find(|(id, _)| id == def).map(|(_, sig)| sig) else { continue };
+                let Some(sig) = self.sig(*def) else { continue };
                 for ty in &sig.params {
                     self.collect_adts(*ty, &mut order);
                 }
@@ -418,6 +481,37 @@ pub fn item_symbol(prefix: &str, def: DefId) -> String {
     format!("{prefix}_{def}")
 }
 
+static EMPTY_SIGS: std::sync::OnceLock<busty_resolve::Table<FnSig>> = std::sync::OnceLock::new();
+static EMPTY_LAYOUTS: std::sync::OnceLock<busty_resolve::Table<AdtLayout>> = std::sync::OnceLock::new();
+
+fn empty_sigs() -> &'static busty_resolve::Table<FnSig> {
+    EMPTY_SIGS.get_or_init(busty_resolve::Table::new)
+}
+
+fn empty_strings() -> &'static ByDef<String> {
+    static ONCE: std::sync::OnceLock<ByDef<String>> = std::sync::OnceLock::new();
+    ONCE.get_or_init(ByDef::new)
+}
+
+fn empty_builtins() -> &'static ByDef<busty_store::BuiltinAdt> {
+    static ONCE: std::sync::OnceLock<ByDef<busty_store::BuiltinAdt>> = std::sync::OnceLock::new();
+    ONCE.get_or_init(ByDef::new)
+}
+
+fn empty_drops() -> &'static ByDef<DefId> {
+    static ONCE: std::sync::OnceLock<ByDef<DefId>> = std::sync::OnceLock::new();
+    ONCE.get_or_init(ByDef::new)
+}
+
+fn empty_instance_args() -> &'static ByDef<Vec<Ty>> {
+    static ONCE: std::sync::OnceLock<ByDef<Vec<Ty>>> = std::sync::OnceLock::new();
+    ONCE.get_or_init(ByDef::new)
+}
+
+fn empty_layouts() -> &'static busty_resolve::Table<AdtLayout> {
+    EMPTY_LAYOUTS.get_or_init(busty_resolve::Table::new)
+}
+
 /// The drop-glue function of one type: `struct S { next: Box<S> }` is a legal
 /// layout, so glue that inlined a box's pointee would recurse forever at compile
 /// time. Each type that owns something gets a function of its own, and glue
@@ -447,9 +541,9 @@ pub fn vtable_drop_symbol(prefix: &str, row: u32) -> String {
 /// The linker symbol for a def, preferring the dependency's own spelling for a
 /// def that came from another crate's metadata. That symbol was chosen when the
 /// dependency was compiled, from *its* def ids, so it cannot be derived here.
-fn symbol_of_with(prefix: &str, externs: &[(DefId, String)], def: DefId) -> String {
-    match externs.iter().find(|(id, _)| *id == def) {
-        Some((_, symbol)) => symbol.clone(),
+fn symbol_of_with(prefix: &str, externs: &ByDef<String>, def: DefId) -> String {
+    match externs.get(def) {
+        Some(symbol) => symbol.clone(),
         None => item_symbol(prefix, def),
     }
 }
@@ -898,7 +992,7 @@ impl LlvmBackend {
                     // symbol to declare.
                     Callee::Func(def) if item.intrinsic(*def).is_some() => {}
                     Callee::Func(def) if *def != item.def && !declared.contains(def) => {
-                        let Some(sig) = item.sigs.iter().find(|(id, _)| id == def).map(|(_, sig)| sig) else {
+                        let Some(sig) = item.sig(*def) else {
                             return Err(format!("a call to def {def} has no registered signature"));
                         };
                         declared.push(*def);
@@ -929,7 +1023,7 @@ impl LlvmBackend {
                 if *method == item.def || declared.contains(method) {
                     continue;
                 }
-                let Some(sig) = item.sigs.iter().find(|(id, _)| id == method).map(|(_, sig)| sig) else {
+                let Some(sig) = item.sig(*method) else {
                     return Err(format!("a vtable entry naming def {method}, which has no registered signature"));
                 };
                 declared.push(*method);
@@ -1041,7 +1135,7 @@ impl LlvmBackend {
             if def == item.def || declared.contains(&def) {
                 continue;
             }
-            let Some(sig) = item.sigs.iter().find(|(id, _)| id == &def).map(|(_, sig)| sig) else {
+            let Some(sig) = item.sig(def) else {
                 return Err(format!("an address taken of def {def}, which has no registered signature"));
             };
             declared.push(def);
@@ -2570,7 +2664,7 @@ impl LlvmBackend {
                                     intrinsic_call(item, name, *def, args, *dest, &mut temps, &mut ir)?;
                                     continue;
                                 }
-                                let Some(sig) = item.sigs.iter().find(|(id, _)| id == def).map(|(_, sig)| sig) else {
+                                let Some(sig) = item.sig(*def) else {
                                     return Err(format!("a call to def {def} has no registered signature"));
                                 };
                                 for (position, arg) in args.iter().enumerate() {
@@ -2853,7 +2947,7 @@ fn arc_value_ty(item: &CodegenItem<'_>, ty: Ty) -> Ty {
         other => other,
     };
     match pointee {
-        Ty::Adt(def) => match item.builtin.iter().find(|row| row.def == def) {
+        Ty::Adt(def) => match item.builtin_row(def) {
             Some(row) => row.args.first().copied().unwrap_or(Ty::Unit),
             None => Ty::Unit,
         },
@@ -2900,7 +2994,7 @@ fn intrinsic_call(
     temps: &mut TempCounter,
     ir: &mut String,
 ) -> Result<(), String> {
-    let sig = item.sigs.iter().find(|(id, _)| *id == def).map(|(_, sig)| sig.clone());
+    let sig = item.sig(def).cloned();
     let param = |index: usize| -> Ty { sig.as_ref().and_then(|sig| sig.params.get(index).copied()).unwrap_or(Ty::Unit) };
     let argument = |index: usize, temps: &mut TempCounter, ir: &mut String| -> Result<(String, Ty), String> {
         match args.get(index) {
@@ -3302,7 +3396,7 @@ fn intrinsic_call(
 
 /// The `Drop::drop` method a value of this type runs, if the type implements it.
 fn drop_method(item: &CodegenItem<'_>, def: DefId) -> Option<DefId> {
-    item.drops.iter().find(|(id, _)| *id == def).map(|(_, method)| *method)
+    item.drops.get(def).copied()
 }
 
 /// Whether a value of this type owns anything a drop has to release: a box, or a
@@ -3327,7 +3421,7 @@ fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
             }
             // A map owns the block its table lives in, so the end of the binding's
             // scope releases it.
-            if item.builtin.iter().any(|row| row.def == def && row.kind == busty_store::BuiltinKind::HashMap) {
+            if item.builtin_row(def).is_some_and(|row| row.kind == busty_store::BuiltinKind::HashMap) {
                 return true;
             }
             match item.layout(def) {
@@ -3494,7 +3588,7 @@ fn emit_adt_glue(
     }
     // A map's glue frees the table: the block is the struct's one word, and the
     // runtime takes it from there.
-    if item.builtin.iter().any(|row| row.def == def && row.kind == busty_store::BuiltinKind::HashMap) {
+    if item.builtin_row(def).is_some_and(|row| row.kind == busty_store::BuiltinKind::HashMap) {
         let block = temps.next();
         ir.push_str(&format!("  %{block} = load ptr, ptr {pointer}\n"));
         ir.push_str(&format!("  call void @busty_map_free(ptr noundef %{block})\n"));
@@ -5693,25 +5787,25 @@ mod tests {
         mir
     }
 
-    fn item_of<'a>(mir: &'a MirBody, sigs: &'a [(busty_store::DefId, FnSig)]) -> CodegenItem<'a> {
+    fn item_of<'a>(mir: &'a MirBody, sigs: &'a busty_resolve::Table<FnSig>) -> CodegenItem<'a> {
         CodegenItem {
             def: 0,
             symbol: "main",
             mir,
             instances: &[],
             sigs,
-            layouts: &[],
+            layouts: empty_layouts(),
             closures: &[],
             pointees: &[],
             fn_ptrs: &[],
             vtables: &[],
             tuples: &[],
             prefix: "busty_",
-            intrinsics: &[],
-            builtin: &[],
-            drops: &[],
-            externs: &[],
-            instance_args: &[],
+            intrinsics: empty_strings(),
+            builtin: empty_builtins(),
+            drops: empty_drops(),
+            externs: empty_strings(),
+            instance_args: empty_instance_args(),
         }
     }
 
@@ -5723,7 +5817,7 @@ mod tests {
     fn a_vector_declares_the_allocator_grows_by_doubling_and_frees() {
         let backend = backend();
         let mir = vec_mir();
-        let text = backend.module_text(&item_of(&mir, &[])).expect("a module");
+        let text = backend.module_text(&item_of(&mir, empty_sigs())).expect("a module");
         assert!(text.contains("declare ptr @malloc(i64 noundef)"), "{text}");
         assert!(text.contains("declare ptr @realloc(ptr noundef, i64 noundef)"), "{text}");
         assert!(text.contains("declare void @free(ptr noundef)"), "{text}");
@@ -5749,7 +5843,7 @@ mod tests {
         mir.params = 1;
         mir.blocks[0].statements.clear();
         mir.blocks[0].terminator = Some(Terminator::Return(None));
-        let text = backend.module_text(&item_of(&mir, &[])).expect("a module");
+        let text = backend.module_text(&item_of(&mir, empty_sigs())).expect("a module");
         assert!(text.contains("store { ptr, i64, i64 } %p0, ptr %l0"), "{text}");
         assert!(!text.contains("store { ptr, i64, i64 } zeroinitializer, ptr %l0"), "{text}");
         assert!(text.contains("store { ptr, i64, i64 } zeroinitializer, ptr %l1"), "the local after it still starts empty: {text}");
@@ -5804,7 +5898,7 @@ mod tests {
     fn one_item_is_one_module_with_its_literal_and_its_call() {
         let backend = backend();
         let mir = hello_mir();
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &[], layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], tuples: &[], prefix: "busty_", intrinsics: &[], builtin: &[], drops: &[], externs: &[], instance_args: &[] };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), instance_args: empty_instance_args() };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("@.str.0 = private unnamed_addr constant [7 x i8] c\"hello\\0A\\00\""), "{text}");
         assert!(text.contains("declare i32 @printf(ptr noundef, ...)"), "{text}");
@@ -5823,7 +5917,7 @@ mod tests {
         mir.literals.clear();
         mir.blocks[0].statements.clear();
         mir.blocks[0].terminator = Some(Terminator::Return(Some(Operand::Copy(Local(1)))));
-        let item = CodegenItem { def: 3, symbol: "busty_3", mir: &mir, instances: &[], sigs: &[], layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], tuples: &[], prefix: "busty_", intrinsics: &[], builtin: &[], drops: &[], externs: &[], instance_args: &[] };
+        let item = CodegenItem { def: 3, symbol: "busty_3", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), instance_args: empty_instance_args() };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("define i64 @busty_3(i32 noundef %p0, i64 noundef %p1)"), "{text}");
         assert!(text.contains("%l0 = alloca i32"), "{text}");
@@ -5843,8 +5937,8 @@ mod tests {
             Rvalue::Call { callee: Callee::Func(7), args: vec![Operand::Int(2, Ty::Int(IntTy::I32))] },
         ));
         mir.blocks[0].terminator = Some(Terminator::Return(None));
-        let sigs = vec![(7u32, FnSig { params: vec![Ty::Int(IntTy::I32)], ret: Ty::Int(IntTy::I32) })];
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &sigs, layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], tuples: &[], prefix: "busty_", intrinsics: &[], builtin: &[], drops: &[], externs: &[], instance_args: &[] };
+        let sigs: busty_resolve::Table<FnSig> = [(7u32, FnSig { params: vec![Ty::Int(IntTy::I32)], ret: Ty::Int(IntTy::I32) })].into_iter().collect();
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &sigs, layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), instance_args: empty_instance_args() };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("declare i32 @hello_7(i32 noundef)"), "{text}");
         assert!(text.contains("call i32 @hello_7(i32 2)"), "{text}");
@@ -5857,7 +5951,7 @@ mod tests {
     fn an_adt_is_declared_as_its_layout() {
         use busty_store::{AdtLayout, VariantLayout};
         let backend = backend();
-        let layouts = vec![(
+        let layouts: busty_resolve::Table<AdtLayout> = [(
             0u32,
             AdtLayout {
                 has_tag: true,
@@ -5866,13 +5960,13 @@ mod tests {
                     VariantLayout { first: 1, fields: vec![Ty::Int(IntTy::I32), Ty::Bool] },
                 ],
             },
-        )];
+        )].into_iter().collect();
         let mut mir = hello_mir();
         mir.locals = vec![Ty::Adt(0)];
         mir.literals.clear();
         mir.blocks[0].statements.clear();
         mir.blocks[0].terminator = Some(Terminator::Return(None));
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &[], layouts: &layouts, closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], tuples: &[], prefix: "busty_", intrinsics: &[], builtin: &[], drops: &[], externs: &[], instance_args: &[] };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: &layouts, closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), instance_args: empty_instance_args() };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("%adt0 = type { i32, i32, i1 }"), "{text}");
         assert!(text.contains("%l0 = alloca %adt0"), "{text}");
@@ -5900,15 +5994,12 @@ mod tests {
                 args: vec![Operand::Copy(Local(0))],
             },
         ));
-        let sigs = vec![
-            (42, FnSig { params: Vec::new(), ret: Ty::Int(IntTy::I64) }),
-            (43, FnSig { params: Vec::new(), ret: Ty::Int(IntTy::I64) }),
-        ];
+        let sigs: busty_resolve::Table<FnSig> = [(42, FnSig { params: Vec::new(), ret: Ty::Int(IntTy::I64) }), (43, FnSig { params: Vec::new(), ret: Ty::Int(IntTy::I64) })].into_iter().collect();
         let fn_ptrs = vec![FnSig { params: Vec::new(), ret: Ty::Int(IntTy::I64) }];
         let vtables = vec![busty_store::VTableRow { trait_def: 5, concrete: 9, methods: vec![42, 43] }];
         use busty_store::VariantLayout;
-        let layouts = vec![(9, AdtLayout { has_tag: false, variants: vec![VariantLayout { first: 0, fields: vec![Ty::Int(IntTy::I64)] }] })];
-        let drops = vec![(9, 44)];
+        let layouts: busty_resolve::Table<AdtLayout> = [(9, AdtLayout { has_tag: false, variants: vec![VariantLayout { first: 0, fields: vec![Ty::Int(IntTy::I64)] }] })].into_iter().collect();
+        let drops: ByDef<DefId> = [(9, 44)].into_iter().collect();
         let item = CodegenItem {
             def: 0,
             symbol: "main",
@@ -5922,11 +6013,11 @@ mod tests {
             vtables: &vtables,
             tuples: &[],
             prefix: "busty_",
-            intrinsics: &[],
-            builtin: &[],
+            intrinsics: empty_strings(),
+            builtin: empty_builtins(),
             drops: &drops,
-            externs: &[],
-            instance_args: &[],
+            externs: empty_strings(),
+            instance_args: empty_instance_args(),
         };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("%l0 = alloca { ptr, ptr }"), "a trait object is two words: {text}");

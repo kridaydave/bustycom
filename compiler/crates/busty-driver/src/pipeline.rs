@@ -2296,6 +2296,24 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // when that body finished. Scanning the whole table per body is quadratic in
     // instantiations, which is what a crate that instantiates thousands pays.
     let mut instances_seen = 0usize;
+    let mut codegen_instances_seen = resolution.instances.len();
+    let mut intrinsics_index: busty_codegen::ByDef<String> = intrinsics.iter().cloned().collect();
+    let mut builtin_adts: Vec<busty_store::BuiltinAdt> = resolution.builtin_adts();
+    let mut instance_args: Vec<(busty_store::DefId, Vec<Ty>)> =
+        resolution.instances.iter().map(|row| (row.def, row.args.clone())).collect();
+    let mut drops: Vec<(busty_store::DefId, busty_store::DefId)> = resolution
+        .layouts
+        .iter()
+        .filter_map(|(def, _)| {
+            resolution.drop_method(busty_store::Ty::Adt(*def)).map(|method| (*def, method))
+        })
+        .collect();
+    let mut drops_seen = resolution.layouts.len();
+    let mut builtin_index: busty_codegen::ByDef<busty_store::BuiltinAdt> =
+        builtin_adts.iter().cloned().map(|row| (row.def, row)).collect();
+    let mut instance_args_index: busty_codegen::ByDef<Vec<Ty>> = instance_args.iter().cloned().collect();
+    let mut drops_index: busty_codegen::ByDef<busty_store::DefId> = drops.iter().copied().collect();
+    let externs_index: busty_codegen::ByDef<String> = resolution.extern_symbols.iter().cloned().collect();
     let mut position = 0usize;
     while let Some(job) = work.pop_front() {
         if s.store.defs.get(job.instance as usize).map(|row| Some(row.file) != s.prelude_file).unwrap_or(true) {
@@ -2483,13 +2501,14 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // Every instantiation this body asked for is a def of its own, and one whose
         // template is an intrinsic is the same primitive under a new name.
         for row in resolution.instances.rows_since(instances_seen) {
-            if intrinsics.iter().any(|(def, _)| *def == row.def) {
+            if intrinsics_index.get(row.def).is_some() {
                 continue;
             }
-            let Some(name) = intrinsics.iter().find(|(def, _)| *def == row.template).map(|(_, name)| name.clone()) else {
+            let Some(name) = intrinsics_index.get(row.template).cloned() else {
                 continue;
             };
-            intrinsics.push((row.def, name));
+            intrinsics.push((row.def, name.clone()));
+            intrinsics_index.push(row.def, name);
         }
         instances_seen = resolution.instances.len();
         // Everything this body calls is a body that has to exist too: a function
@@ -2529,22 +2548,40 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // identifier, and a Rust identifier's meaning is not a linker's business.
         // An instantiation is a def of its own, so its symbol is its own too.
         let prefix = symbol_prefix(inv);
-        let builtin = resolution.builtin_adts();
-        // The type arguments every instantiation this compilation has built was
-        // made with, by def. An intrinsic is emitted at its call site, and
-        // `size_of::<T>()` reads the type it was instantiated at here: one
-        // signature, two sizes.
-        let instance_args: Vec<(busty_store::DefId, Vec<Ty>)> =
-            resolution.instances.iter().map(|row| (row.def, row.args.clone())).collect();
-        // Every declared type's `Drop::drop`, keyed by the def this crate may ask
-        // for: an instantiation's glue is its template's method.
-        let drops: Vec<(busty_store::DefId, busty_store::DefId)> = resolution
+        // These three crate-wide tables used to be rebuilt from scratch for
+        // every item — `builtin_adts` walks every instantiation, `instance_args`
+        // clones every instance's arguments, and `drops` walks every layout —
+        // which is quadratic in the crate size and is where `tier:100k` spent
+        // its codegen wall time. They only grow as the item pass creates new
+        // instantiations, so they are folded in incrementally: `builtin` and
+        // `instance_args` gain the rows this body created (the same
+        // `rows_since` fold `intrinsics` already uses), and `drops` gains the
+        // layouts registered since the last item. The tables themselves are
+        // read-only inputs to codegen, so hoisting them changes no answer.
+        for row in resolution.instances.rows_since(codegen_instances_seen) {
+            instance_args.push((row.def, row.args.clone()));
+            instance_args_index.push(row.def, row.args.clone());
+            if let Some(kind) = builtin_kind_of_template(&resolution, row.template) {
+                let row_builtin = busty_store::BuiltinAdt { def: row.def, kind, args: row.args.clone() };
+                builtin_adts.push(row_builtin.clone());
+                builtin_index.push(row.def, row_builtin);
+            }
+        }
+        codegen_instances_seen = resolution.instances.len();
+        let drops_new = resolution
             .layouts
             .iter()
+            .skip(drops_seen)
             .filter_map(|(def, _)| {
                 resolution.drop_method(busty_store::Ty::Adt(*def)).map(|method| (*def, method))
             })
-            .collect();
+            .collect::<Vec<_>>();
+        for &(def, method) in &drops_new {
+            drops_index.push(def, method);
+        }
+        drops.extend(drops_new);
+        drops_seen = resolution.layouts.len();
+        let (builtin, instance_args, drops) = (&builtin_index, &instance_args_index, &drops_index);
         let symbol = match resolution.main == Some(job.instance) {
             true => "main".to_owned(),
             false => busty_codegen::item_symbol(&prefix, job.instance),
@@ -2562,10 +2599,10 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             fn_ptrs: &s.store.fn_ptrs,
             vtables: &s.store.vtables,
             prefix: &prefix,
-            intrinsics: &intrinsics,
+            intrinsics: &intrinsics_index,
             builtin: &builtin,
             drops: &drops,
-            externs: &resolution.extern_symbols,
+            externs: &externs_index,
             instance_args: &instance_args,
         };
         let owner = job.instance;
@@ -2601,10 +2638,10 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                 fn_ptrs: &s.store.fn_ptrs,
                 vtables: &s.store.vtables,
                 prefix: &prefix,
-                intrinsics: &intrinsics,
+                intrinsics: &intrinsics_index,
                 builtin: &builtin,
                 drops: &drops,
-                externs: &resolution.extern_symbols,
+                externs: &externs_index,
                 instance_args: &instance_args,
             };
             match busty_codegen::codegen_item(s.backend.as_mut(), codegen_item, Span::DUMMY, &mut s.diags) {
@@ -3230,6 +3267,15 @@ fn ty_to_meta(ty: Ty, adt_name: &impl Fn(DefId) -> Option<String>) -> Option<bus
 /// stem, so two crates linked into one binary never collide on `busty_0`, and
 /// nothing but `[A-Za-z0-9_]` so it is a legal LLVM identifier. `main` is the one
 /// exception, and it is the symbol the linker looks for.
+fn builtin_kind_of_template(resolution: &busty_resolve::Resolution, template: DefId) -> Option<busty_store::BuiltinKind> {
+    resolution
+        .builtins
+        .templates()
+        .iter()
+        .find(|(id, _)| *id == Some(template))
+        .map(|(_, kind)| *kind)
+}
+
 fn symbol_prefix(inv: &Invocation) -> String {
     let mut prefix = String::from("busty_");
     for ch in format!("{}{}", inv.crate_name, inv.codegen.extra_filename).chars() {
