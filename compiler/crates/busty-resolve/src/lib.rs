@@ -492,7 +492,7 @@ pub const INSTANTIATION_DEPTH_LIMIT: usize = 512;
 pub struct InstRow {
     pub def: DefId,
     pub template: DefId,
-    pub args: Vec<Ty>,
+    pub args: Box<[Ty]>,
 }
 
 /// The standard library items this build compiles natively, located by the path
@@ -611,6 +611,24 @@ impl<V> Table<V> {
         self.rows.iter()
     }
 
+    /// Return the index's and rows' slack to the allocator. Registration
+    /// grows these tables by doubling, so at the end of the pass a table
+    /// holding N rows can sit on up to 2N capacity; the item pass then holds
+    /// that slack resident through codegen and the archive. Callers shrink
+    /// once registration is done and no row will be pushed again without a
+    /// fresh grow being cheaper than the peak it avoids.
+    pub fn shrink_to_fit(&mut self) {
+        self.rows.shrink_to_fit();
+        self.at.shrink_to_fit();
+    }
+
+    pub fn clear(&mut self) {
+        self.rows.clear();
+        self.rows.shrink_to_fit();
+        self.at.clear();
+        self.at.shrink_to_fit();
+    }
+
     /// The rows, for the footprint rows that price a table by its capacity.
     pub fn capacity_bytes(&self) -> u64 {
         busty_span::vec_capacity_bytes(&self.rows) + self.index_bytes()
@@ -702,6 +720,18 @@ impl Instances {
 
     pub fn iter(&self) -> std::slice::Iter<'_, InstRow> {
         self.rows.iter()
+    }
+
+    pub fn shrink_to_fit(&mut self) {
+        self.rows.shrink_to_fit();
+        self.at.shrink_to_fit();
+    }
+
+    pub fn clear(&mut self) {
+        self.rows.clear();
+        self.rows.shrink_to_fit();
+        self.at.clear();
+        self.at.shrink_to_fit();
     }
 
     pub fn capacity_bytes(&self) -> u64 {
@@ -800,6 +830,19 @@ impl Methods {
 
     pub fn iter(&self) -> std::slice::Iter<'_, Method> {
         self.rows.iter()
+    }
+
+    pub fn shrink_to_fit(&mut self) {
+        self.rows.shrink_to_fit();
+        self.by_def.shrink_to_fit();
+        self.by_self.shrink_to_fit();
+        for positions in self.by_self.values_mut() {
+            positions.shrink_to_fit();
+        }
+        self.by_head.shrink_to_fit();
+        for positions in self.by_head.values_mut() {
+            positions.shrink_to_fit();
+        }
     }
 
     pub fn capacity_bytes(&self) -> u64 {
@@ -941,9 +984,10 @@ pub struct Resolution {
     pub instances: Instances,
     /// Applied types whose arguments are still open: `Pair<?0>` inside a body the
     /// checker has not finalised. Indices are [`Ty::App`] values.
-    pub apps: Vec<(DefId, Vec<Ty>)>,
+    pub apps: Vec<(DefId, Box<[Ty]>)>,
+    app_by_def: HashMap<DefId, HashMap<Box<[Ty]>, u32>>,
     /// The instantiation cache: a template and an argument tuple name one clone.
-    clones: HashMap<(DefId, Vec<Ty>), DefId>,
+    clones: HashMap<DefId, HashMap<Box<[Ty]>, DefId>>,
     /// Instances whose bodies are waiting for the item pass.
     pub pending: Vec<InstanceJob>,
     /// The template chain the body being checked came through, outermost first:
@@ -989,7 +1033,7 @@ impl Resolution {
     /// written before that would not have it.
     pub fn builtin_kind(&self, def: DefId) -> Option<(BuiltinKind, Vec<Ty>)> {
         let (template, args) = match self.instance(def) {
-            Some(row) => (row.template, row.args.clone()),
+            Some(row) => (row.template, row.args.to_vec()),
             None => (def, Vec::new()),
         };
         let (_, kind) = self.builtins.templates().into_iter().find(|(id, _)| *id == Some(template))?;
@@ -1027,7 +1071,7 @@ impl Resolution {
         }
         for row in &self.instances {
             if let Some(kind) = kind_of.get(&row.template) {
-                out.push(BuiltinAdt { def: row.def, kind: *kind, args: row.args.clone() });
+                out.push(BuiltinAdt { def: row.def, kind: *kind, args: row.args.to_vec() });
             }
         }
         out
@@ -1071,7 +1115,13 @@ impl Resolution {
     /// def the caller made up) reads as the crate root, which is where a
     /// resolution that never happened has to start.
     pub fn module_of(&self, def: DefId) -> ModuleId {
-        self.places.iter().find(|(id, _)| *id == def).map(|(_, module)| *module).unwrap_or(CRATE_ROOT)
+        // `places` is sorted by def before `register` returns, so this is a
+        // binary search: the linear scan made every body's module lookup cost
+        // one walk of the whole crate.
+        match self.places.binary_search_by_key(&def, |(id, _)| *id) {
+            Ok(at) => self.places[at].1,
+            Err(_) => CRATE_ROOT,
+        }
     }
 
     /// Whether `vis`, declared in `at`, lets a reader in `from` name it.
@@ -1772,11 +1822,20 @@ impl Resolution {
         if args.is_empty() {
             return Ty::Adt(def);
         }
-        if let Some(position) = self.apps.iter().position(|(seen, seen_args)| *seen == def && *seen_args == args) {
-            return Ty::App(position as u32);
+        // Keyed by template, then by the argument tuple (`app_by_def`): a
+        // per-template Vec scan is still linear in that template's distinct
+        // applications, which at `tier:200k` is thousands per template and
+        // made `app` quadratic. `apps` stays the canonical row store.
+        let boxed: Box<[Ty]> = args.into_boxed_slice();
+        if let Some(ids) = self.app_by_def.get(&def) {
+            if let Some(&id) = ids.get(&boxed[..]) {
+                return Ty::App(id);
+            }
         }
-        self.apps.push((def, args));
-        Ty::App((self.apps.len() - 1) as u32)
+        let position = self.apps.len() as u32;
+        self.apps.push((def, boxed.clone()));
+        self.app_by_def.entry(def).or_default().insert(boxed, position);
+        Ty::App(position)
     }
 
     /// The template a type names and the arguments it was applied to: `('Pair',
@@ -1784,10 +1843,10 @@ impl Resolution {
     pub fn decompose(&self, ty: Ty) -> Option<(DefId, Vec<Ty>)> {
         match ty {
             Ty::Adt(def) => match self.instance(def) {
-                Some(row) => Some((row.template, row.args.clone())),
+                Some(row) => Some((row.template, row.args.to_vec())),
                 None => Some((def, Vec::new())),
             },
-            Ty::App(id) => self.apps.get(id as usize).cloned(),
+            Ty::App(id) => self.apps.get(id as usize).map(|(def, args)| (*def, args.to_vec())),
             _ => None,
         }
     }
@@ -1803,10 +1862,10 @@ impl Resolution {
     fn shape(&self, ty: Ty) -> Option<(DefId, Vec<Ty>)> {
         match ty {
             Ty::Adt(def) => Some(match self.instance(def) {
-                Some(row) => (row.template, row.args.clone()),
+                Some(row) => (row.template, row.args.to_vec()),
                 None => (def, (0..self.params(def).len() as u32).map(Ty::Param).collect()),
             }),
-            Ty::App(id) => self.apps.get(id as usize).cloned(),
+            Ty::App(id) => self.apps.get(id as usize).map(|(def, args)| (*def, args.to_vec())),
             _ => None,
         }
     }
@@ -1928,7 +1987,7 @@ impl Resolution {
                 }
                 None => ty,
             },
-            Ty::App(id) => match self.apps.get(id as usize).cloned() {
+            Ty::App(id) => match self.apps.get(id as usize).map(|(d, a)| (*d, a.to_vec())) {
                 Some((def, app_args)) => {
                     let mapped: Vec<Ty> = app_args.iter().map(|arg| self.subst_shape(store, *arg, args)).collect();
                     self.app(def, mapped)
@@ -1953,7 +2012,7 @@ impl Resolution {
                 Some(Ty::GenVar(var)) => Ty::GenRef { var, mutable },
                 _ => ty,
             },
-            Ty::AppRef { app, mutable } => match self.apps.get(app as usize).cloned() {
+            Ty::AppRef { app, mutable } => match self.apps.get(app as usize).map(|(d, a)| (*d, a.to_vec())) {
                 Some((def, app_args)) => {
                     let mapped: Vec<Ty> = app_args.iter().map(|arg| self.subst_shape(store, *arg, args)).collect();
                     Ty::AppRef { app: self.app_id(def, mapped), mutable }
@@ -2034,14 +2093,14 @@ impl Resolution {
     pub fn inst_args(&self, ty: Ty) -> Option<Vec<Ty>> {
         match ty {
             Ty::Adt(def) | Ty::Ref { def, .. } => match self.instance(def) {
-                Some(row) => Some(row.args.clone()),
+                Some(row) => Some(row.args.to_vec()),
                 None => match self.params(def).is_empty() {
                     true => Some(Vec::new()),
                     false => None,
                 },
             },
-            Ty::App(id) => self.apps.get(id as usize).map(|(_, args)| args.clone()),
-            Ty::AppRef { app, .. } => self.apps.get(app as usize).map(|(_, args)| args.clone()),
+            Ty::App(id) => self.apps.get(id as usize).map(|(_, args)| args.to_vec()),
+            Ty::AppRef { app, .. } => self.apps.get(app as usize).map(|(_, args)| args.to_vec()),
             _ => Some(Vec::new()),
         }
     }
@@ -3037,11 +3096,13 @@ impl Resolution {
             // the row that survives instantiation is `Option<__ptr<Config>>`.
             Ty::App(id) => {
                 let (def, open) = self.apps.get(id as usize)?.clone();
+                let open: Vec<Ty> = open.to_vec();
                 let mapped = self.subst_all(store, &open, args)?;
                 Some(self.app(def, mapped))
             }
             Ty::AppRef { app, mutable } => {
                 let (def, open) = self.apps.get(app as usize)?.clone();
+                let open: Vec<Ty> = open.to_vec();
                 let mapped = self.subst_all(store, &open, args)?;
                 match self.app(def, mapped) {
                     Ty::App(id) => Some(Ty::AppRef { app: id, mutable }),
@@ -3117,8 +3178,10 @@ impl Resolution {
         if args.is_empty() || self.params(template).is_empty() {
             return Some(template);
         }
-        if let Some(found) = self.clones.get(&(template, args.to_vec())) {
-            return Some(*found);
+        if let Some(candidates) = self.clones.get(&template) {
+            if let Some(&clone) = candidates.get(args) {
+                return Some(clone);
+            }
         }
         // A chain of instantiations has to end: `fn f<T>(x: T) { f(Wrap { v: x }) }`
         // asks for a new instantiation at every level, and there is no level that
@@ -3148,8 +3211,8 @@ impl Resolution {
         let built = self.instantiate_uncached(store, template, args, chain);
         self.building.pop();
         let clone = built?;
-        self.instances.push(InstRow { def: clone, template, args: args.to_vec() });
-        self.clones.insert((template, args.to_vec()), clone);
+        self.instances.push(InstRow { def: clone, template, args: args.to_vec().into_boxed_slice() });
+        self.clones.entry(template).or_default().insert(args.to_vec().into_boxed_slice(), clone);
         // An instantiation of an intrinsic is the same primitive under a new def:
         // `Command::args` over an `IntoIterator` is checked once per element shape,
         // and the MIR builder has to find the instance in the table or it lowers the
@@ -5596,6 +5659,77 @@ impl<'a> Scope<'a> {
 /// lowering: a constant initialiser that calls a `const fn` is folded while
 /// signatures are read, so those bodies have to be reachable here, and lowering
 /// moves every body out of the parsed tree before this pass runs.
+/// `places` in def order, once: `module_of` binary-searches it, and a caller
+/// that pushed a late row makes the search answer with a crate root rather
+/// than a wrong module only by keeping this invariant.
+fn sort_places(res: &mut Resolution) {
+    res.places.sort_by_key(|(def, _)| *def);
+    res.places.dedup_by_key(|(def, _)| *def);
+}
+
+impl Resolution {
+    /// Return every crate-wide table's growth slack to the allocator, once.
+    /// Registration doubles these `Vec`s and `HashMap`s, so a table at N rows
+    /// can hold up to 2N capacity; the driver calls this before the item pass
+    /// so that slack is not resident through codegen and the archive — at
+    /// `tier:100k` it is several MB of the peak. Tables the item pass still
+    /// appends to (`instances`, `layouts`, `sigs` via instantiations) regrow
+    /// from their live size, which is exactly the peak trade this makes.
+    pub fn shrink_to_fit(&mut self) {
+        self.sigs.shrink_to_fit();
+        self.adts.shrink_to_fit();
+        self.layouts.shrink_to_fit();
+        self.methods.shrink_to_fit();
+        self.generics.shrink_to_fit();
+        self.instances.shrink_to_fit();
+        self.places.shrink_to_fit();
+        self.impls.shrink_to_fit();
+        self.traits.shrink_to_fit();
+        self.projections.shrink_to_fit();
+        self.values.shrink_to_fit();
+        self.copies.shrink_to_fit();
+        for module in &mut self.modules.modules {
+            module.values.shrink_to_fit();
+            module.types.shrink_to_fit();
+            module.children.shrink_to_fit();
+            module.imports.shrink_to_fit();
+        }
+        self.modules.modules.shrink_to_fit();
+        self.impls_by_trait.shrink_to_fit();
+        for v in self.impls_by_trait.values_mut() { v.shrink_to_fit(); }
+        self.impls_by_head.shrink_to_fit();
+        for v in self.impls_by_head.values_mut() { v.shrink_to_fit(); }
+        self.blanket_impls.shrink_to_fit();
+        for v in self.blanket_impls.values_mut() { v.shrink_to_fit(); }
+        self.inherent_impls.shrink_to_fit();
+        self.clones.shrink_to_fit();
+        for v in self.clones.values_mut() { v.shrink_to_fit(); }
+        self.apps.shrink_to_fit();
+        self.app_by_def.shrink_to_fit();
+        for v in self.app_by_def.values_mut() { v.shrink_to_fit(); }
+        self.extern_symbols.shrink_to_fit();
+        for (_, s) in &mut self.extern_symbols { s.shrink_to_fit(); }
+    }
+
+    /// Free the tables only the item pass reads. After the pass, neither
+    /// metadata nor the archive reads `clones` (the instantiation cache),
+    /// `instances`/`pending` (the work the pass drained) or `apps` (open
+    /// applications) — `metadata_image` reads modules,
+    /// signatures and ADT shapes only. At `tier:100k` the instantiation
+    /// tables are ~8 MB held through the archive peak for no reader.
+    pub fn drop_pass_tables(&mut self) {
+        self.clones.clear();
+        self.clones.shrink_to_fit();
+        self.instances.clear();
+        self.pending.clear();
+        self.pending.shrink_to_fit();
+        self.apps.clear();
+        self.apps.shrink_to_fit();
+        self.app_by_def.clear();
+        self.app_by_def.shrink_to_fit();
+    }
+}
+
 pub fn register(
     store: &mut Store,
     files: &[ParsedFile],
@@ -5643,6 +5777,7 @@ pub fn register(
         generics: Table::new(),
         instances: Instances::new(),
         apps: Vec::new(),
+        app_by_def: HashMap::new(),
         clones: HashMap::new(),
         pending: Vec::new(),
         chain: Vec::new(),
@@ -5670,6 +5805,7 @@ pub fn register(
             Span::DUMMY,
             format!("registration was handed {} parsed files, and the crate is one tree", files.len()),
         );
+        sort_places(&mut res);
         return res;
     };
     let items = count_items(&root.items);
@@ -5683,6 +5819,7 @@ pub fn register(
                 store.defs.len()
             ),
         );
+        sort_places(&mut res);
         return res;
     }
 
@@ -5711,6 +5848,7 @@ pub fn register(
     //    against the tree and written into the importing module's own namespaces.
     resolve_imports(store, &mut res, diags);
     if diags.has_errors() {
+        sort_places(&mut res);
         return res;
     }
 
@@ -6135,6 +6273,7 @@ pub fn register(
     zero_sized_uses_are_plain(store, &res, diags);
     res.builtins = find_builtins(store, &res);
     locate_builtins(store, &mut res);
+    sort_places(&mut res);
     res
 }
 
@@ -6148,7 +6287,7 @@ fn copy_impls_are_plain(store: &Store, res: &mut Resolution, diags: &mut Diags) 
     // parameter in the layout stands for, and a bare `impl<T> Copy for W<T>` has
     // none, so its parameters stay parameters.
     let args_of = |self_ty: Ty| match self_ty {
-        Ty::App(app) => res.apps.get(app as usize).map(|(_, args)| args.clone()).unwrap_or_default(),
+        Ty::App(app) => res.apps.get(app as usize).map(|(_, args)| args.to_vec()).unwrap_or_default(),
         _ => Vec::new(),
     };
     let clone_marker = res.builtin_trait_def("Clone");

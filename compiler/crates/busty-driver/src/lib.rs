@@ -30,6 +30,30 @@ pub mod prelude;
 pub use cli::{CrateType, Edition, EmitSet, Invocation, Print};
 pub use pipeline::{Phase, Session, PHASE_ORDER};
 
+/// Return freed heap pages to the kernel. The compiler's phases are
+/// bursty: the parse builds a whole `syn` tree per file and drops it, and
+/// registration builds the resolver while the parsed headers are still
+/// live. glibc keeps freed blocks in its arenas, so RSS — the number every
+/// memory claim in this repository is priced in — reads the *transient*
+/// peak of the largest burst, not the live set. Trimming at the phase
+/// boundaries the stamps already mark (see `pipeline::PhaseStamps::stamp`)
+/// makes the resident set track live heap again. `malloc_trim` is glibc;
+/// on a libc without it this is a no-op.
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn malloc_trim(pad: usize) -> i32;
+}
+
+#[cfg(target_os = "linux")]
+pub fn trim_heap() {
+    unsafe {
+        malloc_trim(0);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn trim_heap() {}
+
 /// The exit status rustc's callers expect: 0 for a build that finished, 1 for a
 /// compilation error (including a refusal to compile something), 101 for an
 /// internal error.

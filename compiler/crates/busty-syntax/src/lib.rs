@@ -1208,6 +1208,22 @@ impl BodySpan {
     }
 }
 
+/// Release every item's macro scope. Lowering clones each item's scope
+/// into its body's table slot (`LoweredBody::scope`), which is the copy the
+/// item pass expands under; the tree's own copy is then dead weight — a
+/// `Vec<String>` module path per item, held through registration beside
+/// the resolver it duplicates. Registration never reads `ItemTree::scope`.
+pub fn drop_scopes(items: &mut [ItemTree]) {
+    for item in items.iter_mut() {
+        item.scope = None;
+        if let ItemData::Mod(tree) = &mut item.data {
+            if let Some(inner) = &mut tree.items {
+                drop_scopes(inner);
+            }
+        }
+    }
+}
+
 pub fn drop_tokens(items: &mut [ItemTree]) {
     for item in items.iter_mut() {
         item.tokens = proc_macro2::TokenStream::new();

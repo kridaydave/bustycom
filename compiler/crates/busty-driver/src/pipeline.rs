@@ -1077,6 +1077,10 @@ impl PhaseStamps {
     /// the phase did to the code being compiled. The prelude's own rows are
     /// carried beside the reading and printed once, so nothing is merely dropped.
     pub fn stamp(&mut self, phase: Phase, store: &Store, preludes: &[busty_span::FileId]) {
+        // Return the burst's freed pages before reading: a stamp taken over
+        // glibc's retained arenas prices the largest transient tree, not the
+        // structure this boundary holds (see `crate::trim_heap`).
+        crate::trim_heap();
         let (vm_hwm_kb, vm_rss_kb) = read_vm_kb();
         let (program, prelude) = program_split(store, preludes);
         // Recorded at the same boundary as the reading it explains: the preludes
@@ -1663,7 +1667,9 @@ impl Linker for NativeLinker {
         // costs its objects' bytes on disk, never two copies in RAM. Objects
         // with no file (unit tests) fall back to their in-memory bytes.
         let members: Vec<busty_codegen::native::ar::MemberRef<'_>> = objects.iter().map(|o| busty_codegen::native::ar::MemberRef {
-            name: std::path::Path::new(&o.name).file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|| o.name.clone()),
+            // Borrowed basename: an owned `String` per member was a second
+            // copy of every object path held through the archive.
+            name: std::path::Path::new(&o.name).file_name().and_then(|n| n.to_str()).unwrap_or(&o.name),
             path: if std::path::Path::new(&o.name).is_file() { Some(o.name.as_str()) } else { None },
             bytes: &o.bytes,
             mtime: 0,
@@ -2153,6 +2159,10 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         //    the budget, and nothing here is kept per file.
         s.trace.push(Phase::Lower);
         lower(s, &mut parsed.items);
+        // Lowering cloned every scope it needs into the bodies table; the
+        // tree's copies (a module-path `Vec<String>` per item) go back here,
+        // before registration builds the resolver beside the tree.
+        busty_syntax::drop_scopes(&mut parsed.items);
         accounted_ast(s, &parsed.items);
     }
     s.stamps.stamp(Phase::Lower, &s.store, &s.preludes());
@@ -2312,8 +2322,17 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         crate::accounting::set_tree_rows(0, 0);
     }
 
+    // Registration's growth slack goes back before the pass that holds every
+    // table resident: doubling leaves up to 2x capacity on `Vec`s and
+    // `HashMap`s, which at `tier:100k` is several MB of peak that no live row
+    // needs. Tables the pass appends to regrow from live size.
+    resolution.shrink_to_fit();
+    s.store.shrink_to_fit();
+
     // 7. The per-item pass: check → MIR → borrowck → mono → codegen → drop.
-    let mut objects: Vec<Object> = Vec::new();
+    // Object paths live in `s.written` (the cleanup list `finish` drains):
+    // a second local copy of every path was held beside it through the
+    // archive. The linker steps build transient `Object` views from it.
     let mut instances = InstanceIndex::default();
     let bodies: Vec<u32> = (0..s.store.counts().bodies).collect();
     // The item pass fuses five phases per item; the trace records the pass, and
@@ -2391,22 +2410,27 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     let mut instances_seen = 0usize;
     let mut codegen_instances_seen = resolution.instances.len();
     let mut intrinsics_index: busty_codegen::ByDef<String> = intrinsics.iter().cloned().collect();
-    let mut builtin_adts: Vec<busty_store::BuiltinAdt> = resolution.builtin_adts();
-    let mut instance_args: Vec<(busty_store::DefId, Vec<Ty>)> =
-        resolution.instances.iter().map(|row| (row.def, row.args.clone())).collect();
-    let mut drops: Vec<(busty_store::DefId, busty_store::DefId)> = resolution
+    // Only the `ByDef` indexes live here, seeded straight from the resolver's
+    // tables: the `Vec` twins (`builtin_adts`, `instance_args`, `drops`) were
+    // read by nobody once the indexes existed, and at `tier:100k` scale they
+    // were a second full copy of every instance's arguments held through the
+    // whole item pass.
+    let mut drops_seen = resolution.layouts.len();
+    let mut builtin_index: busty_codegen::ByDef<busty_store::BuiltinAdt> =
+        resolution.builtin_adts().into_iter().map(|row| (row.def, row)).collect();
+    let mut instance_args_index: busty_codegen::ByDef<Vec<Ty>> = resolution
+        .instances
+        .iter()
+        .map(|row| (row.def, row.args.to_vec()))
+        .collect();
+    let mut drops_index: busty_codegen::ByDef<busty_store::DefId> = resolution
         .layouts
         .iter()
         .filter_map(|(def, _)| {
             resolution.drop_method(busty_store::Ty::Adt(*def)).map(|method| (*def, method))
         })
         .collect();
-    let mut drops_seen = resolution.layouts.len();
-    let mut builtin_index: busty_codegen::ByDef<busty_store::BuiltinAdt> =
-        builtin_adts.iter().cloned().map(|row| (row.def, row)).collect();
-    let mut instance_args_index: busty_codegen::ByDef<Vec<Ty>> = instance_args.iter().cloned().collect();
-    let mut drops_index: busty_codegen::ByDef<busty_store::DefId> = drops.iter().copied().collect();
-    let externs_index: busty_codegen::ByDef<String> = resolution.extern_symbols.iter().cloned().collect();
+    let mut externs_index: busty_codegen::ByDef<String> = resolution.extern_symbols.iter().cloned().collect();
     let mut position = 0usize;
     while let Some(job) = work.pop_front() {
         if s.store.defs.get(job.instance as usize).map(|row| Some(row.file) != s.prelude_file).unwrap_or(true) {
@@ -2536,6 +2560,9 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // created one clone def per (template, arguments) tuple and left its body
         // for this pass, so a call from a call is monomorphised the same way.
         for instance in std::mem::take(&mut resolution.pending) {
+            // `resolution.pending` is drained to empty here; its capacity is
+            // retained for the next body. That is intentional (the same
+            // scratch is reused), and at link it reads 0 rows.
             let template = instance.template;
             // `body_of` is the one row per def this pass already built at seeding
             // time. The flat scan it replaces read every body in the crate for
@@ -2630,6 +2657,16 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             s.stamps.stamp(Phase::Mono, &s.store, &s.preludes());
         }
         position += 1;
+        // Per-item churn (a checked body, MIR, IR text and an object per
+        // item) fragments glibc's arenas: freed blocks stay resident in
+        // bins and RSS climbs toward the sum of every item's transient
+        // peak even though live heap is flat. Returning pages every few
+        // thousand items keeps RSS tracking live heap instead. Cost is a
+        // trim walk per few thousand items — noise against an item's
+        // check+codegen.
+        if position % 4096 == 0 {
+            crate::trim_heap();
+        }
         if !wants_objects {
             drop(mir);
             continue;
@@ -2651,11 +2688,9 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // layouts registered since the last item. The tables themselves are
         // read-only inputs to codegen, so hoisting them changes no answer.
         for row in resolution.instances.rows_since(codegen_instances_seen) {
-            instance_args.push((row.def, row.args.clone()));
-            instance_args_index.push(row.def, row.args.clone());
+            instance_args_index.push(row.def, row.args.to_vec());
             if let Some(kind) = builtin_kind_of_template(&resolution, row.template) {
-                let row_builtin = busty_store::BuiltinAdt { def: row.def, kind, args: row.args.clone() };
-                builtin_adts.push(row_builtin.clone());
+                let row_builtin = busty_store::BuiltinAdt { def: row.def, kind, args: row.args.to_vec() };
                 builtin_index.push(row.def, row_builtin);
             }
         }
@@ -2671,7 +2706,6 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         for &(def, method) in &drops_new {
             drops_index.push(def, method);
         }
-        drops.extend(drops_new);
         drops_seen = resolution.layouts.len();
         let (builtin, instance_args, drops) = (&builtin_index, &instance_args_index, &drops_index);
         let symbol = match resolution.main == Some(job.instance) {
@@ -2703,9 +2737,9 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                 if s.store.defs.get(owner as usize).map(|row| Some(row.file) != s.prelude_file).unwrap_or(true) {
                     s.objects += 1;
                 }
-                let object = write_object(inv, &format!("{}{}", inv.crate_name, inv.codegen.extra_filename), owner, &object, &mut s.diags);
-                let _ = wrote_object(s, &object);
-                objects.push(object);
+                let object_path = write_object(inv, &format!("{}{}", inv.crate_name, inv.codegen.extra_filename), owner, &object, &mut s.diags);
+                wrote_object(s, &object_path);
+                let _ = object_path;
                 items_with_objects.push(owner);
             }
             None => return finish(s, inv, input_path.as_deref()),
@@ -2741,15 +2775,15 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     if s.store.defs.get(closure.owner as usize).map(|row| Some(row.file) != s.prelude_file).unwrap_or(true) {
                         s.objects += 1;
                     }
-                    let object = write_object(
+                    let object_path = write_object(
                         inv,
                         &format!("{}{}", inv.crate_name, inv.codegen.extra_filename),
                         closure.owner,
                         &object,
                         &mut s.diags,
                     );
-                    let _ = wrote_object(s, &object);
-                    objects.push(object);
+                    wrote_object(s, &object_path);
+                    let _ = object_path;
                     items_with_objects.push(closure.owner);
                 }
                 None => return finish(s, inv, input_path.as_deref()),
@@ -2761,6 +2795,36 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // The item's body is dropped here, not at the end of the crate.
         drop(mir);
     }
+    // The item pass is the last reader of the crate's source text (deferred
+    // bodies re-read their slices inside it). Freeing every crate file's text
+    // here — names stay, for any later diagnostic location — returns about
+    // 2.7 MB at `tier:100k` before the archive pass, which is where the peak
+    // is: the symbol harvest and the streaming copy run with the whole
+    // resolver and store still resident.
+    if !s.diags.has_errors() {
+        for file in s.crate_files.clone() {
+            s.sources.drop_text(file);
+        }
+    }
+    // The pass tables and body slots have no reader below this line
+    // (metadata reads modules/signatures/ADTs; the archive reads object
+    // paths): free them before the archive peak instead of holding the
+    // instantiation cache through it.
+    s.bodies.clear();
+    s.bodies.shrink_to_fit();
+    resolution.drop_pass_tables();
+    s.store.drop_intern_indexes();
+    intrinsics.clear();
+    intrinsics.shrink_to_fit();
+    intrinsics_index.clear();
+    builtin_index.clear();
+    instance_args_index.clear();
+    drops_index.clear();
+    externs_index.clear();
+    // The item pass freed every body's tree as it went; returning those
+    // pages now keeps the archive's transient buffers (symbol harvest,
+    // index strings) from stacking on top of parse-era retention.
+    crate::trim_heap();
     let preludes = s.preludes();
     if wants_objects && bodies_without_objects(&s.store, &resolution, &items_with_objects, &preludes, &scheduled) {
         // Unreachable while every body is codegen'd; kept as a check so a body
@@ -2775,6 +2839,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     if s.stop_at(StopBoundary::Items) {
         return finish(s, inv, input_path.as_deref());
     }
+
 
     // 8. Artifacts: metadata, dep-info, and the link.
     if inv.emit.metadata {
@@ -2828,7 +2893,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     }
     if inv.emit.link {
         s.trace.push(Phase::Link);
-        if objects.is_empty() {
+        if s.written.is_empty() {
             // A crate whose items are all macros emits no object, and rustc archives
             // an `.rlib` for it anyway: cargo passes a dependent that archive by
             // `--extern`, so a missing one is a file nothing can link. An `ar`
@@ -2842,7 +2907,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             }
             let stem = format!("{}{}", inv.crate_name, inv.codegen.extra_filename);
             let out = inv.output.clone().unwrap_or_else(|| Path::new(&inv.out_dir).join(format!("lib{stem}.rlib")));
-            if let Err(message) = s.linker.archive(&objects, &out) {
+            if let Err(message) = s.linker.archive(&object_views(&s.written), &out) {
                 s.diags.error(Code::UNSUPPORTED, Span::DUMMY, format!("linking failed: {message}"));
                 return finish(s, inv, input_path.as_deref());
             }
@@ -2869,7 +2934,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                 // call it — `libtally.rlib` holding `busty_map_insert` was an
                 // undefined reference at the final link, and a link step cannot read
                 // an archive's symbol table to look for it.
-                let mut objects = objects;
+                let mut objects = object_views(&s.written);
                 let scratch = match compile_map_runtime() {
                     Ok(runtime) => {
                         objects.push(runtime.object);
@@ -2898,8 +2963,8 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                 drop(std_scratch);
                 linked
             }
-            Artifact::Shared => s.linker.link_shared(&objects, &out, inv),
-            Artifact::Archive | Artifact::StaticArchive => s.linker.archive(&objects, &out),
+            Artifact::Shared => s.linker.link_shared(&object_views(&s.written), &out, inv),
+            Artifact::Archive | Artifact::StaticArchive => s.linker.archive(&object_views(&s.written), &out),
         };
         if let Err(message) = result {
             s.diags.error(Code::UNSUPPORTED, Span::DUMMY, format!("linking failed: {message}"));
@@ -4810,26 +4875,47 @@ fn item_hir_kind(kind: busty_syntax::ItemKind) -> u8 {
 /// there, in parallel) would then write the same file, and a build could link one
 /// crate's entry point into another. `-C extra-filename` makes the stem unique per
 /// crate, which is why rustc's own objects carry it.
-fn write_object(inv: &Invocation, stem: &str, def: DefId, object: &Object, diags: &mut Diags) -> Object {
+/// Transient `Object` views over on-disk object paths, for the linker
+/// steps: every path's bytes are already on disk (see `write_object`), so
+/// `bytes` stays empty and no copy of any object is made. Built once at
+/// link time and dropped with the step.
+fn object_views(paths: &[PathBuf]) -> Vec<Object> {
+    paths.iter().map(|p| Object { name: p.display().to_string(), bytes: Vec::new() }).collect()
+}
+
+fn write_object(inv: &Invocation, stem: &str, def: DefId, object: &Object, diags: &mut Diags) -> PathBuf {
     // `-o` names the artifact rustc was asked for, and for an object-only build
     // that artifact is the object: `rustc --emit=obj -o x.o a.rs` writes `x.o`.
     // Ignoring it left the requested file unwritten and the object under the
     // out-dir, which is the one thing `-o` exists to decide.
+    // One file per item in one directory is the crate's object store, and
+    // ext4 create cost in a single directory grows with its entry count —
+    // measured 9,037 files/s empty to 609/s at 40k files on this host, which
+    // is the whole residual `tier:200k` superlinearity (objects/s decays
+    // 1,461 -> 560 across the item pass). Sharding by def keeps every
+    // directory at ~1/64th of the crate's objects; the archive's member
+    // names are basenames, so the `.rlib` it writes is unchanged.
     let path = match (&inv.output, inv.emit.obj && !inv.emit.link) {
         (Some(output), true) => output.clone(),
-        _ => Path::new(&inv.out_dir).join(format!("{stem}.{def}.o")),
+        _ => {
+            let shard = Path::new(&inv.out_dir).join(format!("{stem}.obj{}", def % 64));
+            let _ = std::fs::create_dir_all(&shard);
+            shard.join(format!("{stem}.{def}.o"))
+        }
     };
     if let Err(e) = std::fs::write(&path, &object.bytes) {
         diags.error(Code::UNSUPPORTED, Span::DUMMY, format!("could not write {}: {e}", path.display()));
     }
-    Object { name: path.display().to_string(), bytes: Vec::new() }
+    path
 }
 
 /// What `write_object` returns, recorded so a failed build can remove it.
-fn wrote_object(s: &mut Session, object: &Object) -> PathBuf {
-    let path = PathBuf::from(&object.name);
-    s.written.push(path.clone());
-    path
+/// The path is cloned into `written` (the cleanup list `finish` drains);
+/// the caller's own copy is the one the archive/link step reads. One list,
+/// not two: `objects` used to hold a second `Object{name, bytes}` copy of
+/// every path beside this one.
+fn wrote_object(s: &mut Session, path: &Path) {
+    s.written.push(path.to_path_buf());
 }
 
 fn read_input(inv: &Invocation) -> Result<(String, String), String> {
@@ -4912,7 +4998,13 @@ reading is reported for `{}`",
         // it wrote are this run's, and a later link could otherwise find one for a
         // crate that never compiled.
         for path in s.written.drain(..) {
-            let _ = std::fs::remove_file(path);
+            let _ = std::fs::remove_file(&path);
+            // Sharded object dirs (`write_object`) are this run's too: an
+            // empty shard left by a refusal reads as a written artifact to
+            // a later link, so take the directory back with its files.
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::remove_dir(dir);
+            }
         }
     }
     if s.stop_after.is_some() {
@@ -5350,10 +5442,22 @@ mod tests {
         // number is the item's def, which is the prelude's declarations plus this
         // crate's own, so the name is read rather than guessed.
         let out = path.parent().unwrap().join("out");
-        let objects: Vec<String> = std::fs::read_dir(&out)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .collect();
+        // Objects are sharded by def under `{stem}.obj<N>` subdirectories (see
+        // `write_object`), so the one object is found by walking, not by
+        // listing the out-dir's top level.
+        fn objects_under(dir: &std::path::Path, found: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                if path.is_dir() {
+                    objects_under(&path, found);
+                } else {
+                    found.push(entry.file_name().into_string().unwrap());
+                }
+            }
+        }
+        let mut objects: Vec<String> = Vec::new();
+        objects_under(&out, &mut objects);
         assert_eq!(objects.len(), 1, "one item, one object: {objects:?}");
         assert!(objects[0].starts_with("hello.") && objects[0].ends_with(".o"), "named for its crate: {objects:?}");
     }

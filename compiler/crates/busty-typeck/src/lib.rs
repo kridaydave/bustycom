@@ -2554,7 +2554,7 @@ impl<'a> Checker<'a> {
     /// clone codegen has a layout for once `?0` is settled. Anything else is itself.
     fn settle_app(&mut self, ty: Ty, span: Span) -> Ty {
         let Ty::App(id) = ty else { return ty };
-        let Some((def, args)) = self.res.apps.get(id as usize).cloned() else { return ty };
+        let Some((def, args)) = self.res.apps.get(id as usize).map(|(d, a)| (*d, a.to_vec())) else { return ty };
         let args: Vec<Ty> = args.iter().map(|arg| self.representative(*arg)).collect();
         match self.instantiate_checked(def, &args, span) {
             Some(clone) => Ty::Adt(clone),
@@ -2894,8 +2894,8 @@ impl<'a> Checker<'a> {
                 Some(b)
             }
             (Ty::AppRef { app: x, mutable: m }, Ty::AppRef { app: y, mutable: n }) if m == n => {
-                let (dx, ax) = self.res.apps.get(x as usize).cloned()?;
-                let (dy, ay) = self.res.apps.get(y as usize).cloned()?;
+                let (dx, ax) = self.res.apps.get(x as usize).map(|(d, a)| (*d, a.to_vec()))?;
+                let (dy, ay) = self.res.apps.get(y as usize).map(|(d, a)| (*d, a.to_vec()))?;
                 if dx != dy || ax.len() != ay.len() {
                     return None;
                 }
@@ -2905,8 +2905,8 @@ impl<'a> Checker<'a> {
                 Some(a)
             }
             (Ty::App(x), Ty::AppRef { app: y, mutable: _ }) => {
-                let (dx, ax) = self.res.apps.get(x as usize).cloned()?;
-                let (dy, ay) = self.res.apps.get(y as usize).cloned()?;
+                let (dx, ax) = self.res.apps.get(x as usize).map(|(d, a)| (*d, a.to_vec()))?;
+                let (dy, ay) = self.res.apps.get(y as usize).map(|(d, a)| (*d, a.to_vec()))?;
                 if dx != dy || ax.len() != ay.len() {
                     return None;
                 }
@@ -2916,8 +2916,8 @@ impl<'a> Checker<'a> {
                 Some(b)
             }
             (Ty::AppRef { app: y, mutable: _ }, Ty::App(x)) => {
-                let (dx, ax) = self.res.apps.get(x as usize).cloned()?;
-                let (dy, ay) = self.res.apps.get(y as usize).cloned()?;
+                let (dx, ax) = self.res.apps.get(x as usize).map(|(d, a)| (*d, a.to_vec()))?;
+                let (dy, ay) = self.res.apps.get(y as usize).map(|(d, a)| (*d, a.to_vec()))?;
                 if dx != dy || ax.len() != ay.len() {
                     return None;
                 }
@@ -7529,7 +7529,7 @@ self.is_place(base)
     /// about that type rather than about a variable.
     fn settled(&mut self, ty: Ty) -> Ty {
         match self.representative(ty) {
-            Ty::App(id) => match self.res.apps.get(id as usize).cloned() {
+            Ty::App(id) => match self.res.apps.get(id as usize).map(|(d, a)| (*d, a.to_vec())) {
                 Some((def, args)) => {
                     let args: Vec<Ty> = args.into_iter().map(|arg| self.settled(arg)).collect();
                     self.res.app(def, args)
@@ -11958,10 +11958,10 @@ self.is_place(base)
         let (template, args) = match ty {
             Ty::App(app) => {
                 let (def, args) = self.res.apps.get(app as usize)?;
-                (*def, args.clone())
+                (*def, args.to_vec())
             }
             Ty::Adt(def) => match self.res.instance(def) {
-                Some(row) => (row.template, row.args.clone()),
+                Some(row) => (row.template, row.args.to_vec()),
                 None => (def, Vec::new()),
             },
             _ => return None,
@@ -12792,7 +12792,7 @@ self.is_place(base)
                 },
                 TProjection::Field(index) => {
                     if let Ty::App(id) = self.representative(ty) {
-                        if let Some((def, args)) = self.res.apps.get(id as usize).cloned() {
+                        if let Some((def, args)) = self.res.apps.get(id as usize).map(|(d, a)| (*d, a.to_vec())) {
                             let args: Vec<Ty> = args.iter().map(|arg| self.representative(*arg)).collect();
                             if let Some(clone) = self.res.instantiate(self.store, def, &args) {
                                 ty = Ty::Adt(clone);
@@ -17299,7 +17299,7 @@ impl Finalize<'_> {
                 None => ty,
             },
             Ty::App(id) => {
-                let Some((def, args)) = self.res.apps.get(id as usize).cloned() else { return ty };
+                let Some((def, args)) = self.res.apps.get(id as usize).map(|(d, a)| (*d, a.to_vec())) else { return ty };
                 let args: Vec<Ty> = args.into_iter().map(|arg| self.resolve(arg)).collect();
                 let params = self.res.params(def).to_vec();
                 for (arg, bound, bound_args) in self.res.broken_bounds(def, &args) {
@@ -17363,7 +17363,7 @@ impl Finalize<'_> {
                 // The parameter settled on an instantiation that is still an
                 // application: build it, and the reference is to the clone.
                 Ty::App(id) => {
-                    let Some((def, args)) = self.res.apps.get(id as usize).cloned() else { return ty };
+                    let Some((def, args)) = self.res.apps.get(id as usize).map(|(d, a)| (*d, a.to_vec())) else { return ty };
                     let args: Vec<Ty> = args.into_iter().map(|arg| self.resolve(arg)).collect();
                     match self.res.instantiate(self.store, def, &args) {
                         Some(clone) => Ty::Ref { def: clone, mutable },
@@ -17384,7 +17384,7 @@ impl Finalize<'_> {
                 }
             },
             Ty::AppRef { app, mutable } => {
-                let Some((def, args)) = self.res.apps.get(app as usize).cloned() else { return ty };
+                let Some((def, args)) = self.res.apps.get(app as usize).map(|(d, a)| (*d, a.to_vec())) else { return ty };
                 let args: Vec<Ty> = args.into_iter().map(|arg| self.resolve(arg)).collect();
                 match self.res.instantiate(self.store, def, &args) {
                     Some(clone) => Ty::Ref { def: clone, mutable },
@@ -17509,7 +17509,7 @@ impl Finalize<'_> {
     /// clone the code generator lays out.
     fn concrete(&mut self, ty: Ty, span: Span) -> Ty {
         let Ty::App(id) = ty else { return ty };
-        let Some((def, args)) = self.res.apps.get(id as usize).cloned() else { return ty };
+        let Some((def, args)) = self.res.apps.get(id as usize).map(|(d, a)| (*d, a.to_vec())) else { return ty };
         let args: Vec<Ty> = args.iter().map(|arg| self.resolve(*arg)).collect();
         match self.res.instantiate(self.store, def, &args) {
             Some(clone) => Ty::Adt(clone),
@@ -18727,7 +18727,7 @@ fn laid_out_shape(res: &mut Resolution, store: &mut busty_store::Store, ty: Ty) 
     match ty {
         Ty::Array { elem, len } => len.saturating_mul(laid_out_shape(res, store, elem.ty()).max(1)),
         Ty::App(id) => {
-            let Some((def, args)) = res.apps.get(id as usize).cloned() else { return 0 };
+            let Some((def, args)) = res.apps.get(id as usize).map(|(d, a)| (*d, a.to_vec())) else { return 0 };
             let fields: Vec<Ty> = res
                 .adt(def)
                 .map(|adt| adt.variants.iter().flat_map(|variant| variant.fields.iter()).map(|field| field.ty).collect())
