@@ -2329,7 +2329,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     s.diags.error(Code::NOT_BUILT, Span::DUMMY, format!("body {} names a file the session does not hold", job.body));
                     return finish(s, inv, input_path.as_deref());
                 };
-                let mut body = match busty_syntax::parse_body(span.file, &src, &mut s.diags) {
+                let body = match parse_deferred_body(span.file, &src, span.lo, &mut s.diags) {
                     Some(body) => body,
                     None => {
                         s.diags.error(
@@ -2340,7 +2340,6 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                         return finish(s, inv, input_path.as_deref());
                     }
                 };
-                busty_syntax::rebase_body(&mut body, span.lo);
                 // The body's macros expand here, under the scope of the item
                 // that wrote them — the expansion the crate-wide pass used to
                 // do while every tree was resident.
@@ -4414,6 +4413,27 @@ fn lower_body(
     Some(body_id as usize)
 }
 
+/// Re-read one stripped body slice, by default with the zero-`syn` fast parser.
+///
+/// `BUSTY_BODY_PARSER=syn` forces the `syn` front end (escape hatch). Otherwise
+/// [`busty_syntax::fast::parse_body`] runs first — it takes the slice's absolute
+/// base (`span.lo`), so spans are already file-absolute and no rebase follows —
+/// and `syn` is consulted only when the fast parser refuses, in which case its
+/// relative spans are rebased by `base` exactly as before.
+fn parse_deferred_body(file: FileId, slice: &str, base: u32, diags: &mut Diags) -> Option<BodyTree> {
+    static FORCE_SYN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let force_syn = *FORCE_SYN.get_or_init(|| std::env::var("BUSTY_BODY_PARSER").as_deref() == Ok("syn"));
+    if !force_syn {
+        match busty_syntax::fast::parse_body(slice, file, base) {
+            Ok(body) => return Some(body),
+            Err(_) => {}
+        }
+    }
+    let mut body = busty_syntax::parse_body(file, slice, diags)?;
+    busty_syntax::rebase_body(&mut body, base);
+    Some(body)
+}
+
 /// Re-read every stripped `const fn` body in the tree, in place, and expand it.
 ///
 /// A `const fn` is the one body the item pass may not defer: the constant
@@ -4440,14 +4460,13 @@ fn materialise_const_fns(s: &mut Session, items: &mut [ItemTree]) -> bool {
         // nothing here, but the expansion below borrows `s.expansion`, and
         // two field borrows through `s` need the bag apart from the session.
         let mut scratch = Diags::new();
-        let parsed_body = busty_syntax::parse_body(span.file, slice, &mut scratch);
+        let parsed_body = parse_deferred_body(span.file, slice, span.lo, &mut scratch);
         for d in scratch.items() {
             s.diags.push(d.clone());
         }
-        let Some(mut body) = parsed_body else {
+        let Some(body) = parsed_body else {
             return false;
         };
-        busty_syntax::rebase_body(&mut body, span.lo);
         s.expansion.set_scope(scope.clone());
         let expanded = s.expansion.expand_body(&body, &mut s.diags);
         match expanded {

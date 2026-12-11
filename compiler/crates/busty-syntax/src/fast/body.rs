@@ -424,14 +424,12 @@ impl<'a> Parser<'a> {
             } else {
                 self.expect_ident()?.to_owned()
             };
-            prefix.pop();
             out.push(UseLeaf { segments: prefix.clone(), leading_colon, alias: Some(alias), glob: false, span: self.tok_span(alias_tok) });
-            // Re-push so the caller's `pop` after the recursive call is a no-op only
-            // when this was not the leaf; here the name was already popped above.
+            prefix.pop();
             return Ok(());
         }
-        prefix.pop();
         out.push(UseLeaf { segments: prefix.clone(), leading_colon, alias: None, glob: false, span: self.tok_span(name_tok) });
+        prefix.pop();
         Ok(())
     }
 
@@ -577,6 +575,15 @@ impl<'a> Parser<'a> {
     fn binary(&mut self, min: u8) -> Result<ExprTree, Refusal> {
         let start = self.pos;
         let mut lhs = self.cast()?;
+        // A block-like primary (`if`/`match`/loop/… or a bare block) ends the
+        // enclosing expression: no infix operator may attach to it — the grammar
+        // that makes `if … { … } -100` a statement followed by a tail, exactly as
+        // the `syn` front end reads it. Only the leftmost primary counts, so a
+        // parenthesized block-like still takes an operator, and `a + if …` is
+        // unaffected (the `if` is that call's right operand).
+        if is_block_like(&lhs) {
+            return Ok(lhs);
+        }
         loop {
             let Some((op, prec)) = self.binop() else { break };
             if prec < min {
@@ -1194,10 +1201,7 @@ impl<'a> Parser<'a> {
         if cond.has_let() {
             Ok(self.condition_tree(cond, then, otherwise, span))
         } else {
-            let cond = match cond {
-                Cond::Plain(e) => e,
-                Cond::Bin(..) | Cond::Let { .. } => unreachable!("has_let covered the let/and cases; a plain cond is Plain"),
-            };
+            let cond = self.cond_leaf(cond);
             Ok(ExprTree { span, kind: ExprKind::If(Box::new(IfExpr { cond: Box::new(cond), then, otherwise })) })
         }
     }
@@ -1218,10 +1222,7 @@ impl<'a> Parser<'a> {
                 })),
             });
         }
-        let cond = match cond {
-            Cond::Plain(e) => e,
-            _ => unreachable!("a plain while condition is Plain"),
-        };
+        let cond = self.cond_leaf(cond);
         Ok(ExprTree { span, kind: ExprKind::While(Box::new(WhileExpr { cond: Box::new(cond), body })) })
     }
 
@@ -1281,20 +1282,12 @@ impl<'a> Parser<'a> {
             }
             // An `||` chain with a `let` is not a let-chain rustc reads; the plain
             // lowering refuses the `let` by name when it meets it.
-            Cond::Bin(_, l, r) => {
-                let cond = self.cond_to_expr(*l, *r);
+            Cond::Bin(op, l, r) => {
+                let cond = self.cond_leaf(Cond::Bin(op, l, r));
                 ExprTree { span, kind: ExprKind::If(Box::new(IfExpr { cond: Box::new(cond), then, otherwise })) }
             }
             Cond::Plain(e) => ExprTree { span, kind: ExprKind::If(Box::new(IfExpr { cond: Box::new(e), then, otherwise })) },
         }
-    }
-
-    /// A `Cond` back into an `ExprTree` for the shapes that are not a let-chain.
-    fn cond_to_expr(&mut self, l: Cond, r: Cond) -> ExprTree {
-        let left = self.cond_leaf(l);
-        let right = self.cond_leaf(r);
-        let span = left.span.to(right.span);
-        ExprTree { span, kind: ExprKind::Binary(BinOp::Or, Box::new(left), Box::new(right)) }
     }
 
     fn cond_leaf(&mut self, c: Cond) -> ExprTree {
@@ -1485,6 +1478,8 @@ impl<'a> Parser<'a> {
     }
 
     fn build_macro(&mut self, path: Vec<String>, leading_colon: bool, inner_src: &str, inner_base: u32, span: Span) -> Result<ExprTree, Refusal> {
+        use std::str::FromStr as _;
+        let tokens = proc_macro2::TokenStream::from_str(inner_src).unwrap_or_default();
         match parse_expr_list(inner_src, self.file, inner_base) {
             Ok(exprs) => {
                 let string_at = |index: usize| -> Option<String> {
@@ -1507,7 +1502,7 @@ impl<'a> Parser<'a> {
                         format,
                         first,
                         args,
-                        tokens: proc_macro2::TokenStream::new(),
+                        tokens,
                         arguments_error: None,
                         from_expansion: false,
                     })),
@@ -1521,7 +1516,7 @@ impl<'a> Parser<'a> {
                     format: None,
                     first: None,
                     args: Vec::new(),
-                    tokens: proc_macro2::TokenStream::new(),
+                    tokens,
                     arguments_error: Some(e),
                     from_expansion: false,
                 })),
@@ -1916,6 +1911,13 @@ fn place_of(e: &ExprTree) -> Option<PlaceTree> {
             _ => return None,
         }
     }
+}
+
+/// Whether this expression is block-like in the grammar's sense: an `if`, a
+/// `match`, a loop, a `for`, an `unsafe` block, or a bare block. Such a primary
+/// ends the enclosing expression in the `syn` grammar; no infix attaches.
+fn is_block_like(e: &ExprTree) -> bool {
+    matches!(e.kind, ExprKind::If(_) | ExprKind::Match(_) | ExprKind::While(_) | ExprKind::Loop(_) | ExprKind::For(_) | ExprKind::Block(_) | ExprKind::Unsafe(_))
 }
 
 /// Whether reading this expression twice is the same as reading it once — mirrors
