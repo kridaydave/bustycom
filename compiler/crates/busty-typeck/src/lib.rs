@@ -100,8 +100,7 @@ const UNIMPLEMENTED_TEXT_METHODS: [&str; 19] = [
 /// these are named so a call is `BUSTY002`, "not built yet" — which a build system
 /// reads as a gap — rather than `E0599`, which would say no such method exists on
 /// a type that has it in rustc's library.
-const UNIMPLEMENTED_OPTION_METHODS: [&str; 19] = [
-    "and_then",
+const UNIMPLEMENTED_OPTION_METHODS: [&str; 18] = [
     "or_else",
     "or",
     "filter_map",
@@ -122,14 +121,13 @@ const UNIMPLEMENTED_OPTION_METHODS: [&str; 19] = [
     "copied",
 ];
 
-const UNIMPLEMENTED_VEC_METHODS: [&str; 20] = [
+const UNIMPLEMENTED_VEC_METHODS: [&str; 18] = [
     "is_empty",
     "insert",
     "remove",
     "retain",
     "resize",
     "truncate",
-    "extend",
     "drain",
     "split_off",
     "first",
@@ -137,7 +135,6 @@ const UNIMPLEMENTED_VEC_METHODS: [&str; 20] = [
     "get_mut",
     "as_slice",
     "as_mut_slice",
-    "sort",
     "sort_by",
     "reverse",
     "swap",
@@ -439,6 +436,26 @@ pub enum TExprKind {
     /// `r.map_err(f)`: `Err(f(error))` where the `Result` is `Err`, else the
     /// `Ok` carried through whole.
     ResultMapErr { value: Box<TExpr>, f: Box<TExpr> },
+    /// `o.and_then(f)`: `f(payload)` where there is a payload, else `None`.
+    OptionAndThen { option: Box<TExpr>, f: Box<TExpr> },
+    /// `o.ok_or(e)`: `Ok(payload)` where there is a payload, else `Err(e)`.
+    OptionOkOr { option: Box<TExpr>, err: Box<TExpr> },
+    /// `r.and_then(f)`: `f(value)` where `Ok`, else the `Err` carried through.
+    ResultAndThen { value: Box<TExpr>, f: Box<TExpr> },
+    /// `r.unwrap_or_else(f)`: the `Ok` payload, or `f(error)`.
+    ResultUnwrapOrElse { value: Box<TExpr>, f: Box<TExpr> },
+    /// `s.trim()`: the text with ASCII whitespace stripped from both ends.
+    StrTrim(Box<TExpr>),
+    /// `s.starts_with(p)` / `ends_with(p)` / `contains(p)`: a byte-wise test
+    /// over the `&str`'s bytes. `kind` is 0, 1, 2 respectively.
+    StrTest { base: Box<TExpr>, pat: Box<TExpr>, kind: u8 },
+    /// `v.extend(o)`: every element of `o` pushed onto `v`.
+    VecExtend { base: TPlace, other: Box<TExpr> },
+    /// `v.sort()`: the live elements bubble-sorted in place (primitive order).
+    VecSort { base: TPlace, elem: ElemTy },
+    /// `c.into_owned()`: the owned `String` — the owned half, or a copy of the
+    /// borrowed text.
+    CowIntoOwned(Box<TExpr>),
     /// `s.replace(from, to)` / `String::replace`: the text with every
     /// occurrence replaced. `base` is the `&str` view or the `String` value.
     StrReplace { base: Box<TExpr>, from: Box<TExpr>, to: Box<TExpr> },
@@ -655,6 +672,8 @@ pub enum TFmtPart {
     ResultDbg { expr: Box<TExpr>, ok_ty: Ty, err_ty: Ty },
     /// `{:?}` on an `Option`: `Some(..)`/`None`. Same shape as `ResultDbg`.
     OptionDbg { expr: Box<TExpr>, elem: ElemTy },
+    /// `{:?}` on a `Vec`: `[a, b, c]`, each element through Debug.
+    VecDbg { expr: Box<TExpr>, elem: ElemTy },
 }
 
 /// The integer methods this build lowers, named rather than carried as text so a
@@ -1018,7 +1037,7 @@ fn shift_expr(expr: &mut TExpr) {
                     | TFmtPart::Dyn { expr, .. }
                     | TFmtPart::Float { expr, .. }
                     | TFmtPart::ResultDbg { expr, .. }
-                    | TFmtPart::OptionDbg { expr, .. }
+                    | TFmtPart::OptionDbg { expr, .. } | TFmtPart::VecDbg { expr, .. }
                     | TFmtPart::Call { expr, .. } => shift_expr(expr),
                 }
             }
@@ -1207,6 +1226,15 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(value);
             shift_expr(f);
         }
+        TExprKind::OptionAndThen { option, f } => { shift_expr(option); shift_expr(f); }
+        TExprKind::OptionOkOr { option, err } => { shift_expr(option); shift_expr(err); }
+        TExprKind::ResultAndThen { value, f } | TExprKind::ResultUnwrapOrElse { value, f } => {
+            shift_expr(value); shift_expr(f);
+        }
+        TExprKind::StrTrim(inner) | TExprKind::CowIntoOwned(inner) => shift_expr(inner),
+        TExprKind::StrTest { base, pat, .. } => { shift_expr(base); shift_expr(pat); }
+        TExprKind::VecExtend { base, other } => { shift_place(base); shift_expr(other); }
+        TExprKind::VecSort { base, .. } => shift_place(base),
         TExprKind::StrReplace { base, from, to } => {
             shift_expr(base);
             shift_expr(from);
@@ -2965,6 +2993,14 @@ impl<'a> Checker<'a> {
                     if borrowed {
                         return Ok(self.representative(ty));
                     }
+                }
+                // A concrete reference where a trait object is expected: the
+                // coercion (`coerce`) unsizes it, so the expect keeps the
+                // concrete type here and lets the caller rewrite it.
+                if matches!(self.representative(expected), Ty::Dyn { .. })
+                    && matches!(self.representative(ty), Ty::Ref { .. } | Ty::AppRef { .. } | Ty::Box(_) | Ty::Dyn { .. })
+                {
+                    return Ok(self.representative(ty));
                 }
                 let diverges = matches!(self.representative(ty), Ty::Never);
                 let open = matches!(
@@ -4797,7 +4833,29 @@ self.is_place(base)
         // through to the trait lookup below and is refused there.
         Ty::Adt(def) if debug && self.store.prelude.is_some_and(|prelude| self.res.decompose(Ty::Adt(def)).is_some_and(|(template, args)| template == prelude.result && args.len() == 2)) => {
             let Some((_, args)) = self.res.decompose(Ty::Adt(def)) else { return Err(()) };
-            return Ok(vec![TFmtPart::ResultDbg { expr: Box::new(arg), ok_ty: args[0], err_ty: args[1] }]);
+            // An open width in an instantiated argument (`Result<i64, `{intvar}`>`
+            // from a literal error) settles to the argument's own fallback
+            // here, where the payload type is read for MIR: the row in the
+            // store still names the variable, and MIR cannot lower it.
+            let settle = |checker: &mut Self, ty: Ty| match checker.representative(ty) {
+                Ty::IntVar(_) => Ty::Int(IntTy::I32),
+                Ty::FloatVar(_) => Ty::Float(FloatTy::F64),
+                other => other,
+            };
+            let ok_ty = settle(self, args[0]);
+            let err_ty = settle(self, args[1]);
+            return Ok(vec![TFmtPart::ResultDbg { expr: Box::new(arg), ok_ty, err_ty }]);
+        }
+        Ty::App(app) if debug && self.store.prelude.is_some_and(|prelude| self.res.decompose(Ty::App(app)).is_some_and(|(template, args)| template == prelude.result && args.len() == 2)) => {
+            let Some((_, args)) = self.res.decompose(Ty::App(app)) else { return Err(()) };
+            let settle = |checker: &mut Self, ty: Ty| match checker.representative(ty) {
+                Ty::IntVar(_) => Ty::Int(IntTy::I32),
+                Ty::FloatVar(_) => Ty::Float(FloatTy::F64),
+                other => other,
+            };
+            let ok_ty = settle(self, args[0]);
+            let err_ty = settle(self, args[1]);
+            return Ok(vec![TFmtPart::ResultDbg { expr: Box::new(arg), ok_ty, err_ty }]);
         }
         Ty::Option { elem } if debug => {
             let elem = match elem {
@@ -4811,6 +4869,11 @@ self.is_place(base)
                 other => other,
             };
             return Ok(vec![TFmtPart::OptionDbg { expr: Box::new(arg), elem }]);
+        }
+        // `Vec<T>` Debug: `[a, b, c]` with each element through Debug. Display
+        // on a `Vec` has no rustc meaning and falls through to the refusal.
+        Ty::Vec { elem } if debug => {
+            return Ok(vec![TFmtPart::VecDbg { expr: Box::new(arg), elem }]);
         }
         // `Option<&T>` — what `get` answers: `Some(&v)`'s Debug is the
         // payload's own, read through the pointer.
@@ -7672,6 +7735,30 @@ self.is_place(base)
                     // surface it has not implemented, which is `BUSTY002` — a
                     // refusal a build system reads as "not built yet" — rather than
                     // `E0599`, which would tell the reader no such method exists.
+                    "extend" => {
+                        if args.len() != 1 {
+                            self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this method takes 1 argument but {} were supplied", args.len()));
+                            return Err(());
+                        }
+                        writer(self)?;
+                        let other = self.check_expr_temp_ok(&args[0], Some(Ty::Vec { elem }))?;
+                        return Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::VecExtend { base: place, other: Box::new(other) } });
+                    }
+                    "sort" => {
+                        if !args.is_empty() {
+                            self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this method takes 0 arguments but {} were supplied", args.len()));
+                            return Err(());
+                        }
+                        match elem {
+                            ElemTy::Int(_) | ElemTy::Bool | ElemTy::Char => {}
+                            _ => {
+                                refusal(self.diags, span, &format!("`sort` on a `Vec` of `{}` (this build orders integers, `bool` and `char`; `f32`/`f64` have no `Ord` in rustc either)", self.shown(elem.ty())));
+                                return Err(());
+                            }
+                        }
+                        writer(self)?;
+                        return Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::VecSort { base: place, elem } });
+                    }
                     name if UNIMPLEMENTED_VEC_METHODS.contains(&name) => {
                         refusal(self.diags, span, &format!("a `Vec` method this build does not implement (`{name}`)"));
                         return Err(());
@@ -7736,7 +7823,7 @@ self.is_place(base)
             // `Result::map` / `map_err`: the payload-transforming halves of the
             // `Result` surface, the same shape `Option::map` takes below. The
             // function is checked against the signature rustc's bound gives it.
-            _ if (name == "map" || name == "map_err")
+            _ if (name == "map" || name == "map_err" || name == "and_then" || name == "unwrap_or_else")
                 && args.len() == 1
                 && self.store.prelude.is_some_and(|prelude| {
                     self.res.decompose(base_ty).is_some_and(|(template, params)| template == prelude.result && params.len() == 2)
@@ -7747,7 +7834,7 @@ self.is_place(base)
                 if template == prelude.result && params.len() == 2 {
                     let (ok_ty, err_ty) = (params[0], params[1]);
                     let seen = match name {
-                        "map" => ok_ty,
+                        "map" | "and_then" => ok_ty,
                         _ => err_ty,
                     };
                     // The hint's return is a fresh generic, not `seen`: `map_err`'s
@@ -7778,21 +7865,56 @@ self.is_place(base)
                     if !self.expr_diverges(&f) {
                         self.expect(span, seen, Some(sig.params[0]))?;
                     }
-                    let out_ty = self.expect(span, sig.ret, None)?;
+                    let _ = self.expect(span, sig.ret, None)?;
+                    let body_answer = self.representative(sig.ret);
+                    let out_ty = match self.representative(fresh) {
+                        open @ (Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_)) if !matches!(body_answer, Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_)) => {
+                            let _ = self.unify(fresh, body_answer);
+                            body_answer
+                        }
+                        _ => self.representative(fresh),
+                    };
                     let result_def = template;
                     let out_params = match name {
                         "map" => vec![out_ty, err_ty],
+                        "and_then" => {
+                            let (_, parts) = self.res.decompose(out_ty).ok_or(())?;
+                            if parts.len() != 2 {
+                                refusal(self.diags, span, &format!("`and_then` on a `Result` whose function answers `{}` (not a `Result`)", self.shown(out_ty)));
+                                return Err(());
+                            }
+                            // The closure's `Ok(..)` tail names no error type:
+                            // `and_then` carries the receiver's, which is
+                            // rustc's inference for the open half.
+                            parts.iter().map(|part| match self.representative(*part) {
+                                open @ (Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_)) => {
+                                    let carried = if *part == parts[0] { ok_ty } else { err_ty };
+                                    let _ = self.unify(open, carried);
+                                    carried
+                                }
+                                other => other,
+                            }).collect()
+                        }
+                        "unwrap_or_else" => vec![out_ty, err_ty],
                         _ => vec![ok_ty, out_ty],
                     };
                     let Some(out_def) = self.res.instantiate(&mut *self.store, result_def, &out_params) else {
                         refusal(self.diags, span, "`map` on a `Result` whose instantiation this build cannot settle");
                         return Err(());
                     };
+                    let receiver_box = Box::new(receiver_expr);
+                    let f_box = Box::new(f);
                     let kind = match name {
-                        "map" => TExprKind::ResultMap { value: Box::new(receiver_expr), f: Box::new(f) },
-                        _ => TExprKind::ResultMapErr { value: Box::new(receiver_expr), f: Box::new(f) },
+                        "map" => TExprKind::ResultMap { value: receiver_box, f: f_box },
+                        "map_err" => TExprKind::ResultMapErr { value: receiver_box, f: f_box },
+                        "and_then" => TExprKind::ResultAndThen { value: receiver_box, f: f_box },
+                        _ => TExprKind::ResultUnwrapOrElse { value: receiver_box, f: f_box },
                     };
-                    return Ok(TExpr { ty: Ty::Adt(out_def), span, kind });
+                    // `unwrap_or_else` answers the payload itself, not a new
+                    // `Result`: its type is the closure's return, so the
+                    // instantiation above only named the payload's row.
+                    let ty = if name == "unwrap_or_else" { out_ty } else { Ty::Adt(out_def) };
+                    return Ok(TExpr { ty, span, kind });
                 }
             }
             // A string's own methods: the two a build script reads a version out
@@ -7817,6 +7939,14 @@ self.is_place(base)
                         &format!("`{name}()` outside a `for` loop (this build iterates a `&str` in a loop's head rather than returning an iterator)"),
                     );
                     return Err(());
+                }
+                if let ("trim", 0) = (name, args.len()) {
+                    return Ok(TExpr { ty: Ty::Str, span, kind: TExprKind::StrTrim(Box::new(receiver_expr)) });
+                }
+                if let ("starts_with" | "ends_with" | "contains", 1) = (name, args.len()) {
+                    let kind = match name { "starts_with" => 0u8, "ends_with" => 1u8, _ => 2u8 };
+                    let pat = self.check_expr(&args[0], Some(Ty::Str))?;
+                    return Ok(TExpr { ty: Ty::Bool, span, kind: TExprKind::StrTest { base: Box::new(receiver_expr), pat: Box::new(pat), kind } });
                 }
                 if let ("split", 1) = (name, args.len()) {
                     return self.str_split(receiver_expr, &args[0], span);
@@ -8080,6 +8210,79 @@ self.is_place(base)
                         span,
                         kind: TExprKind::OptionMap { option: Box::new(receiver_expr), f: Box::new(f) },
                     });
+                }
+                // `o.and_then(f)`: `f(payload)` where there is a payload — the
+                // closure answers an `Option`, and that option is the result.
+                if let ("and_then", 1) = (name, args.len()) {
+                    let elem_ty = elem.ty();
+                    let fresh = self.fresh_generic(span);
+                    let hint = FnSig { params: vec![elem_ty], ret: fresh };
+                    let f = match &args[0].kind {
+                        ExprKind::Closure(payload) => {
+                            let ClosureExpr { params, body, by_move, ret } = &**payload;
+                            self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
+                        }
+                        _ => self.check_expr(&args[0], None)?,
+                    };
+                    let Some(sig) = self.callable_sig(f.ty) else {
+                        self.diags.error(Code::NOT_CALLABLE, span, format!("expected a closure, found `{}`", self.shown(f.ty)));
+                        return Err(());
+                    };
+                    if sig.params.len() != 1 {
+                        self.diags.error(Code::CLOSURE_WRONG_ARG_COUNT, span, format!("this function takes {} argument{} but 0 were supplied", sig.params.len(), if sig.params.len() == 1 { "" } else { "s" }));
+                        return Err(());
+                    }
+                    if !self.expr_diverges(&f) {
+                        self.expect(span, elem_ty, Some(sig.params[0]))?;
+                    }
+                    // The hint's return is a fresh generic the closure body
+                    // settles; `expect` against it keeps the variable, and the
+                    // body's `Option` is what the result is. Read the body's
+                    // answer through the generic's binding.
+                    let _ = self.expect(span, sig.ret, None)?;
+                    let out_ty = self.representative(sig.ret);
+                    let Ty::Option { elem: out_elem } = out_ty else {
+                        // The generic may still hold the closure's answer under
+                        // a different variable: unify it with the answer type.
+                        let answer = self.callable_sig(f.ty).map(|s| s.ret).unwrap_or(Ty::Unit);
+                        let _ = self.unify(fresh, answer);
+                        let out_ty = self.representative(fresh);
+                        let Ty::Option { elem: out_elem } = out_ty else {
+                            refusal(self.diags, span, &format!("`and_then` on an `Option` whose function answers `{}` (not an `Option`)", self.shown(out_ty)));
+                            return Err(());
+                        };
+                        return Ok(TExpr { ty: Ty::Option { elem: out_elem }, span, kind: TExprKind::OptionAndThen { option: Box::new(receiver_expr), f: Box::new(f) } });
+                    };
+                    return Ok(TExpr { ty: Ty::Option { elem: out_elem }, span, kind: TExprKind::OptionAndThen { option: Box::new(receiver_expr), f: Box::new(f) } });
+                }
+                // `o.ok_or(e)`: `Ok(payload)` where there is a payload, else `Err(e)`.
+                if let ("ok_or", 1) = (name, args.len()) {
+                    let Some(prelude) = self.store.prelude else { return Err(()) };
+                    let elem_ty = elem.ty();
+                    let fresh = self.fresh_generic(span);
+                    let err = self.check_expr_temp_ok(&args[0], Some(fresh))?;
+                    // The argument fixes the fresh generic (a literal settles
+                    // to its fallback through `expect`); an unbound generic
+                    // would reach MIR as an `IntVar` payload.
+                    // Settle the literal's open width first (rustc's fallback),
+                    // then bind the generic to the argument's concrete type:
+                    // `expect` against an open generic keeps the variable, and
+                    // an unbound generic reaching MIR is an `IntVar` payload.
+                    let _ = self.expect(span, err.ty, None)?;
+                    let fresh_rep = self.representative(fresh);
+                    let err_ty = match fresh_rep {
+                        open @ (Ty::IntVar(_) | Ty::FloatVar(_) | Ty::GenVar(_)) => {
+                            // The argument left the generic open (its own width
+                            // unsettled): bind it to the argument's type, which
+                            // `expect` settled to a concrete width above.
+                            let concrete = self.representative(err.ty);
+                            let _ = self.unify(fresh, concrete);
+                            concrete
+                        }
+                        concrete => concrete,
+                    };
+                    let result = self.res.app(prelude.result, vec![elem_ty, err_ty]);
+                    return Ok(TExpr { ty: result, span, kind: TExprKind::OptionOkOr { option: Box::new(receiver_expr), err: Box::new(err) } });
                 }
                 // `o.filter(|v| ..)`: the closure reads the payload by reference
                 // and answers whether to keep it. rustc's bound is
@@ -10667,6 +10870,25 @@ self.is_place(base)
     /// `Some(value)`: the payload's type is the expected option's, because
     /// nothing else names it — rustc's E0282 where no expectation exists.
     fn check_some(&mut self, args: &[ExprTree], expected: Option<Ty>, span: Span) -> Result<TExpr, ()> {
+        // An open generic expectation (`Option::and_then`'s hint, a closure's
+        // fresh return slot) is settled by the constructor itself: bind it to
+        // the payload's option rather than refusing it as E0282/E0308 — the
+        // closure body check reads the binding back as its return type.
+        if let Some(open @ (Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_))) = expected.map(|ty| self.representative(ty)) {
+            if args.len() != 1 {
+                self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this function takes 1 argument but {} were supplied", args.len()));
+                return Err(());
+            }
+            // Bind the open generic to an Option of a fresh payload variable,
+            // then check the payload against it as the concrete arm does.
+            let payload_ty = self.fresh_var(false);
+            let payload_var = match payload_ty { Ty::IntVar(i) => i, _ => 0 };
+            let _ = self.unify(open, Ty::Option { elem: ElemTy::IntVar(payload_var) });
+            let value = self.check_expr(&args[0], Some(payload_ty))?;
+            let elem = ElemTy::of(self.representative(value.ty)).unwrap_or(ElemTy::IntVar(payload_var));
+            let _ = self.unify(open, Ty::Option { elem });
+            return Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::Some(Box::new(value)) });
+        }
         if args.len() != 1 {
             self.diags.error(
                 Code::WRONG_ARG_COUNT,
@@ -10702,6 +10924,13 @@ self.is_place(base)
 
     /// `None`: its payload's type is the expected option's.
     fn check_none(&mut self, expected: Option<Ty>, span: Span) -> Result<TExpr, ()> {
+        if let Some(open @ (Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_))) = expected.map(|ty| self.representative(ty)) {
+            let payload_ty = self.fresh_var(false);
+            let payload_var = match payload_ty { Ty::IntVar(i) => i, _ => 0 };
+            let elem = ElemTy::IntVar(payload_var);
+            let _ = self.unify(open, Ty::Option { elem });
+            return Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::None { elem } });
+        }
         let Some(Ty::Option { elem }) = expected.map(|ty| self.representative(ty)) else {
             self.diags.error(
                 Code::TYPE_ANNOTATION_NEEDED,
@@ -13028,8 +13257,9 @@ self.is_place(base)
     /// checker's own `CowView`, which no declared method body can write
     /// (the borrowed half is a bare parameter's default). Any other `Cow`
     /// method is left to the ordinary lookup, which refuses it as missing
-    /// — `to_mut`/`into_owned` need a `&mut` owned conversion this build
-    /// does not lower, and naming them `E0599` is the same refusal every
+    /// `into_owned` is the by-value half beside it. `to_mut` still refuses
+    /// as a missing method: it needs a `&mut` owned conversion this build
+    /// does not lower, and naming it `E0599` is the same refusal every
     /// other unimplemented method gets.
     fn check_cow_method(
         &mut self,
@@ -13038,6 +13268,17 @@ self.is_place(base)
         args: &[ExprTree],
         span: Span,
     ) -> Option<Result<TExpr, ()>> {
+        // `Cow<str>::into_owned`: the owned half, or a copy of the borrowed
+        // text. By value, like rustc's; the `CowView`+`StrToString` lowering
+        // is the of-copy half, done in MIR over the tag.
+        if name == "into_owned" && args.is_empty() {
+            let cow = self.res.builtins.cow?;
+            let (template, cargs) = self.res.decompose(self.representative(receiver_expr.ty))?;
+            if template != cow || cargs.len() != 1 || self.representative(cargs[0]) != Ty::Str {
+                return None;
+            }
+            return Some(Ok(TExpr { ty: Ty::String, span, kind: TExprKind::CowIntoOwned(Box::new(receiver_expr)) }));
+        }
         if name != "as_ref" || !args.is_empty() {
             return None;
         }
@@ -13407,7 +13648,21 @@ self.is_place(base)
         // with no expected type and the coercion — which does know the concrete
         // type — is what turns the result into the object.
         if let Some(want @ Ty::Dyn { .. }) = expected.map(|ty| self.representative(ty)) {
-            let value = self.check_expr_inner(expr, None)?;
+            // A borrow of a temporary coerced to a trait object (`&Circ {..} as
+            // &dyn Shape` spelled as an annotation): the inner check needs to
+            // know a reference is wanted, or the borrow is refused before the
+            // coercion can see it. Pass the concrete reference the coercion
+            // will unsize from, not the `dyn` itself.
+            let value = match &expr.kind {
+                ExprKind::Ref { .. } => {
+                    let saved = self.temp_ref_ok;
+                    self.temp_ref_ok = true;
+                    let checked = self.check_expr_inner(expr, Some(want));
+                    self.temp_ref_ok = saved;
+                    checked?
+                }
+                _ => self.check_expr_inner(expr, None)?,
+            };
             return self.coerce(expr.span, want, value);
         }
         self.check_expr_inner(expr, expected)
@@ -13911,6 +14166,28 @@ self.function_item_of(segments)
                             kind: TExprKind::Int(int.bits() as i128),
                         });
                     }
+                    // `f64::NAN` / `f64::INFINITY` / `f64::NEG_INFINITY` (and the
+                    // `f32` three): a primitive's own constants, spelled as
+                    // values with the bits rustc gives them.
+                    if let (2, Some(float), name) = (segments.len(), busty_store::FloatTy::from_name(&segments[0]), segments[1].as_str()) {
+                        // Via `from_bits` of the constant's own bits: a `Float`
+                        // literal carrying `inf`/`NaN` trips the finaliser's
+                        // overflowing-literals lint, which is for written
+                        // literals like `1e400`, not for named constants.
+                        let bits = match (float, name) {
+                            (busty_store::FloatTy::F32, "NAN") => f32::NAN.to_bits() as u32 as i128,
+                            (busty_store::FloatTy::F32, "INFINITY") => f32::INFINITY.to_bits() as u32 as i128,
+                            (busty_store::FloatTy::F32, "NEG_INFINITY") => f32::NEG_INFINITY.to_bits() as u32 as i128,
+                            (_, "NAN") => f64::NAN.to_bits() as i128,
+                            (_, "INFINITY") => f64::INFINITY.to_bits() as i128,
+                            (_, "NEG_INFINITY") => f64::NEG_INFINITY.to_bits() as i128,
+                            _ => i128::MIN,
+                        };
+                        if bits != i128::MIN {
+                            let bits_expr = TExpr { ty: Ty::Int(busty_store::IntTy::U64), span, kind: TExprKind::Int(bits) };
+                            return Ok(TExpr { ty: Ty::Float(float), span, kind: TExprKind::FloatFromBits { value: Box::new(bits_expr), float } });
+                        }
+                    }
                     // `Color::Red`: a unit variant. A variant with fields, or a
                     // method reached as a value, is not a value here. A path that
                     // qualifies a *module* (`m::f`) is a function item, which rustc
@@ -14246,20 +14523,77 @@ self.function_item_of(segments)
                     // and borrows that. A literal has a type and no place, so this
                     // build gives it one slot of its own. Every other temporary is
                     // still refused by name.
-                    if self.temp_ref_ok
-                        && matches!(inner.kind, ExprKind::Int { .. } | ExprKind::Float { .. } | ExprKind::Bool(_))
-                    {
+                    // Materialisable referents: a literal (whose address the code
+                    // below gives a slot of its own), and a struct/enum value —
+                    // `&Circ { r: 3.0 }`, `&make()` — whose borrow rustc takes
+                    // of a temporary with its lifetime extended to the enclosing
+                    // statement. MIR already lowers `TempRef` by putting the
+                    // value in a slot and borrowing that slot, so the same shape
+                    // serves both; what was missing was admitting the value.
+                    // `temp_ref_ok` is the call-argument shape (`f(&Circ{..})`);
+                    // a struct literal's borrow is admitted wherever the
+                    // expected type is a reference (a `let` with an annotation,
+                    // a return, an assignment) — the slot MIR gives it lives
+                    // for the statement either way, which is the lifetime
+                    // rustc extends it to.
+                    // A struct literal's borrow needs no expected-type gate:
+                    // MIR gives every `TempRef` its own slot, whose life is
+                    // the enclosing statement's — the lifetime rustc extends
+                    // a temporary's borrow to. `let a = &Circ {..}; a.r` reads
+                    // that slot, and `f(&Circ {..})` passes its address.
+                    let temp_ok = (self.temp_ref_ok && matches!(inner.kind, ExprKind::Int { .. } | ExprKind::Float { .. } | ExprKind::Bool(_)))
+                        || matches!(inner.kind, ExprKind::StructLit { .. })
+                        // A call result borrows only where a reference is
+                        // wanted (`&make()`, `&Circ{..}`-typed positions):
+                        // `unwrap_or(&0)`-shaped arguments go through
+                        // `temp_ref_ok`, and a bare `let r = &make()` names
+                        // the slot's type itself, which MIR materialises.
+                        || (matches!(inner.kind, ExprKind::Call(_) | ExprKind::MethodCall(_))
+                            && expected.is_some_and(|e| matches!(self.representative(e), Ty::Ref { .. } | Ty::AppRef { .. } | Ty::Dyn { .. } | Ty::RefTo { .. } | Ty::PrimRef { .. })));
+                    if temp_ok {
                         let value = self.check_expr(inner, None)?;
                         let referent = self.representative(value.ty);
-                        let Some(elem) = ElemTy::of(referent) else {
-                            refusal(
-                                self.diags,
-                                span,
-                                &format!("a reference to `{}` (a reference here is to a struct, an enum, or a number)", self.shown(referent)),
-                            );
-                            return Err(());
+                        // An ADT (or generic application) value borrows as `&T`,
+                        // the type a named place's borrow already carries; a
+                        // number's is the primitive reference. MIR lowers both
+                        // `TempRef`s the same way — the value in a slot, the
+                        // borrow of that slot — so the coercion to `&dyn` at the
+                        // call or assignment site reads the slot's address.
+                        let ty = match referent {
+                            Ty::Adt(def) => Ty::Ref { def, mutable: *mutable },
+                            Ty::App(app) => Ty::AppRef { app, mutable: *mutable },
+                            Ty::Option { .. } => Ty::RefTo { pointee: self.store.intern_pointee(referent), mutable: *mutable },
+                            // An open literal width (`&0` against a wanted
+                            // `&i64`): the expected reference's element binds
+                            // the variable (`expect` below unifies the
+                            // `PrimRef`s), so the slot MIR sizes is the
+                            // wanted width — fabricating the reference type
+                            // without binding leaves an `i32` slot the `i64`
+                            // read then finds garbage in.
+                            Ty::IntVar(_) | Ty::FloatVar(_) => match ElemTy::of(referent) {
+                                Some(elem) => Ty::PrimRef { elem, mutable: *mutable },
+                                _ => {
+                                    refusal(
+                                        self.diags,
+                                        span,
+                                        &format!("a reference to `{}` (a reference here is to a struct, an enum, or a number)", self.shown(referent)),
+                                    );
+                                    return Err(());
+                                }
+                            },
+                            _ => match ElemTy::of(referent) {
+                                Some(elem) if !elem.is_open() => Ty::PrimRef { elem, mutable: *mutable },
+                                _ => {
+                                    refusal(
+                                        self.diags,
+                                        span,
+                                        &format!("a reference to `{}` (a reference here is to a struct, an enum, or a number)", self.shown(referent)),
+                                    );
+                                    return Err(());
+                                }
+                            },
                         };
-                        let ty = self.expect(span, Ty::PrimRef { elem, mutable: *mutable }, expected)?;
+                        let ty = self.expect(span, ty, expected)?;
                         return Ok(TExpr {
                             ty,
                             span,
@@ -16256,6 +16590,15 @@ impl Finalize<'_> {
                 self.expr(value, false);
                 self.expr(f, false);
             }
+            TExprKind::OptionAndThen { option, f } => { self.expr(option, false); self.expr(f, false); }
+            TExprKind::OptionOkOr { option, err } => { self.expr(option, false); self.expr(err, false); }
+            TExprKind::ResultAndThen { value, f } | TExprKind::ResultUnwrapOrElse { value, f } => {
+                self.expr(value, false); self.expr(f, false);
+            }
+            TExprKind::StrTrim(inner) | TExprKind::CowIntoOwned(inner) => self.expr(inner, false),
+            TExprKind::StrTest { base, pat, .. } => { self.expr(base, false); self.expr(pat, false); }
+            TExprKind::VecExtend { other, .. } => self.expr(other, false),
+            TExprKind::VecSort { .. } => {}
             TExprKind::StrReplace { base, from, to } => {
                 self.expr(base, false);
                 self.expr(from, false);
@@ -16471,7 +16814,7 @@ impl Finalize<'_> {
                         | TFmtPart::Dyn { expr, .. }
                         | TFmtPart::Float { expr, .. }
                         | TFmtPart::ResultDbg { expr, .. }
-                        | TFmtPart::OptionDbg { expr, .. } => self.expr(expr, false),
+                        | TFmtPart::OptionDbg { expr, .. } | TFmtPart::VecDbg { expr, .. } => self.expr(expr, false),
                         TFmtPart::Call { callee, inst, expr: arg, ret } => {
                             self.instantiate_callee(callee, inst, arg.span);
                             let span = arg.span;
