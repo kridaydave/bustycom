@@ -41,7 +41,24 @@ pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
         | Intrinsic::WriteStrDebug
         | Intrinsic::WriteString
         | Intrinsic::WriteStringDebug
+        | Intrinsic::WriteFloat
+        | Intrinsic::WriteFloatDebug
         | Intrinsic::Exit => &[],
+        // The C std runtime's entry points: declared where the caller declares
+        // the runtime's symbols, not through libc spellings here.
+        Intrinsic::StrReplace
+        | Intrinsic::CatchSet
+        | Intrinsic::BTreeNew
+        | Intrinsic::BTreeInsert
+        | Intrinsic::BTreeGet
+        | Intrinsic::BTreeContains
+        | Intrinsic::BTreeRemove
+        | Intrinsic::BTreeLen
+        | Intrinsic::BTreeKeyAt
+        | Intrinsic::BTreeValAt => &["busty_str_replace", "busty_catch_set", "busty_btree_new", "busty_btree_insert", "busty_btree_get", "busty_btree_contains", "busty_btree_remove", "busty_btree_len", "busty_btree_key_at", "busty_btree_val_at"],
+        // Atomic leaves with no libc spelling of their own here.
+        Intrinsic::CowOwned => &[],
+        Intrinsic::AtomicSubUsize | Intrinsic::AtomicSubU64 | Intrinsic::AtomicSubIsize | Intrinsic::AtomicSubI64 => &[],
         Intrinsic::FsMetadata => &["stat", "llvm.memcpy", "llvm.umin"],
         Intrinsic::FsCreateDirAll => &["mkdir", "llvm.memcpy", "llvm.umin", "__errno_location"],
         Intrinsic::FsRemoveFile => &["unlink", "llvm.memcpy", "llvm.umin"],
@@ -162,7 +179,24 @@ pub fn emit(
         | Intrinsic::WriteStrDebug
         | Intrinsic::WriteString
         | Intrinsic::WriteStringDebug
+        | Intrinsic::WriteFloat
+        | Intrinsic::WriteFloatDebug
         | Intrinsic::Exit => Err(format!("{intrinsic:?}, which is a `core::fmt` leaf and not a kernel call")),
+        Intrinsic::StrReplace
+        | Intrinsic::CatchSet
+        | Intrinsic::BTreeNew
+        | Intrinsic::BTreeInsert
+        | Intrinsic::BTreeGet
+        | Intrinsic::BTreeContains
+        | Intrinsic::BTreeRemove
+        | Intrinsic::BTreeLen
+        | Intrinsic::BTreeKeyAt
+        | Intrinsic::BTreeValAt
+        | Intrinsic::AtomicSubUsize
+        | Intrinsic::AtomicSubU64
+        | Intrinsic::AtomicSubIsize
+        | Intrinsic::AtomicSubI64
+        | Intrinsic::CowOwned => Err(format!("{intrinsic:?}, which the caller lowers, not a kernel call")),
         // The map table's calls are `hashmap`'s, and the caller dispatches them
         // there: no map operation is a kernel call.
         Intrinsic::MapNew

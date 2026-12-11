@@ -100,8 +100,7 @@ const UNIMPLEMENTED_TEXT_METHODS: [&str; 19] = [
 /// these are named so a call is `BUSTY002`, "not built yet" — which a build system
 /// reads as a gap — rather than `E0599`, which would say no such method exists on
 /// a type that has it in rustc's library.
-const UNIMPLEMENTED_OPTION_METHODS: [&str; 20] = [
-    "map",
+const UNIMPLEMENTED_OPTION_METHODS: [&str; 19] = [
     "and_then",
     "or_else",
     "or",
@@ -401,6 +400,10 @@ pub enum TExprKind {
     /// type is the annotation's, because neither form carries one of its own —
     /// rustc's E0282 is what a program without one gets here too.
     VecNew { elem: ElemTy, capacity: Option<Box<TExpr>> },
+    /// `vec![a, b, c]` / `vec![x; n]`: a vector built from its elements in
+    /// order. The element type is the first element's (or the annotation's
+    /// for the empty form); `repeat` is the count expression for `vec![x; n]`.
+    VecLit { elem: ElemTy, items: Vec<TExpr>, repeat: Option<Box<TExpr>> },
     /// `v.push(x)`: the value goes at the length and the buffer grows first when
     /// the length has caught the capacity.
     VecPush { base: TPlace, value: Box<TExpr> },
@@ -427,6 +430,51 @@ pub enum TExprKind {
     /// `o.filter(f)`: the same `Option` when the predicate holds of its payload,
     /// and `None` otherwise. The predicate is called only where there is a payload.
     OptionFilter { option: Box<TExpr>, predicate: Box<TExpr> },
+    /// `o.map(f)`: `Some(f(payload))` where there is a payload, else `None`.
+    /// The function runs only where there is a payload; `U` is its return.
+    OptionMap { option: Box<TExpr>, f: Box<TExpr> },
+    /// `r.map(f)`: `Ok(f(value))` where the `Result` is `Ok`, else the `Err`
+    /// carried through whole.
+    ResultMap { value: Box<TExpr>, f: Box<TExpr> },
+    /// `r.map_err(f)`: `Err(f(error))` where the `Result` is `Err`, else the
+    /// `Ok` carried through whole.
+    ResultMapErr { value: Box<TExpr>, f: Box<TExpr> },
+    /// `s.replace(from, to)` / `String::replace`: the text with every
+    /// occurrence replaced. `base` is the `&str` view or the `String` value.
+    StrReplace { base: Box<TExpr>, from: Box<TExpr>, to: Box<TExpr> },
+    /// `s.to_string()` on a `&str`: a copy of the text as a `String`.
+    StrToString(Box<TExpr>),
+    /// A float's own method (`to_bits`, `abs`): bits out, or the magnitude.
+    FloatMethod { op: FloatMethod, value: Box<TExpr> },
+    /// `f32::from_bits(u)` / `f64::from_bits(u)`: the float those bits name.
+    FloatFromBits { value: Box<TExpr>, float: busty_store::FloatTy },
+    /// `std::panic::catch_unwind(f)`: `Ok(f())`, or `Err` when `f` panics.
+    /// `payload` is the `Ok` type's element, or `Unit` for a `()`. The error
+    /// half carries no payload a caller reads: rustc's `Box<dyn Any>` is
+    /// refused at the call rather than represented.
+    CatchUnwind { f: Box<TExpr>, ok: u32, err: u32 },
+    /// `BTreeMap::new()`: the key and value types come from the annotation.
+    BTreeNew { key: Ty, value: Ty },
+    /// `m.insert(k, v)`: the replaced value, or `None` when the key was new.
+    BTreeInsert { map: TPlace, map_ty: Ty, key: Box<TExpr>, value: Box<TExpr> },
+    /// `m.get(k)` / `m.get_mut(k)`: an `Option` over the stored value's address.
+    BTreeGet { map: TPlace, map_ty: Ty, key: Box<TExpr>, mutable: bool },
+    /// `m.contains_key(k)`.
+    BTreeContains { map: TPlace, map_ty: Ty, key: Box<TExpr> },
+    /// `m.remove(k)`: the removed value, or `None`.
+    BTreeRemove { map: TPlace, map_ty: Ty, key: Box<TExpr> },
+    /// `m.len()`.
+    BTreeLen(Box<TExpr>),
+    /// `m.entry(k)`: the block and the key, held until `or_insert` writes in
+    /// sorted position.
+    BTreeEntryNew { map: TPlace, map_ty: Ty, key: Box<TExpr>, entry: Ty },
+    /// `e.or_insert(v)`: the stored value's address.
+    BTreeOrInsert { entry: Box<TExpr>, value: Box<TExpr> },
+    /// `m.iter()`: a borrow of the map, which a `for` loop walks in key order.
+    /// `next` is the running index local the loop owns.
+    BTreeIter { map: TPlace, map_ty: Ty, index: LocalId },
+    /// A `Cow` view (`as_ref`): the borrowed text, or the owned text's view.
+    CowView { value: Box<TExpr> },
     /// `o.into_iter()`: the payload as a one-item `Vec`, or an empty one.
     OptionIntoIter { option: Box<TExpr> },
     /// `a.chain(b)` over two vectors: `a`'s elements, then `b`'s.
@@ -485,6 +533,9 @@ pub enum TExprKind {
     /// `for (k, v) in &map { body }`: one turn per full slot, in the table's own
     /// order — which is not rustc's, and is why no program may depend on it.
     ForMap { key_var: LocalId, value_var: LocalId, map: Box<TExpr>, body: TBlock },
+    /// `for (k, v) in &btree` / `btree.iter()`: the same pair bindings as
+    /// `ForMap`, walked in key order over the runtime's sorted array.
+    ForBTree { key_var: LocalId, value_var: LocalId, map: Box<TExpr>, body: TBlock },
     /// `m.iter()`: a borrow of the map, which is what a `for` loop walks and the
     /// only shape a `HashMap`'s iterator takes here (there is no `Iter` type).
     MapIter { map: TPlace, map_ty: Ty },
@@ -577,6 +628,9 @@ pub enum TFmtPart {
     Lit(String),
     Int { expr: Box<TExpr>, unsigned: bool },
     Bool(Box<TExpr>),
+    /// An `f32`/`f64` rendered by the runtime's shortest digits: `debug`
+    /// selects the exponent rule and the trailing `.0`.
+    Float { expr: Box<TExpr>, debug: bool },
     /// A `&str` (this build's `&[u8]`) rendered as-is.
     Str(Box<TExpr>),
     /// A `&str` rendered quoted and escaped, with `\n`, `\t`, `\\` and `\"`.
@@ -595,6 +649,12 @@ pub enum TFmtPart {
     /// through the object's own table. `slot` is the position `fmt` holds in the
     /// flattened table and `sig` the signature it is called at.
     Dyn { slot: u32, sig: u32, expr: Box<TExpr>, ret: Ty },
+    /// `{:?}` on a `Result`: `Ok(..)`/`Err(..)` over the payload's own parts.
+    /// MIR branches on the tag and lowers the chosen payload through
+    /// `fmt_parts` again, so the payload's Debug shape is written once.
+    ResultDbg { expr: Box<TExpr>, ok_ty: Ty, err_ty: Ty },
+    /// `{:?}` on an `Option`: `Some(..)`/`None`. Same shape as `ResultDbg`.
+    OptionDbg { expr: Box<TExpr>, elem: ElemTy },
 }
 
 /// The integer methods this build lowers, named rather than carried as text so a
@@ -615,6 +675,7 @@ pub enum IntMethod {
     LeadingZeros,
     RotateLeft,
     RotateRight,
+    Abs,
 }
 
 impl IntMethod {
@@ -635,6 +696,7 @@ impl IntMethod {
             "leading_zeros" => IntMethod::LeadingZeros,
             "rotate_left" => IntMethod::RotateLeft,
             "rotate_right" => IntMethod::RotateRight,
+            "abs" => IntMethod::Abs,
             _ => return None,
         })
     }
@@ -643,13 +705,32 @@ impl IntMethod {
     /// than the receiver's own type.
     pub fn arity(self) -> usize {
         match self {
-            IntMethod::TrailingZeros | IntMethod::LeadingZeros | IntMethod::WrappingNeg => 0,
+            IntMethod::TrailingZeros | IntMethod::LeadingZeros | IntMethod::WrappingNeg | IntMethod::Abs => 0,
             _ => 1,
         }
     }
 
     pub fn checked(self) -> bool {
         matches!(self, IntMethod::CheckedAdd | IntMethod::CheckedSub | IntMethod::CheckedMul | IntMethod::CheckedDiv)
+    }
+}
+
+/// A float's own methods this build lowers. `to_bits`/`from_bits` are a
+/// reinterpretation, `abs` the magnitude; the arithmetic a float method
+/// would name (`fract`, `sqrt`, …) is refused by name where it is written.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FloatMethod {
+    ToBits,
+    Abs,
+}
+
+impl FloatMethod {
+    pub fn of(name: &str) -> Option<FloatMethod> {
+        Some(match name {
+            "to_bits" => FloatMethod::ToBits,
+            "abs" => FloatMethod::Abs,
+            _ => return None,
+        })
     }
 }
 
@@ -935,6 +1016,9 @@ fn shift_expr(expr: &mut TExpr) {
                     | TFmtPart::StringValue { expr, .. }
                     | TFmtPart::OwnedStr { expr, .. }
                     | TFmtPart::Dyn { expr, .. }
+                    | TFmtPart::Float { expr, .. }
+                    | TFmtPart::ResultDbg { expr, .. }
+                    | TFmtPart::OptionDbg { expr, .. }
                     | TFmtPart::Call { expr, .. } => shift_expr(expr),
                 }
             }
@@ -1038,6 +1122,14 @@ fn shift_expr(expr: &mut TExpr) {
                 shift_expr(capacity);
             }
         }
+        TExprKind::VecLit { items, repeat, .. } => {
+            for item in items {
+                shift_expr(item);
+            }
+            if let Some(repeat) = repeat.as_mut() {
+                shift_expr(repeat);
+            }
+        }
         TExprKind::VecPush { base, value } => {
             shift_place(base);
             shift_expr(value);
@@ -1088,6 +1180,12 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(map);
             shift_block(body);
         }
+        TExprKind::ForBTree { key_var, value_var, map, body } => {
+            shift_local(key_var);
+            shift_local(value_var);
+            shift_expr(map);
+            shift_block(body);
+        }
         TExprKind::Some(value) => shift_expr(value),
         TExprKind::OptionUnwrapOr { option, default } => {
             shift_expr(option);
@@ -1101,6 +1199,42 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(option);
             shift_expr(predicate);
         }
+        TExprKind::OptionMap { option, f } => {
+            shift_expr(option);
+            shift_expr(f);
+        }
+        TExprKind::ResultMap { value, f } | TExprKind::ResultMapErr { value, f } => {
+            shift_expr(value);
+            shift_expr(f);
+        }
+        TExprKind::StrReplace { base, from, to } => {
+            shift_expr(base);
+            shift_expr(from);
+            shift_expr(to);
+        }
+        TExprKind::StrToString(inner) | TExprKind::FloatMethod { value: inner, .. } | TExprKind::FloatFromBits { value: inner, .. } => shift_expr(inner),
+        TExprKind::CatchUnwind { f, .. } => shift_expr(f),
+        TExprKind::BTreeNew { .. } => {}
+        TExprKind::BTreeInsert { map, key, value, .. } => {
+            shift_place(map);
+            shift_expr(key);
+            shift_expr(value);
+        }
+        TExprKind::BTreeGet { map, key, .. } | TExprKind::BTreeContains { map, key, .. } | TExprKind::BTreeRemove { map, key, .. } => {
+            shift_place(map);
+            shift_expr(key);
+        }
+        TExprKind::BTreeLen(inner) => shift_expr(inner),
+        TExprKind::BTreeEntryNew { map, key, .. } => {
+            shift_place(map);
+            shift_expr(key);
+        }
+        TExprKind::BTreeOrInsert { entry, value } => {
+            shift_expr(entry);
+            shift_expr(value);
+        }
+        TExprKind::BTreeIter { map, .. } => shift_place(map),
+        TExprKind::CowView { value } => shift_expr(value),
         TExprKind::OptionIntoIter { option } => shift_expr(option),
         TExprKind::VecChain { first, second } => {
             shift_expr(first);
@@ -3913,14 +4047,17 @@ self.is_place(base)
             TySrc::Float(float) => Some(Ty::Float(*float)),
             TySrc::Bool => Some(Ty::Bool),
             TySrc::Char => Some(Ty::Char),
-            TySrc::Str => {
-                self.diags.error(
-                    Code::TRAIT_NOT_IMPLEMENTED,
-                    span,
-                    "the size for values of type `str` cannot be known at compilation time",
-                );
-                None
-            }
+            // A bare `str` names this build's fat text type — the two-word
+            // `{ptr, len}` a `&str` is — not an unsized `str` value: every
+            // place a bare `str` can be *written* is a generic argument
+            // (`Cow<str>`, `Vec<str>` by reference semantics) or behind a
+            // reference, and the fat pair is the only layout either needs.
+            // Refusing it here made `Cow<str>` unnameable even though its
+            // value shape (tag, borrowed pair, owned `String`) is fully
+            // laid out. A by-value `str` local still has no layout the
+            // checker would accept downstream — `size_of` answers the fat
+            // pair, which is what `Cow`'s field holds.
+            TySrc::Str => Some(Ty::Str),
             TySrc::Named(name) if name == "Self" => match self.self_ty {
                 Some(self_ty) => Some(self_ty),
                 None => {
@@ -4538,6 +4675,30 @@ self.is_place(base)
     fn fmt_parts(&mut self, arg: TExpr, ty: Ty, debug: bool, span: Span) -> Result<Vec<TFmtPart>, ()> {
         let builtins = self.res.builtins.clone();
         let mut out: Vec<TFmtPart> = Vec::new();
+    // A reference formats as its pointee (`&&str` is a `&str`): read through
+    // it and format the value, the way rustc's `Display for &T` forwards.
+    let derefed = match ty {
+        Ty::PrimRef { elem, .. } => Some((elem.ty(), true)),
+        Ty::Ref { def, .. } => Some((Ty::Adt(def), false)),
+        Ty::AppRef { app, .. } => Some((Ty::App(app), false)),
+        Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee).map(|t| (t, false)),
+        _ => None,
+    };
+    if let Some((pointee_ty, _)) = derefed {
+        let inner = TExpr { ty: pointee_ty, span, kind: TExprKind::Deref(Box::new(arg)) };
+        // `&&str`'s pointee is `&str` (`Ty::Str`): Deref of a `&str` value is
+        // the text itself, which formats as `Str`/`StrDebug` below via the
+        // recursive call on the pointee type.
+        if pointee_ty == Ty::Str {
+            let part = match debug {
+                true => TFmtPart::StrDebug(Box::new(inner)),
+                false => TFmtPart::Str(Box::new(inner)),
+            };
+            out.push(part);
+            return Ok(out);
+        }
+        return self.fmt_parts(inner, pointee_ty, debug, span);
+    }
     let part = match ty {
         // A tuple's `{:?}` is its elements between parentheses, which is rustc's
         // builtin `Debug` for a tuple.
@@ -4549,6 +4710,11 @@ self.is_place(base)
         Ty::Unit => TFmtPart::Lit("()".to_owned()),
         Ty::Int(int) => TFmtPart::Int { expr: Box::new(arg), unsigned: !int.signed() },
         Ty::Bool => TFmtPart::Bool(Box::new(arg)),
+        Ty::Float(_) => TFmtPart::Float { expr: Box::new(arg), debug },
+        Ty::FloatVar(_) => {
+            self.unify(arg.ty, Ty::Float(FloatTy::F64));
+            TFmtPart::Float { expr: Box::new(arg), debug }
+        }
         Ty::IntVar(_) => {
             // An unsuffixed literal in a display position is
             // an integer: `println!("{}", 1)` prints `1`.
@@ -4569,6 +4735,17 @@ self.is_place(base)
         },
         Ty::Adt(def) if Some(def) == builtins.string => {
             TFmtPart::StringValue { expr: Box::new(arg), debug }
+        }
+        // `Cow<str>`'s `Display` is its view's: `Cow::Borrowed(s)` prints `s`,
+        // `Cow::Owned(s)` prints `s`'s text. The view is a `CowView` value,
+        // shaped exactly like the `&str` it answers, so format that.
+        Ty::Adt(def) if !debug && builtins.cow.is_some_and(|cow| self.res.decompose(Ty::Adt(def)).is_some_and(|(template, args)| template == cow && args.len() == 1 && self.representative(args[0]) == Ty::Str)) => {
+            let view = TExpr { ty: Ty::Str, span: arg.span, kind: TExprKind::CowView { value: Box::new(arg) } };
+            TFmtPart::Str(Box::new(view))
+        }
+        Ty::App(app) if !debug && builtins.cow.is_some_and(|cow| self.res.decompose(Ty::App(app)).is_some_and(|(template, args)| template == cow && args.len() == 1 && self.representative(args[0]) == Ty::Str)) => {
+            let view = TExpr { ty: Ty::Str, span: arg.span, kind: TExprKind::CowView { value: Box::new(arg) } };
+            TFmtPart::Str(Box::new(view))
         }
         // This build's `String` writes its bytes straight
         // into the sink: a `String` is a `&str` with a
@@ -4613,6 +4790,32 @@ self.is_place(base)
             };
             let sig = self.store.intern_fn_ptr(FnSig { params: method.params.clone(), ret: method.ret });
             TFmtPart::Dyn { slot, sig, expr: Box::new(arg), ret: method.ret }
+        }
+        // `Result`/`Option` Debug is rustc's builtin shape — `Ok(v)`, `Err(e)`,
+        // `Some(v)`, `None` — written as one part MIR expands over the payload,
+        // the way a tuple's Debug is expanded here. Display on either falls
+        // through to the trait lookup below and is refused there.
+        Ty::Adt(def) if debug && self.store.prelude.is_some_and(|prelude| self.res.decompose(Ty::Adt(def)).is_some_and(|(template, args)| template == prelude.result && args.len() == 2)) => {
+            let Some((_, args)) = self.res.decompose(Ty::Adt(def)) else { return Err(()) };
+            return Ok(vec![TFmtPart::ResultDbg { expr: Box::new(arg), ok_ty: args[0], err_ty: args[1] }]);
+        }
+        Ty::Option { elem } if debug => {
+            let elem = match elem {
+                ElemTy::IntVar(i) => {
+                    let bound = self.vars.get(i as usize).and_then(|cell| cell.bound);
+                    match bound {
+                        Some(Ty::Int(int)) => ElemTy::Int(int),
+                        _ => elem,
+                    }
+                }
+                other => other,
+            };
+            return Ok(vec![TFmtPart::OptionDbg { expr: Box::new(arg), elem }]);
+        }
+        // `Option<&T>` — what `get` answers: `Some(&v)`'s Debug is the
+        // payload's own, read through the pointer.
+        Ty::OptRef { elem, .. } if debug => {
+            return Ok(vec![TFmtPart::OptionDbg { expr: Box::new(arg), elem }]);
         }
         Ty::Adt(def) => {
             let trait_def = match debug {
@@ -5616,6 +5819,7 @@ self.is_place(base)
                     !declared_type && matches!(item.as_str(), "new" | "from")
                 }
                 "Vec" => matches!(item.as_str(), "new" | "with_capacity"),
+                "BTreeMap" => item == "new",
                 "Box" => item == "new",
                 _ => false,
             },
@@ -7529,6 +7733,68 @@ self.is_place(base)
                     });
                 }
             }
+            // `Result::map` / `map_err`: the payload-transforming halves of the
+            // `Result` surface, the same shape `Option::map` takes below. The
+            // function is checked against the signature rustc's bound gives it.
+            _ if (name == "map" || name == "map_err")
+                && args.len() == 1
+                && self.store.prelude.is_some_and(|prelude| {
+                    self.res.decompose(base_ty).is_some_and(|(template, params)| template == prelude.result && params.len() == 2)
+                }) =>
+            {
+                let Some(prelude) = self.store.prelude else { return Err(()) };
+                let Some((template, params)) = self.res.decompose(base_ty) else { return Err(()) };
+                if template == prelude.result && params.len() == 2 {
+                    let (ok_ty, err_ty) = (params[0], params[1]);
+                    let seen = match name {
+                        "map" => ok_ty,
+                        _ => err_ty,
+                    };
+                    // The hint's return is a fresh generic, not `seen`: `map_err`'s
+                    // whole point is answering a different error type
+                    // (`|e| e.len()` answers `usize` from a `&str`), and
+                    // hinting `seen` refuses exactly that.
+                    let fresh = self.fresh_generic(span);
+                    let hint = FnSig { params: vec![seen], ret: fresh };
+                    let f = match &args[0].kind {
+                        ExprKind::Closure(payload) => {
+                            let ClosureExpr { params, body, by_move, ret } = &**payload;
+                            self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
+                        }
+                        _ => self.check_expr(&args[0], None)?,
+                    };
+                    let Some(sig) = self.callable_sig(f.ty) else {
+                        self.diags.error(Code::NOT_CALLABLE, span, format!("expected a closure, found `{}`", self.shown(f.ty)));
+                        return Err(());
+                    };
+                    if sig.params.len() != 1 {
+                        self.diags.error(
+                            Code::CLOSURE_WRONG_ARG_COUNT,
+                            span,
+                            format!("this function takes {} argument{} but 0 were supplied", sig.params.len(), if sig.params.len() == 1 { "" } else { "s" }),
+                        );
+                        return Err(());
+                    }
+                    if !self.expr_diverges(&f) {
+                        self.expect(span, seen, Some(sig.params[0]))?;
+                    }
+                    let out_ty = self.expect(span, sig.ret, None)?;
+                    let result_def = template;
+                    let out_params = match name {
+                        "map" => vec![out_ty, err_ty],
+                        _ => vec![ok_ty, out_ty],
+                    };
+                    let Some(out_def) = self.res.instantiate(&mut *self.store, result_def, &out_params) else {
+                        refusal(self.diags, span, "`map` on a `Result` whose instantiation this build cannot settle");
+                        return Err(());
+                    };
+                    let kind = match name {
+                        "map" => TExprKind::ResultMap { value: Box::new(receiver_expr), f: Box::new(f) },
+                        _ => TExprKind::ResultMapErr { value: Box::new(receiver_expr), f: Box::new(f) },
+                    };
+                    return Ok(TExpr { ty: Ty::Adt(out_def), span, kind });
+                }
+            }
             // A string's own methods: the two a build script reads a version out
             // of, and the two views a parser reads text with. `str` is a
             // primitive here and no impl declares these, so they are resolved
@@ -7554,6 +7820,18 @@ self.is_place(base)
                 }
                 if let ("split", 1) = (name, args.len()) {
                     return self.str_split(receiver_expr, &args[0], span);
+                }
+                if let ("replace", 2) = (name, args.len()) {
+                    let from = self.check_expr(&args[0], Some(Ty::Str))?;
+                    let to = self.check_expr(&args[1], Some(Ty::Str))?;
+                    return Ok(TExpr {
+                        ty: Ty::String,
+                        span,
+                        kind: TExprKind::StrReplace { base: Box::new(receiver_expr), from: Box::new(from), to: Box::new(to) },
+                    });
+                }
+                if let ("to_string", 0) = (name, args.len()) {
+                    return Ok(TExpr { ty: Ty::String, span, kind: TExprKind::StrToString(Box::new(receiver_expr)) });
                 }
                 if let ("parse", 0) = (name, args.len()) {
                     let Some(prelude) = self.store.prelude else { return Err(()) };
@@ -7676,6 +7954,27 @@ self.is_place(base)
                         };
                         return Ok(TExpr { ty, span, kind: TExprKind::StringView { base: place, bytes } });
                     }
+                    ("replace", 2) => {
+                        let view = match view_of(&receiver_expr) {
+                            Some(place) => TExpr {
+                                ty: Ty::Str,
+                                span: receiver_expr.span,
+                                kind: TExprKind::StringView { base: place, bytes: false },
+                            },
+                            None => TExpr {
+                                ty: Ty::Str,
+                                span: receiver_expr.span,
+                                kind: TExprKind::StrViewOf { value: Box::new(receiver_expr), field: None },
+                            },
+                        };
+                        let from = self.check_expr(&args[0], Some(Ty::Str))?;
+                        let to = self.check_expr(&args[1], Some(Ty::Str))?;
+                        return Ok(TExpr {
+                            ty: Ty::String,
+                            span,
+                            kind: TExprKind::StrReplace { base: Box::new(view), from: Box::new(from), to: Box::new(to) },
+                        });
+                    }
                     ("push_str", 1) | ("push", 1) => {
                         // A write through the three words: the receiver has to be a
                         // place, and a mutable one. The place is the one the receiver
@@ -7742,6 +8041,44 @@ self.is_place(base)
                         ty: elem_ty,
                         span,
                         kind: TExprKind::OptionUnwrapOr { option: Box::new(receiver_expr), default: Box::new(default) },
+                    });
+                }
+                // `o.map(f)`: `Some(f(payload))` where there is a payload.
+                if let ("map", 1) = (name, args.len()) {
+                    let elem_ty = elem.ty();
+                    let fresh = self.fresh_generic(span);
+                    let hint = FnSig { params: vec![elem_ty], ret: fresh };
+                    let f = match &args[0].kind {
+                        ExprKind::Closure(payload) => {
+                            let ClosureExpr { params, body, by_move, ret } = &**payload;
+                            self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
+                        }
+                        _ => self.check_expr(&args[0], None)?,
+                    };
+                    let Some(sig) = self.callable_sig(f.ty) else {
+                        self.diags.error(Code::NOT_CALLABLE, span, format!("expected a closure, found `{}`", self.shown(f.ty)));
+                        return Err(());
+                    };
+                    if sig.params.len() != 1 {
+                        self.diags.error(
+                            Code::CLOSURE_WRONG_ARG_COUNT,
+                            span,
+                            format!("this function takes {} argument{} but 0 were supplied", sig.params.len(), if sig.params.len() == 1 { "" } else { "s" }),
+                        );
+                        return Err(());
+                    }
+                    if !self.expr_diverges(&f) {
+                        self.expect(span, elem_ty, Some(sig.params[0]))?;
+                    }
+                    let out_ty = self.expect(span, sig.ret, None)?;
+                    let Some(out_elem) = ElemTy::of(self.representative(out_ty)) else {
+                        refusal(self.diags, span, &format!("`map` on an `Option` whose function answers `{}` (this build has no `Option` of that payload)", self.shown(sig.ret)));
+                        return Err(());
+                    };
+                    return Ok(TExpr {
+                        ty: Ty::Option { elem: out_elem },
+                        span,
+                        kind: TExprKind::OptionMap { option: Box::new(receiver_expr), f: Box::new(f) },
                     });
                 }
                 // `o.filter(|v| ..)`: the closure reads the payload by reference
@@ -7937,6 +8274,28 @@ self.is_place(base)
                     return Ok(TExpr { ty, span, kind: TExprKind::IntMethod { op, value: Box::new(value), arg } });
                 }
             }
+            Ty::Float(float) => {
+                if let Some(op) = FloatMethod::of(name) {
+                    if !args.is_empty() {
+                        self.diags.error(
+                            Code::WRONG_ARG_COUNT,
+                            span,
+                            format!("this function takes 0 arguments but {} {} supplied", args.len(), if args.len() == 1 { "was" } else { "were" }),
+                        );
+                        return Err(());
+                    }
+                    let ty = match op {
+                        FloatMethod::ToBits => Ty::Int(match float {
+                            busty_store::FloatTy::F32 => IntTy::U32,
+                            busty_store::FloatTy::F64 => IntTy::U64,
+                        }),
+                        FloatMethod::Abs => Ty::Float(float),
+                    };
+                    return Ok(TExpr { ty, span, kind: TExprKind::FloatMethod { op, value: Box::new(receiver_expr) } });
+                }
+                refusal(self.diags, span, &format!("a float method this build does not implement (`{name}`)"));
+                return Err(());
+            }
             // A trait object: the method is a slot in its vtable, and nothing here
             // names a concrete type. The table's order is the resolver's
             // `vtable_methods`, which is the same order the backend emits, so the
@@ -7953,6 +8312,17 @@ self.is_place(base)
         // a value that are still parameters of the prelude's struct.
         if let Some(checked) = self.check_map_method(receiver_expr.clone(), name, args, span) {
             return checked;
+        }
+        if let Some(checked) = self.check_btree_method(receiver_expr.clone(), name, args, span) {
+            return checked;
+        }
+        if let Some(checked) = self.check_cow_method(receiver_expr.clone(), name, args, span) {
+            return checked;
+        }
+        if let Some(entry_def) = self.btree_entry_def_of(receiver_expr.ty) {
+            if let Some((entry_key, entry_value)) = self.res.decompose(Ty::Adt(entry_def)).and_then(|(_, args)| Some((args.first().copied()?, args.get(1).copied()?))) {
+                return self.check_btree_entry_or_insert(receiver_expr, entry_key, entry_value, name, args, span);
+            }
         }
 
         // The method is looked up on the receiver's own type, with two
@@ -8595,6 +8965,108 @@ self.is_place(base)
         }
     }
 
+    /// `vec![...]`: the element type is the first element's (or the expected
+    /// vector's for the empty form), and every element is checked against it.
+    /// The repeat form's count is a `usize` this build folds only as a literal
+    /// or a place it already reads — the same rule `[v; n]` takes.
+
+    /// An array/vector element type, settled if it is still an open integer or
+    /// float variable: rustc's fallback is `i32`/`f64` for a literal the
+    /// position never constrained.
+    fn settled_elem(&mut self, elem: ElemTy) -> ElemTy {
+        match elem {
+            ElemTy::IntVar(index) => {
+                let rep = self.representative(Ty::IntVar(index));
+                match ElemTy::of(rep) {
+                    Some(ElemTy::Int(_)) => ElemTy::of(rep).unwrap(),
+                    _ => ElemTy::Int(busty_store::IntTy::I32),
+                }
+            }
+            ElemTy::FloatVar(index) => {
+                let rep = self.representative(Ty::FloatVar(index));
+                match ElemTy::of(rep) {
+                    Some(ElemTy::Float(_)) => ElemTy::of(rep).unwrap(),
+                    _ => ElemTy::Float(busty_store::FloatTy::F64),
+                }
+            }
+            other => other,
+        }
+    }
+    fn check_vec_lit(
+        &mut self,
+        elements: &[ExprTree],
+        repeat: Option<&ExprTree>,
+        expected: Option<Ty>,
+        span: Span,
+    ) -> Result<(Ty, TExprKind), ()> {
+        let expected_elem = match expected.map(|ty| self.representative(ty)) {
+            Some(Ty::Vec { elem }) => Some(elem.ty()),
+            _ => None,
+        };
+        if let Some(count) = repeat {
+            let value = self.check_expr(&elements[0], expected_elem.clone())?;
+            let count = self.check_expr(count, Some(Ty::Int(IntTy::Usize)))?;
+            let Some(elem) = self.element_of(value.ty).map(|e| self.settled_elem(e)) else {
+                let what = self.element_refusal(value.ty);
+                refusal(self.diags, span, what);
+                return Err(());
+            };
+            let elem = match elem {
+                ElemTy::IntVar(index) => {
+                    let int = self.fresh_var(false);
+                    self.unify(Ty::IntVar(index), int);
+                    match ElemTy::of(self.representative(int)) {
+                        Some(settled) => settled,
+                        None => ElemTy::Int(busty_store::IntTy::I32),
+                    }
+                }
+                ElemTy::FloatVar(index) => {
+                    let float = self.fresh_var(true);
+                    self.unify(Ty::FloatVar(index), float);
+                    match ElemTy::of(self.representative(float)) {
+                        Some(settled) => settled,
+                        None => ElemTy::Float(busty_store::FloatTy::F64),
+                    }
+                }
+                other => other,
+            };
+            let ty = Ty::Vec { elem };
+            return Ok((ty, TExprKind::VecLit { elem, items: vec![value], repeat: Some(Box::new(count)) }));
+        }
+        if elements.is_empty() {
+            let Some(elem) = expected_elem.and_then(|ty| ElemTy::of(ty)) else {
+                self.diags.error(Code::TYPE_ANNOTATION_NEEDED, span, "type annotations needed: `vec![]` takes its element type from the place it is used".to_owned());
+                return Err(());
+            };
+            let ty = Ty::Vec { elem };
+            return Ok((ty, TExprKind::VecLit { elem, items: Vec::new(), repeat: None }));
+        }
+        let first = self.check_expr(&elements[0], expected_elem.clone())?;
+        let Some(mut elem) = self.element_of(first.ty).map(|e| self.settled_elem(e)) else {
+            let what = self.element_refusal(first.ty);
+            refusal(self.diags, span, what);
+            return Err(());
+        };
+        let mut checked = Vec::with_capacity(elements.len());
+        checked.push(first);
+        for element in &elements[1..] {
+            let one = self.check_expr(element, Some(elem.ty()))?;
+            if let Some(settled) = self.element_of(one.ty) {
+                elem = settled;
+            }
+            checked.push(one);
+        }
+        // Coerce every element to the settled element type, as an array
+        // literal's elements are read at it.
+        let elem_ty = elem.ty();
+        let mut coerced = Vec::with_capacity(checked.len());
+        for one in checked {
+            coerced.push(self.coerce(span, elem_ty, one)?);
+        }
+        let ty = Ty::Vec { elem };
+        Ok((ty, TExprKind::VecLit { elem, items: coerced, repeat: None }))
+    }
+
     /// The place a reference reads through, and its pointee's type. A `&mut [u8; 4]`
     /// parameter is a pointer to an array, and an index, a range and a length are
     /// asked of the array: one `Deref` projection is the referent's own place, which
@@ -8912,6 +9384,13 @@ self.is_place(base)
                         return Err(());
                     }
                 },
+                TExprKind::BTreeIter { map, .. } => match self.representative(iterable.ty) {
+                    Ty::Adt(def) | Ty::Ref { def, .. } => (map.clone(), def),
+                    other => {
+                        refusal(self.diags, span, &format!("a `for` loop over a pair in `{}`", self.shown(other)));
+                        return Err(());
+                    }
+                },
                 _ => {
                     refusal(
                         self.diags,
@@ -8921,6 +9400,41 @@ self.is_place(base)
                     return Err(());
                 }
             };
+            if let Some((busty_store::BuiltinKind::BTreeMap, params)) = self.res.builtin_kind(def) {
+                let (Some(&key), Some(&value)) = (params.first(), params.get(1)) else {
+                    refusal(self.diags, span, "a `BTreeMap` instantiation with no key or no value");
+                    return Err(());
+                };
+                let key_ty = match self.representative(key) {
+                    Ty::Str => Ty::Str,
+                    Ty::String => Ty::String,
+                    other => match ElemTy::of(other) {
+                        Some(elem) => Ty::PrimRef { elem, mutable: false },
+                        None => {
+                            refusal(self.diags, span, &format!("a `for` loop over a map keyed by `{}`", self.shown(other)));
+                            return Err(());
+                        }
+                    },
+                };
+                let value_ty = match self.representative(value) {
+                    Ty::Adt(def) => Ty::Ref { def, mutable: false },
+                    other => match ElemTy::of(other) {
+                        Some(elem) => Ty::PrimRef { elem, mutable: false },
+                        None => {
+                            refusal(self.diags, span, &format!("a `for` loop over a map of `{}` values", self.shown(other)));
+                            return Err(());
+                        }
+                    },
+                };
+                let key_var = self.open_loop_binding(binding, key_ty, span, true);
+                let value_var = self.open_loop_binding(&Some(second.clone()), value_ty, span, true);
+                TExprKind::ForBTree {
+                    key_var,
+                    value_var,
+                    map: Box::new(TExpr { ty: Ty::Adt(def), span: iterable.span, kind: TExprKind::BTreeIter { map: place, map_ty: Ty::Adt(def), index: 0 } }),
+                    body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false },
+                }
+            } else {
             let Some((busty_store::BuiltinKind::HashMap, params)) = self.res.builtin_kind(def) else {
                 refusal(self.diags, span, "a `for` loop over a pair in something that is not a `HashMap`");
                 return Err(());
@@ -8956,6 +9470,7 @@ self.is_place(base)
                 value_var,
                 map: Box::new(TExpr { ty: Ty::Adt(def), span: iterable.span, kind: TExprKind::MapIter { map: place, map_ty: Ty::Adt(def) } }),
                 body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false },
+            }
             }
         } else {
             match &iter.kind {
@@ -9097,6 +9612,10 @@ self.is_place(base)
                 TExprKind::MapIter { map, .. } => Some(map.clone()),
                 _ => None,
             },
+            TExprKind::ForBTree { map, .. } => match &map.kind {
+                TExprKind::BTreeIter { map, .. } => Some(map.clone()),
+                _ => None,
+            },
             TExprKind::ForSlice { slice, .. } => match &slice.kind {
                 TExprKind::MakeSlice { place, .. } | TExprKind::SliceRange { base: place, .. } => {
                     let mut ty = self.locals[place.local as usize].ty;
@@ -9152,7 +9671,7 @@ self.is_place(base)
                 *body = checked;
                 rebound.push(*var);
             }
-            TExprKind::ForMap { body, key_var, value_var, .. } => {
+            TExprKind::ForMap { body, key_var, value_var, .. } | TExprKind::ForBTree { body, key_var, value_var, .. } => {
                 *body = checked;
                 rebound.extend([*key_var, *value_var]);
             }
@@ -9538,8 +10057,15 @@ self.is_place(base)
             (None, None) => Some(self.fresh_generic(span)),
         };
         if let (Some(declared), Some(expected)) = (declared_ret, expected) {
-            if declared != expected.ret {
-                self.mismatch(span, expected.ret, declared)?;
+            // The expected return may still be an open generic the caller has
+            // yet to settle (`catch_unwind`'s payload slot): the declared type
+            // settles it, so unify rather than compare — an open slot is not a
+            // type the declaration disagrees with.
+            match self.unify(expected.ret, declared) {
+                Some(_) => {}
+                None => {
+                    self.mismatch(span, expected.ret, declared)?;
+                }
             }
         }
 
@@ -11243,7 +11769,14 @@ self.is_place(base)
                 // `Some(x)` and `None` against this build's own `Option`: a tag
                 // and a payload, not an `Adt`, so the variant machinery below does
                 // not describe them.
-                if let Ty::Option { elem } = scrutinee_ty {
+                // `Option<&T>` matches the same way: the payload binds as the
+                // reference the option carries.
+                let scrutinee_elem = match self.representative(scrutinee_ty) {
+                    Ty::Option { elem } => Some(elem),
+                    Ty::OptRef { elem, .. } => Some(elem),
+                    _ => None,
+                };
+                if let Some(elem) = scrutinee_elem {
                     let qualified = path.len() > 1;
                     let wants_some = name == "Some" && *parens;
                     let wants_none = name == "None" && !*parens;
@@ -11268,7 +11801,13 @@ self.is_place(base)
                             );
                             return Err(());
                         }
-                        let payload = elem.ty();
+                        let payload = match self.representative(scrutinee_ty) {
+                            Ty::OptRef { mutable, .. } => match elem {
+                                ElemTy::Adt(def) => Ty::Ref { def, mutable },
+                                other => Ty::PrimRef { elem: other, mutable },
+                            },
+                            _ => elem.ty(),
+                        };
                         let mut projections = Vec::new();
                         if deref {
                             projections.push(TProjection::Deref);
@@ -11965,7 +12504,7 @@ self.is_place(base)
     /// words a slot holds.
     fn map_key_width(&self, key: Ty) -> Option<usize> {
         match self.representative(key) {
-            Ty::Str => Some(0),
+            Ty::Str | Ty::String => Some(0),
             Ty::Bool => Some(1),
             Ty::Char => Some(4),
             Ty::Int(int) => Some((int.bits() / 8) as usize),
@@ -11978,7 +12517,7 @@ self.is_place(base)
     /// a `&str` key is passed as one and every other key by reference.
     fn map_key_arg(&self, key: Ty) -> Option<Ty> {
         match self.representative(key) {
-            Ty::Str => Some(Ty::Str),
+            Ty::Str | Ty::String => Some(Ty::Str),
             other => ElemTy::of(other).map(|elem| Ty::PrimRef { elem, mutable: false }),
         }
     }
@@ -12140,7 +12679,7 @@ self.is_place(base)
                     self.diags,
                     span,
                     &format!(
-                        "a `HashMap` keyed by `{}` (this build hashes an integer, a `bool`, a `char` or a `&str`; a `Hash` and `Eq` implementation is not a bound it can check, and hashing a struct's padding would be a wrong table rather than a missing one)",
+                        "a `HashMap` keyed by `{}` (this build hashes an integer, a `bool`, a `char`, a `&str` or a `String`; a `Hash` and `Eq` implementation is not a bound it can check, and hashing a struct's padding would be a wrong table rather than a missing one)",
                         self.shown(key)
                     ),
                 );
@@ -12374,7 +12913,7 @@ self.is_place(base)
                 self.diags,
                 span,
                 &format!(
-                    "a `HashMap` keyed by `{}` (this build hashes an integer, a `bool`, a `char` or a `&str`; a `Hash` and `Eq` implementation is not a bound it can check, and hashing a struct's padding would be a wrong table rather than a missing one)",
+                    "a `HashMap` keyed by `{}` (this build hashes an integer, a `bool`, a `char`, a `&str` or a `String`; a `Hash` and `Eq` implementation is not a bound it can check, and hashing a struct's padding would be a wrong table rather than a missing one)",
                     self.shown(key)
                 ),
             );
@@ -12408,6 +12947,347 @@ self.is_place(base)
             return Some(Err(()));
         }
         Some(Ok(TExpr { ty, span, kind: TExprKind::MapNew { key, value } }))
+    }
+
+    /// The width a `BTreeMap` key orders by: its size for a scalar, 0 for a
+    /// `&str` (content order), and 0 for a `String` (content order, the same
+    /// words as a `&str` in its map slot).
+    fn btree_key_width(&self, key: Ty) -> Option<usize> {
+        match self.representative(key) {
+            Ty::Str | Ty::String => Some(0),
+            Ty::Bool => Some(1),
+            Ty::Char => Some(4),
+            Ty::Int(int) => Some((int.bits() / 8) as usize),
+            _ => None,
+        }
+    }
+
+    /// `BTreeMap::new()`, beside `check_map_ctor`: the key and value come from
+    /// the annotation, and a key this build does not order is refused here.
+    fn check_btree_ctor(
+        &mut self,
+        callee: &[String],
+        args: &[ExprTree],
+        expected: Option<Ty>,
+        span: Span,
+    ) -> Option<Result<TExpr, ()>> {
+        let [head, item] = callee else { return None };
+        if head != "BTreeMap" {
+            return None;
+        }
+        let def = self.try_type_path(&callee[..1], span)?;
+        if !matches!(self.res.builtin_kind(def), Some((busty_store::BuiltinKind::BTreeMap, _))) {
+            return None;
+        }
+        match item.as_str() {
+            "new" => {}
+            other => {
+                refusal(self.diags, span, &format!("a `BTreeMap` constructor this build does not implement (`{other}`)"));
+                return Some(Err(()));
+            }
+        }
+        if !args.is_empty() {
+            self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this function takes 0 arguments but {} were supplied", args.len()));
+            return Some(Err(()));
+        }
+        let Some(ty) = expected.map(|expected| self.representative(expected)) else {
+            self.diags.error(Code::TYPE_ANNOTATION_NEEDED, span, "type annotations needed".to_owned());
+            return Some(Err(()));
+        };
+        let Some((busty_store::BuiltinKind::BTreeMap, params)) = self.res.builtin_kind(match ty {
+            Ty::Adt(def) => def,
+            _ => 0,
+        }) else {
+            self.diags.error(Code::TYPE_MISMATCH, span, format!("mismatched types: expected `{}`, found `BTreeMap<_, _>`", self.shown(ty)));
+            return Some(Err(()));
+        };
+        let (&key, &value) = match (params.first(), params.get(1)) {
+            (Some(key), Some(value)) => (key, value),
+            _ => {
+                self.diags.error(Code::TYPE_ANNOTATION_NEEDED, span, "type annotations needed".to_owned());
+                return Some(Err(()));
+            }
+        };
+        if self.btree_key_width(key).is_none() {
+            refusal(self.diags, span, &format!("a `BTreeMap` keyed by `{}` (this build orders an integer, a `bool`, a `char`, a `&str` or a `String`; an `Ord` implementation is not a bound it can check)", self.shown(key)));
+            return Some(Err(()));
+        }
+        if ElemTy::of(self.representative(value)).is_none() {
+            refusal(self.diags, span, &format!("a `BTreeMap` of `{}` values (a map's value is a number, a bool, a char, a struct or an enum here)", self.shown(value)));
+            return Some(Err(()));
+        }
+        if matches!(self.representative(value), Ty::Adt(def) if self.adt_owns_a_buffer(def)) {
+            refusal(self.diags, span, &format!("a `BTreeMap` of `{}` values (a value that owns a buffer needs element glue this build does not have)", self.shown(value)));
+            return Some(Err(()));
+        }
+        Some(Ok(TExpr { ty, span, kind: TExprKind::BTreeNew { key, value } }))
+    }
+
+    /// `Cow<str>::as_ref`: the borrowed text, or the owned text's view.
+    /// Beside `check_btree_method`, for the same reason: the view is the
+    /// checker's own `CowView`, which no declared method body can write
+    /// (the borrowed half is a bare parameter's default). Any other `Cow`
+    /// method is left to the ordinary lookup, which refuses it as missing
+    /// — `to_mut`/`into_owned` need a `&mut` owned conversion this build
+    /// does not lower, and naming them `E0599` is the same refusal every
+    /// other unimplemented method gets.
+    fn check_cow_method(
+        &mut self,
+        receiver_expr: TExpr,
+        name: &str,
+        args: &[ExprTree],
+        span: Span,
+    ) -> Option<Result<TExpr, ()>> {
+        if name != "as_ref" || !args.is_empty() {
+            return None;
+        }
+        // The receiver's type may be an application (`Cow<str>` is `Ty::App`
+        // until finalised), so decompose the representative itself rather
+        // than expecting an `Adt` def.
+        let cow = self.res.builtins.cow?;
+        let (template, cargs) = self.res.decompose(self.representative(receiver_expr.ty))?;
+        if template != cow || cargs.len() != 1 || self.representative(cargs[0]) != Ty::Str {
+            return None;
+        }
+        Some(Ok(TExpr {
+            ty: Ty::Str,
+            span,
+            kind: TExprKind::CowView { value: Box::new(receiver_expr) },
+        }))
+    }
+
+    /// A `BTreeMap`'s and its entry's methods, beside `check_map_method`.
+    fn check_btree_method(
+        &mut self,
+        receiver_expr: TExpr,
+        name: &str,
+        args: &[ExprTree],
+        span: Span,
+    ) -> Option<Result<TExpr, ()>> {
+        let base_ty = match &receiver_expr.kind {
+            TExprKind::Local(local) => match receiver_expr.ty {
+                Ty::Adt(def) => (TPlace { local: *local, projections: Vec::new() }, def),
+                Ty::Ref { def, .. } => (TPlace { local: *local, projections: vec![TProjection::Deref] }, def),
+                Ty::Box(_) => match self.representative(receiver_expr.ty) {
+                    Ty::Adt(def) => (TPlace { local: *local, projections: vec![TProjection::Deref] }, def),
+                    _ => return None,
+                },
+                _ => return None,
+            },
+            TExprKind::Read { place } => match receiver_expr.ty {
+                Ty::Adt(def) => (place.clone(), def),
+                Ty::Ref { def, .. } => {
+                    let mut place = place.clone();
+                    place.projections.push(TProjection::Deref);
+                    (place, def)
+                }
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let (place, def) = base_ty;
+        let (kind, params) = self.res.builtin_kind(def)?;
+        if !matches!(kind, busty_store::BuiltinKind::BTreeMap) {
+            return None;
+        }
+        let (&key, &value) = match (params.first(), params.get(1)) {
+            (Some(key), Some(value)) => (key, value),
+            _ => {
+                refusal(self.diags, span, "a `BTreeMap` instantiation with no key or no value");
+                return Some(Err(()));
+            }
+        };
+        let value_elem = match ElemTy::of(self.representative(value)) {
+            Some(elem) => elem,
+            None => {
+                refusal(self.diags, span, &format!("a `BTreeMap` of `{}` values (a map's value is a number, a bool, a char, a struct or an enum here)", self.shown(value)));
+                return Some(Err(()));
+            }
+        };
+        if self.btree_key_width(key).is_none() {
+            refusal(self.diags, span, &format!("a `BTreeMap` keyed by `{}` (this build orders an integer, a `bool`, a `char`, a `&str` or a `String`; an `Ord` implementation is not a bound it can check)", self.shown(key)));
+            return Some(Err(()));
+        }
+        let arity = |expected: usize, checker: &mut Self| -> bool {
+            if args.len() == expected {
+                return true;
+            }
+            checker.diags.error(Code::WRONG_ARG_COUNT, span, format!("this method takes {expected} argument{} but {} were supplied", if expected == 1 { "" } else { "s" }, args.len()));
+            false
+        };
+        match name {
+            "insert" => {
+                if !arity(2, self) {
+                    return Some(Err(()));
+                }
+                if let Err(()) = self.check_place_can_write(&place, span, false) {
+                    return Some(Err(()));
+                }
+                let key_expr = match self.check_expr(&args[0], Some(key)) {
+                    Ok(k) => k,
+                    Err(()) => return Some(Err(())),
+                };
+                let key_expr = match self.coerce(span, key, key_expr) {
+                    Ok(k) => k,
+                    Err(()) => return Some(Err(())),
+                };
+                let value_expr = match self.check_expr(&args[1], Some(value)) {
+                    Ok(v) => v,
+                    Err(()) => return Some(Err(())),
+                };
+                let value_expr = match self.coerce(span, value, value_expr) {
+                    Ok(v) => v,
+                    Err(()) => return Some(Err(())),
+                };
+                Some(Ok(TExpr {
+                    ty: Ty::Option { elem: value_elem },
+                    span,
+                    kind: TExprKind::BTreeInsert { map: place, map_ty: Ty::Adt(def), key: Box::new(key_expr), value: Box::new(value_expr) },
+                }))
+            }
+            "entry" => {
+                if !arity(1, self) {
+                    return Some(Err(()));
+                }
+                if let Err(()) = self.check_place_can_write(&place, span, false) {
+                    return Some(Err(()));
+                }
+                let key_expr = match self.check_expr(&args[0], Some(key)) {
+                    Ok(k) => k,
+                    Err(()) => return Some(Err(())),
+                };
+                let key_expr = match self.coerce(span, key, key_expr) {
+                    Ok(k) => k,
+                    Err(()) => return Some(Err(())),
+                };
+                let Some(entry_template) = self.res.builtins.btreemap else {
+                    refusal(self.diags, span, "the prelude's `BTreeEntry` type, which did not register");
+                    return Some(Err(()));
+                };
+                let _ = entry_template;
+                // The entry type is the `BTreeEntry<K, V>` instantiation: resolve
+                // it through the `btree_map::BTreeEntry` alias the prelude keeps.
+                let entry = self.btree_entry_ty(key, value, span);
+                let Some(entry) = entry else {
+                    refusal(self.diags, span, "a `BTreeEntry` instantiation that did not close");
+                    return Some(Err(()));
+                };
+                let ty = Ty::Adt(entry);
+                Some(Ok(TExpr {
+                    ty,
+                    span,
+                    kind: TExprKind::BTreeEntryNew { map: place, map_ty: Ty::Adt(def), key: Box::new(key_expr), entry: ty },
+                }))
+            }
+            "get" | "get_mut" | "contains_key" | "remove" => {
+                if !arity(1, self) {
+                    return Some(Err(()));
+                }
+                let mutable = matches!(name, "get_mut" | "remove");
+                if mutable {
+                    if let Err(()) = self.check_place_can_write(&place, span, false) {
+                        return Some(Err(()));
+                    }
+                }
+                let Some(arg_ty) = self.map_key_arg(key) else {
+                    refusal(self.diags, span, &format!("a map lookup by `{}`", self.shown(key)));
+                    return Some(Err(()));
+                };
+                let key_expr = match self.check_expr_temp_ok(&args[0], Some(arg_ty)) {
+                    Ok(k) => k,
+                    Err(()) => return Some(Err(())),
+                };
+                let key_expr = match self.coerce(span, arg_ty, key_expr) {
+                    Ok(k) => k,
+                    Err(()) => return Some(Err(())),
+                };
+                let key_expr = Box::new(key_expr);
+                let made = match name {
+                    "get" => TExpr { ty: Ty::OptRef { elem: value_elem, mutable: false }, span, kind: TExprKind::BTreeGet { map: place, map_ty: Ty::Adt(def), key: key_expr, mutable: false } },
+                    "get_mut" => TExpr { ty: Ty::OptRef { elem: value_elem, mutable: true }, span, kind: TExprKind::BTreeGet { map: place, map_ty: Ty::Adt(def), key: key_expr, mutable: true } },
+                    "contains_key" => TExpr { ty: Ty::Bool, span, kind: TExprKind::BTreeContains { map: place, map_ty: Ty::Adt(def), key: key_expr } },
+                    "remove" => TExpr { ty: Ty::Option { elem: value_elem }, span, kind: TExprKind::BTreeRemove { map: place, map_ty: Ty::Adt(def), key: key_expr } },
+                    _ => unreachable!("guarded by the match above"),
+                };
+                Some(Ok(made))
+            }
+            "len" => {
+                if !arity(0, self) {
+                    return Some(Err(()));
+                }
+                Some(Ok(TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::BTreeLen(Box::new(receiver_expr)) }))
+            }
+            "iter" => {
+                if !arity(0, self) {
+                    return Some(Err(()));
+                }
+                let ty = Ty::Ref { def, mutable: false };
+                Some(Ok(TExpr { ty, span, kind: TExprKind::BTreeIter { map: place, map_ty: Ty::Adt(def), index: 0 } }))
+            }
+            other => {
+                refusal(self.diags, span, &format!("a `BTreeMap` method this build does not implement (`{other}`)"));
+                Some(Err(()))
+            }
+        }
+    }
+
+    /// The `BTreeEntry` instantiation an `entry` call answers: the alias
+    /// template the prelude re-exports, reached by its module path.
+    fn btree_entry_ty(&mut self, key: Ty, value: Ty, span: Span) -> Option<DefId> {
+        let _ = span;
+        let collections = self.res.module_path(self.store, self.module, &["std".to_owned(), "collections".to_owned(), "btree_map".to_owned()], false, Span::DUMMY).ok()?;
+        let template = self.res.lookup_type(self.store, collections, "BTreeEntry")?;
+        self.res.instantiate(self.store, template, &[key, value])
+    }
+
+    /// `e.or_insert(v)` on a `BTreeEntry`: writes in sorted position.
+    fn check_btree_entry_or_insert(
+        &mut self,
+        receiver: TExpr,
+        key: Ty,
+        value: Ty,
+        name: &str,
+        args: &[ExprTree],
+        span: Span,
+    ) -> Result<TExpr, ()> {
+        let _ = key;
+        if name != "or_insert" {
+            refusal(self.diags, span, &format!("a `BTreeEntry` method this build does not implement (`{name}`)"));
+            return Err(());
+        }
+        if args.len() != 1 {
+            self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this method takes 1 argument but {} were supplied", args.len()));
+            return Err(());
+        }
+        let default = self.check_expr(&args[0], Some(value))?;
+        let default = self.coerce(span, value, default)?;
+        let ty = match self.representative(value) {
+            Ty::Adt(def) => Ty::Ref { def, mutable: true },
+            other => match ElemTy::of(other) {
+                Some(elem) => Ty::PrimRef { elem, mutable: true },
+                None => {
+                    refusal(self.diags, span, &format!("an entry over a `{}` value", self.shown(other)));
+                    return Err(());
+                }
+            },
+        };
+        Ok(TExpr { ty, span, kind: TExprKind::BTreeOrInsert { entry: Box::new(receiver), value: Box::new(default) } })
+    }
+
+    /// Whether `ty` is a `BTreeEntry<K, V>` value, and its def.
+    fn btree_entry_def_of(&self, ty: Ty) -> Option<DefId> {
+        let Ty::Adt(def) = self.representative(ty) else { return None };
+        // The entry template: resolve by path equality with the map's own
+        // instantiation table — an entry def whose instance args are two and
+        // whose template is the prelude's `BTreeEntry` alias. The alias is
+        // found once through `check_btree_method`'s path; here the cheaper
+        // test is that the def instantiates a template named `BTreeEntry`.
+        let (template, args) = self.res.decompose(Ty::Adt(def))?;
+        if args.len() == 2 && self.store.def_name(template).is_some_and(|name| name == "BTreeEntry") {
+            Some(def)
+        } else {
+            None
+        }
     }
 
     /// `Vec::new()` and `Vec::with_capacity(n)`: the two ways a vector is made.
@@ -12595,6 +13475,110 @@ self.is_place(base)
                 return made;
             }
             if let Some(made) = self.check_map_ctor(callee, args, expected, span) {
+                return made;
+            }
+            // `f32::from_bits(u)` / `f64::from_bits(u)`: the float those bits
+            // name. The qualifier's width is the answer's type.
+            if let [qualifier, item] = callee.as_slice() {
+                if item == "from_bits" && args.len() == 1 && type_args.is_empty() {
+                    let float = match qualifier.as_str() {
+                        "f32" => Some(busty_store::FloatTy::F32),
+                        "f64" => Some(busty_store::FloatTy::F64),
+                        _ => None,
+                    };
+                    if let Some(float) = float {
+                        let int_ty = match float {
+                            busty_store::FloatTy::F32 => IntTy::U32,
+                            busty_store::FloatTy::F64 => IntTy::U64,
+                        };
+                        let value = self.check_expr(&args[0], Some(Ty::Int(int_ty)))?;
+                        let value = self.coerce(span, Ty::Int(int_ty), value)?;
+                        let expr = TExpr { ty: Ty::Float(float), span, kind: TExprKind::FloatFromBits { value: Box::new(value), float } };
+                        let ty = self.expect(span, expr.ty, expected)?;
+                        return Ok(TExpr { ty, ..expr });
+                    }
+                }
+            }
+            // `std::panic::catch_unwind(f)`: `Ok(f())` or `Err` on a panic. The
+            // closure is checked with no parameters and its answer is `Ok`'s
+            // payload; an `Ok` payload this build cannot lay out in a `Result`
+            // is refused at the `Result` the call answers.
+            if callee.len() >= 2
+                && callee[callee.len() - 2] == "panic"
+                && callee[callee.len() - 1] == "catch_unwind"
+                && args.len() == 1
+                && type_args.is_empty()
+            {
+                let f = match &args[0].kind {
+                    ExprKind::Closure(payload) => {
+                        let ClosureExpr { params, body, by_move, ret } = &**payload;
+                        if !params.is_empty() {
+                            self.diags.error(
+                                Code::WRONG_ARG_COUNT,
+                                span,
+                                format!("this function takes 0 arguments but {} {} supplied", params.len(), if params.len() == 1 { "was" } else { "were" }),
+                            );
+                            return Err(());
+                        }
+                        let fresh = self.fresh_generic(span);
+                        let hint = FnSig { params: Vec::new(), ret: fresh };
+                        self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
+                    }
+                    _ => self.check_expr(&args[0], None)?,
+                };
+                let Some(sig) = self.callable_sig(f.ty) else {
+                    self.diags.error(Code::NOT_CALLABLE, span, format!("expected a closure, found `{}`", self.shown(f.ty)));
+                    return Err(());
+                };
+                if !sig.params.is_empty() {
+                    self.diags.error(
+                        Code::WRONG_ARG_COUNT,
+                        span,
+                        format!("this function takes 0 arguments but {} {} supplied", sig.params.len(), if sig.params.len() == 1 { "was" } else { "were" }),
+                    );
+                    return Err(());
+                }
+                let Some(prelude) = self.store.prelude else { return Err(()) };
+                let payload = sig.ret;
+                // The payload may still be an open integer/float variable the closure
+        // body left unsettled (`|| 42` binds `payload` to an `IntVar` until a
+        // later use settles it, and `is_ok()` settles nothing). Settle it the
+        // way a `vec!` element settles: `IntVar` -> `i32`, `FloatVar` -> `f64`,
+        // a `GenVar` that representative follows to a concrete type likewise.
+        // Without this the `Result` instantiation below carries the open
+        // variable into codegen, which refuses it. Settling mirrors what
+        // rustc's integer fallback does at the use that never comes.
+        let payload = {
+            let rep = self.representative(payload);
+            match rep {
+                Ty::IntVar(_) => Ty::Int(IntTy::I32),
+                Ty::FloatVar(_) => Ty::Float(FloatTy::F64),
+                other => other,
+            }
+        };
+        let out = if payload == Ty::Unit {
+                    // A `()` payload: `Result<(), Box<dyn Any>>`'s `Ok(())` is the
+                    // unit answer, and the error half is this build's unit too.
+                    let Some(def) = self.res.instantiate(&mut *self.store, prelude.result, &[Ty::Unit, Ty::Unit]) else {
+                        refusal(self.diags, span, "a `catch_unwind` whose `Result` did not close");
+                        return Err(());
+                    };
+                    Ty::Adt(def)
+                } else {
+                    let Some(def) = self.res.instantiate(&mut *self.store, prelude.result, &[payload, Ty::Unit]) else {
+                        refusal(self.diags, span, "a `catch_unwind` whose `Result` did not close");
+                        return Err(());
+                    };
+                    Ty::Adt(def)
+                };
+                let ok = self.variant_index(prelude.result, "Ok").unwrap_or(0);
+                let err = self.variant_index(prelude.result, "Err").unwrap_or(1);
+                let expr = TExpr { ty: out, span, kind: TExprKind::CatchUnwind { f: Box::new(f), ok, err } };
+                let ty = self.expect(span, expr.ty, expected)?;
+                return Ok(TExpr { ty, ..expr });
+            }
+            // `BTreeMap::new()`, beside `HashMap::new()`.
+            if let Some(made) = self.check_btree_ctor(callee, args, expected, span) {
                 return made;
             }
             // `Box::new(x)` is the language's allocation, not a call to a declared
@@ -13413,6 +14397,7 @@ self.function_item_of(segments)
                 return Err(());
             }
             ExprKind::Array { elements } => self.check_array_literal(elements, expected, span)?,
+            ExprKind::VecLit { elements, repeat } => self.check_vec_lit(elements, repeat.as_deref(), expected, span)?,
             ExprKind::Repeat { value, len, len_span } => {
                 let count = match &len.kind {
                     ExprKind::Int { value: count, suffix: None } => count.get(),
@@ -13507,6 +14492,13 @@ self.function_item_of(segments)
                     _ => None,
                 };
                 let value = self.check_expr(value, element)?;
+                // The element type stays open here: `[0; 4]`'s `0` is an
+                // integer variable until a later use settles it (`buf[i]`
+                // settles it to `usize` through the index, `x * 3` to the
+                // arithmetic's type). Settling it to a default `i32` now —
+                // as `vec!` must, having no later use before the value is
+                // consumed — would bind that variable early and refuse the
+                // `usize` the index wants.
                 let Some(elem) = self.element_of(value.ty) else {
                     let what = self.element_refusal(value.ty);
                     refusal(self.diags, span, what);
@@ -15206,6 +16198,14 @@ impl Finalize<'_> {
                     self.expr(capacity, false);
                 }
             }
+            TExprKind::VecLit { items, repeat, .. } => {
+                for item in items {
+                    self.expr(item, false);
+                }
+                if let Some(repeat) = repeat.as_mut() {
+                    self.expr(repeat, false);
+                }
+            }
             TExprKind::VecPush { value, .. } => self.expr(value, false),
             TExprKind::Capacity(value) | TExprKind::VecPop(value) => self.expr(value, false),
             TExprKind::OptionTag { value, .. } => self.expr(value, false),
@@ -15248,6 +16248,42 @@ impl Finalize<'_> {
                 self.expr(option, false);
                 self.expr(predicate, false);
             }
+            TExprKind::OptionMap { option, f } => {
+                self.expr(option, false);
+                self.expr(f, false);
+            }
+            TExprKind::ResultMap { value, f } | TExprKind::ResultMapErr { value, f } => {
+                self.expr(value, false);
+                self.expr(f, false);
+            }
+            TExprKind::StrReplace { base, from, to } => {
+                self.expr(base, false);
+                self.expr(from, false);
+                self.expr(to, false);
+            }
+            TExprKind::StrToString(inner) | TExprKind::FloatMethod { value: inner, .. } | TExprKind::FloatFromBits { value: inner, .. } => self.expr(inner, false),
+            TExprKind::CatchUnwind { f, .. } => self.expr(f, false),
+            TExprKind::BTreeNew { .. } => {}
+            TExprKind::BTreeInsert { map, key, value, .. } => {
+                // the map place itself carries no expression to finalize
+                self.expr(key, false);
+                self.expr(value, false);
+            }
+            TExprKind::BTreeGet { map, key, .. } | TExprKind::BTreeContains { map, key, .. } | TExprKind::BTreeRemove { map, key, .. } => {
+                // the map place itself carries no expression to finalize
+                self.expr(key, false);
+            }
+            TExprKind::BTreeLen(inner) => self.expr(inner, false),
+            TExprKind::BTreeEntryNew { map, key, .. } => {
+                // the map place itself carries no expression to finalize
+                self.expr(key, false);
+            }
+            TExprKind::BTreeOrInsert { entry, value } => {
+                self.expr(entry, false);
+                self.expr(value, false);
+            }
+            TExprKind::BTreeIter { .. } => {}
+            TExprKind::CowView { value } => self.expr(value, false),
             TExprKind::OptionIntoIter { option } => self.expr(option, false),
             TExprKind::VecChain { first, second } => {
                 self.expr(first, false);
@@ -15280,6 +16316,18 @@ impl Finalize<'_> {
             TExprKind::ForMap { map, body, .. } => {
                 self.expr(map, false);
                 self.block(body);
+            }
+            TExprKind::ForBTree { map, body, .. } => {
+                self.expr(map, false);
+                self.block(body);
+            }
+            TExprKind::BTreeNew { key, value } => {
+                *key = self.resolve(*key);
+                *value = self.resolve(*value);
+            }
+            TExprKind::BTreeEntryNew { key, entry, .. } => {
+                self.expr(key, false);
+                *entry = self.resolve(*entry);
             }
             TExprKind::ReadField { base, .. } | TExprKind::DerefRead { base, .. } => self.expr(base, false),
             TExprKind::Struct { def, inst, fields, .. } => {
@@ -15420,7 +16468,10 @@ impl Finalize<'_> {
                         | TFmtPart::StrDebug(expr)
                         | TFmtPart::OwnedStr { expr, .. }
                         | TFmtPart::StringValue { expr, .. }
-                        | TFmtPart::Dyn { expr, .. } => self.expr(expr, false),
+                        | TFmtPart::Dyn { expr, .. }
+                        | TFmtPart::Float { expr, .. }
+                        | TFmtPart::ResultDbg { expr, .. }
+                        | TFmtPart::OptionDbg { expr, .. } => self.expr(expr, false),
                         TFmtPart::Call { callee, inst, expr: arg, ret } => {
                             self.instantiate_callee(callee, inst, arg.span);
                             let span = arg.span;
@@ -15499,6 +16550,7 @@ fn not_constant(expr: &TExpr) -> Option<&'static str> {
         // bytes to promote and building it where it is read is the same value rustc
         // builds at the constant. Every other `Vec` shape grows or reads a buffer.
         TExprKind::VecNew { .. } => None,
+        TExprKind::VecLit { .. } => Some("a `vec!`"),
         TExprKind::VecPush { .. } | TExprKind::Capacity(_) | TExprKind::VecPop(_) => Some("a `Vec`"),
         _ => Some("an expression that is not a constant"),
     }
@@ -15615,6 +16667,12 @@ fields.iter().for_each(|(_, value, _)| value.collect(out))
             },
             ExprKind::Array { elements } | ExprKind::Tuple(elements) => {
                 elements.iter().for_each(|element| element.collect(out))
+            }
+            ExprKind::VecLit { elements, repeat } => {
+                elements.iter().for_each(|element| element.collect(out));
+                if let Some(count) = repeat {
+                    count.collect(out);
+                }
             }
             ExprKind::Repeat { value, .. } => value.collect(out),
             ExprKind::Index { base, index } => {

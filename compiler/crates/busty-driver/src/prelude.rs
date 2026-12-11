@@ -48,6 +48,25 @@ pub mod std {
     /// because a panic here records no caller — the divergence `#[track_caller]`
     /// already carries ("this build's panics carry no caller location").
     pub mod panic {
+        // `catch_unwind`'s leaves, in the `__busty_` kernel: the checkpoint is
+        // a `setjmp` the backend emits over a record it lays out; the hook is
+        // rustc's `panic_any` shape with no payload a caller can read, because
+        // this build's panics carry text and not a payload. Neither is called
+        // as source: the checker rewrites a `catch_unwind` call into the
+        // checkpoint form, and these register the leaves it lowers to.
+        pub struct CatchCheckpoint {
+            pub env: __ptr<u8>,
+            pub active: i64,
+        }
+
+        pub fn __busty_catch_set(cp: &mut CatchCheckpoint) -> i64 {
+            loop {}
+        }
+
+        pub fn __busty_catch_disarm(cp: &mut CatchCheckpoint) {
+            loop {}
+        }
+
         pub struct Location<'a> {
             file: &'a str,
             line: u32,
@@ -146,6 +165,10 @@ pub mod std {
                     __busty_atomic_add_usize(self, value, order)
                 }
 
+                pub fn fetch_sub(&self, value: usize, order: Ordering) -> usize {
+                    __busty_atomic_sub_usize(self, value, order)
+                }
+
                 pub fn compare_exchange(
                     &self,
                     current: usize,
@@ -181,6 +204,10 @@ pub mod std {
 
                 pub fn fetch_add(&self, value: u64, order: Ordering) -> u64 {
                     __busty_atomic_add_u64(self, value, order)
+                }
+
+                pub fn fetch_sub(&self, value: u64, order: Ordering) -> u64 {
+                    __busty_atomic_sub_u64(self, value, order)
                 }
 
                 pub fn compare_exchange(
@@ -228,6 +255,10 @@ pub mod std {
                 loop {}
             }
 
+            fn __busty_atomic_sub_usize(a: &AtomicUsize, value: usize, order: Ordering) -> usize {
+                loop {}
+            }
+
             fn __busty_atomic_compare_exchange_usize(
                 a: &AtomicUsize,
                 current: usize,
@@ -249,12 +280,148 @@ pub mod std {
                 loop {}
             }
 
+            fn __busty_atomic_sub_u64(a: &AtomicU64, value: u64, order: Ordering) -> u64 {
+                loop {}
+            }
+
             fn __busty_atomic_compare_exchange_u64(
                 a: &AtomicU64,
                 current: u64,
                 new: u64,
                 order: Ordering,
             ) -> u64 {
+                loop {}
+            }
+        
+            pub struct AtomicIsize {
+                v: isize,
+            }
+
+            impl AtomicIsize {
+                pub fn new(value: isize) -> AtomicIsize {
+                    AtomicIsize { v: value }
+                }
+
+                pub fn load(&self, order: Ordering) -> isize {
+                    __busty_atomic_load_isize(self, order)
+                }
+
+                pub fn store(&self, value: isize, order: Ordering) {
+                    __busty_atomic_store_isize(self, value, order)
+                }
+
+                pub fn fetch_add(&self, value: isize, order: Ordering) -> isize {
+                    __busty_atomic_add_isize(self, value, order)
+                }
+
+                pub fn fetch_sub(&self, value: isize, order: Ordering) -> isize {
+                    __busty_atomic_sub_isize(self, value, order)
+                }
+
+                pub fn compare_exchange(
+                    &self,
+                    current: isize,
+                    new: isize,
+                    success: Ordering,
+                    failure: Ordering,
+                ) -> Result<isize, isize> {
+                    let observed = __busty_atomic_compare_exchange_isize(self, current, new, success);
+                    if observed == current {
+                        Result::Ok(observed)
+                    } else {
+                        Result::Err(observed)
+                    }
+                }
+            }
+
+            pub struct AtomicI64 {
+                v: i64,
+            }
+
+            impl AtomicI64 {
+                pub fn new(value: i64) -> AtomicI64 {
+                    AtomicI64 { v: value }
+                }
+
+                pub fn load(&self, order: Ordering) -> i64 {
+                    __busty_atomic_load_i64(self, order)
+                }
+
+                pub fn store(&self, value: i64, order: Ordering) {
+                    __busty_atomic_store_i64(self, value, order)
+                }
+
+                pub fn fetch_add(&self, value: i64, order: Ordering) -> i64 {
+                    __busty_atomic_add_i64(self, value, order)
+                }
+
+                pub fn fetch_sub(&self, value: i64, order: Ordering) -> i64 {
+                    __busty_atomic_sub_i64(self, value, order)
+                }
+
+                pub fn compare_exchange(
+                    &self,
+                    current: i64,
+                    new: i64,
+                    success: Ordering,
+                    failure: Ordering,
+                ) -> Result<i64, i64> {
+                    let observed = __busty_atomic_compare_exchange_i64(self, current, new, success);
+                    if observed == current {
+                        Result::Ok(observed)
+                    } else {
+                        Result::Err(observed)
+                    }
+                }
+            }
+
+            fn __busty_atomic_load_isize(a: &AtomicIsize, order: Ordering) -> isize {
+                loop {}
+            }
+
+            fn __busty_atomic_store_isize(a: &AtomicIsize, value: isize, order: Ordering) {
+                loop {}
+            }
+
+            fn __busty_atomic_add_isize(a: &AtomicIsize, value: isize, order: Ordering) -> isize {
+                loop {}
+            }
+
+            fn __busty_atomic_sub_isize(a: &AtomicIsize, value: isize, order: Ordering) -> isize {
+                loop {}
+            }
+
+            fn __busty_atomic_compare_exchange_isize(
+                a: &AtomicIsize,
+                current: isize,
+                new: isize,
+                order: Ordering,
+            ) -> isize {
+                loop {}
+            }
+
+            fn __busty_atomic_load_i64(a: &AtomicI64, order: Ordering) -> i64 {
+                loop {}
+            }
+
+            fn __busty_atomic_store_i64(a: &AtomicI64, value: i64, order: Ordering) {
+                loop {}
+            }
+
+            fn __busty_atomic_add_i64(a: &AtomicI64, value: i64, order: Ordering) -> i64 {
+                loop {}
+            }
+
+            fn __busty_atomic_sub_i64(a: &AtomicI64, value: i64, order: Ordering) -> i64 {
+                loop {}
+            }
+
+            fn __busty_atomic_compare_exchange_i64(
+                a: &AtomicI64,
+                current: i64,
+                new: i64,
+                order: Ordering,
+            ) -> i64 {
                 loop {}
             }
         }
@@ -499,6 +666,64 @@ pub mod std {
             map: __ptr<u8>,
             key: K,
         }
+
+        // `BTreeMap`: the sorted table is the std runtime's
+        // (`std_runtime.c`), and every method a program calls is the
+        // compiler's — `new`, `insert`, `get`, `contains_key`, `remove`,
+        // `len`, `entry` — so no body here is reached. The block rides as
+        // one pointer, exactly as `HashMap`'s does.
+        pub struct BTreeMap<K, V> {
+            p: __ptr<u8>,
+        }
+
+        // `entry(k)`'s answer, as `Entry`'s is: the block, then the key.
+        pub struct BTreeEntry<K, V> {
+            map: __ptr<u8>,
+            key: K,
+        }
+
+        pub mod btree_map {
+            pub use crate::std::collections::BTreeEntry;
+        }
+    }
+
+    pub mod alloc {
+        pub mod borrow {
+            /// `alloc::borrow::Cow`: a borrowed or owned `B`, spelled by its
+            /// tag byte. rustc's `Cow` is an enum with the borrow in the
+            /// `Borrowed` variant; here the two shapes are a tag and two
+            /// fields, so a value is one struct either way and `as_ref`
+            /// answers this build's `&B` for the borrowed half and the owned
+            /// half's view for the other. `B` is `str` in every use this
+            /// build can lay out; the owned half carries a `String`.
+            pub struct Cow<B> {
+                owned_tag: bool,
+                borrowed: B,
+                owned: String,
+            }
+
+            // `Borrowed` is source; `Owned`'s half is the kernel's, because the
+            // borrowed field's default is the one value no source body can
+            // write for a bare `B`. The other constructors and views are the
+            // checker's, on this type by name.
+            impl<B> Cow<B> {
+                pub fn Borrowed(value: B) -> Cow<B> {
+                    Cow { owned_tag: false, borrowed: value, owned: String::new() }
+                }
+
+                pub fn Owned(value: String) -> Cow<B> {
+                    __busty_cow_owned(value)
+                }
+            }
+
+            fn __busty_cow_owned<B>(value: String) -> Cow<B> {
+                loop {}
+            }
+        }
+    }
+
+    pub mod borrow {
+        pub use crate::std::alloc::borrow::Cow;
     }
 
     pub mod io {

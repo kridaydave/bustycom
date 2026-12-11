@@ -2212,6 +2212,19 @@ pub fn is_internal_busty(ctx: &FnCtx, name: &str) -> bool {
     if LIBC.contains(&name) { return false; }
     if name.starts_with("llvm.memcpy") || name.starts_with("llvm.memset") { return false; }
     if name.starts_with("busty_map_") { return false; }
+    if name.starts_with("busty_btree_") || name.starts_with("busty_str_replace") || name.starts_with("busty_catch_") { return false; }
+    // The float-formatting leaves (`busty_fmt_f32`, `busty_fmt_f64_debug`, ...)
+    // are C-runtime entry points — external SysV, like the map runtime's. They
+    // are matched *exactly*, one stem plus an optional `_debug` suffix: a
+    // prefix match here also caught a user item in a crate named `fmt_*`
+    // (`busty_fmt_format_buffer_<hash>_<n>` in the `fmt_format_buffer`
+    // conformance case), whose `Display::fmt` was then called SysV-style —
+    // formatter in a register where the callee expects the uniform ABI's
+    // sret pointer first — and segfaulted on its first field load. An item
+    // symbol always carries `_<hash>_<n>` after the crate stem; a leaf never
+    // does, so the exact-stem test separates them.
+    if name == "busty_fmt_f32" || name == "busty_fmt_f64"
+        || name == "busty_fmt_f32_debug" || name == "busty_fmt_f64_debug" { return false; }
     // anything else (busty items, glue, fmt, unwind, panic helpers, __rust_procmacro bridge fns defined here are in defines_sig; external bridge helpers?) -> internal
     // NOTE: bridge functions defined here are in defines_sig -> internal path handles them uniformly, which is wrong for proc-macro ABI (PR2 risk, flagged).
     true
@@ -2252,6 +2265,12 @@ fn lower_call(ctx: &mut FnCtx, dest: Option<&str>, ret: &Ty, callee: &Callee, ar
             ctx.asm.label(&ld);
             let _=lt; let _=ld; let _=cc_keep_first; let _=is_smin;
             if let Some(d)=dest { ctx.store_rax_to_slot(d,&args[0].0); }
+            return Ok(());
+        }
+        Callee::Sym(name) if name.starts_with("llvm.fabs.") => {
+            ctx.load_val(&args[0].1,&args[0].0); // xmm0
+            ctx.asm.call_sym(if name.ends_with(".f32") { "fabsf" } else { "fabs" });
+            if let Some(d)=dest { ctx.store_xmm0_to_slot(d,&args[0].0); }
             return Ok(());
         }
         Callee::Sym(name) if name.contains(".with.overflow.") => { return lower_overflow(ctx,dest,name,args); }

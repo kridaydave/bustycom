@@ -277,6 +277,7 @@ fn class_of(kind: &ExprKind) -> (&'static str, u64) {
         ExprKind::StructLit { .. } => ("struct_lit", 0),
         ExprKind::Ref { .. } => ("ref", 1),
         ExprKind::Array { .. } | ExprKind::Tuple(_) => ("array", 0),
+        ExprKind::VecLit { .. } => ("array", 0),
         ExprKind::Repeat { .. } => ("repeat", 2),
         ExprKind::Index { .. } => ("index", 2),
         ExprKind::IndexAssign { .. } => ("index_assign", 3),

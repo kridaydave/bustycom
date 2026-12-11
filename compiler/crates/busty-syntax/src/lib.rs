@@ -1381,6 +1381,9 @@ pub enum ExprKind {
     /// `[value; len]`: one value repeated. `len_span` is where the refusal names
     /// a length this build cannot fold.
     Repeat { value: Box<ExprTree>, len: Box<ExprTree>, len_span: Span },
+    /// `vec![a, b, c]` / `vec![x; n]`: a vector literal. `repeat` is the count
+    /// for the semicolon form; `elements` holds the one value then.
+    VecLit { elements: Vec<ExprTree>, repeat: Option<Box<ExprTree>> },
     /// `base[index]`. The index is an integer expression or a range, and which
     /// of the two it is decides whether the result is an element or a subslice.
     Index { base: Box<ExprTree>, index: Box<ExprTree> },
@@ -6143,7 +6146,11 @@ impl BuiltinExpansion {
                 }
                 // The builtin `println!` takes expressions, and an expression it
                 // takes may be another macro call: `println!("{}", seven!())`.
+                // `vec!` reads its own tokens (the `;` form is not an expression
+                // list), so a failed generic parse is no refusal for it.
+                let is_vec = path.len() == 1 && path[0] == "vec" && !*leading_colon;
                 if let Some(why) = arguments_error {
+                    if !is_vec {
                     diags.error(
                         busty_diag::Code::UNSUPPORTED,
                         expr.span,
@@ -6151,6 +6158,7 @@ impl BuiltinExpansion {
                     );
                     *failed = true;
                     return keep(ExprKind::Unsupported(kind_name(&expr.kind)));
+                    }
                 }
                 // The leading expression of a writer macro is expanded like any
                 // other argument: `write!(make(), "…")` may hold a macro call.
@@ -6285,6 +6293,10 @@ impl BuiltinExpansion {
             ExprKind::Panic { .. } => keep(expr.kind.clone()),
             ExprKind::Array { elements } => keep(ExprKind::Array {
                 elements: elements.iter().map(|element| self.expr(element, diags, failed, depth)).collect(),
+            }),
+            ExprKind::VecLit { elements, repeat } => keep(ExprKind::VecLit {
+                elements: elements.iter().map(|element| self.expr(element, diags, failed, depth)).collect(),
+                repeat: repeat.as_ref().map(|count| Box::new(self.expr(count, diags, failed, depth))),
             }),
             ExprKind::Tuple(elements) => keep(ExprKind::Tuple(
                 elements.iter().map(|element| self.expr(element, diags, failed, depth)).collect(),
@@ -7119,6 +7131,7 @@ const PRELUDE_MACROS: &[&str] = &[
     "unreachable",
     "todo",
     "unimplemented",
+    "vec",
 ];
 
 /// Expand one of [`PRELUDE_MACROS`].
@@ -7228,6 +7241,47 @@ fn builtin_prelude_macro(name: &str, tokens: &proc_macro2::TokenStream, span: Sp
                 Ok(expr) => Some(tree(&expr).kind),
                 Err(err) => {
                     refuse(diags, format!("`matches!` could not be read back as a `match`, because {err}"));
+                    None
+                }
+            }
+        }
+        // `vec![a, b, c]` / `vec![x; n]`: read the tokens as a punctuated list
+        // of expressions (or one expression, a semicolon and a count), and
+        // answer the literal shape the checker builds a vector from.
+        "vec" => {
+            let text = tokens.to_string();
+            let parse_list = |input: syn::parse::ParseStream| -> syn::Result<(Vec<syn::Expr>, Option<syn::Expr>)> {
+                let mut items: Vec<syn::Expr> = Vec::new();
+                if input.is_empty() {
+                    return Ok((items, None));
+                }
+                let first: syn::Expr = input.parse()?;
+                if input.peek(syn::Token![;]) {
+                    input.parse::<syn::Token![;]>()?;
+                    let count: syn::Expr = input.parse()?;
+                    if input.peek(syn::Token![,]) {
+                        input.parse::<syn::Token![,]>()?;
+                    }
+                    return Ok((vec![first], Some(count)));
+                }
+                items.push(first);
+                while input.peek(syn::Token![,]) {
+                    input.parse::<syn::Token![,]>()?;
+                    if input.is_empty() {
+                        break;
+                    }
+                    items.push(input.parse()?);
+                }
+                Ok((items, None))
+            };
+            use syn::parse::Parser;
+            match parse_list.parse2(tokens.clone()) {
+                Ok((items, repeat)) => Some(ExprKind::VecLit {
+                    elements: items.iter().map(|item| tree(item)).collect(),
+                    repeat: repeat.as_ref().map(|count| Box::new(tree(count))),
+                }),
+                Err(err) => {
+                    refuse(diags, format!("`vec!({text})` could not be read as a list of expressions, because {err}"));
                     None
                 }
             }
@@ -8296,7 +8350,10 @@ mod tests {
 
     #[test]
     fn a_macro_this_build_cannot_expand_is_still_refused_by_name() {
-        let (_, diags) = expand_all("fn main() { println!(\"x\"); vec![1, 2]; }\n");
+        // `vec!` is a prelude macro this build expands (`PRELUDE_MACROS`), so
+        // the unexpandable-macro refusal is exercised with a name no prelude
+        // declares instead.
+        let (_, diags) = expand_all("fn main() { println!(\"x\"); no_such_macro![1, 2]; }\n");
         assert!(diags.has_errors());
         assert_eq!(diags.items()[0].code, Some(busty_diag::Code::UNSUPPORTED));
     }
