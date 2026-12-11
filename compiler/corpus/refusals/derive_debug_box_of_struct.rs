@@ -1,6 +1,6 @@
-// This build reads a `Box`'s pointee by copying it, so a struct behind a box is a
-// value it does not read out of the allocation: the derive refuses the field by
-// name rather than writing a `{:?}` that cannot compile.
+// A struct behind a `Box` prints through its own `Debug` now — the derive walks
+// the pointee place — so the refusal left is rustc's own: `Plain` has no
+// `Debug` impl for the expansion to call (E0277, checked against rustc).
 struct Plain {
     value: u64,
 }

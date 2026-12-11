@@ -399,7 +399,7 @@ fn clone_value(holder: &str, ty: &TySrc, place: &str) -> Result<String, Refusal>
     }
     if let Some(container) = container_of(ty) {
         let inner = container.inner();
-        if container_of(inner).is_some() {
+        if container_of(inner).is_some() && !matches!(&container, Container::Boxed(_)) && !matches!(container_of(inner), Some(Container::Boxed(_))) {
             return Err(nested_container(holder, "Clone", ty));
         }
         return Ok(match container {
@@ -501,9 +501,25 @@ fn variant_written(names: Vec<String>, exprs: &[String]) -> String {
         .join(", ")
 }
 
+/// Whether an enum payload binds through `&self` as a reference this build
+/// carries: a named struct or enum type (the payload `AnsiColor` in anstyle's
+/// `Color::Ansi` is the shape), whose own trait impl a method call on the
+/// reference reaches exactly as rustc's expansion reaches it. A `String`, a
+/// `Vec` and the container payloads have no one-word reference here, so a
+/// derive over one keeps its refusal by name.
+fn binds_through_ref(ty: &TySrc) -> bool {
+    matches!(ty, TySrc::Named(_) | TySrc::Path(_) | TySrc::App { .. }) && !is_string(ty) && !is_vec(ty)
+}
+
 fn clone_binding(ty: &TySrc, bind: &str, variant: &busty_syntax::VariantTree) -> Result<String, Refusal> {
     if copied(ty) {
         return Ok(bind.to_owned());
+    }
+    if binds_through_ref(ty) {
+        // The binding is `&payload`, and `clone` on it is the payload's own
+        // `Clone` — the call rustc's expansion writes, through the reference
+        // the pattern bound.
+        return clone_value(&variant.name, ty, bind);
     }
     Err(Refusal::not_built(format!(
         "a `#[derive(Clone)]` on variant `{}` with a payload of type {}: this build binds a payload through a reference by copying it, so only a copied type (a number, a `bool`, a `char`, a reference or a raw pointer) can be cloned there",
@@ -567,7 +583,7 @@ fn eq_value(
     let pad = " ".repeat(8 + depth * 4);
     if let Some(container) = container_of(ty) {
         let inner = container.inner();
-        if container_of(inner).is_some() {
+        if container_of(inner).is_some() && !matches!(&container, Container::Boxed(_)) && !matches!(container_of(inner), Some(Container::Boxed(_))) {
             return Err(nested_container(holder, "PartialEq", ty));
         }
         match container {
@@ -610,6 +626,15 @@ fn eq_value(
     }
     comparable(holder, ty, "PartialEq")?;
     match ty {
+        // A reference to a named type compares as the reference: `(*left)` would
+        // be a value read through a reference, refused by name in this build,
+        // while `left == right` on two `&A` is `A`'s own `PartialEq` forwarded —
+        // rustc's `PartialEq for &A`, and the comparison the pattern bindings
+        // of an enum payload already make.
+        TySrc::Ref { of, .. } if binds_through_ref(of) => {
+            lines.push(format!("{pad}if {left} != {right} {{ return false; }}"));
+            Ok(())
+        }
         TySrc::Ref { of, .. } if !matches!(**of, TySrc::Str) => {
             eq_value(holder, of, &format!("(*{left})"), &format!("(*{right})"), lines, depth, names)
         }
@@ -643,7 +668,7 @@ fn eq_enum(enumeration: &EnumTree, generics: &str, self_ty: &str) -> Result<Stri
         let mut right = Vec::new();
         let mut compares = Vec::new();
         for field in &variant.fields {
-            if !copied(&field.ty) {
+            if !copied(&field.ty) && !binds_through_ref(&field.ty) {
                 return Err(Refusal::not_built(format!(
                     "a `#[derive(PartialEq)]` on enum `{}` with a payload of type {} in `{}`: this build binds a payload through a reference by copying it, so only a copied type can be compared there",
                     enumeration.name,
@@ -764,7 +789,7 @@ fn ord_value(
     let pad = " ".repeat(8 + depth * 4);
     if let Some(container) = container_of(ty) {
         let inner = container.inner();
-        if container_of(inner).is_some() {
+        if container_of(inner).is_some() && !matches!(&container, Container::Boxed(_)) && !matches!(container_of(inner), Some(Container::Boxed(_))) {
             return Err(nested_container(holder, "Ord", ty));
         }
         match container {
@@ -812,6 +837,13 @@ fn ord_value(
     }
     ordered(holder, ty, "Ord")?;
     match ty {
+        TySrc::Ref { of, .. } if binds_through_ref(of) => {
+            // As in `eq_value`: compare the references, whose `<` is the
+            // pointee's `PartialOrd` forwarded, not a read through them.
+            lines.push(format!("{pad}if {left} < {right} {{ return core::cmp::Ordering::Less; }}"));
+            lines.push(format!("{pad}if {right} < {left} {{ return core::cmp::Ordering::Greater; }}"));
+            Ok(())
+        }
         TySrc::Ref { of, .. } if !matches!(**of, TySrc::Str) => {
             ord_value(holder, of, &format!("(*{left})"), &format!("(*{right})"), lines, depth, names)
         }
@@ -837,11 +869,15 @@ fn ordered(holder: &str, ty: &TySrc, trait_name: &str) -> Result<(), Refusal> {
                 holder
             ),
         )),
-        // `&str` is a leaf this build orders: the order of a reference is its
-        // pointee's, and `<` on two `&str` is the byte comparison rustc's `Ord for
-        // &A` forwards to. The lifetime that would have been written is erased
-        // before this table sees the field.
-        TySrc::Ref { of, .. } if matches!(**of, TySrc::Str) => Ok(()),
+        // Any reference is ordered by its pointee: the order of a reference is
+        // its pointee's, and `<` on two `&A` is the comparison rustc's
+        // `PartialOrd for &A` forwards to. The walks that call this dereference
+        // a reference field and re-ask about the pointee, so a float or an
+        // unorderable type behind one is still refused there; `&str` keeps its
+        // leaf compare in `ord_value`/`lt_value`, which special-case it. (The
+        // lifetime that would have been written is erased before this table
+        // sees the field — `&OsStr` in clap_lex's `ParsedArg` is the case.)
+        TySrc::Ref { .. } => Ok(()),
         _ if is_string(ty) || is_vec(ty) => Err(Refusal::not_built(format!(
             "a `#[derive({trait_name})]` on `{holder}` with a field of type {}: this build orders integers, `bool`, `char`, `&str` and types with their own `{trait_name}` impl, and has none for this one yet",
             describe(ty)
@@ -876,7 +912,7 @@ fn ord_enum(enumeration: &EnumTree, generics: &str, self_ty: &str) -> Result<Str
                     ),
                 ));
             }
-            if !copied(&field.ty) {
+            if !copied(&field.ty) && !binds_through_ref(&field.ty) {
                 return Err(Refusal::not_built(format!(
                     "a `#[derive(Ord)]` on enum `{}` with a payload of type {} in `{}`: this build binds a payload through a reference by copying it, so only a copied type can be ordered there",
                     enumeration.name,
@@ -972,7 +1008,7 @@ fn lt_value(
     }
     if let Some(container) = container_of(ty) {
         let inner = container.inner();
-        if container_of(inner).is_some() {
+        if container_of(inner).is_some() && !matches!(&container, Container::Boxed(_)) && !matches!(container_of(inner), Some(Container::Boxed(_))) {
             return Err(nested_container(holder, "PartialOrd", ty));
         }
         match container {
@@ -1018,6 +1054,12 @@ fn lt_value(
     }
     ordered(holder, ty, "PartialOrd")?;
     match ty {
+        TySrc::Ref { of, .. } if binds_through_ref(of) => {
+            // As in `eq_value`: compare the references, whose `<` forwards.
+            lines.push(format!("{pad}if {left} < {right} {{ return true; }}"));
+            lines.push(format!("{pad}if {right} < {left} {{ return false; }}"));
+            Ok(())
+        }
         TySrc::Ref { of, .. } if !matches!(**of, TySrc::Str) => {
             lt_value(holder, of, &format!("(*{left})"), &format!("(*{right})"), lines, depth, names)
         }
@@ -1055,7 +1097,7 @@ fn partial_ord_enum(enumeration: &EnumTree, generics: &str, self_ty: &str) -> Re
                     variant.name
                 )));
             }
-            if !copied(&field.ty) {
+            if !copied(&field.ty) && !binds_through_ref(&field.ty) {
                 return Err(Refusal::not_built(format!(
                     "a `#[derive(PartialOrd)]` on enum `{}` with a payload of type {} in `{}`: this build binds a payload through a reference by copying it, so only a copied type can be ordered there",
                     enumeration.name,
@@ -1141,7 +1183,7 @@ fn debug_body(shape: &Shape) -> Result<String, Refusal> {
             for variant in &enumeration.variants {
                 let mut binds = Vec::new();
                 for field in &variant.fields {
-                    if !copied(&field.ty) {
+                    if !copied(&field.ty) && !binds_through_ref(&field.ty) {
                         return Err(Refusal::not_built(format!(
                             "a `#[derive(Debug)]` on enum `{}` with a payload of type {} in `{}`: this build binds a payload through a reference by copying it, so only a copied type (a number, a `bool`, a `char`, a reference or a raw pointer) can be printed there",
                             enumeration.name,
@@ -1183,18 +1225,18 @@ fn debug_body(shape: &Shape) -> Result<String, Refusal> {
 fn debug_check(holder: &str, ty: &TySrc) -> Result<(), Refusal> {
     match container_of(ty) {
         Some(container) => {
-            if container_of(container.inner()).is_some() {
+            // A `Box` is transparent here as in the other walks: the pointee is
+            // printed through a dereference place (`(*self.field)`), which the
+            // formatter reads without moving it — an array behind the box
+            // (`Box<[Mask; 256]>`, memchr's `Finder`) prints element by element
+            // exactly as the array itself does, and a struct behind it through
+            // its own `Debug`. One container inside another that is not a box
+            // on either side keeps the refusal by name.
+            if container_of(container.inner()).is_some()
+                && !matches!(&container, Container::Boxed(_))
+                && !matches!(container_of(container.inner()), Some(Container::Boxed(_)))
+            {
                 return Err(nested_container(holder, "Debug", ty));
-            }
-            // A `Box`'s pointee is printed through a dereference, and this build
-            // reads a *copy* through one: a number, a `bool`, a `char`. A struct
-            // behind a box would be a move out of the allocation, which is refused
-            // here by name rather than written as an impl that cannot compile.
-            if matches!(container, Container::Boxed(_)) && !copied(container.inner()) {
-                return Err(Refusal::not_built(format!(
-                    "a `#[derive(Debug)]` on `{holder}` with a field of type {}: this build prints a `Box`'s pointee only when it is a number, a `bool`, a `char` or a reference — a struct behind a `Box` is a value this build does not read out of the allocation",
-                    describe(ty)
-                )));
             }
             debug_check(holder, container.inner())
         }
@@ -1204,6 +1246,10 @@ fn debug_check(holder: &str, ty: &TySrc) -> Result<(), Refusal> {
             // for a `&str` (quoted and escaped) and for a reference to a type that
             // has a `Debug` impl of its own.
             TySrc::Ref { of, .. } => debug_check(holder, of),
+            // An array whose length is not a literal here (`[u8; CAP]`) prints
+            // by walking it, as a vector does: the length is the type's, and
+            // the walk needs no number this table cannot read.
+            TySrc::Array { elem, .. } => debug_check(holder, elem),
             TySrc::Named(_) | TySrc::Path(_) => Ok(()),
             TySrc::App { name, .. } if name == "String" => Ok(()),
             // A trait object is written through its vtable, and the floor's
@@ -1265,6 +1311,25 @@ fn debug_value(
             debug_value(inner, &format!("(*{place})"), lines, depth, names)?;
         }
         None => match ty {
+            // An array of non-literal length walks by `iter()`, the vector's
+            // loop: the indices are the type's own, not a literal to unroll.
+            TySrc::Array { elem, .. } => {
+                let first = names.next("first");
+                let item = names.next("item");
+                lines.push(format!("{pad}f.write_str(\"[\");"));
+                lines.push(format!("{pad}let mut {first}: bool = true;"));
+                lines.push(format!("{pad}for {item} in {place}.iter() {{"));
+                lines.push(format!("{pad}    if {first} {{ {first} = false; }} else {{ f.write_str(\", \"); }}"));
+                debug_value(elem, &item, lines, depth + 1, names)?;
+                lines.push(format!("{pad}}}"));
+                lines.push(format!("{pad}f.write_str(\"]\");"));
+            }
+            // A reference to a named type prints through the reference itself —
+            // `{:?}` on a `&A` is `A`'s `Debug` forwarded — not through a read
+            // of `*place`, which this build refuses for a non-`Copy` pointee.
+            TySrc::Ref { of, .. } if binds_through_ref(of) => {
+                lines.push(format!("{pad}write!(f, \"{{:?}}\", {place});"));
+            }
             TySrc::Ref { of, .. } if !matches!(**of, TySrc::Str) => {
                 debug_value(of, &format!("(*{place})"), lines, depth, names)?;
             }
@@ -1320,6 +1385,14 @@ fn default_of(shape: &Shape, field: &FieldTree) -> Result<String, Refusal> {
             Some(inner) => default_literal(inner).map(|value| format!("Box::new({value})")),
             None => Err(unsupported("value for an unparameterised `Box`")),
         },
+        // An array's default is its element's, repeated — `[0; CAP]` in
+        // anstyle's `DisplayBuffer`, whose length is a module const the repeat
+        // spelling names exactly as the field type did. The repeat copies the
+        // one default value, so only a copied element's default is written.
+        TySrc::Array { elem, len } => match copied(elem) {
+            true => default_literal(elem).map(|value| format!("[{value}; {}]", len.describe())),
+            false => Err(unsupported(&format!("value for {}", describe(&field.ty)))),
+        },
         // `String` and `Vec` are types the compiler owns, so their default is a
         // constructor this build recognises rather than a path a type answers.
         _ if is_string(&field.ty) => Ok("String::new()".to_owned()),
@@ -1372,7 +1445,7 @@ fn hash_impl(shape: &Shape) -> Result<String, Refusal> {
             for (index, variant) in enumeration.variants.iter().enumerate() {
                 let mut binds = Vec::new();
                 for field in &variant.fields {
-                    if !copied(&field.ty) {
+                    if !copied(&field.ty) && !binds_through_ref(&field.ty) {
                         return Err(Refusal::not_built(format!(
                             "a `#[derive(Hash)]` on enum `{}` with a payload of type {} in `{}`: this build binds a payload through a reference by copying it, so only a copied type can be hashed there",
                             enumeration.name,
@@ -1421,7 +1494,7 @@ fn hash_value(
     let pad = " ".repeat(depth * 4);
     if let Some(container) = container_of(ty) {
         let inner = container.inner();
-        if container_of(inner).is_some() {
+        if container_of(inner).is_some() && !matches!(&container, Container::Boxed(_)) && !matches!(container_of(inner), Some(Container::Boxed(_))) {
             return Err(nested_container(holder, "Hash", ty));
         }
         match container {
@@ -1446,6 +1519,23 @@ fn hash_value(
             }
         }
         return Ok(());
+    }
+    // A reference hashes the value it points at — `Hash for &A` forwards to
+    // `A`'s — which the dereference place writes without moving anything.
+    // (`&str` stays on its own leaf below: `write_str` is `str`'s hash.)
+    if let TySrc::Ref { of, .. } = ty {
+        if !matches!(**of, TySrc::Str) {
+            // A named pointee hashes through the reference itself: a method
+            // receiver that is a dereference (`(*self.inner).hash(..)`) is a
+            // read through a reference, which this build refuses by name,
+            // while the reference's own method call reaches the pointee's
+            // `Hash` by autoderef — rustc's `Hash for &A` forwarding.
+            if matches!(&**of, TySrc::Named(_) | TySrc::Path(_) | TySrc::App { .. }) && !is_string(of) && !is_vec(of) {
+                lines.push(format!("{pad}{value}.hash(state);"));
+                return Ok(());
+            }
+            return hash_value(holder, of, &format!("(*{value})"), lines, depth, names);
+        }
     }
     let unsupported = || {
         Refusal::not_built(format!(

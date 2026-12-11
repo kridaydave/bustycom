@@ -4198,11 +4198,20 @@ impl Builder<'_> {
                 bind(self, Local(*local), Rvalue::Use(Operand::Copy(scrutinee_local)), &mut bound);
             }
             TPat::Variant { bindings, .. } => {
-                for (index, local) in bindings {
+                for (index, local, by_ref) in bindings {
                     let mut projections = through.to_vec();
                     projections.push(Projection::Field(*index));
                     let place = Place { local: scrutinee_local, projections };
-                    bind(self, Local(*local), Rvalue::Read(place), &mut bound);
+                    // A payload bound through a reference holds the field's
+                    // address, not a copy of the field: copying a `String` or a
+                    // struct out of a borrowed scrutinee would be two owners of
+                    // one value. The checker marked that binding when it gave
+                    // the local a reference type.
+                    let value = match by_ref {
+                        true => Rvalue::Borrow(place),
+                        false => Rvalue::Read(place),
+                    };
+                    bind(self, Local(*local), value, &mut bound);
                 }
             }
             TPat::OptionSome(local) => {

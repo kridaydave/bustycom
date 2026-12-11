@@ -50,23 +50,22 @@ fn compile(source: &Path, out: &Path) -> (Option<i32>, String) {
 }
 
 #[test]
-fn a_mod_with_an_attribute_is_refused_by_name() {
-    // `#[path]` moves the file a `mod` names, so the loader cannot honour it by
-    // looking beside the declaring file: refused by name, not reported as a missing
-    // file rustc would have found. (Every *other* attribute on a `mod` is judged like
-    // any other item's — see `a_mod_attribute_that_decides_nothing_is_accepted`.)
+fn a_path_attribute_on_a_mod_reads_the_named_file() {
+    // `#[path]` moves the file a `mod` names, and the loader honours it: the
+    // file the attribute names is read relative to the declaring file, not the
+    // by-name search beside it — proc-macro2's `#[path = "wrapper.rs"] mod imp;`
+    // is the shape. (Every *other* attribute on a `mod` is judged like any other
+    // item's — see `a_mod_attribute_that_decides_nothing_is_accepted`.)
     let dir = std::env::temp_dir().join(format!("bustc-mod-attr-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");
-    std::fs::write(dir.join("main.rs"), "#[path = \"z.rs\"]\nmod a;\n\nfn main() {}\n").expect("the root file");
+    std::fs::write(dir.join("main.rs"), "#[path = \"z.rs\"]\nmod a;\n\nfn main() {\n    a::f();\n}\n").expect("the root file");
     std::fs::write(dir.join("z.rs"), "pub fn f() {}\n").expect("the file the attribute names");
     let out = std::env::temp_dir().join(format!("bustc-mod-attr-out-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&out);
     std::fs::create_dir_all(&out).expect("an output directory");
     let (code, stderr) = compile(&dir.join("main.rs"), &out);
-    assert_eq!(code, Some(1), "an attributed `mod` must be refused:\n{stderr}");
-    assert!(stderr.contains("BUSTY002"), "the refusal must be coded:\n{stderr}");
-    assert!(stderr.contains("`#[path]` on a `mod` item"), "the refusal must name it:\n{stderr}");
+    assert_eq!(code, Some(0), "a `#[path]` module builds from the named file:\n{stderr}");
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&out);
 }

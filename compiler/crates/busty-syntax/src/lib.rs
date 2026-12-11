@@ -6703,6 +6703,15 @@ pub struct BuiltinExpansion {
     /// in scope for its own module and the modules below it, never for a sibling:
     /// `mod tests { macro_rules! m { … } }` does not shadow the file's `m`.
     definition_scopes: Vec<MacroScope>,
+    /// Whether each definition was brought into its scope by a `#[macro_use]`
+    /// module: such a definition lives in another file by construction (the
+    /// module's own file), so the same-file rule in `definition` exempts it —
+    /// the attribute is exactly the reach the source asked for.
+    definition_imported: Vec<bool>,
+    /// While the walk is inside a `#[macro_use] mod`: the module path being
+    /// walked and the scope its definitions are imported into (the parent
+    /// module, at the `mod` item's own place in the walk).
+    macro_use: Option<(Vec<String>, MacroScope)>,
     /// The module path of the items being expanded.
     module: Vec<String>,
     /// How many items the walk has reached, which is how "written before the call"
@@ -6767,16 +6776,17 @@ impl BuiltinExpansion {
         self.definitions
             .iter()
             .zip(self.definition_scopes.iter())
+            .zip(self.definition_imported.iter())
             .rev()
-            .find(|(def, scope)| {
+            .find(|((def, scope), imported)| {
                 def.name == name
-                    && def.span.file == at.file
+                    && (def.span.file == at.file || **imported)
                     && match &self.context {
                         Some(caller) => scope.visible_in(caller),
                         None => true,
                     }
             })
-            .map(|(def, _)| def)
+            .map(|((def, _), _)| def)
     }
 
     /// The place the next item the walk reaches holds.
@@ -6806,11 +6816,23 @@ impl BuiltinExpansion {
         match syn::parse2::<syn::ItemMacro>(item.tokens.clone()) {
             Ok(parsed) => {
                 self.definitions.push(macro_rules::Definition::read(name, item.span, parsed.mac.tokens));
-                self.definition_scopes
-                    .push(self.context.clone().unwrap_or(MacroScope {
+                // A definition written directly in a `#[macro_use]` module is
+                // imported into the parent module at the `mod` item's place —
+                // that is what the attribute means — so it is recorded under
+                // the parent scope, from another file.
+                let imported = self
+                    .macro_use
+                    .as_ref()
+                    .is_some_and(|(path, _)| self.module == *path);
+                let scope = match (&self.macro_use, imported) {
+                    (Some((_, scope)), true) => scope.clone(),
+                    _ => self.context.clone().unwrap_or(MacroScope {
                         modules: self.module.clone(),
                         seq: self.position,
-                    }));
+                    }),
+                };
+                self.definition_scopes.push(scope);
+                self.definition_imported.push(imported);
             }
             Err(err) => diags.error(
                 busty_diag::Code::UNSUPPORTED,
@@ -7542,9 +7564,21 @@ impl BuiltinExpansion {
                 ItemKind::Mod => {
                     if let ItemData::Mod(tree) = &mut items[at].data {
                         if let Some(nested) = &mut tree.items {
+                            // `#[macro_use] mod m;` imports m's own definitions
+                            // into this module from this item on — recorded by
+                            // `define` under this scope while the walk is in m.
+                            let saved = self.macro_use.take();
+                            if tree.attrs.has("macro_use") {
+                                let seq = self.context.as_ref().map(|scope| scope.seq).unwrap_or(0);
+                                self.macro_use = Some((
+                                    self.module.iter().cloned().chain(std::iter::once(tree.name.clone())).collect(),
+                                    MacroScope { modules: self.module.clone(), seq },
+                                ));
+                            }
                             self.module.push(tree.name.clone());
                             self.expand_items(nested, diags, depth);
                             self.module.pop();
+                            self.macro_use = saved;
                         }
                     }
                     at += 1;
