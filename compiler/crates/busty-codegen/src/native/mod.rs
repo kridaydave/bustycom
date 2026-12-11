@@ -291,6 +291,171 @@ exit:
         assert!(String::from_utf8_lossy(&out2.stdout).contains("main"));
     }
     #[test]
+    fn ar_streaming_matches_in_memory() {
+        // The disk-to-disk writer must produce byte-for-byte the archive the
+        // in-memory builder produces, for short and long member names alike:
+        // the streaming offsets are computed from metadata, not payloads.
+        let obj = compile_ir("define i32 @main() { entry: ret i32 0 }");
+        let obj2 = compile_ir("define i32 @second_function() { entry: ret i32 7 }");
+        let syms1 = ar::symbols_of(&obj);
+        let syms2 = ar::symbols_of(&obj2);
+        let dir = std::env::temp_dir().join(format!("busty-ar-stream-{}-{}", std::process::id(), "x"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("main.o"); let f2 = dir.join("a_very_long_member_name_here.o");
+        std::fs::write(&f1, &obj).unwrap();
+        std::fs::write(&f2, &obj2).unwrap();
+        let members = vec![
+            ar::Member { name: "main.o".into(), data: obj.clone(), mtime: 0 },
+            ar::Member { name: "a_very_long_member_name_here.o".into(), data: obj2.clone(), mtime: 0 },
+        ];
+        let mut idx: Vec<(String, usize)> = Vec::new();
+        for s in &syms1 { idx.push((s.clone(), 0)); }
+        for s in &syms2 { idx.push((s.clone(), 1)); }
+        let expected = ar::build_archive(&members, &idx);
+        let slot2 = format!("{}/{}", dir.display(), "a_very_long_member_name_here.o");
+        let mrefs = vec![
+            ar::MemberRef { name: "main.o".into(), path: Some(f1.to_str().unwrap()), bytes: &[], mtime: 0 },
+            ar::MemberRef { name: "a_very_long_member_name_here.o".into(), path: Some(slot2.as_str()), bytes: &[], mtime: 0 },
+        ];
+        let out_path = dir.join("libstream.a");
+        ar::archive_files_to(&out_path, &mrefs).unwrap();
+        let got = std::fs::read(&out_path).unwrap();
+        assert_eq!(got, expected, "streaming archive differs from in-memory archive");
+        // ...and GNU ar still reads the streamed form back.
+        let out = std::process::Command::new("ar").arg("t").arg(&out_path).output().unwrap();
+        let listing = String::from_utf8_lossy(&out.stdout);
+        assert!(listing.contains("main.o") && listing.contains("a_very_long_member_name_here.o"), "{listing}");
+    }
+    #[test]
+    fn small_adt_in_field_keeps_its_bytes() {
+        // A struct of eight bytes or less is a value, not a pointer: the bytes of
+        // its fields are what a read of the containing struct must find.
+        let ir = r#"
+%adt109 = type { i8, i32 }
+%adt484 = type { i32, {}, %adt109 }
+declare i32 @printf(ptr, ...)
+@.fmt = private unnamed_addr constant [10 x i8] c"%d %d %d\0A\00"
+define i32 @main() {
+entry:
+  %e = alloca %adt109
+  %r = alloca %adt484
+  %x = insertvalue %adt109 undef, i8 2, 0
+  %y = insertvalue %adt109 %x, i32 17, 1
+  store %adt109 %y, ptr %e
+  %m = load %adt109, ptr %e
+  %t = insertvalue %adt484 undef, i32 1, 0
+  %s = insertvalue %adt484 %t, %adt109 %m, 2
+  store %adt484 %s, ptr %r
+  %g = getelementptr inbounds %adt484, ptr %r, i32 0, i32 2
+  %v = load %adt109, ptr %g
+  %kind = extractvalue %adt109 %v, 0
+  %raw = extractvalue %adt109 %v, 1
+  %k32 = zext i8 %kind to i32
+  %p = call i32 (ptr, ...) @printf(ptr @.fmt, i32 %k32, i32 %raw, i32 3)
+  ret i32 0
+}
+"#;
+        let (code, out) = link_and_run(&compile_ir(ir), "smalladt");
+        assert_eq!((code, out.as_str()), (0, "2 17 3\n"));
+    }
+
+    #[test]
+    fn extractvalue_of_a_literal() {
+        let ir = r#"
+declare i32 @printf(ptr, ...)
+@.fmt = private unnamed_addr constant [4 x i8] c"%s\0A\00"
+@s = private unnamed_addr constant [6 x i8] c"hello\00"
+define i32 @main() {
+entry:
+  %p = extractvalue { ptr, i64 } { ptr @s, i64 5 }, 0
+  %c = call i32 (ptr, ...) @printf(ptr @.fmt, ptr %p)
+  ret i32 0
+}
+"#;
+        let (code, out) = link_and_run(&compile_ir(ir), "litfield");
+        assert_eq!((code, out.as_str()), (0, "hello\n"));
+    }
+
+
+
+    #[test]
+    fn wide_integer_argument_and_division() {
+        // A 128-bit constant is passed to a callee as sixteen bytes, and the
+        // division it takes is libgcc's `__udivti3` with both halves in place.
+        let ir = r#"
+declare i32 @printf(ptr, ...)
+@.fmt = private unnamed_addr constant [6 x i8] c"%lx %lx\0A\00"
+define internal i64 @half(i128 %v) {
+entry:
+  %q = udiv i128 %v, 10
+  %lo = trunc i128 %q to i64
+  ret i64 %lo
+}
+define i32 @main() {
+entry:
+  %r = call i64 @half(i128 100)
+  %p = call i32 (ptr, ...) @printf(ptr @.fmt, i64 %r, i64 0)
+  ret i32 0
+}
+"#;
+        let (code, out) = link_and_run(&compile_ir(ir), "probe128");
+        assert_eq!((code, out.as_str()), (0, "a 0\n"));
+    }
+
+
+    #[test]
+    fn wide_integer_loop_exit() {
+        // A sixteen-byte phi carried round a loop, and the equality that ends it:
+        // the two words of a 128-bit value are compared as one number.
+        let ir = r#"
+declare i32 @printf(ptr, ...)
+@.fmt = private unnamed_addr constant [10 x i8] c"%ld %ld\0A\00"
+define i32 @main() {
+entry:
+  br label %head
+head:
+  %v1 = phi i128 [ 100, %entry ], [ %q, %head ]
+  %q = udiv i128 %v1, 10
+  %zero = icmp eq i128 %q, 0
+  br i1 %zero, label %done, label %head
+done:
+  %lo = trunc i128 %v1 to i64
+  %loq = trunc i128 %q to i64
+  %p = call i32 (ptr, ...) @printf(ptr @.fmt, i64 %lo, i64 %loq)
+  ret i32 0
+}
+"#;
+        let (code, out) = link_and_run(&compile_ir(ir), "probe128loop");
+        assert_eq!((code, out.as_str()), (0, "1 0\n"));
+    }
+
+
+    #[test]
+    fn aggregate_return_writes_through_the_return_pointer() {
+        // A struct return copies into the caller's buffer: materializing the
+        // value must not leave the return pointer pointing at the temporary.
+        let ir = r#"
+declare i32 @printf(ptr, ...)
+@.fmt = private unnamed_addr constant [4 x i8] c"%.*s\0A\00"
+@s = private unnamed_addr constant [5 x i8] c"wide\00"
+define { ptr, i64 } @mk() {
+entry:
+  ret { ptr, i64 } { ptr @s, i64 4 }
+}
+define i32 @main() {
+entry:
+  %v = call { ptr, i64 } @mk()
+  %p = extractvalue { ptr, i64 } %v, 0
+  %n = extractvalue { ptr, i64 } %v, 1
+  %c = call i32 (ptr, ...) @printf(ptr @.fmt, i64 %n, ptr %p)
+  ret i32 0
+}
+"#;
+        let (code, out) = link_and_run(&compile_ir(ir), "proberet");
+        assert_eq!((code, out.as_str()), (0, "wide\n"));
+    }
+
+    #[test]
     fn elf_is_et_rel() {
         let obj = compile_ir("define i32 @main() { entry: ret i32 0 }");
         assert_eq!(&obj[0..4], b"\x7fELF");

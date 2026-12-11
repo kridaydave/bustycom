@@ -212,10 +212,17 @@ pub fn decode_c_string(s: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::new(); let mut chars = inner.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\\' {
-            let h1 = chars.next().ok_or("bad escape")?;
-            let h2 = chars.next().ok_or("bad escape")?;
-            let hex = format!("{}{}", h1, h2);
-            out.push(u8::from_str_radix(&hex, 16).map_err(|_| "bad hex escape")?);
+            // A backslash is written either as itself or as two hex digits, and
+            // both spellings mean the same byte.
+            match chars.peek().copied() {
+                Some('\\') | Some('"') => { let lit = chars.next().unwrap(); out.push(lit as u8); }
+                _ => {
+                    let h1 = chars.next().ok_or("bad escape")?;
+                    let h2 = chars.next().ok_or("bad escape")?;
+                    let hex = format!("{}{}", h1, h2);
+                    out.push(u8::from_str_radix(&hex, 16).map_err(|_| "bad hex escape")?);
+                }
+            }
         } else { let mut buf=[0u8;4]; out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes()); }
     }
     Ok(out)
@@ -453,19 +460,17 @@ fn parse_instr(s: &str) -> Result<Instr, String> {
         let mut toks = rest.splitn(2, ' ');
         let op = toks.next().unwrap_or("").to_string();
         let r2 = toks.next().unwrap_or("");
-        let (pty, pop, _) = parse_typed_value(r2.trim_matches(|c| c==' '))?;
-        let _ = pty;
-        // format: atomicrmw add ptr %p, i64 %v seq_cst  -- parse_typed_value on "ptr %p, i64 %v seq_cst" fails comma; handle manually
+        // format: atomicrmw add ptr %p, i64 %v seq_cst -- split on the top-level
+        // comma; a typed-value parse of "ptr %p, ..." fails on the comma.
         let segs = split_top_comma(r2);
-        let (_, ptr_op, _) = parse_typed_value(segs[0].trim().trim_start_matches("ptr "))?;
+        let ptr_op = parse_value_str(segs[0].trim().trim_start_matches("ptr ").trim(), &Ty::Ptr)?;
         let (vty, vop, _) = parse_typed_value(strip_ordering(segs[1].trim()))?;
-        let _ = (pty,pop);
         return Ok(Instr::AtomicRmw{ dest, op, ptr: ptr_op, val_ty: vty, val: vop });
     }
     if body0.starts_with("cmpxchg ") {
         let rest = body0[8..].trim();
         let segs = split_top_comma(rest);
-        let (_, ptr_op, _) = parse_typed_value(segs[0].trim().trim_start_matches("ptr "))?;
+        let ptr_op = parse_value_str(segs[0].trim().trim_start_matches("ptr ").trim(), &Ty::Ptr)?;
         let (ty, cmp_op, _) = parse_typed_value(segs[1].trim())?;
         let (_, new_op, _) = parse_typed_value(strip_ordering(segs[2].trim()))?;
         let pair_ty = Ty::Struct(vec![ty.clone(), Ty::I1]);
@@ -846,6 +851,11 @@ pub struct FnCtx<'a> {
     pub phi_map: std::collections::HashMap<String, Vec<(String, Ty, Vec<(Operand,String)>)>>,
     pub cur_block: String,
     pub alloca_vars: std::collections::HashSet<String>,
+    // The most bytes each `__ntmpN` slot has had materialized into it. The pool
+    // is laid out from what the slots actually hold, not from the widest type in
+    // the function: an array of ten thousand words through one temp would
+    // otherwise put eighty kilobytes behind every slot the function has.
+    pub tmp_sizes: std::collections::HashMap<u32, u64>,
 }
 impl<'a> FnCtx<'a> {
     pub fn sz(&self, t: &Ty) -> u64 { let mut s=Vec::new(); self.layouts.size_align(t,&mut s).0 }
@@ -921,7 +931,7 @@ impl<'a> FnCtx<'a> {
     pub fn load_f32_imm(&mut self, f: f32) {
         self.asm.mov_r32_imm32(RAX, f.to_bits() as i32);
         // movss xmm0, eax: F3 0F 6E C0 (movd xmm, r32). Emit raw with correct REX handling for rax only.
-        self.asm.raw(&[0xF3, 0x0F, 0x6E, 0xC0]);
+        self.asm.raw(&[0x66, 0x0F, 0x6E, 0xC0]);
     }
     pub fn eval_constexpr(&self, ce: &ConstExpr) -> i128 {
         match ce {
@@ -992,6 +1002,24 @@ impl<'a> FnCtx<'a> {
     pub fn mov_to_reg(&mut self, dst: u32, src: u32) { if dst != src { self.asm.mov_r64_r64(dst, src); } }
     // materialize operand (any ty) into slot `dest` (already allocated), via rax/xmm0 or memcpy
     pub fn materialize_to_slot(&mut self, dest: &str, ty: &Ty, op: &Operand) -> Result<(), String> {
+        self.note_tmp_size(dest, ty);
+        // A 128-bit value is one of the aggregates (sixteen bytes), so it is
+        // matched before that branch: its operands are read as a low/high pair,
+        // and a constant is a value, not a pointer that `load_val` would zero.
+        if matches!(ty, Ty::I128) {
+            match op {
+                Operand::Var(v) => { let so=self.slot(v); self.asm.mov_r64_mem(RDX, Mem::BaseDisp(RBP,so+8)); self.asm.mov_r64_mem(RAX, Mem::BaseDisp(RBP,so)); }
+                Operand::Global(g) => { self.asm.lea_sym(RAX, g, RelocKind::Pc32); self.asm.mov_r64_r64(R11, RAX); self.asm.mov_r64_mem(RAX, Mem::Base(R11)); self.asm.mov_r64_mem(RDX, Mem::BaseDisp(R11, 8)); }
+                Operand::Undef|Operand::Poison|Operand::ZeroInit|Operand::Null => { self.asm.xor_eax_eax(); self.asm.xor_r64_r64(RDX, RDX); }
+                Operand::Int(x) => { self.asm.mov_r64_imm64(RAX, *x as u64); self.asm.mov_r64_imm64(RDX, (*x >> 64) as u64); }
+                Operand::UInt(x) => { self.asm.mov_r64_imm64(RAX, *x as u64); self.asm.mov_r64_imm64(RDX, (*x >> 64) as u64); }
+                _ => { self.load_val(op, &Ty::I64); self.asm.mov_r64_r64(RDX, RAX); self.asm.cmp_r64_imm32(RAX, 0); let l1=self.fresh_label(); let l2=self.fresh_label(); self.asm.jcc_label(cc_ge(), &l1); self.asm.mov_r64_imm64(RDX, u64::MAX); self.asm.jmp_label(&l2); self.asm.label(&l1); self.asm.mov_r64_imm32(RDX,0); self.asm.label(&l2); }
+            }
+            let doff=self.slot(dest);
+            self.asm.mov_mem_r64(Mem::BaseDisp(RBP,doff), RAX);
+            self.asm.mov_mem_r64(Mem::BaseDisp(RBP,doff+8), RDX);
+            return Ok(());
+        }
         if self.is_agg(ty) {
             let dsz = self.sz(ty);
             match op {
@@ -1007,15 +1035,20 @@ impl<'a> FnCtx<'a> {
                     let doff=self.slot(dest);
                     self.asm.lea_r64_mem(RDI, Mem::BaseDisp(RBP,doff));
                     self.asm.xor_eax_eax();
-                    // store rcx bytes zero via loop in r11 counter
+                    // every byte of the value, not just its eight-byte pieces: a
+                    // twelve-byte struct is eight and four, and the four is a byte
+                    // of the value as much as the eight is.
                     let mut left = dsz as i64;
-                    let mut off: i64 = 0;
                     while left > 0 {
-                        let chunk = left.min(8);
-                        if chunk==8 { self.asm.mov_mem_r64(Mem::BaseIdxDisp(RDI, RAX, 0), RAX); }
+                        let chunk = if left >= 8 { 8 } else if left >= 4 { 4 } else if left >= 2 { 2 } else { 1 };
+                        match chunk {
+                            8 => self.asm.mov_mem_r64(Mem::BaseIdxDisp(RDI, RAX, 0), RAX),
+                            4 => self.asm.mov_mem_r32(Mem::BaseIdxDisp(RDI, RAX, 0), RAX),
+                            2 => self.asm.mov_mem_r16(Mem::BaseIdxDisp(RDI, RAX, 0), RAX),
+                            _ => self.asm.mov_mem_r8(Mem::BaseIdxDisp(RDI, RAX, 0), RAX),
+                        }
                         self.asm.add_r64_imm32(RDI, chunk as i32);
-                        left -= chunk; off += chunk;
-                        let _=off;
+                        left -= chunk;
                     }
                     return Ok(());
                 }
@@ -1046,17 +1079,6 @@ impl<'a> FnCtx<'a> {
         if ty.is_float() {
             self.load_val(op, ty); // xmm0
             self.store_xmm0_to_slot(dest, ty);
-            return Ok(());
-        }
-        if matches!(ty, Ty::I128) {
-            // operand may be Var(i128 slot), Int, or expr result already? load_val agg path gives addr in rax for Var; for Int gives imm64 lo only.
-            match op {
-                Operand::Var(v) => { let so=self.slot(v); self.asm.mov_r64_mem(RDX, Mem::BaseDisp(RBP,so+8)); self.asm.mov_r64_mem(RAX, Mem::BaseDisp(RBP,so)); }
-                _ => { self.load_val(op, &Ty::I64); self.asm.mov_r64_r64(RDX, RAX); self.asm.cmp_r64_imm32(RAX, 0); /* sign-extend hi */ let l1=self.fresh_label(); let l2=self.fresh_label(); self.asm.jcc_label(cc_ge(), &l1); self.asm.mov_r64_imm64(RDX, u64::MAX); self.asm.jmp_label(&l2); self.asm.label(&l1); self.asm.mov_r64_imm32(RDX,0); self.asm.label(&l2); }
-            }
-            let doff=self.slot(dest);
-            self.asm.mov_mem_r64(Mem::BaseDisp(RBP,doff), RAX);
-            self.asm.mov_mem_r64(Mem::BaseDisp(RBP,doff+8), RDX);
             return Ok(());
         }
         self.load_val(op, ty);
@@ -1099,7 +1121,17 @@ impl<'a> FnCtx<'a> {
         }
     }
     pub fn field_offset_of(&self, ty: &Ty, idx: u32) -> (u64, Ty) { self.layouts.field_offset(ty, idx) }
+    // `__ntmpN` slots are laid out by the counting pass from the widest value each
+    // one ever holds, so every write into one says how wide that value is.
+    fn note_tmp_size(&mut self, dest: &str, ty: &Ty) {
+        if let Some(n) = dest.strip_prefix("__ntmp").and_then(|s| s.parse::<u32>().ok()) {
+            let need = self.sz(ty).max(8);
+            let e = self.tmp_sizes.entry(n).or_insert(0);
+            if need > *e { *e = need; }
+        }
+    }
     pub fn alloc_tmp_slot(&mut self, name: &str, ty: &Ty) -> i32 {
+        self.note_tmp_size(name, ty);
         // slots preallocated for all vars + temps discovered in prepass; this is fallback (should be preallocated)
         if let Some(o) = self.slots.get(name) { return *o; }
         // grow frame: bump frame_size (prologue already emitted? temps preallocated in prepass, so unreachable in practice)
@@ -1138,6 +1170,29 @@ impl<'a> FnCtx<'a> {
 pub struct LoweredFn { pub code: Vec<u8>, pub relocs: Vec<Reloc>, pub func_size: u64 }
 
 pub fn lower_define(def: &Define, layouts: &Layouts, declares: &HashMap<String, Declare>, defines_sig: &HashMap<String,(Ty,Vec<Ty>,bool)>, globals_set: &std::collections::HashSet<String>) -> Result<LoweredFn, String> {
+    // The temp pool's shape is only known once the body has been lowered — how
+    // many temps it asks for and how wide each one is — and a body that outgrows
+    // its pool would write past the frame into the saved registers. So lay the
+    // body out once to learn both, then again with a pool that fits. The first
+    // pass's code is discarded; only the count and the widths are kept.
+    let (_, needed, sizes) = lower_define_pass(def, layouts, declares, defines_sig, globals_set, TEMP_POOL_MIN, &std::collections::HashMap::new())?;
+    let pool = (needed as usize).max(TEMP_POOL_MIN);
+    let (fnout, again, grown) = lower_define_pass(def, layouts, declares, defines_sig, globals_set, pool, &sizes)?;
+    if again as usize > pool { return Err(format!("{} outgrew its temp pool: {again} temps for {pool} slots", def.name)); }
+    // A slot is sized from what the counting pass saw it hold; a second pass that
+    // asked a slot for more than it was given would be writing over its
+    // neighbour, so it is an error rather than silent corruption.
+    for (slot, want) in &grown {
+        if *want > sizes.get(slot).copied().unwrap_or(0) {
+            return Err(format!("{}: temp slot {slot} needed {want} bytes, pool laid out {} for it", def.name, sizes.get(slot).copied().unwrap_or(0)));
+        }
+    }
+    Ok(fnout)
+}
+
+const TEMP_POOL_MIN: usize = 64;
+
+fn lower_define_pass(def: &Define, layouts: &Layouts, declares: &HashMap<String, Declare>, defines_sig: &HashMap<String,(Ty,Vec<Ty>,bool)>, globals_set: &std::collections::HashSet<String>, pool: usize, tmp_sizes: &std::collections::HashMap<u32,u64>) -> Result<(LoweredFn, u32, std::collections::HashMap<u32,u64>), String> {
     let mut asm = Asm::new();
     // prepass: collect slots: params, allocas, SSA dests, temps created during instr lowering (named __ntmpN known only dynamically)
     // Strategy: two-phase: first scan for slot names & sizes with a dummy counter replicating tmp creation order is fragile.
@@ -1149,14 +1204,24 @@ pub fn lower_define(def: &Define, layouts: &Layouts, declares: &HashMap<String, 
     let mut scan_sz = |t: &Ty, layouts: &Layouts| -> u64 { let mut s=Vec::new(); let v=layouts.size_align(t,&mut s).0; if v>max_sz { /* updated outside */ } v };
     let _ = &mut scan_sz;
     let szof = |t: &Ty| -> u64 { let mut s=Vec::new(); layouts.size_align(t,&mut s).0.max(1) };
-    for (_, t) in def.blocks.iter().flat_map(|b| b.instrs.iter()).flat_map(|i| instr_dest_ty(i)) { max_sz = max_sz.max(szof(&t)); }
+    // An `alloca` is already its own slot and is never copied through the temp
+    // pool, so it must not size the pool: one 4 KiB buffer in a function would
+    // otherwise put 4 KiB behind every one of the pool's 320 slots.
+    for ins in def.blocks.iter().flat_map(|b| b.instrs.iter()) {
+        if matches!(ins, Instr::Alloca{..}) { continue; }
+        for (_, t) in instr_dest_ty(ins) { max_sz = max_sz.max(szof(&t)); }
+    }
     // params slots (values)
     let mut frame: i32 = 0;
     let mut alloc_slot = |slots: &mut HashMap<String,i32>, slot_ty: &mut HashMap<String,Ty>, frame: &mut i32, name: &str, ty: &Ty| {
         if slots.contains_key(name) { return; }
         let mut seen=Vec::new(); let (sz, al) = layouts.size_align(ty, &mut seen);
+        // A slot holds one value and is never packed beside another, while every
+        // scalar is moved as a full register: a four-byte struct is stored and
+        // loaded as eight bytes, so the slot it lives in is at least eight wide
+        // and the store cannot reach into its neighbour's.
         let al = al.max(1);
-        *frame = ((*frame + al as i32 - 1) / al as i32) * al as i32 + sz.max(1) as i32;
+        *frame = ((*frame + al as i32 - 1) / al as i32) * al as i32 + sz.max(8) as i32;
         // slot offset = -(*frame) gives [rbp - frame] as base of variable (size bytes)
         slots.insert(name.to_string(), -*frame);
         slot_ty.insert(name.to_string(), ty.clone());
@@ -1189,15 +1254,19 @@ pub fn lower_define(def: &Define, layouts: &Layouts, declares: &HashMap<String, 
         } }
         for (n,ty) in extra { alloc_slot(&mut slots,&mut slot_ty,&mut frame,&n,&ty); max_sz = max_sz.max(szof(&ty)); }
     }
-    // temp pool slots size=max_sz (align 16)
+    // Temp pool: each slot is sized by what the counting pass saw it hold
+    // (tmp_sizes, empty on the first pass). The first pass falls back to
+    // max_sz so its discarded code is still well-formed; the second pass --
+    // the one that ships -- sizes each slot by its own max materialized
+    // width, so a [0;10000] array through one temp costs one wide slot, not
+    // a wide slot times every temp the function asks for.
     let tmp_base = frame;
-    for i in 1..=320 {
-        let sz = max_sz.next_multiple_of(16).max(16) as i32;
+    for i in 1..=pool {
+        let need = tmp_sizes.get(&(i as u32)).copied().unwrap_or(max_sz).max(16);
+        let sz = need.next_multiple_of(16).max(16) as i32;
         frame += sz;
-        slots.insert(format!("__ntmp{i}"), -frame + (sz - max_sz as i32).max(0) * 0); // base at bottom of its region: value occupies [rbp+off, +sz_used)
-        // simpler: slot var base = -(frame) + (sz_region - sz_used)?? materialize uses [rbp+slot] as base and writes sz bytes upward; region must start at slot. So slot = -(cumulative) and region extends upward beyond rbp-slot? No: locals region is [rbp-frame, rbp). A var at offset o (neg) occupies [rbp+o, rbp+o+sz). Regions must not overlap: allocate descending.
-        // Our alloc: frame grows, slot=-frame_after_adding_sz, occupies [rbp-frame_after, rbp-frame_before). Good.
-        slot_ty.insert(format!("__ntmp{i}"), Ty::Array(max_sz, Box::new(Ty::I8)));
+        slots.insert(format!("__ntmp{i}"), -frame);
+        slot_ty.insert(format!("__ntmp{i}"), Ty::Array(need, Box::new(Ty::I8)));
     }
     let _ = tmp_base;
     // hidden sret / incoming aggregate param slots handled via param classification in prologue (params that are agg ptrs stored)
@@ -1206,7 +1275,7 @@ pub fn lower_define(def: &Define, layouts: &Layouts, declares: &HashMap<String, 
     let is_main = def.name == "main";
     let ret_agg = is_main == false && is_agg_ty(&def.ret, layouts);
     let label_prefix = sanitize_label(&def.name);
-    let mut ctx = FnCtx { asm: &mut asm, layouts: Layouts{ named: layouts.named.clone() }, slots, slot_ty, frame_size, is_main, sret_off: None, ret_ty: def.ret.clone(), label_prefix: label_prefix.clone(), tmp_counter: 100, declares: declares.clone(), defines_sig: defines_sig.clone(), globals_set: globals_set.clone(), phi_map: std::collections::HashMap::new(), cur_block: String::new(), alloca_vars: def.blocks.iter().flat_map(|b| b.instrs.iter()).filter_map(|i| if let Instr::Alloca{dest,..}=i {Some(dest.clone())} else {None}).collect() };
+    let mut ctx = FnCtx { asm: &mut asm, layouts: Layouts{ named: layouts.named.clone() }, slots, slot_ty, frame_size, is_main, sret_off: None, ret_ty: def.ret.clone(), label_prefix: label_prefix.clone(), tmp_counter: 100, tmp_sizes: std::collections::HashMap::new(), declares: declares.clone(), defines_sig: defines_sig.clone(), globals_set: globals_set.clone(), phi_map: std::collections::HashMap::new(), cur_block: String::new(), alloca_vars: def.blocks.iter().flat_map(|b| b.instrs.iter()).filter_map(|i| if let Instr::Alloca{dest,..}=i {Some(dest.clone())} else {None}).collect() };
     // prologue
     ctx.asm.push_r(RBP);
     ctx.asm.mov_r64_r64(RBP, RSP);
@@ -1225,8 +1294,9 @@ pub fn lower_define(def: &Define, layouts: &Layouts, declares: &HashMap<String, 
         for ins in &block.instrs { lower_instr(&mut ctx, ins)?; }
     }
     let fsz = ctx.asm.here() as u64;
+    let needed = ctx.tmp_counter;
     ctx.asm.finish_fixups()?;
-    Ok(LoweredFn{ code: std::mem::take(&mut ctx.asm.code), relocs: ctx.asm.relocs.clone(), func_size: fsz })
+    Ok((LoweredFn{ code: std::mem::take(&mut ctx.asm.code), relocs: ctx.asm.relocs.clone(), func_size: fsz }, needed, std::mem::take(&mut ctx.tmp_sizes)))
 }
 fn sanitize_label(s: &str) -> String { s.chars().map(|c| if c.is_ascii_alphanumeric()||c=='_'||c=='.' {c} else {'_'}).collect() }
 pub fn is_agg_ty(t: &Ty, layouts: &Layouts) -> bool {
@@ -1247,6 +1317,7 @@ fn instr_dest_ty(ins: &Instr) -> Vec<(String,Ty)> {
         Instr::Extract{dest,..} => vec![],
         Instr::Insert{dest,ty,..} => vec![(dest.clone(), ty.clone())],
         Instr::Cmpxchg{dest,..} => vec![],
+        Instr::AtomicRmw{dest:Some(d),val_ty,..} => vec![(d.clone(), val_ty.clone())],
         _ => vec![],
     }
 }
@@ -1491,8 +1562,8 @@ fn lower_binop(ctx: &mut FnCtx, dest: &str, op: &str, ty: &Ty, a: &Operand, b: &
     if matches!(ty, Ty::I128) { return lower_binop128(ctx,dest,op,ty,a,b); }
     // rax = a, rdx = b (preserve: load a->r11? use rcx for b)
     // load b into RCX first (load_val uses rax), then a into RAX, op rax, rcx
-    ctx.load_val(b, ty); ctx.mov_to_reg(RCX, RAX);
-    ctx.load_val(a, ty);
+    ctx.load_val(b, ty); if matches!(op,"sdiv"|"srem") { sign_extend_int(ctx, ty, RAX); } ctx.mov_to_reg(RCX, RAX);
+    ctx.load_val(a, ty); if matches!(op,"sdiv"|"srem") { sign_extend_int(ctx, ty, RAX); }
     match op {
         "add" => ctx.asm.add_r64_r64(RAX, RCX),
         "sub" => ctx.asm.sub_r64_r64(RAX, RCX),
@@ -1525,7 +1596,7 @@ fn lower_binop(ctx: &mut FnCtx, dest: &str, op: &str, ty: &Ty, a: &Operand, b: &
         "fneg" => unreachable!(),
         _ => return Err(format!("binop {op}")),
     }
-    mask_int(ctx, ty, RAX);
+    if matches!(op,"sdiv"|"srem") && is_narrow_int(ty) { sign_extend_int(ctx, ty, RAX); } else { mask_int(ctx, ty, RAX); }
     ctx.store_rax_to_slot(dest, ty);
     Ok(())
 }
@@ -1541,17 +1612,16 @@ fn lower_fbinop(ctx: &mut FnCtx, dest: &str, op: &str, ty: &Ty, a: &Operand, b: 
             ctx.asm.mock_xor_sign64();
             ctx.asm.movq_xmm_r64b(0,RAX);
         } else {
-            ctx.asm.mov_r32_mem(RAX, Mem::Base(RSP)); // placeholder replaced below
-            // proper: movd eax,xmm0 (66 0F 7E C0 via movq_r64_xmm 32-bit variant) -- use raw
-            ctx.asm.raw(&[0x66,0x0F,0x7E,0xC0]);
-            ctx.asm.xor_r64_r64(RAX,RAX);
-            ctx.asm.raw(&[0xF3,0x0F,0x7E,0xC0]);
+            ctx.asm.raw(&[0x66,0x0F,0x7E,0xC0]); /* movd eax,xmm0 */
+            ctx.asm.mov_r32_imm32(RCX, i32::MIN);
+            ctx.asm.xor_r64_r64(RAX, RCX);
+            ctx.asm.raw(&[0x66,0x0F,0x6E,0xC0]); /* movd xmm0,eax */
         }
         ctx.store_xmm0_to_slot(dest, ty);
         return Ok(());
     }
     // xmm1 = b
-    match b { Operand::Var(v) => { let o=ctx.slot(v); if matches!(ty,Ty::Float){ctx.asm.movss_xmm_mem(1,Mem::BaseDisp(RBP,o));} else {ctx.asm.movsd_xmm_mem(1,Mem::BaseDisp(RBP,o));} }, Operand::Float(f) => { if matches!(ty,Ty::Float){ ctx.asm.mov_r32_imm32(RAX, (*f as f32).to_bits() as i32); ctx.asm.raw(&[0xF3,0x0F,0x6E,0xC8]); /* movd xmm1,eax */ } else { ctx.load_imm64(f.to_bits()); ctx.asm.movq_xmm_r64b(1,RAX); } }, _ => { ctx.load_val(b,ty); ctx.asm.raw(&[0x66,0x0F,0x28,0xC8]); /* movapd xmm1,xmm0 */ } }
+    match b { Operand::Var(v) => { let o=ctx.slot(v); if matches!(ty,Ty::Float){ctx.asm.movss_xmm_mem(1,Mem::BaseDisp(RBP,o));} else {ctx.asm.movsd_xmm_mem(1,Mem::BaseDisp(RBP,o));} }, Operand::Float(f) => { if matches!(ty,Ty::Float){ ctx.asm.mov_r32_imm32(RAX, (*f as f32).to_bits() as i32); ctx.asm.raw(&[0x66,0x0F,0x6E,0xC8]); /* movd xmm1,eax */ } else { ctx.load_imm64(f.to_bits()); ctx.asm.movq_xmm_r64b(1,RAX); } }, _ => { ctx.load_val(b,ty); ctx.asm.raw(&[0x66,0x0F,0x28,0xC8]); /* movapd xmm1,xmm0 */ } }
     ctx.load_val(a, ty); // xmm0
     match op {
         "fadd" => if matches!(ty,Ty::Float){ctx.asm.addss(0,1);}else{ctx.asm.addsd(0,1);},
@@ -1572,26 +1642,41 @@ fn lower_fbinop(ctx: &mut FnCtx, dest: &str, op: &str, ty: &Ty, a: &Operand, b: 
 }
 fn lower_icmp(ctx: &mut FnCtx, dest: &str, pred: &str, ty: &Ty, a: &Operand, b: &Operand) -> Result<(),String> {
     if matches!(ty, Ty::I128) { return lower_icmp128(ctx,dest,pred,a,b); }
-    let is_ptr = matches!(ty, Ty::Ptr);
-    ctx.load_val(b, ty); ctx.mov_to_reg(RCX, RAX);
+    // `load_val` widens i1/i8/i16 with `movzx`, and `mov r32` zeroes the high half,
+    // so a narrow operand arrives zero-extended. The compare is made on the full
+    // 64-bit registers, so a signed predicate over a narrow operand has to read the
+    // operand's own sign first: without this `icmp slt i32 %x, 0` on `-1` compares
+    // `4294967295` against zero and answers false.
+    let signed_narrow = is_signed_pred(pred) && is_narrow_int(ty);
+    ctx.load_val(b, ty);
+    if signed_narrow { sign_extend_int(ctx, ty, RAX); }
+    ctx.mov_to_reg(RCX, RAX);
     ctx.load_val(a, ty);
+    if signed_narrow { sign_extend_int(ctx, ty, RAX); }
     ctx.asm.cmp_r64_r64(RAX, RCX);
-    // mask widths: for narrow, cmp of zero-extended values: a/b loaded zero-extended (i8/i16 via movzx, i32 zero-ext, i1 &1) -- signed predicates on narrow: sign-extend first!
-    // Handled by load_val? load_val zero-extends i8/i16 always. For signed narrow compares IR semantics need sign extension.
-    // Fix: if signed pred and narrow, sign-extend rax/rcx before cmp. We already cmped. Redo properly: (see lower_icmp2 used instead)
-    let _ = (is_ptr, pred);
     let cc = icmp_cc(pred);
     ctx.asm.mov_r64_imm32(RAX,0);
     ctx.asm.setcc_r8(cc, RAX);
     ctx.store_rax_to_slot(dest, &Ty::I1);
     Ok(())
 }
+fn is_narrow_int(ty: &Ty) -> bool { matches!(ty, Ty::I1|Ty::I8|Ty::I16|Ty::I32) }
+/// Widening a narrow integer to the width the compare is made at, taking its sign.
+fn sign_extend_int(ctx: &mut FnCtx, ty: &Ty, reg: u32) {
+    match ty {
+        Ty::I1 => ctx.asm.and_r64_imm32(reg,1),
+        Ty::I8 => ctx.asm.movsx_r64_r8(reg, reg),
+        Ty::I16 => ctx.asm.movsx_r64_r16(reg, reg),
+        Ty::I32 => ctx.asm.movsx_r64_r32(reg, reg),
+        _ => {}
+    }
+}
 fn icmp_cc(pred: &str) -> u8 {
     match pred { "eq"=>cc_e(), "ne"=>cc_ne(), "ugt"=>cc_a(), "uge"=>cc_ae(), "ult"=>cc_b(), "ule"=>cc_be(), "sgt"=>cc_g(), "sge"=>cc_ge(), "slt"=>cc_l(), "sle"=>cc_le(), _=>cc_e() }
 }
 fn is_signed_pred(pred: &str) -> bool { matches!(pred,"sgt"|"sge"|"slt"|"sle") }
 fn lower_fcmp(ctx: &mut FnCtx, dest: &str, pred: &str, ty: &Ty, a: &Operand, b: &Operand) -> Result<(),String> {
-    match b { Operand::Var(v) => { let o=ctx.slot(v); if matches!(ty,Ty::Float){ctx.asm.movss_xmm_mem(1,Mem::BaseDisp(RBP,o));} else {ctx.asm.movsd_xmm_mem(1,Mem::BaseDisp(RBP,o));} }, Operand::Float(f) => { if matches!(ty,Ty::Float){ ctx.asm.mov_r32_imm32(RAX, (*f as f32).to_bits() as i32); ctx.asm.raw(&[0xF3,0x0F,0x6E,0xC8]); } else { ctx.load_imm64(f.to_bits()); ctx.asm.movq_xmm_r64b(1,RAX); } }, _ => { ctx.load_val(b,ty); ctx.asm.raw(&[0x66,0x0F,0x28,0xC8]); } }
+    match b { Operand::Var(v) => { let o=ctx.slot(v); if matches!(ty,Ty::Float){ctx.asm.movss_xmm_mem(1,Mem::BaseDisp(RBP,o));} else {ctx.asm.movsd_xmm_mem(1,Mem::BaseDisp(RBP,o));} }, Operand::Float(f) => { if matches!(ty,Ty::Float){ ctx.asm.mov_r32_imm32(RAX, (*f as f32).to_bits() as i32); ctx.asm.raw(&[0x66,0x0F,0x6E,0xC8]); } else { ctx.load_imm64(f.to_bits()); ctx.asm.movq_xmm_r64b(1,RAX); } }, _ => { ctx.load_val(b,ty); ctx.asm.raw(&[0x66,0x0F,0x28,0xC8]); } }
     ctx.load_val(a, ty);
     if matches!(ty,Ty::Float){ ctx.asm.ucomiss(0,1); } else { ctx.asm.ucomisd(0,1); }
     // unordered (PF=1,CF=1,ZF=1) for NaN. Ordered preds false on NaN; oeq false, one false, ogt/oge/olt/ole false; une true (pred is une), uno true.
@@ -1635,13 +1720,20 @@ fn fcmp_cc(pred: &str) -> (u8,bool) {
 fn lower_cast(ctx: &mut FnCtx, dest: &str, op: &str, from: &Ty, val: &Operand, to: &Ty) -> Result<(),String> {
     match op {
         "trunc" => {
-            ctx.load_val(val, &Ty::I64);
+            // the low word of a 128-bit value is its low eight bytes
+            ctx.load_val(val, if matches!(from, Ty::I128) { &Ty::I64 } else { from });
             mask_int(ctx, to, RAX);
             ctx.store_rax_to_slot(dest, to); Ok(())
         }
         "zext" => {
             // rax already zero-extended by load (i1 &1? load i1 via mov_r8+movzx yes; i8/i16 movzx; i32 zero-ext)
             ctx.load_val(val, from);
+            if matches!(to, Ty::I128) && !matches!(from, Ty::I128) {
+                // widening into sixteen bytes: the high half is the type's own zero
+                ctx.asm.xor_r64_r64(RDX, RDX);
+                store128_pair(ctx, dest);
+                return Ok(());
+            }
             ctx.store_rax_to_slot(dest, to); Ok(())
         }
         "sext" => {
@@ -1653,13 +1745,21 @@ fn lower_cast(ctx: &mut FnCtx, dest: &str, op: &str, from: &Ty, val: &Operand, t
                 Ty::I32 => ctx.asm.movsx_r64_r32(RAX,RAX),
                 _ => {}
             }
+            if matches!(to, Ty::I128) && !matches!(from, Ty::I128) {
+                // widening into sixteen bytes: the high half is the sign
+                ctx.mov_to_reg(RDX, RAX);
+                ctx.asm.mov_r64_imm32(RCX, 63);
+                ctx.asm.sar_cl(RDX);
+                store128_pair(ctx, dest);
+                return Ok(());
+            }
             ctx.store_rax_to_slot(dest, to); Ok(())
         }
         "ptrtoint" => { ctx.load_ptr_operand(val).map(|_|{ ctx.store_rax_to_slot(dest,to); })?; Ok(()) }
         "inttoptr" => { ctx.load_val(val, from); ctx.store_rax_to_slot(dest, &Ty::Ptr); Ok(()) }
         "bitcast" => {
             if from.is_float() && !to.is_float() { ctx.load_val(val, from); ctx.asm.movq_r64_xmm(RAX,0); ctx.store_rax_to_slot(dest,to); }
-            else if !from.is_float() && to.is_float() { ctx.load_val(val, from); if matches!(to,Ty::Double){ctx.asm.movq_xmm_r64b(0,RAX);} else {ctx.asm.raw(&[0xF3,0x0F,0x6E,0xC0]);} ctx.store_xmm0_to_slot(dest,to); }
+            else if !from.is_float() && to.is_float() { ctx.load_val(val, from); if matches!(to,Ty::Double){ctx.asm.movq_xmm_r64b(0,RAX);} else {ctx.asm.raw(&[0x66,0x0F,0x6E,0xC0]);} ctx.store_xmm0_to_slot(dest,to); }
             else { ctx.load_val(val, from); ctx.store_xmm0_to_slot(dest,to); }
             Ok(())
         }
@@ -1675,8 +1775,10 @@ fn lower_cast(ctx: &mut FnCtx, dest: &str, op: &str, from: &Ty, val: &Operand, t
 fn load128_pair(ctx: &mut FnCtx, val: &Operand) {
     match val {
         Operand::Var(v) => { let o=ctx.slot(v); ctx.asm.mov_r64_mem(RAX, Mem::BaseDisp(RBP,o)); ctx.asm.mov_r64_mem(RDX, Mem::BaseDisp(RBP,o+8)); }
-        Operand::Int(x) => { ctx.load_imm64(*x as u64); ctx.asm.mov_r64_r64(RDX,RAX); ctx.asm.cmp_r64_imm32(RAX,0); let l1=ctx.fresh_label(); let l2=ctx.fresh_label(); ctx.asm.jcc_label(cc_ge(),&l1); ctx.asm.mov_r64_imm64(RDX,u64::MAX); ctx.asm.jmp_label(&l2); ctx.asm.label(&l1); ctx.asm.mov_r64_imm32(RDX,0); ctx.asm.label(&l2); }
-        Operand::UInt(x) => { ctx.load_imm64(*x as u64); ctx.asm.xor_r64_r64(RDX,RDX); }
+        // A 128-bit constant is sixteen bytes wide, so its halves are read off the
+        // constant rather than guessed from the low word's sign.
+        Operand::Int(x) => { ctx.asm.mov_r64_imm64(RAX, *x as u64); ctx.asm.mov_r64_imm64(RDX, (*x >> 64) as u64); }
+        Operand::UInt(x) => { ctx.asm.mov_r64_imm64(RAX, *x as u64); ctx.asm.mov_r64_imm64(RDX, (*x >> 64) as u64); }
         _ => { ctx.load_val(val,&Ty::I64); ctx.asm.xor_r64_r64(RDX,RDX); }
     }
 }
@@ -1686,9 +1788,12 @@ fn store128_pair(ctx: &mut FnCtx, dest: &str) {
     ctx.asm.mov_mem_r64(Mem::BaseDisp(RBP,o+8), RDX);
 }
 fn call_libgcc128(ctx: &mut FnCtx, name: &str, a: &Operand, b: &Operand) -> Result<(),String> {
-    // __divti3 etc ABI: rdi=lo1,rsi=hi1,rdx=lo2,rcx=hi2 -> rax=lo,rdx=hi (SysV i128 in regs)
-    load128_pair(ctx, b); ctx.mov_to_reg(RCX,RDX); ctx.mov_to_reg(RDX,RAX);
-    load128_pair(ctx, a); ctx.mov_to_reg(RSI,RDX); ctx.mov_to_reg(RDI,RAX);
+    // __divti3 etc ABI: rdi=lo1,rsi=hi1,rdx=lo2,rcx=hi2 -> rax=lo,rdx=hi (SysV i128 in regs).
+    // Both operands are read before either is written: loading the second one into
+    // rax/rdx would otherwise overwrite the first one's halves still sitting there.
+    load128_pair(ctx, a); ctx.mov_to_reg(R8,RAX); ctx.mov_to_reg(R9,RDX);
+    load128_pair(ctx, b); ctx.mov_to_reg(R10,RAX); ctx.mov_to_reg(R11,RDX);
+    ctx.mov_to_reg(RDI,R8); ctx.mov_to_reg(RSI,R9); ctx.mov_to_reg(RDX,R10); ctx.mov_to_reg(RCX,R11);
     ctx.asm.call_sym(name);
     Ok(())
 }
@@ -1754,7 +1859,7 @@ impl FnCtx<'_> {
     pub fn load_f32_imm_to_xmm(&mut self, xmm: u32, f: f32) {
         self.asm.mov_r32_imm32(RAX, f.to_bits() as i32);
         // movd xmm, eax
-        match xmm { 0=>{self.asm.raw(&[0xF3,0x0F,0x6E,0xC0]);}, 1=>{self.asm.raw(&[0xF3,0x0F,0x6E,0xC8]);}, _=>{self.asm.raw(&[0xF3,0x0F,0x6E,0xC0]);} }
+        match xmm { 0=>{self.asm.raw(&[0x66,0x0F,0x6E,0xC0]);}, 1=>{self.asm.raw(&[0x66,0x0F,0x6E,0xC8]);}, _=>{self.asm.raw(&[0x66,0x0F,0x6E,0xC0]);} }
     }
 }
 fn lower_uitofp_large(ctx: &mut FnCtx, dest: &str, _from: &Ty, val: &Operand, to: &Ty) -> Result<(),String> {
@@ -1912,13 +2017,34 @@ fn lower_select(ctx: &mut FnCtx, dest: &str, cond: &Operand, ty: &Ty, a: &Operan
     Ok(())
 }
 fn lower_extract(ctx: &mut FnCtx, dest: &str, ty: &Ty, val: &Operand, idx: u32) -> Result<(),String> {
+    // A field read needs an address: when the aggregate is a literal or a
+    // constant expression rather than a variable, lay it out in a temp first.
+    if !matches!(val, Operand::Var(_) | Operand::Global(_)) {
+        let tmp = ctx.tmp();
+        ctx.materialize_to_slot(&tmp, ty, val)?;
+        return lower_extract(ctx, dest, ty, &Operand::Var(tmp), idx);
+    }
     // dest slot allocated fallback size? instr_dest_ty gave no slot for Extract (field type unknown at prepass without val type). Fix prepass: Extract dest ty = field ty. parse stored parent ty only. Compute field from val operand slot type:
-    let parent_ty = match val { Operand::Var(v) => ctx.slot_ty.get(v).cloned().unwrap_or(ty.clone()), _ => ty.clone() };
+    // The instruction names the aggregate it reads, so that type is the layout to
+    // walk; a variable's own recorded type is only the fallback for the dialects
+    // that spell it as the field's and leave the aggregate to the slot table.
+    let parent_ty = if matches!(ty, Ty::Struct(_) | Ty::Named(_) | Ty::Array(..)) {
+        ty.clone()
+    } else {
+        match val { Operand::Var(v) => ctx.slot_ty.get(v).cloned().unwrap_or(ty.clone()), _ => ty.clone() }
+    };
     let (fo, fty) = ctx.layouts.field_offset(&parent_ty, idx);
-    ctx.load_val(val, &parent_ty); // rax = addr (agg) or scalar
-    if ctx.is_agg(&parent_ty) || matches!(parent_ty, Ty::I128) {
-        ctx.asm.mov_r64_r64(R11, RAX);
-        // load field from [r11+fo]
+    // The aggregate's own address is what a field is read through, and a value of
+    // eight bytes or less is one the slot holds as bytes like any other: reading
+    // the field from the value itself would hand back the whole struct.
+    let aggregate = matches!(parent_ty, Ty::Struct(_) | Ty::Named(_) | Ty::Array(..))
+        || ctx.is_agg(&parent_ty) || matches!(parent_ty, Ty::I128);
+    if aggregate {
+        match val {
+            Operand::Var(v) => { let o = ctx.slot(v); ctx.asm.lea_r64_mem(R11, Mem::BaseDisp(RBP, o)); }
+            Operand::Global(g) => { ctx.asm.lea_sym(R11, g, RelocKind::Pc32); }
+            _ => return Err(format!("a field read of {val:?} has no address")),
+        }
         if fty.is_float() { ctx.load_xmm0_from_mem(Mem::BaseDisp(R11, fo as i32), &fty); ctx.store_xmm0_to_slot(dest,&fty); }
         else if ctx.is_agg(&fty) {
             let doff=ctx.slot(dest);
@@ -1936,8 +2062,9 @@ fn lower_extract(ctx: &mut FnCtx, dest: &str, ty: &Ty, val: &Operand, idx: u32) 
         }
         return Ok(());
     }
-    // scalar parent (e.g. {i32,i1} in rax:rdx pair from overflow intrinsic call dest slot -- dest of call is aggregate slot, value is Var agg => handled above via slot_ty Struct)
+    // a scalar parent has no fields to walk: the value is the answer
     let _ = (fo,fty);
+    ctx.load_val(val, &parent_ty);
     ctx.store_rax_to_slot(dest, ty);
     Ok(())
 }
@@ -1970,10 +2097,18 @@ fn lower_atomicrmw(ctx: &mut FnCtx, dest: Option<&str>, op: &str, ptr: &Operand,
     // RAX = operand; xadd swaps: mem gets RAX, RAX gets old. For sub: negate operand first (-val) then xadd.
     if op=="sub" { ctx.asm.neg_r64(RAX); }
     let m = Mem::Base(R11);
-    match val_ty {
-        Ty::I8|Ty::I1 => ctx.asm.lock_xadd_r8_mem(m, RAX),
-        Ty::I32 => ctx.asm.lock_xadd_r32_mem(m, RAX),
-        _ => ctx.asm.lock_xadd_r64_mem(m, RAX),
+    if op == "xchg" {
+        match val_ty {
+            Ty::I8|Ty::I1 => ctx.asm.lock_xchg_r8_mem(m, RAX),
+            Ty::I32|Ty::I16 => ctx.asm.lock_xchg_r32_mem(m, RAX),
+            _ => ctx.asm.lock_xchg_r64_mem(m, RAX),
+        }
+    } else {
+        match val_ty {
+            Ty::I8|Ty::I1 => ctx.asm.lock_xadd_r8_mem(m, RAX),
+            Ty::I32 => ctx.asm.lock_xadd_r32_mem(m, RAX),
+            _ => ctx.asm.lock_xadd_r64_mem(m, RAX),
+        }
     }
     if let Some(d) = dest { mask_int(ctx,val_ty,RAX); ctx.store_rax_to_slot(d,val_ty); }
     // note RAX low byte zero-extension for i8 xadd: upper bits of RAX may hold garbage? load_val masked; xadd r8 writes old byte to AL, upper preserved (masked input). ok.
@@ -2016,12 +2151,13 @@ fn lower_ret(ctx: &mut FnCtx, ty: &Ty, val: Option<&Operand>) -> Result<(),Strin
         // sret: copy val -> [sret_ptr]
         if let Some(v)=val {
             let so = ctx.sret_off.expect("agg ret needs sret");
-            ctx.asm.mov_r64_mem(RDI, Mem::BaseDisp(RBP,so));
-            // src addr of v in RSI
+            // The value is laid out first: materializing a literal writes through
+            // rdi, so the return pointer is read into it only after that is done.
             match v {
                 Operand::Var(name) => { let o=ctx.slot(name); ctx.asm.lea_r64_mem(RSI, Mem::BaseDisp(RBP,o)); }
                 _ => { let tmp=ctx.tmp(); ctx.materialize_to_slot(&tmp,ty,v)?; let o=ctx.slot(&tmp); ctx.asm.lea_r64_mem(RSI, Mem::BaseDisp(RBP,o)); }
             }
+            ctx.asm.mov_r64_mem(RDI, Mem::BaseDisp(RBP,so));
             ctx.asm.mov_r64_imm32(RCX, ctx.sz(ty) as i32);
             ctx.asm.raw(&[0xF3,0xA4]);
             ctx.asm.mov_r64_mem(RAX, Mem::BaseDisp(RBP,so));
@@ -2243,10 +2379,42 @@ fn lower_overflow(ctx: &mut FnCtx, dest: Option<&str>, name: &str, args: &[(Ty,O
     if matches!(ty, Ty::I128) {
         return lower_overflow128_full(ctx, dest, name, args);
     }
-    // narrow
+    let signed = step.starts_with('s');
     ctx.load_val(&args[1].1,&ty); ctx.mov_to_reg(RCX,RAX);
     ctx.load_val(&args[0].1,&ty);
     let mask: u64 = if bits>=64 { u64::MAX } else { (1u64<<bits)-1 };
+    if bits < 64 {
+        // The operands live in registers wider than the type, so the operation is
+        // done in that width and the overflow is read off the result: signed says
+        // the bits above the type's own must repeat its sign, unsigned says there
+        // must be none.
+        if signed {
+            match ty { Ty::I8=>{ctx.asm.movsx_r64_r8(RAX,RAX); ctx.asm.movsx_r64_r8(RCX,RCX);}, Ty::I16=>{ctx.asm.movsx_r64_r16(RAX,RAX); ctx.asm.movsx_r64_r16(RCX,RCX);}, Ty::I32=>{ctx.asm.movsx_r64_r32(RAX,RAX); ctx.asm.movsx_r64_r32(RCX,RCX);}, _=>{} }
+        }
+        match step {
+            "uadd"|"sadd" => ctx.asm.add_r64_r64(RAX,RCX),
+            "usub"|"ssub" => ctx.asm.sub_r64_r64(RAX,RCX),
+            "umul"|"smul" => ctx.asm.imul_r64_r64(RAX,RCX),
+            _ => return Err(format!("overflow {step}")),
+        }
+        ctx.mov_to_reg(R11, RAX);
+        if signed {
+            match ty { Ty::I8=>ctx.asm.movsx_r64_r8(R11,R11), Ty::I16=>ctx.asm.movsx_r64_r16(R11,R11), Ty::I32=>ctx.asm.movsx_r64_r32(R11,R11), _=>{} }
+            ctx.asm.cmp_r64_r64(R11, RAX);
+        } else {
+            ctx.asm.shr_r64_imm(R11, bits as u8);
+            ctx.asm.test_r64_r64(R11, R11);
+        }
+        ctx.asm.mov_r64_imm32(R11, 0);
+        ctx.asm.setcc_r8(cc_ne(), R11);
+        mask_int(ctx,&ty,RAX);
+        if let Some(d)=dest {
+            let doff=ctx.slot(d);
+            ctx.asm.mov_mem_r64(Mem::BaseDisp(RBP,doff), RAX);
+            ctx.asm.mov_mem_r64(Mem::BaseDisp(RBP,doff+ctx.sz(&ty) as i32), R11);
+        }
+        return Ok(());
+    }
     let mut flag_reg_is_cf = true;
     match step {
         "uadd" => { ctx.asm.add_r64_r64(RAX,RCX); }
@@ -2254,41 +2422,35 @@ fn lower_overflow(ctx: &mut FnCtx, dest: Option<&str>, name: &str, args: &[(Ty,O
         "usub" => { ctx.asm.sub_r64_r64(RAX,RCX); }
         "ssub" => { ctx.asm.sub_r64_r64(RAX,RCX); flag_reg_is_cf=false; }
         "smul"|"umul" => {
-            if step=="umul" { ctx.asm.mul_r64(RCX); /* rdx:rax */ ctx.mov_to_reg(RCX,RDX); flag_reg_is_cf=false; /* overflow if rcx!=0 (for full width) or result != trunc */ }
+            if step=="umul" { ctx.asm.mul_r64(RCX); ctx.mov_to_reg(RCX,RDX); flag_reg_is_cf=false; }
             else { ctx.asm.imul_r64_r64(RAX,RCX); }
         }
         _ => return Err(format!("overflow {step}")),
     }
-    // compute overflow flag into R11 before clobbering flags: save flags-derived into register immediately
     let lset=ctx.fresh_label(); let ldone=ctx.fresh_label();
-    // must branch on flags NOW (mask/store would clobber). Structure: result in RAX; branch to set R11=1/0.
     ctx.asm.mov_r64_imm32(R11,0);
-    // NOTE mov imm clobbers flags! mov doesn't affect flags. Good.
     match step {
-        "uadd" => { ctx.asm.jcc_label(cc_b(), &lset); ctx.asm.jmp_label(&ldone); }
-        "usub" => { ctx.asm.jcc_label(cc_b(), &lset); ctx.asm.jmp_label(&ldone); }
+        "uadd"|"usub" => { ctx.asm.jcc_label(cc_b(), &lset); ctx.asm.jmp_label(&ldone); }
         "sadd"|"ssub" => { ctx.asm.jcc_label(0u8, &lset); ctx.asm.jmp_label(&ldone); }
         "umul" => {
-            // RCX = high part (saved). overflow if high !=0 (64-bit) ; for narrow, check truncated result sign-extension differs: simpler: overflow if (result64 value) != trunc value sign/zero extended appropriately. Use: cmp rcx,0 jne set (for w==64). For w<64: rax currently full product low; high!=0 OR... product of w-bit values fits 2w bits; overflow iff full product >= 2^w (unsigned) iff high64 !=0 when w==64..w<64 product<2^64 but may exceed 2^w: check rax > mask unsigned (a) -> set.
-            if bits==64 { ctx.asm.cmp_r64_imm32(RCX,0); ctx.asm.jcc_label(cc_ne(),&lset); ctx.asm.jmp_label(&ldone); }
-            else { ctx.mov_to_reg(RAX,RAX); /* rax=low */ ctx.asm.cmp_r64_imm32(RAX, mask as i32); ctx.asm.jcc_label(cc_a(),&lset); ctx.asm.jmp_label(&ldone); }
+            ctx.asm.cmp_r64_imm32(RCX,0); ctx.asm.jcc_label(cc_ne(),&lset); ctx.asm.jmp_label(&ldone);
         }
         "smul" => {
-            // overflow iff signed product != sign-extended truncated product. Compute full product in rax:rcx? imul_r64_r64 loses high. Use imul instruction (signed mul r/m64: rdx:rax = rax*rcx). Redo: we already imul'd. Accept approximation: check via __multi3? For PR1 narrow smul overflow: use div check: if rax!=0 { rcx != rax/ ... } -- implement: save rax in r11val? Flags path complication. Fallback correct generic: overflow if trunc(result) sign-extended != result where result is full 128 product. Recompute full here:
-            ctx.mov_to_reg(R11, RAX); // truncated (low64) -- but for narrow w, low64 of imul = low64 of full. sign-extend from w: if w<64: movsx chain.
-            // full product recompute:
+            // overflow iff the full 128-bit product is not the sign extension of
+            // its low word
+            ctx.mov_to_reg(R11, RAX);
             ctx.load_val(&args[1].1,&ty); ctx.mov_to_reg(RCX,RAX);
             ctx.load_val(&args[0].1,&ty);
-            match ty { Ty::I8=>{ctx.asm.movsx_r64_r8(RAX,RAX); ctx.asm.movsx_r64_r8(RCX,RCX);}, Ty::I16=>{ctx.asm.movsx_r64_r16(RAX,RAX); ctx.asm.movsx_r64_r16(RCX,RCX);}, Ty::I32=>{ctx.asm.movsx_r64_r32(RAX,RAX); ctx.asm.movsx_r64_r32(RCX,RCX);}, _=>{} }
             ctx.asm.raw(&[0x48,0xF7,0xE9]); // imul rcx : rdx:rax = rax*rcx
-            // trunc = rax; sign-extend trunc from w into r8; cmp r8,rax jne set; cmp rdx, sign-extension-of-rax jne set
             ctx.mov_to_reg(R8,RAX);
-            match ty { Ty::I8=>ctx.asm.movsx_r64_r8(R8,R8), Ty::I16=>ctx.asm.movsx_r64_r16(R8,R8), Ty::I32=>ctx.asm.movsx_r64_r32(R8,R8), _=>{} }
-            ctx.asm.cmp_r64_r64(R8,RAX);
-            ctx.asm.jcc_label(cc_ne(),&lset);
-            ctx.asm.mov_r64_r64(R8,RAX);
-            // sign-extend rax to rdx-expected:
-            match ty { Ty::I8=>{ctx.asm.movsx_r64_r8(R8,R8);}, Ty::I16=>{ctx.asm.movsx_r64_r16(R8,R8);}, Ty::I32=>{ctx.asm.movsx_r64_r32(R8,R8);}, _=>{ /* w=64: expected hi = (rax<0?-1:0) */ ctx.asm.cmp_r64_imm32(RAX,0); let la=ctx.fresh_label(); ctx.asm.jcc_label(cc_ge(),&la); ctx.asm.mov_r64_imm64(R8,u64::MAX); let lb=ctx.fresh_label(); ctx.asm.jmp_label(&lb); ctx.asm.label(&la); ctx.asm.mov_r64_imm32(R8,0); } }
+            ctx.asm.cmp_r64_imm32(RAX,0);
+            let la=ctx.fresh_label(); let lb=ctx.fresh_label();
+            ctx.asm.jcc_label(cc_ge(),&la);
+            ctx.asm.mov_r64_imm64(R8,u64::MAX);
+            ctx.asm.jmp_label(&lb);
+            ctx.asm.label(&la);
+            ctx.asm.mov_r64_imm32(R8,0);
+            ctx.asm.label(&lb);
             ctx.asm.cmp_r64_r64(RDX,R8);
             ctx.asm.jcc_label(cc_ne(),&lset);
             ctx.asm.jmp_label(&ldone);
@@ -2414,6 +2576,7 @@ fn lower_overflow128_full(ctx: &mut FnCtx, dest: Option<&str>, name: &str, args:
 
 fn lower_ctz(ctx: &mut FnCtx, dest: Option<&str>, name: &str, args: &[(Ty,Operand)]) -> Result<(),String> {
     let ty=args[0].0.clone();
+    let bits = ty.bits();
     let trailing = name.starts_with("llvm.cttz");
     if matches!(ty,Ty::I128) {
         load128_pair(ctx,&args[0].1);
@@ -2454,10 +2617,30 @@ fn lower_ctz(ctx: &mut FnCtx, dest: Option<&str>, name: &str, args: &[(Ty,Operan
         return Ok(());
     }
     ctx.load_val(&args[0].1,&ty);
-    let ldone=ctx.fresh_label();
-    if trailing { ctx.asm.bsf_r64_r64(RAX,RAX); } else { ctx.asm.bsr_r64_r64(RAX,RAX); }
-    ctx.asm.jcc_label(cc_ne(), &ldone);
-    ctx.asm.mov_r64_imm32(RAX, ty.bits() as i32);
+    if bits < 64 { ctx.asm.and_r64_imm32(RAX, if bits >= 31 { -1 } else { (1i32 << bits) - 1 }); }
+    let lzero=ctx.fresh_label(); let ldone=ctx.fresh_label();
+    if trailing {
+        ctx.asm.bsf_r64_r64(RAX,RAX);
+        ctx.asm.jcc_label(cc_e(), &lzero);
+        ctx.asm.jmp_label(&ldone);
+    } else {
+        // The scan runs on a register wider than the type, so the leading zeros of
+        // a narrow value are the register's, less the one past the type's width.
+        ctx.asm.bsr_r64_r64(RAX,RAX);
+        ctx.asm.jcc_label(cc_e(), &lzero);
+        if bits < 64 {
+            ctx.asm.mov_r64_imm32(RCX, (bits - 1) as i32);
+            ctx.asm.sub_r64_r64(RCX, RAX);
+            ctx.mov_to_reg(RAX, RCX);
+        } else {
+            ctx.asm.mov_r64_imm32(RCX, 63);
+            ctx.asm.sub_r64_r64(RCX, RAX);
+            ctx.mov_to_reg(RAX, RCX);
+        }
+        ctx.asm.jmp_label(&ldone);
+    }
+    ctx.asm.label(&lzero);
+    ctx.asm.mov_r64_imm32(RAX, bits as i32);
     ctx.asm.label(&ldone);
     if let Some(d)=dest { ctx.store_rax_to_slot(d,&ty); }
     Ok(())
@@ -2468,31 +2651,43 @@ fn store128_pair_zero_hi(ctx: &mut FnCtx, dest: &str) {
     ctx.asm.mov_mem_r64(Mem::BaseDisp(RBP,o+8), RDX);
 }
 fn lower_icmp128(ctx: &mut FnCtx, dest: &str, pred: &str, a: &Operand, b: &Operand) -> Result<(),String> {
+    // a -> rax:rdx, b -> r10:r11; the high word decides an ordering unless the two
+    // high words are equal, in which case the low words do.
     load128_pair(ctx,b); ctx.mov_to_reg(R10,RAX); ctx.mov_to_reg(R11,RDX);
     load128_pair(ctx,a);
-    // compare hi first (signed/unsigned), then lo unsigned
-    let signed = is_signed_pred(pred);
-    let lt=ctx.fresh_label(); let eq=ctx.fresh_label(); let ldone=ctx.fresh_label();
-    ctx.asm.cmp_r64_r64(RDX,R11);
-    if signed { ctx.asm.jcc_label(cc_l(),&lt); ctx.asm.jcc_label(cc_g(),&eq); /* gt -> fallthrough greater */ }
-    else { ctx.asm.jcc_label(cc_b(),&lt); ctx.asm.jcc_label(cc_a(),&eq); }
-    // greater: setcc according to pred among (ugt,uge,sgt,sge true) -- use mov eax,imm approach:
-    let is_gt_pred = matches!(pred,"ugt"|"uge"|"sgt"|"sge");
-    if is_gt_pred { ctx.asm.mov_r64_imm32(RAX,1); } else { ctx.asm.mov_r64_imm32(RAX,0); }
-    ctx.asm.jmp_label(&ldone);
-    ctx.asm.label(&lt);
-    let is_lt_pred = matches!(pred,"ult"|"ule"|"slt"|"sle");
-    if is_lt_pred { ctx.asm.mov_r64_imm32(RAX,1); } else { ctx.asm.mov_r64_imm32(RAX,0); }
-    ctx.asm.jmp_label(&ldone);
-    ctx.asm.label(&eq);
-    ctx.asm.cmp_r64_r64(RAX,R10);
-    let cc = match pred { "eq"=>cc_e(), "ne"=>cc_ne(), "ugt"|"sgt"=>cc_a(), "uge"|"sge"=>cc_ae(), "ult"|"slt"=>cc_b(), "ule"|"sle"=>cc_be(), _=>cc_e() };
-    // fix signed greater cc (a vs b with cmp a,b): above used cc_a for sgt wrong (should cc_g). Patch: recompute:
-    let cc = if pred=="sgt" {cc_g()} else if pred=="sge" {cc_ge()} else if pred=="slt" {cc_l()} else if pred=="sle" {cc_le()} else {cc};
-    ctx.asm.mov_r64_imm32(RAX,0);
-    ctx.asm.setcc_r8(cc,RAX);
+    let ldone = ctx.fresh_label();
+    let (cc_low, cc_high) = match pred {
+        "ult" => (cc_b(), cc_b()), "ule" => (cc_be(), cc_be()),
+        "ugt" => (cc_a(), cc_a()), "uge" => (cc_ae(), cc_ae()),
+        "slt" => (cc_l(), cc_l()), "sle" => (cc_le(), cc_le()),
+        "sgt" => (cc_g(), cc_g()), "sge" => (cc_ge(), cc_ge()),
+        _ => (cc_e(), cc_e()),
+    };
+    match pred {
+        "eq" | "ne" => {
+            ctx.mov_to_reg(R8, RAX);               // r8 = lo_a ^ lo_b
+            ctx.mov_to_reg(R9, RDX);               // r9 = hi_a ^ hi_b
+            ctx.asm.alu_rr(0x31, true, R8, R10);
+            ctx.asm.alu_rr(0x31, true, R9, R11);
+            ctx.asm.alu_rr(0x09, true, R8, R9);    // or  r8, r9
+            ctx.asm.cmp_r64_imm32(R8, 0);
+            ctx.asm.mov_r64_imm32(RAX, 0);
+            ctx.asm.setcc_r8(if pred == "eq" { cc_e() } else { cc_ne() }, RAX);
+        }
+        _ => {
+            let lhi = ctx.fresh_label();
+            ctx.asm.cmp_r64_r64(RDX, R11);
+            ctx.asm.jcc_label(cc_ne(), &lhi);
+            ctx.asm.cmp_r64_r64(RAX, R10);
+            ctx.asm.mov_r64_imm32(RAX, 0);
+            ctx.asm.setcc_r8(cc_low, RAX);
+            ctx.asm.jmp_label(&ldone);
+            ctx.asm.label(&lhi);
+            ctx.asm.mov_r64_imm32(RAX, 0);
+            ctx.asm.setcc_r8(cc_high, RAX);
+        }
+    }
     ctx.asm.label(&ldone);
-    let _=(lt,eq,signed);
     ctx.store_rax_to_slot(dest,&Ty::I1);
     Ok(())
 }
@@ -2509,9 +2704,11 @@ fn lower_binop128(ctx: &mut FnCtx, dest: &str, op: &str, ty: &Ty, a: &Operand, b
         "mul" => {
             load128_pair(ctx,a); ctx.mov_to_reg(R8,RAX); ctx.mov_to_reg(R9,RDX);
             load128_pair(ctx,b); ctx.mov_to_reg(R10,RAX); ctx.mov_to_reg(RSI,RDX);
-            ctx.mov_to_reg(RAX,R8); ctx.asm.mul_r64(R10);
+            // low 128 of a 128x128 product: lo_a*lo_b, plus the carries of
+            // hi_a*lo_b and lo_a*hi_b in the high word.
+            ctx.mov_to_reg(RAX, R8); ctx.asm.mul_r64(R10);
             ctx.mov_to_reg(R11, RDX);
-            ctx.mov_to_reg(RDX, R9); ctx.mov_to_reg(RAX, R8); ctx.asm.mul_r64(R10); ctx.asm.add_r64_r64(R11, RAX);
+            ctx.mov_to_reg(RAX, R9); ctx.asm.mul_r64(R10); ctx.asm.add_r64_r64(R11, RAX);
             ctx.mov_to_reg(RAX, R8); ctx.asm.mul_r64(RSI); ctx.asm.add_r64_r64(R11, RAX);
             ctx.mov_to_reg(RDX, R11);
             ctx.mov_to_reg(RAX, R8); ctx.asm.imul_r64_r64(RAX, R10);
@@ -2534,64 +2731,65 @@ fn lower_binop128(ctx: &mut FnCtx, dest: &str, op: &str, ty: &Ty, a: &Operand, b
     }
 }
 fn lower_shift128(ctx: &mut FnCtx, dest: &str, op: &str, a: &Operand, b: &Operand) -> Result<(),String> {
-    // count in RCX (masked to 7 bits by IR-level and? count operand is i128? shifts: count converted to lhs width i128, `and count,127` in IR. load128 b -> rcx = lo & 127)
-    load128_pair(ctx,b); ctx.asm.and_r64_imm32(RAX,127); ctx.mov_to_reg(RCX,RAX);
-    load128_pair(ctx,a); // rax=lo rdx=hi
-    let lsmall=ctx.fresh_label(); let ldone=ctx.fresh_label();
+    // The count is a 128-bit value masked to seven bits; the two words move as a
+    // pair, and a count of 64 or more moves every bit from one word to the other.
+    load128_pair(ctx,b);
+    ctx.asm.and_r64_imm32(RAX,127);
+    ctx.mov_to_reg(RCX,RAX);
+    load128_pair(ctx,a);                 // rax = lo, rdx = hi
+    let lzero = ctx.fresh_label();
+    let lbig = ctx.fresh_label();
+    let ldone = ctx.fresh_label();
+    ctx.asm.test_r64_r64(RCX,RCX);
+    ctx.asm.jcc_label(cc_e(), &lzero);
     ctx.asm.cmp_r64_imm32(RCX,64);
-    ctx.asm.jcc_label(cc_b(), &lsmall);
-    // >=64: shl: lo=0 hi=lo<<(c-64); lshr: lo=hi>>(c-64) hi=0; ashr: lo=hi>>(c-64) hi=arith(hi>>(c-64))
-    ctx.asm.sub_r64_imm32(RCX,64);
-    match op {
-        "shl" => { ctx.mov_to_reg(RAX,RDX); ctx.asm.shl_cl(RAX); ctx.mov_to_reg(RDX,RAX); ctx.asm.mov_r64_imm32(RAX,0); }
-        "lshr" => { ctx.mov_to_reg(RAX,RDX); ctx.mov_to_reg(RDX,RAX); ctx.asm.shr_cl(RAX); ctx.mov_to_reg(RDX,RAX); ctx.asm.mov_r64_imm32(RDX,0); }
-        "ashr" => { ctx.asm.sar_cl(RDX); ctx.mov_to_reg(RAX,RDX); ctx.asm.sar_cl(RAX); /* rax already shifted hi; sar again would double-shift: correct: rax = hi_sar(orig), rdx = hi_sar(orig) same value */ ctx.mov_to_reg(RDX,RAX); }
-        _=>unreachable!(),
-    }
-    ctx.asm.jmp_label(&ldone);
-    ctx.asm.label(&lsmall);
+    ctx.asm.jcc_label(cc_ae(), &lbig);
     match op {
         "shl" => {
-            // hi = (hi<<c)|(lo>>(64-c)) handling c==0 (shift by 64 UB): branch c==0 -> done unchanged
-            let lz=ctx.fresh_label();
-            ctx.asm.cmp_r64_imm32(RCX,0); ctx.asm.jcc_label(cc_e(),&lz);
-            ctx.mov_to_reg(R8,RAX); ctx.asm.mov_r64_imm32(R9,64); ctx.asm.sub_r64_r64(R9,RCX);
-            ctx.mov_to_reg(R11,R9);
-            // lo_part = lo >> (64-c): need shift by r11 -> mov rcx,r11; shr rax... preserve c in r8? Use: save lo in r8, hi in r9orig? Restructure with r8/r9/r10/r11:
-            // r8=lo_orig, r9=64-c (also need hi) - hi in rdx: shl rdx by cl first
+            ctx.mov_to_reg(R8, RAX); ctx.mov_to_reg(R10, RCX);
             ctx.asm.shl_cl(RDX);
-            ctx.mov_to_reg(RCX,R11); ctx.mov_to_reg(RAX,R8); ctx.asm.shr_cl(RAX);
-            ctx.asm.alu_rr(0x09,true,RDX,RAX); // or rdx, rax
-            ctx.mov_to_reg(RAX,R8); ctx.asm.shl_cl(RAX);
-            ctx.asm.label(&lz);
+            ctx.asm.mov_r64_imm32(R9,64); ctx.asm.sub_r64_r64(R9,RCX); ctx.mov_to_reg(RCX,R9);
+            ctx.mov_to_reg(RAX,R8); ctx.asm.shr_cl(RAX);
+            ctx.asm.alu_rr(0x09,true,RDX,RAX);
+            ctx.mov_to_reg(RAX,R8); ctx.mov_to_reg(RCX,R10); ctx.asm.shl_cl(RAX);
         }
         "lshr" => {
-            let lz=ctx.fresh_label();
-            ctx.asm.cmp_r64_imm32(RCX,0); ctx.asm.jcc_label(cc_e(),&lz);
-            ctx.mov_to_reg(R8,RDX); // hi
-            ctx.mov_to_reg(R11,RCX);
-            // lo = (lo>>c) | (hi << (64-c))
-            ctx.mov_to_reg(R9,R8);
-            ctx.asm.mov_r64_imm32(R10,64); ctx.asm.sub_r64_r64(R10,R11); ctx.mov_to_reg(RCX,R10); ctx.asm.shl_cl(R9);
-            ctx.mov_to_reg(RCX,R11); ctx.asm.shr_cl(RAX);
-            ctx.asm.alu_rr(0x09,true,RAX,R9);
-            ctx.mov_to_reg(RDX,R8); ctx.asm.shr_cl(RDX);
-            ctx.asm.label(&lz);
+            ctx.mov_to_reg(R8, RDX); ctx.mov_to_reg(R10, RCX);
+            ctx.asm.shr_cl(RAX);
+            ctx.asm.mov_r64_imm32(R9,64); ctx.asm.sub_r64_r64(R9,RCX); ctx.mov_to_reg(RCX,R9);
+            ctx.mov_to_reg(R11,R8); ctx.asm.shl_cl(R11);
+            ctx.asm.alu_rr(0x09,true,RAX,R11);
+            ctx.mov_to_reg(RCX,R10); ctx.mov_to_reg(RDX,R8); ctx.asm.shr_cl(RDX);
         }
         "ashr" => {
-            let lz=ctx.fresh_label();
-            ctx.asm.cmp_r64_imm32(RCX,0); ctx.asm.jcc_label(cc_e(),&lz);
-            ctx.mov_to_reg(R8,RDX);
-            ctx.mov_to_reg(R11,RCX);
-            ctx.mov_to_reg(R9,R8);
-            ctx.asm.mov_r64_imm32(R10,64); ctx.asm.sub_r64_r64(R10,R11); ctx.mov_to_reg(RCX,R10); ctx.asm.shl_cl(R9);
-            ctx.mov_to_reg(RCX,R11); ctx.asm.sar_cl(RAX);
-            ctx.asm.alu_rr(0x09,true,RAX,R9);
-            ctx.mov_to_reg(RDX,R8); ctx.asm.sar_cl(RDX);
-            ctx.asm.label(&lz);
+            ctx.mov_to_reg(R8, RDX); ctx.mov_to_reg(R10, RCX);
+            ctx.asm.sar_cl(RAX);
+            ctx.asm.mov_r64_imm32(R9,64); ctx.asm.sub_r64_r64(R9,RCX); ctx.mov_to_reg(RCX,R9);
+            ctx.mov_to_reg(R11,R8); ctx.asm.shl_cl(R11);
+            ctx.asm.alu_rr(0x09,true,RAX,R11);
+            ctx.mov_to_reg(RCX,R10); ctx.mov_to_reg(RDX,R8); ctx.asm.sar_cl(RDX);
         }
-        _=>unreachable!(),
+        _ => return Err(format!("shift128 {op}")),
     }
+    ctx.asm.jmp_label(&ldone);
+    ctx.asm.label(&lbig);
+    ctx.asm.sub_r64_imm32(RCX,64);
+    match op {
+        "shl" => { ctx.asm.mov_r64_r64(RDX,RAX); ctx.asm.shl_cl(RDX); ctx.asm.xor_eax_eax(); }
+        "lshr" => { ctx.asm.mov_r64_r64(RAX,RDX); ctx.asm.shr_cl(RAX); ctx.asm.xor_r64_r64(RDX,RDX); }
+        "ashr" => {
+            ctx.mov_to_reg(R10, RCX);
+            ctx.asm.mov_r64_r64(RAX,RDX);
+            ctx.asm.sar_cl(RAX);                 // lo = hi >> count'
+            ctx.mov_to_reg(R11, RAX);
+            ctx.mov_to_reg(RCX, R10);
+            ctx.asm.mov_r64_imm32(RCX, 63);
+            ctx.asm.sar_cl(RDX);                 // hi = sign of hi
+            ctx.mov_to_reg(RAX, R11);
+        }
+        _ => return Err(format!("shift128 {op}")),
+    }
+    ctx.asm.label(&lzero);
     ctx.asm.label(&ldone);
     store128_pair(ctx,dest);
     Ok(())

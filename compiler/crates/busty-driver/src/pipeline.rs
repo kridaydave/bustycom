@@ -1550,16 +1550,14 @@ impl LoweredBody {
 
 pub fn select_backend(inv: &Invocation) -> Box<dyn Backend> {
     match std::env::var("BUSTY_BACKEND").as_deref() {
-        Ok("native") => Box::new(NativeBackend::new(inv.target.clone(), inv.codegen.opt_level, symbol_prefix(inv))),
         Ok("llvm") => Box::new(LlvmBackend::new(inv.target.clone(), inv.codegen.opt_level, symbol_prefix(inv))),
-        Ok(other) => Box::new(LlvmBackend::new(inv.target.clone(), inv.codegen.opt_level, symbol_prefix(inv))),
-        Err(_) => Box::new(LlvmBackend::new(inv.target.clone(), inv.codegen.opt_level, symbol_prefix(inv))),
+        _ => Box::new(NativeBackend::new(inv.target.clone(), inv.codegen.opt_level, symbol_prefix(inv))),
     }
 }
 pub fn select_linker() -> Box<dyn Linker> {
     match std::env::var("BUSTY_BACKEND").as_deref() {
-        Ok("native") => Box::new(NativeLinker),
-        _ => Box::new(CcLinker),
+        Ok("llvm") => Box::new(CcLinker),
+        _ => Box::new(NativeLinker),
     }
 }
 pub struct NativeLinker;
@@ -1567,14 +1565,18 @@ impl Linker for NativeLinker {
     fn link(&mut self, objects: &[Object], out: &Path, inv: &Invocation) -> Result<(), String> { CcLinker.link(objects, out, inv) }
     fn link_shared(&mut self, objects: &[Object], out: &Path, inv: &Invocation) -> Result<(), String> { CcLinker.link_shared(objects, out, inv) }
     fn archive(&mut self, objects: &[Object], out: &Path) -> Result<(), String> {
-        let mut members: Vec<busty_codegen::native::ar::Member> = Vec::new();
-        let mut symbols: Vec<(String, usize)> = Vec::new();
-        for (i, o) in objects.iter().enumerate() {
-            for s in busty_codegen::native::ar::symbols_of(&o.bytes) { symbols.push((s, i)); }
-            members.push(busty_codegen::native::ar::Member { name: std::path::Path::new(&o.name).file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|| o.name.clone()), data: o.bytes.clone(), mtime: 0 });
-        }
-        let bytes = busty_codegen::native::ar::build_archive(&members, &symbols);
-        std::fs::write(out, bytes).map_err(|e| format!("could not write {}: {e}", out.display()))
+        // write_object empties Object.bytes and leaves the bytes in the .o file
+        // named by Object.name. The archive streams those files straight to
+        // the output -- one object resident at a time -- so a crate's .rlib
+        // costs its objects' bytes on disk, never two copies in RAM. Objects
+        // with no file (unit tests) fall back to their in-memory bytes.
+        let members: Vec<busty_codegen::native::ar::MemberRef<'_>> = objects.iter().map(|o| busty_codegen::native::ar::MemberRef {
+            name: std::path::Path::new(&o.name).file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|| o.name.clone()),
+            path: if std::path::Path::new(&o.name).is_file() { Some(o.name.as_str()) } else { None },
+            bytes: &o.bytes,
+            mtime: 0,
+        }).collect();
+        busty_codegen::native::ar::archive_files_to(out, &members).map_err(|e| format!("could not write {}: {e}", out.display()))
     }
 }
 
