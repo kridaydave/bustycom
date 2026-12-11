@@ -358,6 +358,15 @@ fn every_refusal_carries_its_code_and_names_what_it_met() {
         if !ours.is_empty() {
             failures.push(format!("{file}: refused and still wrote {ours:?}"));
         }
+        // The next case reads this directory again: clear it, or the artifact
+        // just reported above fails every case that follows it for the same
+        // reason, burying any distinct failure underneath. (This cleanup was
+        // missing: one stray binary — written by a run that linked despite
+        // refusing — made the whole table read as that one failure.)
+        for entry in std::fs::read_dir(&out).expect("the output directory") {
+            let entry = entry.expect("an entry");
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 

@@ -1320,7 +1320,22 @@ impl<'a> Parser<'a> {
     fn for_expr(&mut self) -> Result<ExprTree, Refusal> {
         let start = self.pos;
         self.bump(); // for
-        let pat = self.pattern()?;
+        // A `(k, v)` head is a pair binding here, not the tuple-pattern
+        // refusal `pattern()` answers elsewhere: read it as the two-binding
+        // pair `syn`'s front end builds for a `for` loop.
+        let pat = if self.at_open(Delim::Paren) {
+            let inner_start = self.pos;
+            self.bump();
+            let mut args = Vec::new();
+            while !self.at_close(Delim::Paren) {
+                args.push(self.pattern()?);
+                if !self.eat_punct(",") { break; }
+            }
+            self.expect_close(Delim::Paren)?;
+            PatTree::Variant { path: vec![String::new(), String::new()], path_span: self.span_from(inner_start), args, parens: true }
+        } else {
+            self.pattern()?
+        };
         if !self.eat_kw("in") {
             return Err(self.unexpected("`in`"));
         }
@@ -1572,6 +1587,22 @@ impl<'a> Parser<'a> {
         }
         if self.at_open(Delim::Bracket) {
             return self.slice_pattern();
+        }
+        // A tuple pattern is an `Unsupported` node in both parsers (the
+        // checker refuses it by name): consume the parenthesised elements so
+        // the tree matches `syn`'s `Pat::Tuple` arm rather than erroring.
+        // `for_expr` re-reads a leading paren head itself, since a `(k, v)`
+        // there is a pair binding, not this refusal.
+        if self.at_open(Delim::Paren) {
+            let start = self.pos;
+            self.bump();
+            while !self.at_close(Delim::Paren) {
+                if self.at_punct("..") { self.bump(); } else { let _ = self.pattern()?; }
+                if !self.eat_punct(",") { break; }
+            }
+            self.expect_close(Delim::Paren)?;
+            let span = self.span_from(start);
+            return Ok(PatTree::Unsupported { what: "a tuple pattern".to_owned(), span });
         }
         let (segments, _leading, path_span) = self.pattern_path()?;
         if self.at_open(Delim::Paren) {

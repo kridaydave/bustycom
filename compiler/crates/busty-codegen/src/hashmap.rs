@@ -69,7 +69,12 @@ fn map_parts(item: &CodegenItem<'_>, ty: Ty) -> Result<(Ty, Ty), String> {
 /// are the string's own, and the scalar's size otherwise.
 fn key_shape(key: Ty) -> Result<(u64, u64), String> {
     match key {
+        // A `String` key is its three words (ptr, len, cap) in the slot; the
+        // kind-0 runtime path reads only ptr+len from the first sixteen bytes,
+        // which is the same pair a `&str` lookup presents — so insert by value
+        // and lookup by `&str` hash and compare identically.
         Ty::Str => Ok((16, 0)),
+        Ty::String => Ok((24, 0)),
         Ty::Bool => Ok((1, 1)),
         Ty::Char => Ok((4, 4)),
         Ty::Int(int) => {

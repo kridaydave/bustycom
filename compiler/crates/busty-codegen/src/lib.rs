@@ -52,6 +52,7 @@ use busty_span::Span;
 use busty_store::{AdtLayout, DefId, ElemTy, FloatTy, FnSig, IntTy, Intrinsic, Ty};
 use busty_syntax::{BinOp, UnOp};
 
+mod btree;
 mod hashmap;
 mod os;
 pub mod native;
@@ -899,7 +900,7 @@ impl LlvmBackend {
             for statement in &block.statements {
                 let Statement::Assign(_, rvalue) = statement else { continue };
                 match rvalue {
-                    Rvalue::StringFrom(_) | Rvalue::StrPush { .. } => uses_string_heap = true,
+                    Rvalue::StringFrom(_) | Rvalue::StrPush { .. } | Rvalue::StrReplace { .. } | Rvalue::StrToString(_) => uses_string_heap = true,
                     Rvalue::CharPush { .. } => {
                         uses_string_heap = true;
                         uses_char_encode = true;
@@ -1101,6 +1102,13 @@ impl LlvmBackend {
                     },
                     Rvalue::OptionSome(value) | Rvalue::OptionPayload(value) => vec![value],
                     Rvalue::OptionUnwrapOr { option, default } => vec![option, default],
+                    Rvalue::FloatMethod { value, .. } | Rvalue::FloatFromBits { value, .. } => vec![value],
+                    Rvalue::StrReplace { base, from, to } => vec![base, from, to],
+                    Rvalue::StrToString(operand) | Rvalue::CowView(operand) => vec![operand],
+                    Rvalue::BTreeInsert { key, value, .. } => vec![key, value],
+                    Rvalue::BTreeGet { key, .. } | Rvalue::BTreeContains { key, .. } | Rvalue::BTreeRemove { key, .. } | Rvalue::BTreeEntryNew { key, .. } => vec![key],
+                    Rvalue::BTreeOrInsert { entry, value } => vec![entry, value],
+                    Rvalue::CatchUnwind { callee, .. } => vec![callee],
                     Rvalue::Read(_)
                     | Rvalue::Borrow(_)
                     | Rvalue::Discriminant(_)
@@ -1115,6 +1123,9 @@ impl LlvmBackend {
                     | Rvalue::Closure { .. }
                     | Rvalue::StringNew
                     | Rvalue::StringView(_)
+                    | Rvalue::BTreeNew { .. }
+                    | Rvalue::BTreeLen(_)
+                    | Rvalue::BTreeNext { .. }
                     | Rvalue::OptionNone { .. } => Vec::new(),
                 };
                 for operand in operands {
@@ -1253,10 +1264,14 @@ impl LlvmBackend {
         // that can panic, or that keeps a local a panic would release, carries the
         // walker: the head of the record chain, the guard that stops a second
         // unwind, and the walk itself.
+        let has_catch = item.mir.blocks.iter().any(|block| {
+            block.statements.iter().any(|s| matches!(s, Statement::Assign(_, Rvalue::CatchUnwind { .. })))
+        });
         let needs_unwind = !unwind.is_empty()
             || !panics.is_empty()
             || needs_panic_message
             || needs_panic_intrinsic
+            || has_catch
             || used_intrinsics.contains(&Intrinsic::Exit);
 
         // One glue function per type that owns something. A type reached only
@@ -1308,7 +1323,7 @@ impl LlvmBackend {
                 needed_libc.push("llvm.memcpy");
             }
         }
-        if needs_heap || needs_allocator || unwind_frees || !used_intrinsics.is_empty() {
+        if needs_heap || needs_allocator || unwind_frees || has_catch || !used_intrinsics.is_empty() {
             declares.push_str("declare ptr @malloc(i64 noundef)\n");
             declares.push_str("declare ptr @realloc(ptr noundef, i64 noundef)\n");
             declares.push_str("declare void @free(ptr noundef)\n");
@@ -1328,6 +1343,24 @@ impl LlvmBackend {
                 declares.push_str(declaration);
                 declares.push('\n');
             }
+        }
+        if used_intrinsics.iter().copied().any(btree::is_btree)
+            || glue_defs.iter().any(|def| btree::is_btree_adt(item, *def))
+        {
+            for declaration in btree::DECLARATIONS {
+                declares.push_str(declaration);
+                declares.push('\n');
+            }
+        }
+        if used_intrinsics.contains(&Intrinsic::StrReplace) {
+            declares.push_str("declare ptr @busty_str_replace(ptr noundef, i64 noundef, ptr noundef, i64 noundef, ptr noundef, i64 noundef, ptr noundef, ptr noundef)\n");
+        }
+        if has_catch {
+            // The checkpoint's `setjmp` is called inline here, in the guarded
+            // function's own frame — see `std_runtime.c` for why a wrapped
+            // call resumes into a popped frame. Only the longjmp is a leaf.
+            declares.push_str("declare i32 @_setjmp(ptr noundef)\n");
+            declares.push_str("declare void @busty_catch_longjmp(ptr noundef)\n");
         }
         // One declaration per `Drop::drop` this crate has: its body is an ordinary
         // item's, and glue calls it as a function taking `&mut self`.
@@ -1479,6 +1512,10 @@ impl LlvmBackend {
             }
             ir.push_str(UNWIND_RUNTIME);
             ir.push('\n');
+            if has_catch {
+                ir.push_str(CATCH_RUNTIME);
+                ir.push('\n');
+            }
             if !unwind.is_empty() {
                 let mut cleanup = TempCounter::default();
                 let mut body = String::new();
@@ -1599,6 +1636,12 @@ impl LlvmBackend {
         // `%t{n}` names the temporaries a statement produces; the count is per
         // module, so two blocks never reuse one.
         let mut temps = TempCounter::default();
+        // The one `catch_unwind` checkpoint armed but not yet disarmed, if
+        // any: (record variable, the fresh call label, the caught block's
+        // label). Nesting is out of scope for this lowering — an inner arm
+        // overwrites the outer one, whose record then leaks disarmed — so a
+        // program that nests `catch_unwind` is refused in typeck instead.
+        let mut catch_open: Option<(String, String, String)> = None;
         for (index, block) in item.mir.blocks.iter().enumerate() {
             ir.push_str(&format!("b{index}:\n"));
             for statement in &block.statements {
@@ -1880,6 +1923,78 @@ impl LlvmBackend {
                     }
                     Rvalue::StringFrom(source) => {
                         emit_string_from(item, &Place { local: *dest, projections: Vec::new() }, source, &mut temps, &mut ir)?;
+                    }
+                    Rvalue::BTreeLen(map) => {
+                        let block = Operand::Copy(map.local);
+                        btree::emit(item, Intrinsic::BTreeLen, &[block], *dest, dest_ty, &mut temps, &mut ir)?;
+                    }
+                    Rvalue::StrToString(source) => {
+                        emit_string_from(item, &Place { local: *dest, projections: Vec::new() }, source, &mut temps, &mut ir)?;
+                    }
+                    Rvalue::StrReplace { base, from, to } => {
+                        emit_str_replace(item, *dest, base, from, to, &mut temps, &mut ir)?;
+                    }
+                    Rvalue::FloatMethod { op, value } => {
+                        emit_float_method(item, *dest, *op, value, &mut temps, &mut ir)?;
+                    }
+                    Rvalue::FloatFromBits { value, float } => {
+                        let (bits, _) = value_of(item, value, &mut temps, &mut ir)?;
+                        let (llvm_ty, cast_to) = match float {
+                            busty_store::FloatTy::F32 => ("i32", "float"),
+                            busty_store::FloatTy::F64 => ("i64", "double"),
+                        };
+                        let widened = widen64(&mut ir, &mut temps, bits, Ty::Int(match float {
+                            busty_store::FloatTy::F32 => busty_store::IntTy::U32,
+                            busty_store::FloatTy::F64 => busty_store::IntTy::U64,
+                        }));
+                        let casted = temps.next();
+                        if matches!(float, busty_store::FloatTy::F32) {
+                            ir.push_str(&format!("  %{casted} = trunc i64 {widened} to i32\n"));
+                            let value = temps.next();
+                            ir.push_str(&format!("  %{value} = bitcast i32 %{casted} to float\n"));
+                            ir.push_str(&format!("  store float %{value}, ptr %l{}\n", dest.0));
+                        } else {
+                            ir.push_str(&format!("  %{casted} = bitcast i64 {widened} to double\n"));
+                            ir.push_str(&format!("  store double %{casted}, ptr %l{}\n", dest.0));
+                        }
+                        let _ = (llvm_ty, cast_to);
+                    }
+                    Rvalue::BTreeNew { .. } => {
+                        btree::emit(item, Intrinsic::BTreeNew, &[], *dest, dest_ty, &mut temps, &mut ir)?;
+                    }
+                    Rvalue::BTreeInsert { map, key, value } => {
+                        btree::emit(item, Intrinsic::BTreeInsert, &[Operand::Copy(map.local), key.clone(), value.clone()], *dest, dest_ty, &mut temps, &mut ir)?;
+                    }
+                    Rvalue::BTreeGet { map, key, mutable } => {
+                        let _ = mutable;
+                        btree::emit(item, Intrinsic::BTreeGet, &[Operand::Copy(map.local), key.clone()], *dest, dest_ty, &mut temps, &mut ir)?;
+                    }
+                    Rvalue::BTreeContains { map, key } => {
+                        btree::emit(item, Intrinsic::BTreeContains, &[Operand::Copy(map.local), key.clone()], *dest, dest_ty, &mut temps, &mut ir)?;
+                    }
+                    Rvalue::BTreeRemove { map, key } => {
+                        btree::emit(item, Intrinsic::BTreeRemove, &[Operand::Copy(map.local), key.clone()], *dest, dest_ty, &mut temps, &mut ir)?;
+                    }
+                    Rvalue::BTreeEntryNew { map, key } => {
+                        emit_btree_entry(item, *dest, map, key, &mut temps, &mut ir)?;
+                    }
+                    Rvalue::BTreeOrInsert { entry, value } => {
+                        emit_btree_or_insert(item, *dest, entry, value, &mut temps, &mut ir)?;
+                    }
+                    Rvalue::BTreeNext { map, index } => {
+                        let _ = (map, index);
+                        return Err("a `BTreeMap` iteration step reached codegen outside its loop".to_owned());
+                    }
+                    Rvalue::CowView(value) => {
+                        emit_cow_view(item, *dest, value, &mut temps, &mut ir)?;
+                    }
+                    Rvalue::CatchUnwind { callee: _, value: _ } => {
+                        // Arm the checkpoint here; the call and the `Ok`
+                        // answer that follow in this block run under it, and
+                        // the block's terminator disarms it. The caught block
+                        // is the one MIR built immediately before this block
+                        // (`lower_catch_unwind`'s `caught_bb`).
+                        emit_catch_arm(item, &mut catch_open, index, &mut temps, &mut ir)?;
                     }
                     // A push writes through the place, and the value it stores is
                     // nothing: the local it is assigned to is a `()` sink.
@@ -2365,10 +2480,13 @@ impl LlvmBackend {
                             },
                             other => (other, false),
                         };
-                        let Ty::Option { elem } = pointee else {
-                            return Err(format!("a payload read from a `{}`", pointee.name()));
+                        // An `OptRef` is `{ i1, ptr }`: its payload is the pointer.
+                        let (elem, pointee_is_optref) = match pointee {
+                            Ty::Option { elem } => (elem, false),
+                            Ty::OptRef { elem, .. } => (elem, true),
+                            other => return Err(format!("a payload read from a `{}`", other.name())),
                         };
-                        let payload_ty = item.llvm(elem.ty());
+                        let payload_ty = if pointee_is_optref { "ptr".to_owned() } else { item.llvm(elem.ty()) };
                         let temp = temps.next();
                         if through {
                             let at = temps.next();
@@ -2553,6 +2671,9 @@ impl LlvmBackend {
                             // the instantiation's key and value types.
                             Callee::Intrinsic(intrinsic) if hashmap::is_map(*intrinsic) => {
                                 hashmap::emit(item, *intrinsic, args, *dest, dest_ty, &mut temps, &mut ir)?;
+                            }
+                            Callee::Intrinsic(intrinsic) if btree::is_btree(*intrinsic) => {
+                                btree::emit(item, *intrinsic, args, *dest, dest_ty, &mut temps, &mut ir)?;
                             }
                             // A dispatch through a trait object. The receiver's own
                             // two words are the first argument: the value's address
@@ -2798,6 +2919,19 @@ impl LlvmBackend {
                                             "  call void @busty_fmt_write_string_debug(ptr {f}, i64 %{handle})\n"
                                         ));
                                     }
+                                    Intrinsic::WriteFloat | Intrinsic::WriteFloatDebug => {
+                                        let (f, _) = value_of(item, &args[0], &mut temps, &mut ir)?;
+                                        let (value, ty) = value_of(item, &args[1], &mut temps, &mut ir)?;
+                                        let is_f32 = matches!(ty, Ty::Float(busty_store::FloatTy::F32));
+                                        let symbol = match (is_f32, matches!(id, Intrinsic::WriteFloatDebug)) {
+                                            (false, false) => "busty_fmt_write_float",
+                                            (false, true) => "busty_fmt_write_float_debug",
+                                            (true, false) => "busty_fmt_write_float32",
+                                            (true, true) => "busty_fmt_write_float32_debug",
+                                        };
+                                        let llvm_ty = item.llvm(ty);
+                                        ir.push_str(&format!("  call void @{symbol}(ptr {f}, {llvm_ty} {value})\n"));
+                                    }
                                     Intrinsic::Exit => {
                                         ir.push_str("  call void @busty_fmt_exit()\n");
                                     }
@@ -2809,6 +2943,18 @@ impl LlvmBackend {
                         }
                     }
                 }
+            }
+            if let Some((record, _, _)) = catch_open.take() {
+                // The guarded call returned normally: disarm the checkpoint,
+                // pop its record off the chain this frame's own record restored
+                // on a return would have left, and free it.
+                let armed_slot = temps.next();
+                ir.push_str(&format!("  %{armed_slot} = getelementptr inbounds i8, ptr %{record}, i64 16\n"));
+                ir.push_str(&format!("  store i32 0, ptr %{armed_slot}\n"));
+                let prev_slot = temps.next();
+                ir.push_str(&format!("  %{prev_slot} = load ptr, ptr %{record}\n"));
+                ir.push_str(&format!("  store ptr %{prev_slot}, ptr @busty_unwind_top\n"));
+                ir.push_str(&format!("  call void @free(ptr %{record})\n"));
             }
             match block.terminator {
                 Some(Terminator::Return(value)) => {
@@ -3009,25 +3155,105 @@ fn intrinsic_call(
         ir.push_str(&format!("  store {ty} {value}, ptr %l{}\n", dest.0));
     };
     match name {
-        "__busty_atomic_load_usize" | "__busty_atomic_load_u64" => {
+        // `Cow::Owned(s)`: tag set, borrowed half zeroed, `s` in the owned
+        // half. The borrowed half's zero is the value no source body can
+        // write for a bare parameter `B`, which is why this is a leaf.
+        "__busty_cow_owned" => {
+            let (value, _) = argument(0, temps, ir)?;
+            let ret_ty = sig.as_ref().map(|sig| sig.ret).unwrap_or(Ty::Unit);
+            let ret_def = match ret_ty {
+                Ty::Adt(def) => def,
+                // An application reaches codegen only uninstantiated, which is
+                // this compiler's own bug elsewhere; `Cow::Owned`'s return is
+                // monomorphised to the `Adt` instantiation by then.
+                _ => return Err("`Cow::Owned` over a return type that is not a `Cow`".to_owned()),
+            };
+            let Some(layout) = item.layout(ret_def).cloned() else {
+                return Err("no layout for the `Cow` `Owned` returns".to_owned());
+            };
+            let adt_ty = item.llvm(ret_ty);
+            let borrowed_at = layout.llvm_index(0, 1).unwrap_or(1);
+            let owned_at = layout.llvm_index(0, 2).unwrap_or(2);
+            let borrowed_ty = layout.variants[0].fields.get(1).copied().unwrap_or(Ty::Unit);
+            let first = temps.next();
+            ir.push_str(&format!("  %{first} = insertvalue {adt_ty} undef, i1 true, 0\n"));
+            let second = temps.next();
+            ir.push_str(&format!("  %{second} = insertvalue {adt_ty} %{first}, {} zeroinitializer, {borrowed_at}\n", item.llvm(borrowed_ty)));
+            let third = temps.next();
+            ir.push_str(&format!("  %{third} = insertvalue {adt_ty} %{second}, {{ ptr, i64, i64 }} {value}, {owned_at}\n"));
+            store_result(ir, &adt_ty, &format!("%{third}"));
+        }
+        "__busty_atomic_load_usize" | "__busty_atomic_load_u64" | "__busty_atomic_load_isize" | "__busty_atomic_load_i64" => {
             let (pointer, _) = argument(0, temps, ir)?;
             let value = temps.next();
             ir.push_str(&format!("  %{value} = load atomic i64, ptr {pointer} seq_cst, align 8\n"));
             store_result(ir, "i64", &format!("%{value}"));
         }
-        "__busty_atomic_store_usize" | "__busty_atomic_store_u64" => {
+        "__busty_atomic_store_usize" | "__busty_atomic_store_u64" | "__busty_atomic_store_isize" | "__busty_atomic_store_i64" => {
             let (pointer, _) = argument(0, temps, ir)?;
             let (value, _) = argument(1, temps, ir)?;
             ir.push_str(&format!("  store atomic i64 {value}, ptr {pointer} seq_cst, align 8\n"));
         }
-        "__busty_atomic_add_usize" | "__busty_atomic_add_u64" => {
+        "__busty_atomic_sub_usize"
+        | "__busty_atomic_sub_u64"
+        | "__busty_atomic_sub_isize"
+        | "__busty_atomic_sub_i64" => {
+            let (pointer, _) = argument(0, temps, ir)?;
+            let (value, _) = argument(1, temps, ir)?;
+            let previous = temps.next();
+            ir.push_str(&format!("  %{previous} = atomicrmw sub ptr {pointer}, i64 {value} seq_cst\n"));
+            store_result(ir, "i64", &format!("%{previous}"));
+        }
+        "__busty_atomic_add_isize"
+        | "__busty_atomic_add_i64"
+        | "__busty_atomic_load_isize"
+        | "__busty_atomic_load_i64"
+        | "__busty_atomic_store_isize"
+        | "__busty_atomic_store_i64"
+        | "__busty_atomic_compare_exchange_isize"
+        | "__busty_atomic_compare_exchange_i64" => {
+            let kind = match name {
+                n if n.contains("load") => 0,
+                n if n.contains("store") => 1,
+                n if n.contains("add") => 2,
+                _ => 3,
+            };
+            let (pointer, _) = argument(0, temps, ir)?;
+            match kind {
+                0 => {
+                    let value = temps.next();
+                    ir.push_str(&format!("  %{value} = load atomic i64, ptr {pointer} seq_cst, align 8\n"));
+                    store_result(ir, "i64", &format!("%{value}"));
+                }
+                1 => {
+                    let (value, _) = argument(1, temps, ir)?;
+                    ir.push_str(&format!("  store atomic i64 {value}, ptr {pointer} seq_cst, align 8\n"));
+                }
+                2 => {
+                    let (value, _) = argument(1, temps, ir)?;
+                    let previous = temps.next();
+                    ir.push_str(&format!("  %{previous} = atomicrmw add ptr {pointer}, i64 {value} seq_cst\n"));
+                    store_result(ir, "i64", &format!("%{previous}"));
+                }
+                _ => {
+                    let (current, _) = argument(1, temps, ir)?;
+                    let (new, _) = argument(2, temps, ir)?;
+                    let pair = temps.next();
+                    let observed = temps.next();
+                    ir.push_str(&format!("  %{pair} = cmpxchg ptr {pointer}, i64 {current}, i64 {new} seq_cst seq_cst\n"));
+                    ir.push_str(&format!("  %{observed} = extractvalue {{ i64, i1 }} %{pair}, 0\n"));
+                    store_result(ir, "i64", &format!("%{observed}"));
+                }
+            }
+        }
+        "__busty_atomic_add_usize" | "__busty_atomic_add_u64" | "__busty_atomic_add_isize" | "__busty_atomic_add_i64" => {
             let (pointer, _) = argument(0, temps, ir)?;
             let (value, _) = argument(1, temps, ir)?;
             let previous = temps.next();
             ir.push_str(&format!("  %{previous} = atomicrmw add ptr {pointer}, i64 {value} seq_cst\n"));
             store_result(ir, "i64", &format!("%{previous}"));
         }
-        "__busty_atomic_compare_exchange_usize" | "__busty_atomic_compare_exchange_u64" => {
+        "__busty_atomic_compare_exchange_usize" | "__busty_atomic_compare_exchange_u64" | "__busty_atomic_compare_exchange_isize" | "__busty_atomic_compare_exchange_i64" => {
             let (pointer, _) = argument(0, temps, ir)?;
             let (current, _) = argument(1, temps, ir)?;
             let (new, _) = argument(2, temps, ir)?;
@@ -3424,6 +3650,9 @@ fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
             if item.builtin_row(def).is_some_and(|row| row.kind == busty_store::BuiltinKind::HashMap) {
                 return true;
             }
+            if item.builtin.iter().any(|row| row.def == def && row.kind == busty_store::BuiltinKind::BTreeMap) {
+                return true;
+            }
             match item.layout(def) {
                 Some(layout) => layout
                     .variants
@@ -3592,6 +3821,11 @@ fn emit_adt_glue(
         let block = temps.next();
         ir.push_str(&format!("  %{block} = load ptr, ptr {pointer}\n"));
         ir.push_str(&format!("  call void @busty_map_free(ptr noundef %{block})\n"));
+    }
+    if item.builtin.iter().any(|row| row.def == def && row.kind == busty_store::BuiltinKind::BTreeMap) {
+        let block = temps.next();
+        ir.push_str(&format!("  %{block} = load ptr, ptr {pointer}\n"));
+        ir.push_str(&format!("  call void @busty_btree_free(ptr noundef %{block})\n"));
     }
     if layout.is_zst() {
         return Ok(());
@@ -3881,6 +4115,284 @@ fn emit_push(
     let next = temps.next();
     ir.push_str(&format!("  %{next} = add i64 %{len}, 1\n"));
     ir.push_str(&format!("  store i64 %{next}, ptr {len_slot}\n"));
+    Ok(())
+}
+
+
+/// `s.replace(from, to)`: the C runtime builds the answer's buffer and
+/// answers its length and capacity; the three words land in `dest`'s slot.
+fn emit_str_replace(
+    item: &CodegenItem<'_>,
+    dest: Local,
+    base: &Operand,
+    from: &Operand,
+    to: &Operand,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let (text_data, text_len, text_ty) = sequence_parts_of_value(item, base, temps, ir)?;
+    if !matches!(text_ty, Ty::Str) {
+        return Err(format!("`replace` on a `{}`", text_ty.name()));
+    }
+    let (from_data, from_len, from_ty) = sequence_parts_of_value(item, from, temps, ir)?;
+    if !matches!(from_ty, Ty::Str) {
+        return Err(format!("`replace` pattern `{}`", from_ty.name()));
+    }
+    let (to_data, to_len, to_ty) = sequence_parts_of_value(item, to, temps, ir)?;
+    if !matches!(to_ty, Ty::Str) {
+        return Err(format!("`replace` replacement `{}`", to_ty.name()));
+    }
+    let len_slot = temps.slot("i64");
+    let cap_slot = temps.slot("i64");
+    let buffer = temps.next();
+    ir.push_str(&format!(
+        "  %{buffer} = call ptr @busty_str_replace(ptr noundef {text_data}, i64 {text_len}, ptr noundef {from_data}, i64 {from_len}, ptr noundef {to_data}, i64 {to_len}, ptr noundef %{len_slot}, ptr noundef %{cap_slot})\n"
+    ));
+    let len = temps.next();
+    ir.push_str(&format!("  %{len} = load i64, ptr %{len_slot}\n"));
+    let cap = temps.next();
+    ir.push_str(&format!("  %{cap} = load i64, ptr %{cap_slot}\n"));
+    let whole = temps.next();
+    ir.push_str(&format!("  %{whole} = insertvalue {{ ptr, i64, i64 }} undef, ptr %{buffer}, 0\n"));
+    let with_len = temps.next();
+    ir.push_str(&format!("  %{with_len} = insertvalue {{ ptr, i64, i64 }} %{whole}, i64 %{len}, 1\n"));
+    let with_cap = temps.next();
+    ir.push_str(&format!("  %{with_cap} = insertvalue {{ ptr, i64, i64 }} %{with_len}, i64 %{cap}, 2\n"));
+    ir.push_str(&format!("  store {{ ptr, i64, i64 }} %{with_cap}, ptr %l{}\n", dest.0));
+    Ok(())
+}
+
+/// A float's own method: `to_bits` reinterprets, `abs` drops the sign.
+fn emit_float_method(
+    item: &CodegenItem<'_>,
+    dest: Local,
+    op: busty_mir::FloatMethod,
+    value: &Operand,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let (v, ty) = value_of(item, value, temps, ir)?;
+    let is_f32 = matches!(ty, Ty::Float(busty_store::FloatTy::F32));
+    match op {
+        busty_mir::FloatMethod::ToBits => {
+            if is_f32 {
+                let bits = temps.next();
+                ir.push_str(&format!("  %{bits} = bitcast float {v} to i32\n"));
+                let widened = temps.next();
+                ir.push_str(&format!("  %{widened} = zext i32 %{bits} to i64\n"));
+                ir.push_str(&format!("  store i64 %{widened}, ptr %l{}\n", dest.0));
+            } else {
+                let bits = temps.next();
+                ir.push_str(&format!("  %{bits} = bitcast double {v} to i64\n"));
+                ir.push_str(&format!("  store i64 %{bits}, ptr %l{}\n", dest.0));
+            }
+        }
+        busty_mir::FloatMethod::Abs => {
+            let mag = temps.next();
+            if is_f32 {
+                ir.push_str(&format!("  %{mag} = call float @llvm.fabs.f32(float {v})\n"));
+                ir.push_str(&format!("  store float %{mag}, ptr %l{}\n", dest.0));
+            } else {
+                ir.push_str(&format!("  %{mag} = call double @llvm.fabs.f64(double {v})\n"));
+                ir.push_str(&format!("  store double %{mag}, ptr %l{}\n", dest.0));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `m.entry(k)`: the block and the key, laid out as the prelude's
+/// `BTreeEntry` lays them — the pointer, then the key at its own alignment.
+fn emit_btree_entry(
+    item: &CodegenItem<'_>,
+    dest: Local,
+    map: &Place,
+    key: &Operand,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let dest_ty = item.mir.locals.get(dest.0 as usize).copied().unwrap_or(Ty::Unit);
+    let Ty::Adt(def) = dest_ty else {
+        return Err(format!("an entry built into a `{}`", dest_ty.name()));
+    };
+    let from_builtin = item.builtin.iter().find(|row| row.def == def).map(|row| row.args.clone()).unwrap_or_default();
+    let params = if from_builtin.is_empty() {
+        item.instance_types(def).map(|args| args.to_vec()).unwrap_or_default()
+    } else {
+        from_builtin
+    };
+    let (_key_ty, _value_ty) = match (params.first().copied(), params.get(1).copied()) {
+        (Some(k), Some(v)) => (k, v),
+        _ => return Err("a `BTreeEntry` instantiation with no key or value".to_owned()),
+    };
+    let (map_value, map_ty) = value_of(item, &Operand::Copy(map.local), temps, ir)?;
+    let block = temps.next();
+    let map_llvm = item.llvm(map_ty);
+    ir.push_str(&format!("  %{block} = extractvalue {map_llvm} {map_value}, 0\n"));
+    let (key_value, key_actual) = value_of(item, key, temps, ir)?;
+    let adt_ty = item.llvm(dest_ty);
+    let with_block = temps.next();
+    ir.push_str(&format!("  %{with_block} = insertvalue {adt_ty} undef, ptr %{block}, 0\n"));
+    let with_key = temps.next();
+    ir.push_str(&format!(
+        "  %{with_key} = insertvalue {adt_ty} %{with_block}, {} {key_value}, 1\n",
+        item.llvm(key_actual)
+    ));
+    ir.push_str(&format!("  store {adt_ty} %{with_key}, ptr %l{}\n", dest.0));
+    Ok(())
+}
+
+/// `e.or_insert(v)`: the stored value's address, inserted in sorted position
+/// when the key was absent.
+fn emit_btree_or_insert(
+    item: &CodegenItem<'_>,
+    dest: Local,
+    entry: &Operand,
+    value: &Operand,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let (entry_value, entry_ty) = value_of(item, entry, temps, ir)?;
+    let Ty::Adt(def) = entry_ty else {
+        return Err(format!("an `or_insert` over a `{}`", entry_ty.name()));
+    };
+    let from_builtin = item.builtin.iter().find(|row| row.def == def).map(|row| row.args.clone()).unwrap_or_default();
+    let params = if from_builtin.is_empty() {
+        item.instance_types(def).map(|args| args.to_vec()).unwrap_or_default()
+    } else {
+        from_builtin
+    };
+    let (key_ty, value_ty) = match (params.first().copied(), params.get(1).copied()) {
+        (Some(k), Some(v)) => (k, v),
+        _ => return Err("a `BTreeEntry` instantiation with no key or value".to_owned()),
+    };
+    let entry_llvm = item.llvm(entry_ty);
+    let block = temps.next();
+    ir.push_str(&format!("  %{block} = extractvalue {entry_llvm} {entry_value}, 0\n"));
+    let key_address = temps.slot(&item.llvm(key_ty));
+    let key_value = temps.next();
+    ir.push_str(&format!("  %{key_value} = extractvalue {entry_llvm} {entry_value}, 1\n"));
+    ir.push_str(&format!(
+        "  store {} %{key_value}, ptr %{key_address}, align {}\n",
+        item.llvm(key_ty),
+        align_of(item, key_ty)
+    ));
+    let (value_result, _) = value_of(item, value, temps, ir)?;
+    let value_address = temps.slot(&item.llvm(value_ty));
+    ir.push_str(&format!(
+        "  store {} {value_result}, ptr %{value_address}, align {}\n",
+        item.llvm(value_ty),
+        align_of(item, value_ty)
+    ));
+    let old = temps.slot(&item.llvm(value_ty));
+    let replaced = temps.next();
+    ir.push_str(&format!(
+        "  %{replaced} = call i32 @busty_btree_insert(ptr noundef %{block}, ptr noundef %{key_address}, ptr noundef %{value_address}, ptr noundef %{old})\n"
+    ));
+    let _ = replaced;
+    let at = temps.next();
+    ir.push_str(&format!("  %{at} = call ptr @busty_btree_get(ptr noundef %{block}, ptr noundef %{key_address})\n"));
+    ir.push_str(&format!("  store ptr %{at}, ptr %l{}\n", dest.0));
+    Ok(())
+}
+
+/// A `Cow` view (`as_ref`): the borrowed text or the owned text's view. The
+/// layout the prelude declares is tag, borrowed, owned; the tag decides.
+fn emit_cow_view(
+    item: &CodegenItem<'_>,
+    dest: Local,
+    value: &Operand,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let (v, ty) = value_of(item, value, temps, ir)?;
+    let Ty::Adt(def) = ty else {
+        return Err(format!("a `Cow` view over a `{}`", ty.name()));
+    };
+    let Some(layout) = item.layout(def).cloned() else {
+        return Err(format!("no layout for def {def}"));
+    };
+    let adt_ty = item.llvm(ty);
+    let borrowed_slot = layout.llvm_index(0, 1).unwrap_or(1);
+    let owned_slot = layout.llvm_index(0, 2).unwrap_or(2);
+    let tag = temps.next();
+    ir.push_str(&format!("  %{tag} = extractvalue {adt_ty} {v}, 0\n"));
+    let borrowed = temps.next();
+    ir.push_str(&format!("  %{borrowed} = extractvalue {adt_ty} {v}, {borrowed_slot}\n"));
+    let owned = temps.next();
+    ir.push_str(&format!("  %{owned} = extractvalue {adt_ty} {v}, {owned_slot}\n"));
+    let owned_data = temps.next();
+    ir.push_str(&format!("  %{owned_data} = extractvalue {{ ptr, i64, i64 }} %{owned}, 0\n"));
+    let owned_len = temps.next();
+    ir.push_str(&format!("  %{owned_len} = extractvalue {{ ptr, i64, i64 }} %{owned}, 1\n"));
+    let view = temps.next();
+    ir.push_str(&format!("  %{view} = insertvalue {{ ptr, i64 }} undef, ptr %{owned_data}, 0\n"));
+    let view2 = temps.next();
+    ir.push_str(&format!("  %{view2} = insertvalue {{ ptr, i64 }} %{view}, i64 %{owned_len}, 1\n"));
+    let chosen = temps.next();
+    ir.push_str(&format!("  %{chosen} = select i1 %{tag}, {{ ptr, i64 }} %{view2}, {{ ptr, i64 }} %{borrowed}\n"));
+    ir.push_str(&format!("  store {{ ptr, i64 }} %{chosen}, ptr %l{}\n", dest.0));
+    Ok(())
+}
+
+/// Arm a `catch_unwind` checkpoint at the `Rvalue::CatchUnwind` marker.
+///
+/// The marker is the first statement of the block the lowering built for the
+/// guarded call (`lower_catch_unwind`'s `call_bb`); the caught block it built
+/// immediately before that block answers `Err(())`. This arms a record on the
+/// unwind chain — previous head, the catch cleanup below, the armed flag,
+/// then the `jmp_buf` — pushes it, and calls `busty_catch_set` over it. The
+/// statements that follow in this block (the call and the `Ok` answer) are
+/// emitted in a fresh label, so the setjmp's two ways back land apart: 0
+/// falls into the call, non-zero branches to the caught block. The block's
+/// terminator disarms and frees the record (see the block loop); on the
+/// caught path the walker has already run this record's cleanup, which
+/// longjmps here, and the trampoline in `CATCH_RUNTIME` has reset the chain
+/// to the record's predecessor before the longjmp, so the caught block runs
+/// with a clean chain and this frame's own record still on it for a later
+/// panic.
+///
+/// The record is malloc'd per execution of the marker — 224 bytes: 24 of
+/// header past `armed` plus the 200-byte glibc `jmp_buf` — because a loop
+/// re-arming it would otherwise overwrite a checkpoint an outer call still
+/// needs. `checked_allocation` gives a null malloc the abort panic path
+/// needs before the fresh label is opened.
+fn emit_catch_arm(
+    _item: &CodegenItem<'_>,
+    catch_open: &mut Option<(String, String, String)>,
+    index: usize,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    // MIR builds caught_bb then call_bb back to back, so the caught block is
+    // the one before the arm's block.
+    let caught = format!("b{}", index - 1);
+    let record = temps.next();
+    ir.push_str(&format!("  %{record} = call ptr @malloc(i64 noundef 224)\n"));
+    checked_allocation(&format!("%{record}"), temps, ir);
+    let prev = temps.next();
+    ir.push_str(&format!("  %{prev} = load ptr, ptr @busty_unwind_top\n"));
+    ir.push_str(&format!("  store ptr %{prev}, ptr %{record}\n"));
+    let cleanup_slot = temps.next();
+    ir.push_str(&format!("  %{cleanup_slot} = getelementptr inbounds i8, ptr %{record}, i64 8\n"));
+    ir.push_str(&format!("  store ptr @__busty_catch_cleanup, ptr %{cleanup_slot}\n"));
+    // `armed` is written here, in the guarded function's frame, before the
+    // inline `_setjmp` below saves that frame — a longjmp back therefore
+    // finds the flag set. Disarming clears it (block terminator).
+    let armed_slot = temps.next();
+    ir.push_str(&format!("  %{armed_slot} = getelementptr inbounds i8, ptr %{record}, i64 16\n"));
+    ir.push_str(&format!("  store i32 1, ptr %{armed_slot}\n"));
+    ir.push_str(&format!("  store ptr %{record}, ptr @busty_unwind_top\n"));
+    let env_slot = temps.next();
+    ir.push_str(&format!("  %{env_slot} = getelementptr inbounds i8, ptr %{record}, i64 24\n"));
+    let set = temps.next();
+    ir.push_str(&format!("  %{set} = call i32 @_setjmp(ptr noundef %{env_slot})\n"));
+    let caught_flag = temps.next();
+    ir.push_str(&format!("  %{caught_flag} = icmp ne i32 %{set}, 0\n"));
+    let call_label = temps.label();
+    ir.push_str(&format!("  br i1 %{caught_flag}, label %b{}, label %{call_label}\n", index - 1));
+    ir.push_str(&format!("{call_label}:\n"));
+    *catch_open = Some((record, call_label, caught));
     Ok(())
 }
 
@@ -4506,6 +5018,17 @@ fn int_method(
             ir.push_str(&format!("  %{temp} = sub {llvm_ty} 0, {value}\n"));
             Ok(format!("%{temp}"))
         }
+        IntMethod::Abs => {
+            // The magnitude: `0 - v` when negative, `v` otherwise. For the
+            // smallest value of its width, `0 - v` is its own bit pattern,
+            // which is rustc's wrapping `abs` and the `i128::MIN` case too.
+            let neg = temps.next();
+            ir.push_str(&format!("  %{neg} = icmp slt {llvm_ty} {value}, 0\n"));
+            let flipped = temps.next();
+            ir.push_str(&format!("  %{flipped} = sub {llvm_ty} 0, {value}\n"));
+            ir.push_str(&format!("  %{temp} = select i1 %{neg}, {llvm_ty} %{flipped}, {llvm_ty} {value}\n"));
+            Ok(format!("%{temp}"))
+        }
         IntMethod::CheckedAdd | IntMethod::CheckedSub | IntMethod::CheckedMul => {
             let arg = typed_arg.ok_or_else(|| "a checked binary method with no argument".to_owned())?;
             let step = match (op, int.signed()) {
@@ -5120,6 +5643,20 @@ fn fmt_runtime(used: &[Intrinsic], wide_int: bool) -> String {
         out.push_str(FMT_WRITE_UINT128);
         out.push_str(FMT_WRITE_INT128);
     }
+    if has(Intrinsic::WriteFloat) || has(Intrinsic::WriteFloatDebug) {
+        out.push_str("declare i64 @busty_fmt_f64(ptr)
+");
+        out.push_str("declare i64 @busty_fmt_f64_debug(ptr)
+");
+        out.push_str("declare i64 @busty_fmt_f32(ptr)
+");
+        out.push_str("declare i64 @busty_fmt_f32_debug(ptr)
+");
+        out.push_str(FMT_WRITE_FLOAT);
+        out.push_str(FMT_WRITE_FLOAT_DEBUG);
+        out.push_str(FMT_WRITE_FLOAT32);
+        out.push_str(FMT_WRITE_FLOAT32_DEBUG);
+    }
     if has(Intrinsic::WriteBool) {
         out.push_str(FMT_WRITE_BOOL);
     }
@@ -5499,6 +6036,55 @@ plain:
 }
 "#;
 
+
+const FMT_WRITE_FLOAT: &str = r#"define internal void @busty_fmt_write_float(ptr %f, double %v) {
+entry:
+  %buf = alloca [400 x i8]
+  %bufp = getelementptr inbounds [400 x i8], ptr %buf, i64 0, i64 0
+  %slot = alloca double
+  store double %v, ptr %slot
+  %n = call i64 @busty_fmt_f64(ptr %slot, ptr %bufp)
+  call void @busty_fmt_append_raw(ptr %f, ptr %bufp, i64 %n)
+  ret void
+}
+"#;
+
+const FMT_WRITE_FLOAT_DEBUG: &str = r#"define internal void @busty_fmt_write_float_debug(ptr %f, double %v) {
+entry:
+  %buf = alloca [400 x i8]
+  %bufp = getelementptr inbounds [400 x i8], ptr %buf, i64 0, i64 0
+  %slot = alloca double
+  store double %v, ptr %slot
+  %n = call i64 @busty_fmt_f64_debug(ptr %slot, ptr %bufp)
+  call void @busty_fmt_append_raw(ptr %f, ptr %bufp, i64 %n)
+  ret void
+}
+"#;
+
+const FMT_WRITE_FLOAT32: &str = r#"define internal void @busty_fmt_write_float32(ptr %f, float %v) {
+entry:
+  %buf = alloca [400 x i8]
+  %bufp = getelementptr inbounds [400 x i8], ptr %buf, i64 0, i64 0
+  %slot = alloca float
+  store float %v, ptr %slot
+  %n = call i64 @busty_fmt_f32(ptr %slot, ptr %bufp)
+  call void @busty_fmt_append_raw(ptr %f, ptr %bufp, i64 %n)
+  ret void
+}
+"#;
+
+const FMT_WRITE_FLOAT32_DEBUG: &str = r#"define internal void @busty_fmt_write_float32_debug(ptr %f, float %v) {
+entry:
+  %buf = alloca [400 x i8]
+  %bufp = getelementptr inbounds [400 x i8], ptr %buf, i64 0, i64 0
+  %slot = alloca float
+  store float %v, ptr %slot
+  %n = call i64 @busty_fmt_f32_debug(ptr %slot, ptr %bufp)
+  call void @busty_fmt_append_raw(ptr %f, ptr %bufp, i64 %n)
+  ret void
+}
+"#;
+
 const FMT_WRITE_BOOL: &str = r#"define internal void @busty_fmt_write_bool(ptr %f, i1 %v) {
 entry:
   br i1 %v, label %yes, label %no
@@ -5641,6 +6227,12 @@ entry:
 /// the same signal here: the second walk aborts instead of releasing frames the
 /// first one has already released. There is no `catch_unwind` to hand an unwind to,
 /// so no path resumes after a panic.
+// The guard is cleared where a catch lands (the catch cleanup below), not
+// here: clearing it before the walk would let a destructor that panics
+// during the walk re-enter the walker and re-run cleanups the first walk
+// already released, instead of aborting as rustc does. A catch therefore
+// owns the clear: its trampoline resets the chain and the guard before the
+// longjmp, so a later panic outside any catch unwinds normally.
 const UNWIND_RUNTIME: &str = r#"@busty_unwind_top = linkonce_odr global ptr null
 @busty_unwinding = linkonce_odr global i8 0
 
@@ -5669,6 +6261,32 @@ done:
 again:
   call void @abort()
   unreachable
+}
+"#;
+
+/// The cleanup a `catch_unwind` checkpoint's record carries. The walker runs
+/// it like any frame cleanup when a panic unwinds through the record: it
+/// resets the chain to the record's predecessor (every frame between the
+/// panic and the catch has already run its own cleanup, and the catch's own
+/// frame keeps its record for later), then longjmps back to the guarded
+/// call, whose setjmp result branches into the caught block. A disarmed
+/// record — a record still on the chain after its call returned, which the
+/// normal path pops before this could run — longjmps nowhere: it returns and
+/// the walk ends at the process exit below, as an ordinary unwind would.
+const CATCH_RUNTIME: &str = r#"define linkonce_odr void @__busty_catch_cleanup(ptr %record) {
+entry:
+  %armedp = getelementptr inbounds i8, ptr %record, i64 16
+  %armed = load i32, ptr %armedp
+  %is_armed = icmp ne i32 %armed, 0
+  br i1 %is_armed, label %jump, label %spared
+jump:
+  %prev = load ptr, ptr %record
+  store ptr %prev, ptr @busty_unwind_top
+  store i8 0, ptr @busty_unwinding
+  call void @busty_catch_longjmp(ptr noundef %record)
+  unreachable
+spared:
+  ret void
 }
 "#;
 

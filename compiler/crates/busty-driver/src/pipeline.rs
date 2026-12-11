@@ -303,6 +303,12 @@ pub mod core {
             pub fn write_str_debug(&mut self, s: &[u8]) {
                 loop {}
             }
+            pub fn write_float(&mut self, v: f64) {
+                loop {}
+            }
+            pub fn write_float_debug(&mut self, v: f64) {
+                loop {}
+            }
             pub fn take(&mut self) -> Buffer {
                 loop {}
             }
@@ -2787,11 +2793,22 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                         return finish(s, inv, input_path.as_deref());
                     }
                 };
+                let std_scratch = match compile_std_runtime() {
+                    Ok(runtime) => {
+                        objects.push(runtime.object);
+                        runtime.scratch
+                    }
+                    Err(message) => {
+                        s.diags.error(Code::UNSUPPORTED, Span::DUMMY, message);
+                        return finish(s, inv, input_path.as_deref());
+                    }
+                };
                 let linked = s.linker.link(&objects, &out, inv);
                 // The runtime's source and object were this link's scratch, and
                 // `$TMPDIR` is not a place to leave them: the guard's drop takes the
                 // directory back, here and on every path above that gave up.
                 drop(scratch);
+                drop(std_scratch);
                 linked
             }
             Artifact::Shared => s.linker.link_shared(&objects, &out, inv),
@@ -2814,6 +2831,12 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
 /// tree has no copy of it, so the driver writes it into a `$TMPDIR` scratch
 /// directory, compiles it there, and takes the directory back after the link.
 const MAP_RUNTIME: &str = include_str!("hashmap_runtime.c");
+
+/// The std runtime (`std_runtime.c`): float formatting, `str::replace`, the
+/// `catch_unwind` checkpoint and the `BTreeMap` table. Compiled beside the
+/// map runtime at every binary link, for the same reason: a dependency's
+/// archived calls are only resolvable at the final link.
+const STD_RUNTIME: &str = include_str!("std_runtime.c");
 
 /// The object a link adds for the map runtime, and the scratch directory it was
 /// built in.
@@ -2875,6 +2898,42 @@ fn compile_map_runtime() -> Result<MapRuntime, String> {
     if !output.status.success() {
         return Err(format!(
             "the map runtime did not compile: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(MapRuntime { object: Object { name: object.display().to_string(), bytes: Vec::new() }, scratch })
+}
+
+/// Compile `std_runtime.c` and answer the object the link wants, beside
+/// `compile_map_runtime`.
+fn compile_std_runtime() -> Result<MapRuntime, String> {
+    let named = std::env::var("CC").unwrap_or_else(|_| "cc".to_owned());
+    let mut words: Vec<String> = named.split_whitespace().map(str::to_owned).collect();
+    let program = match words.is_empty() {
+        true => "cc".to_owned(),
+        false => words.remove(0),
+    };
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nth = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("busty-std-{}-{nth}", std::process::id()));
+    std::fs::create_dir(&dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+    let scratch = Scratch { dir: dir.clone() };
+    let source = dir.join("std_runtime.c");
+    let object = dir.join("std_runtime.o");
+    std::fs::write(&source, STD_RUNTIME).map_err(|e| format!("could not write {}: {e}", source.display()))?;
+    let output = std::process::Command::new(&program)
+        .args(&words)
+        .arg("-c")
+        .arg("-O2")
+        .arg("-fPIC")
+        .arg("-o")
+        .arg(&object)
+        .arg(&source)
+        .output()
+        .map_err(|e| format!("could not run {program} to build the std runtime: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "the std runtime did not compile: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
