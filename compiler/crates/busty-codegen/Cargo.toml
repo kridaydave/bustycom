@@ -13,6 +13,7 @@ busty-span.workspace = true
 busty-store.workspace = true
 busty-syntax.workspace = true
 busty-mir.workspace = true
+busty-resolve.workspace = true
 # Optional, and off by default: the `llvm` feature assembles a module inside this
 # process by linking LLVM, and the default build keeps the subprocess assembler so
 # `cargo test` stays green on a machine with no LLVM development headers.

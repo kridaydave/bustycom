@@ -636,6 +636,16 @@ impl<'a, V> IntoIterator for &'a Table<V> {
     }
 }
 
+impl<V> FromIterator<(DefId, V)> for Table<V> {
+    fn from_iter<T: IntoIterator<Item = (DefId, V)>>(iter: T) -> Self {
+        let mut table = Table::new();
+        for (def, value) in iter {
+            table.push(def, value);
+        }
+        table
+    }
+}
+
 /// Every instantiation this crate made, in the order it made them, indexed by
 /// the clone def each one created.
 ///
@@ -993,14 +1003,20 @@ impl Resolution {
     /// Every standard library type this crate names, template and instantiation.
     pub fn builtin_adts(&self) -> Vec<BuiltinAdt> {
         let mut out = Vec::new();
-        for (def, kind) in self.builtins.templates() {
+        let templates = self.builtins.templates();
+        for (def, kind) in templates {
             if let Some(def) = def {
                 out.push(BuiltinAdt { def, kind, args: Vec::new() });
             }
         }
-        let templates = self.builtins.templates();
+        let mut kind_of: HashMap<DefId, BuiltinKind> = HashMap::new();
+        for (def, kind) in templates {
+            if let Some(def) = def {
+                kind_of.insert(def, kind);
+            }
+        }
         for row in &self.instances {
-            if let Some((_, kind)) = templates.iter().find(|(id, _)| *id == Some(row.template)) {
+            if let Some(kind) = kind_of.get(&row.template) {
                 out.push(BuiltinAdt { def: row.def, kind: *kind, args: row.args.clone() });
             }
         }

@@ -49,17 +49,22 @@ impl ElfBuilder {
         for (i, s) in self.symbols.iter().enumerate() { if s.bind != STB_GLOBAL && s.bind != STB_WEAK { order.push(i); } }
         let n_local = order.len();
         for (i, s) in self.symbols.iter().enumerate() { if s.bind == STB_GLOBAL || s.bind == STB_WEAK { order.push(i); } }
-        // map old idx -> new
+        // map old idx -> new: by position, what a scan would have found, keyed
+        // once per object rather than re-scanned per relocation. A module with
+        // one define and hundreds of relocations pays one table build, not
+        // hundreds of walks over its symbols.
         let mut newidx: HashMap<usize, usize> = HashMap::new();
         for (n, &o) in order.iter().enumerate() { newidx.insert(o, n + 1); }
-        let sym_index_of = |name: &str, this: &ElfBuilder| -> u32 {
-            if let Some(o) = this.symbols.iter().position(|s| s.name == name) { (*newidx.get(&o).unwrap()) as u32 } else { 0 }
-        };
+        let mut by_name: HashMap<&str, u32> = HashMap::new();
+        for (o, sym) in self.symbols.iter().enumerate() {
+            by_name.entry(sym.name.as_str()).or_insert_with(|| newidx[&o] as u32);
+        }
+        let sym_index_of = |name: &str| -> u32 { by_name.get(name).copied().unwrap_or(0) };
         let mk_rela = |relocs: &[Reloc], this: &ElfBuilder| -> Vec<u8> {
             let mut v = Vec::new();
             for r in relocs {
                 v.extend_from_slice(&(r.offset as u64).to_le_bytes());
-                let si = sym_index_of(&r.sym, this);
+                let si = sym_index_of(&r.sym);
                 let info = ((si as u64) << 32) | (r.kind.code() as u64);
                 v.extend_from_slice(&info.to_le_bytes());
                 v.extend_from_slice(&(r.addend as i64).to_le_bytes());
