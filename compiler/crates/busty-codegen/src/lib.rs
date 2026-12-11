@@ -922,6 +922,12 @@ impl LlvmBackend {
         // The tables this body builds, read once: the declaration loop below needs
         // them and so does the glue list and the allocator's declarations.
         let vtables = used_vtables(item);
+        // Every local this body assigns exactly once, read once: a large array
+        // literal whose elements are such temporaries (a table of `(u64, u64)`
+        // pairs, say) is still a constant array, and naming it as one keeps ten
+        // thousand element stores out of the module text. A local assigned twice
+        // maps to `None` and is never resolved through.
+        let const_assigns = const_assigns(item.mir);
         let mut needs_allocator = false;
         // `unwrap` on an `Err`/`None` is the prelude's `__busty_panic`, which ends
         // the process through the walker rather than through `exit`.
@@ -992,6 +998,17 @@ impl LlvmBackend {
                         needed_libc.push("llvm.memcpy");
                     }
                     _ => {}
+                }
+                if let Rvalue::ArrayLiteral(elements) = rvalue {
+                    if elements.len() >= 16 && !needed_libc.contains(&"llvm.memcpy") {
+                        let dest_ty = match statement {
+                            Statement::Assign(dest, _) => item.mir.locals.get(dest.0 as usize).copied().unwrap_or(Ty::Unit),
+                            _ => Ty::Unit,
+                        };
+                        if const_array_bytes(item, dest_ty, elements, &const_assigns).is_some() {
+                            needed_libc.push("llvm.memcpy");
+                        }
+                    }
                 }
                 let Rvalue::Call { callee, .. } = rvalue else { continue };
                 match callee {
@@ -1667,6 +1684,11 @@ impl LlvmBackend {
         // `%t{n}` names the temporaries a statement produces; the count is per
         // module, so two blocks never reuse one.
         let mut temps = TempCounter::default();
+        // The constant arrays this body's statements name: each becomes one
+        // private byte global after the function, copied into its local with a
+        // single `llvm.memcpy` where it is built.
+        let mut const_globals: Vec<Vec<u8>> = Vec::new();
+        let const_dead = const_dead_locals(item, &const_assigns);
         // The one `catch_unwind` checkpoint armed but not yet disarmed, if
         // any: (record variable, the fresh call label, the caught block's
         // label). Nesting is out of scope for this lowering — an inner arm
@@ -1769,6 +1791,9 @@ impl LlvmBackend {
                     }
                 };
                 let dest_ty = item.mir.locals.get(dest.0 as usize).copied().unwrap_or(Ty::Unit);
+                if const_dead.get(dest.0 as usize).copied().unwrap_or(false) {
+                    continue;
+                }
                 match rvalue {
                     Rvalue::Read(place) => {
                         let (pointer, ty) = place_address(item, place, &mut temps, &mut ir)?;
@@ -2238,6 +2263,20 @@ impl LlvmBackend {
                             item.llvm(dest_ty),
                             dest.0
                         ));
+                        // A large literal of constants — a crate's lookup table,
+                        // materialised into every body that reads the static — is
+                        // one byte global and one copy, not a gep and a store per
+                        // element: the per-element form makes the module text, and
+                        // every structure built from it, grow with the table.
+                        if let Some(bytes) = const_array_bytes(item, dest_ty, elements, &const_assigns) {
+                            let name = format!(".constarr.{}", const_globals.len());
+                            const_globals.push(bytes.clone());
+                            ir.push_str(&format!(
+                                "  call void @llvm.memcpy.p0.p0.i64(ptr %{base}, ptr @{name}, i64 {}, i1 false)\n",
+                                bytes.len()
+                            ));
+                            continue;
+                        }
                         for (index, element) in elements.iter().enumerate() {
                             let (value, _) = value_of(item, element, &mut temps, &mut ir)?;
                             let slot = temps.next();
@@ -3119,8 +3158,499 @@ impl LlvmBackend {
             ir.insert_str(after_locals, &scratch);
         }
         ir.push_str("}\n");
+        for (index, bytes) in const_globals.iter().enumerate() {
+            ir.push_str(&format!(
+                "@.constarr.{index} = private unnamed_addr constant [{} x i8] c\"{}\"\n",
+                bytes.len(),
+                escape_c_bytes(bytes)
+            ));
+        }
         Ok(ir)
     }
+}
+
+/// A value this body computes out of literals alone, resolved through the
+/// temporaries it built the value with.
+enum ConstVal {
+    Int(i128),
+    Bool(bool),
+    Float(f64),
+    Tuple(Vec<ConstVal>),
+    Array(Vec<ConstVal>),
+}
+
+/// Each local of `mir` assigned exactly once, beside the `Rvalue` that
+/// assigns it; a local assigned more than once maps to `None`, so a reader
+/// never resolves through a temporary whose value depends on where it reads.
+fn const_assigns(mir: &MirBody) -> Vec<Option<&Rvalue>> {
+    // `Local` is a plain index with no `Hash`, and a body's locals are dense:
+    // one slot per local, `None` until its single assignment is seen and again
+    // if a second one appears.
+    let mut assigns: Vec<Option<&Rvalue>> = vec![None; mir.locals.len()];
+    let mut seen: Vec<bool> = vec![false; mir.locals.len()];
+    for block in &mir.blocks {
+        for statement in &block.statements {
+            if let Statement::Assign(dest, rvalue) = statement {
+                let at = dest.0 as usize;
+                if at < assigns.len() {
+                    if seen[at] {
+                        assigns[at] = None;
+                    } else {
+                        seen[at] = true;
+                        assigns[at] = Some(rvalue);
+                    }
+                }
+            }
+        }
+    }
+    assigns
+}
+
+/// The locals whose building statements are dead once their constant array
+/// is copied in as bytes: the temporaries a large literal's elements were
+/// built in, used nowhere else. Emitting them costs a module text — and
+/// every structure the native backend builds from it — sized by the table
+/// the copy exists to shrink.
+///
+/// A local is dead only when every use the scan finds is either an element
+/// of such an array or the definition of another dead local, its single
+/// assignment builds a tuple or copies a value, and its type needs no drop
+/// glue a skipped statement would have to answer for. The scan enumerates
+/// every statement, rvalue and terminator shape and counts a local named
+/// anywhere — operand, place, closure environment, a by-name destination —
+/// as a use; a shape it does not enumerate refuses the whole body, because
+/// an uncounted use would leave a reader loading a slot nothing wrote.
+fn const_dead_locals(item: &CodegenItem<'_>, assigns: &[Option<&Rvalue>]) -> Vec<bool> {
+    let locals = item.mir.locals.len();
+    let mut dead = vec![false; locals];
+    // Use sites per local, by statement index; a block's terminator is
+    // indexed past the last statement.
+    let mut uses: Vec<Vec<u32>> = vec![Vec::new(); locals];
+    let mut def_site: Vec<Option<u32>> = vec![None; locals];
+    let mut array_sites: Vec<u32> = Vec::new();
+    let mut elements_of: Vec<Local> = Vec::new();
+    let mut site = 0u32;
+    fn note_operand(operand: &Operand, site: u32, uses: &mut Vec<Vec<u32>>) {
+        if let Operand::Copy(local) = operand {
+            if let Some(slot) = uses.get_mut(local.0 as usize) {
+                slot.push(site);
+            }
+        }
+    }
+    fn note_place(place: &Place, site: u32, uses: &mut Vec<Vec<u32>>) {
+        if let Some(slot) = uses.get_mut(place.local.0 as usize) {
+            slot.push(site);
+        }
+    }
+    for block in &item.mir.blocks {
+        for statement in &block.statements {
+            match statement {
+                Statement::Assign(dest, rvalue) => {
+                    let at = dest.0 as usize;
+                    if at < locals {
+                        // A second assignment is not a definition the scan
+                        // can name: no site, so nothing through it is dead.
+                        def_site[at] = if def_site[at].is_none() && assigns.get(at).copied().flatten().is_some() {
+                            Some(site)
+                        } else {
+                            None
+                        };
+                    }
+                    if let Rvalue::ArrayLiteral(elements) = rvalue {
+                        let dest_ty = item.mir.locals.get(at).copied().unwrap_or(Ty::Unit);
+                        if const_array_bytes(item, dest_ty, elements, assigns).is_some() {
+                            array_sites.push(site);
+                            for element in elements {
+                                if let Operand::Copy(local) = element {
+                                    elements_of.push(*local);
+                                }
+                            }
+                        }
+                    }
+                    if !scan_rvalue_uses(rvalue, site, &mut uses) {
+                        return dead;
+                    }
+                }
+                Statement::Store { place, value } => {
+                    note_place(place, site, &mut uses);
+                    note_operand(value, site, &mut uses);
+                }
+                Statement::Drop(place) | Statement::FreeBox(place) | Statement::Clear { base: place } | Statement::DropVec { base: place } | Statement::ReleaseVec { base: place } => {
+                    note_place(place, site, &mut uses);
+                }
+                Statement::StoreIndex { base, index, value } => {
+                    note_place(base, site, &mut uses);
+                    note_operand(index, site, &mut uses);
+                    note_operand(value, site, &mut uses);
+                }
+                Statement::VecExtend { base, other } => {
+                    note_place(base, site, &mut uses);
+                    note_place(other, site, &mut uses);
+                }
+                Statement::VecSort { base, .. } => note_place(base, site, &mut uses),
+                Statement::Push { base, value } => {
+                    note_place(base, site, &mut uses);
+                    note_operand(value, site, &mut uses);
+                }
+                Statement::MoveVec { from, to } => {
+                    note_place(from, site, &mut uses);
+                    if let Some(slot) = uses.get_mut(to.0 as usize) {
+                        slot.push(site);
+                    }
+                }
+            }
+            site += 1;
+        }
+        match &block.terminator {
+            Some(Terminator::Return(Some(operand))) => note_operand(operand, site, &mut uses),
+            Some(Terminator::Switch { cond, .. }) => note_operand(cond, site, &mut uses),
+            _ => {}
+        }
+        site += 1;
+    }
+    if array_sites.is_empty() {
+        return dead;
+    }
+    // The candidate set: the arrays' element locals, then every local a
+    // candidate's own definition reads.
+    let mut candidate = vec![false; locals];
+    let mut work: Vec<Local> = Vec::new();
+    for local in &elements_of {
+        let at = local.0 as usize;
+        if at < locals && !candidate[at] {
+            candidate[at] = true;
+            work.push(*local);
+        }
+    }
+    while let Some(local) = work.pop() {
+        {
+            for field in fields_or_operand(assigns.get(local.0 as usize).copied().flatten()) {
+                if let Operand::Copy(child) = field {
+                    let at = child.0 as usize;
+                    if at < locals && !candidate[at] {
+                        candidate[at] = true;
+                        work.push(*child);
+                    }
+                }
+            }
+        }
+    }
+    // Dead when every use is an array element or another dead definition.
+    loop {
+        let mut changed = false;
+        for at in 0..locals {
+            if dead[at] || !candidate[at] {
+                continue;
+            }
+            let Some(rvalue) = assigns.get(at).copied().flatten() else { continue };
+            let buildable = matches!(rvalue, Rvalue::Aggregate { variant: None, .. } | Rvalue::Use(_));
+            if !buildable {
+                continue;
+            }
+            let ty = item.mir.locals.get(at).copied().unwrap_or(Ty::Unit);
+            if needs_glue(item, ty) {
+                continue;
+            }
+            let only_dead_uses = uses[at].iter().all(|at_site| {
+                array_sites.contains(at_site)
+                    || def_site.iter().enumerate().any(|(other, site)| dead[other] && *site == Some(*at_site))
+            });
+            if only_dead_uses && !uses[at].is_empty() {
+                dead[at] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    dead
+}
+
+fn fields_or_operand(rvalue: Option<&Rvalue>) -> Vec<&Operand> {
+    match rvalue {
+        Some(Rvalue::Aggregate { fields, .. }) => fields.iter().collect(),
+        Some(Rvalue::Use(operand)) => vec![operand],
+        _ => Vec::new(),
+    }
+}
+
+/// Count every local `rvalue` names at `site` — operands, places, closure
+/// environments, by-name destinations — or refuse the scan (`false`) on a
+/// shape it does not enumerate.
+fn scan_rvalue_uses(rvalue: &Rvalue, site: u32, uses: &mut Vec<Vec<u32>>) -> bool {
+    fn note(operand: &Operand, site: u32, uses: &mut Vec<Vec<u32>>) {
+        if let Operand::Copy(local) = operand {
+            if let Some(slot) = uses.get_mut(local.0 as usize) {
+                slot.push(site);
+            }
+        }
+    }
+    fn note_place(place: &Place, site: u32, uses: &mut Vec<Vec<u32>>) {
+        if let Some(slot) = uses.get_mut(place.local.0 as usize) {
+            slot.push(site);
+        }
+    }
+    fn note_local(local: Local, site: u32, uses: &mut Vec<Vec<u32>>) {
+        if let Some(slot) = uses.get_mut(local.0 as usize) {
+            slot.push(site);
+        }
+    }
+    match rvalue {
+        Rvalue::Use(o) | Rvalue::Unary(_, o) | Rvalue::Deref(o) | Rvalue::ClosureFnPtr(o) | Rvalue::Heap(o)
+        | Rvalue::MakeDyn { value: o, .. } | Rvalue::Cast { value: o, .. } | Rvalue::SliceDataPtr(o)
+        | Rvalue::StringFrom(o) | Rvalue::OptionSome(o) | Rvalue::OptionPayload(o) | Rvalue::FloatMethod { value: o, .. }
+        | Rvalue::FloatFromBits { value: o, .. } | Rvalue::StrTrim(o) | Rvalue::CowIntoOwned(o) | Rvalue::StrToString(o)
+        | Rvalue::CowView(o) => note(o, site, uses),
+        Rvalue::Binary(_, a, b) | Rvalue::UnwrapOr { value: a, default: b } | Rvalue::PtrOffset { value: a, count: b }
+        | Rvalue::OptionUnwrapOr { option: a, default: b } => {
+            note(a, site, uses);
+            note(b, site, uses);
+        }
+        Rvalue::IntMethod { value, arg, .. } => {
+            note(value, site, uses);
+            if let Some(arg) = arg {
+                note(arg, site, uses);
+            }
+        }
+        Rvalue::PtrCopy { src, dst, count, .. } => {
+            note(src, site, uses);
+            note(dst, site, uses);
+            note(count, site, uses);
+        }
+        Rvalue::Call { callee, args } => {
+            for arg in args {
+                note(arg, site, uses);
+            }
+            match callee {
+                Callee::Ptr(o) | Callee::Closure(o) => note(o, site, uses),
+                _ => {}
+            }
+        }
+        Rvalue::Aggregate { fields, .. } => {
+            for field in fields {
+                note(field, site, uses);
+            }
+        }
+        Rvalue::Closure { env, .. } => {
+            if let Some(local) = env {
+                note_local(*local, site, uses);
+            }
+        }
+        Rvalue::ElementGet { base, index, .. } | Rvalue::Index { base, index } | Rvalue::ElementRef { base, index } => {
+            note_place(base, site, uses);
+            note(index, site, uses);
+        }
+        Rvalue::ArrayLiteral(elements) => {
+            for element in elements {
+                note(element, site, uses);
+            }
+        }
+        Rvalue::ArrayRepeat { value, .. } => note(value, site, uses),
+        Rvalue::MakeSlice { place, .. } => note_place(place, site, uses),
+        Rvalue::SliceRange { base, start, end, .. } => {
+            note_place(base, site, uses);
+            note(start, site, uses);
+            note(end, site, uses);
+        }
+        Rvalue::Read(place) | Rvalue::Borrow(place) | Rvalue::Discriminant(place) | Rvalue::Len(place)
+        | Rvalue::MakeStr(place) | Rvalue::StringView(place) | Rvalue::Capacity(place) | Rvalue::Pop(place)
+        | Rvalue::PopFront(place) => note_place(place, site, uses),
+        Rvalue::StrCharStep { base, at, next } => {
+            note_place(base, site, uses);
+            note(at, site, uses);
+            note_local(*next, site, uses);
+        }
+        Rvalue::StrPush { base, value } | Rvalue::CharPush { base, value } => {
+            note_place(base, site, uses);
+            note(value, site, uses);
+        }
+        Rvalue::VecWithCapacity { cap, .. } => note(cap, site, uses),
+        Rvalue::OptionTag { value, .. } => note(value, site, uses),
+        Rvalue::StrReplace { base, from, to } => {
+            note(base, site, uses);
+            note(from, site, uses);
+            note(to, site, uses);
+        }
+        Rvalue::StrTest { base, pat, .. } => {
+            note(base, site, uses);
+            note(pat, site, uses);
+        }
+        Rvalue::BTreeInsert { map, key, value } => {
+            note_place(map, site, uses);
+            note(key, site, uses);
+            note(value, site, uses);
+        }
+        Rvalue::BTreeGet { map, key, .. } | Rvalue::BTreeContains { map, key } | Rvalue::BTreeRemove { map, key }
+        | Rvalue::BTreeEntryNew { map, key } => {
+            note_place(map, site, uses);
+            note(key, site, uses);
+        }
+        Rvalue::BTreeLen(place) => note_place(place, site, uses),
+        Rvalue::BTreeOrInsert { entry, value } => {
+            note(entry, site, uses);
+            note(value, site, uses);
+        }
+        Rvalue::BTreeNext { map, index } => {
+            note(map, site, uses);
+            note_local(*index, site, uses);
+        }
+        Rvalue::CatchUnwind { callee, value } => {
+            note(callee, site, uses);
+            note_local(*value, site, uses);
+        }
+        Rvalue::StrLit { .. } | Rvalue::StringNew | Rvalue::OptionNone { .. } | Rvalue::VecNew { .. }
+        | Rvalue::BTreeNew { .. } => {}
+        // A shape this scan does not enumerate: refuse, and the caller
+        // elides nothing in this body.
+        _ => return false,
+    }
+    true
+}
+
+/// The constant `operand` names, or `None` when anything it stands for is
+/// computed at run time.
+fn resolve_const(
+    item: &CodegenItem<'_>,
+    operand: &Operand,
+    assigns: &[Option<&Rvalue>],
+    depth: u32,
+) -> Option<ConstVal> {
+    if depth > 16 {
+        return None;
+    }
+    match operand {
+        Operand::Int(value, _) => Some(ConstVal::Int(*value)),
+        Operand::Bool(value) => Some(ConstVal::Bool(*value)),
+        Operand::Float(value, _) => Some(ConstVal::Float(*value)),
+        Operand::Copy(local) => {
+            let rvalue = assigns.get(local.0 as usize).copied().flatten()?;
+            match rvalue {
+                Rvalue::Use(inner) => resolve_const(item, &inner, assigns, depth + 1),
+                Rvalue::Aggregate { variant: None, fields } => {
+                    let ty = item.mir.locals.get(local.0 as usize).copied()?;
+                    if !matches!(ty, Ty::Tuple(_)) {
+                        return None;
+                    }
+                    let mut values = Vec::with_capacity(fields.len());
+                    for field in fields {
+                        values.push(resolve_const(item, field, assigns, depth + 1)?);
+                    }
+                    Some(ConstVal::Tuple(values))
+                }
+                Rvalue::ArrayLiteral(elements) => {
+                    let mut values = Vec::with_capacity(elements.len());
+                    for element in elements {
+                        values.push(resolve_const(item, element, assigns, depth + 1)?);
+                    }
+                    Some(ConstVal::Array(values))
+                }
+                _ => None,
+            }
+        }
+        Operand::Unit | Operand::FnAddr(_) | Operand::Str(_) => None,
+    }
+}
+
+/// Append `value`'s bytes in `ty`'s layout: little-endian scalars, tuple
+/// fields at their aligned offsets, padding zero. `None` for a shape the
+/// byte form cannot spell.
+fn encode_const(item: &CodegenItem<'_>, ty: Ty, value: &ConstVal, out: &mut Vec<u8>) -> Option<()> {
+    match ty {
+        Ty::Int(int) => {
+            let ConstVal::Int(v) = value else { return None };
+            let n = ((int.bits() / 8).max(1)) as usize;
+            out.extend_from_slice(&(*v as u128).to_le_bytes()[..n]);
+            Some(())
+        }
+        Ty::Char => {
+            let ConstVal::Int(v) = value else { return None };
+            out.extend_from_slice(&(*v as u32).to_le_bytes());
+            Some(())
+        }
+        Ty::Bool => {
+            let ConstVal::Bool(v) = value else { return None };
+            out.push(u8::from(*v));
+            Some(())
+        }
+        Ty::Float(FloatTy::F32) => {
+            let ConstVal::Float(v) = value else { return None };
+            out.extend_from_slice(&(*v as f32).to_bits().to_le_bytes());
+            Some(())
+        }
+        Ty::Float(FloatTy::F64) => {
+            let ConstVal::Float(v) = value else { return None };
+            out.extend_from_slice(&v.to_bits().to_le_bytes());
+            Some(())
+        }
+        Ty::Tuple(index) => {
+            let ConstVal::Tuple(fields) = value else { return None };
+            let members = item.tuples.get(index as usize)?;
+            if members.len() != fields.len() {
+                return None;
+            }
+            let start = out.len();
+            for (member, field) in members.iter().zip(fields) {
+                let align = align_of(item, *member).max(1);
+                let at = start + (out.len() - start).next_multiple_of(align as usize);
+                out.resize(at, 0);
+                encode_const(item, *member, field, out)?;
+            }
+            out.resize(start + size_of(item, ty) as usize, 0);
+            Some(())
+        }
+        Ty::Array { elem, len } => {
+            let ConstVal::Array(elements) = value else { return None };
+            if elements.len() as u64 != len {
+                return None;
+            }
+            for element in elements {
+                encode_const(item, elem.ty(), element, out)?;
+            }
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+/// The bytes a large array literal of constants stands for, when every
+/// element resolves to one. Below sixteen elements the per-element stores
+/// are the smaller module.
+fn const_array_bytes(
+    item: &CodegenItem<'_>,
+    dest_ty: Ty,
+    elements: &[Operand],
+    assigns: &[Option<&Rvalue>],
+) -> Option<Vec<u8>> {
+    if elements.len() < 16 {
+        return None;
+    }
+    let Ty::Array { .. } = dest_ty else { return None };
+    let mut values = Vec::with_capacity(elements.len());
+    for element in elements {
+        values.push(resolve_const(item, element, assigns, 0)?);
+    }
+    let mut bytes = Vec::new();
+    encode_const(item, dest_ty, &ConstVal::Array(values), &mut bytes)?;
+    if bytes.len() as u64 != size_of(item, dest_ty) {
+        return None;
+    }
+    Some(bytes)
+}
+
+/// Escape raw bytes for an LLVM `c"..."` constant: printable ASCII as it
+/// stands, everything else as two hex digits.
+fn escape_c_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() + 1);
+    for byte in bytes {
+        match byte {
+            b'"' => out.push_str("\\22"),
+            b'\\' => out.push_str("\\5C"),
+            0x20..=0x7e => out.push(*byte as char),
+            other => out.push_str(&format!("\\{other:02X}")),
+        }
+    }
+    out
 }
 
 #[derive(Default)]
@@ -6977,6 +7507,68 @@ mod tests {
         assert!(text.contains("store { ptr, i64, i64 } %p0, ptr %l0"), "{text}");
         assert!(!text.contains("store { ptr, i64, i64 } zeroinitializer, ptr %l0"), "{text}");
         assert!(text.contains("store { ptr, i64, i64 } zeroinitializer, ptr %l1"), "the local after it still starts empty: {text}");
+    }
+
+    /// A large literal of constants is one byte global and one copy, not a
+    /// store per element — and the temporaries its tuple elements were built
+    /// in go dead with it, so their building statements are not emitted
+    /// either. The module text stays the size of the table's bytes, not of
+    /// the table's element count.
+    #[test]
+    fn a_large_constant_array_is_one_global_and_one_copy() {
+        let backend = backend();
+        let byte = ElemTy::Int(IntTy::U8);
+        let pair = ElemTy::Tuple(0);
+        let mut locals = vec![
+            Ty::Array { elem: byte, len: 20 },
+            Ty::Array { elem: pair, len: 20 },
+        ];
+        for _ in 0..20 {
+            locals.push(Ty::Tuple(0));
+        }
+        let mut mir = MirBody {
+            owner: 0,
+            ret: Ty::Unit,
+            locals,
+            params: 0,
+            blocks: Vec::new(),
+            literals: Vec::new(),
+            unwind: Vec::new(),
+        };
+        let mut block = BasicBlock::default();
+        block.statements.push(Statement::Assign(
+            Local(0),
+            Rvalue::ArrayLiteral((0..20).map(|i| Operand::Int(i, Ty::Int(IntTy::U8))).collect()),
+        ));
+        for i in 0..20 {
+            block.statements.push(Statement::Assign(
+                Local(2 + i as u32),
+                Rvalue::Aggregate {
+                    variant: None,
+                    fields: vec![
+                        Operand::Int(1000 + i, Ty::Int(IntTy::U64)),
+                        Operand::Int(2000 + i, Ty::Int(IntTy::U64)),
+                    ],
+                },
+            ));
+        }
+        block.statements.push(Statement::Assign(
+            Local(1),
+            Rvalue::ArrayLiteral((0..20).map(|i| Operand::Copy(Local(2 + i as u32))).collect()),
+        ));
+        block.terminator = Some(Terminator::Return(None));
+        mir.blocks.push(block);
+        let tuples: Vec<Box<[Ty]>> = vec![Box::new([Ty::Int(IntTy::U64), Ty::Int(IntTy::U64)])];
+        let mut item = item_of(&mir, empty_sigs());
+        item.tuples = &tuples;
+        let text = backend.module_text(&item).expect("a module");
+        assert!(text.contains("@.constarr.0 = private unnamed_addr constant [20 x i8] c\""), "{text}");
+        assert!(text.contains("@.constarr.1 = private unnamed_addr constant [320 x i8] c\""), "{text}");
+        assert!(text.contains("call void @llvm.memcpy.p0.p0.i64(ptr %"), "{text}");
+        assert!(!text.contains("store i8"), "no per-element stores remain: {text}");
+        assert!(!text.contains("insertvalue"), "the tuple temporaries' building statements are dead: {text}");
+        let object = crate::native::build_object(&text).expect("the module lowers");
+        assert!(!object.is_empty());
     }
 
     #[test]
