@@ -1621,6 +1621,13 @@ pub mod std {
             loop {}
         }
 
+        /// The unchecked sibling: the caller has already vouched that the
+        /// bytes are text, so this build reads the same pair of words it
+        /// would have validated and hands them back as `[&str]`.
+        pub unsafe fn from_utf8_unchecked(bytes: &[u8]) -> &str {
+            loop {}
+        }
+
         /// The segments of a string between occurrences of one `char`, in order,
         /// with the empty string where two separators are adjacent and one more
         /// after a final separator. rustc's `Split` is an `Iterator`; this build
@@ -1907,6 +1914,7 @@ pub fn classify(store: &mut busty_store::Store, res: &busty_resolve::Resolution,
     let fs_write = item(fs, "write", false);
     let fs_read_dir = item(fs, "read_dir", false);
     let str_from_utf8 = item(str_mod, "from_utf8", false);
+    let str_from_utf8_unchecked = item(str_mod, "from_utf8_unchecked", false);
     let env_var_os = item(env_mod, "var_os", false);
     let Some(process_mod) = module(std_mod, "process") else {
         diags.not_built(span, "the prelude module `std::process` did not register");
@@ -1926,6 +1934,10 @@ pub fn classify(store: &mut busty_store::Store, res: &busty_resolve::Resolution,
     let os_str = item(ffi_mod, "OsStr", true);
     let path = item(path_mod, "Path", true);
     let path_buf = item(path_mod, "PathBuf", true);
+    let maybe_uninit = module(0, "core")
+        .and_then(|core| module(core, "mem"))
+        .map(|mem_mod| item(mem_mod, "MaybeUninit", true))
+        .unwrap_or(0);
     let str_eq = item(ffi_mod, "__busty_str_eq", false);
     let path_exists = item(path_mod, "__busty_path_exists", false);
     let path_is_dir = item(path_mod, "__busty_path_is_dir", false);
@@ -1945,6 +1957,15 @@ pub fn classify(store: &mut busty_store::Store, res: &busty_resolve::Resolution,
             ]
         });
     drop(item);
+    // The `core` crate's own `from_utf8_unchecked`, looked up after `item` is
+    // dropped so the miss can be reported in one place below. Same pattern as
+    // the `alloc` leaves above: absent in a hand-written prelude (a unit test).
+    let core_from_utf8_unchecked = module(0, "core")
+        .and_then(|core| module(core, "str"))
+        .and_then(|core_str| res.lookup_value(store, core_str, "from_utf8_unchecked"));
+    if core_from_utf8_unchecked.is_none() {
+        missing.push("from_utf8_unchecked in `core::str`".to_owned());
+    }
     if !missing.is_empty() {
         for name in missing {
             diags.not_built(span, &format!("the prelude item `{name}`, which did not register"));
@@ -1998,6 +2019,8 @@ pub fn classify(store: &mut busty_store::Store, res: &busty_resolve::Resolution,
         (fs_write, Intrinsic::FsWrite.code()),
         (fs_read_dir, Intrinsic::FsReadDir.code()),
         (str_from_utf8, Intrinsic::StrFromUtf8.code()),
+        (str_from_utf8_unchecked, Intrinsic::StrFromUtf8Unchecked.code()),
+        (core_from_utf8_unchecked.unwrap_or(0), Intrinsic::StrFromUtf8Unchecked.code()),
         (env_var_os, Intrinsic::EnvVarOs.code()),
         (str_eq, Intrinsic::StrEq.code()),
         (process_exit, Intrinsic::ProcessExit.code()),
@@ -2044,6 +2067,7 @@ pub fn classify(store: &mut busty_store::Store, res: &busty_resolve::Resolution,
         os_str,
         path,
         path_buf,
+        maybe_uninit,
         ok: ok_variant as u32,
         err: err_variant as u32,
         some: some_variant as u32,

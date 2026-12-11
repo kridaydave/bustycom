@@ -567,6 +567,10 @@ pub struct GenericParamTree {
     /// because that is the position a call names it in (`Cell<T, 3>`), and an
     /// argument at that position is a constant rather than a type.
     pub is_const: bool,
+    /// The type a const parameter was declared with (`const V: u64`), when it
+    /// declares one this build reads: the body's read of the parameter is a
+    /// value of this type, not the `usize` an array-length parameter is.
+    pub const_ty: Option<TySrc>,
 }
 
 /// The subject of one `where` predicate: what the clause puts a bound on.
@@ -784,6 +788,49 @@ pub struct AssocTypeTree {
 
 /// A type as the source wrote it.
 ///
+/// A constant expression where a const argument goes, in the shapes a length
+/// folds: a literal, a path, arithmetic over constant expressions, and casts.
+/// Anything else (a call, a block with statements) is not carried and the
+/// caller refuses the argument by name.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum ConstArgExpr {
+    Int(i128),
+    Path(Vec<String>),
+    Unary(UnOp, Box<ConstArgExpr>),
+    Binary(BinOp, Box<ConstArgExpr>, Box<ConstArgExpr>),
+    Cast(Box<ConstArgExpr>, Box<TySrc>),
+}
+
+impl ConstArgExpr {
+    /// The expression as source would write it, for a refusal that quotes it.
+    pub fn spelling(&self) -> String {
+        match self {
+            ConstArgExpr::Int(value) => value.to_string(),
+            ConstArgExpr::Path(segments) => segments.join("::"),
+            ConstArgExpr::Unary(op, inner) => format!("{}{}", op.symbol(), inner.spelling()),
+            ConstArgExpr::Binary(op, left, right) => format!("{} {} {}", left.spelling(), op.symbol(), right.spelling()),
+            ConstArgExpr::Cast(value, ty) => format!("{} as {}", value.spelling(), ty.spelling()),
+        }
+    }
+
+    /// The same tree as the expression shapes the constant folders read.
+    pub fn expr_tree(&self) -> ExprTree {
+        let span = Span::DUMMY;
+        let kind = match self {
+            ConstArgExpr::Int(value) => ExprKind::Int { value: IntValue::from_i128(*value), suffix: None },
+            ConstArgExpr::Path(segments) => ExprKind::Path(Box::new(PathExpr { segments: segments.clone(), span })),
+            ConstArgExpr::Unary(op, inner) => ExprKind::Unary(*op, Box::new(inner.expr_tree())),
+            ConstArgExpr::Binary(op, left, right) => {
+                ExprKind::Binary(*op, Box::new(left.expr_tree()), Box::new(right.expr_tree()))
+            }
+            ConstArgExpr::Cast(value, ty) => {
+                ExprKind::Cast(Box::new(CastExpr { value: Box::new(value.expr_tree()), ty: (**ty).clone() }))
+            }
+        };
+        ExprTree { span, kind }
+    }
+}
+
 /// A type this compiler does not have is carried as [`TySrc::Unsupported`] with
 /// the text it met, and registration refuses it by name: a signature this
 /// compiler cannot represent is a missing feature, never an accepted one.
@@ -815,6 +862,11 @@ pub enum TySrc {
     Const(u64),
     /// `Cell<T, N>` where `N` is a const parameter of the enclosing item.
     ConstParam(String),
+    /// A constant expression written where a const argument goes
+    /// (`enc::<{ u128::MAX_STR_LEN - 16 }>`): carried as the small tree it is
+    /// (an `ExprTree` has no `Eq`, and this type's equality is load-bearing)
+    /// and folded where a constant's value lives, never read as a type.
+    ConstExpr(Box<ConstArgExpr>),
     /// A type constructor applied to arguments: `Pair<i32>`, `Wrap<T>`. The
     /// arguments are types too, so a parameter inside one is a parameter.
     App { name: String, args: Vec<TySrc> },
@@ -864,6 +916,7 @@ impl TySrc {
             TySrc::Path(segments) => format!("the type `{}`", segments.join("::")),
             TySrc::Const(value) => format!("the constant `{value}`"),
             TySrc::ConstParam(name) => format!("the const parameter `{name}`"),
+            TySrc::ConstExpr(expr) => format!("the constant expression `{}`", expr.spelling()),
             TySrc::App { name, args } => {
                 let args: Vec<String> = args.iter().map(|arg| arg.describe()).collect();
                 format!("the type `{name}<{}>`", args.join(", "))
@@ -1003,6 +1056,7 @@ impl TySrc {
             TySrc::Path(segments) => segments.join("::"),
             TySrc::Const(value) => value.to_string(),
             TySrc::ConstParam(name) => name.clone(),
+            TySrc::ConstExpr(expr) => format!("{{{}}}", expr.spelling()),
             TySrc::App { name, args } => {
                 let args: Vec<String> = args.iter().map(|arg| arg.spelling()).collect();
                 format!("{name}<{}>", args.join(", "))
@@ -1677,6 +1731,8 @@ pub enum PatTree {
     /// `as_written` keeps the path's spelling for the diagnostic; `rest` says the
     /// pattern ended with `..`, so the fields it does not name are left alone.
     Struct { path: Vec<String>, path_span: Span, fields: Vec<(String, PatTree)>, rest: bool },
+    /// `(a, b)`: a tuple pattern, elements in source order.
+    Tuple { elems: Vec<PatTree>, span: Span },
     /// A pattern this layer does not implement, named, with the span it is at: a
     /// refusal has to point at the pattern a reader can see.
     Unsupported { what: String, span: Span },
@@ -2533,13 +2589,24 @@ fn skip_item_macro(bytes: &[u8], at: usize) -> Option<usize> {
 /// ago and does not slice-parse is this compiler's own mismatch to name.
 #[cfg(feature = "syn-frontend")]
 pub fn parse_body(file: FileId, slice: &str, diags: &mut Diags) -> Option<BodyTree> {
+    parse_body_in(file, slice, &CfgSet::host(), diags)
+}
+
+/// [`parse_body`] against the crate's own cfg set: a `#[cfg]` on a call
+/// argument is decided here, exactly as one on an item is decided by
+/// [`Frontend::parse_file`]. The driver passes the set its invocation was
+/// built with (`--cfg` features included), so a gated argument — ryu's
+/// `#[cfg(feature = "small")]` table beside its `#[cfg(not(...))]` twin —
+/// exists in exactly one arm, as rustc writes it.
+#[cfg(feature = "syn-frontend")]
+pub fn parse_body_in(file: FileId, slice: &str, cfg: &CfgSet, diags: &mut Diags) -> Option<BodyTree> {
     // A body is a block: `syn::parse_str::<syn::Block>` reads `{ ... }` and
     // nothing else, which is the slice's shape by construction. The tree's
     // spans are relative to the slice (`LineIndex` over the slice, eager: a
     // nested block here is the program's, never a stripper's padding), and
     // the caller rebases them by the slice's offset in its file with
     // [`rebase_body`] — one caller, one base, every span the tree carries.
-    let lines = LineIndex::at(slice, true);
+    let lines = LineIndex::at(slice, true).with_cfg(cfg.clone());
     match syn::parse_str::<syn::Block>(slice) {
         Ok(block) => Some(block_tree(&block, &lines, file)),
         Err(err) => {
@@ -2724,6 +2791,12 @@ pub fn rebase_body(body: &mut BodyTree, base: u32) {
                 }
             }
             PatTree::Slice { elems, span, .. } => {
+                shift(span, base);
+                for a in elems.iter_mut() {
+                    pat(a, base);
+                }
+            }
+            PatTree::Tuple { elems, span } => {
                 shift(span, base);
                 for a in elems.iter_mut() {
                     pat(a, base);
@@ -2935,6 +3008,11 @@ struct LineIndex<'a> {
     /// A per-body re-parse (`parse_body`): the slice is one body, its content
     /// is real code, and nothing in it may be deferred again.
     eager: bool,
+    /// The build's cfg set, when the caller knows it (a per-body re-parse
+    /// through [`parse_body_in`]): a `#[cfg]` on a call argument is decided
+    /// against it there, exactly as one on an item is. Host by default, which
+    /// is the answer a macro's output and a differential test want.
+    cfg: CfgSet,
 }
 
 /// The comment `strip_fn_bodies` leaves inside every padded body. It is the
@@ -2955,7 +3033,12 @@ impl<'a> LineIndex<'a> {
                 starts.push(i + 1);
             }
         }
-        LineIndex { starts, src, eager }
+        LineIndex { starts, src, eager, cfg: CfgSet::host() }
+    }
+
+    fn with_cfg(mut self, cfg: CfgSet) -> LineIndex<'a> {
+        self.cfg = cfg;
+        self
     }
 
     fn offset(&self, line: usize, column: usize) -> usize {
@@ -3031,6 +3114,7 @@ fn fn_tree_of_sig<S: SpanSource>(
                         span: lines.span_of(written.span(), file),
                         bounds,
                         is_const: false,
+                        const_ty: None,
                     });
                     tree.ty = TySrc::Named(name);
                 }
@@ -3201,6 +3285,96 @@ fn derives_of<S: SpanSource>(attrs: &[syn::Attribute], spans: &S, file: FileId, 
 ///
 /// A `#[cfg]` this build cannot read is kept in the list rather than assumed true,
 /// so the item is refused by name downstream instead of vanishing quietly.
+/// Whether the attributes written on this node keep it in the build: no
+/// `#[cfg]` is `true`, a `cfg_attr` naming a `cfg` keeps it only when that
+/// inner predicate holds, and a `#[cfg]` this build cannot read keeps it too
+/// — an unreadable predicate is carried as an attribute downstream rather
+/// than assumed either way. This is [`push_attrs`]'s verdict for one node,
+/// for the positions items do not cover: a call argument, a statement.
+#[cfg(feature = "syn-frontend")]
+fn cfg_keeps<S: SpanSource>(lines: &S, attrs: &[syn::Attribute]) -> bool {
+    for attr in attrs {
+        let path = dotted(&attr.path());
+        match path.as_str() {
+            "cfg" => match attr.parse_args::<syn::Meta>().map_err(|_| String::new()).and_then(|meta| cfg_expr(&meta)) {
+                Ok(predicate) => {
+                    if !lines.cfg_holds(&predicate) {
+                        return false;
+                    }
+                }
+                Err(_) => {}
+            },
+            "cfg_attr" => {
+                use syn::punctuated::Punctuated;
+                let Ok(args) = attr.parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated) else {
+                    continue;
+                };
+                let mut written = args.iter();
+                let Some(first) = written.next() else { continue };
+                let Ok(predicate) = cfg_expr(first) else { continue };
+                if !lines.cfg_holds(&predicate) {
+                    continue;
+                }
+                for inner in written {
+                    if dotted(meta_path(inner)) == "cfg" {
+                        if let Ok(inner_pred) = cfg_expr(inner) {
+                            if !lines.cfg_holds(&inner_pred) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+/// The attributes on one expression node, as `syn` carries them per variant:
+/// a call argument's `#[cfg]` sits in the variant's own `attrs`, and every
+/// other node either has none or is refused for carrying one downstream.
+#[cfg(feature = "syn-frontend")]
+fn expr_attrs(expr: &syn::Expr) -> Vec<syn::Attribute> {
+    match expr {
+        syn::Expr::Call(call) => call.attrs.clone(),
+        syn::Expr::MethodCall(call) => call.attrs.clone(),
+        syn::Expr::Binary(binary) => binary.attrs.clone(),
+        syn::Expr::Unary(unary) => unary.attrs.clone(),
+        syn::Expr::Cast(cast) => cast.attrs.clone(),
+        syn::Expr::Reference(reference) => reference.attrs.clone(),
+        syn::Expr::Paren(paren) => paren.attrs.clone(),
+        syn::Expr::Group(group) => group.attrs.clone(),
+        syn::Expr::Tuple(tuple) => tuple.attrs.clone(),
+        syn::Expr::Array(array) => array.attrs.clone(),
+        syn::Expr::Repeat(repeat) => repeat.attrs.clone(),
+        syn::Expr::Index(index) => index.attrs.clone(),
+        syn::Expr::Field(field) => field.attrs.clone(),
+        syn::Expr::Struct(literal) => literal.attrs.clone(),
+        syn::Expr::If(or_if) => or_if.attrs.clone(),
+        syn::Expr::While(whilst) => whilst.attrs.clone(),
+        syn::Expr::Loop(loop_) => loop_.attrs.clone(),
+        syn::Expr::Match(match_) => match_.attrs.clone(),
+        syn::Expr::Closure(closure) => closure.attrs.clone(),
+        syn::Expr::Unsafe(unsafe_) => unsafe_.attrs.clone(),
+        syn::Expr::Block(block) => block.attrs.clone(),
+        syn::Expr::Return(return_) => return_.attrs.clone(),
+        syn::Expr::Break(break_) => break_.attrs.clone(),
+        syn::Expr::Continue(continue_) => continue_.attrs.clone(),
+        syn::Expr::Assign(assign) => assign.attrs.clone(),
+        syn::Expr::Range(range) => range.attrs.clone(),
+        syn::Expr::Try(try_) => try_.attrs.clone(),
+        syn::Expr::Await(await_) => await_.attrs.clone(),
+        syn::Expr::Yield(yield_) => yield_.attrs.clone(),
+        syn::Expr::Lit(lit) => lit.attrs.clone(),
+        syn::Expr::Path(path) => path.attrs.clone(),
+        syn::Expr::Let(let_) => let_.attrs.clone(),
+        syn::Expr::Macro(macro_) => macro_.attrs.clone(),
+        syn::Expr::Verbatim(_) => Vec::new(),
+        _ => Vec::new(),
+    }
+}
+
 #[cfg(feature = "syn-frontend")]
 fn attrs_of(attrs: &[syn::Attribute], cfg: &CfgSet) -> Option<Attrs> {
     let mut list = Vec::new();
@@ -3349,6 +3523,13 @@ trait SpanSource {
     fn eager_bodies(&self) -> bool {
         false
     }
+
+    /// Whether a `#[cfg]` written on this node holds for this build.
+    /// `SpanMap` (macro output) answers `true`: its items were already
+    /// cfg-filtered before expansion, so nothing in them is gated again.
+    fn cfg_holds(&self, _cfg: &Cfg) -> bool {
+        true
+    }
 }
 
 #[cfg(feature = "syn-frontend")]
@@ -3391,6 +3572,10 @@ impl SpanSource for LineIndex<'_> {
 
     fn eager_bodies(&self) -> bool {
         self.eager
+    }
+
+    fn cfg_holds(&self, cfg: &Cfg) -> bool {
+        self.cfg.holds(cfg)
     }
 }
 
@@ -3598,9 +3783,11 @@ fn generic_arg_src(argument: &syn::GenericArgument) -> Option<TySrc> {
     }
 }
 
-/// The value a const argument wrote: an integer literal, or the name of a const
-/// parameter. Any other expression is a spelling this build does not carry, and
-/// the caller refuses it rather than reading it as a type.
+/// The value a const argument wrote: an integer literal, the name of a const
+/// parameter, or a constant expression in braces (`{ u128::MAX_STR_LEN - 16 }`,
+/// `{ 2 + 1 }`, `{ LIMIT }`) carried whole for the folder registration runs —
+/// the same shapes an array length carries. A bare name stays a parameter
+/// spelling because which of the two it is is a fact about the scope.
 #[cfg(feature = "syn-frontend")]
 fn const_arg_src(expr: &syn::Expr) -> Option<TySrc> {
     match expr {
@@ -3612,9 +3799,56 @@ fn const_arg_src(expr: &syn::Expr) -> Option<TySrc> {
             let segments: Vec<String> = path.path.segments.iter().map(|seg| seg.ident.to_string()).collect();
             match segments.as_slice() {
                 [name] => Some(TySrc::ConstParam(name.clone())),
-                _ => None,
+                _ => const_arg_expr(expr).map(|folded| TySrc::ConstExpr(Box::new(folded))),
             }
         }
+        // `{ expr }`: a block whose only statement is the tail expression.
+        syn::Expr::Block(block) => {
+            let [syn::Stmt::Expr(tail, None)] = block.block.stmts.as_slice() else { return None };
+            const_arg_expr(tail).map(|folded| TySrc::ConstExpr(Box::new(folded)))
+        }
+        // Any other expression a const argument spells without braces
+        // (`2 + 1` needs the braces in syn's grammar, but a cast may not):
+        // carried for the same folder.
+        _ => const_arg_expr(expr).map(|folded| TySrc::ConstExpr(Box::new(folded))),
+    }
+}
+
+/// A constant expression in the shapes [`ConstArgExpr`] carries: a literal, a
+/// path, arithmetic and casts over those. A call or anything wider is not
+/// carried, and the argument is refused by name where it is read.
+#[cfg(feature = "syn-frontend")]
+fn const_arg_expr(expr: &syn::Expr) -> Option<ConstArgExpr> {
+    match expr {
+        syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(int), .. }) => {
+            let (value, _) = int_suffix_and_value(int)?;
+            Some(ConstArgExpr::Int(value))
+        }
+        syn::Expr::Paren(paren) => const_arg_expr(&paren.expr),
+        syn::Expr::Group(group) => const_arg_expr(&group.expr),
+        syn::Expr::Path(path) if path.qself.is_none() && path.path.leading_colon.is_none() => {
+            if path.path.segments.iter().any(|segment| !matches!(segment.arguments, syn::PathArguments::None)) {
+                return None;
+            }
+            Some(ConstArgExpr::Path(path.path.segments.iter().map(|segment| segment.ident.to_string()).collect()))
+        }
+        syn::Expr::Unary(unary) => {
+            let op = match unary.op {
+                syn::UnOp::Neg(_) => UnOp::Neg,
+                syn::UnOp::Not(_) => UnOp::Not,
+                _ => return None,
+            };
+            Some(ConstArgExpr::Unary(op, Box::new(const_arg_expr(&unary.expr)?)))
+        }
+        syn::Expr::Binary(binary) => Some(ConstArgExpr::Binary(
+            binop(binary.op.clone())?,
+            Box::new(const_arg_expr(&binary.left)?),
+            Box::new(const_arg_expr(&binary.right)?),
+        )),
+        syn::Expr::Cast(cast) => Some(ConstArgExpr::Cast(
+            Box::new(const_arg_expr(&cast.expr)?),
+            Box::new(ty_src(&cast.ty)),
+        )),
         _ => None,
     }
 }
@@ -3625,7 +3859,21 @@ fn const_param_type(constant: &syn::ConstParam) -> Option<()> {
         syn::Type::Path(path) if path.qself.is_none() => {
             let segments: Vec<String> = path.path.segments.iter().map(|seg| seg.ident.to_string()).collect();
             match segments.as_slice() {
-                [name] if name == "usize" => Some(()),
+                // `usize` is the length-shaped const; the fixed-width integers,
+                // `bool` and `char` are values too (`AArch64Mem<const VALUE: u64>`
+                // in `zmij`). The value space downstream is one `u64` per
+                // parameter, which every one of these fits except `u128`/`i128`
+                // beyond `u64::MAX` — an instantiation past that is refused where
+                // the argument is read, not here.
+                [name]
+                    if matches!(
+                        name.as_str(),
+                        "usize" | "isize" | "u8" | "u16" | "u32" | "u64" | "u128" | "i8" | "i16"
+                            | "i32" | "i64" | "i128" | "bool" | "char"
+                    ) =>
+                {
+                    Some(())
+                }
                 _ => None,
             }
         }
@@ -3646,6 +3894,7 @@ fn generics_tree<S: SpanSource>(generics: &syn::Generics, lines: &S, file: FileI
                     span: lines.span_of(ty.ident.span(), file),
                     bounds,
                     is_const: false,
+                    const_ty: None,
                 });
             }
             // A lifetime parameter is a generic parameter this build accepts and
@@ -3665,9 +3914,10 @@ fn generics_tree<S: SpanSource>(generics: &syn::Generics, lines: &S, file: FileI
                     span: lines.span_of(constant.ident.span(), file),
                     bounds: Vec::new(),
                     is_const: true,
+                    const_ty: Some(ty_src(&constant.ty)),
                 }),
                 None => {
-                    let text = format!("a const parameter that is not `usize` (`{}`)", quote::quote!(#constant));
+                    let text = format!("a const parameter that is not an integer, `bool` or `char` (`{}`)", quote::quote!(#constant));
                     unsupported.get_or_insert(text);
                 }
             },
@@ -4063,7 +4313,14 @@ fn array_len_path(path: &syn::ExprPath) -> Option<ArrayLen> {
         let items: Vec<String> = segments.iter().skip(position).map(|segment| segment.ident.to_string()).collect();
         let [name] = items.as_slice() else { return None };
         if position == 0 {
-            return None;
+            // `<T>::N`: no trait named. The type's own associated constant (a
+            // primitive's `MAX`, an inherent impl's constant) — carried with no
+            // trait path for resolution to read.
+            return Some(ArrayLen::Assoc {
+                self_ty: Box::new(ty_src(&qself.ty)),
+                trait_path: None,
+                name: name.clone(),
+            });
         }
         // `<T as Carrier<K>>::N` names the instantiation the binding belongs to.
         // A projection row is keyed on the trait, not on one of its instantiations,
@@ -4317,6 +4574,12 @@ fn ty_src(ty: &syn::Type) -> TySrc {
                 of: Box::new(ty_src(&reference.elem)),
             }
         }
+        // A bare `[T]`: only nameable behind a pointer or reference, and under
+        // either this build reads it through the slice's own fat-pointer pair,
+        // so the slice spelling is its type here (`*const [T]` is that pair,
+        // `&[T]` the same words). A binding of it is still refused where a
+        // value of the type would have to live.
+        syn::Type::Slice(slice) => TySrc::Slice { mutable: false, of: Box::new(ty_src(&slice.elem)) },
         // `*const T` / `*mut T`.
         syn::Type::Ptr(pointer) => TySrc::Ptr {
             mutable: pointer.mutability.is_some(),
@@ -4537,17 +4800,64 @@ fn block_tree_at<S: SpanSource>(block: &syn::Block, lines: &S, file: FileId, dep
             Err(refusal) => census::record_arena_refusal(&refusal),
         }
     }
-    let mut stmts: Vec<StmtTree> = block.stmts.iter().map(|s| stmt_tree(s, lines, file)).collect();
+    // A statement whose `#[cfg]` does not hold does not exist in this build:
+    // ryu's `#[cfg(feature = "small")] { … }` block beside its
+    // `#[cfg(not(feature = "small"))]` twin is one statement each, and the
+    // dead one must not be checked. The tail is judged the same way.
+    let mut stmts: Vec<StmtTree> = block
+        .stmts
+        .iter()
+        .filter(|s| stmt_keeps(lines, s))
+        .map(|s| stmt_tree(s, lines, file))
+        .collect();
     let mut tail = None;
     // A block's last expression with no semicolon is its value. syn keeps it as a
     // `Stmt::Expr` with `None` for the semicolon, so it is moved out here rather
     // than typed as a statement whose value is dropped.
-    if let Some(syn::Stmt::Expr(expr, None)) = block.stmts.last() {
+    if let Some(syn::Stmt::Expr(expr, None)) = block.stmts.last().filter(|s| stmt_keeps(lines, s)) {
         let tree = expr_tree(expr, lines, file);
         stmts.pop();
         tail = Some(Box::new(tree));
     }
     BodyTree { stmts, tail }
+}
+
+/// Whether a statement survives its `#[cfg]`: the attributes syn carries on
+/// the statement's own shape. An expression statement's attributes live on
+/// the expression; a binding's on the local; a nested item's on the item.
+#[cfg(feature = "syn-frontend")]
+fn stmt_keeps<S: SpanSource>(lines: &S, s: &syn::Stmt) -> bool {
+    match s {
+        syn::Stmt::Local(local) => cfg_keeps(lines, &local.attrs),
+        syn::Stmt::Item(item) => cfg_keeps(lines, &item_attrs(item)),
+        syn::Stmt::Macro(m) => cfg_keeps(lines, &m.attrs),
+        syn::Stmt::Expr(expr, _) => cfg_keeps(lines, &expr_attrs(expr)),
+    }
+}
+
+/// The attributes one item carries, by kind: the same list [`item_tree`]
+/// judges a top-level item by, for a nested one.
+#[cfg(feature = "syn-frontend")]
+fn item_attrs(item: &syn::Item) -> Vec<syn::Attribute> {
+    match item {
+        syn::Item::Const(c) => c.attrs.clone(),
+        syn::Item::Enum(e) => e.attrs.clone(),
+        syn::Item::ExternCrate(e) => e.attrs.clone(),
+        syn::Item::Fn(f) => f.attrs.clone(),
+        syn::Item::ForeignMod(f) => f.attrs.clone(),
+        syn::Item::Impl(i) => i.attrs.clone(),
+        syn::Item::Macro(m) => m.attrs.clone(),
+        syn::Item::Mod(m) => m.attrs.clone(),
+        syn::Item::Static(s) => s.attrs.clone(),
+        syn::Item::Struct(s) => s.attrs.clone(),
+        syn::Item::Trait(t) => t.attrs.clone(),
+        syn::Item::TraitAlias(t) => t.attrs.clone(),
+        syn::Item::Type(t) => t.attrs.clone(),
+        syn::Item::Union(u) => u.attrs.clone(),
+        syn::Item::Use(u) => u.attrs.clone(),
+        syn::Item::Verbatim(_) => Vec::new(),
+        _ => Vec::new(),
+    }
 }
 
 #[cfg(feature = "syn-frontend")]
@@ -4877,6 +5187,14 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             Some(ArrayLen::Assoc { self_ty, trait_path: Some(trait_path), name }) => {
                 ExprKind::QualifiedPath(Box::new(QualifiedPathExpr { self_ty: *self_ty, trait_path, name, span }))
             }
+            // `<T>::N`: the qualified spelling with no trait named — a
+            // primitive's own bound (`<u8>::MAX`, which `itoa`'s
+            // `MAX_STR_LEN` initialiser is built from) or an inherent impl's
+            // constant. The trait path is empty; resolution reads it as the
+            // type's own item.
+            Some(ArrayLen::Assoc { self_ty, trait_path: None, name }) => {
+                ExprKind::QualifiedPath(Box::new(QualifiedPathExpr { self_ty: *self_ty, trait_path: Vec::new(), name, span }))
+            }
             _ => ExprKind::Unsupported(format!("the path `{}`", quote::quote!(#path))),
         },
         syn::Expr::Field(field) => {
@@ -4956,7 +5274,12 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                 name: call.method.to_string(),
                 name_span: lines.span_of(call.method.span(), file),
                 type_args,
-                args: call.args.iter().map(|arg| expr_tree(arg, lines, file)).collect(),
+                args: call
+                    .args
+                    .iter()
+                    .filter(|arg| cfg_keeps(lines, &expr_attrs(arg)))
+                    .map(|arg| expr_tree(arg, lines, file))
+                    .collect(),
             }))
         }
         syn::Expr::Closure(closure) => {
@@ -5167,23 +5490,27 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                         syn::PathArguments::AngleBracketed(arguments) => {
                             for argument in &arguments.args {
                                 match argument {
-                                    syn::GenericArgument::Type(ty) => type_args.push(ty_src(ty)),
                                     // `f::<'a, i64>` names one function: the lifetime
                                     // is erased and the type arguments are the ones
                                     // that decide which.
                                     syn::GenericArgument::Lifetime(_) => {}
-                                    // A const argument is not a type this build has:
-                                    // refused by name, because dropping it would call
-                                    // the wrong function.
-                                    _other => {
-                                        return ExprTree {
-                                            span,
-                                            kind: ExprKind::Unsupported(format!(
-                                                "a call whose type arguments include `{}`",
-                                                quote::quote!(#argument)
-                                            )),
-                                        };
-                                    }
+                                    // A const argument (`f::<3>`, `f::<{ N + 1 }>`)
+                                    // is carried as a value spelling, never as a
+                                    // type: `generic_arg_src` reads it, and a
+                                    // spelling it does not carry is refused by
+                                    // name rather than dropped.
+                                    _ => match generic_arg_src(argument) {
+                                        Some(src) => type_args.push(src),
+                                        None => {
+                                            return ExprTree {
+                                                span,
+                                                kind: ExprKind::Unsupported(format!(
+                                                    "a call whose type arguments include `{}`",
+                                                    quote::quote!(#argument)
+                                                )),
+                                            };
+                                        }
+                                    },
                                 }
                             }
                         }
@@ -5207,7 +5534,12 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                 callee,
                 callee_span: lines.span_of(call.func.span(), file),
                 type_args,
-                args: call.args.iter().map(|arg| expr_tree(arg, lines, file)).collect(),
+                args: call
+                    .args
+                    .iter()
+                    .filter(|arg| cfg_keeps(lines, &expr_attrs(arg)))
+                    .map(|arg| expr_tree(arg, lines, file))
+                    .collect(),
             }))
         }
         syn::Expr::If(or_if) => {
@@ -5621,6 +5953,12 @@ fn pat_tree<S: SpanSource>(pat: &syn::Pat, lines: &S, file: FileId) -> PatTree {
             path_span: lines.span_of(tuple.path.span(), file),
             args: tuple.elems.iter().map(|elem| pat_tree(elem, lines, file)).collect(),
             parens: true,
+        },
+        // `(a, b)`: a tuple pattern. `()` is the empty tuple, which binds
+        // nothing and matches the one value of its type.
+        syn::Pat::Tuple(tuple) => PatTree::Tuple {
+            elems: tuple.elems.iter().map(|elem| pat_tree(elem, lines, file)).collect(),
+            span: lines.span_of(tuple.span(), file),
         },
         // `[a, b, ..]`: the elements in order and where the `..` stands. A rest
         // binding (`rest @ ..`) is a subslice this build has no value for, so it is
@@ -6526,6 +6864,10 @@ impl BuiltinExpansion {
             PatTree::Slice { elems, rest, span } => PatTree::Slice {
                 elems: elems.iter().map(|elem| self.pattern(elem, diags, failed, depth)).collect(),
                 rest: *rest,
+                span: *span,
+            },
+            PatTree::Tuple { elems, span } => PatTree::Tuple {
+                elems: elems.iter().map(|elem| self.pattern(elem, diags, failed, depth)).collect(),
                 span: *span,
             },
             PatTree::Struct { path, path_span, fields, rest } => PatTree::Struct {

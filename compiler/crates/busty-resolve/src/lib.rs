@@ -238,6 +238,11 @@ pub struct GenericParam {
     /// argument position like a type parameter — `Cell<T, 3>` names it in that
     /// list — and an argument there is a constant rather than a type.
     pub is_const: bool,
+    /// The type a const parameter was declared with, resolved: a body's read
+    /// of the parameter (`VALUE` in `AArch64Mem<const VALUE: u64>::get`) is a
+    /// value of this type. `None` for a type parameter, and for a const
+    /// parameter whose declared type this build does not read as a `Ty`.
+    pub const_ty: Option<Ty>,
     pub span: Span,
 }
 
@@ -4139,6 +4144,73 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             res.sigs.push(def, FnSig { params, ret: ret.unwrap() });
             res.extern_symbols.push((def, function.symbol.clone()));
         }
+        // A public constant: the value its initialiser folded to, carried as a
+        // literal initialiser of its own so every read — a use, a qualified
+        // path, a length — folds and materialises it exactly as a local
+        // constant's literal would. Anything whose type this build cannot
+        // represent is refused by name rather than dropped silently.
+        for constant in &krate.consts {
+            let Some((module_path, name)) = split_item_path(&constant.path) else {
+                diags.error(
+                    Code::UNSUPPORTED,
+                    Span::DUMMY,
+                    format!("the metadata of `{}` names a constant path with no name: `{}`", krate.name, constant.path),
+                );
+                continue;
+            };
+            let Some(ty) = resolve_meta_ty(&constant.ty, &adts) else {
+                diags.error(
+                    Code::UNSUPPORTED,
+                    Span::DUMMY,
+                    format!(
+                        "the metadata of `{}` gives `{}` a type this build cannot represent: `{}`",
+                        krate.name,
+                        constant.path,
+                        constant.ty.encode()
+                    ),
+                );
+                continue;
+            };
+            let value = match constant.value {
+                busty_meta::MetaConstVal::Int(value) => busty_syntax::ExprTree {
+                    span: Span::DUMMY,
+                    kind: busty_syntax::ExprKind::Int {
+                        value: busty_syntax::IntValue::from_i128(value),
+                        suffix: match ty {
+                            Ty::Int(int) => Some(int),
+                            _ => None,
+                        },
+                    },
+                },
+                busty_meta::MetaConstVal::Bool(value) => busty_syntax::ExprTree {
+                    span: Span::DUMMY,
+                    kind: busty_syntax::ExprKind::Bool(value),
+                },
+                busty_meta::MetaConstVal::Unit => busty_syntax::ExprTree {
+                    span: Span::DUMMY,
+                    kind: busty_syntax::ExprKind::Unit,
+                },
+            };
+            let module = ensure_extern_modules(store, res, root, &module_path);
+            let name: &str = name;
+            let def = push_extern_def(store, name, def_kind::CONST);
+            res.places.push((def, module));
+            res.modules.modules[module as usize].values.push(Name {
+                name: store.intern_str(name),
+                def,
+                vis: Vis::Public,
+                imported: false,
+            });
+            res.values.push(ValueItem {
+                def,
+                module,
+                name: name.to_owned(),
+                ty,
+                value,
+                is_static: false,
+                span: Span::DUMMY,
+            });
+        }
     }
 }
 
@@ -5717,6 +5789,7 @@ pub fn register(
                             assoc: Vec::new(),
                             applied: Vec::new(),
                             is_const: false,
+                            const_ty: None,
                             span: Span::DUMMY,
                         },
                     );
@@ -5730,6 +5803,7 @@ pub fn register(
                     assoc: Vec::new(),
                     applied: Vec::new(),
                     is_const: false,
+                    const_ty: None,
                     span: Span::DUMMY,
                 }]),
             },
@@ -6523,6 +6597,7 @@ fn generic_params(
             assoc: Vec::new(),
             applied: Vec::new(),
             is_const: param.is_const,
+            const_ty: None,
             span: param.span,
         })
         .collect();
@@ -6536,7 +6611,22 @@ fn generic_params(
         for bound in &param.bounds {
             apply_bound(store, res, module, &all, param.span, bound, &mut bounds, &mut markers, &mut call, &mut assoc, &mut applied, diags)?;
         }
-        params.push(GenericParam { name: param.name.clone(), bounds, markers, call, assoc, applied, is_const: param.is_const, span: param.span });
+        params.push(GenericParam {
+            name: param.name.clone(),
+            bounds,
+            markers,
+            call,
+            assoc,
+            applied,
+            is_const: param.is_const,
+            const_ty: param.const_ty.as_ref().and_then(|written| match written {
+                busty_syntax::TySrc::Int(int) => Some(Ty::Int(*int)),
+                busty_syntax::TySrc::Bool => Some(Ty::Bool),
+                busty_syntax::TySrc::Char => Some(Ty::Char),
+                _ => None,
+            }),
+            span: param.span,
+        });
     }
     Some(params)
 }
@@ -6759,8 +6849,11 @@ fn register_name(
         return;
     }
     // Only a value of the same name collides: a module lives in the type
-    // namespace, so `mod x {} fn x() {}` is legal Rust.
-    let taken = res.binding(store, module, name, Namespace::Value).is_some();
+    // namespace, so `mod x {} fn x() {}` is legal Rust. An anonymous item
+    // (`const _: () = …`) is the exception rustc makes: it binds no name a
+    // path can spell, so any number of them coexist (`itoa` expands one per
+    // integer type).
+    let taken = name != "_" && res.binding(store, module, name, Namespace::Value).is_some();
     if taken {
         diags.error(
             Code::DUPLICATE_DEFINITION,
@@ -6981,6 +7074,25 @@ fn arg_of(
     if slot.is_const {
         return match arg {
             TySrc::Const(value) => Some(Ty::Const(*value)),
+            // A constant expression (`enc::<{ u128::MAX_STR_LEN - 16 }>`)
+            // folds against the constants this crate declared, exactly as an
+            // array length does; a miss waits for the pass that reads them.
+            TySrc::ConstExpr(expr) => match array_len_value(store, res, module, &expr.expr_tree()) {
+                LenFold::Value(value) => Some(Ty::Const(value)),
+                LenFold::Waiting => None,
+                LenFold::Refused(reason) => {
+                    refusal(
+                        diags,
+                        span,
+                        &format!(
+                            "{} written where the const parameter `{}` of `{owner}` expects a value that is an integer this build folds ({reason}; {what})",
+                            arg.describe(),
+                            slot.name
+                        ),
+                    );
+                    None
+                }
+            },
             // `Cell<T, N>` inside `impl<…, const N: usize>`: the value the
             // instantiation supplies reaches the argument position it stood in.
             // `Cell<T, N>` inside `impl<…, const N: usize>`: the value the
@@ -7023,6 +7135,14 @@ fn arg_of(
                 diags,
                 span,
                 &format!("the constant `{value}` written where the type parameter `{}` of `{owner}` expects a type: {what}", slot.name),
+            );
+            None
+        }
+        TySrc::ConstExpr(_) => {
+            refusal(
+                diags,
+                span,
+                &format!("{} written where the type parameter `{}` of `{owner}` expects a type: {what}", arg.describe(), slot.name),
             );
             None
         }
@@ -7172,6 +7292,18 @@ fn array_len(
         );
         return None;
     }
+    // A primitive's own bound (`[T; <u8>::MAX]`): no impl declares it, and the
+    // value is the width's own, exactly as in a body.
+    if trait_path.is_none() {
+        if let Ty::Int(int) = self_ty {
+            match name.as_str() {
+                "MIN" => return Some(ArrayLength::Value(int.min().max(0) as u64)),
+                "MAX" => return Some(ArrayLength::Value(int.max().max(0) as u64)),
+                "BITS" => return Some(ArrayLength::Value(int.bits() as u64)),
+                _ => {}
+            }
+        }
+    }
     let candidates = match trait_path {
         Some(path) => {
             let Some(trait_def) = res.trait_path(store, module, &path.join("::")) else {
@@ -7222,15 +7354,30 @@ fn array_len(
         // An aggregate has nothing to fold, and a length is a number known before
         // anything is built: a constant of another type is rustc's mismatch here.
         ConstInit::Inlined(_) => {
-            diags.error(
-                Code::TYPE_MISMATCH,
-                span,
-                format!(
-                    "mismatched types: an array length is a `usize`, and `{}::{name}` is `{}`",
-                    res.ty_name(self_ty),
-                    res.ty_name(constant.ty)
-                ),
-            );
+            // An integer constant whose initialiser does not fold to a scalar
+            // is a fold this build does not do, not a type mismatch — the
+            // declared type is the `usize` a length wants, and saying otherwise
+            // (the old wording) reported `usize` against `usize`.
+            if matches!(constant.ty, Ty::Int(_)) {
+                diags.error(
+                    Code::UNSUPPORTED,
+                    span,
+                    format!(
+                        "an array length from `{}::{name}`, whose initialiser does not fold to a number in this build",
+                        res.ty_name(self_ty)
+                    ),
+                );
+            } else {
+                diags.error(
+                    Code::TYPE_MISMATCH,
+                    span,
+                    format!(
+                        "mismatched types: an array length is a `usize`, and `{}::{name}` is `{}`",
+                        res.ty_name(self_ty),
+                        res.ty_name(constant.ty)
+                    ),
+                );
+            }
             return None;
         }
     };
@@ -7266,6 +7413,10 @@ fn array_len(
 enum LenVal {
     Int(i128),
     Bool(bool),
+    /// `()` — and a block with no tail — so a statement-shaped constant
+    /// (`const _: () = { assert!(…); }`) folds to the unit it declares rather
+    /// than refusing at its first statement.
+    Unit,
 }
 
 /// What a constant expression folds to, as a length asks for it.
@@ -7293,6 +7444,7 @@ pub fn array_len_segments(
         Ok(LenVal::Int(value)) if value >= 0 => LenFold::Value(value as u64),
         Ok(LenVal::Int(_)) => LenFold::Refused("a negative length".to_owned()),
         Ok(LenVal::Bool(_)) => LenFold::Refused("a `bool`, where a length is a `usize`".to_owned()),
+        Ok(LenVal::Unit) => LenFold::Refused("a `()`, where a length is a `usize`".to_owned()),
         Err(LenMiss::Waiting) => LenFold::Waiting,
         Err(LenMiss::Refused(reason)) => LenFold::Refused(reason),
     }
@@ -7305,6 +7457,7 @@ pub fn array_len_segments(
 pub enum ScalarFold {
     Int(i128),
     Bool(bool),
+    Unit,
     /// A constant registration has not read yet.
     Waiting,
     Refused(String),
@@ -7320,6 +7473,7 @@ pub fn const_scalar_value(
     match len_value(store, res, module, expr, &mut Vec::new()) {
         Ok(LenVal::Int(value)) => ScalarFold::Int(value),
         Ok(LenVal::Bool(value)) => ScalarFold::Bool(value),
+        Ok(LenVal::Unit) => ScalarFold::Unit,
         Err(LenMiss::Waiting) => ScalarFold::Waiting,
         Err(LenMiss::Refused(reason)) => ScalarFold::Refused(reason),
     }
@@ -7364,6 +7518,7 @@ pub fn array_len_value(
             Err(_) => LenFold::Refused("a value that does not fit a `usize`".to_owned()),
         },
         LenVal::Bool(_) => LenFold::Refused("a `bool`, where a length is a `usize`".to_owned()),
+        LenVal::Unit => LenFold::Refused("a `()`, where a length is a `usize`".to_owned()),
     }
 }
 
@@ -7407,27 +7562,158 @@ fn len_value(
     expr: &busty_syntax::ExprTree,
     seen: &mut Vec<DefId>,
 ) -> Result<LenVal, LenMiss> {
+    len_value_env(store, res, module, expr, seen, &mut Vec::new())
+}
+
+/// One block as a constant: its `let` statements bind folded scalars the
+/// later statements read, its expression statements must fold (an `assert!`
+/// that holds), and its tail is the block's value — `()` when it has none.
+/// A statement outside that shape refuses the block by name.
+fn len_body_value(
+    store: &mut Store,
+    res: &mut Resolution,
+    module: ModuleId,
+    body: &busty_syntax::BodyTree,
+    seen: &mut Vec<DefId>,
+    env: &mut Vec<(String, LenVal)>,
+) -> Result<LenVal, LenMiss> {
+    use busty_syntax::StmtForm;
+    let frame = env.len();
+    let folded = len_body_inner(store, res, module, body, seen, env);
+    env.truncate(frame);
+    folded
+}
+
+fn len_body_inner(
+    store: &mut Store,
+    res: &mut Resolution,
+    module: ModuleId,
+    body: &busty_syntax::BodyTree,
+    seen: &mut Vec<DefId>,
+    env: &mut Vec<(String, LenVal)>,
+) -> Result<LenVal, LenMiss> {
+    use busty_syntax::StmtForm;
+    for stmt in &body.stmts {
+        match &stmt.form {
+            StmtForm::Let(let_stmt) => {
+                let Some(init) = &let_stmt.init else {
+                    return Err(LenMiss::Refused(format!(
+                        "a `let {}` with no initialiser in a constant block",
+                        let_stmt.name
+                    )));
+                };
+                let value = len_value_env(store, res, module, init, seen, env)?;
+                env.push((let_stmt.name.clone(), value));
+            }
+            StmtForm::Expr(expr) => {
+                len_value_env(store, res, module, expr, seen, env)?;
+            }
+            StmtForm::LetPat(_) => {
+                return Err(LenMiss::Refused("a pattern binding in a constant block".to_owned()));
+            }
+            StmtForm::Use(_) => {
+                return Err(LenMiss::Refused("a `use` in a constant block".to_owned()));
+            }
+            StmtForm::Unsupported(what) => {
+                return Err(LenMiss::Refused(format!("{what} in a constant block")));
+            }
+        }
+    }
+    match &body.tail {
+        Some(tail) => len_value_env(store, res, module, tail, seen, env),
+        None => Ok(LenVal::Unit),
+    }
+}
+
+/// `len_value` with the block locals in scope: a constant block
+/// (`const _: () = { let n = 1; assert!(n < 2); }`) binds names a later
+/// statement reads, and those names are the innermost frame here — a local
+/// shadows a constant of the same name, exactly as it does in a body.
+fn len_value_env(
+    store: &mut Store,
+    res: &mut Resolution,
+    module: ModuleId,
+    expr: &busty_syntax::ExprTree,
+    seen: &mut Vec<DefId>,
+    env: &mut Vec<(String, LenVal)>,
+) -> Result<LenVal, LenMiss> {
     use busty_syntax::{BinOp, ExprKind as Ek, UnOp};
     match &expr.kind {
         Ek::Int { value, .. } => Ok(LenVal::Int(value.get())),
         Ek::Bool(value) => Ok(LenVal::Bool(*value)),
-        Ek::Path(path) => len_path_value(store, res, module, &path.segments, seen),
-        Ek::Unary(UnOp::Neg, inner) => match len_value(store, res, module, inner, seen)? {
+        Ek::Unit => Ok(LenVal::Unit),
+        Ek::Block(body) => len_body_value(store, res, module, body, seen, env),
+        Ek::If(if_expr) => match len_value_env(store, res, module, &if_expr.cond, seen, env)? {
+            // Only the taken branch folds: `assert!(c)` is `if !c { panic!(…) }`,
+            // and a constant that passes never evaluates the panic.
+            LenVal::Bool(true) => len_body_value(store, res, module, &if_expr.then, seen, env),
+            LenVal::Bool(false) => match &if_expr.otherwise {
+                Some(otherwise) => len_value_env(store, res, module, otherwise, seen, env),
+                None => Ok(LenVal::Unit),
+            },
+            _ => Err(LenMiss::Refused("an `if` whose condition is not a `bool` in a constant".to_owned())),
+        },
+        Ek::Path(path) => {
+            if path.segments.len() == 1 {
+                if let Some((_, value)) = env.iter().rev().find(|(bound, _)| bound == &path.segments[0]) {
+                    return Ok(*value);
+                }
+            }
+            len_path_value(store, res, module, &path.segments, seen)
+        }
+        Ek::Unary(UnOp::Neg, inner) => match len_value_env(store, res, module, inner, seen, env)? {
             LenVal::Int(value) => value.checked_neg().map(LenVal::Int).ok_or(LenMiss::Refused("its value overflows an `i128`".to_owned())),
             LenVal::Bool(_) => Err(LenMiss::Refused("this build does not negate a `bool` in a constant".to_owned())),
+            LenVal::Unit => Err(LenMiss::Refused("a unit value negated in a constant".to_owned())),
         },
-        Ek::Unary(UnOp::Not, inner) => match len_value(store, res, module, inner, seen)? {
+        Ek::Unary(UnOp::Not, inner) => match len_value_env(store, res, module, inner, seen, env)? {
             LenVal::Int(value) => Ok(LenVal::Int(!value)),
             LenVal::Bool(value) => Ok(LenVal::Bool(!value)),
+            LenVal::Unit => Err(LenMiss::Refused("a unit value negated in a constant".to_owned())),
         },
         Ek::Unary(_, _) => Err(LenMiss::Refused("a dereference in a constant expression".to_owned())),
         Ek::Binary(op, left, right) => {
-            let left = len_value(store, res, module, left, seen)?;
-            let right = len_value(store, res, module, right, seen)?;
+            let left = len_value_env(store, res, module, left, seen, env)?;
+            let right = len_value_env(store, res, module, right, seen, env)?;
             len_binary(*op, left, right)
         }
+        Ek::QualifiedPath(path) if path.trait_path.is_empty() => {
+            // `<u8>::MAX`: a primitive's own bound, as in `len_path_value`.
+            match &path.self_ty {
+                TySrc::Int(int) => match path.name.as_str() {
+                    "MIN" => Ok(LenVal::Int(int.min())),
+                    "MAX" => Ok(LenVal::Int(int.max())),
+                    "BITS" => Ok(LenVal::Int(int.bits() as i128)),
+                    _ => Err(LenMiss::Refused(format!("no associated constant named `{}` on this primitive", path.name))),
+                },
+                TySrc::Named(head) => match busty_store::IntTy::from_name(head) {
+                    Some(int) => match path.name.as_str() {
+                        "MIN" => Ok(LenVal::Int(int.min())),
+                        "MAX" => Ok(LenVal::Int(int.max())),
+                        "BITS" => Ok(LenVal::Int(int.bits() as i128)),
+                        _ => Err(LenMiss::Refused(format!("no associated constant named `{}` on this primitive", path.name))),
+                    },
+                    None => Err(LenMiss::Refused(format!("`{}` is not a primitive type here", head))),
+                },
+                other => Err(LenMiss::Refused(format!("a bound on `{}` in a constant", other.describe()))),
+            }
+        }
+        Ek::MethodCall(payload) if payload.name == "ilog10" && payload.args.is_empty() => {
+            match len_value_env(store, res, module, &payload.receiver, seen, env)? {
+                LenVal::Int(value) if value > 0 => {
+                    let mut digits = 0i128;
+                    let mut rest = value;
+                    while rest >= 10 {
+                        rest /= 10;
+                        digits += 1;
+                    }
+                    Ok(LenVal::Int(digits))
+                }
+                _ => Err(LenMiss::Refused("`ilog10` of a value with no log10 in a constant".to_owned())),
+            }
+        }
         Ek::Cast(cast) => {
-            let value = len_value(store, res, module, &cast.value, seen)?;
+            let value = len_value_env(store, res, module, &cast.value, seen, env)?;
             len_cast(value, &cast.ty)
         }
         Ek::Call(call) => {
@@ -7440,7 +7726,7 @@ fn len_value(
             if call.callee.len() == 1 {
                 let mut values = Vec::with_capacity(call.args.len());
                 for arg in &call.args {
-                    values.push(len_value(store, res, module, arg, seen)?);
+                    values.push(len_value_env(store, res, module, arg, seen, env)?);
                 }
                 return const_fn::call(res, &call.callee[0], values, 0);
             }
@@ -7495,6 +7781,7 @@ fn len_cast(value: LenVal, ty: &TySrc) -> Result<LenVal, LenMiss> {
             return match value {
                 LenVal::Bool(value) => Ok(LenVal::Bool(value)),
                 LenVal::Int(value) => Err(LenMiss::Refused(format!("`{value} as bool`"))),
+                LenVal::Unit => Err(LenMiss::Refused("a unit value cast in a constant".to_owned())),
             };
         }
         TySrc::Named(name) => match IntTy::from_name(name) {
@@ -7507,6 +7794,7 @@ fn len_cast(value: LenVal, ty: &TySrc) -> Result<LenVal, LenMiss> {
     let value = match value {
         LenVal::Bool(value) => i128::from(value),
         LenVal::Int(value) => value,
+        LenVal::Unit => return Err(LenMiss::Refused("a unit value cast in a constant".to_owned())),
     };
     let bits_mask: u128 = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
     let raw = (value as u128) & bits_mask;
@@ -7569,6 +7857,19 @@ fn len_path_value(
 ) -> Result<LenVal, LenMiss> {
     let written = segments.join("::");
     let Some((name, _)) = segments.split_last() else { return Err(LenMiss::Refused("an empty path".to_owned())) };
+    // A primitive's own bounds (`i8::MIN`, `u64::MAX`, `usize::BITS`): no item
+    // declares them, and a constant block asserts over them
+    // (`const _: () = { assert!(i8::MIN < 0); }` is `itoa`'s shape).
+    if segments.len() == 2 {
+        if let Some(int) = busty_store::IntTy::from_name(&segments[0]) {
+            match segments[1].as_str() {
+                "MIN" => return Ok(LenVal::Int(int.min())),
+                "MAX" => return Ok(LenVal::Int(int.max())),
+                "BITS" => return Ok(LenVal::Int(int.bits() as i128)),
+                _ => {}
+            }
+        }
+    }
     let mut at = module;
     if segments.len() > 1 {
         at = match segments[0].as_str() {
@@ -7578,6 +7879,24 @@ fn len_path_value(
             other => match res.lookup_module(store, module, other) {
                 Some(child) => child,
                 None if segments.len() == 2 => {
+                    // An associated constant of a type in scope (`u128::MAX_STR_LEN`
+                    // in a const argument's arithmetic): the head names the type,
+                    // and the constant's folded value is the answer — the same
+                    // reading `const_expr` gives an initialiser. `Self` has no
+                    // type here, so it falls through to the refusal below.
+                    if other != "Self" {
+                        if let Some(owner) = const_owner(res, store, module, other, Ty::Unit) {
+                            if let Some(constant) = res.const_by_name(owner, name) {
+                                return match &constant.init {
+                                    ConstInit::Scalar(ConstVal::Int(value)) => Ok(LenVal::Int(*value)),
+                                    ConstInit::Scalar(ConstVal::Bool(value)) => Ok(LenVal::Bool(*value)),
+                                    ConstInit::Scalar(ConstVal::Float(_)) | ConstInit::Inlined(_) => {
+                                        Err(LenMiss::Refused(format!("`{written}` has no integer value this build folds")))
+                                    }
+                                };
+                            }
+                        }
+                    }
                     return Err(LenMiss::Refused(format!(
                         "`{written}` is an associated constant, and this build folds one only where the whole length is that path"
                     )));
@@ -8041,6 +8360,12 @@ fn ty_of(
             None => None,
         },
         TySrc::Ptr { mutable, of } => match ty_of(store, res, module, of, scope, what, span, diags) {
+            // A fat pointer: `*const [T]` is the slice's own pair of words and
+            // `*const str` the string's — the pointee's type is the pointer's.
+            Some(Ty::Slice { elem, .. }) => Some(Ty::Slice { elem, mutable: *mutable }),
+            Some(Ty::Str) => Some(Ty::Str),
+            // A pointer to an array is thin, its pointee the array itself.
+            Some(array @ Ty::Array { .. }) => Some(Ty::Ptr(store.intern_pointee(array))),
             Some(other) => match ElemTy::of(other) {
                 Some(elem) if !elem.is_open() => Some(Ty::RawPtr { elem, mutable: *mutable }),
                 _ => {
@@ -8059,6 +8384,10 @@ fn ty_of(
         // is read before this match, not here.
         TySrc::Const(value) => {
             refusal(diags, span, &format!("a constant written where a type is expected (`{value}`; {what})"));
+            None
+        }
+        TySrc::ConstExpr(expr) => {
+            refusal(diags, span, &format!("a constant written where a type is expected (`{}`; {what})", expr.spelling()));
             None
         }
         TySrc::ConstParam(name) => {
@@ -10147,6 +10476,16 @@ fn const_expr(
         }
         ExprKind::Path(path) if path.segments.len() == 2 => {
             let (head, name) = (&path.segments[0], &path.segments[1]);
+            // A primitive's own bounds, as in `len_path_value`: no item declares
+            // them, and `$Signed::MAX.ilog10()` reads this one first.
+            if let Some(int) = busty_store::IntTy::from_name(head) {
+                match name.as_str() {
+                    "MIN" => return Some(ConstVal::Int(int.min())),
+                    "MAX" => return Some(ConstVal::Int(int.max())),
+                    "BITS" => return Some(ConstVal::Int(int.bits() as i128)),
+                    _ => {}
+                }
+            }
             let owner = const_owner(res, store, module, head, self_ty)?;
             let constant = res.const_by_name(owner, name)?;
             // A constant of the same type that is still being folded is a cycle:
@@ -10177,13 +10516,62 @@ fn const_expr(
             match const_fn::call(res, &payload.callee[0], values, 0) {
                 Ok(LenVal::Int(value)) => Some(ConstVal::Int(value)),
                 Ok(LenVal::Bool(value)) => Some(ConstVal::Bool(value)),
-                Err(_) => None,
+                Ok(LenVal::Unit) | Err(_) => None,
+            }
+        }
+        // A cast folds through the length folder's own cast, so the two folders
+        // cannot disagree about what `as` keeps: `$Unsigned::MAX.ilog10() as
+        // usize` is the shape that needs it.
+        ExprKind::Cast(cast) => {
+            let value = match const_expr(module, store, res, &cast.value, self_ty, seen)? {
+                ConstVal::Int(value) => LenVal::Int(value),
+                ConstVal::Bool(value) => LenVal::Bool(value),
+                ConstVal::Float(_) => return None,
+            };
+            match len_cast(value, &cast.ty) {
+                Ok(LenVal::Int(value)) => Some(ConstVal::Int(value)),
+                Ok(LenVal::Bool(value)) => Some(ConstVal::Bool(value)),
+                _ => None,
+            }
+        }
+        // An integer's own `ilog10` (`$Unsigned::MAX.ilog10() as usize + 1` is
+        // `itoa`'s `MAX_STR_LEN`): floor log10 of a folded receiver, which is
+        // width-free. Zero has no log10 — rustc's const evaluation refuses it
+        // there too, so the fold stops and the Inlined path names it.
+        ExprKind::MethodCall(payload) if payload.name == "ilog10" && payload.args.is_empty() => {
+            // `u128::MAX` folds to its bit pattern `-1` in an `i128`, whose
+            // unsigned reading is the value `MAX` names; a signed receiver
+            // that folded negative has no log10 and stops the fold.
+            let unsigned_head = matches!(&payload.receiver.kind, ExprKind::Path(path) if path.segments.first().is_some_and(|head| head == "u128"));
+            match const_expr(module, store, res, &payload.receiver, self_ty, seen)? {
+                ConstVal::Int(value) if value > 0 || (unsigned_head && value < 0) => {
+                    let mut rest = value as u128;
+                    let mut digits = 0i128;
+                    while rest >= 10 {
+                        rest /= 10;
+                        digits += 1;
+                    }
+                    Some(ConstVal::Int(digits))
+                }
+                _ => None,
             }
         }
         // `<u64 as Integer>::MAX_STR_LEN`: the trait names the constant, so the
         // path reads it even where two traits declare one of that name.
         ExprKind::QualifiedPath(path) => {
             let owner = const_owner_src(res, store, module, &path.self_ty, self_ty)?;
+            // `<u8>::MAX`: no trait is named, so the primitive's own bound is
+            // the value — the qualified spelling of the two-segment path above.
+            if path.trait_path.is_empty() {
+                if let Ty::Int(int) = owner {
+                    match path.name.as_str() {
+                        "MIN" => return Some(ConstVal::Int(int.min())),
+                        "MAX" => return Some(ConstVal::Int(int.max())),
+                        "BITS" => return Some(ConstVal::Int(int.bits() as i128)),
+                        _ => {}
+                    }
+                }
+            }
             let trait_def = res.trait_path(store, module, &path.trait_path.join("::"))?;
             let constant = res.const_in_trait(owner, trait_def, &path.name).first().copied()?.clone();
             if seen.iter().any(|(seen_ty, seen_name)| *seen_ty == constant.self_ty && seen_name == &constant.name) {

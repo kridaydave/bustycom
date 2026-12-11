@@ -981,6 +981,18 @@ impl LlvmBackend {
                 if matches!(rvalue, Rvalue::PopFront(_)) && !needed_libc.contains(&"llvm.memcpy") {
                     needed_libc.push("llvm.memcpy");
                 }
+                if matches!(rvalue, Rvalue::StrReplace { .. }) && !needed_libc.contains(&"memcmp") {
+                    needed_libc.push("memcmp");
+                }
+                match rvalue {
+                    Rvalue::PtrCopy { overlapping: true, .. } if !needed_libc.contains(&"llvm.memmove") => {
+                        needed_libc.push("llvm.memmove");
+                    }
+                    Rvalue::PtrCopy { .. } if !needed_libc.contains(&"llvm.memcpy") => {
+                        needed_libc.push("llvm.memcpy");
+                    }
+                    _ => {}
+                }
                 let Rvalue::Call { callee, .. } = rvalue else { continue };
                 match callee {
                     Callee::Println(_) => needs_printf = true,
@@ -1094,6 +1106,7 @@ impl LlvmBackend {
                     Rvalue::Aggregate { fields, .. } => fields.iter().collect(),
                     Rvalue::Index { index, .. } | Rvalue::ElementRef { index, .. } => vec![index],
                     Rvalue::SliceRange { start, end, .. } => vec![start, end],
+                    Rvalue::SliceDataPtr(operand) => vec![operand],
                     Rvalue::ArrayLiteral(elements) => elements.iter().collect(),
                     Rvalue::ArrayRepeat { value, .. } => vec![value],
                     Rvalue::VecWithCapacity { cap, .. } => vec![cap],
@@ -1109,6 +1122,8 @@ impl LlvmBackend {
                         Some(arg) => vec![value, arg],
                         None => vec![value],
                     },
+                    Rvalue::PtrOffset { value, count } => vec![value, count],
+                    Rvalue::PtrCopy { src, dst, count, .. } => vec![src, dst, count],
                     Rvalue::OptionSome(value) | Rvalue::OptionPayload(value) => vec![value],
                     Rvalue::OptionUnwrapOr { option, default } => vec![option, default],
                     Rvalue::FloatMethod { value, .. } | Rvalue::FloatFromBits { value, .. } => vec![value],
@@ -2299,6 +2314,10 @@ impl LlvmBackend {
                         ));
                         ir.push_str(&format!("  store {{ ptr, i64 }} %{done}, ptr %l{}\n", dest.0));
                     }
+                    Rvalue::SliceDataPtr(value) => {
+                        let (data, _, _) = sequence_parts_of_value(item, value, &mut temps, &mut ir)?;
+                        ir.push_str(&format!("  store ptr {data}, ptr %l{}\n", dest.0));
+                    }
                     Rvalue::SliceRange { base, start, end, inclusive } => {
                         let (data, len, elem) = sequence_parts(item, base, &mut temps, &mut ir)?;
                         let (start_value, _) = value_of(item, start, &mut temps, &mut ir)?;
@@ -2469,6 +2488,67 @@ impl LlvmBackend {
                         let rendered = int_method(item, &mut temps, &mut ir, *op, &value, ty, arg.as_ref())?;
                         if item.llvm(dest_ty) != "void" {
                             ir.push_str(&format!("  store {} {rendered}, ptr %l{}\n", item.llvm(dest_ty), dest.0));
+                        }
+                    }
+                    Rvalue::PtrOffset { value, count } => {
+                        let (base, _) = value_of(item, value, &mut temps, &mut ir)?;
+                        let (n, n_ty) = value_of(item, count, &mut temps, &mut ir)?;
+                        let elem = match dest_ty {
+                            Ty::RawPtr { elem, .. } => elem,
+                            other => return Err(format!("an offset of a `{}`, which is not a raw pointer", other.name())),
+                        };
+                        let widened = match n_ty {
+                            Ty::Int(busty_store::IntTy::Usize) => n,
+                            t => {
+                                let temp = temps.next();
+                                let from = item.llvm(t);
+                                ir.push_str(&format!("  %{temp} = sext {from} {n} to i64\n"));
+                                format!("%{temp}")
+                            }
+                        };
+                        let advanced = temps.next();
+                        ir.push_str(&format!(
+                            "  %{advanced} = getelementptr inbounds {}, ptr {base}, i64 {widened}\n",
+                            item.llvm(elem.ty())
+                        ));
+                        ir.push_str(&format!("  store ptr %{advanced}, ptr %l{}\n", dest.0));
+                    }
+                    Rvalue::PtrCopy { src, dst, count, overlapping } => {
+                        let (from, _) = value_of(item, src, &mut temps, &mut ir)?;
+                        let (to, _) = value_of(item, dst, &mut temps, &mut ir)?;
+                        let (n, _) = value_of(item, count, &mut temps, &mut ir)?;
+                        let elem = match dest_ty {
+                            Ty::Unit => {
+                                // The count's element is the source's; the
+                                // destination unit carries none of its own.
+                                match operand_ty(item, src) {
+                                    Some(Ty::RawPtr { elem, .. }) => elem,
+                                    _ => ElemTy::Int(busty_store::IntTy::U8),
+                                }
+                            }
+                            Ty::RawPtr { elem, .. } => elem,
+                            other => return Err(format!("a copy into a `{}`, which is not a raw pointer", other.name())),
+                        };
+                        let size = elem_bytes(item, elem);
+                        let bytes = temps.next();
+                        if size == 1 {
+                            ir.push_str(&format!("  %{bytes} = mul i64 {n}, 1\n"));
+                        } else {
+                            ir.push_str(&format!("  %{bytes} = mul i64 {n}, {size}\n"));
+                        }
+                        // `copy` may overlap (ryu shifts its own buffer by
+                        // one), so it lowers to `memmove`; `copy_nonoverlapping`
+                        // promises disjoint regions and lowers to `memcpy`. The
+                        // checker has already refused a count or element
+                        // mismatch.
+                        if *overlapping {
+                            ir.push_str(&format!(
+                                "  call void @llvm.memmove.p0.p0.i64(ptr {to}, ptr {from}, i64 %{bytes}, i1 false)\n"
+                            ));
+                        } else {
+                            ir.push_str(&format!(
+                                "  call void @llvm.memcpy.p0.p0.i64(ptr {to}, ptr {from}, i64 %{bytes}, i1 false)\n"
+                            ));
                         }
                     }
                     Rvalue::Use(operand) => {
@@ -4906,9 +4986,6 @@ fn emit_char_push(
     Ok(())
 }
 
-/// A `&str` an instruction carries as an operand: its two words and their count.
-/// A literal is a constant pair; anything else is loaded from the local it lives
-/// in.
 fn sequence_parts_of_value(
     item: &CodegenItem<'_>,
     operand: &Operand,
@@ -5090,6 +5167,17 @@ fn place_address(
                 ty = pointee;
             }
             Projection::Field(index) => {
+                // A field of a tuple reached through one reference: the place
+                // walk's `Deref` was the checker's, and this backend's place
+                // for `TABLE.get_unchecked(i).0` arrives as a `PrimRef` local
+                // with no `Deref` projection — one word to the tuple, walked
+                // here exactly as the `Deref` arm walks a `PrimRef`.
+                if let Ty::PrimRef { elem, .. } = ty {
+                    let temp = temps.next();
+                    ir.push_str(&format!("  %{temp} = load ptr, ptr {pointer}\n"));
+                    pointer = format!("%{temp}");
+                    ty = elem.ty();
+                }
                 // A tuple's field is its position in the tuple's own LLVM struct.
                 if let Ty::Tuple(row) = ty {
                     let elements = item.tuples.get(row as usize).cloned().unwrap_or_default();
@@ -5170,8 +5258,6 @@ pub(crate) fn value_of(
     }
 }
 
-/// One `as` conversion, over the pairs the checker admits. The operand's text is
-/// already a value of `from`'s LLVM type; the result is an SSA name of `to`'s.
 fn cast_value(
     temps: &mut TempCounter,
     ir: &mut String,
@@ -5253,6 +5339,15 @@ fn cast_value(
         (Ty::RawPtr { .. } | Ty::PrimRef { .. }, Ty::RawPtr { .. } | Ty::PrimRef { .. }) => {
             return Ok(text.to_owned())
         }
+        // A reference to a struct and a raw pointer to it are the same word:
+        // `bytes.as_mut_ptr()` borrows the place and renames the reference.
+        (
+            Ty::Ref { .. } | Ty::AppRef { .. } | Ty::RefTo { .. } | Ty::Ptr(_) | Ty::RawPtr { .. },
+            Ty::Ref { .. } | Ty::AppRef { .. } | Ty::RefTo { .. } | Ty::Ptr(_) | Ty::RawPtr { .. } | Ty::PrimRef { .. },
+        ) => return Ok(text.to_owned()),
+        // A fat pointer cast to a fat pointer (`&[MaybeUninit<u8>] as *const
+        // [u8]`): the same `{ptr, i64}` pair either way, so nothing moves.
+        (Ty::Slice { .. }, Ty::Slice { .. }) | (Ty::Str, Ty::Str) => return Ok(text.to_owned()),
         (from, to) => {
             return Err(format!(
                 "the cast `{}` as `{}`, which the checker admits and this backend has no lowering for",
@@ -5356,6 +5451,20 @@ fn int_method(
             ir.push_str(&format!("  %{temp} = or {llvm_ty} %{left}, %{right}\n"));
             Ok(format!("%{temp}"))
         }
+        IntMethod::Abs | IntMethod::UnsignedAbs => {
+            // `x < 0 ? -x : x` at the receiver's own width. For `unsigned_abs`
+            // the result bits are the unsigned counterpart's — same width, so
+            // the same IR; the destination type carries the unsigned reading.
+            // `MIN.abs()` wraps to `MIN`, which is this build's wrapping
+            // arithmetic (rustc panics on it in debug builds).
+            let negated = temps.next();
+            ir.push_str(&format!("  %{negated} = sub {llvm_ty} 0, {value}\n"));
+            let negative = temps.next();
+            ir.push_str(&format!("  %{negative} = icmp slt {llvm_ty} {value}, 0\n"));
+            let picked = temps.next();
+            ir.push_str(&format!("  %{picked} = select i1 %{negative}, {llvm_ty} %{negated}, {llvm_ty} {value}\n"));
+            Ok(format!("%{picked}"))
+        }
         IntMethod::WrappingNeg => {
             ir.push_str(&format!("  %{temp} = sub {llvm_ty} 0, {value}\n"));
             Ok(format!("%{temp}"))
@@ -5430,6 +5539,66 @@ fn int_method(
             ir.push_str(&format!("  %{ok} = xor i1 %{empty}, true\n"));
             wrap_option(temps, ir, &llvm_ty, &ok, &quotient)
         }
+        IntMethod::Ilog10 => {
+            // Floor log10 by unrolled threshold division, largest power first:
+            // `if x >= 10^k { count += k; x /= 10^k }`. There is no LLVM
+            // intrinsic for it and no loop can be opened mid-expression without
+            // naming the enclosing block, so the unroll is the whole lowering.
+            // A zero (or, signed, negative) receiver has no log10 — rustc
+            // panics there; this build answers 0 rather than digits of the
+            // two's-complement pattern, which is wrong only for a program
+            // rustc would not let finish.
+            let unsigned = match int.signed() {
+                true => format!("icmp sge {llvm_ty} {value}, 0"),
+                false => format!("icmp ne {llvm_ty} {value}, 0"),
+            };
+            let valid = temps.next();
+            ir.push_str(&format!("  %{valid} = {unsigned}\n"));
+            let mut rest = value.to_owned();
+            let zero = temps.next();
+            ir.push_str(&format!("  %{zero} = add {llvm_ty} 0, 0\n"));
+            let mut count = format!("%{zero}");
+            // Thresholds largest first, so a division shrinks `rest` below every
+            // threshold still to come only after its own digit is counted.
+            let mut thresholds: Vec<(u32, u128)> = Vec::new();
+            let mut power: u128 = 10;
+            let mut step = 1u32;
+            while power < (1u128 << bits.min(127)) {
+                thresholds.push((step, power));
+                step += 1;
+                match power.checked_mul(10) {
+                    Some(next) => power = next,
+                    None => break,
+                }
+            }
+            for (step, power) in thresholds.into_iter().rev() {
+                let big = temps.next();
+                ir.push_str(&format!("  %{big} = icmp uge {llvm_ty} {rest}, {power}\n"));
+                let quotient = temps.next();
+                ir.push_str(&format!("  %{quotient} = udiv {llvm_ty} {rest}, {power}\n"));
+                let next_rest = temps.next();
+                ir.push_str(&format!("  %{next_rest} = select i1 %{big}, {llvm_ty} %{quotient}, {llvm_ty} {rest}\n"));
+                rest = format!("%{next_rest}");
+                let added = temps.next();
+                ir.push_str(&format!("  %{added} = add {llvm_ty} {count}, {step}\n"));
+                let next_count = temps.next();
+                ir.push_str(&format!("  %{next_count} = select i1 %{big}, {llvm_ty} %{added}, {llvm_ty} {count}\n"));
+                count = format!("%{next_count}");
+            }
+            let guarded = temps.next();
+            ir.push_str(&format!("  %{guarded} = select i1 %{valid}, {llvm_ty} {count}, {llvm_ty} 0\n"));
+            // `ilog10` is a `u32` whatever the receiver's width is.
+            if bits == 32 {
+                return Ok(format!("%{guarded}"));
+            }
+            let widened = temps.next();
+            let op = match bits > 32 {
+                true => "trunc",
+                false => "zext",
+            };
+            ir.push_str(&format!("  %{widened} = {op} {llvm_ty} %{guarded} to i32\n"));
+            Ok(format!("%{widened}"))
+        }
         IntMethod::TrailingZeros | IntMethod::LeadingZeros => {
             let name = match op {
                 IntMethod::TrailingZeros => "cttz",
@@ -5478,6 +5647,7 @@ fn libc_declaration(name: &str) -> &'static str {
     match name {
         "llvm.umin" => "declare i64 @llvm.umin.i64(i64, i64)\n",
         "llvm.memcpy" => "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n",
+        "llvm.memmove" => "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\n",
         "open" => "declare i32 @open(ptr noundef, i32 noundef, i32 noundef)\n",
         "close" => "declare i32 @close(i32 noundef)\n",
         "read" => "declare i64 @read(i32 noundef, ptr noundef, i64 noundef)\n",

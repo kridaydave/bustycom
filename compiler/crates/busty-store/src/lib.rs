@@ -391,6 +391,10 @@ pub enum Intrinsic {
     /// zeroed, the given `String` in the owned half. Appended after
     /// `CatchSet` so no existing id moves.
     CowOwned,
+    /// `str::from_utf8_unchecked(bytes) -> &str`: the same pair of words as
+    /// `bytes`, with no validation — the caller has already vouched for the
+    /// text. Appended last so no existing id moves.
+    StrFromUtf8Unchecked,
 }
 
 impl Intrinsic {
@@ -535,6 +539,7 @@ impl Intrinsic {
             88 => Intrinsic::BTreeValAt,
             89 => Intrinsic::CatchSet,
             90 => Intrinsic::CowOwned,
+            91 => Intrinsic::StrFromUtf8Unchecked,
             _ => return None,
         })
     }
@@ -597,6 +602,10 @@ pub struct Prelude {
     pub os_str: DefId,
     pub path: DefId,
     pub path_buf: DefId,
+    /// `core::mem::MaybeUninit`: its `as_ptr`/`as_mut_ptr` are read by the
+    /// checker as the address of its one field, because a `*const T` over a
+    /// type parameter is a shape no signature in the prelude can spell.
+    pub maybe_uninit: DefId,
     /// The variant indices of `Ok` and `Err` in `Result` and of `Some` in
     /// `Option`: the tags a `?`, a `for` loop and a fallible call branch on.
     pub ok: u32,
@@ -683,6 +692,20 @@ impl IntTy {
 
     pub fn signed(self) -> bool {
         matches!(self, IntTy::I8 | IntTy::I16 | IntTy::I32 | IntTy::I64 | IntTy::I128 | IntTy::Isize)
+    }
+
+    /// The unsigned type of the same width: `i32`'s is `u32`, `isize`'s is
+    /// `usize`. An unsigned type's counterpart is itself.
+    pub fn unsigned(self) -> IntTy {
+        match self {
+            IntTy::I8 => IntTy::U8,
+            IntTy::I16 => IntTy::U16,
+            IntTy::I32 => IntTy::U32,
+            IntTy::I64 => IntTy::U64,
+            IntTy::I128 => IntTy::U128,
+            IntTy::Isize => IntTy::Usize,
+            other => other,
+        }
     }
 
     pub fn name(self) -> &'static str {
@@ -782,6 +805,22 @@ impl FloatTy {
             "f32" => Some(FloatTy::F32),
             "f64" => Some(FloatTy::F64),
             _ => None,
+        }
+    }
+
+    pub fn bits(self) -> u32 {
+        match self {
+            FloatTy::F32 => 32,
+            FloatTy::F64 => 64,
+        }
+    }
+
+    /// The unsigned integer holding this float's bit pattern: `f32`'s is
+    /// `u32`, `f64`'s is `u64`. `to_bits` answers it and `from_bits` takes it.
+    pub fn int_ty(self) -> IntTy {
+        match self {
+            FloatTy::F32 => IntTy::U32,
+            FloatTy::F64 => IntTy::U64,
         }
     }
 }
@@ -1907,7 +1946,7 @@ mod tests {
             assert_eq!(intrinsic.code(), code, "{intrinsic:?} reports a code from_code does not read back");
             code += 1;
         }
-        assert_eq!(code, 91, "the intrinsic table has {code} codes; a new one takes the next number at the end");
+        assert_eq!(code, 92, "the intrinsic table has {code} codes; a new one takes the next number at the end");
     }
 
     #[test]
