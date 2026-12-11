@@ -2190,6 +2190,547 @@ pub fn strip_fn_bodies(src: &str) -> String {
     String::from_utf8(out).expect("blanking ASCII over ASCII keeps the text valid")
 }
 
+/// The heading every packed constant array carries: long enough that a byte
+/// string a program wrote never begins with it by accident, and the decoder
+/// additionally requires the whole string to decode before it believes it.
+#[cfg(feature = "syn-frontend")]
+const ARRAY_PACK_MAGIC: &[u8] = b"BUSTYARR1\x01";
+
+/// A literal value inside a `const`/`static` initialiser, as the packer reads
+/// it back off the text: an integer, a tuple of such, or an array of such.
+#[cfg(feature = "syn-frontend")]
+#[derive(Clone)]
+enum PackedVal {
+    Int(i128),
+    Tuple(Vec<PackedVal>),
+    Array(Vec<PackedVal>),
+}
+
+/// Pack every large literal array in a `const`/`static` initialiser into one
+/// byte-string literal, in place, before `syn` sees the file.
+///
+/// A real crate's lookup table is ten thousand integer literals (`tables.rs`
+/// in unicode-ident is 66 kB of them). Handed to `syn` whole, that is ten
+/// thousand `ExprLit` nodes and a token stream to match, and the parse peak
+/// carries both; the same table as one `b"…"` is a few hundred bytes of token
+/// stream, decoded back into the ordinary array tree by
+/// [`decode_packed_array`] when the item is lowered. Only initialisers are
+/// packed: function bodies were already blanked by [`strip_fn_bodies`], and a
+/// body is re-read from the original text, so nothing a body holds changes.
+///
+/// The packed text has exactly the source's length and its newlines at
+/// exactly their offsets — the replacement is written into the array's own
+/// span, skipping the span's newline slots, which stay newline — so every
+/// span the parser reports afterwards is still a span of the source. An
+/// array that does not fit its own span packed (a table of 64-bit pairs
+/// written in decimal is barely wider than its packing), or holds anything
+/// but integer literals, tuples and nested arrays, is left as written.
+#[cfg(feature = "syn-frontend")]
+pub fn pack_big_const_arrays(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut replacements: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next) = skip_literal(bytes, i) {
+            i = next;
+            continue;
+        }
+        if ident_at(bytes, i, b"macro_rules") {
+            i = skip_macro_rules(bytes, i).unwrap_or(i + 1);
+            continue;
+        }
+        let kw = if ident_at(bytes, i, b"static") {
+            6
+        } else if ident_at(bytes, i, b"const") {
+            5
+        } else {
+            0
+        };
+        if kw == 0 {
+            i += 1;
+            continue;
+        }
+        // The name after the keyword. `static mut X` reads its name as `mut`
+        // and still finds the one `=`; `const fn` reads `fn`, and the `{` of
+        // its body stops the search below. A lifetime's `'static` has no
+        // identifier after it and is skipped here.
+        let name_at = skip_ws(bytes, i + kw);
+        if name_at >= bytes.len() || !(bytes[name_at].is_ascii_alphabetic() || bytes[name_at] == b'_') {
+            i += kw;
+            continue;
+        }
+        let mut j = name_at;
+        while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+            j += 1;
+        }
+        // The initialiser's `=`: the first one at bracket depth zero, before
+        // any `;` or `{` at that depth.
+        let mut depth = 0i32;
+        let mut eq = None;
+        let mut k = j;
+        while k < bytes.len() {
+            if let Some(next) = skip_literal(bytes, k) {
+                k = next;
+                continue;
+            }
+            match bytes[k] {
+                b'(' | b'[' => depth += 1,
+                b'{' => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth += 1;
+                }
+                b')' | b']' | b'}' => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                }
+                b';' if depth == 0 => break,
+                b'=' if depth == 0 => {
+                    if matches!(bytes.get(k + 1), Some(b'=') | Some(b'>')) {
+                        k += 1;
+                    } else {
+                        eq = Some(k);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            k += 1;
+        }
+        let Some(eq) = eq else {
+            i = j;
+            continue;
+        };
+        // The initialiser runs to its `;` at bracket depth zero.
+        let mut depth = 0i32;
+        let mut end = bytes.len();
+        let mut k = eq + 1;
+        while k < bytes.len() {
+            if let Some(next) = skip_literal(bytes, k) {
+                k = next;
+                continue;
+            }
+            match bytes[k] {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => {
+                    if depth == 0 {
+                        end = k;
+                        break;
+                    }
+                    depth -= 1;
+                }
+                b';' if depth == 0 => {
+                    end = k;
+                    break;
+                }
+                _ => {}
+            }
+            k += 1;
+        }
+        let mut p = eq + 1;
+        while p < end {
+            if let Some(next) = skip_literal(bytes, p) {
+                p = next;
+                continue;
+            }
+            if bytes[p] == b'[' {
+                if let Some((values, after)) = pack_parse_list(bytes, p, b']') {
+                    if values.len() >= 64 && after <= end {
+                        if let Some(text) = pack_encode_array(&values, &bytes[p..after]) {
+                            replacements.push((p, after, text));
+                            p = after;
+                            continue;
+                        }
+                    }
+                }
+            }
+            p += 1;
+        }
+        i = end.max(eq + 1);
+    }
+    if replacements.is_empty() {
+        return src.to_owned();
+    }
+    let mut out = bytes.to_vec();
+    for (lo, hi, text) in &replacements {
+        out[*lo..*hi].copy_from_slice(text);
+    }
+    // Only ASCII was written, and only over spans whose own newlines were
+    // preserved in place, so the text stays valid UTF-8 at the same length.
+    String::from_utf8(out).expect("packing ASCII over a span keeps the text valid")
+}
+
+/// One comma-separated list of packed values inside `open`, through its
+/// matching `close`: `(values, byte after the close)`.
+#[cfg(feature = "syn-frontend")]
+fn pack_parse_list(bytes: &[u8], at: usize, close: u8) -> Option<(Vec<PackedVal>, usize)> {
+    let mut values = Vec::new();
+    let mut pos = at + 1;
+    loop {
+        pos = skip_ws(bytes, pos);
+        if bytes.get(pos) == Some(&close) {
+            return Some((values, pos + 1));
+        }
+        if !values.is_empty() {
+            if bytes.get(pos) != Some(&b',') {
+                return None;
+            }
+            pos = skip_ws(bytes, pos + 1);
+            if bytes.get(pos) == Some(&close) {
+                return Some((values, pos + 1));
+            }
+        }
+        let (value, next) = pack_parse_value(bytes, pos)?;
+        values.push(value);
+        pos = next;
+    }
+}
+
+/// One packed value at `at`: an integer literal, a tuple of them, or a
+/// nested array of them. Anything else — a name, a float, a call — refuses,
+/// and the array holding it is left exactly as written.
+#[cfg(feature = "syn-frontend")]
+fn pack_parse_value(bytes: &[u8], at: usize) -> Option<(PackedVal, usize)> {
+    let pos = skip_ws(bytes, at);
+    match *bytes.get(pos)? {
+        b'[' => {
+            let (values, next) = pack_parse_list(bytes, pos, b']')?;
+            Some((PackedVal::Array(values), next))
+        }
+        b'(' => {
+            let (values, next) = pack_parse_list(bytes, pos, b')')?;
+            match values.len() {
+                1 => Some((values.into_iter().next().unwrap(), next)),
+                _ => Some((PackedVal::Tuple(values), next)),
+            }
+        }
+        b'-' => {
+            let (magnitude, next) = pack_parse_int(bytes, pos + 1)?;
+            Some((PackedVal::Int(0u128.wrapping_sub(magnitude) as i128), next))
+        }
+        b'0'..=b'9' => {
+            let (magnitude, next) = pack_parse_int(bytes, pos)?;
+            Some((PackedVal::Int(magnitude as i128), next))
+        }
+        _ => None,
+    }
+}
+
+/// An integer literal's unsigned magnitude and its end: decimal, hex, binary
+/// or octal, underscores anywhere, and an integer suffix or none. A float
+/// spelling or an unknown suffix refuses, so `1e5` can never pack as `1`.
+#[cfg(feature = "syn-frontend")]
+fn pack_parse_int(bytes: &[u8], at: usize) -> Option<(u128, usize)> {
+    let start = at;
+    let (radix, digits_at) = if bytes.get(start..start + 2) == Some(b"0x") {
+        (16, start + 2)
+    } else if bytes.get(start..start + 2) == Some(b"0b") {
+        (2, start + 2)
+    } else if bytes.get(start..start + 2) == Some(b"0o") {
+        (8, start + 2)
+    } else {
+        (10, start)
+    };
+    let mut pos = digits_at;
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        let digit = (b as char).to_digit(radix).is_some();
+        if digit || b == b'_' {
+            pos += 1;
+        } else {
+            break;
+        }
+    }
+    // The token ends where identifier bytes end; the suffix is what follows
+    // the digits, and only a known integer suffix may follow.
+    let mut end = pos;
+    while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+        end += 1;
+    }
+    let suffix = std::str::from_utf8(&bytes[pos..end]).ok()?;
+    if !suffix.is_empty()
+        && !matches!(
+            suffix,
+            "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize"
+        )
+    {
+        return None;
+    }
+    let digits: String = bytes[digits_at..pos].iter().filter(|b| **b != b'_').map(|b| *b as char).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    Some((u128::from_str_radix(&digits, radix).ok()?, end))
+}
+
+/// The replacement text for one array span: a byte-string literal holding
+/// the packed values, written into a copy of the span that keeps its
+/// newlines, or `None` when the packing is wider than the span it replaces.
+#[cfg(feature = "syn-frontend")]
+fn pack_encode_array(values: &[PackedVal], region: &[u8]) -> Option<Vec<u8>> {
+    let mut blob = Vec::with_capacity(ARRAY_PACK_MAGIC.len() + 16);
+    blob.extend_from_slice(ARRAY_PACK_MAGIC);
+    // A flat array of small integers packs densest as raw little-endian
+    // words: a tagged varint per element costs more text than the span
+    // holds for a table of bytes (three bytes a byte, escaped), where one
+    // raw byte an element fits it twice over.
+    let flat: Option<Vec<u128>> = values
+        .iter()
+        .map(|v| match v {
+            PackedVal::Int(x) if *x >= 0 => Some(*x as u128),
+            _ => None,
+        })
+        .collect();
+    match flat {
+        Some(ints) if ints.iter().all(|v| *v <= 0xFF) => {
+            blob.push(b'B');
+            pack_push_varint(ints.len() as u128, &mut blob);
+            blob.extend(ints.iter().map(|v| *v as u8));
+        }
+        Some(ints) if ints.iter().all(|v| *v <= 0xFFFF) => {
+            blob.push(b'W');
+            pack_push_varint(ints.len() as u128, &mut blob);
+            for v in &ints {
+                blob.extend_from_slice(&(*v as u16).to_le_bytes());
+            }
+        }
+        Some(ints) if ints.iter().all(|v| *v <= 0xFFFF_FFFF) => {
+            blob.push(b'D');
+            pack_push_varint(ints.len() as u128, &mut blob);
+            for v in &ints {
+                blob.extend_from_slice(&(*v as u32).to_le_bytes());
+            }
+        }
+        _ => pack_encode_value(&PackedVal::Array(values.to_vec()), &mut blob),
+    }
+    // The stream layer: the decoder must be able to tell a newline the
+    // replacement borrowed from the span from a byte of the packing, so the
+    // packing itself never carries a newline or carriage return byte — each
+    // becomes a two-byte escape under 0x1E, which escapes itself the same way.
+    let mut stream = Vec::with_capacity(blob.len());
+    for byte in &blob {
+        match byte {
+            b'\n' => stream.extend_from_slice(&[0x1E, 0]),
+            b'\r' => stream.extend_from_slice(&[0x1E, 2]),
+            b' ' => stream.extend_from_slice(&[0x1E, 3]),
+            0x1E => stream.extend_from_slice(&[0x1E, 1]),
+            other => stream.push(*other),
+        }
+    }
+    // The literal's text, one escape unit at a time: a unit is one printable
+    // byte or one `\xNN`, and a unit is never split by a borrowed newline —
+    // a lexer meeting `\` at a line's end reads the newline as its escape.
+    // A unit that would straddle a newline waits for the next line, and the
+    // rest of its own line stays padding space — the packing carries no
+    // space bytes of its own (the stream layer above), so the decoder drops
+    // padding spaces with the borrowed newlines.
+    let newlines: Vec<usize> = region.iter().enumerate().filter(|(_, b)| **b == b'\n').map(|(at, _)| at).collect();
+    let mut writer = PackWriter { out: vec![b' '; region.len()], slot: 0 };
+    for at in &newlines {
+        writer.out[*at] = b'\n';
+    }
+    writer.unit(b"b\"")?;
+    let mut unit = [0u8; 4];
+    for byte in &stream {
+        let len = match byte {
+            b'"' => { unit[..4].copy_from_slice(b"\\x22"); 4 }
+            b'\\' => { unit[..4].copy_from_slice(b"\\x5C"); 4 }
+            b' ' => { unit[..4].copy_from_slice(b"\\x20"); 4 }
+            0x21..=0x7e => { unit[0] = *byte; 1 }
+            other => {
+                unit[0] = b'\\';
+                unit[1] = b'x';
+                unit[2] = b"0123456789ABCDEF"[(other >> 4) as usize];
+                unit[3] = b"0123456789ABCDEF"[(other & 0xF) as usize];
+                4
+            }
+        };
+        writer.unit(&unit[..len])?;
+    }
+    writer.unit(b"\"")?;
+    Some(writer.out)
+}
+
+/// Writes a packed literal into its span's non-newline slots, space-padded.
+#[cfg(feature = "syn-frontend")]
+struct PackWriter {
+    out: Vec<u8>,
+    slot: usize,
+}
+
+#[cfg(feature = "syn-frontend")]
+impl PackWriter {
+    fn unit(&mut self, unit: &[u8]) -> Option<()> {
+        loop {
+            while self.slot < self.out.len() && self.out[self.slot] == b'\n' {
+                self.slot += 1;
+            }
+            if self.slot + unit.len() > self.out.len() {
+                return None;
+            }
+            if self.out[self.slot..self.slot + unit.len()].iter().all(|b| *b != b'\n') {
+                break;
+            }
+            while self.slot < self.out.len() && self.out[self.slot] != b'\n' {
+                self.slot += 1;
+            }
+            if self.slot >= self.out.len() {
+                return None;
+            }
+        }
+        self.out[self.slot..self.slot + unit.len()].copy_from_slice(unit);
+        self.slot += unit.len();
+        Some(())
+    }
+}
+
+#[cfg(feature = "syn-frontend")]
+fn pack_encode_value(value: &PackedVal, blob: &mut Vec<u8>) {
+    match value {
+        PackedVal::Int(v) => {
+            blob.push(b'i');
+            let zigzag = ((*v << 1) ^ (*v >> 127)) as u128;
+            pack_push_varint(zigzag, blob);
+        }
+        PackedVal::Tuple(fields) => {
+            blob.push(b't');
+            pack_push_varint(fields.len() as u128, blob);
+            for field in fields {
+                pack_encode_value(field, blob);
+            }
+        }
+        PackedVal::Array(elements) => {
+            blob.push(b'a');
+            pack_push_varint(elements.len() as u128, blob);
+            for element in elements {
+                pack_encode_value(element, blob);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "syn-frontend")]
+fn pack_push_varint(mut value: u128, out: &mut Vec<u8>) {
+    loop {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value == 0 {
+            out.push(byte);
+            return;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+#[cfg(feature = "syn-frontend")]
+fn pack_read_varint(blob: &[u8], pos: &mut usize) -> Option<u128> {
+    let mut value: u128 = 0;
+    let mut shift = 0u32;
+    loop {
+        let byte = *blob.get(*pos)?;
+        *pos += 1;
+        if shift >= 128 {
+            return None;
+        }
+        value |= ((byte & 0x7f) as u128) << shift;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+        shift += 7;
+        if shift > 126 {
+            return None;
+        }
+    }
+}
+
+/// Decode a packed byte string back into the array tree it replaced, or
+/// `None` when `bytes` is not one — every ordinary byte string a program
+/// wrote, included. The newline bytes a replacement borrowed from its span
+/// are dropped before the stream layer is undone; the packing carries none
+/// of its own.
+#[cfg(feature = "syn-frontend")]
+fn decode_packed_array(bytes: &[u8], span: Span) -> Option<ExprKind> {
+    // The borrowed newlines and padding spaces come out first: an escape
+    // pair the writer placed either side of one is adjacent again only
+    // once they are gone.
+    let stream: Vec<u8> = bytes.iter().copied().filter(|b| !matches!(b, b'\n' | b'\r' | b' ')).collect();
+    let mut blob = Vec::with_capacity(stream.len());
+    let mut escaped = stream.iter();
+    while let Some(byte) = escaped.next() {
+        match byte {
+            0x1E => match escaped.next() {
+                Some(0) => blob.push(b'\n'),
+                Some(1) => blob.push(0x1E),
+                Some(2) => blob.push(b'\r'),
+                Some(3) => blob.push(b' '),
+                _ => return None,
+            },
+            other => blob.push(*other),
+        }
+    }
+    if !blob.starts_with(ARRAY_PACK_MAGIC) {
+        return None;
+    }
+    let mut pos = ARRAY_PACK_MAGIC.len();
+    let kind = pack_decode_value(&blob, &mut pos, span, 0)?;
+    if pos != blob.len() {
+        return None;
+    }
+    Some(kind)
+}
+
+#[cfg(feature = "syn-frontend")]
+fn pack_decode_value(blob: &[u8], pos: &mut usize, span: Span, depth: u32) -> Option<ExprKind> {
+    if depth > 64 {
+        return None;
+    }
+    match *blob.get(*pos)? {
+        b'B' | b'W' | b'D' => {
+            let tag = blob[*pos];
+            *pos += 1;
+            let count = pack_read_varint(blob, pos)? as usize;
+            let width = match tag { b'B' => 1, b'W' => 2, _ => 4 };
+            if count > blob.len() / width {
+                return None;
+            }
+            let mut elements = Vec::with_capacity(count);
+            for _ in 0..count {
+                let mut value: u128 = 0;
+                for (at, byte) in blob[*pos..*pos + width].iter().enumerate() {
+                    value |= (*byte as u128) << (8 * at);
+                }
+                *pos += width;
+                elements.push(ExprTree { span, kind: ExprKind::Int { value: (value as i128).into(), suffix: None } });
+            }
+            Some(ExprKind::Array { elements })
+        }
+        b'i' => {
+            *pos += 1;
+            let zigzag = pack_read_varint(blob, pos)?;
+            let value = ((zigzag >> 1) as i128) ^ (-((zigzag & 1) as i128));
+            Some(ExprKind::Int { value: value.into(), suffix: None })
+        }
+        b'a' | b't' => {
+            let tag = blob[*pos];
+            *pos += 1;
+            let count = pack_read_varint(blob, pos)? as usize;
+            if count > blob.len() {
+                return None;
+            }
+            let mut elements = Vec::with_capacity(count);
+            for _ in 0..count {
+                let kind = pack_decode_value(blob, pos, span, depth + 1)?;
+                elements.push(ExprTree { span, kind });
+            }
+            Some(if tag == b'a' { ExprKind::Array { elements } } else { ExprKind::Tuple(elements) })
+        }
+        _ => None,
+    }
+}
+
 /// What a `{` the stripper is inside stands for. Only the macro question
 /// matters: a `fn` inside a macro's token trees is the macro's text.
 #[cfg(feature = "syn-frontend")]
@@ -2881,7 +3422,12 @@ impl Frontend for SynFrontend {
         // parser reports is a span of the source the caller retries nothing
         // against. A file with no `fn` body strips to itself.
         let stripped = strip_fn_bodies(src);
-        let src = &stripped;
+        // A `const`/`static` table is ten thousand literals the parser would
+        // otherwise build nodes for; packed into one byte string it is one
+        // token, decoded back when the item lowers. Same length, same
+        // newlines: every span that follows still names the source's own byte.
+        let packed = pack_big_const_arrays(&stripped);
+        let src = &packed;
         match syn::parse_file(src) {
             Ok(ast) => {
                 let lines = LineIndex::new(src);
@@ -5160,7 +5706,12 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             syn::Lit::Str(text) => ExprKind::Str(text.value()),
             // `b"…"`: the bytes, as written. `A` and a `\`-continued line are
             // already unescaped by the parser, and a raw `br#"…"#` arrives here too.
-            syn::Lit::ByteStr(text) => ExprKind::ByteStr(text.value()),
+            // One a packer wrote stands for the array it replaced, and lowers
+            // back to that array here.
+            syn::Lit::ByteStr(text) => match decode_packed_array(&text.value(), span) {
+                Some(kind) => kind,
+                None => ExprKind::ByteStr(text.value()),
+            },
             // `b'x'` is a `u8` the program wrote as a byte, so it is an integer
             // literal of that suffix rather than a `char`.
             syn::Lit::Byte(byte) => ExprKind::Int { value: (byte.value() as i128).into(), suffix: Some(IntTy::U8) },
@@ -7716,6 +8267,97 @@ fn kind_name(kind: &ExprKind) -> String {
 #[cfg(all(test, feature = "syn-frontend"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_large_packed_table_round_trips() {
+        let mut src = String::from("struct Wrap([u8; 8064]);\nstatic T: Wrap = Wrap([\n");
+        for row in 0..504 {
+            for col in 0..16 {
+                let v = (row * 16 + col) * 37 % 256;
+                src.push_str(&format!("0x{v:02X}, "));
+            }
+            src.push('\n');
+        }
+        src.push_str("]);\nfn main() {}\n");
+        let packed = pack_big_const_arrays(&src);
+        assert_eq!(packed.len(), src.len());
+        let mut diags = Diags::default();
+        let parsed = SynFrontend::default()
+            .parse_file(FileId(0), &src, &mut diags)
+            .expect("the packed source parses");
+        let value = parsed
+            .items
+            .iter()
+            .filter_map(|item| match &item.data {
+                ItemData::Const(tree) => tree.value.as_ref(),
+                _ => None,
+            })
+            .next()
+            .expect("the table item");
+        let ExprKind::Call(call) = &value.kind else { panic!("the wrapping call") };
+        let ExprKind::Array { elements } = &call.args[0].kind else { panic!("the packed array") };
+        assert_eq!(elements.len(), 8064);
+        for (at, element) in elements.iter().enumerate() {
+            let ExprKind::Int { value, .. } = &element.kind else { panic!("an integer element") };
+            assert_eq!(value.get(), (at * 37 % 256) as i128, "element {at}");
+        }
+    }
+
+    #[test]
+    fn packed_arrays_round_trip_through_the_parser() {
+        let mut src = String::from("struct Wrap([u8; 200]);\nstatic T: Wrap = Wrap([\n");
+        for row in 0..20 {
+            for col in 0..10 {
+                src.push_str(&format!("0x{:02X}, ", row * 10 + col));
+            }
+            src.push('\n');
+        }
+        src.push_str("]);\nstatic P: [(u64, u64); 80] = [\n");
+        for i in 0..80 {
+            src.push_str(&format!("({i}, {}),", 1000 + i));
+            if i % 4 == 3 {
+                src.push('\n');
+            }
+        }
+        src.push_str("\n];\nfn main() {}\n");
+        let packed = pack_big_const_arrays(&src);
+        assert_eq!(packed.len(), src.len(), "packing keeps the source's length");
+        assert_eq!(
+            packed.bytes().enumerate().filter(|(_, b)| *b == b'\n').map(|(at, _)| at).collect::<Vec<_>>(),
+            src.bytes().enumerate().filter(|(_, b)| *b == b'\n').map(|(at, _)| at).collect::<Vec<_>>(),
+            "packing keeps every newline where it was:\n{packed}"
+        );
+        let mut diags = Diags::default();
+        let parsed = SynFrontend::default()
+            .parse_file(FileId(0), &src, &mut diags)
+            .expect("the packed source parses");
+        let values: Vec<&ExprTree> = parsed
+            .items
+            .iter()
+            .filter_map(|item| match &item.data {
+                ItemData::Const(tree) => tree.value.as_ref(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(values.len(), 2, "both tables lowered");
+        // The first table's elements are the bytes as written.
+        let value = values[0];
+        let ExprKind::Call(call) = &value.kind else { panic!("the wrapping call") };
+        let ExprKind::Array { elements } = &call.args[0].kind else { panic!("the packed array") };
+        assert_eq!(elements.len(), 200);
+        for (at, element) in elements.iter().enumerate() {
+            let ExprKind::Int { value, .. } = &element.kind else { panic!("an integer element") };
+            assert_eq!(value.get(), at as i128, "element {at}");
+        }
+        // The pair table's elements are tuples of two integers.
+        let value = values[1];
+        let ExprKind::Array { elements } = &value.kind else { panic!("the packed pairs") };
+        assert_eq!(elements.len(), 80);
+        let ExprKind::Tuple(pair) = &elements[79].kind else { panic!("a pair") };
+        let ExprKind::Int { value: lo, .. } = &pair[0].kind else { panic!("a pair head") };
+        let ExprKind::Int { value: hi, .. } = &pair[1].kind else { panic!("a pair tail") };
+        assert_eq!((lo.get(), hi.get()), (79, 1079));
+    }
 
     /// The pre-parse scanner is what decides whether a source reaches `syn` at
     /// all, so its reading of literals is what keeps a legal program legal: a
