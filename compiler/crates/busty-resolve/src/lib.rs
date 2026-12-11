@@ -529,6 +529,10 @@ pub struct Builtins {
     /// `std::collections::HashMap` and its `Entry`.
     pub hashmap: Option<DefId>,
     pub map_entry: Option<DefId>,
+    /// `std::collections::BTreeMap`.
+    pub btreemap: Option<DefId>,
+    /// `std::alloc::borrow::Cow`.
+    pub cow: Option<DefId>,
     /// `std::result::Result`, `std::option::Option`, `std::sync::PoisonError`.
     pub std_result: Option<DefId>,
     pub option: Option<DefId>,
@@ -537,7 +541,7 @@ pub struct Builtins {
 
 impl Builtins {
     /// The template defs, paired with what each one is.
-    pub fn templates(&self) -> [(Option<DefId>, BuiltinKind); 10] {
+    pub fn templates(&self) -> [(Option<DefId>, BuiltinKind); 11] {
         [
             (self.ordering, BuiltinKind::Ordering),
             (self.arc, BuiltinKind::Arc),
@@ -549,6 +553,7 @@ impl Builtins {
             (self.poison_error, BuiltinKind::PoisonError),
             (self.hashmap, BuiltinKind::HashMap),
             (self.map_entry, BuiltinKind::MapEntry),
+            (self.btreemap, BuiltinKind::BTreeMap),
         ]
     }
 }
@@ -638,6 +643,16 @@ impl<'a, V> IntoIterator for &'a Table<V> {
 
     fn into_iter(self) -> Self::IntoIter {
         self.rows.iter()
+    }
+}
+
+impl<V> FromIterator<(DefId, V)> for Table<V> {
+    fn from_iter<T: IntoIterator<Item = (DefId, V)>>(iter: T) -> Self {
+        let mut table = Table::new();
+        for (def, value) in iter {
+            table.push(def, value);
+        }
+        table
     }
 }
 
@@ -998,14 +1013,20 @@ impl Resolution {
     /// Every standard library type this crate names, template and instantiation.
     pub fn builtin_adts(&self) -> Vec<BuiltinAdt> {
         let mut out = Vec::new();
-        for (def, kind) in self.builtins.templates() {
+        let templates = self.builtins.templates();
+        for (def, kind) in templates {
             if let Some(def) = def {
                 out.push(BuiltinAdt { def, kind, args: Vec::new() });
             }
         }
-        let templates = self.builtins.templates();
+        let mut kind_of: HashMap<DefId, BuiltinKind> = HashMap::new();
+        for (def, kind) in templates {
+            if let Some(def) = def {
+                kind_of.insert(def, kind);
+            }
+        }
         for row in &self.instances {
-            if let Some((_, kind)) = templates.iter().find(|(id, _)| *id == Some(row.template)) {
+            if let Some(kind) = kind_of.get(&row.template) {
                 out.push(BuiltinAdt { def: row.def, kind: *kind, args: row.args.clone() });
             }
         }
@@ -6442,6 +6463,8 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     let poison_error = lookup(res, &["std", "sync", "PoisonError"]);
     let hashmap = lookup(res, &["std", "collections", "HashMap"]);
     let map_entry = lookup(res, &["std", "collections", "Entry"]);
+    let btreemap = lookup(res, &["std", "collections", "BTreeMap"]);
+    let cow = lookup(res, &["std", "alloc", "borrow", "Cow"]);
     res.builtins.ordering = ordering;
     res.builtins.arc = arc;
     res.builtins.mutex = mutex;
@@ -6452,6 +6475,8 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     res.builtins.poison_error = poison_error;
     res.builtins.hashmap = hashmap;
     res.builtins.map_entry = map_entry;
+    res.builtins.btreemap = btreemap;
+    res.builtins.cow = cow;
 }
 
 /// One item's shape before its field types are resolved.

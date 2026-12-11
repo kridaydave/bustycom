@@ -28,6 +28,9 @@ pub enum BuiltinKind {
     /// `std::collections::HashMap`'s `Entry`: one probe's answer, held by a
     /// program between `entry` and `or_insert`.
     MapEntry,
+    /// `std::collections::BTreeMap`: a sorted table a runtime owns, reached
+    /// through the compiler's own methods as `HashMap` is.
+    BTreeMap,
 }
 
 /// One standard library type, template or instantiation. An instance carries the
@@ -344,6 +347,50 @@ pub enum Intrinsic {
     /// `memcmp`'s byte order, which is what rustc's `str` orders by, and the
     /// answer `<`, `<=`, `>` and `>=` are compared against zero.
     StrCmp,
+    /// `Formatter::write_float(&mut self, v: f64)`: a float's shortest
+    /// round-trip decimal, laid out as `Display` lays it. Appended after
+    /// `StrCmp` so no existing id moves.
+    WriteFloat,
+    /// `Formatter::write_float_debug(&mut self, v: f64)`: the same digits with
+    /// `Debug`'s exponent rule and trailing `.0`.
+    WriteFloatDebug,
+    /// `s.replace(from, to)`: the text with every occurrence replaced, built
+    /// by the C runtime (`std_runtime.c`) as a fresh `String`'s three words.
+    StrReplace,
+    /// `AtomicUsize::fetch_sub`'s leaf: the previous value of an `atomicrmw
+    /// sub` on the word.
+    AtomicSubUsize,
+    /// `AtomicU64::fetch_sub`'s leaf.
+    AtomicSubU64,
+    /// `AtomicIsize::fetch_sub`'s leaf.
+    AtomicSubIsize,
+    /// `AtomicI64::fetch_sub`'s leaf.
+    AtomicSubI64,
+    /// `BTreeMap::new`'s block, from the C runtime.
+    BTreeNew,
+    /// `BTreeMap::insert(k, v)`: 1 and the replaced value written out when
+    /// the key was present.
+    BTreeInsert,
+    /// `BTreeMap::get(k)`: the value's address, or null.
+    BTreeGet,
+    /// `BTreeMap::contains_key(k)`.
+    BTreeContains,
+    /// `BTreeMap::remove(k)`: 1 and the taken value written out when present.
+    BTreeRemove,
+    /// `BTreeMap::len()`.
+    BTreeLen,
+    /// The key's address at the `i`th entry in key order, or null past the end.
+    BTreeKeyAt,
+    /// The value's address at the `i`th entry in key order, or null past the end.
+    BTreeValAt,
+    /// The checkpoint `std::panic::catch_unwind` arms: a `setjmp` over the
+    /// record codegen laid out, answered 0 on the way in and non-zero when
+    /// the unwind longjmps back.
+    CatchSet,
+    /// `Cow::Owned(String)`: the owned aggregate — tag set, borrowed half
+    /// zeroed, the given `String` in the owned half. Appended after
+    /// `CatchSet` so no existing id moves.
+    CowOwned,
     /// `str::from_utf8_unchecked(bytes) -> &str`: the same pair of words as
     /// `bytes`, with no validation — the caller has already vouched for the
     /// text. Appended last so no existing id moves.
@@ -351,6 +398,29 @@ pub enum Intrinsic {
 }
 
 impl Intrinsic {
+    /// `BTreeMap`'s runtime entry points, which the link reads to decide
+    /// whether a program needs the std runtime object.
+    pub fn is_btree(self) -> bool {
+        matches!(
+            self,
+            Intrinsic::BTreeNew
+                | Intrinsic::BTreeInsert
+                | Intrinsic::BTreeGet
+                | Intrinsic::BTreeContains
+                | Intrinsic::BTreeRemove
+                | Intrinsic::BTreeLen
+                | Intrinsic::BTreeKeyAt
+                | Intrinsic::BTreeValAt
+        )
+    }
+
+    /// Whether this intrinsic is served by the C std runtime (`std_runtime.c`)
+    /// rather than by code the module emits itself.
+    pub fn is_std_runtime(self) -> bool {
+        matches!(self, Intrinsic::StrReplace | Intrinsic::CatchSet) || self.is_btree()
+    }
+
+    /// The id a def row and a MIR callee carry.
     /// The id a def row and a MIR callee carry.
     pub fn code(self) -> u8 {
         self as u8
@@ -452,7 +522,24 @@ impl Intrinsic {
             71 => Intrinsic::StrError,
             72 => Intrinsic::Errno,
             73 => Intrinsic::StrCmp,
-            74 => Intrinsic::StrFromUtf8Unchecked,
+            74 => Intrinsic::WriteFloat,
+            75 => Intrinsic::WriteFloatDebug,
+            76 => Intrinsic::StrReplace,
+            77 => Intrinsic::AtomicSubUsize,
+            78 => Intrinsic::AtomicSubU64,
+            79 => Intrinsic::AtomicSubIsize,
+            80 => Intrinsic::AtomicSubI64,
+            81 => Intrinsic::BTreeNew,
+            82 => Intrinsic::BTreeInsert,
+            83 => Intrinsic::BTreeGet,
+            84 => Intrinsic::BTreeContains,
+            85 => Intrinsic::BTreeRemove,
+            86 => Intrinsic::BTreeLen,
+            87 => Intrinsic::BTreeKeyAt,
+            88 => Intrinsic::BTreeValAt,
+            89 => Intrinsic::CatchSet,
+            90 => Intrinsic::CowOwned,
+            91 => Intrinsic::StrFromUtf8Unchecked,
             _ => return None,
         })
     }
@@ -470,6 +557,8 @@ impl Intrinsic {
             "write_uint" => Intrinsic::WriteUint,
             "write_bool" => Intrinsic::WriteBool,
             "write_str_debug" => Intrinsic::WriteStrDebug,
+            "write_float" => Intrinsic::WriteFloat,
+            "write_float_debug" => Intrinsic::WriteFloatDebug,
             _ => return None,
         })
     }
@@ -1857,7 +1946,7 @@ mod tests {
             assert_eq!(intrinsic.code(), code, "{intrinsic:?} reports a code from_code does not read back");
             code += 1;
         }
-        assert_eq!(code, 75, "the intrinsic table has {code} codes; a new one takes the next number at the end");
+        assert_eq!(code, 92, "the intrinsic table has {code} codes; a new one takes the next number at the end");
     }
 
     #[test]

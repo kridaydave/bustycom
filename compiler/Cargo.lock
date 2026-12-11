@@ -15,6 +15,7 @@ dependencies = [
  "busty-diag",
  "busty-mir",
  "busty-mono",
+ "busty-resolve",
  "busty-span",
  "busty-store",
  "busty-syntax",

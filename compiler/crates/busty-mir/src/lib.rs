@@ -27,6 +27,7 @@ use busty_span::Footprint;
 use busty_store::{BodyId, DefId, ElemTy, IntTy, Intrinsic, Prelude, Store, Ty};
 use busty_syntax::{BinOp, UnOp};
 use busty_typeck::{CheckedBody, SliceTest, TArm, TBlock, TFmtPart, TFmtTarget, TExpr, TExprKind, TPat, TPlace, TProjection, TStmt};
+pub use busty_typeck::FloatMethod;
 pub use busty_typeck::IntMethod;
 
 pub type Bb = u32;
@@ -111,6 +112,10 @@ pub enum Statement {
     FreeBox(Place),
     /// A write through an index (`a[i] = v`), bounds-checked the way a read is.
     StoreIndex { base: Place, index: Operand, value: Operand },
+    /// `v.extend(o)`: every element of `o` pushed onto `v` in order.
+    VecExtend { base: Place, other: Place },
+    /// `v.sort()`: the live elements bubble-sorted in place.
+    VecSort { base: Place, elem: ElemTy },
     /// `v.push(x)`: the value goes at the length, and the buffer is grown first
     /// when the length has caught the capacity. The growth policy is codegen's,
     /// because it is the one place that knows the element's size.
@@ -154,13 +159,6 @@ pub enum Rvalue {
     UnwrapOr { value: Operand, default: Operand },
     /// An integer's own method. `arg` is absent for the ones that take none.
     IntMethod { op: IntMethod, value: Operand, arg: Option<Operand> },
-    /// `f.to_bits()`: a bitcast to the pattern width. Distinct from `Cast`,
-    /// whose float-to-integer pairs are numeric conversions.
-    FloatToBits(Operand),
-    /// `f32::from_bits(x)`: the inverse bitcast.
-    FloatFromBits(Operand),
-    /// `s.replace(from, to)`: a fresh string with every match swapped.
-    StrReplace { value: Operand, from: Operand, to: Operand },
     /// `ptr.add(n)` / `ptr.offset(n)`: `n` elements on from the pointer.
     PtrOffset { value: Operand, count: Operand },
     /// `ptr::copy[_nonoverlapping](src, dst, count)`; `overlapping` is the
@@ -259,6 +257,46 @@ pub enum Rvalue {
     /// `{ i1, T }`. A `?` and an `Option`'s `==` both read it, and both have
     /// already branched on the tag when they do.
     OptionPayload(Operand),
+    /// A float's own method (`to_bits`, `abs`): bits out, or the magnitude.
+    FloatMethod { op: busty_typeck::FloatMethod, value: Operand },
+    /// `f32::from_bits(u)` / `f64::from_bits(u)`: the float those bits name.
+    FloatFromBits { value: Operand, float: busty_store::FloatTy },
+    /// `s.replace(from, to)`: the runtime answers the new `String`'s words.
+    StrReplace { base: Operand, from: Operand, to: Operand },
+    /// `s.trim()`: the text with ASCII whitespace stripped from both ends.
+    StrTrim(Operand),
+    /// `s.starts_with(p)` (`kind` 0), `ends_with` (1), `contains` (2): a
+    /// byte-wise test, answered as a `bool`.
+    StrTest { base: Operand, pat: Operand, kind: u8 },
+    /// `c.into_owned()`: the owned half's words, or a copy of the borrowed text.
+    CowIntoOwned(Operand),
+    /// `s.to_string()` on a `&str`: a copy of the text as a `String`.
+    StrToString(Operand),
+    /// `BTreeMap::new()`: the runtime's block, keyed and valued at these widths.
+    BTreeNew { key: Ty, value: Ty },
+    /// `m.insert(k, v)`: the replaced value, or `None` when the key was new.
+    BTreeInsert { map: Place, key: Operand, value: Operand },
+    /// `m.get(k)` / `m.get_mut(k)`: an `Option` over the stored value's address.
+    BTreeGet { map: Place, key: Operand, mutable: bool },
+    /// `m.contains_key(k)`.
+    BTreeContains { map: Place, key: Operand },
+    /// `m.remove(k)`: the removed value, or `None`.
+    BTreeRemove { map: Place, key: Operand },
+    /// `m.len()`.
+    BTreeLen(Place),
+    /// `m.entry(k)`: the block and the key, held until `or_insert` writes in
+    /// sorted position.
+    BTreeEntryNew { map: Place, key: Operand },
+    /// `e.or_insert(v)`: the stored value's address.
+    BTreeOrInsert { entry: Operand, value: Operand },
+    /// `m.iter()`'s running index: the `i`th entry in key order.
+    BTreeNext { map: Operand, index: Local },
+    /// A `Cow` view (`as_ref`): the borrowed text, or the owned text's view.
+    CowView(Operand),
+    /// `std::panic::catch_unwind(f)`: the checkpoint form. `f` is built, then
+    /// armed; the block `caught` runs when the unwind longjmps back and
+    /// answers `Err`; `done` answers `Ok` with `value`.
+    CatchUnwind { callee: Operand, value: Local },
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -357,8 +395,6 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
             Some(arg) => vec![value, arg],
             None => vec![value],
         },
-        Rvalue::FloatToBits(operand) | Rvalue::FloatFromBits(operand) => vec![operand],
-        Rvalue::StrReplace { value, from, to } => vec![value, from, to],
         Rvalue::PtrOffset { value, count } => vec![value, count],
         Rvalue::PtrCopy { src, dst, count, .. } => vec![src, dst, count],
         Rvalue::ArrayLiteral(items) => items.iter().collect(),
@@ -373,6 +409,17 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         Rvalue::StringFrom(operand) => vec![operand],
         Rvalue::StrPush { value, .. } | Rvalue::CharPush { value, .. } => vec![value],
         Rvalue::OptionUnwrapOr { option, default } => vec![option, default],
+        Rvalue::FloatMethod { value, .. } | Rvalue::FloatFromBits { value, .. } => vec![value],
+        Rvalue::StrReplace { base, from, to } => vec![base, from, to],
+        Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim(operand) | Rvalue::CowIntoOwned(operand) => vec![operand],
+                    Rvalue::StrTest { base, pat, .. } => vec![base, pat],
+        Rvalue::BTreeNew { .. } | Rvalue::BTreeLen(_) => Vec::new(),
+        Rvalue::BTreeInsert { key, value, .. } => vec![key, value],
+        Rvalue::BTreeGet { key, .. } | Rvalue::BTreeContains { key, .. } | Rvalue::BTreeRemove { key, .. } => vec![key],
+        Rvalue::BTreeEntryNew { key, .. } => vec![key],
+        Rvalue::BTreeOrInsert { entry, value } => vec![entry, value],
+        Rvalue::BTreeNext { map, .. } => vec![map],
+        Rvalue::CatchUnwind { callee, .. } => vec![callee],
         Rvalue::Read(_)
         | Rvalue::Borrow(_)
         | Rvalue::Closure { .. }
@@ -417,6 +464,7 @@ pub fn callees(mir: &MirBody) -> Vec<DefId> {
                 },
                 Statement::Store { value, .. } | Statement::StoreIndex { value, .. } => vec![value],
                 Statement::Push { value, .. } => vec![value],
+                Statement::VecExtend { .. } | Statement::VecSort { .. } => Vec::new(),
                 Statement::Clear { .. }
                 | Statement::DropVec { .. }
                 | Statement::ReleaseVec { .. }
@@ -734,6 +782,126 @@ impl Builder<'_> {
                     let operand = self.lower_expr(value)?;
                     self.intrinsic(Intrinsic::WriteBool, vec![formatter, operand]);
                 }
+                TFmtPart::Float { expr: value, debug } => {
+                    let operand = self.lower_expr(value)?;
+                    let which = if *debug { Intrinsic::WriteFloatDebug } else { Intrinsic::WriteFloat };
+                    self.intrinsic(which, vec![formatter, operand]);
+                }
+                // `{:?}` on a `Result`: the tag picks the arm, the payload is
+                // written through its own parts. The payloads are read out of
+                // the held value — a `Result` argument is borrowed, so the
+                // value is materialised once into the same local both arms read.
+                TFmtPart::ResultDbg { expr: value, ok_ty, err_ty } => {
+                    let operand = self.lower_expr(value)?;
+                    let held = self.materialise(operand, value.ty);
+                    let place = Place { local: held, projections: Vec::new() };
+                    let prelude = self.store.prelude.ok_or(())?;
+                    let ok_slot = self.payload_slot(value.ty, prelude.ok)?;
+                    let err_slot = self.payload_slot(value.ty, prelude.err)?;
+                    let tag = self.temp(Ty::Int(IntTy::I32));
+                    self.assign(tag, Rvalue::Discriminant(place.clone()));
+                    let is_ok = self.temp(Ty::Bool);
+                    self.assign(is_ok, Rvalue::Binary(BinOp::Eq, Operand::Copy(tag), Operand::Int(prelude.ok as i128, Ty::Int(IntTy::I32))));
+                    let ok_bb = self.new_block();
+                    let err_bb = self.new_block();
+                    let join = self.new_block();
+                    self.terminate(Terminator::Switch { cond: Operand::Copy(is_ok), then_bb: ok_bb, else_bb: err_bb });
+                    self.switch_to(ok_bb);
+                    self.append_lit(formatter, "Ok(");
+                    let payload = TExpr { ty: *ok_ty, span: value.span, kind: TExprKind::ReadField { base: value.clone(), deref: false, index: ok_slot } };
+                    let payload_op = self.lower_expr(&payload)?;
+                    // A `String` payload borrows here; a numeric one lowers plain.
+                    self.write_debug_payload(formatter, payload_op, *ok_ty)?;
+                    self.append_lit(formatter, ")");
+                    self.terminate(Terminator::Goto(join));
+                    self.switch_to(err_bb);
+                    self.append_lit(formatter, "Err(");
+                    let payload = TExpr { ty: *err_ty, span: value.span, kind: TExprKind::ReadField { base: value.clone(), deref: false, index: err_slot } };
+                    let payload_op = self.lower_expr(&payload)?;
+                    self.write_debug_payload(formatter, payload_op, *err_ty)?;
+                    self.append_lit(formatter, ")");
+                    self.terminate(Terminator::Goto(join));
+                    self.switch_to(join);
+                }
+                TFmtPart::VecDbg { expr: value, elem } => {
+                    // `[a, b, c]`: MIR has no phi nodes, so the loop is built
+                    // the way `lower_option_map` builds its arms — a head
+                    // block, a body block that leaves its tail in locals the
+                    // head re-reads, and a done block. The index and the
+                    // first-flag are locals assigned before the head and
+                    // after each element; the head joins them by reading the
+                    // locals (a back-edge in this IR is a Goto to the head,
+                    // and locals carry the state across it, as a `for` loop's
+                    // counter does).
+                    let operand = self.lower_expr(value)?;
+                    let held = self.materialise(operand, value.ty);
+                    let place = Place { local: held, projections: Vec::new() };
+                    self.append_lit(formatter, "[");
+                    let len = self.temp(Ty::Int(IntTy::Usize));
+                    self.assign(len, Rvalue::Len(place.clone()));
+                    let idx = self.temp(Ty::Int(IntTy::Usize));
+                    self.assign(idx, Rvalue::Use(Operand::Int(0, Ty::Int(IntTy::Usize))));
+                    let join_bb = self.new_block();
+                    let head_bb = self.new_block();
+                    let elem_bb = self.new_block();
+                    let done_bb = self.new_block();
+                    self.terminate(Terminator::Goto(head_bb));
+                    self.switch_to(head_bb);
+                    let has = self.temp(Ty::Bool);
+                    self.assign(has, Rvalue::Binary(BinOp::Lt, Operand::Copy(idx), Operand::Copy(len)));
+                    self.terminate(Terminator::Switch { cond: Operand::Copy(has), then_bb: elem_bb, else_bb: done_bb });
+                    self.switch_to(elem_bb);
+                    let sep_bb = self.new_block();
+                    let write_bb = self.new_block();
+                    let nonfirst = self.temp(Ty::Bool);
+                    self.assign(nonfirst, Rvalue::Binary(BinOp::Gt, Operand::Copy(idx), Operand::Int(0, Ty::Int(IntTy::Usize))));
+                    self.terminate(Terminator::Switch { cond: Operand::Copy(nonfirst), then_bb: sep_bb, else_bb: write_bb });
+                    self.switch_to(sep_bb);
+                    self.append_lit(formatter, ", ");
+                    self.terminate(Terminator::Goto(write_bb));
+                    self.switch_to(write_bb);
+                    let element = self.temp(elem.ty());
+                    self.assign(element, Rvalue::Index { base: place.clone(), index: Operand::Copy(idx) });
+                    self.write_debug_payload(formatter, Operand::Copy(element), elem.ty())?;
+                    let next = self.temp(Ty::Int(IntTy::Usize));
+                    self.assign(next, Rvalue::Binary(BinOp::Add, Operand::Copy(idx), Operand::Int(1, Ty::Int(IntTy::Usize))));
+                    self.assign(idx, Rvalue::Use(Operand::Copy(next)));
+                    self.terminate(Terminator::Goto(head_bb));
+                    self.switch_to(done_bb);
+                    self.append_lit(formatter, "]");
+                    self.terminate(Terminator::Goto(join_bb));
+                    self.switch_to(join_bb);
+                }
+                TFmtPart::OptionDbg { expr: value, elem } => {
+                    let operand = self.lower_expr(value)?;
+                    let held = self.materialise(operand, value.ty);
+                    let set = self.temp(Ty::Bool);
+                    self.assign(set, Rvalue::OptionTag { value: Operand::Copy(held), negated: false });
+                    let some_bb = self.new_block();
+                    let none_bb = self.new_block();
+                    let join = self.new_block();
+                    self.terminate(Terminator::Switch { cond: Operand::Copy(set), then_bb: some_bb, else_bb: none_bb });
+                    self.switch_to(some_bb);
+                    self.append_lit(formatter, "Some(");
+                    let payload = self.temp(elem.ty());
+                    self.assign(payload, Rvalue::OptionPayload(Operand::Copy(held)));
+                    // An `OptRef` payload is the address itself: read through it.
+                    let payload = match value.ty {
+                        Ty::OptRef { .. } => {
+                            let read = self.temp(elem.ty());
+                            self.assign(read, Rvalue::Deref(Operand::Copy(payload)));
+                            read
+                        }
+                        _ => payload,
+                    };
+                    self.write_debug_payload(formatter, Operand::Copy(payload), elem.ty())?;
+                    self.append_lit(formatter, ")");
+                    self.terminate(Terminator::Goto(join));
+                    self.switch_to(none_bb);
+                    self.append_lit(formatter, "None");
+                    self.terminate(Terminator::Goto(join));
+                    self.switch_to(join);
+                }
                 TFmtPart::Str(value) => {
                     let operand = self.lower_expr(value)?;
                     self.intrinsic(Intrinsic::WriteStr, vec![formatter, operand]);
@@ -874,6 +1042,71 @@ impl Builder<'_> {
                 Ok((Operand::Copy(temp), Some(temp)))
             }
         }
+    }
+
+    /// A literal segment operand for an `Append`, the same temp the `Lit`
+    /// part builds.
+    fn append_lit(&mut self, formatter: Operand, text: &str) {
+        let lit = self.lit_operand(text);
+        self.intrinsic(Intrinsic::Append, vec![formatter, lit]);
+    }
+
+    fn lit_operand(&mut self, text: &str) -> Operand {
+        let index = self.mir.literals.len() as u32;
+        self.mir.literals.push(text.to_owned());
+        let segment = self.temp(Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false });
+        self.assign(segment, Rvalue::StrLit { index, len: text.len() as u64 });
+        Operand::Copy(segment)
+    }
+
+    /// Write one already-lowered payload operand with `{:?}`: the shapes the
+    /// payload can take here are the primitives a format writes directly. A
+    /// payload that needs its own `Debug` impl — a struct — reaches its impl
+    /// through the checker-side `Call` part instead, so it never arrives here.
+    fn write_debug_payload(&mut self, formatter: Operand, operand: Operand, ty: Ty) -> Result<(), ()> {
+        match ty {
+            Ty::Bool => self.intrinsic(Intrinsic::WriteBool, vec![formatter, operand]),
+            Ty::Int(int) => {
+                let which = if int.signed() { Intrinsic::WriteInt } else { Intrinsic::WriteUint };
+                self.intrinsic(which, vec![formatter, operand]);
+            }
+            Ty::Float(_) => self.intrinsic(Intrinsic::WriteFloatDebug, vec![formatter, operand]),
+            Ty::Str => self.intrinsic(Intrinsic::WriteStrDebug, vec![formatter, operand]),
+            Ty::String => {
+                // `operand` is a value: put it in a temp and view it.
+                let temp = self.temp(Ty::String);
+                self.assign(temp, Rvalue::Use(operand));
+                let view = self.temp(Ty::Str);
+                self.assign(view, Rvalue::StringView(Place { local: temp, projections: Vec::new() }));
+                self.intrinsic(Intrinsic::WriteStrDebug, vec![formatter, Operand::Copy(view)]);
+            }
+            Ty::Unit => {
+                let lit = self.lit_operand("()");
+                self.intrinsic(Intrinsic::Append, vec![formatter, lit]);
+            }
+            Ty::Tuple(index) => {
+                // A tuple payload's Debug: `(a, b, c)` with each element read
+                // out of the value and written by its own shape.
+                let members: Vec<Ty> = self.store.tuple_of(index).map(|row| row.to_vec()).unwrap_or_default();
+                let held = self.temp(ty);
+                self.assign(held, Rvalue::Use(operand));
+                self.append_lit(formatter, "(");
+                for (at, member) in members.iter().enumerate() {
+                    if at > 0 {
+                        self.append_lit(formatter, ", ");
+                    }
+                    let element = self.temp(*member);
+                    self.assign(element, Rvalue::Read(Place { local: held, projections: vec![Projection::Field(at as u32)] }));
+                    self.write_debug_payload(formatter, Operand::Copy(element), *member)?;
+                }
+                if members.len() == 1 {
+                    self.append_lit(formatter, ",");
+                }
+                self.append_lit(formatter, ")");
+            }
+            _ => return Err(()),
+        }
+        Ok(())
     }
 
     fn intrinsic(&mut self, id: Intrinsic, args: Vec<Operand>) {
@@ -1567,6 +1800,9 @@ impl Builder<'_> {
             TExprKind::ForMap { key_var, value_var, map, body } => {
                 self.lower_for_map(*key_var, *value_var, map, body)
             }
+            TExprKind::ForBTree { key_var, value_var, map, body } => {
+                self.lower_for_btree(*key_var, *value_var, map, body)
+            }
             TExprKind::Len(receiver) => {
                 let place = match &receiver.kind {
                     TExprKind::Local(local) => Place { local: Local(*local), projections: Vec::new() },
@@ -1729,26 +1965,6 @@ impl Builder<'_> {
                 self.assign(temp, Rvalue::IntMethod { op: *op, value, arg });
                 Ok(Operand::Copy(temp))
             }
-            TExprKind::FloatToBits(value) => {
-                let value = self.lower_expr(value)?;
-                let temp = self.temp(expr.ty);
-                self.assign(temp, Rvalue::FloatToBits(value));
-                Ok(Operand::Copy(temp))
-            }
-            TExprKind::FloatFromBits(value) => {
-                let value = self.lower_expr(value)?;
-                let temp = self.temp(expr.ty);
-                self.assign(temp, Rvalue::FloatFromBits(value));
-                Ok(Operand::Copy(temp))
-            }
-            TExprKind::StrReplace { value, from, to } => {
-                let value = self.lower_expr(value)?;
-                let from = self.lower_expr(from)?;
-                let to = self.lower_expr(to)?;
-                let temp = self.temp(expr.ty);
-                self.assign(temp, Rvalue::StrReplace { value, from, to });
-                Ok(Operand::Copy(temp))
-            }
             TExprKind::PtrOffset { value, count } => {
                 let value = self.lower_expr(value)?;
                 let count = self.lower_expr(count)?;
@@ -1902,6 +2118,125 @@ impl Builder<'_> {
                 Ok(Operand::Copy(dest))
             }
             // `o.into_iter()`: a vector of one, or an empty one.
+            TExprKind::OptionMap { option, f } => self.lower_option_map(expr, option, f),
+            TExprKind::OptionAndThen { option, f } => self.lower_option_and_then(expr, option, f),
+            TExprKind::OptionOkOr { option, err } => self.lower_option_ok_or(expr, option, err),
+            TExprKind::ResultAndThen { value, f } => self.lower_result_and_then(expr, value, f),
+            TExprKind::ResultUnwrapOrElse { value, f } => self.lower_result_unwrap_or_else(expr, value, f),
+            TExprKind::VecExtend { base, other } => {
+                let lowered = self.lower_expr(other)?;
+                let held = self.materialise(lowered, other.ty);
+                self.emit(Statement::VecExtend { base: self.place(base), other: Place { local: held, projections: Vec::new() } });
+                Ok(Operand::Unit)
+            }
+            TExprKind::VecSort { base, elem } => {
+                self.emit(Statement::VecSort { base: self.place(base), elem: *elem });
+                Ok(Operand::Unit)
+            }
+            TExprKind::ResultMap { value, f } => self.lower_result_map(expr, value, f, false),
+            TExprKind::ResultMapErr { value, f } => self.lower_result_map(expr, value, f, true),
+            TExprKind::StrReplace { base, from, to } => {
+                let base = self.lower_expr(base)?;
+                let from = self.lower_expr(from)?;
+                let to = self.lower_expr(to)?;
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::StrReplace { base, from, to });
+                Ok(Operand::Copy(dest))
+            }
+            TExprKind::StrTrim(inner) => {
+                let value = self.lower_expr(inner)?;
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::StrTrim(value));
+                Ok(Operand::Copy(dest))
+            }
+            TExprKind::StrTest { base, pat, kind } => {
+                let base = self.lower_expr(base)?;
+                let pat = self.lower_expr(pat)?;
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::StrTest { base, pat, kind: *kind });
+                Ok(Operand::Copy(dest))
+            }
+            TExprKind::CowIntoOwned(value) => {
+                let value = self.lower_expr(value)?;
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::CowIntoOwned(value));
+                Ok(Operand::Copy(dest))
+            }
+            TExprKind::StrToString(inner) => {
+                let value = self.lower_expr(inner)?;
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::StrToString(value));
+                Ok(Operand::Copy(dest))
+            }
+            TExprKind::FloatMethod { op, value } => {
+                let value = self.lower_expr(value)?;
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::FloatMethod { op: *op, value });
+                Ok(Operand::Copy(dest))
+            }
+            TExprKind::FloatFromBits { value, float } => {
+                let value = self.lower_expr(value)?;
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::FloatFromBits { value, float: *float });
+                Ok(Operand::Copy(dest))
+            }
+            TExprKind::CatchUnwind { f, ok, err } => self.lower_catch_unwind(expr, f, *ok, *err),
+            TExprKind::BTreeNew { key, value } => {
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::BTreeNew { key: *key, value: *value });
+                Ok(Operand::Copy(dest))
+            }
+            TExprKind::BTreeInsert { map, key, value, .. } => {
+                let key = self.lower_expr(key)?;
+                let value = self.lower_expr(value)?;
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::BTreeInsert { map: self.place(map), key, value });
+                Ok(Operand::Copy(dest))
+            }
+            TExprKind::BTreeGet { map, key, mutable, .. } => {
+                let key = self.lower_expr(key)?;
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::BTreeGet { map: self.place(map), key, mutable: *mutable });
+                Ok(Operand::Copy(dest))
+            }
+            TExprKind::BTreeContains { map, key, .. } => {
+                let key = self.lower_expr(key)?;
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::BTreeContains { map: self.place(map), key });
+                Ok(Operand::Copy(dest))
+            }
+            TExprKind::BTreeRemove { map, key, .. } => {
+                let key = self.lower_expr(key)?;
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::BTreeRemove { map: self.place(map), key });
+                Ok(Operand::Copy(dest))
+            }
+            TExprKind::BTreeLen(inner) => {
+                let block = self.map_block_expr(inner)?;
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::BTreeLen), args: vec![block] });
+                Ok(Operand::Copy(dest))
+            }
+            TExprKind::BTreeEntryNew { map, key, .. } => {
+                let key = self.lower_expr(key)?;
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::BTreeEntryNew { map: self.place(map), key });
+                Ok(Operand::Copy(dest))
+            }
+            TExprKind::BTreeOrInsert { entry, value } => {
+                let entry = self.lower_expr(entry)?;
+                let value = self.lower_expr(value)?;
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::BTreeOrInsert { entry, value });
+                Ok(Operand::Copy(dest))
+            }
+            TExprKind::BTreeIter { map, map_ty, .. } => Ok(self.map_block(map, *map_ty)),
+            TExprKind::CowView { value } => {
+                let value = self.lower_expr(value)?;
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::CowView(value));
+                Ok(Operand::Copy(dest))
+            }
             TExprKind::OptionIntoIter { option } => {
                 let value = self.lower_expr(option)?;
                 let held = self.temp(option.ty);
@@ -1932,6 +2267,44 @@ impl Builder<'_> {
                 let dest = self.temp(expr.ty);
                 self.assign(dest, Rvalue::VecWithCapacity { elem, cap: Operand::Int(1, Ty::Int(IntTy::Usize)) });
                 self.emit(Statement::Push { base: Place { local: dest, projections: Vec::new() }, value: inner });
+                Ok(Operand::Copy(dest))
+            }
+            TExprKind::VecLit { elem, items, repeat } => {
+                let dest = self.temp(expr.ty);
+                let count = match repeat {
+                    Some(count) => self.lower_expr(count)?,
+                    None => Operand::Int(items.len() as i128, Ty::Int(IntTy::Usize)),
+                };
+                self.assign(dest, Rvalue::VecWithCapacity { elem: *elem, cap: count });
+                if let Some(value) = items.first() {
+                    if repeat.is_some() {
+                        // `vec![x; n]`: the one value, copied `n` times. The
+                        // count is read back from the vector's own capacity.
+                        let inner = self.lower_expr(value)?;
+                        let cap_slot = self.temp(Ty::Int(IntTy::Usize));
+                        self.assign(cap_slot, Rvalue::Capacity(Place { local: dest, projections: Vec::new() }));
+                        let head = self.new_block();
+                        let body_bb = self.new_block();
+                        let exit = self.new_block();
+                        let index = self.temp(Ty::Int(IntTy::Usize));
+                        self.assign(index, Rvalue::Use(Operand::Int(0, Ty::Int(IntTy::Usize))));
+                        self.terminate(Terminator::Goto(head));
+                        self.switch_to(head);
+                        let more = self.temp(Ty::Bool);
+                        self.assign(more, Rvalue::Binary(BinOp::Lt, Operand::Copy(index), Operand::Copy(cap_slot)));
+                        self.terminate(Terminator::Switch { cond: Operand::Copy(more), then_bb: body_bb, else_bb: exit });
+                        self.switch_to(body_bb);
+                        self.emit(Statement::Push { base: Place { local: dest, projections: Vec::new() }, value: inner });
+                        self.assign(index, Rvalue::Binary(BinOp::Add, Operand::Copy(index), Operand::Int(1, Ty::Int(IntTy::Usize))));
+                        self.terminate(Terminator::Goto(head));
+                        self.switch_to(exit);
+                    } else {
+                        for item in items {
+                            let value = self.lower_expr(item)?;
+                            self.emit(Statement::Push { base: Place { local: dest, projections: Vec::new() }, value });
+                        }
+                    }
+                }
                 Ok(Operand::Copy(dest))
             }
             TExprKind::VecChain { first, second } => self.lower_vec_chain(expr, first, second),
@@ -2456,6 +2829,15 @@ impl Builder<'_> {
     /// registration fixed. A `Result` payload is read through it, so the index
     /// here and the index the backend writes come from one table.
     fn payload_slot(&self, ty: Ty, variant: u32) -> Result<u32, ()> {
+        // An application (`Result<i64, _>` before finalisation) names its
+        // layout through its template, exactly as `decompose` reads it.
+        let ty = match ty {
+            Ty::App(app) => match self.res.decompose(Ty::App(app)) {
+                Some((template, _)) => Ty::Adt(template),
+                None => ty,
+            },
+            other => other,
+        };
         let Ty::Adt(def) = ty else { return Err(()) };
         let layout = self.res.layout(def).ok_or(())?;
         let variant_row = layout.variants.get(variant as usize).ok_or(())?;
@@ -2675,6 +3057,268 @@ impl Builder<'_> {
         let inverted = self.temp(Ty::Bool);
         self.assign(inverted, Rvalue::Unary(UnOp::Not, Operand::Copy(dest)));
         Ok(Operand::Copy(inverted))
+    }
+
+    /// A callable's MIR callee, from its checked type. The same three shapes
+    /// `OptionFilter`'s lowering reads.
+    fn callable_callee(&self, callee: Operand, ty: Ty) -> Result<Callee, ()> {
+        Ok(match ty {
+            Ty::FnItem(def) => Callee::Func(def),
+            Ty::FnPtr(_) => Callee::Ptr(callee),
+            Ty::Closure(_) => Callee::Closure(callee),
+            _ => return Err(()),
+        })
+    }
+
+    /// `o.map(f)`: build `f`, branch on the tag, call it on the payload where
+    /// it is set and answer `None` where it is not.
+    /// `o.and_then(f)`: `f(payload)` where there is a payload. The closure
+    /// answers the result `Option` whole, so the `Some` arm is its answer.
+    fn lower_option_and_then(&mut self, expr: &TExpr, option: &TExpr, f: &TExpr) -> Result<Operand, ()> {
+        let value = self.lower_expr(option)?;
+        let held = self.temp(option.ty);
+        self.assign(held, Rvalue::Use(value));
+        let callee = self.lower_expr(f)?;
+        let callee_ty = f.ty;
+        let Ty::Option { elem } = option.ty else { return Err(()) };
+        let Ty::Option { elem: out_elem } = expr.ty else { return Err(()) };
+        let _ = out_elem;
+        let some_bb = self.new_block();
+        let none_bb = self.new_block();
+        let join = self.new_block();
+        let dest = self.temp(expr.ty);
+        let tag = self.temp(Ty::Bool);
+        self.assign(tag, Rvalue::OptionTag { value: Operand::Copy(held), negated: false });
+        self.terminate(Terminator::Switch { cond: Operand::Copy(tag), then_bb: some_bb, else_bb: none_bb });
+        self.switch_to(some_bb);
+        let payload = self.temp(elem.ty());
+        self.assign(payload, Rvalue::OptionPayload(Operand::Copy(held)));
+        let callee_kind = self.callable_callee(callee, callee_ty)?;
+        self.assign(dest, Rvalue::Call { callee: callee_kind, args: vec![Operand::Copy(payload)] });
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(none_bb);
+        self.assign(dest, Rvalue::OptionNone { elem: out_elem });
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(join);
+        Ok(Operand::Copy(dest))
+    }
+
+    /// `o.ok_or(e)`: `Ok(payload)` where there is a payload, else `Err(e)`.
+    fn lower_option_ok_or(&mut self, expr: &TExpr, option: &TExpr, err: &TExpr) -> Result<Operand, ()> {
+        let value = self.lower_expr(option)?;
+        let held = self.temp(option.ty);
+        self.assign(held, Rvalue::Use(value));
+        let err = self.lower_expr(err)?;
+        let Ty::Option { elem } = option.ty else { return Err(()) };
+        let prelude = self.store.prelude.ok_or(())?;
+        let (ok_bb, err_bb, join) = (self.new_block(), self.new_block(), self.new_block());
+        let dest = self.temp(expr.ty);
+        let tag = self.temp(Ty::Bool);
+        self.assign(tag, Rvalue::OptionTag { value: Operand::Copy(held), negated: false });
+        self.terminate(Terminator::Switch { cond: Operand::Copy(tag), then_bb: ok_bb, else_bb: err_bb });
+        self.switch_to(ok_bb);
+        let payload = self.temp(elem.ty());
+        self.assign(payload, Rvalue::OptionPayload(Operand::Copy(held)));
+        self.assign(dest, Rvalue::Aggregate { variant: Some(prelude.ok), fields: vec![Operand::Copy(payload)] });
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(err_bb);
+        self.assign(dest, Rvalue::Aggregate { variant: Some(prelude.err), fields: vec![err] });
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(join);
+        Ok(Operand::Copy(dest))
+    }
+
+    /// `r.and_then(f)`: `f(value)` where `Ok`, else the `Err` carried whole.
+    /// The closure answers a `Result` whole, so the `Ok` arm is its answer.
+    fn lower_result_and_then(&mut self, expr: &TExpr, value: &TExpr, f: &TExpr) -> Result<Operand, ()> {
+        let operand = self.lower_expr(value)?;
+        let local = self.materialise(operand, value.ty);
+        let place = Place { local, projections: Vec::new() };
+        let prelude = self.store.prelude.ok_or(())?;
+        let err_slot = self.payload_slot(value.ty, prelude.err)?;
+        let callee = self.lower_expr(f)?;
+        let callee_kind = self.callable_callee(callee, f.ty)?;
+        let (_, in_args) = self.res.decompose(value.ty).ok_or(())?;
+        let tag = self.temp(Ty::Int(IntTy::I32));
+        self.assign(tag, Rvalue::Discriminant(place));
+        let is_ok = self.temp(Ty::Bool);
+        self.assign(is_ok, Rvalue::Binary(BinOp::Eq, Operand::Copy(tag), Operand::Int(prelude.ok as i128, Ty::Int(IntTy::I32))));
+        let (ok_bb, err_bb, join) = (self.new_block(), self.new_block(), self.new_block());
+        let dest = self.temp(expr.ty);
+        self.terminate(Terminator::Switch { cond: Operand::Copy(is_ok), then_bb: ok_bb, else_bb: err_bb });
+        self.switch_to(ok_bb);
+        let ok_slot = self.payload_slot(value.ty, prelude.ok)?;
+        let payload = self.temp(in_args[0]);
+        self.assign(payload, Rvalue::Read(Place { local, projections: vec![Projection::Field(ok_slot)] }));
+        self.assign(dest, Rvalue::Call { callee: callee_kind, args: vec![Operand::Copy(payload)] });
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(err_bb);
+        let carried = self.temp(in_args[1]);
+        self.assign(carried, Rvalue::Read(Place { local, projections: vec![Projection::Field(err_slot)] }));
+        self.assign(dest, Rvalue::Aggregate { variant: Some(prelude.err), fields: vec![Operand::Copy(carried)] });
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(join);
+        Ok(Operand::Copy(dest))
+    }
+
+    /// `r.unwrap_or_else(f)`: the `Ok` payload, or `f(error)`.
+    fn lower_result_unwrap_or_else(&mut self, expr: &TExpr, value: &TExpr, f: &TExpr) -> Result<Operand, ()> {
+        let operand = self.lower_expr(value)?;
+        let local = self.materialise(operand, value.ty);
+        let place = Place { local, projections: Vec::new() };
+        let prelude = self.store.prelude.ok_or(())?;
+        let ok_slot = self.payload_slot(value.ty, prelude.ok)?;
+        let err_slot = self.payload_slot(value.ty, prelude.err)?;
+        let callee = self.lower_expr(f)?;
+        let callee_kind = self.callable_callee(callee, f.ty)?;
+        let (_, in_args) = self.res.decompose(value.ty).ok_or(())?;
+        let tag = self.temp(Ty::Int(IntTy::I32));
+        self.assign(tag, Rvalue::Discriminant(place));
+        let is_ok = self.temp(Ty::Bool);
+        self.assign(is_ok, Rvalue::Binary(BinOp::Eq, Operand::Copy(tag), Operand::Int(prelude.ok as i128, Ty::Int(IntTy::I32))));
+        let (ok_bb, err_bb, join) = (self.new_block(), self.new_block(), self.new_block());
+        let dest = self.temp(expr.ty);
+        self.terminate(Terminator::Switch { cond: Operand::Copy(is_ok), then_bb: ok_bb, else_bb: err_bb });
+        self.switch_to(ok_bb);
+        let payload = self.temp(in_args[0]);
+        self.assign(payload, Rvalue::Read(Place { local, projections: vec![Projection::Field(ok_slot)] }));
+        self.assign(dest, Rvalue::Use(Operand::Copy(payload)));
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(err_bb);
+        let carried = self.temp(in_args[1]);
+        self.assign(carried, Rvalue::Read(Place { local, projections: vec![Projection::Field(err_slot)] }));
+        self.assign(dest, Rvalue::Call { callee: callee_kind, args: vec![Operand::Copy(carried)] });
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(join);
+        Ok(Operand::Copy(dest))
+    }
+
+    fn lower_option_map(&mut self, expr: &TExpr, option: &TExpr, f: &TExpr) -> Result<Operand, ()> {
+        let value = self.lower_expr(option)?;
+        let held = self.temp(option.ty);
+        self.assign(held, Rvalue::Use(value));
+        let callee = self.lower_expr(f)?;
+        let callee_ty = f.ty;
+        let Ty::Option { elem } = option.ty else { return Err(()) };
+        let Ty::Option { elem: out_elem } = expr.ty else { return Err(()) };
+        let some_bb = self.new_block();
+        let none_bb = self.new_block();
+        let join = self.new_block();
+        let dest = self.temp(expr.ty);
+        let tag = self.temp(Ty::Bool);
+        self.assign(tag, Rvalue::OptionTag { value: Operand::Copy(held), negated: false });
+        self.terminate(Terminator::Switch { cond: Operand::Copy(tag), then_bb: some_bb, else_bb: none_bb });
+        self.switch_to(some_bb);
+        let payload = self.temp(elem.ty());
+        self.assign(payload, Rvalue::OptionPayload(Operand::Copy(held)));
+        let callee_kind = self.callable_callee(callee, callee_ty)?;
+        let mapped = self.temp(out_elem.ty());
+        self.assign(mapped, Rvalue::Call { callee: callee_kind, args: vec![Operand::Copy(payload)] });
+        self.assign(dest, Rvalue::OptionSome(Operand::Copy(mapped)));
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(none_bb);
+        self.assign(dest, Rvalue::OptionNone { elem: out_elem });
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(join);
+        Ok(Operand::Copy(dest))
+    }
+
+    /// `r.map(f)` / `r.map_err(f)`: branch on the tag, call `f` on the arm it
+    /// transforms, and carry the other arm through whole.
+    fn lower_result_map(&mut self, expr: &TExpr, value: &TExpr, f: &TExpr, is_err: bool) -> Result<Operand, ()> {
+        let operand = self.lower_expr(value)?;
+        let local = self.materialise(operand, value.ty);
+        let place = Place { local, projections: Vec::new() };
+        let prelude = self.store.prelude.ok_or(())?;
+        let (ok_slot, err_slot) = (self.payload_slot(value.ty, prelude.ok)?, self.payload_slot(value.ty, prelude.err)?);
+        let (out_ok_slot, out_err_slot) = (self.payload_slot(expr.ty, prelude.ok)?, self.payload_slot(expr.ty, prelude.err)?);
+        let callee = self.lower_expr(f)?;
+        let callee_ty = f.ty;
+        let callee_kind = self.callable_callee(callee, callee_ty)?;
+        let tag = self.temp(Ty::Int(IntTy::I32));
+        self.assign(tag, Rvalue::Discriminant(place.clone()));
+        let is_ok = self.temp(Ty::Bool);
+        self.assign(is_ok, Rvalue::Binary(BinOp::Eq, Operand::Copy(tag), Operand::Int(prelude.ok as i128, Ty::Int(IntTy::I32))));
+        let ok_bb = self.new_block();
+        let err_bb = self.new_block();
+        let join = self.new_block();
+        let dest = self.temp(expr.ty);
+        self.terminate(Terminator::Switch { cond: Operand::Copy(is_ok), then_bb: ok_bb, else_bb: err_bb });
+        // The arm `f` transforms is called; the other is carried whole.
+        let transform = |this: &mut Self, bb: Bb, payload_ty: Ty, slot: u32, variant: u32, out_payload_ty: Ty, out_slot: u32| -> Result<(), ()> {
+            this.switch_to(bb);
+            let payload = this.temp(payload_ty);
+            this.assign(payload, Rvalue::Read(Place { local, projections: vec![Projection::Field(slot)] }));
+            let mapped = this.temp(out_payload_ty);
+            this.assign(mapped, Rvalue::Call { callee: callee_kind, args: vec![Operand::Copy(payload)] });
+            let _ = out_slot;
+            this.assign(dest, Rvalue::Aggregate { variant: Some(variant), fields: vec![Operand::Copy(mapped)] });
+            this.terminate(Terminator::Goto(join));
+            Ok(())
+        };
+        let (in_ty, in_variant, in_slot, out_ty, out_slot) = if !is_err {
+            let (_, args) = self.res.decompose(value.ty).ok_or(())?;
+            let (_, out_args) = self.res.decompose(expr.ty).ok_or(())?;
+            (args[0], prelude.ok, ok_slot, out_args[0], out_ok_slot)
+        } else {
+            let (_, args) = self.res.decompose(value.ty).ok_or(())?;
+            let (_, out_args) = self.res.decompose(expr.ty).ok_or(())?;
+            (args[1], prelude.err, err_slot, out_args[1], out_err_slot)
+        };
+        let (carry_bb, carry_variant, carry_slot, carry_ty) = if !is_err {
+            (err_bb, prelude.err, err_slot, { let (_, a) = self.res.decompose(value.ty).ok_or(())?; a[1] })
+        } else {
+            (ok_bb, prelude.ok, ok_slot, { let (_, a) = self.res.decompose(value.ty).ok_or(())?; a[0] })
+        };
+        let _ = (in_variant, out_ty);
+        transform(self, if !is_err { ok_bb } else { err_bb }, in_ty, in_slot, in_variant, out_ty, out_slot)?;
+        self.switch_to(carry_bb);
+        let carried = self.temp(carry_ty);
+        self.assign(carried, Rvalue::Read(Place { local, projections: vec![Projection::Field(carry_slot)] }));
+        self.assign(dest, Rvalue::Aggregate { variant: Some(carry_variant), fields: vec![Operand::Copy(carried)] });
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(join);
+        Ok(Operand::Copy(dest))
+    }
+
+    /// `catch_unwind(f)`: build `f`, then call it under the checkpoint. The
+    /// checkpoint block runs on the longjmp back and answers `Err(())`; the
+    /// value block answers `Ok` with `f`'s return. `CatchUnwind`'s rvalue is
+    /// the marker codegen reads to arm the record — the call itself is the
+    /// ordinary call in the `value` block.
+    fn lower_catch_unwind(&mut self, expr: &TExpr, f: &TExpr, ok: u32, err: u32) -> Result<Operand, ()> {
+        let callee = self.lower_expr(f)?;
+        let callee_ty = f.ty;
+        let callee_kind = self.callable_callee(callee, callee_ty)?;
+        let prelude = self.store.prelude.ok_or(())?;
+        let (_, args) = self.res.decompose(expr.ty).ok_or(())?;
+        let payload_ty = args[0];
+        let value_slot = self.temp(payload_ty);
+        let caught_bb = self.new_block();
+        let call_bb = self.new_block();
+        let join = self.new_block();
+        let dest = self.temp(expr.ty);
+        self.terminate(Terminator::Goto(call_bb));
+        // The landing block: the unwind record's cleanup lands here through
+        // codegen's checkpoint form. It answers `Err(())`.
+        self.switch_to(caught_bb);
+        self.assign(dest, Rvalue::Aggregate { variant: Some(err), fields: vec![Operand::Unit] });
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(call_bb);
+        // The checkpoint arm comes first: codegen wraps everything after it
+        // in this block — the call and the `Ok` answer — with a `setjmp`
+        // whose longjmp lands in the caught block above. `Rvalue::CatchUnwind`
+        // carries the callee and the value local for that wrapping.
+        let called = self.temp(payload_ty);
+        let marker = self.temp(expr.ty);
+        self.assign(marker, Rvalue::CatchUnwind { callee, value: called });
+        self.assign(called, Rvalue::Call { callee: callee_kind, args: Vec::new() });
+        self.assign(value_slot, Rvalue::Use(Operand::Copy(called)));
+        let _ = (ok, prelude);
+        self.assign(dest, Rvalue::Aggregate { variant: Some(ok), fields: vec![Operand::Copy(value_slot)] });
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(join);
+        Ok(Operand::Copy(dest))
     }
 
     fn lower_try(&mut self, expr: &TExpr, operand: &TExpr, ok: u32, err: u32) -> Result<Operand, ()> {
@@ -3314,6 +3958,52 @@ impl Builder<'_> {
         Ok(Operand::Unit)
     }
 
+    /// `for (k, v) in &btree`: one turn per entry in key order. The runtime
+    /// answers the address at an index, or null past the end.
+    fn lower_for_btree(&mut self, key_var: u32, value_var: u32, map: &TExpr, body: &TBlock) -> Result<Operand, ()> {
+        let block = self.map_block_expr(map)?;
+        let usize_ty = Ty::Int(IntTy::Usize);
+        let index = self.temp(usize_ty);
+        self.assign(index, Rvalue::Use(Operand::Int(0, usize_ty)));
+        let head = self.new_block();
+        let body_bb = self.new_block();
+        let step = self.new_block();
+        let exit = self.new_block();
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(head);
+        let len = self.temp(usize_ty);
+        self.assign(len, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::BTreeLen), args: vec![block.clone()] });
+        let more = self.temp(Ty::Bool);
+        self.assign(more, Rvalue::Binary(BinOp::Lt, Operand::Copy(index), Operand::Copy(len)));
+        self.terminate(Terminator::Switch { cond: Operand::Copy(more), then_bb: body_bb, else_bb: exit });
+        self.switch_to(body_bb);
+        let key_ty = self.mir.locals.get(key_var as usize).copied().unwrap_or(Ty::Unit);
+        let value_ty = self.mir.locals.get(value_var as usize).copied().unwrap_or(Ty::Unit);
+        let key = self.temp(key_ty);
+        self.assign(
+            key,
+            Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::BTreeKeyAt), args: vec![block.clone(), Operand::Copy(index)] },
+        );
+        self.assign(Local(key_var), Rvalue::Use(Operand::Copy(key)));
+        let stored = self.temp(value_ty);
+        self.assign(
+            stored,
+            Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::BTreeValAt), args: vec![block, Operand::Copy(index)] },
+        );
+        self.assign(Local(value_var), Rvalue::Use(Operand::Copy(stored)));
+        self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() });
+        self.lower_block(body, None)?;
+        self.loops.pop();
+        if self.open {
+            self.terminate(Terminator::Goto(step));
+        }
+        self.switch_to(step);
+        self.assign(index, Rvalue::Binary(BinOp::Add, Operand::Copy(index), Operand::Int(1, usize_ty)));
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(exit);
+        Ok(Operand::Unit)
+    }
+
     fn lower_for_vec(&mut self, var: busty_typeck::LocalId, vec: &TExpr, body: &TBlock) -> Result<Operand, ()> {
         let value = self.lower_expr(vec)?;
         let vec_local = self.temp(vec.ty);
@@ -3642,14 +4332,6 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                                 read.extend(operand_local(arg));
                             }
                         }
-                        Rvalue::FloatToBits(operand) | Rvalue::FloatFromBits(operand) => {
-                            read.extend(operand_local(operand));
-                        }
-                        Rvalue::StrReplace { value, from, to } => {
-                            read.extend(operand_local(value));
-                            read.extend(operand_local(from));
-                            read.extend(operand_local(to));
-                        }
                         Rvalue::PtrOffset { value, count } => {
                             read.extend(operand_local(value));
                             read.extend(operand_local(count));
@@ -3690,6 +4372,43 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                             read.push(place.local)
                         }
                         Rvalue::OptionTag { value, .. } => read.extend(operand_local(value)),
+                        Rvalue::FloatMethod { value, .. } | Rvalue::FloatFromBits { value, .. } => {
+                            read.extend(operand_local(value))
+                        }
+                        Rvalue::StrReplace { base, from, to } => {
+                            read.extend(operand_local(base));
+                            read.extend(operand_local(from));
+                            read.extend(operand_local(to));
+                        }
+                        Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim(operand) | Rvalue::CowIntoOwned(operand) => read.extend(operand_local(operand)),
+                        Rvalue::StrTest { base, pat, .. } => { read.extend(operand_local(base)); read.extend(operand_local(pat)); }
+                        Rvalue::BTreeNew { .. } => {}
+                        Rvalue::BTreeInsert { map, key, value } => {
+                            read.push(map.local);
+                            read.extend(operand_local(key));
+                            read.extend(operand_local(value));
+                        }
+                        Rvalue::BTreeGet { map, key, .. } | Rvalue::BTreeContains { map, key, .. } | Rvalue::BTreeRemove { map, key, .. } => {
+                            read.push(map.local);
+                            read.extend(operand_local(key));
+                        }
+                        Rvalue::BTreeLen(place) => read.push(place.local),
+                        Rvalue::BTreeEntryNew { map, key } => {
+                            read.push(map.local);
+                            read.extend(operand_local(key));
+                        }
+                        Rvalue::BTreeOrInsert { entry, value } => {
+                            read.extend(operand_local(entry));
+                            read.extend(operand_local(value));
+                        }
+                        Rvalue::BTreeNext { map, index } => {
+                            read.extend(operand_local(map));
+                            read.push(*index);
+                        }
+                        Rvalue::CatchUnwind { callee, value } => {
+                            read.extend(operand_local(callee));
+                            read.push(*value);
+                        }
                     }
                 }
                 Statement::Store { place, value } => {
@@ -3711,6 +4430,11 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                     read.push(from.local);
                     read.push(*to);
                 }
+                Statement::VecExtend { base, other } => {
+                    read.push(base.local);
+                    read.push(other.local);
+                }
+                Statement::VecSort { base, .. } => read.push(base.local),
             }
             for local in read {
                 if local.0 >= locals {
