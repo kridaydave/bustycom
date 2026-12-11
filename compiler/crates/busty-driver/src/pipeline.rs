@@ -371,6 +371,13 @@ pub mod core {
             pub code: i64,
         }
 
+        /// The unchecked sibling of `std::str::from_utf8`: the caller has
+        /// vouched for the text, so the bytes are handed back as `&str`
+        /// with no validation.
+        pub unsafe fn from_utf8_unchecked(bytes: &[u8]) -> &str {
+            loop {}
+        }
+
         pub trait FromStr {
             type Err;
             fn from_str(s: &str) -> Result<Self, Self::Err>;
@@ -624,6 +631,16 @@ pub mod core {
 
     pub mod isize {}
 
+    /// `core::hint`: `unreachable_unchecked` is undefined behaviour in rustc,
+    /// which is a promise this build cannot keep — the branch that calls it
+    /// diverges here rather than falling through, so a program that reaches
+    /// it stops instead of continuing on invented values.
+    pub mod hint {
+        pub unsafe fn unreachable_unchecked() -> ! {
+            loop {}
+        }
+    }
+
     // `core::cmp::Ordering`: the three answers a derived `Ord` gives. It is a
     // nominal enum of its own — `Less`, `Equal`, `Greater`, in the order rustc
     // declares them — so a `match` over one is a `match` over an ordinary enum.
@@ -832,9 +849,42 @@ pub mod __busty_alloc_crate {
     /// prelude already provides.
     pub mod vec {}
 
-    pub mod string {}
+    pub mod string {
+        /// `alloc::string::ToString`: declared so the import resolves; the
+        /// blanket `Display` impl rustc gives it is not written here, because
+        /// a `&self` receiver on a type parameter is refused at resolve in
+        /// this build — a `.to_string()` call on a `Display` value is the
+        /// remaining gap (heck's wrappers convert through it).
+        pub trait ToString {
+            fn to_string(&self) -> String;
+        }
+    }
 
     pub mod boxed {}
+
+    /// `alloc::fmt`: the formatter surface re-exported from `core::fmt`, which
+    /// is where this build declares it. heck's wrappers write through it.
+    pub mod fmt {
+        pub use crate::core::fmt::{Display, Formatter, Result};
+    }
+
+    /// `alloc::borrow`: what heck's case traits are bounded by. `ToOwned`'s
+    /// one owned answer this surface needs is text: a `str` owns a `String`,
+    /// and a `String` owns itself by copy.
+    pub mod borrow {
+        pub trait ToOwned {
+            type Owned;
+            fn to_owned(&self) -> Self::Owned;
+        }
+
+        impl ToOwned for str {
+            type Owned = String;
+            fn to_owned(&self) -> String {
+                String::from(self)
+            }
+        }
+
+    }
 
     /// `alloc::alloc`: the raw allocator a crate that manages its own bytes calls.
     /// rustc's module also carries `Global`, `Layout`'s error type and more; what is
@@ -1392,7 +1442,39 @@ fn link_inputs(inv: &Invocation) -> Vec<PathBuf> {
             }
         }
     }
-    inputs
+    // Dependents before their dependencies: an archive is scanned once, in
+    // order, so `lib_math` ahead of the `lib_mid` that introduced its
+    // undefined references resolves nothing. The order is a depth-first walk
+    // of each input's own `deps` (by base name, as the image spells them);
+    // a cycle keeps the order it was found in.
+    let by_name: std::collections::HashMap<String, usize> = inputs
+        .iter()
+        .enumerate()
+        .filter_map(|(at, path)| path.file_name().map(|name| (name.to_string_lossy().into_owned(), at)))
+        .collect();
+    let deps_of = |at: usize| -> Vec<usize> {
+        let Ok(bytes) = std::fs::read(meta_path(&inputs[at])) else { return Vec::new() };
+        let Ok(index) = busty_meta::read_meta(&bytes) else { return Vec::new() };
+        index.deps.iter().filter_map(|name| by_name.get(name).copied()).collect()
+    };
+    fn walk(at: usize, inputs: &[PathBuf], deps_of: &dyn Fn(usize) -> Vec<usize>, seen: &mut Vec<bool>, out: &mut Vec<PathBuf>) {
+        if seen[at] {
+            return;
+        }
+        seen[at] = true;
+        for dep in deps_of(at) {
+            walk(dep, inputs, deps_of, seen, out);
+        }
+        out.push(inputs[at].clone());
+    }
+    let mut ordered: Vec<PathBuf> = Vec::with_capacity(inputs.len());
+    let mut visited = vec![false; inputs.len()];
+    for at in 0..inputs.len() {
+        walk(at, &inputs, &deps_of, &mut visited, &mut ordered);
+    }
+    // Post-order is dependencies first; the link wants the reverse.
+    ordered.reverse();
+    ordered
 }
 
 /// A boundary a `BUSTY_STOP_AFTER` run can stop at.
@@ -1467,6 +1549,10 @@ pub struct Session {
     pub linker: Box<dyn Linker>,
     pub frontend: Box<dyn Frontend>,
     pub expansion: Box<dyn Expand>,
+    /// The cfg set this crate is built with, `--print cfg`'s list: the one a
+    /// per-body re-parse decides a `#[cfg]` on a call argument against, so an
+    /// argument and the item it sits in answer to the same build.
+    pub cfgs: busty_syntax::CfgSet,
     pub error_format_hint: ErrorFormat,
     /// The per-phase readings, written only when a run asked for it.
     pub stamps: PhaseStamps,
@@ -1625,6 +1711,7 @@ impl Session {
             // `proc_macro` sees the item in one and not the other.
             frontend: Box::new(busty_syntax::SynFrontend::from_lines(&inv.cfg_lines())),
             expansion: Box::new(busty_syntax::BuiltinExpansion::from_lines(&inv.cfg_lines())),
+            cfgs: busty_syntax::CfgSet::new(&inv.cfg_lines()),
             error_format_hint: ErrorFormat::Human,
             stamps: PhaseStamps::from_env(),
             prelude_file: None,
@@ -2377,7 +2464,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     s.diags.error(Code::NOT_BUILT, Span::DUMMY, format!("body {} names a file the session does not hold", job.body));
                     return finish(s, inv, input_path.as_deref());
                 };
-                let body = match parse_deferred_body(span.file, &src, span.lo, &mut s.diags) {
+                let body = match parse_deferred_body(span.file, &src, span.lo, &s.cfgs, &mut s.diags) {
                     Some(body) => body,
                     None => {
                         s.diags.error(
@@ -2756,7 +2843,8 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
 
     // 8. Artifacts: metadata, dep-info, and the link.
     if inv.emit.metadata {
-        let index = metadata_image(inv, &s.store, &resolution, &s.preludes(), &mut s.diags);
+        let preludes = s.preludes();
+        let index = metadata_image(inv, &mut s.store, &mut resolution, &preludes, &mut s.diags);
         let bytes = busty_meta::write_meta(&index);
         // `lib{stem}.rmeta`, for a binary as much as for a library — that is the
         // name rustc actually writes, and `--print=file-names` does not print it for
@@ -3113,8 +3201,8 @@ fn read_externs(inv: &Invocation, diags: &mut Diags) -> Option<busty_resolve::Ex
 /// type this image cannot spell is left out rather than written wrong.
 fn metadata_image(
     inv: &Invocation,
-    store: &Store,
-    res: &busty_resolve::Resolution,
+    store: &mut Store,
+    res: &mut busty_resolve::Resolution,
     preludes: &[FileId],
     diags: &mut Diags,
 ) -> busty_meta::MetaIndex {
@@ -3224,6 +3312,7 @@ fn metadata_image(
         name: inv.crate_name.clone(),
         touched_items: 0,
         fns: Vec::new(),
+        consts: Vec::new(),
         structs: Vec::new(),
         // The archives this crate was linked against, by base name: a dependent's
         // link line needs them, because cargo only passes the direct dependencies
@@ -3345,7 +3434,78 @@ fn metadata_image(
             });
         }
     }
-    index.touched_items = index.fns.len() + index.structs.len();
+    // Public constants, the same surface rule: a `pub const` whose initialiser
+    // folds to a scalar is written with its value, so a dependent reads the
+    // value where it names the constant — in a `use`, in a path, in a length.
+    // One that does not fold (a float, an aggregate, a constant this build
+    // cannot evaluate) is said out loud and left out, exactly as a function
+    // whose signature cannot be spelled is.
+    let mut const_candidates: Vec<(String, busty_resolve::ValueItem)> = Vec::new();
+    for (module_id, (module, path)) in modules.iter().zip(module_paths.iter()).enumerate() {
+        let Some(module_path) = path else { continue };
+        if !public_module[module_id] {
+            continue;
+        }
+        for entry in &module.values {
+            if !matches!(entry.vis, busty_syntax::Vis::Public) {
+                continue;
+            }
+            let def = entry.def;
+            if shipped(def) {
+                continue;
+            }
+            if store.defs.get(def as usize).map(|row| row.kind) != Some(busty_store::def_kind::CONST) {
+                continue;
+            }
+            let Some(item) = res.value_item(def).cloned() else { continue };
+            if item.is_static {
+                continue;
+            }
+            let Some(name) = store.get_str(entry.name) else { continue };
+            let mut item_path = module_path.clone();
+            item_path.push(name.to_owned());
+            const_candidates.push((item_path.join("::"), item));
+        }
+    }
+    for (path, item) in &const_candidates {
+        let Some(ty) = ty_to_meta(item.ty, &published_name) else {
+            diags.push(busty_diag::Diagnostic::warning(
+                None,
+                Span::DUMMY,
+                format!(
+                    "the public constant `{path}` is not in this crate's metadata image: its type is not a type this image can spell, so a dependent cannot read it"
+                ),
+            ));
+            continue;
+        };
+        let value = match busty_resolve::const_scalar_value(store, res, item.module, &item.value) {
+            busty_resolve::ScalarFold::Int(value) => busty_meta::MetaConstVal::Int(value),
+            busty_resolve::ScalarFold::Bool(value) => busty_meta::MetaConstVal::Bool(value),
+            busty_resolve::ScalarFold::Unit => busty_meta::MetaConstVal::Unit,
+            busty_resolve::ScalarFold::Waiting => {
+                diags.push(busty_diag::Diagnostic::warning(
+                    None,
+                    Span::DUMMY,
+                    format!(
+                        "the public constant `{path}` is not in this crate's metadata image: its initialiser names a constant registration has not read, so a dependent cannot read it"
+                    ),
+                ));
+                continue;
+            }
+            busty_resolve::ScalarFold::Refused(_) => {
+                diags.push(busty_diag::Diagnostic::warning(
+                    None,
+                    Span::DUMMY,
+                    format!(
+                        "the public constant `{path}` is not in this crate's metadata image: its initialiser does not fold to a scalar this image can spell, so a dependent cannot read it"
+                    ),
+                ));
+                continue;
+            }
+        };
+        index.consts.push(busty_meta::MetaConst { path: path.clone(), ty, value });
+    }
+    index.touched_items = index.fns.len() + index.consts.len() + index.structs.len();
     index
 }
 
@@ -4118,6 +4278,26 @@ fn expand_bodies(items: &mut [ItemTree], expansion: &mut dyn Expand, diags: &mut
                     }
                 }
             }
+            // A constant's initialiser is a body in everything but shape
+            // (`const _: () = { assert!(…); }`): its macros expand under the
+            // item's scope exactly as a function's do, or the checker meets an
+            // unexpanded invocation it must refuse by name. The initialiser
+            // rides in as a block tail and comes back out the same way.
+            ItemData::Const(constant) => {
+                if let Some(value) = &constant.value {
+                    let wrap = busty_syntax::BodyTree { stmts: Vec::new(), tail: Some(Box::new(value.clone())) };
+                    match expansion.expand_body(&wrap, diags) {
+                        Some(expanded) => {
+                            if let Some(tail) = expanded.tail {
+                                constant.value = Some(*tail);
+                            } else {
+                                ok = false;
+                            }
+                        }
+                        None => ok = false,
+                    }
+                }
+            }
             ItemData::Mod(tree) => {
                 if let Some(nested) = &mut tree.items {
                     ok &= expand_bodies(nested, expansion, diags);
@@ -4590,7 +4770,7 @@ fn lower_body(
 /// base (`span.lo`), so spans are already file-absolute and no rebase follows —
 /// and `syn` is consulted only when the fast parser refuses, in which case its
 /// relative spans are rebased by `base` exactly as before.
-fn parse_deferred_body(file: FileId, slice: &str, base: u32, diags: &mut Diags) -> Option<BodyTree> {
+fn parse_deferred_body(file: FileId, slice: &str, base: u32, cfgs: &busty_syntax::CfgSet, diags: &mut Diags) -> Option<BodyTree> {
     static FORCE_SYN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let force_syn = *FORCE_SYN.get_or_init(|| std::env::var("BUSTY_BODY_PARSER").as_deref() == Ok("syn"));
     if !force_syn {
@@ -4599,7 +4779,7 @@ fn parse_deferred_body(file: FileId, slice: &str, base: u32, diags: &mut Diags) 
             Err(_) => {}
         }
     }
-    let mut body = busty_syntax::parse_body(file, slice, diags)?;
+    let mut body = busty_syntax::parse_body_in(file, slice, cfgs, diags)?;
     busty_syntax::rebase_body(&mut body, base);
     Some(body)
 }
@@ -4630,7 +4810,7 @@ fn materialise_const_fns(s: &mut Session, items: &mut [ItemTree]) -> bool {
         // nothing here, but the expansion below borrows `s.expansion`, and
         // two field borrows through `s` need the bag apart from the session.
         let mut scratch = Diags::new();
-        let parsed_body = parse_deferred_body(span.file, slice, span.lo, &mut scratch);
+        let parsed_body = parse_deferred_body(span.file, slice, span.lo, &s.cfgs, &mut scratch);
         for d in scratch.items() {
             s.diags.push(d.clone());
         }
@@ -5368,12 +5548,13 @@ mod tests {
             // `match`, structs, methods, plain closures, struct patterns and the
             // bitwise operators are constructs this layer implements now, so the
             // refused cases move one step up: a closure that captures a capture,
-            // and a tuple pattern, which needs a tuple type this build has none of.
+            // and a nested pattern inside a tuple pattern, whose elements this
+            // build binds but does not destructure further.
             (
                 "fn main() { let n = 1; let outer = |x: i32| { let inner = |y: i32| y + n; x + inner(1) }; }",
                 "a closure that captures",
             ),
-            ("fn main() { let t = 1; let (a, b) = t; }", "a tuple pattern"),
+            ("fn main() { let t = ((1, 2), 3); let ((a, b), c) = t; }", "a nested pattern"),
         ] {
             let path = write_crate(body);
             let inv = inv_for(&path, "--emit=metadata");
@@ -5488,11 +5669,17 @@ mod tests {
     #[test]
     fn an_attribute_or_a_qualifier_is_refused_by_name() {
         for (source, named) in [
-            ("unsafe fn main() { println!(\"x\"); }", "an `unsafe fn`"),
+            // `unsafe fn` is no longer in this list: a body under it is checked
+            // with the unsafe operations it admits, so the qualifier decides
+            // what the body may do rather than whether it is refused.
             ("extern \"C\" fn main() { println!(\"x\"); }", "an `extern` function"),
             ("async fn main() { println!(\"x\"); }", "an `async fn`"),
             ("#![no_main]\nfn main() { println!(\"x\"); }", "crate-level `#![no_main]`"),
-            ("fn main() { #[cfg(any())] println!(\"x\"); }", "a statement attribute"),
+            // A `#[cfg(any())]` on a statement is dropped with its statement
+            // (`any()` is false on every target), so it compiles; a kept
+            // statement still carries its attribute into the body and is
+            // refused by name.
+            ("fn main() { #[cfg(all())] println!(\"x\"); }", "a statement attribute"),
             // A `where` clause constrains an item exactly as a parameter does, and
             // it was the one fact the front end still dropped: this exact program
             // built and printed while rustc rejects it with E0277.
@@ -5715,14 +5902,15 @@ mod tests {
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
 
-        // A name inside a module the floor adds is not invented: it is refused by
-        // its full path, which is the item this build still owes the crate.
+        // A name inside a module the floor adds is not invented: `core::hint`
+        // ships `unreachable_unchecked` now, so a name it does not ship is the
+        // ordinary unresolved import, refused by its full path.
         let path = write_crate("use core::hint::black_box;\npub fn f() -> u8 { 1 }\n");
         let inv = inv_for(&path, "--crate-type lib --emit=metadata");
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Failure);
         let first = first_error(&s);
-        assert_eq!(first.code, Some(Code::UNSUPPORTED), "{}", first.message);
+        assert_eq!(first.code, Some(Code::UNRESOLVED_IMPORT), "{}", first.message);
         assert!(first.message.contains("core::hint::black_box"), "{}", first.message);
     }
 

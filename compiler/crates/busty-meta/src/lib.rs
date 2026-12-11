@@ -11,9 +11,11 @@
 //! cannot read its dependency says which record it stopped at, and a byte dump
 //! says nothing. It carries the public surface a dependent crate can name — the
 //! `pub fn`s with their registered signatures and their linker symbols, and the
-//! `pub struct` shapes those signatures mention — and nothing else. Methods,
-//! impls, traits, generics and consts are not in it: a dependent cannot call a
-//! method through this image, and that is a stated limit, not a silent drop.
+//! `pub struct` shapes those signatures mention, and the public constants
+//! whose initialisers folded to scalars with their folded values — and
+//! nothing else. Methods, impls, traits and generics are not in it: a
+//! dependent cannot call a method through this image, and that is a stated
+//! limit, not a silent drop.
 //!
 //! The memory rule is the measured one. A decoded image is **not** a fixed share
 //! of its file: `libcore.rmeta` is 63.2 MB and costs +8.5 MB resident when
@@ -136,6 +138,49 @@ fn decode_ty(text: &str) -> Option<MetaTy> {
     }
 }
 
+/// The folded value of a public constant: what a dependent reads where the
+/// constant is named. A float constant has no arm — the folder that reads a
+/// constant's initialiser produces integers, bools and unit only, so a float
+/// constant is left out of the image and a dependent sees "cannot find".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetaConstVal {
+    Int(i128),
+    Bool(bool),
+    Unit,
+}
+
+impl MetaConstVal {
+    /// The wire spelling: one token, no separators inside it.
+    pub fn encode(&self) -> String {
+        match self {
+            MetaConstVal::Int(value) => format!("i{value}"),
+            MetaConstVal::Bool(true) => "btrue".to_owned(),
+            MetaConstVal::Bool(false) => "bfalse".to_owned(),
+            MetaConstVal::Unit => "()".to_owned(),
+        }
+    }
+
+    /// Parse one token written by [`MetaConstVal::encode`].
+    pub fn decode(text: &str) -> Option<MetaConstVal> {
+        match text {
+            "btrue" => Some(MetaConstVal::Bool(true)),
+            "bfalse" => Some(MetaConstVal::Bool(false)),
+            "()" => Some(MetaConstVal::Unit),
+            _ => text.strip_prefix('i')?.parse::<i128>().ok().map(MetaConstVal::Int),
+        }
+    }
+}
+
+/// One public constant: the path a dependent spells, its declared type as this
+/// image spells types, and the value its initialiser folded to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetaConst {
+    /// `module::path::name`, no leading `crate`.
+    pub path: String,
+    pub ty: MetaTy,
+    pub value: MetaConstVal,
+}
+
 /// One public function: the path a dependent spells, the symbol the linker
 /// resolves it by, and its registered signature.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -190,6 +235,7 @@ pub struct MetaIndex {
     /// The crate's own rows are decoded on demand; nothing else is retained.
     pub touched_items: usize,
     pub fns: Vec<MetaFn>,
+    pub consts: Vec<MetaConst>,
     pub structs: Vec<MetaStruct>,
     /// The file names of the archives *this* crate was linked against, by base
     /// name. A dependent's link line needs them: cargo passes only the direct
@@ -200,6 +246,10 @@ pub struct MetaIndex {
 impl MetaIndex {
     pub fn function(&self, path: &str) -> Option<&MetaFn> {
         self.fns.iter().find(|function| function.path == path)
+    }
+
+    pub fn constant(&self, path: &str) -> Option<&MetaConst> {
+        self.consts.iter().find(|constant| constant.path == path)
     }
 
     pub fn structure(&self, path: &str) -> Option<&MetaStruct> {
@@ -214,6 +264,11 @@ impl Footprint for MetaIndex {
             .iter()
             .map(|function| 64 + function.path.len() as u64 + function.symbol.len() as u64)
             .sum::<u64>()
+            + self
+                .consts
+                .iter()
+                .map(|constant| 64 + constant.path.len() as u64)
+                .sum::<u64>()
             + self
                 .structs
                 .iter()
@@ -249,6 +304,15 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
         out.push_str(&function.params.iter().map(MetaTy::encode).collect::<Vec<_>>().join(","));
         out.push('\t');
         out.push_str(&function.ret.encode());
+        out.push('\n');
+    }
+    for constant in &index.consts {
+        out.push_str("const\t");
+        out.push_str(&constant.path);
+        out.push('\t');
+        out.push_str(&constant.ty.encode());
+        out.push('\t');
+        out.push_str(&constant.value.encode());
         out.push('\n');
     }
     for name in &index.deps {
@@ -350,6 +414,16 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
                     ret: MetaTy::decode(ret).ok_or_else(|| MetaError::Record(line.to_owned()))?,
                 });
             }
+            Some("const") => {
+                let path = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let ty = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let value = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                index.consts.push(MetaConst {
+                    path: path.to_owned(),
+                    ty: MetaTy::decode(ty).ok_or_else(|| MetaError::Record(line.to_owned()))?,
+                    value: MetaConstVal::decode(value).ok_or_else(|| MetaError::Record(line.to_owned()))?,
+                });
+            }
             Some("link") => {
                 index.deps.push(parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?.to_owned());
             }
@@ -434,8 +508,10 @@ mod tests {
 
     #[test]
     fn our_own_format_round_trips() {
-        let mut index = MetaIndex { name: "dep".to_owned(), touched_items: 0, fns: Vec::new(), structs: Vec::new(), deps: vec!["libleaf-1a.rlib".to_owned()] };
+        let mut index = MetaIndex { name: "dep".to_owned(), touched_items: 0, fns: Vec::new(), consts: Vec::new(), structs: Vec::new(), deps: vec!["libleaf-1a.rlib".to_owned()] };
         index.fns.push(function("add"));
+        index.consts.push(MetaConst { path: "LIMIT".to_owned(), ty: MetaTy::Primitive("u32".to_owned()), value: MetaConstVal::Int(1000) });
+        index.consts.push(MetaConst { path: "FLAG".to_owned(), ty: MetaTy::Bool, value: MetaConstVal::Bool(true) });
         index.structs.push(MetaStruct {
             path: "Point".to_owned(),
             kind: MetaKind::Struct,
@@ -457,7 +533,7 @@ mod tests {
     /// `[i64;4]` has a `;` and `a::B` has `:`. The encoding keeps them apart.
     #[test]
     fn a_field_type_cannot_be_split_inside_itself() {
-        let mut index = MetaIndex { name: "dep".to_owned(), touched_items: 0, fns: Vec::new(), structs: Vec::new(), deps: Vec::new() };
+        let mut index = MetaIndex { name: "dep".to_owned(), touched_items: 0, fns: Vec::new(), consts: Vec::new(), structs: Vec::new(), deps: Vec::new() };
         index.structs.push(MetaStruct {
             path: "Quad".to_owned(),
             kind: MetaKind::Struct,

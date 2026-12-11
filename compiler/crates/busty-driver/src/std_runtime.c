@@ -364,6 +364,70 @@ const char *busty_str_replace(
     return out;
 }
 
+/* `str::trim`: the trimmed text's data and length — a view into the input,
+ * nothing copied. *out_len receives the length. The whitespace set is ASCII
+ * (space, tab, newline, carriage return, vertical tab, form feed), which is
+ * what rustc's `trim` strips for the ASCII inputs this build writes; full
+ * Unicode whitespace needs decoding the runtime does not do. */
+const char *busty_str_trim(
+    const char *text,
+    size_t text_len,
+    size_t *out_len,
+    size_t unused
+) {
+    (void)unused;
+    size_t lo = 0;
+    size_t hi = text_len;
+    while (lo < hi) {
+        char c = text[lo];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f') {
+            lo++;
+        } else {
+            break;
+        }
+    }
+    while (hi > lo) {
+        char c = text[hi - 1];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f') {
+            hi--;
+        } else {
+            break;
+        }
+    }
+    *out_len = hi - lo;
+    return text + lo;
+}
+
+/* `str::starts_with` (kind 0), `ends_with` (1), `contains` (2): 1 when the
+ * byte-wise test holds, 0 otherwise. An empty pattern is a prefix and a
+ * suffix and is contained everywhere, as rustc's are. */
+int busty_str_test(
+    const char *text,
+    size_t text_len,
+    const char *pat,
+    size_t pat_len,
+    long kind
+) {
+    if (pat_len == 0) {
+        return 1;
+    }
+    if (pat_len > text_len) {
+        return 0;
+    }
+    if (kind == 0) {
+        return memcmp(text, pat, pat_len) == 0;
+    }
+    if (kind == 1) {
+        return memcmp(text + text_len - pat_len, pat, pat_len) == 0;
+    }
+    for (size_t at = 0; at + pat_len <= text_len; at++) {
+        if (memcmp(text + at, pat, pat_len) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* ----------------------------------------------------------------- catch_unwind */
 
 /* The checkpoint record `catch_unwind` arms. It is one of the unwind chain's

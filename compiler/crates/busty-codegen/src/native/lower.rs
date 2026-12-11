@@ -2195,11 +2195,29 @@ pub fn sig_of(ctx: &FnCtx, callee: &Callee, args: &[(Ty,Operand)]) -> SigInfo {
         Callee::Reg(_) => SigInfo{ ret: Ty::I64, params: args.iter().map(|(t,_)| t.clone()).collect(), variadic: false },
     }
 }
+/// The C-runtime leaves, named exactly. These are the symbols the bundled
+/// `std_runtime.c` / `hashmap_runtime.c` define and codegen declares: SysV
+/// like libc, never the uniform busty ABI. Exact names, one by one — a
+/// prefix match (`busty_map_*`) also catches a user item in a crate named
+/// `map_*` (`busty_map_foo_<hash>_<n>`), whose first argument is then read
+/// as a map block and segfaults. An item symbol always carries
+/// `_<hash>_<n>` after its crate stem; a runtime leaf never does.
+const RUNTIME_LEAVES: &[&str] = &[
+    "busty_map_new", "busty_map_insert", "busty_map_get", "busty_map_contains",
+    "busty_map_remove", "busty_map_len", "busty_map_or_insert", "busty_map_next",
+    "busty_map_key_at", "busty_map_val_at", "busty_map_free",
+    "busty_btree_new", "busty_btree_insert", "busty_btree_get", "busty_btree_contains",
+    "busty_btree_remove", "busty_btree_len", "busty_btree_key_at", "busty_btree_val_at",
+    "busty_btree_free", "busty_str_replace", "busty_str_trim", "busty_str_test",
+    "busty_catch_longjmp", "busty_fmt_f32", "busty_fmt_f64",
+    "busty_fmt_f32_debug", "busty_fmt_f64_debug",
+];
+
 fn is_libc_name(name: &str) -> bool {
     // C ABI is exact SysV for all non-busty symbols. Busty-internal symbols are those defined in module or busty_ prefixed declares that are also defines.
     // Heuristic: symbols starting "busty_" that are defined in-module use uniform ABI; external busty_map_* and libc use SysV.
     // defines_sig contains in-module defines; declares-only busty_* (cross-object busty fns) also uniform.
-    if name.starts_with("busty_map_") { return true; }
+    if RUNTIME_LEAVES.contains(&name) { return true; }
     if name.starts_with("busty_fmt_") || name.starts_with("busty_unwind") || name.starts_with("busty_panic") || name.starts_with("__busty_unwind") { return false; } // internal defines (kernel/busty-to-busty) -- but fmt helpers take {ptr,i64} aggregates by value in IR: uniform ABI applies (defined in module)
     false
 }
@@ -2208,11 +2226,11 @@ pub fn is_internal_busty(ctx: &FnCtx, name: &str) -> bool {
     // cross-object busty item symbols: declared but not defined here, name pattern <prefix>_<def> or contains ".glue_" / ".vtable" / prefix dot
     // Prefix from declares: busty symbols in IR look like busty_<stem>_<n> / busty_<stem>.glue_<n> / main handled separately.
     // libc list explicitly:
-    const LIBC: &[&str] = &["malloc","realloc","free","abort","exit","printf","fprintf","snprintf","fputs","write","read","open","close","lseek","stat","fsstat","mkdir","unlink","rmdir","opendir","readdir","closedir","getenv","setenv","unsetenv","memcpy","memset","memcmp","strlen","strerror","__errno_location","fork","dup2","pipe","poll","waitpid","execvp","_exit","fmod","fmodf","__divti3","__modti3","__udivti3","__umodti3","__multi3","__fixdfti","__fixunsdfti","__fixsfti","__fixunsfti","__fixdfdi","__fixunsdfdi","__floatdidf","__floatundidf","__floattidf","__floattisf","__floatuntidf","__floatuntisf","__floatditf","__floatunditf","__fixsftdi","stderr"];
+    const LIBC: &[&str] = &["malloc","realloc","free","abort","exit","printf","fprintf","snprintf","fputs","write","read","open","close","lseek","stat","fsstat","mkdir","unlink","rmdir","opendir","readdir","closedir","getenv","setenv","unsetenv","memcpy","memmove","memset","memcmp","strlen","strerror","__errno_location","fork","dup2","pipe","poll","waitpid","execvp","_exit","fmod","fmodf","__divti3","__modti3","__udivti3","__umodti3","__multi3","__fixdfti","__fixunsdfti","__fixsfti","__fixunsfti","__fixdfdi","__fixunsdfdi","__floatdidf","__floatundidf","__floattidf","__floattisf","__floatuntidf","__floatuntisf","__floatditf","__floatunditf","__fixsftdi","stderr"];
     if LIBC.contains(&name) { return false; }
-    if name.starts_with("llvm.memcpy") || name.starts_with("llvm.memset") { return false; }
+    if name.starts_with("llvm.memcpy") || name.starts_with("llvm.memmove") || name.starts_with("llvm.memset") { return false; }
     if name.starts_with("busty_map_") { return false; }
-    if name.starts_with("busty_btree_") || name.starts_with("busty_str_replace") || name.starts_with("busty_catch_") { return false; }
+    if RUNTIME_LEAVES.contains(&name) { return false; }
     // The float-formatting leaves (`busty_fmt_f32`, `busty_fmt_f64_debug`, ...)
     // are C-runtime entry points — external SysV, like the map runtime's. They
     // are matched *exactly*, one stem plus an optional `_debug` suffix: a
@@ -2239,6 +2257,16 @@ fn lower_call(ctx: &mut FnCtx, dest: Option<&str>, ret: &Ty, callee: &Callee, ar
             ctx.load_val(&args[2].1, &Ty::I64); ctx.mov_to_reg(RCX,RAX);
             ctx.mov_to_reg(RDI,R11);
             ctx.asm.raw(&[0xF3,0xA4]);
+            if let Some(d)=dest { ctx.store_rax_to_slot(d,&Ty::Void); }
+            return Ok(());
+        }
+        Callee::Sym(name) if name.starts_with("llvm.memmove") => {
+            // (dst, src, len, isvolatile): regions may overlap, and libc's
+            // `memmove` is exactly the `ptr::copy` semantics needed.
+            ctx.load_ptr_operand(&args[0].1)?; ctx.mov_to_reg(RDI,RAX);
+            ctx.load_ptr_operand(&args[1].1)?; ctx.mov_to_reg(RSI,RAX);
+            ctx.load_val(&args[2].1, &Ty::I64); ctx.mov_to_reg(RDX,RAX);
+            ctx.asm.call_sym("memmove");
             if let Some(d)=dest { ctx.store_rax_to_slot(d,&Ty::Void); }
             return Ok(());
         }
@@ -2686,11 +2714,15 @@ fn lower_icmp128(ctx: &mut FnCtx, dest: &str, pred: &str, a: &Operand, b: &Opera
     load128_pair(ctx,b); ctx.mov_to_reg(R10,RAX); ctx.mov_to_reg(R11,RDX);
     load128_pair(ctx,a);
     let ldone = ctx.fresh_label();
+    // When the high words are equal the low words decide as *unsigned*
+    // magnitudes, signed predicates included: the sign of a 128-bit value
+    // lives in its high word, so `slt` over `(hi=0, lo=u64::MAX)` against
+    // zero is false, which a signed low compare answered true.
     let (cc_low, cc_high) = match pred {
         "ult" => (cc_b(), cc_b()), "ule" => (cc_be(), cc_be()),
         "ugt" => (cc_a(), cc_a()), "uge" => (cc_ae(), cc_ae()),
-        "slt" => (cc_l(), cc_l()), "sle" => (cc_le(), cc_le()),
-        "sgt" => (cc_g(), cc_g()), "sge" => (cc_ge(), cc_ge()),
+        "slt" => (cc_b(), cc_l()), "sle" => (cc_be(), cc_le()),
+        "sgt" => (cc_a(), cc_g()), "sge" => (cc_ae(), cc_ge()),
         _ => (cc_e(), cc_e()),
     };
     match pred {
@@ -2823,4 +2855,31 @@ fn lower_shift128(ctx: &mut FnCtx, dest: &str, op: &str, a: &Operand, b: &Operan
     ctx.asm.label(&ldone);
     store128_pair(ctx,dest);
     Ok(())
+}
+
+#[cfg(test)]
+mod prefix_tests {
+    use super::RUNTIME_LEAVES;
+
+    #[test]
+    fn runtime_leaves_are_exact_names() {
+        for leaf in RUNTIME_LEAVES {
+            assert!(leaf.starts_with("busty_"), "{leaf}");
+        }
+        // A user item in a crate named `map_*` / `btree_*` / `catch_*` mints
+        // `busty_<crate>_<def>`: none of those is a runtime leaf, or the
+        // native backend calls it SysV-style and segfaults (BUST-161).
+        for item in [
+            "busty_map_foo_12",
+            "busty_btree_bar_7",
+            "busty_catch_baz_3",
+            "busty_fmt_format_buffer_42",
+            "busty_str_replace_more_9",
+        ] {
+            assert!(!RUNTIME_LEAVES.contains(&item), "{item} must not classify as a runtime leaf");
+        }
+        for leaf in ["busty_map_new", "busty_btree_insert", "busty_catch_longjmp", "busty_str_replace"] {
+            assert!(RUNTIME_LEAVES.contains(&leaf), "{leaf} must classify as a runtime leaf");
+        }
+    }
 }
