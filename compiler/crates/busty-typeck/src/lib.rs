@@ -809,7 +809,7 @@ pub enum TPat {
     /// An enum variant or a struct, with the projection each bound field was read
     /// from. `tagged` is whether the shape has more than one variant to tell
     /// apart: a struct and a one-variant enum need no tag test.
-    Variant { variant: u32, bindings: Vec<(u32, LocalId)>, tagged: bool },
+    Variant { variant: u32, bindings: Vec<(u32, LocalId, bool)>, tagged: bool },
     /// `[a, b, ..]`: a length test, and the elements it binds by their index from
     /// the start of the slice.
     Slice { test: SliceTest, bindings: Vec<(u64, LocalId)> },
@@ -1325,7 +1325,7 @@ fn shift_pat(pattern: &mut TPat) {
     match pattern {
         TPat::Bind(local) => shift_local(local),
         TPat::Variant { bindings, .. } => {
-            for (_, local) in bindings.iter_mut() {
+            for (_, local, _) in bindings.iter_mut() {
                 shift_local(local);
             }
         }
@@ -1353,7 +1353,7 @@ fn pattern_locals(pattern: &TPat) -> Vec<LocalId> {
     let mut out = Vec::new();
     match pattern {
         TPat::Bind(local) | TPat::OptionSome(local) => out.push(*local),
-        TPat::Variant { bindings, .. } => out.extend(bindings.iter().map(|(_, local)| *local)),
+        TPat::Variant { bindings, .. } => out.extend(bindings.iter().map(|(_, local, _)| *local)),
         TPat::Slice { bindings, .. } => out.extend(bindings.iter().map(|(_, local)| *local)),
         TPat::Wild | TPat::OptionNone | TPat::Bool(_) | TPat::Int { .. } => {}
     }
@@ -4376,6 +4376,18 @@ self.is_place(base)
                         return None;
                     }
                     let inner = self.ty_of(&args[0], span)?;
+                    // `Option<&T>` is the shape `get` already returns: a tag
+                    // beside the pointee's address (`Ty::OptRef`), which is
+                    // what a one-word reference field holds — clap_lex's
+                    // `Split { haystack: Option<&'s OsStr>, .. }` is the case.
+                    // A fat reference (`&[T]`, `&str`) has no such shape here
+                    // and keeps the refusal below.
+                    if let Ty::Ref { def, mutable } = self.representative(inner) {
+                        return Some(Ty::OptRef { elem: ElemTy::Adt(def), mutable });
+                    }
+                    if let Ty::PrimRef { elem, mutable } = self.representative(inner) {
+                        return Some(Ty::OptRef { elem, mutable });
+                    }
                     return match ElemTy::of(inner) {
                         Some(elem) => Some(Ty::Option { elem }),
                         None => {
@@ -13069,7 +13081,7 @@ self.is_place(base)
             TPat::Wild => false,
             TPat::Bind(local) => !self.is_copy(*local),
             TPat::Bool(_) | TPat::Int { .. } => false,
-            TPat::Variant { bindings, .. } => bindings.iter().any(|(_, local)| !self.is_copy(*local)),
+            TPat::Variant { bindings, .. } => bindings.iter().any(|(_, local, _)| !self.is_copy(*local)),
             // A slice pattern's elements are scalars (anything else is refused
             // above), so binding one copies instead of moving.
             TPat::Slice { .. } => false,
@@ -13088,6 +13100,8 @@ self.is_place(base)
         | Ty::Str
         | Ty::Ref { .. }
         | Ty::AppRef { .. }
+        | Ty::PrimRef { .. }
+        | Ty::RefTo { .. }
         | Ty::GenRef { .. } => true,
             // A slice is a pointer and a length: copying it copies the pair.
             Ty::Slice { .. } => true,
@@ -13100,6 +13114,66 @@ self.is_place(base)
 
     fn is_scalar(&self, ty: Ty) -> bool {
         matches!(self.representative(ty), Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char)
+    }
+
+    /// Whether a payload of this type is copied into a pattern binding, which is
+    /// what rustc does for a `Copy` type read through a reference: a scalar, a
+    /// frozen pair (`&str`, `&T`, a slice), a tuple or array of copied elements,
+    /// or an ADT with a `Copy` impl. Anything else — a `String`, a `Vec`, a
+    /// `Box`, a struct without `Copy` — is bound by reference instead, by
+    /// [`pattern_binding_ty`](Self::pattern_binding_ty).
+    fn payload_copyable(&self, ty: Ty) -> bool {
+        match self.representative(ty) {
+            Ty::Int(_)
+            | Ty::Float(_)
+            | Ty::Bool
+            | Ty::Char
+            | Ty::Str
+            | Ty::Ref { .. }
+            | Ty::AppRef { .. }
+            | Ty::PrimRef { .. }
+            | Ty::RefTo { .. }
+            | Ty::GenRef { .. }
+            | Ty::Slice { .. }
+            | Ty::RawPtr { .. }
+            | Ty::Ptr(_) => true,
+            Ty::Tuple(index) => match self.store.tuple_of(index).map(|elements| elements.to_vec()) {
+                Some(elements) => elements.iter().all(|element| self.payload_copyable(*element)),
+                None => false,
+            },
+            Ty::Array { elem, .. } => self.payload_copyable(elem.ty()),
+            Ty::Adt(_) | Ty::App(_) => self.res.is_copy_with(self.store, ty),
+            _ => false,
+        }
+    }
+
+    /// The type a pattern binding for one payload gets, and whether MIR fills it
+    /// with the payload's address (`true`) rather than a copy of the payload.
+    /// Through a reference (`deref`), a payload this build does not copy binds
+    /// as `&payload` — rustc's default binding mode — in the one-word reference
+    /// shapes a borrow already takes; a payload with no such shape (a `String`,
+    /// a `Vec`, a fat `&[T; N]`) keeps the refusal by name. Off a reference, and
+    /// for every copied type, the binding is the payload by value, as before.
+    fn pattern_binding_ty(&mut self, ty: Ty, deref: bool, span: Span) -> Option<(Ty, bool)> {
+        if !deref || self.payload_copyable(ty) {
+            return Some((ty, false));
+        }
+        let borrowed = match self.representative(ty) {
+            Ty::Adt(def) => Ty::Ref { def, mutable: false },
+            Ty::App(app) => Ty::AppRef { app, mutable: false },
+            Ty::Option { .. } => Ty::RefTo { pointee: self.store.intern_pointee(ty), mutable: false },
+            other => match ElemTy::of(other) {
+                Some(elem) if !elem.is_open() => Ty::PrimRef { elem, mutable: false },
+                _ => Ty::Unit,
+            },
+        };
+        match borrowed {
+            Ty::Unit => {
+                refusal(self.diags, span, "a payload bound through a reference");
+                None
+            }
+            borrowed => Some((borrowed, true)),
+        }
     }
 
     fn note_cover(&self, covered: &mut Vec<Cover>, pattern: &TPat) {
@@ -13570,16 +13644,14 @@ self.is_place(base)
                         PatTree::Wild => {}
                         PatTree::Binding { name, mutable, span } => {
                             // rustc binds a payload read through a `&` as a
-                            // reference to the field; this build has no binding of
-                            // that shape, and copying the value would be a
-                            // different program, so the shape is refused by name.
-                            if deref && !self.is_scalar(ty) {
-                                refusal(self.diags, *span, "a payload bound through a reference");
-                                return Err(());
-                            }
+                            // reference to the field; a copied type keeps the
+                            // by-value binding scalars always had, and any other
+                            // payload binds as `&payload` where a borrow of it
+                            // has a shape here (see `pattern_binding_ty`).
+                            let (bind_ty, by_ref) = self.pattern_binding_ty(ty, deref, *span).ok_or(())?;
                             self.locals.push(LocalDecl {
                                 name: name.clone(),
-                                ty,
+                                ty: bind_ty,
                                 mutable: *mutable,
                                 param: false,
                                 span: *span,
@@ -13591,7 +13663,7 @@ self.is_place(base)
                             });
                             let local = (self.locals.len() - 1) as LocalId;
                             let _ = place;
-                            bindings.push((slot, local));
+                            bindings.push((slot, local, by_ref));
                         }
                         other => {
                             let (what, span) = match other {
@@ -13688,13 +13760,10 @@ self.is_place(base)
                     match subpattern {
                         PatTree::Wild => {}
                         PatTree::Binding { name, mutable, span } => {
-                            if deref && !self.is_scalar(ty) {
-                                refusal(self.diags, *span, "a payload bound through a reference");
-                                return Err(());
-                            }
+                            let (bind_ty, by_ref) = self.pattern_binding_ty(ty, deref, *span).ok_or(())?;
                             self.locals.push(LocalDecl {
                                 name: name.clone(),
-                                ty,
+                                ty: bind_ty,
                                 mutable: *mutable,
                                 param: false,
                                 span: *span,
@@ -13705,7 +13774,7 @@ self.is_place(base)
                                 untyped: false,
                             });
                             let local = (self.locals.len() - 1) as LocalId;
-                            bindings.push((slot, local));
+                            bindings.push((slot, local, by_ref));
                         }
                         other => {
                             let (what, span) = match other {
@@ -13769,13 +13838,10 @@ self.is_place(base)
                     match element {
                         PatTree::Wild => {}
                         PatTree::Binding { name, mutable, span } => {
-                            if deref && !self.is_scalar(ty) {
-                                refusal(self.diags, *span, "a payload bound through a reference");
-                                return Err(());
-                            }
+                            let (bind_ty, by_ref) = self.pattern_binding_ty(ty, deref, *span).ok_or(())?;
                             self.locals.push(LocalDecl {
                                 name: name.clone(),
-                                ty,
+                                ty: bind_ty,
                                 mutable: *mutable,
                                 param: false,
                                 span: *span,
@@ -13786,7 +13852,7 @@ self.is_place(base)
                                 untyped: false,
                             });
                             let local = (self.locals.len() - 1) as LocalId;
-                            bindings.push((index as u32, local));
+                            bindings.push((index as u32, local, by_ref));
                         }
                         other => {
                             let (what, span) = match other {
@@ -13879,7 +13945,7 @@ self.is_place(base)
                     match element {
                         PatTree::Wild => {}
                         PatTree::Binding { name, mutable, span } => {
-                            if deref && !self.is_scalar(elem_ty) {
+                            if deref && !self.payload_copyable(elem_ty) {
                                 refusal(self.diags, *span, "a payload bound through a reference");
                                 return Err(());
                             }

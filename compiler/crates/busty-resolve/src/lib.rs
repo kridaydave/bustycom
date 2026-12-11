@@ -5494,11 +5494,27 @@ fn classify(attr: &busty_syntax::Attr, shape: Shape) -> Verdict {
                 // writes: a fieldless enum here is one integer, and on this host
                 // `usize` is that integer's width. Accepted and said out loud
                 // rather than refused, because there is no layout it asks for that
-                // this build does not already produce. A narrower discriminant
-                // (`#[repr(u8)]`) is a different width and stays refused.
+                // this build does not already produce.
                 Shape::Enum if attr.args.trim() == "usize" => Verdict::Ignored(
                     "this build's fieldless enum is one machine-word tag, which is the width `repr(usize)` asks for",
                 ),
+                // A narrower integer repr (`#[repr(u8)]` on anstyle's
+                // `AnsiColor`) asks for a tag one byte wide. This build writes
+                // a machine-word tag whatever the repr asks for, so the width
+                // is the one divergence accepted here, and it is said out loud:
+                // `size_of` on such an enum answers the word width, where
+                // rustc answers the repr's. The discriminant's value — every
+                // cast and comparison — is the repr's either way.
+                Shape::Enum
+                    if matches!(
+                        attr.args.trim(),
+                        "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64"
+                    ) =>
+                {
+                    Verdict::Ignored(
+                        "this build writes a machine-word tag whatever width `#[repr]` asks for, so `size_of` on this enum answers the word width rather than the repr's",
+                    )
+                }
                 _ => Verdict::Refused("a `#[repr]` on this item: this build sets enum and function layout itself"),
             }
         }
@@ -5514,10 +5530,24 @@ fn classify(attr: &busty_syntax::Attr, shape: Shape) -> Verdict {
         | "rustc_layout_scalar_valid_range_end" | "prelude_import" | "automatically_derived_" => {
             Verdict::Refused("a compiler-internal attribute")
         }
-        "path" => Verdict::Refused("it moves the file a module is read from, and this build looks beside the module"),
-        "macro_use" => Verdict::Refused(
-            "it decides which macros a module brings into the scope above it, and this build's `macro_rules!` scope is the file that wrote the definition",
-        ),
+        // `#[path]` on a `mod` is honoured by the loader, which reads the
+        // named file relative to the declaring file (proc-macro2's
+        // `#[path = "wrapper.rs"] mod imp;`); anywhere else it is not an
+        // attribute rustc accepts either.
+        "path" => match shape {
+            Shape::Mod => Verdict::Honoured,
+            _ => Verdict::Refused("it moves the file a module is read from, and only a `mod` item names one"),
+        },
+        // `#[macro_use]` on a `mod` is honoured by the expansion walk, which
+        // imports the module's own definitions into the parent from that item
+        // on (anstyle's `#[macro_use] mod macros;`); on any other item it is
+        // not an attribute rustc accepts either.
+        "macro_use" => match shape {
+            Shape::Mod => Verdict::Honoured,
+            _ => Verdict::Refused(
+                "it decides which macros a module brings into the scope above it, and only a `mod` item brings any",
+            ),
+        },
         "cfg" | "cfg_attr" => Verdict::Refused(
             "a `#[cfg]`/`#[cfg_attr]` this build could not read, so it cannot decide whether the item exists",
         ),
@@ -8216,6 +8246,15 @@ fn ty_of(
                     return None;
                 }
                 let inner = ty_of(store, res, module, &args[0], scope, what, span, diags)?;
+                // `Option<&T>` is the tag-beside-address shape (`Ty::OptRef`)
+                // a one-word reference already has — the mirror of the type
+                // checker's arm, so a field type and its signature agree.
+                if let Ty::Ref { def, mutable } = inner {
+                    return Some(Ty::OptRef { elem: ElemTy::Adt(def), mutable });
+                }
+                if let Ty::PrimRef { elem, mutable } = inner {
+                    return Some(Ty::OptRef { elem, mutable });
+                }
                 return match ElemTy::of(inner) {
                     Some(elem) => Some(Ty::Option { elem }),
                     None => {

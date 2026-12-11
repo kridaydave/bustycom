@@ -1095,6 +1095,7 @@ pub mod std {
         use crate::core::fmt;
         use crate::core::fmt::Debug;
         use crate::core::fmt::Display;
+        use crate::core::hash::Hash;
 
         /// An owned OS string — `std::ffi::OsString`.
         ///
@@ -1213,6 +1214,78 @@ pub mod std {
         impl From<&str> for OsString {
             pub fn from(value: &str) -> OsString {
                 OsString { s: String::from(value) }
+            }
+        }
+
+        // `PartialOrd`/`Ord`/`Hash` for both spellings, in rustc's byte order:
+        // clap_lex's `ParsedArg` derives all three over a `&OsStr` field, and a
+        // derive that compares or hashes the field needs the impls to exist.
+        // The order is the text's own — this build's `OsStr` is UTF-8, so byte
+        // order and `str` order agree — and the hash is `str`'s, through the
+        // `&str` view, which is what `Hash for OsStr` mixes in rustc too.
+        impl PartialOrd for OsString {
+            pub fn lt(&self, other: &OsString) -> bool {
+                self.s.as_str() < other.s.as_str()
+            }
+            pub fn le(&self, other: &OsString) -> bool {
+                self.s.as_str() <= other.s.as_str()
+            }
+            pub fn gt(&self, other: &OsString) -> bool {
+                self.s.as_str() > other.s.as_str()
+            }
+            pub fn ge(&self, other: &OsString) -> bool {
+                self.s.as_str() >= other.s.as_str()
+            }
+        }
+
+        impl Ord for OsString {
+            pub fn cmp(&self, other: &OsString) -> crate::core::cmp::Ordering {
+                if self.s.as_str() < other.s.as_str() {
+                    crate::core::cmp::Ordering::Less
+                } else if other.s.as_str() < self.s.as_str() {
+                    crate::core::cmp::Ordering::Greater
+                } else {
+                    crate::core::cmp::Ordering::Equal
+                }
+            }
+        }
+
+        impl PartialOrd for OsStr {
+            pub fn lt(&self, other: &OsStr) -> bool {
+                self.s.as_str() < other.s.as_str()
+            }
+            pub fn le(&self, other: &OsStr) -> bool {
+                self.s.as_str() <= other.s.as_str()
+            }
+            pub fn gt(&self, other: &OsStr) -> bool {
+                self.s.as_str() > other.s.as_str()
+            }
+            pub fn ge(&self, other: &OsStr) -> bool {
+                self.s.as_str() >= other.s.as_str()
+            }
+        }
+
+        impl Ord for OsStr {
+            pub fn cmp(&self, other: &OsStr) -> crate::core::cmp::Ordering {
+                if self.s.as_str() < other.s.as_str() {
+                    crate::core::cmp::Ordering::Less
+                } else if other.s.as_str() < self.s.as_str() {
+                    crate::core::cmp::Ordering::Greater
+                } else {
+                    crate::core::cmp::Ordering::Equal
+                }
+            }
+        }
+
+        impl crate::core::hash::Hash for OsString {
+            pub fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) {
+                self.s.as_str().hash(state);
+            }
+        }
+
+        impl crate::core::hash::Hash for OsStr {
+            pub fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) {
+                self.s.as_str().hash(state);
             }
         }
     }
@@ -1614,7 +1687,7 @@ pub mod std {
         // crate that imports the trait by name is how it reaches `parse`.
         pub use crate::core::str::{FromStr, ParseError};
 
-        use crate::std::io::Utf8Error;
+        pub use crate::std::io::Utf8Error;
         use crate::std::result::Result;
 
         pub fn from_utf8(bytes: &[u8]) -> Result<&str, Utf8Error> {

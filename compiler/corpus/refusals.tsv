@@ -67,7 +67,6 @@ pattern_field_count.rs	E0023	but the corresponding tuple variant has
 pattern_unit_variant.rs	E0532	found tuple variant
 duplicate_field_literal.rs	E0062	specified more than once
 assign_to_rvalue.rs	E0070	invalid left-hand side of assignment
-pattern_moves_payload.rs	BUSTY002	a payload bound through a reference
 pattern_foreign_variant.rs	E0308	mismatched types: expected `E1`, found `E2`
 pattern_unknown_qualifier.rs	E0433	cannot find type `Nope` in this scope
 duplicate_method_blocks.rs	E0592	duplicate definitions with name `f`
@@ -184,7 +183,7 @@ derive_copy_unbounded_parameter.rs	E0204	the trait `Copy` cannot be implemented 
 derive_clone_vec_of_not_clone.rs	E0277	the trait bound `Plain: Clone` is not satisfied
 derive_debug_vec_of_not_debug.rs	E0277	the trait bound `Plain: Debug` is not satisfied
 derive_clone_nested_container.rs	BUSTY002	walks one container at a time
-derive_debug_box_of_struct.rs	BUSTY002	prints a `Box`'s pointee only when
+derive_debug_box_of_struct.rs	E0277	the trait bound `Plain: Debug` is not satisfied
 derive_copy_without_clone_impl.rs	E0277	the trait bound `Tag: Clone` is not satisfied
 copy_generic_bound_failed.rs	E0382	moved value: `w`
 path_unimplemented_method.rs	BUSTY002	a `std::path`/`std::ffi` method this build does not implement

@@ -645,6 +645,7 @@ pub mod core {
     // nominal enum of its own — `Less`, `Equal`, `Greater`, in the order rustc
     // declares them — so a `match` over one is a `match` over an ordinary enum.
     pub mod cmp {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub enum Ordering {
             Less,
             Equal,
@@ -678,6 +679,7 @@ pub mod core {
             type IntoIter;
             fn into_iter(self) -> Self::IntoIter;
         }
+
 
         /// One value, as a vector of one — rustc's `iter::once` in the materialised
         /// model this build's adapters use: a build script chains it with the
@@ -4470,18 +4472,42 @@ fn load_modules(s: &mut Session, inv: &Invocation, items: &mut [ItemTree], dir: 
     for item in items.iter_mut() {
         let ItemData::Mod(tree) = &mut item.data else { continue };
         let name = tree.name.clone();
-        if tree.attrs.has("path") {
-            // `#[path]` moves the file this `mod` names, so the loader cannot look
-            // for it the same way: refused here, where the alternative is reading
-            // the wrong file. Every other attribute is the resolver's to judge,
-            // because `#[cfg]` was already decided when the item was parsed.
-            s.diags.error(
-                Code::UNSUPPORTED,
-                item.span,
-                "`#[path]` on a `mod` item is not implemented in this build: it moves the file the module is read from",
-            );
-            ok = false;
-            continue;
+        if tree.attrs.has("path") && tree.items.is_none() {
+            // `#[path = "..."]` moves the file this `mod` names: it is read
+            // relative to the directory of the file that declares the module
+            // (`dir` here), exactly where rustc looks — proc-macro2's
+            // `#[path = "wrapper.rs"] mod imp;` beside its `lib.rs` is the
+            // shape. A path this build cannot read out of the attribute keeps
+            // the refusal by name rather than reading the wrong file. Every
+            // other attribute is the resolver's to judge, because `#[cfg]`
+            // was already decided when the item was parsed.
+            let named = tree.attrs.get("path").and_then(|attr| path_attr_value(&attr.args));
+            match (named, dir) {
+                (Some(rel), Some(dir)) => {
+                    if load_module_at(s, tree, item.span, dir.join(rel), depth).is_none() {
+                        ok = false;
+                        continue;
+                    }
+                }
+                (Some(_), None) => {
+                    s.diags.error(
+                        Code::FILE_NOT_FOUND_FOR_MODULE,
+                        item.span,
+                        format!("file not found for module `{name}`: the crate root has no directory to look in"),
+                    );
+                    ok = false;
+                    continue;
+                }
+                (None, _) => {
+                    s.diags.error(
+                        Code::UNSUPPORTED,
+                        item.span,
+                        "`#[path]` on a `mod` item is not implemented in this build: the attribute does not carry a plain string path",
+                    );
+                    ok = false;
+                    continue;
+                }
+            }
         }
         if tree.items.is_none() && load_module(s, inv, tree, item.span, dir, depth).is_none() {
             ok = false;
@@ -4539,7 +4565,7 @@ fn load_module(
     };
     let flat = dir.join(format!("{}.rs", tree.name));
     let nested = dir.join(&tree.name).join("mod.rs");
-    let (path, text) = match (flat.is_file(), nested.is_file()) {
+    let (path, _text) = match (flat.is_file(), nested.is_file()) {
         (true, true) => {
             s.diags.error(
                 Code::AMBIGUOUS_MODULE_FILE,
@@ -4574,6 +4600,30 @@ fn load_module(
             return None;
         }
     };
+    load_module_at(s, tree, span, path, depth)
+}
+
+/// The file a `mod` item names, read and parsed into the tree: the tail both
+/// the by-name search (`name.rs` / `name/mod.rs`) and a `#[path]` share. The
+/// depth rule is the callers', because it is about nesting, not files.
+fn load_module_at(s: &mut Session, tree: &mut busty_syntax::ModTree, span: Span, path: PathBuf, depth: usize) -> Option<()> {
+    if depth >= MAX_MODULE_DEPTH {
+        s.diags.error(
+            Code::UNSUPPORTED,
+            span,
+            format!(
+                "a `mod` declared more than {MAX_MODULE_DEPTH} levels deep is not implemented in this build"
+            ),
+        );
+        return None;
+    }
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) => {
+            s.diags.error(Code::FILE_NOT_FOUND_FOR_MODULE, span, format!("could not read {}: {error}", path.display()));
+            return None;
+        }
+    };
     let Some(file) = s.sources.add(path.display().to_string(), text) else {
         s.diags.error(Code::UNSUPPORTED, Span::DUMMY, "more than 65,535 source files");
         return None;
@@ -4590,6 +4640,30 @@ fn load_module(
     tree.file = Some(path.display().to_string());
     tree.items = Some(parsed.items);
     Some(())
+}
+
+/// The string a `#[path = "..."]` carries, read out of the attribute's token
+/// text (`= "wrapper.rs"`): the quotes and the two escapes a path can hold.
+/// Anything else — a list, a bare name — answers `None` and keeps the refusal.
+fn path_attr_value(args: &str) -> Option<PathBuf> {
+    let text = args.trim().strip_prefix('=')?.trim();
+    let inner = text.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                other => {
+                    out.push('\\');
+                    out.push(other);
+                }
+            },
+            ch => out.push(ch),
+        }
+    }
+    Some(PathBuf::from(out))
 }
 
 /// The signature byte a function's def row carries: the facts a call or a check
@@ -5668,6 +5742,12 @@ mod tests {
             // this language observes one: accepted and said out loud.
             "#[repr(C, align(8))]\n",
             "pub struct Aligned { a: u8, b: u32 }\n",
+            // An integer repr on an enum asks for a narrower tag than the
+            // machine-word tag this build writes: accepted and said out loud,
+            // the width being the one named divergence (`size_of` answers the
+            // word width) — anstyle's `#[repr(u8)] AnsiColor` is the case.
+            "#[repr(u8)]\n",
+            "pub enum Narrow { A, B }\n",
             "#[rustfmt::skip]\n",
             "pub fn two() -> u8 { two_one() }\n",
             "#[inline(always)]\n",
@@ -5677,7 +5757,7 @@ mod tests {
         let inv = inv_for(&path, "--crate-type lib --emit=metadata");
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
-        for named in ["#[inline]", "#[allow(unused)]", "#[rustfmt::skip]", "#[repr(C , align (8))]"] {
+        for named in ["#[inline]", "#[allow(unused)]", "#[rustfmt::skip]", "#[repr(C , align (8))]", "#[repr(u8)]"] {
             assert!(
                 s.diags.items().iter().any(|d| d.level == busty_diag::Level::Warning && d.message.contains(named)),
                 "{named} is accepted and said out loud: {:?}",
@@ -5688,7 +5768,6 @@ mod tests {
         for (source, named) in [
             ("#[no_mangle]\npub fn f() -> u8 { 1 }\n", "#[no_mangle]"),
             ("#[repr(packed)]\npub struct P { a: u8, b: u32 }\n", "#[repr(packed)]"),
-            ("#[repr(u8)]\npub enum E { A }\n", "#[repr(u8)]"),
             // An item with no shape this build registers (`static`, `macro_rules!`)
             // still has its attributes judged, so an attribute that decides
             // something is named rather than lost in the item's own refusal.
