@@ -2289,6 +2289,11 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             }
         })
         .collect();
+    // The instantiation rows already folded into `intrinsics`: the fold reads
+    // the rows one body created, and every row an earlier body created was read
+    // when that body finished. Scanning the whole table per body is quadratic in
+    // instantiations, which is what a crate that instantiates thousands pays.
+    let mut instances_seen = 0usize;
     let mut position = 0usize;
     while let Some(job) = work.pop_front() {
         if s.store.defs.get(job.instance as usize).map(|row| Some(row.file) != s.prelude_file).unwrap_or(true) {
@@ -2475,7 +2480,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         }
         // Every instantiation this body asked for is a def of its own, and one whose
         // template is an intrinsic is the same primitive under a new name.
-        for row in &resolution.instances {
+        for row in resolution.instances.rows_since(instances_seen) {
             if intrinsics.iter().any(|(def, _)| *def == row.def) {
                 continue;
             }
@@ -2484,6 +2489,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             };
             intrinsics.push((row.def, name));
         }
+        instances_seen = resolution.instances.len();
         // Everything this body calls is a body that has to exist too: a function
         // item is compiled when it is called or when its address is taken, never
         // because it was declared.

@@ -1921,8 +1921,8 @@ fn finalize_closure_body(
             if !no_captures {
                 sig.params.insert(0, Ty::Ptr(store.intern_pointee(Ty::Adt(env))));
             }
-            if let Some(entry) = res.sigs.iter_mut().find(|(def, _)| *def == shim) {
-                entry.1 = sig;
+            if let Some(entry) = res.sigs.get_mut(shim) {
+                *entry = sig;
             }
         }
     }
@@ -9614,7 +9614,7 @@ self.is_place(base)
         // The signature is registered *before* the body is checked: a call of a
         // parameter inside the body reads the type the closure wrote for it, and the
         // bound that type names is what says whether the call consumes it.
-        self.res.sigs.push((shim, FnSig { params: sig.params.clone(), ret: sig.ret }));
+        self.res.sigs.push(shim, FnSig { params: sig.params.clone(), ret: sig.ret });
         let outer_generic = self.generic.clone();
         let outer_vars = self.vars.clone();
         let mut sub = Checker {
@@ -9858,9 +9858,9 @@ self.is_place(base)
         // The body has been checked against this signature; the registered copy is
         // the shim's own, environment parameter first, and the finaliser refreshes it
         // once the creating body has settled.
-        match self.res.sigs.iter_mut().find(|(def, _)| *def == shim) {
-            Some(entry) => entry.1 = shim_sig,
-            None => self.res.sigs.push((shim, shim_sig)),
+        match self.res.sigs.get_mut(shim) {
+            Some(entry) => *entry = shim_sig,
+            None => self.res.sigs.push(shim, shim_sig),
         }
         if let Some(row) = self.store.closures.get_mut(id as usize) {
             row.sig = sig.clone();
