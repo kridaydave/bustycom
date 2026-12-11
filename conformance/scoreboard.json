@@ -3,32 +3,32 @@
   "interface": "cargo build with RUSTC naming bustc, then run both binaries",
   "subject": {
     "corpus": "conformance/corpus",
-    "cases": 483,
-    "sha256": "c3e169e10b3c434a19d2ec258eaec36faa4f776e09ab129320058c3ea75ddc20"
+    "cases": 484,
+    "sha256": "6473c97b063489d468942f7365ee9f55c4b1f48766a36469f6ae1adb58303c0c"
   },
   "compilers": {
     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
     "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
     "bustc": "rustc 1.99.0 (busty compiler 0.1.0)",
-    "bustc_sha256": "c4a274897578b4ea"
+    "bustc_sha256": "d5da5b63874f3ebb"
   },
-  "host": "ip-10-0-133-121",
-  "measured_at": "2026-12-11T22:37:22Z",
-  "run_s": 192.0,
+  "host": "runnervmdxvd2",
+  "measured_at": "2026-12-11T23:33:58Z",
+  "run_s": 253.4,
   "totals": {
-    "cases": 483,
-    "passed": 446,
+    "cases": 484,
+    "passed": 447,
     "refused": 37,
     "failed": 0,
-    "passed_behaviour": 329,
+    "passed_behaviour": 330,
     "passed_diagnostic": 117,
     "passed_promoted": 0
   },
   "categories": [
     {
       "category": "arrays",
-      "cases": 23,
-      "passed": 22,
+      "cases": 24,
+      "passed": 23,
       "refused": 1,
       "failed": 0
     },
@@ -222,6 +222,26 @@
         "code": null,
         "stdout": "0\n3\n6\n9\n",
         "stdout_sha256": "35a14b53d26f8ea5a9faa03ff6b63953b4a3eceeda1e27047ed5a6f75a453d87",
+        "exit": 0
+      }
+    },
+    {
+      "case": "conformance/corpus/arrays/big_const_table.rs",
+      "category": "arrays",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "stdout": "11259905140318507392\n4268283376879901652\n479\n",
+        "stdout_sha256": "83d9206c1dc999347e309253787578023b830e86f63f921df0f8ef5b14333078",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "stdout": "11259905140318507392\n4268283376879901652\n479\n",
+        "stdout_sha256": "83d9206c1dc999347e309253787578023b830e86f63f921df0f8ef5b14333078",
         "exit": 0
       }
     },
@@ -9827,8 +9847,8 @@
   ],
   "notes": "stdout is compared byte for byte and rendered here with backslash escapes; `exit` is the status the program's binary reports \u2014 an exit code, or the negative number a run reports for a signal, `-6` for `SIGABRT`. `refused` means busty stopped with `BUSTY002` (the surface is not implemented) and emitted nothing, so nothing was claimed about its behaviour; for a `pass` case a refusal under any other code is `failed`, while an `error` case's whole demand is that the program be refused. `failed` is a bug in one of the two compilers or a stale case \u2014 `reason` says which, and `corpus-invalid` is a defect in this corpus rather than in busty.",
   "gate": {
-    "min_cases": 483,
-    "min_passed": 446,
+    "min_cases": 484,
+    "min_passed": 447,
     "slack": {
       "cases": 0,
       "passed": 0
