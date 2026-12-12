@@ -1366,10 +1366,11 @@ because they are runtime behaviour this layer deliberately does not implement:
   element the vector still owns: `clear` releases the live length and keeps the
   buffer, and a by-value `for` releases each turn's element where its binding is
   released and then the tail a `break` or an early `return` never reached. An
-  element that holds a buffer of its own — `struct Inner { v: Vec<i64> }` — is still
-  refused by name (`refusals/vec_element_owns_a_buffer.rs`), and the glue the
-  release now runs means that refusal is the checker's boundary rather than a
-  missing step.
+  element that holds a buffer of its own — `struct Inner { v: Vec<i64> }`, or a
+  `HashMap` — is released through the element's own glue
+  (`p_vec_element_owns_a_buffer`, `p_vec_of_hashtables`). A `String` field is the one
+  buffer that walk does not descend into, so an element holding one leaks it, the
+  same hole a struct holding a `String` has anywhere.
   A **reference to a vector** is not a type here: `fn add(v: &mut Vec<i64>)` is
   refused under `BUSTY002` even though `&v`, `&mut v` and `for x in &v` are
   expressions. `&v` makes a slice, and a slice does not know it points into a
