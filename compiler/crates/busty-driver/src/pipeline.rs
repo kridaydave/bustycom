@@ -4552,9 +4552,9 @@ fn stamp_scope(item: &mut ItemTree, scope: &busty_syntax::MacroScope) {
         ItemData::Mod(tree) => {
             if let Some(nested) = &mut tree.items {
                 let inner = busty_syntax::MacroScope { modules: {
-                    let mut modules = outer.modules.clone();
+                    let mut modules = (*outer.modules).clone();
                     modules.push(tree.name.clone());
-                    modules
+                    std::sync::Arc::new(modules)
                 }, seq: outer.seq };
                 for item in nested.iter_mut() {
                     stamp_scope(item, &inner);
@@ -4859,9 +4859,13 @@ fn compact_tree(items: &mut Vec<ItemTree>) {
             origin.shrink_to_fit();
         }
         if let Some(scope) = &mut item.scope {
-            scope.modules.shrink_to_fit();
-            for module in &mut scope.modules {
-                module.shrink_to_fit();
+            // The path is shared with every item in its module, so it is only this
+            // walk's to trim where nothing else still points at it.
+            if let Some(modules) = std::sync::Arc::get_mut(&mut scope.modules) {
+                modules.shrink_to_fit();
+                for module in modules.iter_mut() {
+                    module.shrink_to_fit();
+                }
             }
         }
         match &mut item.data {
@@ -6773,12 +6777,18 @@ mod tests {
             origin: Some("`#[derive(Helpers)]`".to_owned()),
             scope: None,
         };
-        let outer = busty_syntax::MacroScope { modules: vec!["outer".to_owned()], seq: 7 };
+        let outer = busty_syntax::MacroScope { modules: std::sync::Arc::new(vec!["outer".to_owned()]), seq: 7 };
         stamp_scope(&mut written, &outer);
         assert_eq!(written.scope, Some(outer.clone()));
         let ItemData::Mod(tree) = &written.data else { panic!("a module") };
         let inner = tree.items.as_ref().expect("items").first().expect("a fn").scope.clone().expect("a stamp");
-        assert_eq!(inner, busty_syntax::MacroScope { modules: vec!["outer".to_owned(), "inner".to_owned()], seq: 7 });
+        assert_eq!(
+            inner,
+            busty_syntax::MacroScope {
+                modules: std::sync::Arc::new(vec!["outer".to_owned(), "inner".to_owned()]),
+                seq: 7
+            }
+        );
     }
 
     #[test]
