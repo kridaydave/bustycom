@@ -2131,6 +2131,7 @@ impl Builder<'_> {
             TExprKind::OptionOkOr { option, err } => self.lower_option_ok_or(expr, option, err),
             TExprKind::ResultAndThen { value, f } => self.lower_result_and_then(expr, value, f),
             TExprKind::ResultUnwrapOrElse { value, f } => self.lower_result_unwrap_or_else(expr, value, f),
+            TExprKind::ResultUnwrapOr { value, default } => self.lower_result_unwrap_or(expr, value, default),
             TExprKind::VecExtend { base, other } => {
                 let lowered = self.lower_expr(other)?;
                 let held = self.materialise(lowered, other.ty);
@@ -3196,6 +3197,38 @@ impl Builder<'_> {
         let carried = self.temp(in_args[1]);
         self.assign(carried, Rvalue::Read(Place { local, projections: vec![Projection::Field(err_slot)] }));
         self.assign(dest, Rvalue::Call { callee: callee_kind, args: vec![Operand::Copy(carried)] });
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(join);
+        Ok(Operand::Copy(dest))
+    }
+
+    /// `r.unwrap_or(default)`: the `Ok` payload, or `default` when the `Result`
+    /// is `Err`. The default is lowered before the tag is read, so whatever it
+    /// calls has run by the time either arm is chosen — rustc evaluates the
+    /// argument at the call, not inside the arm that reads it.
+    fn lower_result_unwrap_or(&mut self, expr: &TExpr, value: &TExpr, default: &TExpr) -> Result<Operand, ()> {
+        let operand = self.lower_expr(value)?;
+        let local = self.materialise(operand, value.ty);
+        let place = Place { local, projections: Vec::new() };
+        let prelude = self.store.prelude.ok_or(())?;
+        let ok_slot = self.payload_slot(value.ty, prelude.ok)?;
+        let fallback = self.lower_expr(default)?;
+        let fallback = self.materialise(fallback, default.ty);
+        let (_, in_args) = self.res.decompose(value.ty).ok_or(())?;
+        let tag = self.temp(Ty::Int(IntTy::I32));
+        self.assign(tag, Rvalue::Discriminant(place));
+        let is_ok = self.temp(Ty::Bool);
+        self.assign(is_ok, Rvalue::Binary(BinOp::Eq, Operand::Copy(tag), Operand::Int(prelude.ok as i128, Ty::Int(IntTy::I32))));
+        let (ok_bb, err_bb, join) = (self.new_block(), self.new_block(), self.new_block());
+        let dest = self.temp(expr.ty);
+        self.terminate(Terminator::Switch { cond: Operand::Copy(is_ok), then_bb: ok_bb, else_bb: err_bb });
+        self.switch_to(ok_bb);
+        let payload = self.temp(in_args[0]);
+        self.assign(payload, Rvalue::Read(Place { local, projections: vec![Projection::Field(ok_slot)] }));
+        self.assign(dest, Rvalue::Use(Operand::Copy(payload)));
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(err_bb);
+        self.assign(dest, Rvalue::Use(Operand::Copy(fallback)));
         self.terminate(Terminator::Goto(join));
         self.switch_to(join);
         Ok(Operand::Copy(dest))

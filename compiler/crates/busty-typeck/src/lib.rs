@@ -462,6 +462,10 @@ pub enum TExprKind {
     ResultAndThen { value: Box<TExpr>, f: Box<TExpr> },
     /// `r.unwrap_or_else(f)`: the `Ok` payload, or `f(error)`.
     ResultUnwrapOrElse { value: Box<TExpr>, f: Box<TExpr> },
+    /// `r.unwrap_or(default)`: the `Ok` payload, or `default` when the `Result`
+    /// is `Err`. The default is a value, not a function: rustc evaluates it at
+    /// the call, before the tag is read, so its side effects happen either way.
+    ResultUnwrapOr { value: Box<TExpr>, default: Box<TExpr> },
     /// `s.trim()`: the text with ASCII whitespace stripped from both ends.
     StrTrim(Box<TExpr>),
     /// `s.starts_with(p)` / `ends_with(p)` / `contains(p)`: a byte-wise test
@@ -1276,6 +1280,9 @@ fn shift_expr(expr: &mut TExpr) {
         TExprKind::OptionOkOr { option, err } => { shift_expr(option); shift_expr(err); }
         TExprKind::ResultAndThen { value, f } | TExprKind::ResultUnwrapOrElse { value, f } => {
             shift_expr(value); shift_expr(f);
+        }
+        TExprKind::ResultUnwrapOr { value, default } => {
+            shift_expr(value); shift_expr(default);
         }
         TExprKind::StrTrim(inner) | TExprKind::CowIntoOwned(inner) => shift_expr(inner),
         TExprKind::StrTest { base, pat, .. } => { shift_expr(base); shift_expr(pat); }
@@ -8658,6 +8665,28 @@ self.is_place(base)
                         kind: TExprKind::Ok { value: Box::new(receiver_expr) },
                     });
                 }
+            }
+            // `Result::unwrap_or(default)`: the `Ok` payload, or `default` when
+            // the `Result` is `Err`. The default is a value, and rustc evaluates
+            // it at the call — its side effects happen on the `Ok` path too — so
+            // this is a value passed to a selection, never a body run in the arm
+            // that reads it. A default of another type is the usual mismatched-
+            // types error.
+            _ if name == "unwrap_or"
+                && args.len() == 1
+                && self.store.prelude.is_some_and(|prelude| {
+                    self.res.decompose(base_ty).is_some_and(|(template, params)| template == prelude.result && params.len() == 2)
+                }) =>
+            {
+                let Some((_, params)) = self.res.decompose(base_ty) else { return Err(()) };
+                let ok_ty = params[0];
+                let default = self.check_expr_temp_ok(&args[0], Some(ok_ty))?;
+                let default = self.coerce(span, ok_ty, default)?;
+                return Ok(TExpr {
+                    ty: ok_ty,
+                    span,
+                    kind: TExprKind::ResultUnwrapOr { value: Box::new(receiver_expr), default: Box::new(default) },
+                });
             }
             // `Result::map` / `map_err`: the payload-transforming halves of the
             // `Result` surface, the same shape `Option::map` takes below. The
@@ -18795,6 +18824,9 @@ impl Finalize<'_> {
             TExprKind::OptionOkOr { option, err } => { self.expr(option, false); self.expr(err, false); }
             TExprKind::ResultAndThen { value, f } | TExprKind::ResultUnwrapOrElse { value, f } => {
                 self.expr(value, false); self.expr(f, false);
+            }
+            TExprKind::ResultUnwrapOr { value, default } => {
+                self.expr(value, false); self.expr(default, false);
             }
             TExprKind::StrTrim(inner) | TExprKind::CowIntoOwned(inner) => self.expr(inner, false),
             TExprKind::StrTest { base, pat, .. } => { self.expr(base, false); self.expr(pat, false); }
