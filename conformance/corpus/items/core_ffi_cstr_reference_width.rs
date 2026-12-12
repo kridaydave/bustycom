@@ -1,5 +1,5 @@
 // kind = "pass"
-// stdout = "16 8 16\n16\n"
+// stdout = "16 8 16\n16 16\n16\n"
 // exit = 0
 //
 // `core::ffi::CStr` has no size, and a *reference* to it is therefore wide:
@@ -23,6 +23,11 @@ fn main() {
         core::mem::size_of::<&core::ffi::CStr>(),
         core::mem::align_of::<&core::ffi::CStr>(),
         core::mem::size_of::<Option<&core::ffi::CStr>>(),
+    );
+    println!(
+        "{} {}",
+        core::mem::size_of::<*const core::ffi::CStr>(),
+        core::mem::size_of::<*mut core::ffi::CStr>(),
     );
     println!("{}", core::mem::size_of::<Holder>());
 }

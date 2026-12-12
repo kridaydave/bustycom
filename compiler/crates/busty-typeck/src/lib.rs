@@ -68,11 +68,23 @@ fn names_unsized_cstr(ty: &TySrc) -> bool {
                 && rest[..rest.len() - 1].contains(&"ffi".to_owned())
         }
         TySrc::Array { elem, .. } => names_unsized_cstr(elem),
-        // A reference is a *value* with a size of its own — rustc's `&CStr` is a
-        // wide pointer, 16 bytes — so a type argument that is a reference to
-        // `CStr` is sized and is not this case. `[&CStr; 2]` and `Option<&CStr>`
-        // follow the same rule through their element.
-        TySrc::App { args, .. } => args.iter().any(names_unsized_cstr),
+        // A bare slice is unsized whatever its element is, and rustc requires a
+        // slice's element to be sized on top of that: `size_of::<[CStr]>()` is
+        // `E0277` there rather than the 16 a slice's pair of words would give.
+        TySrc::Slice { of, .. } => names_unsized_cstr(of),
+        // A reference is a *value* with a width of its own — rustc's `&CStr` is a
+        // wide pointer, 16 bytes — so a reference to `CStr` is sized and is not
+        // this case. A reference to a *slice* keeps the slice's element rule:
+        // `&[CStr]` is `E0277` in rustc too, while `&[u8]` is 16.
+        TySrc::Ref { of, .. } => match &**of {
+            TySrc::Slice { of: elem, .. } => names_unsized_cstr(elem),
+            _ => false,
+        },
+        // `Option<CStr>` is unsized in rustc and is this case; `Box<CStr>` is not
+        // (`Box` is a pointer, 16 bytes for an unsized pointee, and this build's is
+        // one word), so it is refused by name where the type is built rather than
+        // answered with 8 here.
+        TySrc::App { name, args } => name != "Box" && args.iter().any(names_unsized_cstr),
         _ => false,
     }
 }
@@ -16615,7 +16627,7 @@ self.is_place(base)
                 self.diags.error(
                     Code::TRAIT_NOT_IMPLEMENTED,
                     span,
-                    "the size for values of type `CStr` cannot be known at compilation time: a call's type argument is `Sized`, and `core::ffi::CStr` is not".to_owned(),
+                    "the size for values of type `[i8]` cannot be known at compilation time: `core::ffi::CStr` is an unsized slice of `c_char`, and a call's type argument is `Sized`".to_owned(),
                 );
                 return Err(());
             }

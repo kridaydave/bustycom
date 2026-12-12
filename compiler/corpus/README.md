@@ -1600,7 +1600,9 @@ because they are runtime behaviour this layer deliberately does not implement:
   is gated on, is refused by name for the same reason. A crate whose SIMD path is
   behind that attribute therefore stops where it asks for the feature.
 - **`core::ffi::CStr` has no size**, reached as `std::ffi::CStr` too, and the two
-  are one type (`core_arch_ffi_std_paths`). rustc's is an unsized slice of bytes
+  are one type (`core_arch_ffi_std_paths`). The *widths* below are the model's —
+  `&CStr` and `*const CStr` are 16 bytes in `size_of`/`align_of` as rustc's are —
+  and no such value exists here to measure. rustc's is an unsized slice of bytes
   behind a reference and this build has no unsized type beyond `str`, so a `CStr`
   is a name and not a value: a `CStr` field is refused by name, no operation on one
   is declared, and a call whose *written* type argument is `core::ffi::CStr` or
@@ -1611,20 +1613,28 @@ because they are runtime behaviour this layer deliberately does not implement:
   may declare its own; the qualified path is what identifies the prelude's, so
   `use core::ffi::CStr; size_of::<CStr>()` still answers 0. A *reference* to it is
   the wide pointer rustc's is — `&CStr` is 16 bytes at alignment 8, `Option<&CStr>`
-  16, `*const CStr` 16, and a struct holding one is 16
-  (`core_ffi_cstr_reference_width`) — and a `CStr` by value is refused as "a
-  parameter of the zero-sized type `CStr`" where rustc is `E0277`.
+  16, `*const CStr` and `*mut CStr` 16, and a struct holding one is 16
+  (`core_ffi_cstr_reference_width`) — a bare slice `[CStr]` and `&[CStr]` are
+  `E0277` as rustc has them, `Box<CStr>` is refused by name ("a `Box` of a
+  zero-sized type"), and a `CStr` by value is refused as "a parameter of the
+  zero-sized type `CStr`" where rustc is `E0277`. **An ADT that arrives through a
+  metadata image keeps its natural alignment**, because the image carries no
+  attributes — a quiet difference that is a wall still to build, named here rather
+  than left to be found.
 - **`#[repr(align(N))]` is honoured in the layout model, and the emitted code does
-  not honour it yet.** The value travels onto the ADT and both `align_of` and
-  `size_of` read it, so it reaches containers — and every `repr` attribute on the
-  item is read, so `#[repr(C)]` and `#[repr(align(N))]` written on separate lines
-  (libc's spelling) keep both (`align_in_a_second_repr`). What it does **not** do is
-  place the value on an N-byte boundary: an object of a 16-aligned type still sits
-  at an address 8 (mod 16), on the native encoder and on the LLVM path alike. A
-  program here cannot tell, because no cast from a pointer to an integer exists and
-  there is no `transmute` and no FFI — the alignment is a fact about the model and
-  not about the machine, and whoever adds one of those three has to come back to
-  this. Two walls remain, both by name:
+  not honour it yet — which a program *can* see.** The value travels onto the ADT
+  and both `align_of` and `size_of` read it, so it reaches containers, and every
+  `repr` attribute on the item is read, so `#[repr(C)]` beside `#[repr(align(N))]`
+  on separate lines (libc's spelling) keeps both (`align_in_a_second_repr`); a
+  repeated `align` takes the last, as rustc does. What it does **not** do is place
+  the value on an N-byte boundary: an object of a 16-aligned type sits at an address
+  8 (mod 16) on the native encoder and on the LLVM path, and
+  `(&arr[0..2]).as_ptr() as usize % 16` prints **8** where rustc prints **0**. A
+  pointer-to-integer cast does exist in this build (through a slice's `as_ptr`), so
+  the divergence is observable and is stated rather than denied: `align_of` and
+  `size_of` are facts about the model, and the machine does not follow them yet.
+  Whoever teaches the encoders to pad and align has to remove this paragraph. Two
+  walls remain, both by name:
   `align` on an *enum* is refused (this build's enum layout is a tag and a payload
   it chooses), and an ADT from a metadata image keeps its natural alignment, because
   the image carries no attributes and a dependent's `align_of` would otherwise

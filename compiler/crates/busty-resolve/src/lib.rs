@@ -8749,6 +8749,20 @@ fn ty_of(
             let Some(pointee) = ty_of(store, res, module, &args[0], scope, what, span, diags) else {
                 return None;
             };
+            // A `Box` of a type with no size is a two-word pointer in rustc — data
+            // beside a length — and this build's `Box<T>` is one word. Refused by
+            // name rather than laid out at 8 where rustc says 16; the message says
+            // which half is missing.
+            if let Ty::Adt(def) = pointee {
+                if res.layouts.get(def).is_some_and(|layout| layout.no_size) {
+                    refusal(
+                        diags,
+                        span,
+                        "a `Box` of a type with no size (`Box<core::ffi::CStr>`): rustc's is a two-word pointer and this build's `Box<T>` is one word",
+                    );
+                    return None;
+                }
+            }
             let pointee = match pointee {
                 // Monomorphisation substitutes a parameter in a signature; a
                 // pointee row is a type the substitution rewrites, and this build
@@ -9243,6 +9257,7 @@ fn aggregate_elements(res: &Resolution, ty: Ty) -> u64 {
 /// answers only the first of a path, so a lookup keyed on it would drop the
 /// alignment without a word.
 fn repr_align(attrs: &busty_syntax::Attrs) -> u64 {
+    let mut align = 0;
     for attr in &attrs.list {
         if attr.path != "repr" {
             continue;
@@ -9252,12 +9267,14 @@ fn repr_align(attrs: &busty_syntax::Attrs) -> u64 {
             let Some(inner) = rest.trim().strip_prefix('(').and_then(|rest| rest.strip_suffix(')')) else { continue };
             // rustc refuses an `align(0)` and a non-power-of-two; `classify`
             // refuses those by name, so a number that reaches here is a legal one.
+            // The *last* one wins, which is rustc's rule for a repeated `align`:
+            // `#[repr(align(16))] #[repr(align(32))]` is 32-aligned there.
             if let Ok(n) = inner.trim().parse::<u64>() {
-                return n;
+                align = n;
             }
         }
     }
-    0
+    align
 }
 
 /// One struct or enum, with its fields resolved.
