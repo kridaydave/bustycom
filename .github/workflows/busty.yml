@@ -53,7 +53,7 @@ jobs:
     # minutes, not hold a merge open. (It does not cover a worker that is offline —
     # a queued job has no timeout — so an offline box is an alerting problem, not
     # a workflow one.)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
