@@ -2293,7 +2293,7 @@ const RUNTIME_LEAVES: &[&str] = &[
     "busty_btree_remove", "busty_btree_len", "busty_btree_key_at", "busty_btree_val_at",
     "busty_btree_free", "busty_str_replace", "busty_str_trim", "busty_str_test",
     "busty_catch_longjmp", "busty_fmt_f32", "busty_fmt_f64",
-    "busty_fmt_f32_debug", "busty_fmt_f64_debug",
+    "busty_fmt_f32_debug", "busty_fmt_f64_debug", "busty_fmt_str_spec",
 ];
 
 fn is_libc_name(name: &str) -> bool {
