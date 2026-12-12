@@ -6734,7 +6734,11 @@ self.is_place(base)
             // from the left operand: `t += &y` names `y`'s type, and asking `&y`
             // to be a `t` is the mismatch this arm would invent. The forwarding
             // below settles it from the reference's own pointee.
-            (None, Ty::Int(_)) if !matches!(op, BinOp::Shl | BinOp::Shr) && !matches!(right.kind, busty_syntax::ExprKind::Ref { .. }) => {
+            (None, Ty::Int(_))
+                if !matches!(op, BinOp::Shl | BinOp::Shr)
+                    && !matches!(right.kind, busty_syntax::ExprKind::Ref { .. })
+                    && !self.names_a_reference(right) =>
+            {
                 self.check_expr(right, Some(left_ty))?
             }
             _ => self.check_expr(right, None)?,
@@ -14172,6 +14176,37 @@ self.is_place(base)
         Ok(Some(self.check_expr(&desugared, Some(Ty::Unit))?))
     }
 
+    /// Whether this expression is a name bound to a reference: its operand type is
+    /// the reference's own pointee, so the other side of an operator must not name it.
+    fn names_a_reference(&self, expr: &ExprTree) -> bool {
+        let ExprKind::Path(payload) = &expr.kind else { return false };
+        if payload.segments.len() != 1 {
+            return false;
+        }
+        self.lookup_local(&payload.segments[0]).is_some_and(|local| {
+            matches!(
+                self.representative(self.locals[local as usize].ty),
+                Ty::PrimRef { .. } | Ty::Ref { .. }
+            )
+        })
+    }
+
+    /// Whether this expression is a single name bound to a sequence — a slice, an
+    /// array or a vector. Read from the bindings only, so nothing is reported here.
+    fn local_is_sequence(&self, expr: &ExprTree) -> bool {
+        let ExprKind::Path(payload) = &expr.kind else { return false };
+        if payload.segments.len() != 1 {
+            return false;
+        }
+        match self.lookup_local(&payload.segments[0]) {
+            Some(local) => matches!(
+                self.representative(self.locals[local as usize].ty),
+                Ty::Slice { .. } | Ty::Array { .. } | Ty::Vec { .. }
+            ),
+            None => false,
+        }
+    }
+
     /// `for i in r` over a `Range<T>` held in a local: the walk `0..4` written in the
     /// `in` position builds, read from the range's own two fields. `None` when the
     /// value is not a range, so every other shape reaches the surface below.
@@ -14447,6 +14482,56 @@ self.is_place(base)
                     TExprKind::ForSlice { var, slice: Box::new(bytes), by_ref: false, body }
                 }
             }
+            // `for x in v.iter()`: rustc's item is `&T`, the same borrow `for x in
+            // &v` binds, so the loop reads the elements where they are instead of
+            // copying them — `*x` and a write through the binding are the shapes a
+            // caller writes. A receiver that is not a name (a chain, a call) has no
+            // such view here and falls to the surface below.
+            ExprKind::MethodCall(payload)
+                if payload.args.is_empty()
+                    && payload.name == "iter"
+                    && self.local_is_sequence(&payload.receiver) =>
+            {
+                let MethodCallExpr { receiver, .. } = &**payload;
+                let (place, ty) = self.check_place(receiver)?;
+                let (elem, slice) = match self.representative(ty) {
+                    Ty::Vec { elem } => (
+                        elem,
+                        TExpr {
+                            ty: Ty::Slice { elem, mutable: false },
+                            span,
+                            kind: TExprKind::MakeSlice { place, mutable: false, elem, len: 0 },
+                        },
+                    ),
+                    Ty::Array { elem, len } => (
+                        elem,
+                        TExpr {
+                            ty: Ty::Slice { elem, mutable: false },
+                            span,
+                            kind: TExprKind::MakeSlice { place, mutable: false, elem, len },
+                        },
+                    ),
+                    Ty::Slice { elem, .. } => (
+                        elem,
+                        TExpr { ty: Ty::Slice { elem, mutable: false }, span, kind: TExprKind::Read { place } },
+                    ),
+                    other => {
+                        refusal(self.diags, span, &format!("a `for` loop over `{}.iter()`", self.shown(other)));
+                        return Err(());
+                    }
+                };
+                let (var_ty, by_ref) = match elem {
+                    ElemTy::Adt(def) => (Ty::Ref { def, mutable: false }, true),
+                    other => (Ty::PrimRef { elem: other, mutable: false }, true),
+                };
+                let var = self.open_loop_binding(binding, var_ty, span, by_ref);
+                TExprKind::ForSlice {
+                    var,
+                    slice: Box::new(slice),
+                    by_ref,
+                    body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false },
+                }
+            }
             _ => {
                 // A value of a type with its own `impl Iterator`: the loop is the
                 // user's `next` desugared, before any builtin shape is considered.
@@ -14534,15 +14619,16 @@ self.is_place(base)
                         return Err(());
                     }
                 };
-                // rustc binds `&T`, not `T`: a struct's element is bound by
-                // reference so a write through the binding is refused exactly where
-                // rustc refuses it rather than landing in a copy of the element. A
-                // scalar element has no `&T` type in this build, and a copy of one
-                // reads the same; the binding is made immutable so an assignment to
-                // it cannot land in a copy and disappear.
+                // rustc binds `&T`, not `T`: a slice read from a borrowed sequence
+                // yields its elements by reference, so `*x` and a method on `x` are
+                // the same shapes rustc compiles and a write through the binding is
+                // refused where rustc refuses it rather than landing in a copy. A
+                // scalar element was bound by value for want of a `&T` for a number
+                // — that type exists (`Ty::PrimRef`), and the copy was a wrong type
+                // on a legal program: `for x in &v { total += *x }` was `E0614`.
                 let (var_ty, by_ref) = match elem {
                     ElemTy::Adt(def) => (Ty::Ref { def, mutable: false }, true),
-                    other => (other.ty(), false),
+                    other => (Ty::PrimRef { elem: other, mutable: false }, true),
                 };
                 let var = self.open_loop_binding(binding, var_ty, span, by_ref);
                 TExprKind::ForSlice { var, slice: Box::new(slice), by_ref, body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
