@@ -7,14 +7,14 @@
     "sha256": "60cb49ac68167784fb8af68cf1e4a7a904d5c55c0e1252ebdde29215fcc33233"
   },
   "compilers": {
-    "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)",
-    "cargo": "cargo 1.99.0 (5f94df478 2026-08-27)",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
     "bustc": "rustc 1.99.0 (busty compiler 0.1.0)",
-    "bustc_sha256": "1eaf78433f7a1355"
+    "bustc_sha256": "7cb248d83e7206f2"
   },
-  "host": "cox.local",
-  "measured_at": "2026-12-12T17:20:28Z",
-  "run_s": 321.0,
+  "host": "runnervmdxvd2",
+  "measured_at": "2026-12-12T17:37:44Z",
+  "run_s": 231.1,
   "totals": {
     "cases": 639,
     "passed": 592,
