@@ -2825,9 +2825,14 @@ impl Resolution {
         }
         // `Iterator` likewise: the vector a chain collects into is this
         // build's materialised iterator, so it implements the trait its
-        // consumers (`next`, the adapters) are answered from.
-        if self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "Iterator") {
-            return self.builtin_iter_item(ty).is_some();
+        // consumers (`next`, the adapters) are answered from. It is the one of
+        // the two a crate *also* implements itself, so the builtin answer is
+        // only the first: a type with its own `impl Iterator` is asked of the
+        // impls below rather than refused because it is not a vector.
+        if self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "Iterator")
+            && self.builtin_iter_item(ty).is_some()
+        {
+            return true;
         }
         // `Cow<str>: Display`: the checker's `CowView` answers a format
         // argument holding one, and no declared body can write that view,

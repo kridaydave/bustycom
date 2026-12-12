@@ -1026,6 +1026,19 @@ pub mod core {
             fn into_iter(self) -> Self::IntoIter;
         }
 
+        /// `core::iter::Rev`: the adapter a reversed walk is named by, holding the
+        /// iterator it reverses. It is a declaration and not a lowering — its
+        /// `next` is `I::next_back`, which belongs to `DoubleEndedIterator`, and
+        /// that trait is not built here yet — so a crate may name `Rev<I>` in a
+        /// signature while a call that would walk one is still refused by name.
+        ///
+        /// It exists because naming it is a wall of its own: a crate that writes
+        /// `use core::iter::Rev;` is refused at the import, before any of the shapes
+        /// behind it are reached, and `memchr` writes exactly that on its first line.
+        pub struct Rev<I> {
+            iter: I,
+        }
+
 
         /// One value, as a vector of one — rustc's `iter::once` in the materialised
         /// model this build's adapters use: a build script chains it with the
