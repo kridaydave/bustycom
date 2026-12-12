@@ -1,0 +1,29 @@
+# Cases the LLVM backend fails on master, and the diagnostic each fails with.
+#
+# The `in-process` job reads this list, and the list is a quarantine, not an
+# exemption. It fails on a case that is not here, on a case that is here and now
+# fails with a different diagnostic, and on a case that is here and no longer
+# fails at all — that last one so a fix cannot leave a stale line behind that
+# would hide the defect coming back.
+#
+#   <case> <reason> <signature>
+#
+# `reason` is the corpus's own verdict reason (`wrong-code`, `mismatch`);
+# `signature` is `code:BUSTY00N` when the build refused, or `exit:-N` for the
+# signal a program the build produced died with. A space separates the three
+# fields, and none of them contains a space.
+#
+# Each of the five is the LLVM backend's IR emitter, not the corpus and not the
+# in-process assembler: the same five fail through the subprocess path with
+# `llc` as a child. The native encoder passes all five.
+#
+#   expr/ptr_arith                emits `sext i64 2 to i64`; llc rejects the cast
+#   expr/option_result_and_then   declares an i64 where the use expects i32
+#   expr/str_replace              calls `@busty_str_replace`, which the LLVM backend never emits
+#   str/str_replace_tostring      the same missing runtime symbol
+#   expr/float_bits               the program the build produces segfaults after two of six lines
+conformance/corpus/expr/float_bits.rs mismatch exit:-11
+conformance/corpus/expr/option_result_and_then.rs wrong-code code:BUSTY001
+conformance/corpus/expr/ptr_arith.rs wrong-code code:BUSTY001
+conformance/corpus/expr/str_replace.rs wrong-code code:BUSTY001
+conformance/corpus/str/str_replace_tostring.rs wrong-code code:BUSTY001

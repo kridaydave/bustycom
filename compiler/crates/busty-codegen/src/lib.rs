@@ -5708,11 +5708,17 @@ fn place_address(
     let Some(mut ty) = item.mir.locals.get(place.local.0 as usize).copied() else {
         return Err(format!("a place names local {}, which is not declared", place.local.0));
     };
+    // A place of a type with no storage — a zero-sized struct, `()` — has no
+    // slot to address, and rustc's answer for `&zst` is a dangling pointer at
+    // the type's own alignment: nothing can be loaded or stored through it, so
+    // no address is ever read. A method call on a unit struct is the shape that
+    // needs one (`impl Cites for Marker { fn get(&self) .. }`): the callee's
+    // `&self` is this word.
     if item.llvm(ty) == "void" {
-        return Err(format!(
-            "a place is taken of a `{}`, which has no storage in this build",
-            ty.name()
-        ));
+        let align = ty_shape(item, ty).1.max(1);
+        let temp = temps.next();
+        ir.push_str(&format!("  %{temp} = inttoptr i64 {align} to ptr\n"));
+        return Ok((format!("%{temp}"), ty));
     }
     let mut pointer = format!("%l{}", place.local.0);
     for projection in &place.projections {

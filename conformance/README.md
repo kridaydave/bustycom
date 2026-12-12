@@ -85,6 +85,17 @@ A manifest below the case root is a second crate, and the case builds it: a
 dependency. `corpus/crate/path_dependency/` is the shape — `helper/Cargo.toml` beside
 the crate that declares `helper = { path = "helper" }`.
 
+The manifest is trusted as written, and nothing outside the case is checked: a
+`[dependencies]` entry with a `path`, a `[patch]` section, a `[lib] path` and a
+`[package] build` script are followed wherever they point, so a case can build against
+a crate that lives outside its own directory and can cause a script of its own to run.
+The script runs before the crate is compiled and its effects — the environment it sets,
+the files it writes — are the case's, which is not a wider trust boundary but a wider
+statement than "a case's binary is run": a case is code this rig executes, earlier than
+its binary does. A `.rs` file the case holds is staged at the path it holds even when
+it is a symbolic link, and the bytes it points at are what the crate compiles, which
+is the reading module files have always had.
+
 Nothing under `corpus/` is invisible. A `.rs` file anywhere but
 `corpus/<category>/<name>.rs` or inside `corpus/<category>/<name>/` — at the root, or
 one directory too deep — is an error, and so is any other file in the tree except a

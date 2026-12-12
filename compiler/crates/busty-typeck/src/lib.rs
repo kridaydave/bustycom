@@ -2724,6 +2724,40 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// The opaque row a function's `-> impl Trait` return type was registered
+    /// as, if it declares one. The registered signature carries the concrete
+    /// type its body settled to, because that is what MIR and codegen lay out;
+    /// a call's answer is the opaque, because that is all a caller may name.
+    fn opaque_of(&self, owner: DefId) -> Option<u32> {
+        self.res.opaques.iter().position(|info| info.owner == owner).map(|id| id as u32)
+    }
+
+    /// What a call to `def` answers as a type: the opaque the declaration wrote
+    /// when it wrote `impl Trait`, and the signature's own type otherwise. The
+    /// opaque's settled type is still what everything downstream reads
+    /// ([`Self::representative`]), so a caller may call its bounds' methods and
+    /// pass it on — it just may not look inside it.
+    fn call_answer(&self, def: DefId, ret: Ty) -> Ty {
+        match self.opaque_of(def) {
+            Some(id) => Ty::Opaque(id),
+            None => ret,
+        }
+    }
+
+    /// How an opaque return type reads in a diagnostic: `impl Trait`, by the
+    /// first bound it was written with — the spelling rustc prints
+    /// (`impl PartialEq`). `shown` resolves the row to the concrete type, which
+    /// is exactly what this one must not print.
+    fn opaque_text(&self, id: u32) -> String {
+        match self.res.opaques.get(id as usize).and_then(|info| info.bounds.first()) {
+            Some(bound) if bound.call.is_some() => "impl Fn".to_owned(),
+            Some(bound) if bound.trait_def != 0 => {
+                format!("impl {}", self.res.trait_name(self.store, bound.trait_def))
+            }
+            _ => "impl Trait".to_owned(),
+        }
+    }
+
     /// Settle an opaque return type to the concrete type its owner's tail
     /// answered, checking the bounds it was written with as rustc checks
     /// them at the `impl Trait` site. Called once per opaque, from the
@@ -2958,16 +2992,20 @@ impl<'a> Checker<'a> {
             _ => (None, b),
         };
         if let Some(id) = opaque {
+            let ours = self.res.opaques.get(id as usize).map(|info| info.owner) == Some(self.owner);
+            if !ours {
+                // A caller meets an opaque it does not own. The answer is the
+                // opaque — never the type behind it, which is what made
+                // `-> impl Trait` transparent to the caller — and the body is
+                // retried once the owner has settled it.
+                self.opaque_needed = true;
+                return Some(Ty::Opaque(id));
+            }
             if matches!(other, Ty::Opaque(_)) {
                 self.opaque_needed = true;
                 return Some(other);
             }
-            let owner = self.res.opaques.get(id as usize).map(|info| info.owner);
-            if owner == Some(self.owner) {
-                self.settle_opaque(id, other);
-            } else {
-                self.opaque_needed = true;
-            }
+            self.settle_opaque(id, other);
             return Some(other);
         }
         // A projection over an argument that is not settled yet, meeting a
@@ -3260,7 +3298,15 @@ impl<'a> Checker<'a> {
 
     fn expect(&mut self, span: Span, ty: Ty, expected: Option<Ty>) -> Result<Ty, ()> {
         match expected {
-            None => Ok(self.representative(ty)),
+            // An opaque return type stays the caller's view of it. Resolving it
+            // here is what made `impl Trait` transparent to every expression in a
+            // position with no expectation of its own (`let p = make_point();`):
+            // the binding holds `impl Trait`, and only a field access has to say
+            // so (E0609).
+            None => match ty {
+                Ty::Opaque(_) => Ok(ty),
+                _ => Ok(self.representative(ty)),
+            },
             Some(expected) => {
                 // A diverging expression keeps `!` where the position has no type of
                 // its own yet — an open slot, which is what a closure that declared
@@ -3795,9 +3841,27 @@ impl<'a> Checker<'a> {
         self.subst.get(index).copied()
     }
 
+    /// An opaque `impl Trait` return type is the caller's to hold and to use
+    /// through its bounds, never to look inside: the concrete type behind it
+    /// belongs to the declaring body, and reading a field of it is rustc's
+    /// E0609. `representative` resolves the opaque for everything else — a
+    /// method call, a layout, a coercion — so a field access is the one place
+    /// opacity has to be honoured, and it has to be honoured before that
+    /// resolution erases the type.
+    fn refuse_opaque_field(&mut self, ty: Ty, field: &FieldName, span: Span) -> Result<(), ()> {
+        let Ty::Opaque(id) = ty else { return Ok(()) };
+        self.diags.error(
+            Code::NO_FIELD,
+            span,
+            format!("no field `{}` on type `{}`", field.describe(), self.opaque_text(id)),
+        );
+        Err(())
+    }
+
     /// One field of a type this crate declares: its LLVM slot and its type, with
     /// the type's own instantiation substituted in.
     fn field_of(&mut self, ty: Ty, field: &FieldName, span: Span) -> Result<(u32, Ty), ()> {
+        self.refuse_opaque_field(ty, field, span)?;
         // A tuple's fields are its positions: `.0` is the first element, and a
         // name (`t.x`) is rustc's E0609 on a tuple. A reference to a tuple
         // reads the same fields: `t.0` on `t: &(u64, u64)` (ryu's `mul`
@@ -4202,7 +4266,12 @@ self.is_place(base)
                             );
                             return Err(());
                         }
-                        other => other,
+                        // An inferred binding keeps the initializer's own type, so
+                        // an opaque `impl Trait` stays opaque in it: rustc's
+                        // `let p = make_point(); p.x` is E0609, and resolving the
+                        // binding to the concrete type here is what made the
+                        // opaque transparent.
+                        _ => init.ty,
                     },
                 };
                 self.locals.push(LocalDecl {
@@ -6294,7 +6363,8 @@ self.is_place(base)
                 }
                 self.require_unsafe_callee(def, span)?;
                 let (shape, checked, inst) = self.bind_generics(&sig, def, type_args, args, span)?;
-                return Ok(TExpr { ty: shape.ret, span, kind: TExprKind::Call { callee: def, inst, args: checked } });
+                let ty = self.call_answer(def, shape.ret);
+                return Ok(TExpr { ty, span, kind: TExprKind::Call { callee: def, inst, args: checked } });
             }
             // A path that names a private type is that type's privacy error, not
             // "cannot find value": rustc reports the constructor of a private tuple
@@ -6428,7 +6498,8 @@ self.is_place(base)
             self.diags.error(Code::ASSOC_TYPE_MISMATCH, span, message);
             return Err(());
         }
-        Ok(TExpr { ty: sig.ret, span, kind: TExprKind::Call { callee: def, inst, args: checked } })
+        let ty = self.call_answer(def, sig.ret);
+        Ok(TExpr { ty, span, kind: TExprKind::Call { callee: def, inst, args: checked } })
     }
 
     /// `iter::once(value)`: a one-item vector, which is this build's model of
@@ -7798,7 +7869,8 @@ self.is_place(base)
         if let Some(id) = self.res.builtins.methods.get(&method.def).copied() {
             return Ok(TExpr { ty: sig.ret, span, kind: TExprKind::Intrinsic { id, receiver: None, args: checked } });
         }
-        Ok(TExpr { ty: sig.ret, span, kind: TExprKind::Call { callee: method.def, inst, args: checked } })
+        let ty = self.call_answer(method.def, sig.ret);
+        Ok(TExpr { ty, span, kind: TExprKind::Call { callee: method.def, inst, args: checked } })
     }
 
     /// The method `name` on `ty` that applies, with the instantiation it is called
@@ -13667,6 +13739,7 @@ self.is_place(base)
                 let FieldExpr { base, field, field_span } = &**payload;
 {
                 let (mut place, base_ty) = self.check_place(base)?;
+                self.refuse_opaque_field(base_ty, field, *field_span)?;
                 let mut base_ty = self.representative(base_ty);
                 base_ty = match base_ty {
                     Ty::Ref { def, .. } => {
@@ -17354,6 +17427,7 @@ self.function_item_of(segments)
                     // base's value is read once and the field out of that.
                     let read_text = field_text(base, field);
                     let base = self.check_expr(base, None)?;
+                    self.refuse_opaque_field(base.ty, field, *field_span)?;
                     let base_ty = self.representative(base.ty);
                     let (base_ty, deref) = match self.pattern_pointee(base_ty) {
                         Some(pointee) => (pointee, true),
@@ -18402,7 +18476,7 @@ self.function_item_of(segments)
                 (Ty::Never, TExprKind::Continue)
             }
             ExprKind::Fmt(payload) => {
-                let FmtExpr { target, pieces } = &**payload;
+                let FmtExpr { target, pieces, .. } = &**payload;
 {
                 let fallback = &self.res.builtins;
                 let Some(formatter) = fallback.formatter else {
@@ -18740,6 +18814,15 @@ impl Finalize<'_> {
     /// it names: this is the step where `Pair<?0>` turns into the clone codegen has
     /// a layout for.
     fn resolve(&mut self, ty: Ty) -> Ty {
+        // An opaque `impl Trait` return type is laid out as the concrete type its
+        // declaration settled to: opacity was enforced where it matters, at the
+        // field access that would have looked inside it, and MIR and codegen read
+        // the type this body actually holds.
+        if let Ty::Opaque(id) = ty {
+            if let Some(settled) = self.res.opaques.get(id as usize).and_then(|info| info.settled) {
+                return self.resolve(settled);
+            }
+        }
         match self.representative(ty) {
             // An array or a slice whose element the checker left open settles on
             // rustc's fallback once the body is done: `i32` for an integer, `f64`
