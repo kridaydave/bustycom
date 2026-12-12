@@ -650,8 +650,41 @@ pub struct BodyData {
 /// instruction selection and 65535 do not, in both element widths tried. The
 /// boundary above it is not clean — 65537 assembles — so this is the last length
 /// below the first failure found, not the largest length that works. rustc accepts
-/// longer ones, which is why `compiler/corpus/README.md` names the bound.
+/// longer ones, which is why `compiler/corpus/README.md` names the bound. A length
+/// is written in a literal list, an annotation, a field or a signature — every
+/// place a length is *written* is this bound. A repeat's count is not written as
+/// elements and is held to [`MAX_REPEAT_LEN`] instead.
 pub const MAX_ARRAY_LEN: u64 = 65535;
+
+/// The most elements a repeat expression may be, past the [`MAX_ARRAY_LEN`] a
+/// written length is held to. `[v; N]` is one value and one length: the *native*
+/// backend fills the array with a loop over the length, so it is handed one store and
+/// never a node per element, and the array's type is a length it multiplies rather
+/// than a list it enumerates. The `llvm` backend keeps [`MAX_ARRAY_LEN`]: it hands its
+/// module to clang, whose X86 instruction selection dies on an array past 65535
+/// elements however the fill is written, and it refuses such a function by name. Measured on the release binary, `[0u8; 524288]` (the
+/// 512 kB buffer `[0u8; 512 * 1024]` writes), `[0u8; 1048576]` and `[0i64; 100000]`
+/// assemble in 0.41 s and read back the value at both ends and the middle, at a flat
+/// 5.9–6.1 MB of compiler memory. The count alone is not the ceiling that matters —
+/// see [`MAX_REPEAT_BYTES`] — it is the cheap bound a count is refused at before any
+/// element type is read.
+pub const MAX_REPEAT_LEN: u64 = 1_048_576;
+
+/// The most bytes of element a repeat expression may frame: `count * size_of(elem)`.
+///
+/// A repeat is materialized, and the native backend reserves the array's bytes for the
+/// local and again for each temp the value passes through — measured from the emitted
+/// prologue at **4.00x** the array's bytes (a 1 MiB array frames 4,195,696 bytes;
+/// 131072 bytes frames 525,488–535,520 depending on use). This ceiling keeps one
+/// array's frame at 4 MiB, inside a default 8 MiB stack; the largest accepted shape
+/// (`[0u8; 1048576]`) runs, and the first refused one (`[0u16; 524289]`) is refused by
+/// name rather than framed. `rustc` accepts shapes past this and dies at run time on a
+/// small stack — a named refusal is the honest answer while the frame factor is 4x.
+///
+/// This bounds one array; the frame bounds all of them. `native::lower`'s
+/// `MAX_FRAME_BYTES` refuses a function whose whole frame is past what a default stack
+/// holds, which is what catches two repeats that are each inside this budget.
+pub const MAX_REPEAT_BYTES: u64 = 1_048_576;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum TyKind {
