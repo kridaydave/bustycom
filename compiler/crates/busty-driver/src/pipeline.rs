@@ -6875,12 +6875,25 @@ mod tests {
         let inv = inv_for(&path, "--crate-type lib --emit=metadata");
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
-        // `align(8)` is the one attribute above that is *not* said out loud: it is
-        // honoured, and a warning here would be the old claim that this build does
-        // not read an alignment.
+        // `align(8)` is honoured in the layout this build writes — `align_of`,
+        // `size_of` and every container of the type answer it — but the metadata
+        // image has no field to carry an alignment, so `Aligned` is dropped from the
+        // image and named with the code that means a surface is not implemented.
+        // Said out loud for the old reason (that this build does not read an
+        // alignment) would be false; said out loud for this one is the point, so the
+        // test reads the drop and the neighbour that still crosses.
+        let dropped = s
+            .diags
+            .items()
+            .iter()
+            .find(|d| d.message.contains("`Aligned`"))
+            .unwrap_or_else(|| panic!("the aligned type is dropped from the image by name: {:?}", s.diags.items()));
+        assert_eq!(dropped.level, busty_diag::Level::Warning, "{}", dropped.message);
+        assert_eq!(dropped.code, Some(Code::UNSUPPORTED), "{}", dropped.message);
+        assert!(dropped.message.contains("no field to carry an alignment"), "{}", dropped.message);
         assert!(
-            !s.diags.items().iter().any(|d| d.message.contains("align")),
-            "an alignment is honoured rather than reported: {:?}",
+            !s.diags.items().iter().any(|d| d.message.contains("`Pair`")),
+            "a type at its members' alignment still crosses: {:?}",
             s.diags.items()
         );
         for named in ["#[inline]", "#[allow(unused)]", "#[rustfmt::skip]", "#[repr(u8)]"] {
