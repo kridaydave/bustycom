@@ -3063,6 +3063,11 @@ impl LlvmBackend {
                                         let (value, _) = value_of(item, &args[1], &mut temps, &mut ir)?;
                                         ir.push_str(&format!("  call void @busty_fmt_write_bool(ptr {f}, i1 {value})\n"));
                                     }
+                                    Intrinsic::WritePtr => {
+                                        let (f, _) = value_of(item, &args[0], &mut temps, &mut ir)?;
+                                        let (value, _) = value_of(item, &args[1], &mut temps, &mut ir)?;
+                                        ir.push_str(&format!("  call void @busty_fmt_write_ptr(ptr {f}, ptr {value})\n"));
+                                    }
                                     Intrinsic::WriteStrDebug => {
                                         let (f, _) = value_of(item, &args[0], &mut temps, &mut ir)?;
                                         let (s, sty) = value_of(item, &args[1], &mut temps, &mut ir)?;
@@ -5849,6 +5854,14 @@ fn cast_value(
             };
             ir.push_str(&format!("  %{temp} = {op} {from_llvm} {text} to {to_llvm}\n"));
         }
+        (Ty::Int(int), Ty::Char) => {
+            let op = match int.bits().cmp(&32u32) {
+                std::cmp::Ordering::Greater => "trunc",
+                std::cmp::Ordering::Less => "zext",
+                std::cmp::Ordering::Equal => return Ok(text.to_owned()),
+            };
+            ir.push_str(&format!("  %{temp} = {op} {from_llvm} {text} to {to_llvm}\n"));
+        }
         (Ty::Int(int), Ty::Float(_)) => {
             let op = match int.signed() {
                 true => "sitofp",
@@ -6697,6 +6710,10 @@ fn fmt_runtime(used: &[Intrinsic], wide_int: bool) -> String {
     if has(Intrinsic::WriteUint) {
         out.push_str(FMT_WRITE_UINT);
     }
+    if has(Intrinsic::WritePtr) {
+        out.push_str("@.fmt.ox = private unnamed_addr constant [3 x i8] c\"0x\\00\"\n");
+        out.push_str(FMT_WRITE_PTR);
+    }
     if wide_int {
         // The routine the two share, then the signed one that calls it.
         out.push_str("@.fmt.minus = private unnamed_addr constant [2 x i8] c\"-\\00\"\n");
@@ -7050,6 +7067,44 @@ entry:
 /// 128-bit remainder and written backwards into a stack buffer, because `printf`
 /// has no 128-bit integer to pass through its varargs. The 128-bit divide is
 /// LLVM's `udiv.i128`, which the backend turns into libgcc's `__udivti3`.
+/// A raw pointer as `{:?}` writes it: `0x` then the address in lowercase
+/// hex with no leading zeros (a null pointer is `0x0`). The nibbles are
+/// peeled off the end and written backwards, like the 128-bit decimal
+/// routine below, always emitting at least one digit.
+const FMT_WRITE_PTR: &str = r#"define internal void @busty_fmt_write_ptr(ptr %f, ptr %v) {
+entry:
+  call void @busty_fmt_append_raw(ptr %f, ptr @.fmt.ox, i64 2)
+  %addr = ptrtoint ptr %v to i64
+  %buf = alloca [18 x i8]
+  %end = getelementptr inbounds [18 x i8], ptr %buf, i64 0, i64 18
+  %p = alloca ptr
+  store ptr %end, ptr %p
+  br label %head
+head:
+  %v1 = phi i64 [ %addr, %entry ], [ %q, %head ]
+  %pv = load ptr, ptr %p
+  %nib = and i64 %v1, 15
+  %isdig = icmp ult i64 %nib, 10
+  %digit = select i1 %isdig, i64 %nib, i64 %nib
+  %addv = select i1 %isdig, i64 48, i64 87
+  %add = add i64 %digit, %addv
+  %digitc = trunc i64 %add to i8
+  %next = getelementptr inbounds i8, ptr %pv, i64 -1
+  store i8 %digitc, ptr %next
+  store ptr %next, ptr %p
+  %q = lshr i64 %v1, 4
+  %zero = icmp eq i64 %q, 0
+  br i1 %zero, label %emit, label %head
+emit:
+  %start = load ptr, ptr %p
+  %starti = ptrtoint ptr %start to i64
+  %endi = ptrtoint ptr %end to i64
+  %len = sub i64 %endi, %starti
+  call void @busty_fmt_append_raw(ptr %f, ptr %start, i64 %len)
+  ret void
+}
+"#;
+
 const FMT_WRITE_UINT128: &str = r#"define internal void @busty_fmt_write_uint128(ptr %f, i128 %v) {
 entry:
   %buf = alloca [40 x i8]
