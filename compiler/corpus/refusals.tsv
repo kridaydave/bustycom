@@ -219,3 +219,5 @@ compound_assignment_to_a_call.rs	BUSTY002	a compound assignment to `slots [index
 macro_block_fragment.rs	BUSTY002	the fragment specifier `block`
 macro_stmt_fragment.rs	BUSTY002	the fragment specifier `stmt`
 macro_vis_fragment.rs	BUSTY002	the fragment specifier `vis`
+alias_cycle.rs	E0391	cycle detected when expanding type alias
+alias_arity.rs	E0107	wrong number of type arguments for type alias

@@ -5694,7 +5694,7 @@ fn ty_src(ty: &syn::Type) -> TySrc {
             }
         }
         syn::Type::Path(path) if path.qself.is_none() => {
-            let Some(segment) = path.path.segments.first() else {
+            let Some(last_segment) = path.path.segments.last() else {
                 return TySrc::Unsupported("a type of an unnamed path".to_owned());
             };
             // An argument list belongs on the *last* segment — `a::B<i32>` is a
@@ -5702,11 +5702,11 @@ fn ty_src(ty: &syn::Type) -> TySrc {
             // on a segment before it (`a<i32>::B`) it names a type argument of a
             // module path, which no shape here applies.
             let last = path.path.segments.len().saturating_sub(1);
-            if path.path.segments.iter().take(last).skip(1).any(|segment| !matches!(segment.arguments, syn::PathArguments::None)) {
+            if path.path.segments.iter().take(last).any(|segment| !matches!(segment.arguments, syn::PathArguments::None)) {
                 return TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty)));
             }
-            let name = segment.ident.to_string();
-            let args = match &segment.arguments {
+            let name = last_segment.ident.to_string();
+            let args = match &last_segment.arguments {
                 syn::PathArguments::None => None,
                 syn::PathArguments::AngleBracketed(arguments) => {
                     let mut args = Vec::with_capacity(arguments.args.len());
@@ -5740,11 +5740,20 @@ fn ty_src(ty: &syn::Type) -> TySrc {
                 _ => return TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
             };
             if let Some(args) = args {
-                // A constructor is one name applied to arguments: a qualified
-                // constructor (`a::B<i32>`) is not a shape this build applies.
-                if path.path.segments.len() != 1 || path.path.leading_colon.is_some() {
+                // One name applied to arguments is `App`. A qualified name applied
+                // to arguments (`a::B<i32>`, `std::io::Result<()>`) is the same
+                // shape with the whole path as the name, resolved from the module
+                // the item is declared in. A leading `::` names an external root
+                // this build does not walk from an argument list, so it stays a
+                // refusal.
+                if path.path.leading_colon.is_some() && path.path.segments.len() != 1 {
                     return TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty)));
                 }
+                let name = if path.path.segments.len() == 1 {
+                    name
+                } else {
+                    path.path.segments.iter().map(|segment| segment.ident.to_string()).collect::<Vec<_>>().join("::")
+                };
                 return TySrc::App { name, args };
             }
             // `a::b::c` is a qualified type; resolution walks it from the module

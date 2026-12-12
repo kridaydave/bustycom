@@ -4839,6 +4839,23 @@ self.is_place(base)
         self.ty_of(arg, span)
     }
 
+    /// Expand a use of a type alias in a body's annotation: check the argument
+    /// count against the alias's parameters, then substitute the arguments into
+    /// the template registration built from the right-hand side.
+    fn expand_alias(&mut self, def: DefId, args: &[Ty], name: &str, span: Span) -> Option<Ty> {
+        let arity = self.res.params(def).len();
+        if args.len() != arity {
+            self.diags.error(
+                Code::GENERIC_ARGS,
+                span,
+                format!("wrong number of type arguments for type alias `{name}`: expected {arity}, found {}", args.len()),
+            );
+            return None;
+        }
+        let row = *self.res.aliases.get(def)?;
+        self.res.subst_ty(self.store, row.rhs, args)
+    }
+
     fn ty_of(&mut self, ty: &TySrc, span: Span) -> Option<Ty> {
         match ty {
             // An opaque type named in a body (a `let` annotation, a cast):
@@ -4926,7 +4943,13 @@ self.is_place(base)
                 self.assoc_binding_in(base, trait_def, name, span)
             }
             TySrc::Path(segments) => match self.type_path_of(segments, span) {
-                Some(def) => Some(Ty::Adt(def)),
+                Some(def) => {
+                    if self.store.defs.get(def as usize).map(|row| row.kind) == Some(busty_store::def_kind::ALIAS) {
+                        let name = segments.join("::");
+                        return self.expand_alias(def, &[], &name, span);
+                    }
+                    Some(Ty::Adt(def))
+                }
                 None => None,
             },
             TySrc::Named(name) => {
@@ -4938,6 +4961,9 @@ self.is_place(base)
                 }
                 match self.lookup_type(name) {
                     Some(def) => {
+                        if self.store.defs.get(def as usize).map(|row| row.kind) == Some(busty_store::def_kind::ALIAS) {
+                            return self.expand_alias(def, &[], name, span);
+                        }
                         let expected = self.res.params(def).len();
                         if expected > 0 {
                             self.diags.error(
@@ -5155,6 +5181,13 @@ self.is_place(base)
                     }
                     return None;
                 };
+                if self.store.defs.get(def as usize).map(|row| row.kind) == Some(busty_store::def_kind::ALIAS) {
+                    let mut concrete = Vec::with_capacity(args.len());
+                    for arg in args {
+                        concrete.push(self.ty_of(arg, span)?);
+                    }
+                    return self.expand_alias(def, &concrete, name, span);
+                }
                 let expected = self.res.params(def).len();
                 if expected != args.len() {
                     self.diags.error(

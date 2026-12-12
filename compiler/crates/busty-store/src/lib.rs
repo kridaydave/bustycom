@@ -137,6 +137,10 @@ pub mod def_kind {
     /// A module-level `const` or `static`: a value with a declared type whose
     /// initialiser is expanded where it is read.
     pub const CONST: u8 = 9;
+    /// A `type` alias: a name in the type namespace that stands for another
+    /// type, possibly generic (`type Pair<T> = (T, T);`). A use site substitutes
+    /// its arguments into the right-hand side.
+    pub const ALIAS: u8 = 10;
 }
 
 /// A standard-library routine this build declares but does not compile: its

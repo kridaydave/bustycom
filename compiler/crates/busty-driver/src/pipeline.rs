@@ -4633,6 +4633,7 @@ fn refuse_item(item: &ItemTree) -> Option<(Span, String)> {
         | busty_syntax::ItemKind::MacroCall
         | busty_syntax::ItemKind::Const
         | busty_syntax::ItemKind::Static
+        | busty_syntax::ItemKind::Type
         | busty_syntax::ItemKind::ExternCrate => return None,
         _ => {}
     }
@@ -4815,6 +4816,21 @@ fn lower(s: &mut Session, items: &mut [ItemTree]) {
                 });
                 s.store.push_hir(HirNode { kind: hir_kind::OTHER_ITEM, span: item.span, def });
             }
+            // A type alias has no body: it is a name in the store whose right-hand
+            // side the resolver expands at every use. The def row is `ALIAS` so the
+            // resolver's def index finds it by its span and reads it as one.
+            ItemData::TypeAlias(a) => {
+                let name = s.store.intern_str(&a.name);
+                let def = s.store.add_def(DefRow {
+                    span_lo: item.span.lo,
+                    file: item.span.file,
+                    name,
+                    kind: def_kind::ALIAS,
+                    sig: 0,
+                    parent: 0,
+                });
+                s.store.push_hir(HirNode { kind: hir_kind::OTHER_ITEM, span: item.span, def });
+            }
             ItemData::Use(_) | ItemData::Other | ItemData::Macro(_) | ItemData::ExternCrate { .. } => {
                 let def = s.store.add_def(DefRow {
                     span_lo: item.span.lo,
@@ -4965,6 +4981,10 @@ fn compact_tree(items: &mut Vec<ItemTree>) {
                         alias.shrink_to_fit();
                     }
                 }
+            }
+            ItemData::TypeAlias(alias) => {
+                alias.name.shrink_to_fit();
+                compact_generics(&mut alias.generics);
             }
             ItemData::Const(constant) => compact_const(constant),
             ItemData::Macro(path) => path.shrink_to_fit(),
