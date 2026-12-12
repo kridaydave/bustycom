@@ -4172,6 +4172,13 @@ pub fn option_payload(store: &Store, inner: Ty) -> Option<Ty> {
             Ty::Param(index) => Some(Ty::OptRef { elem: ElemTy::Param(index), mutable: false }),
             other => ElemTy::of(other).map(|elem| Ty::OptRef { elem, mutable: false }),
         },
+        // `Option<*const T>` / `Option<*mut T>`: a raw pointer is one word, the
+        // shape `Ty::OptRef` already is, and every pointee this build lays out is
+        // an element (`ElemTy::of`). The payload's own operations — `is_some`,
+        // `unwrap`, `?`, `map` — read the tag and the word, not the pointee's
+        // kind, so one shape answers both spellings. `memchr` asks for this at a
+        // closure signature (`impl FnMut(*const u8, *const u8) -> Option<*const u8>`).
+        Ty::RawPtr { elem, mutable } => Some(Ty::OptRef { elem, mutable }),
         other => match ElemTy::of(other) {
             Some(ElemTy::Param(_)) | None => None,
             Some(elem) => Some(Ty::Option { elem }),
