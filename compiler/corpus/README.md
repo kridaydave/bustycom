@@ -1614,9 +1614,17 @@ because they are runtime behaviour this layer deliberately does not implement:
   16, `*const CStr` 16, and a struct holding one is 16
   (`core_ffi_cstr_reference_width`) — and a `CStr` by value is refused as "a
   parameter of the zero-sized type `CStr`" where rustc is `E0277`.
-- **`#[repr(align(N))]` is honoured on a struct or an enum's *size and alignment*
-  and nowhere else.** The value travels onto the ADT and both `align_of` and
-  `size_of` read it, so it reaches containers. Two walls remain, both by name:
+- **`#[repr(align(N))]` is honoured in the layout model, and the emitted code does
+  not honour it yet.** The value travels onto the ADT and both `align_of` and
+  `size_of` read it, so it reaches containers — and every `repr` attribute on the
+  item is read, so `#[repr(C)]` and `#[repr(align(N))]` written on separate lines
+  (libc's spelling) keep both (`align_in_a_second_repr`). What it does **not** do is
+  place the value on an N-byte boundary: an object of a 16-aligned type still sits
+  at an address 8 (mod 16), on the native encoder and on the LLVM path alike. A
+  program here cannot tell, because no cast from a pointer to an integer exists and
+  there is no `transmute` and no FFI — the alignment is a fact about the model and
+  not about the machine, and whoever adds one of those three has to come back to
+  this. Two walls remain, both by name:
   `align` on an *enum* is refused (this build's enum layout is a tag and a payload
   it chooses), and an ADT from a metadata image keeps its natural alignment, because
   the image carries no attributes and a dependent's `align_of` would otherwise

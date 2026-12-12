@@ -9238,15 +9238,23 @@ fn aggregate_elements(res: &Resolution, ty: Ty) -> u64 {
 /// The argument arrives as token text (`C, align(16)`), the same spelling the
 /// attribute check reads, and a struct with no `align` in its `repr` lays out
 /// exactly as it did before: its fields decide the alignment.
+/// Every `repr` attribute on the item is read, not the first: `#[repr(C)]` and
+/// `#[repr(align(16))]` on separate lines is what `libc` writes, and `Attrs::get`
+/// answers only the first of a path, so a lookup keyed on it would drop the
+/// alignment without a word.
 fn repr_align(attrs: &busty_syntax::Attrs) -> u64 {
-    let Some(repr) = attrs.get("repr") else { return 0 };
-    for term in repr.args.split(',') {
-        let Some(rest) = term.trim().strip_prefix("align") else { continue };
-        let Some(inner) = rest.trim().strip_prefix('(').and_then(|rest| rest.strip_suffix(')')) else { continue };
-        // rustc refuses a `align(0)` and a non-power-of-two; `classify` refuses
-        // those by name, so a number that reaches here is a legal one.
-        if let Ok(n) = inner.trim().parse::<u64>() {
-            return n;
+    for attr in &attrs.list {
+        if attr.path != "repr" {
+            continue;
+        }
+        for term in attr.args.split(',') {
+            let Some(rest) = term.trim().strip_prefix("align") else { continue };
+            let Some(inner) = rest.trim().strip_prefix('(').and_then(|rest| rest.strip_suffix(')')) else { continue };
+            // rustc refuses an `align(0)` and a non-power-of-two; `classify`
+            // refuses those by name, so a number that reaches here is a legal one.
+            if let Ok(n) = inner.trim().parse::<u64>() {
+                return n;
+            }
         }
     }
     0
