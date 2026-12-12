@@ -3,7 +3,7 @@
 // exit = 0
 //
 // `impl<I: Iterator> Iterator for Backwards<I>` — a trait impl generic over a
-// parameter bounded by a *prelude* trait, with `type Item = I::Item`. The bound
+// parameter bounded by a *prelude* trait, with the item bound to `I::Item`. The bound
 // is what a real crate's every adapter is written with, and the item type names
 // a projection through the parameter, so dispatching `next` needs three things
 // this build had apart: the trait in scope without a `use`, `Counter: Iterator`

@@ -4,7 +4,7 @@
 //
 // memchr's `Rev<I>` shaped as a declaration the crate writes rather than as a
 // builtin special case: a struct holding the inner iterator and
-// `impl<I: Iterator> Iterator for Rev<I>` with `type Item = I::Item`. This build
+// `impl<I: Iterator> Iterator for Rev<I>` whose item is `I::Item`. This build
 // declares no `DoubleEndedIterator`, so this `Rev` forwards `next` instead of
 // reversing; what the case pins is that the declaration shape dispatches — the
 // adapter is a user type with a user impl, and its `next` runs on a user

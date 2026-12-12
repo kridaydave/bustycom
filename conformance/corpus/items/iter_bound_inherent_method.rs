@@ -3,7 +3,7 @@
 // exit = 0
 //
 // An *inherent* method on a generic block whose parameter is bounded by
-// `Iterator<Item = u32>`, and the body calls `next` on that parameter. The
+// `Iterator` at the item `u32`, and the body calls `next` on that parameter. The
 // receiver's impl parameter is open, so the call inside the body is answered by
 // the bound and the item type is the binding the bound wrote, not a projection
 // the checker has to guess.
