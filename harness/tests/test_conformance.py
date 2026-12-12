@@ -605,6 +605,39 @@ class CorpusTest(unittest.TestCase):
         self.assertEqual(written, sorted(["Cargo.toml", os.path.join("other", "entry.rs"),
                                           os.path.join("other", "b.rs"), "b.rs"]))
 
+    def test_a_manifest_below_the_root_is_a_second_crate_the_case_builds(self):
+        """A dependency the case declares by path is a crate the case holds, so the
+        walk accepts a `Cargo.toml` at any depth. Only the root manifest names the
+        binary; the others are what cargo builds first."""
+        with tempfile.TemporaryDirectory() as corpus:
+            case = os.path.join(corpus, "crate", "linked")
+            os.makedirs(os.path.join(case, "helper"))
+            with open(os.path.join(case, "Cargo.toml"), "w") as f:
+                f.write('[package]\nname = "linked"\nversion = "0.0.0"\nedition = "2024"\n\n'
+                        '[[bin]]\nname = "linked"\npath = "main.rs"\n\n'
+                        '[dependencies]\nhelper = { path = "helper" }\n\n[workspace]\n')
+            with open(os.path.join(case, "main.rs"), "w") as f:
+                f.write('// kind = "pass"\n// stdout = "7\\n"\n// exit = 0\n// ---\n'
+                        'fn main() { println!("{}", helper::VALUE); }\n')
+            with open(os.path.join(case, "helper", "Cargo.toml"), "w") as f:
+                f.write('[package]\nname = "helper"\nversion = "0.0.0"\nedition = "2024"\n\n'
+                        '[lib]\npath = "lib.rs"\n')
+            with open(os.path.join(case, "helper", "lib.rs"), "w") as f:
+                f.write("pub const VALUE: u64 = 7;\n")
+            cases, _ = conformance.load_corpus(corpus)
+            with tempfile.TemporaryDirectory() as work:
+                staged = conformance.stage(cases[0], work)
+                written = sorted(
+                    os.path.relpath(os.path.join(root, name), staged)
+                    for root, _, names in os.walk(staged)
+                    for name in names
+                    if "target" not in root
+                )
+        self.assertEqual(cases[0]["root"], "main.rs")
+        self.assertEqual(written, sorted(["Cargo.toml", "main.rs",
+                                          os.path.join("helper", "Cargo.toml"),
+                                          os.path.join("helper", "lib.rs")]))
+
     def test_a_manifest_naming_a_root_the_case_does_not_ship_is_an_error(self):
         """The root is read from the manifest, so a manifest naming a file nothing
         wrote is a case no compiler would build — and saying that is the difference

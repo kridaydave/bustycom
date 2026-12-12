@@ -50,8 +50,9 @@ directory of the file that writes the invocation. An unreachable file is an erro
 because neither compiler would compile it and the case would count a file it never
 read. The `include!(concat!(env!("OUT_DIR"), …))` shape cannot be a case: the rig
 writes no build script, so no `OUT_DIR` exists to fold. A case directory holds
-`.rs` files and the directories its modules live in, and nothing else — except, when
-it stages a layout the rig cannot write for it, one `Cargo.toml`. One directory is
+`.rs` files and the directories its modules live in, and nothing else — except the
+`Cargo.toml` of each crate it builds, which is what stages a layout the rig cannot
+write for it and what a second crate the case links is declared in. One directory is
 one case, whatever it holds.
 
 ### A case that stages its own layout
@@ -79,14 +80,19 @@ right file. The manifest must name exactly one `[[bin]] path` and the case must 
 that file. A case that ships no manifest keeps the layout above exactly — the
 generated `Cargo.toml` and the `src/` staging included.
 
+A manifest below the case root is a second crate, and the case builds it: a
+`[dependencies]` entry with a `path` names it, and the binary links it like any other
+dependency. `corpus/crate/path_dependency/` is the shape — `helper/Cargo.toml` beside
+the crate that declares `helper = { path = "helper" }`.
+
 Nothing under `corpus/` is invisible. A `.rs` file anywhere but
 `corpus/<category>/<name>.rs` or inside `corpus/<category>/<name>/` — at the root, or
 one directory too deep — is an error, and so is any other file in the tree except a
 `README.md` at `corpus/` or at a category directory: a case saved as `case.rs.bak` or
 a stray note is a corpus whose contents are only partly counted. A case directory is
-stricter still — it holds the `.rs` files of one crate and the directories its
-modules live in, and nothing else, not even a `README.md`, except the optional
-`Cargo.toml` above. An unknown key, a key declared twice, a key the
+stricter still — it holds the `.rs` files of the crates it builds and the directories
+their modules live in, and nothing else, not even a `README.md`, except the
+`Cargo.toml` of each crate it builds. An unknown key, a key declared twice, a key the
 `kind` cannot use, and a quoted value that is not a JSON string are errors too.
 
 | key | required | what it is |

@@ -385,6 +385,10 @@ def case_files(directory):
     exists to distinguish — `b.rs` beside a package root whose `other/main.rs`
     declares `mod b;` is the shape, and only one of those two files is the module
     rustc reads.
+
+    A manifest below the case root is a second crate the case builds — a dependency it
+    declares by path — which is why the walk here accepts any `Cargo.toml` and not only
+    the one at the root.
     """
     found = {}
     for root, dirs, names in os.walk(directory, onerror=_walk_error):
@@ -395,9 +399,9 @@ def case_files(directory):
         for name in names:
             path = os.path.join(root, name)
             relative = os.path.relpath(path, directory)
-            if not name.endswith(".rs") and relative != CASE_MANIFEST:
+            if not name.endswith(".rs") and name != CASE_MANIFEST:
                 raise CaseError("%s is in a case directory and is not a source: a case directory holds `%s`, the "
-                                "`.rs` files its `mod` declarations reach, and at most one `%s`"
+                                "`.rs` files its `mod` declarations reach, and the `%s` of any crate it builds"
                                 % (os.path.relpath(path, ROOT), CASE_ROOT, CASE_MANIFEST))
             try:
                 with open(path, "r", encoding="utf-8") as f:
