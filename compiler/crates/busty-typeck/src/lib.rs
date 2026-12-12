@@ -9383,6 +9383,32 @@ self.is_place(base)
         self.check_expr(expr, None)
     }
 
+    /// `T::default()` as a value, for the payload types this build can write one
+    /// for: the value is the one `Default` gives them, and it is a literal rather
+    /// than a call, so it has no body to run and no side effects to place.
+    ///
+    /// `None` means the type's `Default` is a body this build cannot run — a
+    /// user's `impl Default`, an aggregate — and the caller refuses by naming the
+    /// type rather than inventing a zero value for it: a struct of the right shape
+    /// with the wrong contents is a silent wrong value, which is the one thing a
+    /// default must never be.
+    fn default_value(&mut self, ty: Ty, span: Span) -> Option<TExpr> {
+        let (ty, kind) = match self.representative(ty) {
+            Ty::Bool => (Ty::Bool, TExprKind::Bool(false)),
+            Ty::Int(int) => (Ty::Int(int), TExprKind::Int(0)),
+            Ty::Float(float) => (Ty::Float(float), TExprKind::Float(0.0)),
+            Ty::Char => (Ty::Char, TExprKind::Char(0)),
+            Ty::Str => (Ty::Str, TExprKind::Str(String::new())),
+            Ty::String => (
+                Ty::String,
+                TExprKind::StrToString(Box::new(TExpr { ty: Ty::Str, span, kind: TExprKind::Str(String::new()) })),
+            ),
+            Ty::Unit => (Ty::Unit, TExprKind::Unit),
+            _ => return None,
+        };
+        Some(TExpr { ty, span, kind })
+    }
+
     /// A method call: resolve through the receiver's type, check the receiver
     /// against the method's own receiver (borrowing it when the method asks for a
     /// reference), then the arguments.
@@ -10097,6 +10123,34 @@ self.is_place(base)
                     kind: TExprKind::ResultUnwrapOr { value: Box::new(receiver_expr), default: Box::new(default) },
                 });
             }
+            // `Result::unwrap_or_default()`: the `Ok` payload, or `T::default()`
+            // when the `Result` is `Err` — `unwrap_or` with the default written
+            // out, and refused by name for a payload this build has no default for.
+            _ if name == "unwrap_or_default"
+                && args.is_empty()
+                && self.store.prelude.is_some_and(|prelude| {
+                    self.res.decompose(base_ty).is_some_and(|(template, params)| template == prelude.result && params.len() == 2)
+                }) =>
+            {
+                let Some((_, params)) = self.res.decompose(base_ty) else { return Err(()) };
+                let ok_ty = params[0];
+                let Some(default) = self.default_value(ok_ty, span) else {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!(
+                            "`unwrap_or_default` on a `Result` whose payload is `{}`: this build has no default value for that type, only for numbers, `bool`, `char`, `()` and text",
+                            self.shown(ok_ty)
+                        ),
+                    );
+                    return Err(());
+                };
+                return Ok(TExpr {
+                    ty: ok_ty,
+                    span,
+                    kind: TExprKind::ResultUnwrapOr { value: Box::new(receiver_expr), default: Box::new(default) },
+                });
+            }
             // `Result::map` / `map_err`: the payload-transforming halves of the
             // `Result` surface, the same shape `Option::map` takes below. The
             // function is checked against the signature rustc's bound gives it.
@@ -10525,6 +10579,30 @@ self.is_place(base)
                     let elem_ty = elem.ty();
                     let default = self.check_expr_temp_ok(&args[0], Some(elem_ty))?;
                     let default = self.coerce(span, elem_ty, default)?;
+                    return Ok(TExpr {
+                        ty: elem_ty,
+                        span,
+                        kind: TExprKind::OptionUnwrapOr { option: Box::new(receiver_expr), default: Box::new(default) },
+                    });
+                }
+                // `o.unwrap_or_default()`: the payload, or `T::default()`. The
+                // default is the value `Default` gives a builtin payload, which is
+                // what makes this the same selection as `unwrap_or` with that value
+                // written out; a payload whose default is a body this build cannot
+                // run is refused by name instead.
+                if let ("unwrap_or_default", 0) = (name, args.len()) {
+                    let elem_ty = elem.ty();
+                    let Some(default) = self.default_value(elem_ty, span) else {
+                        refusal(
+                            self.diags,
+                            span,
+                            &format!(
+                                "`unwrap_or_default` on an `Option` whose payload is `{}`: this build has no default value for that type, only for numbers, `bool`, `char`, `()` and text",
+                                self.shown(elem_ty)
+                            ),
+                        );
+                        return Err(());
+                    };
                     return Ok(TExpr {
                         ty: elem_ty,
                         span,
