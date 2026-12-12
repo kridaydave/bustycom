@@ -18402,7 +18402,7 @@ self.function_item_of(segments)
                 (Ty::Never, TExprKind::Continue)
             }
             ExprKind::Fmt(payload) => {
-                let FmtExpr { target, pieces } = &**payload;
+                let FmtExpr { target, pieces, .. } = &**payload;
 {
                 let fallback = &self.res.builtins;
                 let Some(formatter) = fallback.formatter else {
