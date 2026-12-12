@@ -504,6 +504,219 @@ pub fn codegen_item(
     }
 }
 
+/// A store wider than the storage its pointer names is a wrong program that runs
+/// silently: `store i64 %v, ptr %l` where `%l` holds an `i32` writes four bytes
+/// past the value the source has, and the number the program prints is whatever
+/// lived there. It is the shape behind three of this campaign's silent wrong
+/// answers — `f32::to_bits` stored as `i64` into an `i32`, an `i32` into a
+/// one-byte struct, an eight-byte word into a one-byte array element.
+///
+/// The emitter knows what a backend cannot: it writes every `alloca` and every
+/// `getelementptr` itself, so the destination's own size is in the text it has
+/// just produced even though LLVM's pointers are opaque. A destination this
+/// reader cannot size — a global, a byte pointer, a cast — is skipped rather than
+/// guessed at, so the check is silent on code it cannot judge.
+fn check_store_widths(ir: &str) -> Result<(), String> {
+    /// Record what one pointer names. A name the module reuses for two different
+    /// pointer types — `%bufp` is a `%fmt.sink` field in one function and a byte
+    /// cursor in another — cannot be followed textually, so it becomes unknown
+    /// rather than whichever assignment came last.
+    fn record<'a>(
+        pointee: &mut std::collections::HashMap<&'a str, Option<u64>>,
+        unknown: &mut std::collections::HashSet<&'a str>,
+        name: &'a str,
+        size: Option<u64>,
+    ) {
+        if unknown.contains(name) {
+            return;
+        }
+        match pointee.get(name) {
+            Some(seen) if *seen == size => {}
+            Some(_) => {
+                unknown.insert(name);
+                pointee.insert(name, None);
+            }
+            None => {
+                pointee.insert(name, size);
+            }
+        }
+    }
+
+    let mut rows: std::collections::HashMap<String, &str> = std::collections::HashMap::new();
+    for line in ir.lines() {
+        let Some(rest) = line.trim().strip_prefix('%') else { continue };
+        let Some((name, after)) = rest.split_once(" = type ") else { continue };
+        rows.insert(name.to_string(), after.trim());
+    }
+    let mut pointee: std::collections::HashMap<&str, Option<u64>> = std::collections::HashMap::new();
+    let mut unknown: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for line in ir.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix('%') else { continue };
+        let Some((dest, after)) = rest.split_once(" = ") else { continue };
+        let after = after.trim();
+        if let Some(ty) = after.strip_prefix("alloca ") {
+            // An alloca's own size is the whole object, so a store wider than it
+            // writes past the object however narrow its element type looks.
+            record(&mut pointee, &mut unknown, dest, ir_type_size(ty.trim(), &rows));
+            continue;
+        }
+        let Some(gep) = after.strip_prefix("getelementptr ") else { continue };
+        let gep = gep.strip_prefix("inbounds ").unwrap_or(gep).trim();
+        let Some((ty, rest)) = split_ir_type(gep) else { continue };
+        let Some((_, indices)) = rest.split_once(", ptr ") else { continue };
+        if !is_aggregate_type(&ty) {
+            // A scalar base is a byte cursor: `getelementptr i8, ptr %buf, i64 k`
+            // names an offset, not a destination, and a wide store through one is
+            // how the emitter writes into a buffer.
+            record(&mut pointee, &mut unknown, dest, None);
+            continue;
+        }
+        let mut walked = ty.clone();
+        let mut judged = None;
+        for (position, index) in split_ir_list(indices).into_iter().enumerate() {
+            // The base operand then the first index scale the whole object —
+            // `[3 x T], ptr %c, i64 0, i64 2` — and every index after those
+            // projects into it. Only a constant index can be followed textually.
+            if position <= 1 {
+                continue;
+            }
+            let Some(value) = index.rsplit(' ').next().and_then(|v| v.trim().parse::<u64>().ok()) else { break };
+            let Some((head, _)) = split_ir_type(walked.trim()) else { break };
+            if let Some(inner) = head.strip_prefix('[').and_then(|rest| rest.split_once(" x ")) {
+                walked = inner.1.trim_end_matches(']').to_string();
+                // An array of bytes is storage the emitter addresses by offset;
+                // its element is not a declared field, so it is left alone. An
+                // array of aggregates is each element's own value.
+                judged = is_aggregate_type(&walked).then(|| ir_type_size(&walked, &rows)).flatten();
+            } else if let Some(inner) = head.strip_prefix('{').and_then(|rest| rest.strip_suffix('}')) {
+                let Some(member) = split_ir_list(inner).get(value as usize).and_then(|m| split_ir_type(m)) else { break };
+                walked = member.0;
+                judged = ir_type_size(&walked, &rows);
+            } else if let Some(name) = walked.trim().strip_prefix('%') {
+                let Some(row) = rows.get(name) else { break };
+                let Some(member) = split_ir_list(row).get(value as usize).and_then(|m| split_ir_type(m)) else { break };
+                walked = member.0;
+                judged = ir_type_size(&walked, &rows);
+            } else {
+                break;
+            }
+        }
+        record(&mut pointee, &mut unknown, dest, judged);
+    }
+    for line in ir.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("store ") else { continue };
+        let rest = rest.strip_prefix("atomic ").unwrap_or(rest).trim();
+        let Some((ty, rest)) = split_ir_type(rest) else { continue };
+        // `… , ptr %name` — a global's size is not in this text, so it is skipped.
+        let Some((_, dest)) = rest.rsplit_once(", ptr %") else { continue };
+        let dest = dest.trim();
+        let Some(Some(dest_size)) = pointee.get(dest) else { continue };
+        let Some(value_size) = ir_type_size(&ty, &rows) else { continue };
+        if value_size > *dest_size {
+            return Err(format!(
+                "a store of {value_size} bytes into a {dest_size}-byte destination (%{dest}): `{}` is wider than the `%{dest}` it is stored through",
+                ty.trim()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether a type is one whose element or member sizes the text states: an array,
+/// a struct literal, or a named row. Scalars are not, and neither is `ptr`.
+fn is_aggregate_type(ty: &str) -> bool {
+    let ty = ty.trim();
+    ty.starts_with('[') || ty.starts_with('{') || ty.starts_with('%')
+}
+
+/// The bytes an LLVM type this emitter writes occupies, or `None` when the module
+/// text does not state it. `None` is "unknown", never zero, so an unknown
+/// destination is skipped instead of compared.
+fn ir_type_size(ty: &str, rows: &std::collections::HashMap<String, &str>) -> Option<u64> {
+    let ty = ty.trim();
+    if let Some(rest) = ty.strip_prefix('[') {
+        let (count, rest) = rest.split_once(" x ")?;
+        return Some(count.trim().parse::<u64>().ok()? * ir_type_size(rest.strip_suffix(']')?, rows)?);
+    }
+    if let Some(rest) = ty.strip_prefix('{') {
+        let inner = rest.strip_suffix('}')?;
+        if inner.trim().is_empty() {
+            return Some(0);
+        }
+        let mut total = 0;
+        for member in split_ir_list(inner) {
+            total += ir_type_size(member, rows)?;
+        }
+        return Some(total);
+    }
+    if let Some(name) = ty.strip_prefix('%') {
+        return ir_type_size(rows.get(name)?, rows);
+    }
+    match ty {
+        "ptr" => Some(8),
+        "float" => Some(4),
+        "double" => Some(8),
+        "void" => Some(0),
+        other => other.strip_prefix('i').and_then(|n| n.parse::<u64>().ok()).map(|bits| bits.div_ceil(8).max(1)),
+    }
+}
+
+/// The type at the start of `text` and what follows it: a bracketed or braced
+/// type runs to its matching close, a named one to the next space or comma, and
+/// anything else is one word.
+fn split_ir_type(text: &str) -> Option<(String, &str)> {
+    let text = text.trim_start();
+    let close = match text.chars().next()? {
+        '[' => ']',
+        '{' => '}',
+        _ => {
+            let end = text.find(|c: char| c == ',' || c.is_whitespace()).unwrap_or(text.len());
+            return Some((text[..end].to_string(), &text[end..]));
+        }
+    };
+    let mut depth = 1usize;
+    for (at, ch) in text.char_indices().skip(1) {
+        if ch == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some((text[..at + 1].to_string(), &text[at + 1..]));
+            }
+        } else if ch == '['
+            || ch == '{'
+            || ch == '<'
+        {
+            depth += 1;
+        }
+    }
+    None
+}
+
+/// One IR list split at its own top-level commas, so a `{ ptr, i64 }` member stays
+/// one member.
+fn split_ir_list(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (at, ch) in text.char_indices() {
+        match ch {
+            '[' | '{' | '<' => depth += 1,
+            ']' | '}' | '>' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                out.push(text[start..at].trim());
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    let last = text[start..].trim();
+    if !last.is_empty() {
+        out.push(last);
+    }
+    out
+}
+
 /// The linker symbol for one item: derived from the crate's artifact stem and the
 /// item's own def, never from its Rust name. `fn puts()` redefined libc's, a
 /// non-ASCII identifier is not an LLVM identifier, and a Rust name's meaning is
@@ -3287,6 +3500,7 @@ impl LlvmBackend {
                 escape_c_bytes(bytes)
             ));
         }
+        check_store_widths(&ir)?;
         Ok(())
     }
 }
@@ -8459,6 +8673,70 @@ fn escape_c_string(text: &str) -> String {
     }
     out.push_str("\\00");
     out
+}
+
+#[cfg(test)]
+mod store_width_tests {
+    use super::check_store_widths;
+
+    /// A one-byte struct, so an element and a member are both one byte wide.
+    const ROWS: &str = "%adt0 = type { i8 }\n";
+
+    #[test]
+    fn an_i64_into_an_i32_alloca_is_refused() {
+        let ir = format!("{ROWS}define void @f() {{\n  %a = alloca i32\n  store i64 7, ptr %a\n  ret void\n}}");
+        let error = check_store_widths(&ir).expect_err("an eight-byte store into four bytes must be refused");
+        assert!(error.contains("8 bytes into a 4-byte destination (%a)"), "{error}");
+        assert!(error.contains("i64"), "{error}");
+    }
+
+    #[test]
+    fn an_i32_into_a_one_byte_struct_is_refused() {
+        let ir = format!("{ROWS}define void @f() {{\n  %b = alloca %adt0\n  store i32 7, ptr %b\n  ret void\n}}");
+        let error = check_store_widths(&ir).expect_err("four bytes into one must be refused");
+        assert!(error.contains("4 bytes into a 1-byte destination (%b)"), "{error}");
+    }
+
+    #[test]
+    fn an_i64_into_a_one_byte_array_element_is_refused() {
+        let ir = format!(
+            "{ROWS}define void @f() {{\n  %c = alloca [3 x %adt0]\n  %g = getelementptr inbounds [3 x %adt0], ptr %c, i64 0, i64 2\n  store i64 7, ptr %g\n  ret void\n}}"
+        );
+        let error = check_store_widths(&ir).expect_err("a word into one array element must be refused");
+        assert!(error.contains("8 bytes into a 1-byte destination (%g)"), "{error}");
+    }
+
+    #[test]
+    fn a_store_at_its_own_width_is_left_alone() {
+        let ir = format!(
+            "{ROWS}define void @f() {{\n  %a = alloca i32\n  %b = alloca %adt0\n  %c = alloca [3 x %adt0]\n  %g = getelementptr inbounds [3 x %adt0], ptr %c, i64 0, i64 2\n  store i32 7, ptr %a\n  store i8 1, ptr %b\n  store %adt0 %v, ptr %g\n  ret void\n}}"
+        );
+        assert!(check_store_widths(&ir).is_ok(), "{:?}", check_store_widths(&ir));
+    }
+
+    #[test]
+    fn a_narrower_store_into_a_wider_alloca_is_left_alone() {
+        let ir = format!("{ROWS}define void @f() {{\n  %a = alloca i32\n  store i8 1, ptr %a\n  ret void\n}}");
+        assert!(check_store_widths(&ir).is_ok());
+    }
+
+    #[test]
+    fn a_destination_the_text_cannot_size_is_skipped() {
+        // A global, and a byte pointer: neither says how wide its storage is, so
+        // a store through one is judged by nothing rather than guessed at.
+        let ir = format!(
+            "{ROWS}@g = global i8 0\ndefine void @f() {{\n  %buf = alloca i8\n  %p = getelementptr inbounds i8, ptr %buf, i64 0\n  store i64 7, ptr @g\n  store i64 7, ptr %p\n  ret void\n}}"
+        );
+        assert!(check_store_widths(&ir).is_ok());
+    }
+
+    #[test]
+    fn a_struct_field_is_sized_by_the_member_the_index_names() {
+        // `%s = { i8, i32 }`, so field 1 is four bytes and field 0 is one.
+        let ir = "define void @f() {\n  %s = alloca { i8, i32 }\n  %f0 = getelementptr inbounds { i8, i32 }, ptr %s, i64 0, i32 0\n  %f1 = getelementptr inbounds { i8, i32 }, ptr %s, i64 0, i32 1\n  store i8 1, ptr %f0\n  store i32 2, ptr %f1\n  store i64 3, ptr %f0\n  ret void\n}";
+        let error = check_store_widths(ir).expect_err("a word into a one-byte field must be refused");
+        assert!(error.contains("(%f0)"), "{error}");
+    }
 }
 
 #[cfg(test)]
