@@ -193,7 +193,7 @@ impl<'a> Checker<'a> {
         };
         let start = self.check_expr(start, None)?;
         let end = self.check_expr(end, Some(self.representative(start.ty)))?;
-        let var_ty = self.representative(start.ty);
+        let mut var_ty = self.representative(start.ty);
         // `into_iter` materialises the range into a vector of its element
         // type, and an open integer variable does not name one: the value
         // path refuses the range by name rather than letting
@@ -201,6 +201,14 @@ impl<'a> Checker<'a> {
         // needs no element type of its own and is left to the chain.
         if name == "into_iter" && matches!(var_ty, Ty::IntVar(_)) {
             return Ok(None);
+        }
+        // `rev` materialises too — it reverses a vector, not the counter — so an
+        // unsuffixed range's open integer has to become the width rustc gives it
+        // before the vector is built. Without this `(0..3).rev()` reached codegen
+        // as an open `Vec<{integer}>` and was answered with `BUSTY001`, the code
+        // that means the compiler broke, on a program rustc runs.
+        if name == "rev" && matches!(var_ty, Ty::IntVar(_)) && self.unify(var_ty, Ty::Int(IntTy::I32)).is_some() {
+            var_ty = Ty::Int(IntTy::I32);
         }
         if !matches!(var_ty, Ty::Int(_) | Ty::IntVar(_)) {
             refusal(self.diags, span, &format!("an iterator over a range of `{}`", self.shown(var_ty)));
