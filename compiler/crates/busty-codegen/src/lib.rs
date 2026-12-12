@@ -273,7 +273,7 @@ impl<'a> CodegenItem<'a> {
             // shape rustc's tuple has: `(u128, u64)` is `{ i128, i64 }`.
             Ty::Tuple(index) => match self.tuples.get(index as usize) {
                 Some(elements) => {
-                    let listed: Vec<String> = elements.iter().map(|element| self.llvm(*element)).collect();
+                    let listed: Vec<String> = elements.iter().map(|element| self.value_llvm(*element)).collect();
                     format!("{{ {} }}", listed.join(", "))
                 }
                 None => "void".to_owned(),
