@@ -1717,7 +1717,7 @@ fn lower_binop(ctx: &mut FnCtx, dest: &str, op: &str, ty: &Ty, a: &Operand, b: &
     // rax = a, rdx = b (preserve: load a->r11? use rcx for b)
     // load b into RCX first (load_val uses rax), then a into RAX, op rax, rcx
     ctx.load_val(b, ty); if matches!(op,"sdiv"|"srem") { sign_extend_int(ctx, ty, RAX); } ctx.mov_to_reg(RCX, RAX);
-    ctx.load_val(a, ty); if matches!(op,"sdiv"|"srem") { sign_extend_int(ctx, ty, RAX); }
+    ctx.load_val(a, ty); if matches!(op,"sdiv"|"srem"|"ashr") { sign_extend_int(ctx, ty, RAX); }
     match op {
         "add" => ctx.asm.add_r64_r64(RAX, RCX),
         "sub" => ctx.asm.sub_r64_r64(RAX, RCX),
