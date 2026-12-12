@@ -55,8 +55,14 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # orphans every comment it wrote.
 MARKER = "<!-- busty-memory-comment: v1 -->"
 
+# The command the job runs, and the one the comment prints. `--bustc` is named
+# rather than defaulted: the harness's own default is the debug binary, and a row
+# measured on a debug `bustc` answers a question nobody asked (see the job's own
+# note in `.github/workflows/busty.yml`).
 COMMAND = ("./scripts/head_to_head.py --bins hello --tiers '' --portable '' "
-           "--reps 5 --warmup 1 --out memory/pr-head-to-head --text")
+           "--bustc \"$PWD/compiler/target/release/bustc\" "
+           "--reps 5 --warmup 1 --budget-s 240 --input-timeout 120 "
+           "--out memory/pr-head-to-head --text")
 
 
 def _sha256(path):
@@ -350,9 +356,9 @@ def _dependencies(facts, payload, sha, run_url):
                      % (payload.get("reps"), payload.get("warmup")))
     lines += ["", "Reproduce it on any host:", "", "```",
               "git checkout " + (sha or "<head>"),
-              "(cd compiler && cargo build -p busty-driver --bin bustc)",
+              "(cd compiler && cargo build --release -p busty-driver --bin bustc)",
               facts.get("command") or COMMAND,
-              "md5sum compiler/target/debug/bustc",
+              "md5sum compiler/target/release/bustc",
               "```", "",
               "The comment is rewritten in place on every push, matched by a hidden marker.",
               "</details>"]
