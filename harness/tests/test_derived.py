@@ -762,6 +762,11 @@ class RetirementTest(unittest.TestCase):
         self.assertTrue(any("still holds it" in problem for problem in problems), problems)
         spendable, _ = check_derived.retirements(root, self.changes())
         self.assertEqual(spendable, 0, "a stale record still bought the branch a row")
+        # Master's own context: a record whose replacement never arrived, or whose row
+        # came back, must redden the landing too. Otherwise the record rots where nobody
+        # is looking and the lowered rung keeps a dead justification.
+        landing = check_derived.published_problems(root, publisher=True)
+        self.assertTrue(any("still holds it" in problem for problem in landing), landing)
 
     def test_an_inherited_entry_cannot_be_spent_again(self):
         root = self.tree()
