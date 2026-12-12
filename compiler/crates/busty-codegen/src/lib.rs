@@ -4185,9 +4185,6 @@ fn pointee_of(item: &CodegenItem<'_>, ty: Ty) -> Option<Ty> {
     }
 }
 
-/// The LLVM type and alignment a load or a store of `ty` is written with, and
-/// `None` for a value with no bytes: an `i8`-less `void` is not a type LLVM will
-/// load, and a zero-sized value has nothing to move.
 /// Whether a parameter or an argument of `ty` carries a byte. `void` is legal
 /// only as a function result, so a zero-sized parameter written into a
 /// signature is a module LLVM's parser rejects outright — `declare void
@@ -4201,6 +4198,9 @@ fn moves_bytes(item: &CodegenItem<'_>, ty: Ty) -> bool {
     item.llvm(ty) != "void"
 }
 
+/// The LLVM type and alignment a load or a store of `ty` is written with, and
+/// `None` for a value with no bytes: an `i8`-less `void` is not a type LLVM will
+/// load, and a zero-sized value has nothing to move.
 fn sized_llvm(item: &CodegenItem<'_>, ty: Ty) -> Option<(String, u64)> {
     let text = item.llvm(ty);
     match text.as_str() {
