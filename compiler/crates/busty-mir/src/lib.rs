@@ -112,6 +112,14 @@ pub enum Statement {
     /// `free` a `Box` owns. A type with no glue compiles to nothing, so this
     /// statement is always safe to emit and never needs the type's layout here.
     Drop(Place),
+    // `from` is the release's own cursor for both `Clear` and `DropVec`: the index
+    // of the first live element still the vector's, which the release advances
+    // before each element's glue runs. A destructor that panics therefore leaves
+    // the cursor past itself, and the frame's unwind walk resumes from there
+    // instead of releasing the elements the loop had already given back. It is one
+    // local per vector binding, written with the release's start — 0 for a whole
+    // vector, the count a by-value `for` had taken — so every release of that
+    // binding and its unwind entry read the same word.
     /// Release a box's allocation without running the pointee's glue: the value
     /// was moved out of it (`let p = *b;`) and a new binding owns it.
     FreeBox(Place),
@@ -127,18 +135,13 @@ pub enum Statement {
     Push { base: Place, value: Operand },
     /// `v.clear()`: the live elements' glue, then the length set to 0. The buffer
     /// stays, which is what makes a `clear`-then-`push` reuse it.
-    Clear { base: Place },
+    Clear { base: Place, from: Local },
     /// The end of a `Vec`'s life: the live elements' glue, then the buffer back to
     /// the allocator as it stands.
-    DropVec { base: Place },
+    DropVec { base: Place, from: Local },
     /// A `Vec` given up without running element glue — the halves of a `+` and
     /// `extend`, whose every element was moved out before the buffer goes.
     ReleaseVec { base: Place },
-    /// A `Vec` a by-value `for` gave up part way: the live elements from `from` on
-    /// are released, then the buffer. The elements before `from` were moved into
-    /// the loop's binding and released there, so releasing them again here would
-    /// be a second drop of the same value.
-    DropVecFrom { base: Place, from: Local },
     /// A vector handed from one binding to another: the three words move and the
     /// place they came from is left empty. A plain copy would leave two owners of
     /// one buffer, and a frame that drops both frees it twice — which is what a
@@ -478,7 +481,6 @@ pub fn callees(mir: &MirBody) -> Vec<DefId> {
                 Statement::VecExtend { .. } | Statement::VecSort { .. } => Vec::new(),
                 Statement::Clear { .. }
                 | Statement::DropVec { .. }
-                | Statement::DropVecFrom { .. }
                 | Statement::ReleaseVec { .. }
                 | Statement::MoveVec { .. }
                 // A drop or a box free names a place, and the glue it runs is a
@@ -547,6 +549,7 @@ pub fn build(store: &Store, res: &Resolution, checked: &CheckedBody, body: BodyI
         scopes: vec![Scope { locals: checked.params.iter().map(|local| Local(*local)).collect() }],
         flags: vec![None; checked.locals.len()],
         temp_releases: Vec::new(),
+        release_cursors: Vec::new(),
         drops: checked
             .locals
             .iter()
@@ -559,7 +562,12 @@ pub fn build(store: &Store, res: &Resolution, checked: &CheckedBody, body: BodyI
     for index in 0..checked.params.len() {
         let local = Local(checked.params[index]);
         if let Some(ty) = builder.mir.locals.get(local.0 as usize).copied() {
-            if owns_something(store, ty) {
+            // The same question a `let` asks of what it binds: a parameter that
+            // owns a buffer is released at the end of the body like any binding, and
+            // a release a panicking destructor interrupted has to be resumable — so
+            // it carries a flag that says it still holds its buffer, set here rather
+            // than left as the record's own "not yet built" false.
+            if owns_something(store, ty) || owns_buffer(ty) || option_owns(store, ty) {
                 builder.set_flag(local, true);
             }
         }
@@ -600,7 +608,18 @@ pub fn build(store: &Store, res: &Resolution, checked: &CheckedBody, body: BodyI
             _ => builder.terminate(Terminator::Return(value)),
         }
     }
+    // Read out of the builder before its MIR moves: the panic plan is built from
+    // words the body has already written down, not from anything left to lower.
+    let flags = builder.flags.clone();
+    let temp_releases = builder.temp_releases.clone();
+    let release_cursors = builder.release_cursors.clone();
     let mut mir = builder.mir;
+    // The cursor a vector binding's release advances, when it has one: a release
+    // that a panicking destructor interrupted left it past the element whose glue
+    // ran, which is what keeps the unwind walk from giving the same elements back.
+    let cursor_of = |local: Local| {
+        release_cursors.iter().find(|(vector, _)| *vector == local).map(|(_, cursor)| *cursor)
+    };
     // What a panic unwinding through this frame releases: every binding that owns
     // something, newest first, with the flag that says it still holds it. A
     // temporary that a statement registered is here too — it has a flag, so a
@@ -610,8 +629,12 @@ pub fn build(store: &Store, res: &Resolution, checked: &CheckedBody, body: BodyI
         .rev()
         .filter_map(|index| {
             let local = Local(index as u32);
-            match builder.flags.get(index).copied().flatten() {
-                Some(flag) => Some(UnwindEntry { local, flag: Some(flag), from: None }),
+            let cursor = match mir.locals[index] {
+                Ty::Vec { .. } => cursor_of(local),
+                _ => None,
+            };
+            match flags.get(index).copied().flatten() {
+                Some(flag) => Some(UnwindEntry { local, flag: Some(flag), from: cursor }),
                 // A vector's release needs no flag, but it does need the move
                 // record: a binding that gave its buffer away holds a copy of words
                 // that are somebody else's, and freeing them is a double free. A
@@ -619,7 +642,7 @@ pub fn build(store: &Store, res: &Resolution, checked: &CheckedBody, body: BodyI
                 None if matches!(mir.locals[index], Ty::Vec { .. })
                     && checked.locals.get(index).is_some_and(|binding| !binding.moved) =>
                 {
-                    Some(UnwindEntry { local, flag: None, from: None })
+                    Some(UnwindEntry { local, flag: None, from: cursor })
                 }
                 None => None,
             }
@@ -630,7 +653,7 @@ pub fn build(store: &Store, res: &Resolution, checked: &CheckedBody, body: BodyI
         // release zeroes the words it gave back, so a temporary the statement before
         // the panic already released answers with an empty buffer here rather than
         // freeing it twice.
-        .chain(builder.temp_releases.iter().map(|release| UnwindEntry {
+        .chain(temp_releases.iter().map(|release| UnwindEntry {
             local: release.local,
             flag: None,
             from: release.from,
@@ -765,6 +788,11 @@ struct Builder<'a> {
     /// list, which is read after the whole body is lowered and so cannot use that
     /// stack. A released temporary is still an entry: its words are zero.
     temp_releases: Vec<VecRelease>,
+    /// One release cursor per vector binding, `(vector, cursor)`: the index of the
+    /// first element the vector still owns. A release advances it *before* running
+    /// an element's glue, so a destructor that panics leaves the cursor past
+    /// itself and the frame's unwind walk resumes from the element after it.
+    release_cursors: Vec<(Local, Local)>,
     /// The temporaries the statement being lowered built, in creation order. A
     /// temporary dies at the end of the enclosing *statement*, not at the
     /// expression that read the value out of it: `match D(7).0 { … }` keeps the
@@ -819,10 +847,8 @@ impl Builder<'_> {
         if matches!(terminator, Terminator::Return(_)) {
             for release in self.drops.clone() {
                 let base = Place { local: release.local, projections: Vec::new() };
-                match release.from {
-                    Some(from) => self.emit(Statement::DropVecFrom { base, from }),
-                    None => self.emit(Statement::DropVec { base }),
-                }
+                let from = self.release_from(&base, release.from);
+                self.emit(Statement::DropVec { base, from });
             }
         }
         if let Some(block) = self.mir.blocks.get_mut(self.current as usize) {
@@ -1128,7 +1154,10 @@ impl Builder<'_> {
                 PendingDrop::Value(local) => {
                     self.emit(Statement::Drop(Place { local, projections: Vec::new() }));
                 }
-                PendingDrop::Vec(place) => self.emit(Statement::DropVec { base: place }),
+                PendingDrop::Vec(place) => {
+                    let from = self.release_from(&place, None);
+                    self.emit(Statement::DropVec { base: place, from });
+                }
             }
         }
         Ok(result)
@@ -1492,6 +1521,32 @@ impl Builder<'_> {
         }
     }
 
+    /// The cursor one vector binding's releases advance, made on first use. One
+    /// word per binding, because a release of that binding can be interrupted by a
+    /// panicking destructor and the frame's unwind entry has to find the same word
+    /// the interrupted loop was holding.
+    fn release_cursor(&mut self, local: Local) -> Local {
+        if let Some((_, cursor)) = self.release_cursors.iter().find(|(vector, _)| *vector == local) {
+            return *cursor;
+        }
+        let cursor = self.temp(Ty::Int(IntTy::Usize));
+        self.release_cursors.push((local, cursor));
+        cursor
+    }
+
+    /// Point a vector's cursor at the first element its release still owns: 0 for
+    /// the whole live length, and the count a by-value `for` had taken when the
+    /// release is only its untouched tail.
+    fn release_from(&mut self, place: &Place, start: Option<Local>) -> Local {
+        let cursor = self.release_cursor(place.local);
+        let value = match start {
+            Some(start) => Operand::Copy(start),
+            None => Operand::Int(0, Ty::Int(IntTy::Usize)),
+        };
+        self.assign(cursor, Rvalue::Use(value));
+        cursor
+    }
+
     /// Set a binding's flag: true when it holds a value, false when it gave one
     /// away.
     fn set_flag(&mut self, local: Local, held: bool) {
@@ -1509,18 +1564,32 @@ impl Builder<'_> {
         let join_bb = self.new_block();
         self.terminate(Terminator::Switch { cond: Operand::Copy(flag), then_bb: drop_bb, else_bb: join_bb });
         self.switch_to(drop_bb);
-        // The flag is cleared before the glue runs, not after it: the value is
-        // gone from the binding from the moment its `Drop::drop` is entered, so a
-        // panic inside that glue unwinds past a flag that already says so instead
-        // of releasing the same value a second time.
-        self.assign(flag, Rvalue::Use(Operand::Bool(false)));
         // A buffer goes back to the allocator through the runtime's own free; a
         // value with glue goes through the glue.
-        match self.mir.locals.get(place.local.0 as usize).copied() {
-            Some(ty) if owns_buffer(ty) && place.projections.is_empty() => {
-                self.emit(Statement::DropVec { base: place })
-            }
-            _ => self.emit(Statement::Drop(place)),
+        let buffer = matches!(
+            self.mir.locals.get(place.local.0 as usize).copied(),
+            Some(ty) if owns_buffer(ty) && place.projections.is_empty()
+        );
+        // The flag is cleared before the glue runs, not after it: the value is gone
+        // from the binding from the moment its `Drop::drop` is entered, so a panic
+        // inside that glue unwinds past a flag that already says so instead of
+        // releasing the same value a second time.
+        //
+        // A buffer is the exception, and for the same reason read the other way: its
+        // release is a loop over the live elements, so an interrupted one has
+        // elements still its own, and the frame's unwind walk has to finish the job
+        // from the release's cursor. The flag therefore stays set until the loop has
+        // run to the end — a later release of a finished one finds its words zeroed
+        // and its cursor at the length.
+        if !buffer {
+            self.assign(flag, Rvalue::Use(Operand::Bool(false)));
+        }
+        if buffer {
+            let from = self.release_from(&place, None);
+            self.emit(Statement::DropVec { base: place, from });
+            self.assign(flag, Rvalue::Use(Operand::Bool(false)));
+        } else {
+            self.emit(Statement::Drop(place));
         }
         self.terminate(Terminator::Goto(join_bb));
         self.switch_to(join_bb);
@@ -1936,7 +2005,9 @@ impl Builder<'_> {
                 Ok(Operand::Copy(temp))
             }
             TExprKind::VecClear(base) => {
-                self.emit(Statement::Clear { base: self.place(base) });
+                let place = self.place(base);
+                let from = self.release_from(&place, None);
+                self.emit(Statement::Clear { base: place, from });
                 Ok(Operand::Unit)
             }
             TExprKind::OptionTag { value, negated } => {
@@ -3487,7 +3558,10 @@ impl Builder<'_> {
     fn drop_value(&mut self, local: Local, ty: Ty) {
         let place = Place { local, projections: Vec::new() };
         match ty {
-            Ty::String | Ty::Vec { .. } => self.emit(Statement::DropVec { base: place }),
+            Ty::String | Ty::Vec { .. } => {
+                let from = self.release_from(&place, None);
+                self.emit(Statement::DropVec { base: place, from });
+            }
             _ => self.emit(Statement::Drop(place)),
         }
     }
@@ -4472,7 +4546,8 @@ impl Builder<'_> {
         self.switch_to(exit);
         // Whatever the loop did not take — nothing, when it ran to the end — is
         // still the vector's, and rustc releases it with the buffer.
-        self.emit(Statement::DropVecFrom { base: vec_place, from: taken });
+        let cursor = self.release_from(&vec_place, Some(taken));
+        self.emit(Statement::DropVec { base: vec_place, from: cursor });
         self.scopes.pop();
         self.drops.pop();
         Ok(Operand::Unit)
@@ -4900,11 +4975,11 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                     read.push(base.local);
                     read.extend(operand_local(value));
                 }
-                Statement::Clear { base } | Statement::DropVec { base } | Statement::ReleaseVec { base } => read.push(base.local),
-                Statement::DropVecFrom { base, from } => {
+                Statement::Clear { base, from } | Statement::DropVec { base, from } => {
                     read.push(base.local);
                     read.push(*from);
                 }
+                Statement::ReleaseVec { base } => read.push(base.local),
                 Statement::MoveVec { from, to } => {
                     read.push(from.local);
                     read.push(*to);
