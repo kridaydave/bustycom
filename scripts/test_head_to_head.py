@@ -71,11 +71,16 @@ class StopClassification(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp = self._tmp.name
         self.out = os.path.join(self.tmp, "out")
-        # The reference arm is a fake too, so it has to live long enough to be
-        # sampled: at 30 ms the `HwmSampler` occasionally got nothing from it on a
-        # loaded single-core runner, and a row with no reading is (correctly) not a
-        # measurement -- which made the test read as if the gate were wrong.
-        self.ok = _python(self.tmp, "ok", "import sys, time\ntime.sleep(0.2)\nsys.exit(0)\n")
+        # The reference arm is a fake, and a Python one is unreadable by
+        # construction: `HwmSampler._opened` opens its gate only when the child's
+        # `/proc/<pid>/exe` differs from the harness's own, and this harness is
+        # Python -- so a Python fake shares the parent's identity and is never read,
+        # however long it lives. Hence a shell, and `bash` rather than `sh`: the
+        # sampled peak has to clear `MIN_PEAK_KB` with room to spare (`bash` +
+        # `sleep 0.2` reads 3,212-3,340 kB here; `sh` reads 1,076-1,084 kB, 5% over
+        # a 1,024 kB floor), and the sleep has to outlive the sampler's 1 ms cadence
+        # or no reading is taken at all.
+        self.ok = _write(self.tmp, "ok", "sleep 0.2\n", interpreter="/bin/bash")
 
     def tearDown(self):
         self._tmp.cleanup()
