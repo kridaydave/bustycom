@@ -4210,7 +4210,8 @@ fn register_items<'a>(
             // declaration is walked even when it has parameters: what a parameter
             // constrains is decided there and in `register_trait`, not here.
             (ItemData::Trait(t), _) => {
-                if !judge_attrs(&t.attrs, Shape::Trait, item.span, &t.name, diags) {
+                let params: Vec<String> = t.generics.params.iter().map(|p| p.name.clone()).collect();
+                if !judge_attrs(&t.attrs, Shape::Trait { params: &params }, item.span, &t.name, diags) {
                 } else if let Some(text) = &t.generics.unsupported {
                     refusal(diags, item.span, text);
                 } else if t.generics.where_clause {
@@ -6098,11 +6099,14 @@ fn refusal(diags: &mut Diags, span: Span, what: &str) {
 /// depends on it: a struct's layout is the backend's field order, which is C's,
 /// while an enum here is a tag and a payload, which is not any `repr` rustc writes.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Shape {
+enum Shape<'a> {
     Fn,
     Struct { fields: usize },
     Enum,
-    Trait,
+    /// A trait declaration, with the type and const parameters it wrote: the
+    /// payload of `#[diagnostic::on_unimplemented]` interpolates them by name, so
+    /// judging that attribute is judging it against this list.
+    Trait { params: &'a [String] },
     Impl,
     Mod,
     Use,
@@ -6112,13 +6116,13 @@ enum Shape {
     Item,
 }
 
-impl Shape {
+impl Shape<'_> {
     fn describe(self) -> &'static str {
         match self {
             Shape::Fn => "a function",
             Shape::Struct { .. } => "a struct",
             Shape::Enum => "an enum",
-            Shape::Trait => "a trait",
+            Shape::Trait { .. } => "a trait",
             Shape::Impl => "an `impl` block",
             Shape::Mod => "a `mod` item",
             Shape::Use => "a `use` declaration",
@@ -6147,7 +6151,7 @@ enum Verdict {
     Refused(&'static str),
 }
 
-fn classify(attr: &busty_syntax::Attr, shape: Shape) -> Verdict {
+fn classify(attr: &busty_syntax::Attr, shape: Shape<'_>) -> Verdict {
     let path = attr.path.as_str();
     // A lint tool's own attribute (`#[clippy::has_significant_drop]`) and a
     // formatter's (`#[rustfmt::skip]`) are instructions to that tool.
@@ -6156,6 +6160,31 @@ fn classify(attr: &busty_syntax::Attr, shape: Shape) -> Verdict {
     }
     if path.starts_with("clippy::") {
         return Verdict::Ignored("it is a lint tool's own annotation");
+    }
+    // The `diagnostic` namespace is rustc's: its members change what a *failed
+    // bound* prints and nothing about the program, which is why the one this
+    // build reads is accepted rather than refused. A member it has never heard of
+    // is refused by name like any other attribute nobody classified — rustc only
+    // warns about one, and a warning is exactly the silent acceptance this build
+    // does not do.
+    if let Some(member) = path.strip_prefix("diagnostic::") {
+        return match (member, shape) {
+            ("on_unimplemented", Shape::Trait { params }) => match attr.on_unimplemented() {
+                Some(payload) if payload.placeholders_are_known(params) => Verdict::Ignored(
+                    "this build prints its own text for a failed trait bound, so the message it carries is read and not applied",
+                ),
+                Some(_) => Verdict::Refused(
+                    "a payload whose `{…}` is not `Self` or one of this trait's own parameters",
+                ),
+                None => Verdict::Refused(
+                    "a payload that is not a list of `message`, `label` and `note` string items",
+                ),
+            },
+            ("on_unimplemented", _) => Verdict::Refused(
+                "`#[diagnostic::on_unimplemented]` on an item that is not a trait declaration",
+            ),
+            (_, _) => Verdict::Refused("this attribute of the `diagnostic` namespace"),
+        };
     }
     match path {
         // The crate's own lints: this build has none, so a level changes no
@@ -6170,7 +6199,10 @@ fn classify(attr: &busty_syntax::Attr, shape: Shape) -> Verdict {
         "cold" => Verdict::Ignored("this build does not profile or lay out code sections"),
         "track_caller" => Verdict::Ignored("this build's panics carry no caller location"),
         // Diagnostic-only annotations.
-        "deprecated" | "must_use" | "diagnostic" => Verdict::Ignored("this build emits no lint or use-site warning"),
+        "deprecated" | "must_use" => Verdict::Ignored("this build emits no lint or use-site warning"),
+        // `diagnostic` is a namespace of attributes (`diagnostic::on_unimplemented`),
+        // not an attribute of its own: rustc cannot find one by that name either.
+        "diagnostic" => Verdict::Refused("a namespace rather than an attribute, so the name alone decides nothing"),
         // Test metadata. `#[test]` and `#[ignore]` are honoured: the `--test`
         // build finds the functions they mark and runs the ones not ignored, and
         // an ordinary build keeps the function as rustc does. `#[should_panic]`
@@ -6312,7 +6344,7 @@ fn classify(attr: &busty_syntax::Attr, shape: Shape) -> Verdict {
 /// blanket refusal of its own and no accepted attribute can be dropped in silence:
 /// an ignored one is reported as a warning naming what it decided that this build
 /// does not.
-fn judge_attrs(attrs: &busty_syntax::Attrs, shape: Shape, span: Span, name: &str, diags: &mut Diags) -> bool {
+fn judge_attrs(attrs: &busty_syntax::Attrs, shape: Shape<'_>, span: Span, name: &str, diags: &mut Diags) -> bool {
     let mut accepted = true;
     // An item with no name to quote (a `static`, a `macro_rules!`) is named by its
     // shape alone, so the message reads `on this item` rather than `on this item ``.

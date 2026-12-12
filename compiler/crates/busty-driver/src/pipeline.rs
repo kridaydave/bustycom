@@ -7092,6 +7092,77 @@ mod tests {
         }
     }
 
+    /// `#[diagnostic::on_unimplemented(...)]` is the attribute serde_core writes on
+    /// every trait it declares, and it is read here rather than refused: the text a
+    /// failed bound prints decides nothing about the program, and this build checks
+    /// trait-bound failure with its own text rather than the payload's, so the
+    /// message is carried and not applied — said out loud, since an accepted
+    /// attribute that is silently dropped is a weaker diagnostic and this build
+    /// does not do that in silence.
+    ///
+    /// What must NOT be accepted is an attribute this build cannot read: a member of
+    /// the `diagnostic` namespace it has never heard of, a payload outside the
+    /// grammar (`bogus = "…"`, a number, a second `message`, no option at all, a
+    /// `{…}` naming no parameter of the trait), the attribute on an item that is not
+    /// a trait, and the namespace's own name with nothing after it. rustc warns
+    /// about each of those and compiles; this build refuses by name, which is the
+    /// direction the correctness rule points.
+    #[test]
+    fn diagnostic_on_unimplemented_is_read_and_anything_else_in_the_namespace_is_refused() {
+        let read = concat!(
+            "#[diagnostic::on_unimplemented(\n",
+            "    message = \"the trait bound `{Self}: Greet` is not satisfied\",\n",
+            "    label = \"`{Self}` is not a greeter\",\n",
+            "    note = \"a `{Self}` could derive it\",\n",
+            "    note = \"a `{K}` is carried by it\",\n",
+            ")]\n",
+            "pub trait Greet<K> { fn greet(&self) -> u8; }\n",
+            // The escaped braces and a raw string are the grammar's other spellings.
+            "#[diagnostic::on_unimplemented(message = r#\"a {{literal}} `{Self}`\"#)]\n",
+            "pub trait Plain { fn plain(&self) -> u8; }\n",
+        );
+        let path = write_crate(read);
+        let inv = inv_for(&path, "--crate-type lib --emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
+        for named in ["`Greet`", "`Plain`"] {
+            let accepted = s
+                .diags
+                .items()
+                .iter()
+                .find(|d| d.message.contains(named) && d.message.contains("diagnostic::on_unimplemented"))
+                .unwrap_or_else(|| panic!("{named} is accepted and said out loud: {:?}", s.diags.items()));
+            assert_eq!(accepted.level, busty_diag::Level::Warning, "{}", accepted.message);
+            assert!(accepted.message.contains("read and not applied"), "{}", accepted.message);
+        }
+
+        for (source, phrase) in [
+            ("#[diagnostic::frobnicate]\npub trait T { }\n", "the `diagnostic` namespace"),
+            ("#[diagnostic::on_unimplemented(bogus = \"x\")]\npub trait T { }\n", "not a list of `message`, `label` and `note`"),
+            ("#[diagnostic::on_unimplemented(message = 3)]\npub trait T { }\n", "not a list of `message`, `label` and `note`"),
+            ("#[diagnostic::on_unimplemented(message = \"a\", message = \"b\")]\npub trait T { }\n", "not a list of `message`, `label` and `note`"),
+            ("#[diagnostic::on_unimplemented]\npub trait T { }\n", "not a list of `message`, `label` and `note`"),
+            ("#[diagnostic::on_unimplemented(message = \"{Self} {Foo}\")]\npub trait T { }\n", "not `Self` or one of this trait's own parameters"),
+            ("#[diagnostic::on_unimplemented(message = \"{Self:?}\")]\npub trait T { }\n", "not `Self` or one of this trait's own parameters"),
+            ("#[diagnostic::on_unimplemented(message = \"a {Self\")]\npub trait T { }\n", "not `Self` or one of this trait's own parameters"),
+            ("#[diagnostic::on_unimplemented(message = \"x\")]\npub struct S;\n", "an item that is not a trait declaration"),
+            ("#[diagnostic]\npub trait T { }\n", "a namespace rather than an attribute"),
+        ] {
+            let path = write_crate(source);
+            let inv = inv_for(&path, "--crate-type lib --emit=metadata");
+            let mut s = session_with(&inv);
+            assert_eq!(compile(&inv, &mut s), Status::Failure, "{source}");
+            let first = first_error(&s);
+            assert_eq!(first.code, Some(Code::UNSUPPORTED), "{source}: {}", first.message);
+            assert!(first.message.contains(phrase), "{source}: {}", first.message);
+            assert!(
+                first.message.contains("diagnostic"),
+                "the refusal names the attribute it refused: {}",
+                first.message
+            );
+        }
+    }
+
     /// A `#[cfg]` decides whether an item exists, so it is *evaluated* here — from
     /// the target's own cfgs and every `--cfg` the invocation passes — rather than
     /// refused or ignored. Ignoring one is what would compile a different crate:
