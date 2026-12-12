@@ -1356,20 +1356,21 @@ because they are runtime behaviour this layer deliberately does not implement:
   including a `return` out of the loop body; and a **move** — `let w = v;`, a
   by-value argument, a `return` — empties the binding it came from, so the frame
   cannot free a buffer another binding owns, whether the move is on one path or on
-  an arm of a branch. Two things stay unfreed, each a leak and never a double free: a
+  an arm of a branch. One thing stays unfreed, a leak and never a double free: a
   vector declared inside a loop body or an inner block is freed when the frame
-  returns rather than per iteration, and a vector in a **struct field** is never
-  freed, because drops are collected from locals whose own type is a vector and not
-  from the fields inside them. Neither is observable on stdout, so the corpus pins
-  the lengths and capacities and the compiler's own tests pin the `free`.
-  The elements' drop glue is the identity here: an element that would need one is
-  refused by name above, so the step that will run a vector's element glue is the
-  first statement of the free, and it is where that glue lands when it exists. A vector *is*
-  a destructor now, which is why an element that holds one — `struct Inner { v:
-  Vec<i64> }`, and a vector of `Inner` — is refused by name
-  (`refusals/vec_element_owns_a_buffer.rs`): giving such an element back on `clear`,
-  on `pop` or when the vector is freed would need its glue, and an element accepted
-  without it leaks one buffer each.
+  returns rather than per iteration. That is not observable on stdout, so the corpus
+  pins the lengths and capacities and the compiler's own tests pin the `free`. A
+  vector in a **struct field** is freed with the struct, through the field's own
+  release.
+  The release runs the live elements' glue before the buffer goes, from the first
+  element the vector still owns: `clear` releases the live length and keeps the
+  buffer, and a by-value `for` releases each turn's element where its binding is
+  released and then the tail a `break` or an early `return` never reached. An
+  element that holds a buffer of its own — `struct Inner { v: Vec<i64> }`, or a
+  `HashMap` — is released through the element's own glue
+  (`p_vec_element_owns_a_buffer`, `p_vec_of_hashtables`). A `String` field is the one
+  buffer that walk does not descend into, so an element holding one leaks it, the
+  same hole a struct holding a `String` has anywhere.
   A **reference to a vector** is not a type here: `fn add(v: &mut Vec<i64>)` is
   refused under `BUSTY002` even though `&v`, `&mut v` and `for x in &v` are
   expressions. `&v` makes a slice, and a slice does not know it points into a

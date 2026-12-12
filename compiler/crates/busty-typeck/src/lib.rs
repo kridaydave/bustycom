@@ -5275,15 +5275,6 @@ self.is_place(base)
                         refusal(self.diags, span, "a vector of the zero-sized type");
                         return None;
                     }
-                    // An element that owns a buffer needs its own glue to give it
-                    // back — on `clear`, on `pop`, and when the vector is freed —
-                    // and this build has no drop glue. Accepting the shape would
-                    // leak one buffer per element, so it is refused by name until
-                    // the element glue is real.
-                    if matches!(inner, Ty::Adt(def) if self.adt_owns_a_buffer(def)) {
-                        refusal(self.diags, span, "a vector of a type that owns a buffer (its elements would need drop glue this build does not have)");
-                        return None;
-                    }
                     return match ElemTy::of(inner) {
                         Some(elem) => Some(Ty::Vec { elem }),
                         None => {
