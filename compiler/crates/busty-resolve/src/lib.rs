@@ -1025,6 +1025,18 @@ pub struct Resolution {
     pub generics: Table<Vec<GenericParam>>,
     /// One row per instantiation, the template it came from and its arguments.
     pub instances: Instances,
+    /// The parameter list an instantiated body is checked against: its template's
+    /// list with the bounds and bindings stripped, held **once per template**
+    /// rather than once per instance. A crate that instantiates one generic
+    /// function with a thousand argument shapes has one row here and a thousand
+    /// entries in `instantiated_from`, where it used to have a thousand copies of the
+    /// same parameter names. [`Resolution::params`] is what reads it.
+    instance_params: HashMap<DefId, Vec<GenericParam>>,
+    /// The template each clone def was made from, so `params` can answer for a
+    /// def that has no row of its own. Only a function or method instance is in
+    /// here: a struct or enum instance has no body to check, and its parameter
+    /// list stays empty.
+    instantiated_from: HashMap<DefId, DefId>,
     /// Applied types whose arguments are still open: `Pair<?0>` inside a body the
     /// checker has not finalised. Indices are [`Ty::App`] values.
     pub apps: Vec<(DefId, Box<[Ty]>)>,
@@ -1803,7 +1815,17 @@ impl Resolution {
 
     /// The parameters a def declares, or an empty slice for a non-generic one.
     pub fn params(&self, def: DefId) -> &[GenericParam] {
-        self.generics.get(def).map(|params| params.as_slice()).unwrap_or(&[])
+        if let Some(params) = self.generics.get(def) {
+            return params.as_slice();
+        }
+        // An instantiation has no row of its own: its body is checked against its
+        // template's parameters, stripped of the bounds the template's row keeps
+        // (those were a promise about the template, not about this argument list).
+        self.instantiated_from
+            .get(&def)
+            .and_then(|template| self.instance_params.get(template))
+            .map(|params| params.as_slice())
+            .unwrap_or(&[])
     }
 
     /// The position a name has in a def's parameter list.
@@ -3436,12 +3458,18 @@ impl Resolution {
                 let ret = self.subst_ty(store, sig.ret, args)?;
                 let def = store.add_def(DefRow { sig: row.sig & !busty_store::def_sig::GENERICS, ..row });
                 self.sigs.push(def, FnSig { params, ret });
-                let params: Vec<GenericParam> = self
-                    .params(template)
-                    .iter()
-                    .map(|param| GenericParam { bounds: Vec::new(), markers: Vec::new(), assoc: Vec::new(), ..param.clone() })
-                    .collect();
-                self.generics.push(def, params);
+                // The instantiation's parameters are its template's, with the
+                // bounds and bindings stripped: one row for the template, and the
+                // clone def pointed at it, rather than a copy per instantiation.
+                if !self.instance_params.contains_key(&template) {
+                    let stripped: Vec<GenericParam> = self
+                        .params(template)
+                        .iter()
+                        .map(|param| GenericParam { bounds: Vec::new(), markers: Vec::new(), assoc: Vec::new(), ..param.clone() })
+                        .collect();
+                    self.instance_params.insert(template, stripped);
+                }
+                self.instantiated_from.insert(def, template);
                 self.pending.push(InstanceJob { def, template, args: args.to_vec(), chain });
                 def
             }
@@ -3608,6 +3636,11 @@ impl Footprint for Resolution {
             + busty_span::vec_capacity_bytes(&self.statics)
             + self.generics.capacity_bytes()
             + self.instances.capacity_bytes()
+            + self.instantiated_from.capacity() as u64
+                * (std::mem::size_of::<(DefId, DefId)>() as u64 + 1)
+            + self.instance_params.capacity() as u64
+                * (std::mem::size_of::<(DefId, Vec<GenericParam>)>() as u64 + 1)
+            + self.instance_params.values().map(busty_span::vec_capacity_bytes).sum::<u64>()
             + busty_span::vec_capacity_bytes(&self.pending)
     }
 }
@@ -6166,6 +6199,8 @@ pub fn register(
         statics: Vec::new(),
         generics: Table::new(),
         instances: Instances::new(),
+        instance_params: HashMap::new(),
+        instantiated_from: HashMap::new(),
         apps: Vec::new(),
         app_by_def: HashMap::new(),
         clones: HashMap::new(),
@@ -6909,11 +6944,7 @@ fn copyable_field(store: &Store, res: &Resolution, def: DefId, ty: Ty, args: &[T
                 },
                 None => {
                     // The name the type's own declaration gave the parameter.
-                    let named = res
-                        .generics
-                        .iter()
-                        .find(|(declared, _)| *declared == def)
-                        .and_then(|(_, params)| params.get(which as usize).map(|param| param.name.clone()));
+                    let named = res.params(def).get(which as usize).map(|param| param.name.clone());
                     FieldCopy::Unreadable(named.unwrap_or_else(|| "a generic parameter".to_owned()))
                 }
             },
