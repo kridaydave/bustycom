@@ -1956,6 +1956,15 @@ jobs:
     # compile gets a red check and no comment, because a broken build is a red check
     # rather than a missing measurement. Only the measuring and the posting steps
     # below are allowed to fail without a verdict.
+    #
+    # **The binary is a release build, because the row is a claim about the compiler
+    # a reader will run.** It measured a debug `bustc` until #311, and a debug build
+    # keeps 9 MB more of its own text resident than a release one (15.2 MB against
+    # 6.2 MB on `hello`), so the row said 4.78x where the compiler ships at 7.49x.
+    # The label `profile debug` beside it did not fix a number answering a different
+    # question. `memory` still publishes both profiles for the tier rungs, and every
+    # comment written before this change stays as it was written; this job starts
+    # fresh rows on the release binary from here on.
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 12
@@ -1979,11 +1988,16 @@ jobs:
       - name: Build the compiler this row measures
         # The driver only: no test binaries, no workspace sweep. A cold tree pays
         # the workspace build once per branch, a warm one restores it.
+        #
+        # `--release` because the row is about the compiler someone runs; `fat`
+        # LTO and one codegen unit are the profile that ships, and the summary's
+        # `profile` field and this md5 are what let a reader check the row against
+        # the binary it names.
         env:
           CARGO_INCREMENTAL: '0'
         run: |
-          (cd compiler && cargo build -p busty-driver --bin bustc)
-          md5sum compiler/target/debug/bustc
+          (cd compiler && cargo build --release -p busty-driver --bin bustc)
+          md5sum compiler/target/release/bustc
 
       - name: Measure the link path, bustc against rustc
         # Five reps of a three-line program: the whole sweep is a few seconds, and
@@ -2000,6 +2014,7 @@ jobs:
           mkdir -p memory/pr-head-to-head
           set +e
           ./scripts/head_to_head.py --bins hello --tiers '' --portable '' \
+            --bustc "$PWD/compiler/target/release/bustc" \
             --reps 5 --warmup 1 --budget-s 240 --input-timeout 120 \
             --out memory/pr-head-to-head --text 2>&1 | tee memory/pr-head-to-head/measure.txt
           code=$?

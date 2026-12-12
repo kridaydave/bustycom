@@ -284,6 +284,8 @@ impl Code {
     pub const CONST_NOT_MEMBER: Code = Code("E0438");
     /// An `impl`'s associated constant whose declared type is not the trait's.
     pub const IMPLEMENTED_CONST_TYPE: Code = Code("E0326");
+    /// An operator impl's method whose return type is not the `Output` it bound.
+    pub const IMPLEMENTED_METHOD_TYPE: Code = Code("E0053");
     /// One associated constant declared twice in one `impl` block.
     pub const DUPLICATE_ASSOC_CONST: Code = Code("E0201");
     /// A `Self::A` or `T::A` naming an associated type that no trait in the self

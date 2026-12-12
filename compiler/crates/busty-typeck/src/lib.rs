@@ -4082,6 +4082,29 @@ impl<'a> Checker<'a> {
         })
     }
 
+    /// The pattern a `str` method's `P: Pattern` position names, as the `&str`
+    /// the byte kernels below compare: rustc's `strip_prefix`, `strip_suffix`,
+    /// `starts_with`, `ends_with` and `contains` take a `char` as well as a
+    /// `&str`, and a `char` below 0x80 is one byte, which is the same pattern a
+    /// one-byte `&str` is. A wider `char` would need a comparison over several
+    /// bytes this build does not lower, so it is refused by name — the bound
+    /// `split`'s own separator already has.
+    fn pattern_arg(&mut self, arg: &ExprTree, span: Span) -> Result<TExpr, ()> {
+        if let ExprKind::Char(value) = &arg.kind {
+            let Some(ch) = char::from_u32(*value) else {
+                refusal(self.diags, span, "a `char` pattern whose value is not a scalar");
+                return Err(());
+            };
+            if !ch.is_ascii() {
+                refusal(self.diags, span, "a `char` pattern that is not an ASCII character literal");
+                return Err(());
+            }
+            return Ok(TExpr { ty: Ty::Str, span: arg.span, kind: TExprKind::Str(ch.to_string()) });
+        }
+        let pat = self.check_expr(arg, Some(Ty::Str))?;
+        self.coerce(span, Ty::Str, pat)
+    }
+
     fn adt(&self, def: DefId) -> Option<AdtDef> {
         self.res.adt(def).cloned()
     }
@@ -5481,6 +5504,46 @@ self.is_place(base)
         ))
     }
 
+    /// The impl an operator expression on `subject` names, when the crate wrote
+    /// one: which method `a | b` calls, its instantiation, the signature the
+    /// operands are checked against, and the method row itself, whose own bounds
+    /// are owed at this call. `None` for a number, a `bool`, or a type with no
+    /// operator — the numeric path below answers those, or rustc's own code.
+    ///
+    /// The lookup is by the operator's *trait*, so an inherent `fn add` is not an
+    /// operator: rustc's `a + b` calls `Add::add` or nothing.
+    fn operator_dispatch_target(
+        &mut self,
+        op: BinOp,
+        subject: Ty,
+    ) -> Option<(DefId, Vec<Ty>, FnSig, busty_resolve::Method)> {
+        let (trait_name, method) = Self::operator_trait_of(op)?;
+        self.operator_impl_target(trait_name, method, subject)
+    }
+
+    /// The same question for `-` and `!`, whose traits are `Neg` and `Not`.
+    fn unary_dispatch_target(&mut self, op: UnOp, subject: Ty) -> Option<(DefId, Vec<Ty>, FnSig, busty_resolve::Method)> {
+        match op {
+            UnOp::Neg => self.operator_impl_target("Neg", "neg", subject),
+            UnOp::Not => self.operator_impl_target("Not", "not", subject),
+            UnOp::Deref => None,
+        }
+    }
+
+    fn operator_impl_target(
+        &mut self,
+        trait_name: &str,
+        method: &str,
+        subject: Ty,
+    ) -> Option<(DefId, Vec<Ty>, FnSig, busty_resolve::Method)> {
+        let trait_def = self.res.builtin_trait_def(trait_name)?;
+        let subject = self.representative(subject);
+        let (callee, inst) = self.res.impl_method(subject, trait_def, method)?;
+        let found = self.res.methods.iter().find(|found| found.def == callee).cloned()?;
+        let shape = self.shape_of_sig(&found.sig, &inst);
+        Some((callee, inst, shape, found))
+    }
+
     /// rustc's phrasing for an arithmetic operand error, which differs per
     /// operator: `add X to Y`, `subtract X from Y`, `multiply X by Y`,
     /// `divide X by Y`, `calculate the remainder of X divided by Y`.
@@ -6315,20 +6378,37 @@ self.is_place(base)
         // own fallback would otherwise settle the `1` at `i32`. A comparison's
         // expectation is a `bool` and names neither side.
         let hint = match expected.map(|ty| self.representative(ty)) {
-            Some(ty) if ty.is_numeric() && !op.is_comparison() => Some(ty),
+            // A place's type is settled by its declaration, so an expectation
+            // here cannot widen a literal — it can only invent a mismatch against
+            // a type the operator dispatches to an impl. The literals inside a
+            // chain still take their width from the expectation below.
+            Some(ty)
+                if ty.is_numeric()
+                    && !op.is_comparison()
+                    && !matches!(left.kind, busty_syntax::ExprKind::Path(_) | busty_syntax::ExprKind::Field(_)) =>
+            {
+                Some(ty)
+            }
             _ => None,
         };
         let left = self.check_expr(left, hint)?;
         let left_ty = self.representative(left.ty);
+        // An operator on a type whose impl the crate wrote is that impl's method,
+        // and the right operand is its argument: it is checked against the
+        // parameter the impl declared, so `a + 300i64` is E0308 and not a struct
+        // read out of an integer's bytes.
+        let dispatched = self.operator_dispatch_target(op, left_ty);
+        let argument_ty = dispatched.as_ref().map(|(_, _, shape, _)| shape.params.get(1).copied());
         // An `Option` on the left names the right-hand side's payload: `next() !=
         // Some("rustc 1")` has nothing else to take the `Some`'s type from.
-        let right = match left_ty {
-            Ty::Option { .. } => self.check_expr(right, Some(left_ty))?,
+        let right = match (&dispatched, left_ty) {
+            (Some(_), _) => self.check_expr(right, argument_ty.flatten())?,
+            (None, Ty::Option { .. }) => self.check_expr(right, Some(left_ty))?,
             // A settled integer on the left names what the right one is: `n < 1 <<
             // 83` on a `u128` is a `u128` shift, and the literal on either side
             // takes the other's width rather than the fallback. A shift's count is
             // the exception — it is any integer type — so it is left to itself.
-            Ty::Int(_) if !matches!(op, BinOp::Shl | BinOp::Shr) => self.check_expr(right, Some(left_ty))?,
+            (None, Ty::Int(_)) if !matches!(op, BinOp::Shl | BinOp::Shr) => self.check_expr(right, Some(left_ty))?,
             _ => self.check_expr(right, None)?,
         };
         let right_ty = self.representative(right.ty);
@@ -6444,6 +6524,44 @@ self.is_place(base)
                 return Err(());
             }
             return Ok((Ty::String, TExprKind::StringAdd { value: Box::new(left), bytes: Box::new(right) }));
+        }
+        // An operator on a type whose impl the crate wrote *is* that method call:
+        // `a | b` is `BitOr::bitor(a, b)`, receiver by value, and the answer is the
+        // impl's `Output`. Numbers and `bool`s have no impl row and fall through to
+        // the instructions below.
+        if let Some((callee, inst, shape, found)) = dispatched {
+            let receiver_ty = shape.params.first().copied().unwrap_or(left_ty);
+            let receiver = match self.coerce(span, receiver_ty, left) {
+                Ok(checked) => checked,
+                Err(()) => return Err(()),
+            };
+            let argument_ty = shape.params.get(1).copied().unwrap_or(right_ty);
+            let argument = match self.coerce(span, argument_ty, right) {
+                Ok(checked) => checked,
+                Err(()) => return Err(()),
+            };
+            // `coerce` answers a type it cannot convert unchanged, so it accepts a
+            // mismatch it should reject; the operands are judged against the
+            // parameters the impl declared, which is what makes a mismatched
+            // operand rustc's E0308 rather than a reinterpreted value.
+            for (want, got) in [(receiver_ty, receiver.ty), (argument_ty, argument.ty)] {
+                if self.unify(want, got).is_none() {
+                    let (want, got) = (self.shown(want), self.shown(got));
+                    self.diags.error(
+                        Code::TYPE_MISMATCH,
+                        span,
+                        format!("mismatched types: expected `{want}`, found `{got}`"),
+                    );
+                    return Err(());
+                }
+            }
+            if self.check_own_bounds(&found, &inst, span).is_err() {
+                return Err(());
+            }
+            return Ok((
+                shape.ret,
+                TExprKind::MethodCall { callee, inst, receiver: Box::new(receiver), autoref: None, args: vec![argument] },
+            ));
         }
         // The operator decides what the two sides must agree on. An open literal
         // variable takes the other side's type, which is how `let x: i64 = 1; x + 1`
@@ -10141,12 +10259,11 @@ self.is_place(base)
                 }
                 if let ("starts_with" | "ends_with" | "contains", 1) = (name, args.len()) {
                     let kind = match name { "starts_with" => 0u8, "ends_with" => 1u8, _ => 2u8 };
-                    let pat = self.check_expr(&args[0], Some(Ty::Str))?;
+                    let pat = self.pattern_arg(&args[0], span)?;
                     return Ok(TExpr { ty: Ty::Bool, span, kind: TExprKind::StrTest { base: Box::new(receiver_expr), pat: Box::new(pat), kind } });
                 }
                 if let ("strip_prefix" | "strip_suffix", 1) = (name, args.len()) {
-                    let pat = self.check_expr(&args[0], Some(Ty::Str))?;
-                    let pat = self.coerce(span, Ty::Str, pat)?;
+                    let pat = self.pattern_arg(&args[0], span)?;
                     return self.strip_slice(receiver_expr, pat, name == "strip_suffix", span);
                 }
                 if let ("split_at", 1) = (name, args.len()) {
@@ -19026,6 +19143,22 @@ self.function_item_of(segments)
             ExprKind::Unary(op, inner) => {
                 let inner = self.check_expr(inner, None)?;
                 let inner_ty = self.representative(inner.ty);
+                // `-a` on a type that implements `Neg` is `Neg::neg(a)`, the same
+                // shape the binary operators take above.
+                if let Some((callee, inst, shape, found)) = self.unary_dispatch_target(*op, inner_ty) {
+                    let receiver = match self.coerce(span, shape.params.first().copied().unwrap_or(inner_ty), inner) {
+                        Ok(checked) => checked,
+                        Err(()) => return Err(()),
+                    };
+                    if self.check_own_bounds(&found, &inst, span).is_err() {
+                        return Err(());
+                    }
+                    return Ok(TExpr {
+                        ty: shape.ret,
+                        span,
+                        kind: TExprKind::MethodCall { callee, inst, receiver: Box::new(receiver), autoref: None, args: Vec::new() },
+                    });
+                }
                 let ty = match (op, inner_ty) {
                     // Negation is signed arithmetic: `-x` on a `u8` is E0600, and
                     // accepting it printed a wrapped value where rustc refuses.

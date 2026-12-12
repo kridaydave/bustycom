@@ -349,6 +349,10 @@ cannot express them, because `Vec<T>` and `Option<&T>` both refuse a *parameter*
   front end compiling `std_runtime.c` sat inside that link's process tree, and a
   host whose `$CC` was broken refused every binary with `BUSTY002` naming a
   compiler the link did not need. A library link is an `ar` and pays nothing.
+  **Building this compiler needs a C compiler**, which is the one thing that moved
+  from run time to build time: `cargo build` without one stops at `busty-driver`'s
+  build script naming the file it could not compile, where before it built and then
+  refused every binary.
   `-C linker` still names the driver the final link is handed to. A build that links this
   compiler's objects itself — `--emit=obj`, or an rlib carried somewhere else —
   has to link `hashmap_runtime.c` beside them: the runtime's definitions are not in

@@ -75,9 +75,18 @@ fn compile(program: &str, words: &[String], src_dir: &Path, out_dir: &Path, stem
         ),
     };
     if !output.status.success() {
+        // What failed and what it was for: a compiler that answers with no stderr at
+        // all (`CC=/bin/false`) otherwise leaves a build with nothing to act on.
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let said = match stderr.is_empty() {
+            true => format!("`{program}` exited with {} and said nothing", output.status),
+            false => stderr,
+        };
         panic!(
-            "the {stem} runtime did not compile:\n{}",
-            String::from_utf8_lossy(&output.stderr).trim()
+            "`{stem}.c` did not compile with `{program}`: it is the C half of this \
+             compiler (`{}`), linked into every binary `bustc` produces, and it is built \
+             here because a link must not need a C compiler of its own.\n{said}",
+            source.display()
         );
     }
 }

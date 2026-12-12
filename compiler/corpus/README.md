@@ -160,6 +160,8 @@ comparison. Neither is a discovery.
 | `p_alias_generic` | `type Pair<T> = (T, T);` substitutes its argument in a signature and a local annotation |
 | `p_alias_nested` | an alias naming another alias declared below it resolves to the same type |
 | `p_io_result_alias` | `std::io::Result<T>` is a public type alias for the prelude `Result` with the io `Error`, nameable in a signature |
+| `p_include_data` | `include_str!`/`include_bytes!` read files beside the source at compile time — text with and without a trailing newline, and a binary blob with a zero byte |
+| `p_include_stmt` | `include!` at statement position splices a single expression into the block |
 
 <!-- /corpus:programs -->
 
@@ -490,13 +492,16 @@ because they are runtime behaviour this layer deliberately does not implement:
     `__busty_panic`, and the formatter's own exit — the one a formatted `panic!`
     reaches after its flush — calls the same walker; no corpus case pins the
     `unwrap` path because `unwrap` is refused for most receiver types.
-  - **A value released where it is consumed is not released again, but a temporary
-    that is still live at the panic leaks.** An owned temporary carries no drop
-    flag — liveness of temporaries across a statement is the one thing this MIR
-    does not have — so the unwind releases bindings only. The window is wider than
-    one statement in one place: a by-value `for` moves its buffer into a loop local
-    that is live for the whole body. A vector binding the checker has marked moved
-    but whose move has not run yet leaks the same way. The alternative, releasing a
+  - **A value released where it is consumed is not released again, and a temporary
+    a statement registered is released by the unwind.** An owned temporary carries
+    a drop flag of its own, and a temporary the statement registered — the base of a
+    field read, a borrowed receiver, an owned `dyn` receiver — is in the frame's
+    unwind record, so a panic raised while it is live releases it exactly once. A
+    temporary that is *not* registered is released where it is consumed, and a panic
+    between its creation and its consumption leaks it. The window is wider than one
+    statement in one place: a by-value `for` moves its buffer into a loop local that
+    is live for the whole body. A vector binding the checker has marked moved but
+    whose move has not run yet leaks the same way. The alternative, releasing a
     temporary through a slot no path has written, is a drop of an uninitialised
     value, which is worse than a leak: it is unsound.
   - **There is no `catch_unwind`, no `resume_unwind` and no panic hook**, so nothing
@@ -530,24 +535,22 @@ because they are runtime behaviour this layer deliberately does not implement:
     kept on the other is released exactly once on each path, which is what rustc
     does. A value moved out of a *field* is still the field-move refusal above: a
     field carries no flag.
-  - **A temporary's base is released where it is read, not at the end of the
-    statement.** `H { k: 5, m: N { .. } }.k` copies the field out and then drops the
-    rest of the base, once, before the rest of the statement runs; rustc keeps it
-    alive to the end of the statement (`println!("{}", H { .. }.k)` prints the
-    value and *then* the destructor there, and here the destructor comes first).
-    Holding a temporary to a point later on only some paths needs a drop flag per
-    temporary in every block that reaches it, which this MIR does not carry. A
-    temporary that lives only as an intermediate (`Box::new(x)` passed straight
-    into a call that keeps it) is the callee's to free, and a temporary that is the
-    receiver of a method call is released by the call: a receiver that was not a
-    place (`N { .. }.get()`, `Box::new(N { .. }).get()`) is dropped where the call
-    happens — once, and including the allocation behind a `Box` receiver — which is
-    earlier in the statement than rustc's. The same site releases an object a call
-    built and a `format` argument consumed (`println!("{}", make())`), so its
-    destructor runs before the line is written rather than after it. Neither this nor the base position above
-    is pinned by a corpus case: a case has to match rustc's bytes, and a divergent
-    order cannot. The divergence is this paragraph, and the shape is checked by
-    hand against rustc.
+  - **A temporary lives to the end of the statement that built it.** `H { k: 5, m:
+    N { .. } }.k` copies the field out and releases the rest of the base once the
+    statement's own value is complete, in reverse creation order, which is where
+    rustc releases it: `match D(7).0 { 7 => … }` runs the arm and *then* the
+    destructor, and a field read off a temporary that owns a buffer prints after the
+    arms too. The release is guarded by the temporary's own drop flag, which is what
+    makes a `return`, `break` or `continue` that leaves the statement release it on
+    that path exactly once, and what the unwind record releases at a panic. A
+    temporary that lives only as an intermediate (`Box::new(x)` passed straight into
+    a call that keeps it) is the callee's to free, and a receiver that was not a
+    place (`N { .. }.get()`, `Box::new(N { .. }).get()`) is the same statement's
+    temporary, released at the statement's end and not by the call. A value a
+    `format` argument built (`println!("{}", make())`) is released once the bytes
+    have gone out, by the format lowering's own list.
+    `conformance/corpus/expr/match_scrutinee_temp_statement.rs` pins the order and
+    the count of six of these shapes against rustc's bytes.
   - **`Box<T>` of a generic parameter is refused** (`BUSTY002`): monomorphisation
     would have to substitute inside a pointee row, which this build does not do
     yet. A **zero-sized pointee** is refused the same way, whether it is written
