@@ -14584,6 +14584,18 @@ self.is_place(base)
 
     /// `Some(value)`: the payload's type is the expected option's, because
     /// nothing else names it — rustc's E0282 where no expectation exists.
+    /// The `Option` this build holds a payload in: `Option<&T>` for a reference —
+    /// the [`Ty::OptRef`] shape, where the tag sits beside the address rather than
+    /// inside a payload word — and `Option<T>` for an element. A payload this build
+    /// has no shape for answers `None`, and the caller refuses by name.
+    fn option_of_payload(ty: Ty) -> Option<Ty> {
+        match ty {
+            Ty::Ref { def, mutable } => Some(Ty::OptRef { elem: ElemTy::Adt(def), mutable }),
+            Ty::PrimRef { elem, mutable } => Some(Ty::OptRef { elem, mutable }),
+            other => ElemTy::of(other).map(|elem| Ty::Option { elem }),
+        }
+    }
+
     fn check_some(&mut self, args: &[ExprTree], expected: Option<Ty>, span: Span) -> Result<TExpr, ()> {
         // An open generic expectation (`Option::and_then`'s hint, a closure's
         // fresh return slot) is settled by the constructor itself: bind it to
@@ -14613,7 +14625,7 @@ self.is_place(base)
                 let _ = self.unify(open, Ty::Option { elem });
                 return Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::Some(Box::new(value)) });
             }
-            let Some(elem) = ElemTy::of(value_ty) else {
+            let Some(opt_ty) = Self::option_of_payload(value_ty) else {
                 refusal(
                     self.diags,
                     span,
@@ -14621,8 +14633,8 @@ self.is_place(base)
                 );
                 return Err(());
             };
-            let _ = self.unify(open, Ty::Option { elem });
-            return Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::Some(Box::new(value)) });
+            let _ = self.unify(open, opt_ty);
+            return Ok(TExpr { ty: opt_ty, span, kind: TExprKind::Some(Box::new(value)) });
         }
         if args.len() != 1 {
             self.diags.error(
@@ -14662,7 +14674,7 @@ self.is_place(base)
                 None => {
                     let value = self.check_expr(&args[0], None)?;
                     let value_ty = self.representative(value.ty);
-                    let Some(elem) = ElemTy::of(value_ty) else {
+                    let Some(opt_ty) = Self::option_of_payload(value_ty) else {
                         refusal(
                             self.diags,
                             span,
@@ -14673,7 +14685,7 @@ self.is_place(base)
                         );
                         return Err(());
                     };
-                    return Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::Some(Box::new(value)) });
+                    return Ok(TExpr { ty: opt_ty, span, kind: TExprKind::Some(Box::new(value)) });
                 }
             }
             return Err(());
