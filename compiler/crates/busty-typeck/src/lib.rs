@@ -6730,7 +6730,13 @@ self.is_place(base)
             // 83` on a `u128` is a `u128` shift, and the literal on either side
             // takes the other's width rather than the fallback. A shift's count is
             // the exception — it is any integer type — so it is left to itself.
-            (None, Ty::Int(_)) if !matches!(op, BinOp::Shl | BinOp::Shr) => self.check_expr(right, Some(left_ty))?,
+            // A borrow on the right takes the width from the value it reads, not
+            // from the left operand: `t += &y` names `y`'s type, and asking `&y`
+            // to be a `t` is the mismatch this arm would invent. The forwarding
+            // below settles it from the reference's own pointee.
+            (None, Ty::Int(_)) if !matches!(op, BinOp::Shl | BinOp::Shr) && !matches!(right.kind, busty_syntax::ExprKind::Ref { .. }) => {
+                self.check_expr(right, Some(left_ty))?
+            }
             _ => self.check_expr(right, None)?,
         };
         let right_ty = self.representative(right.ty);
@@ -6884,6 +6890,44 @@ self.is_place(base)
                 shape.ret,
                 TExprKind::MethodCall { callee, inst, receiver: Box::new(receiver), autoref: None, args: vec![argument] },
             ));
+        }
+        // rustc forwards an arithmetic operator through one reference:
+        // `impl Add<&i32> for i32` and `impl Add<i32> for &i32`, which is what a
+        // loop over `&v` writes — `total += x` with `x: &i32` desugars to
+        // `total = total + &x`. The reference is read through, so the answer is the
+        // value's own type. One side at a time: `&T op &T` is not this shape, and a
+        // pair the value's type does not accept falls through to the ordinary
+        // mismatch below.
+        if op.is_arithmetic() {
+            let pointee = |ty: Ty| match ty {
+                Ty::PrimRef { elem, mutable: false } => Some(elem.ty()),
+                _ => None,
+            };
+            let (left_pointee, right_pointee) = (pointee(left_ty), pointee(right_ty));
+            let forwarded = match (left_pointee, right_pointee) {
+                (Some(value), None) => self.unify(value, right.ty).map(|ty| {
+                    let read = TExpr { ty: value, span: left.span, kind: TExprKind::Deref(Box::new(left.clone())) };
+                    (read, right.clone(), ty)
+                }),
+                (None, Some(value)) => self.unify(value, left.ty).map(|ty| {
+                    let read = TExpr { ty: value, span: right.span, kind: TExprKind::Deref(Box::new(right.clone())) };
+                    (left.clone(), read, ty)
+                }),
+                // Both sides borrowed: rustc forwards these too (`&i32 + &i32`),
+                // and refusing them as E0369 would tell the reader that rustc
+                // refuses a program it runs.
+                (Some(left_value), Some(right_value)) if self.unify(left_value, right_value).is_some() => self
+                    .unify(left_value, right_value)
+                    .map(|ty| {
+                        let left = TExpr { ty: left_value, span: left.span, kind: TExprKind::Deref(Box::new(left.clone())) };
+                        let right = TExpr { ty: right_value, span: right.span, kind: TExprKind::Deref(Box::new(right.clone())) };
+                        (left, right, ty)
+                    }),
+                _ => None,
+            };
+            if let Some((left, right, ty)) = forwarded {
+                return Ok((ty, TExprKind::Binary(op, Box::new(left), Box::new(right))));
+            }
         }
         // The operator decides what the two sides must agree on. An open literal
         // variable takes the other side's type, which is how `let x: i64 = 1; x + 1`
@@ -7534,7 +7578,16 @@ self.is_place(base)
         }
         // A tuple `struct`'s constructor is named like a function and is not one:
         // its fields are their own types, checked positionally.
-        if let Some(def) = self.lookup_type(callee) {
+        //
+        // `Self` in that position is the type the block is implementing for, the
+        // same answer the `Self { .. }` literal already reads: `anstyle` writes
+        // `Self(0)` in a `const fn`, and the plain name lookup found nothing and
+        // reported `cannot find function `Self``.
+        let callee_def = match (callee, self.self_ty) {
+            ("Self", Some(self_ty)) => self.decompose(self_ty),
+            _ => self.lookup_type(callee).map(|def| (def, Vec::new())),
+        };
+        if let Some((def, inst)) = callee_def {
             let Some(adt) = self.res.adt(def) else {
                 refusal(self.diags, callee_span, &format!("calling `{callee}`"));
                 return Err(());
@@ -7546,7 +7599,7 @@ self.is_place(base)
                 if !type_args_ok(self, callee_span) {
                     return Err(());
                 }
-                return self.check_variant_ctor(def, Vec::new(), 0, args, hint, span);
+                return self.check_variant_ctor(def, inst, 0, args, hint, span);
             }
             // A braced struct or an enum is not a constructor, so `x()` may still be
             // a call of a function of that name — a type and a function may share
@@ -11902,15 +11955,34 @@ self.is_place(base)
             // borrow of the binding.
             Ty::Ref { mutable, .. } | Ty::AppRef { mutable, .. } | Ty::PrimRef { mutable, .. } => match kind {
                 busty_syntax::ReceiverKind::Value => {
-                    self.diags.error(
-                        Code::MOVE_OUT_OF_REF,
-                        span,
-                        format!(
-                            "cannot move out of a reference in a call to `{name}`: `{}` is not `Copy`",
-                            self.shown(receiver_ty)
+                    // A `Copy` referent is *copied* out of the reference, and a copy
+                    // is a load this build emits; only a referent that is not `Copy`
+                    // is rustc's E0507. `anstyle` writes `pub const fn index(self)` on
+                    // a `Copy` newtype and calls it as `self.index()` from a `&self`
+                    // method, which rustc accepts and this build refused.
+                    let referent = match receiver_ty {
+                        Ty::Ref { def, .. } => Some(Ty::Adt(def)),
+                        Ty::AppRef { app, .. } => Some(Ty::App(app)),
+                        Ty::PrimRef { elem, .. } => Some(elem.ty()),
+                        _ => None,
+                    };
+                    match referent {
+                        Some(referent) if self.res.is_copy_with(self.store, referent) => (
+                            TExpr { ty: referent, span, kind: TExprKind::Deref(Box::new(receiver_expr)) },
+                            None,
                         ),
-                    );
-                    return Err(());
+                        _ => {
+                            self.diags.error(
+                                Code::MOVE_OUT_OF_REF,
+                                span,
+                                format!(
+                                    "cannot move out of a reference in a call to `{name}`: `{}` is not `Copy`",
+                                    self.shown(receiver_ty)
+                                ),
+                            );
+                            return Err(());
+                        }
+                    }
                 }
                 busty_syntax::ReceiverKind::Ref => (receiver_expr, None),
                 busty_syntax::ReceiverKind::MutRef => {
@@ -20196,8 +20268,16 @@ self.function_item_of(segments)
                                 mutable: *mutable,
                             }),
                             other => match ElemTy::of(other) {
-                                Some(elem) if !elem.is_open() => Some(Ty::PrimRef { elem, mutable: *mutable }),
-                                _ => None,
+                                // `&y` where nothing has settled `y`'s width: rustc's
+                                // fallback names it (`&2` is `&i32`), and a borrow has
+                                // no other way to take one — `let mut t = 0; t += &y;`
+                                // used to be refused here on a program rustc runs.
+                                Some(elem) => {
+                                    let settled = self.settle_elem(elem);
+                                    let _ = self.unify(elem.ty(), settled.ty());
+                                    Some(Ty::PrimRef { elem: settled, mutable: *mutable })
+                                }
+                                None => None,
                             },
                         };
                         let Some(borrowed) = borrowed else {
@@ -20337,8 +20417,15 @@ self.function_item_of(segments)
                     // `&s.v` where `v` is a number: the address of the field,
                     // which is the same pointer the layout already gives it.
                     other => match ElemTy::of(other) {
-                        Some(elem) if !elem.is_open() => Ty::PrimRef { elem, mutable: *mutable },
-                        _ => {
+                        // `&y` where nothing has settled `y`'s width takes rustc's
+                        // fallback: `let y = 2; let r = &y;` is `&i32`, and a borrow
+                        // has no other way to name one.
+                        Some(elem) => {
+                            let settled = self.settle_elem(elem);
+                            let _ = self.unify(elem.ty(), settled.ty());
+                            Ty::PrimRef { elem: settled, mutable: *mutable }
+                        }
+                        None => {
                             refusal(
                                 self.diags,
                                 span,
