@@ -1253,22 +1253,6 @@ impl Resolution {
         self.floor.contains(&module)
     }
 
-    /// Whether an item was declared in the floor — the `core`/`std`/`alloc`
-    /// surface this compiler ships rather than one the crate declares. The floor
-    /// holds every module under a shipped root, but only a root is pushed as a
-    /// module of its own by [`register_floor`], so the walk goes up through the
-    /// parents.
-    pub fn names_a_floor_item(&self, def: DefId) -> bool {
-        let mut at = Some(self.module_of(def));
-        while let Some(module) = at {
-            if self.is_floor(module) {
-                return true;
-            }
-            at = self.module(module).parent;
-        }
-        false
-    }
-
     /// The module an item was declared in. An item this table does not know (a
     /// def the caller made up) reads as the crate root, which is where a
     /// resolution that never happened has to start.
@@ -2473,15 +2457,6 @@ impl Resolution {
             if declared.builtin && prelude_trait_name(&declared.name) {
                 return true;
             }
-            // A prelude trait the compiler ships as *source* rather than a
-            // synthesised row: `Iterator`, `IntoIterator` and `FromIterator` are
-            // declared in the spliced `core`, so the `builtin` row above misses
-            // them and rustc's prelude still puts them in scope everywhere. The
-            // floor is what says the declaration is the shipped one and not a
-            // crate's trait of the same name.
-            if prelude_trait_name(&declared.name) && self.names_a_floor_item(trait_def) {
-                return true;
-            }
             // The language's own traits — `Drop`, `Deref`, `DerefMut` — are reached
             // by the compiler's own machinery (the one `Deref` level a method call
             // walks is a `deref` call this compiler writes, not one the crate did),
@@ -2952,15 +2927,20 @@ impl Resolution {
     /// that wrote the bound, applying to the bound's own `Ty::Param`s.
     pub fn implements_args(&self, ty: Ty, trait_def: DefId, args: &[Ty], own: &[GenericParam], subst: &[Ty]) -> bool {
         let ty = ty_matched(self, ty);
-        // `Iterator`/`IntoIterator` carry an impl without an `impl` block for the
-        // shapes this build's iterators are: the vector a chain collects into, and
-        // the `Vec`/`[T; N]` a `for` lowers. That answer is a shortcut, not the
-        // whole trait: a crate declares `impl Iterator for Counter` and
-        // `impl<I: Iterator> Iterator for Backwards<I>` like any other impl, and a
-        // bound naming `Iterator` is a question about those rows. So the shape
-        // answers true, and everything else falls through to the impls below.
-        if self.builtin_iter_item(ty).is_some()
-            && self.traits.iter().any(|decl| decl.def == trait_def && matches!(decl.name.as_str(), "Iterator" | "IntoIterator"))
+        // `IntoIterator` has no `impl` blocks here and needs none: the shapes its
+        // `for` lowering walks are the ones the trait is implemented for, and this
+        // is the same list `builtin_iter_item` yields items for.
+        if self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "IntoIterator") {
+            return self.builtin_iter_item(ty).is_some();
+        }
+        // `Iterator` likewise: the vector a chain collects into is this
+        // build's materialised iterator, so it implements the trait its
+        // consumers (`next`, the adapters) are answered from. It is the one of
+        // the two a crate *also* implements itself, so the builtin answer is
+        // only the first: a type with its own `impl Iterator` is asked of the
+        // impls below rather than refused because it is not a vector.
+        if self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "Iterator")
+            && self.builtin_iter_item(ty).is_some()
         {
             return true;
         }
