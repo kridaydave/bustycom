@@ -31,8 +31,10 @@ impl Drop for Staged {
 }
 
 impl Staged {
-    fn new() -> Staged {
-        let dir = std::env::temp_dir().join(format!("busty-cache-test-{}", std::process::id()));
+    /// A stage named for the test that owns it: two tests in one process share a pid,
+    /// and each one's `Drop` takes its directory back.
+    fn new(name: &str) -> Staged {
+        let dir = std::env::temp_dir().join(format!("busty-cache-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("tmp")).expect("a temp root");
         std::fs::write(dir.join("hello.rs"), "fn main() { println!(\"hello\"); }\n").expect("a program");
@@ -101,7 +103,7 @@ fn modified(path: &Path) -> SystemTime {
 
 #[test]
 fn a_second_link_reuses_the_object_it_found() {
-    let staged = Staged::new();
+    let staged = Staged::new("reuse");
     let first = staged.link("first.bin");
     let caches = staged.caches();
     assert_eq!(caches.len(), 2, "one cache directory per runtime: {caches:?}");
@@ -132,7 +134,7 @@ fn a_second_link_reuses_the_object_it_found() {
 
 #[test]
 fn a_damaged_object_is_rebuilt_rather_than_linked() {
-    let staged = Staged::new();
+    let staged = Staged::new("damaged");
     let whole = staged.link("whole.bin");
     let caches = staged.caches();
     let std_object = object(&caches, "std_runtime");
