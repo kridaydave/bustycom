@@ -813,6 +813,18 @@ jobs:
               tail -n 60 "$log"
             fi
           done
+          # How each lane ended, and the gate's own status: the only evidence a
+          # lane that died before it could print anything leaves (TBE-381). A
+          # missing file is a fact too — it means the gate stopped before it
+          # reaped a lane, which is what a `set -u` abort at its own top level
+          # looks like. Always printed; the failure sections above stay silent on
+          # a green run.
+          echo "===== lane exit codes (gate_lanes.sh exited ${rc})"
+          if [ -f lane-exit.tsv ]; then
+            cat lane-exit.tsv
+          else
+            echo "(none recorded: the gate stopped before it reaped its lanes)"
+          fi
           [ -f lane-all.log ] && tail -n 20 lane-all.log
           # The conformance lane sends the rig's record to `conformance-run.json` and
           # only its stderr to the lane log, so a `--gate` that exits 2 leaves an empty
