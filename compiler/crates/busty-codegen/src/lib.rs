@@ -1897,8 +1897,10 @@ impl LlvmBackend {
             if !unwind.is_empty() {
                 // A stem of its own: this function is written into the same module as
                 // the body, and the store-width check cannot tell one function's
-                // `%t7` from another's.
-                let mut cleanup = TempCounter { next: 0, scratch: Vec::new(), stem: "u" };
+                // `%t7` from another's. Not `u`, which is this function's own label
+                // prefix — a value and a label share one namespace in the text, and
+                // clang rejects `%u0` beside `u0:`.
+                let mut cleanup = TempCounter { next: 0, scratch: Vec::new(), stem: "cl" };
                 let mut body = String::new();
                 emit_unwind_cleanup(item, &unwind, &mut cleanup, &mut body)?;
                 // The record's shape is this module's, so its cleanup is internal
