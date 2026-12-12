@@ -795,6 +795,17 @@ impl IntMethod {
     }
 }
 
+/// One of the text types a comparison can name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextKind {
+    Str,
+    String,
+    OsStr,
+    OsString,
+    Path,
+    PathBuf,
+}
+
 /// A float's own methods this build lowers. `to_bits`/`from_bits` are a
 /// reinterpretation, `abs` the magnitude; the arithmetic a float method
 /// would name (`fract`, `sqrt`, …) is refused by name where it is written.
@@ -5220,6 +5231,22 @@ self.is_place(base)
                 return None;
             }
         };
+        // Two text places are a comparison rustc may have no impl for at all
+        // (`&OsString == OsString`): the table decides, exactly as it does on the
+        // value path, before the pair reaches an impl.
+        if op.is_comparison()
+            && self.text_kind_of(left_ty).is_some()
+            && self.text_kind_of(right_ty).is_some()
+            && !self.text_pair_comparable(left_ty, right_ty)
+        {
+            let message = format!(
+                "can't compare `{}` with `{}`: the standard library has no `PartialEq` impl for that pair",
+                self.shown(left_ty),
+                self.shown(right_ty)
+            );
+            self.diags.error(Code::BAD_OPERATOR_OPERAND, span, message);
+            return Some(Err(()));
+        }
         self.comparison_call(
             op,
             ComparisonOperand::Place(left_place, left_ty),
@@ -5791,6 +5818,23 @@ self.is_place(base)
                 ));
             }
         }
+        // A comparison of two text types is decided by rustc's `PartialEq` table,
+        // not by `comparable_by_impl`, which pairs `&OsString` with `OsString` as
+        // one shape because both name the same def. rustc has no impl for that
+        // pair (`E0277`), so the table is asked first and answers for it.
+        if op.is_comparison()
+            && self.text_kind_of(left_ty).is_some()
+            && self.text_kind_of(right_ty).is_some()
+            && !self.text_pair_comparable(left_ty, right_ty)
+        {
+            let message = format!(
+                "can't compare `{}` with `{}`: the standard library has no `PartialEq` impl for that pair",
+                self.shown(left_ty),
+                self.shown(right_ty)
+            );
+            self.diags.error(Code::BAD_OPERATOR_OPERAND, span, message);
+            return Err(());
+        }
         if op.is_comparison() && self.comparable_by_impl(left_ty, right_ty) {
             self.restore_read_operands([&left, &right], saved_moves.as_deref());
             return self
@@ -5811,17 +5855,14 @@ self.is_place(base)
         if op.is_comparison() && (self.is_text_ty(left_ty) || self.is_text_ty(right_ty)) {
             self.restore_read_operands([&left, &right], saved_moves.as_deref());
             let shown_left = self.shown(left_ty);
+            let shown_right = self.shown(right_ty);
             match (self.text_view(span, left), self.text_view(span, right)) {
                 (Some(left), Some(right)) => return Ok((Ty::Bool, TExprKind::Binary(op, Box::new(left), Box::new(right)))),
                 _ => {
                     refusal(
                         self.diags,
                         span,
-                        &format!(
-                            "a comparison between `{}` and `{}` (one of them is not text)",
-                            shown_left,
-                            self.shown(right_ty)
-                        ),
+                        &format!("a comparison between `{shown_left}` and `{shown_right}` (one of them is not text)"),
                     );
                     return Err(());
                 }
@@ -7194,6 +7235,61 @@ self.is_place(base)
         self.store.prelude.is_some_and(|prelude| {
             def == prelude.os_string || def == prelude.os_str || def == prelude.path || def == prelude.path_buf
         })
+    }
+
+    /// The text type a comparison can name, and whether the type as written is a
+    /// borrow of one — the pair of facts rustc's `PartialEq` impls are chosen by.
+    fn text_kind_of(&self, ty: Ty) -> Option<(TextKind, bool)> {
+        let prelude = self.store.prelude?;
+        let kind = |def| {
+            if def == prelude.os_str {
+                Some(TextKind::OsStr)
+            } else if def == prelude.os_string {
+                Some(TextKind::OsString)
+            } else if def == prelude.path {
+                Some(TextKind::Path)
+            } else if def == prelude.path_buf {
+                Some(TextKind::PathBuf)
+            } else {
+                None
+            }
+        };
+        match self.representative(ty) {
+            // `&str` is the one text type this build spells as itself.
+            Ty::Str => Some((TextKind::Str, true)),
+            Ty::String => Some((TextKind::String, false)),
+            Ty::Ref { def, .. } => kind(def).map(|kind| (kind, true)),
+            Ty::Adt(def) => kind(def).map(|kind| (kind, false)),
+            _ => None,
+        }
+    }
+
+    /// Whether rustc has a `PartialEq` impl for this pair of text types. The table
+    /// is rustc 1.99's, probed pair by pair against the real compiler; a pair that
+    /// is not in it answers `E0277` there and is refused here rather than compared.
+    fn text_pair_comparable(&self, left: Ty, right: Ty) -> bool {
+        use TextKind::*;
+        let (Some((left_kind, left_ref)), Some((right_kind, right_ref))) =
+            (self.text_kind_of(left), self.text_kind_of(right))
+        else {
+            return false;
+        };
+        // A borrow of an owned text value compares with a borrow only:
+        // `&OsString == OsString` has no impl, because the library writes
+        // `PartialEq<OsString> for OsString` and not one for the reference.
+        let borrows_owned = |kind: TextKind, is_ref: bool| is_ref && matches!(kind, String | OsString | PathBuf);
+        if (borrows_owned(left_kind, left_ref) && !right_ref) || (borrows_owned(right_kind, right_ref) && !left_ref) {
+            return false;
+        }
+        matches!(
+            (left_kind, right_kind),
+            (Str, Str | String | OsStr | OsString | Path)
+                | (String, Str | String | PathBuf)
+                | (OsStr, Str | OsStr | OsString | Path | PathBuf)
+                | (OsString, Str | OsStr | OsString | Path | PathBuf)
+                | (Path, Str | OsStr | OsString | Path | PathBuf)
+                | (PathBuf, String | OsStr | OsString | Path | PathBuf)
+        )
     }
 
     fn is_text_ty(&self, ty: Ty) -> bool {
