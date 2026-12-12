@@ -370,10 +370,15 @@ impl PackWriter {
         }
         // Member headers and payloads. The payloads are contiguous from offset
         // zero, so this copies them in one forward pass while a second cursor
-        // reads the records that name them.
+        // reads the records that name them. The copy is a buffered loop rather
+        // than `io::copy` per member: at `tier:100k` these are 42,353 members of
+        // 2.7 kB each, and `io::copy` asks the filesystem what both ends are
+        // before every one of them — two `statx` and a `copy_file_range` apiece,
+        // 130,000 syscalls and 0.6 s to move an rlib that `cp` moves in 0.2.
         let mut payload = std::fs::File::open(&self.path)?;
         let mut read = Records::open(&self.path, records_at)?;
         let mut record = Vec::new();
+        let mut chunk = vec![0u8; 64 * 1024];
         let mut name_off = 0usize;
         for _ in 0..count {
             let Some(view) = read.next(&mut record)? else { break };
@@ -384,8 +389,14 @@ impl PackWriter {
             };
             name_off += view.name().len() + 2;
             writer.write_all(&header(&field, size as usize, 0))?;
-            let mut take = std::io::Read::take(&mut payload, size as u64);
-            std::io::copy(&mut take, &mut writer)?;
+            let mut left = size;
+            while left > 0 {
+                let want = (left.min(chunk.len() as u64)) as usize;
+                let got = std::io::Read::read(&mut payload, &mut chunk[..want])?;
+                if got == 0 { break; }
+                writer.write_all(&chunk[..got])?;
+                left -= got as u64;
+            }
             if size % 2 == 1 { writer.write_all(b"\n")?; }
         }
         writer.flush()?;

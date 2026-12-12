@@ -141,3 +141,4 @@ p_alias_plain	`type Name = T;` names an existing type, used in a binding and a s
 p_alias_generic	`type Pair<T> = (T, T);` substitutes its argument in a signature and a local annotation
 p_alias_nested	an alias naming another alias declared below it resolves to the same type
 zst_slot	a zero-sized marker field: the layout gives it the slot `()` gets and no bytes, so a struct holding one keeps the size and alignment of its real field and reads it back
+p_io_result_alias	`std::io::Result<T>` is a public type alias for the prelude `Result` with the io `Error`, nameable in a signature

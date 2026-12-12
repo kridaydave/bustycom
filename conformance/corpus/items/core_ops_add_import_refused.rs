@@ -1,18 +1,32 @@
-// kind = "refuse"
-// code = "BUSTY002"
-// stdout = "1\n"
+// kind = "pass"
+// stdout = "3\n"
 // exit = 0
 //
-// An import of `core::ops::Add`. The module is present and its items are not: a probe
-// of fifteen of them found `Deref` and `Drop` resolving and every other —
-// `Add`, `AddAssign`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Not`, `BitAnd`, `BitOr`,
-// `Shl`, `Index`, `Range`, `RangeInclusive`, `FnOnce` — refused by name. So this is a
-// surface gap, not a resolution one, and it is the second wall the distance-tree
-// fixture's `zmij` 1.0.23 meets: `core::arch` is landed, and what still refuses in that
-// crate is the ten `core::ops` imports in its `src/traits.rs`.
+// `use core::ops::Add;` and an impl of it, which is the shape a generic crate
+// writes before it ever writes `a + b`: `type Output` bound by the impl, `Rhs`
+// taken from the declaration's default, and the method reached by its trait path.
+//
+// This case was a `refuse` on this very import: `core::ops` shipped as a module
+// with `Deref` and `Drop` resolving and nothing else in it. The operator traits are
+// now declared rows, so the refusal is gone and the program compiles — a refusal
+// the compiler outgrew is `promote` debt, and flipping it to `pass` is how the debt
+// is paid. The name still ends in `_refused` because a branch may not remove a case
+// master's scoreboard holds, and a rename reads as a removal; the name is the old
+// contract, the header is the current one.
 // ---
 use core::ops::Add;
 
+struct S(u8);
+
+impl Add for S {
+    type Output = S;
+    fn add(self, rhs: S) -> S {
+        S(self.0 + rhs.0)
+    }
+}
+
 fn main() {
-    println!("{}", 1);
+    let a = S(1);
+    let b = S(2);
+    println!("{}", Add::add(a, b).0);
 }

@@ -23,6 +23,7 @@
 pub mod accounting;
 pub mod cli;
 pub mod derive;
+pub mod doctest;
 pub mod macros;
 pub mod pipeline;
 pub mod prelude;
@@ -56,12 +57,14 @@ pub fn trim_heap() {}
 
 /// The exit status rustc's callers expect: 0 for a build that finished, 1 for a
 /// compilation error (including a refusal to compile something), 101 for an
-/// internal error.
+/// internal error. [`Status::Unusable`] is the fourth: the invocation could not
+/// be served at all — bad input rather than a verdict about any program.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Status {
     Success,
     Failure,
     Ice,
+    Unusable,
 }
 
 impl Status {
@@ -70,6 +73,7 @@ impl Status {
             Status::Success => 0,
             Status::Failure => 1,
             Status::Ice => 101,
+            Status::Unusable => 2,
         }
     }
 }
@@ -80,6 +84,14 @@ pub fn run<I: IntoIterator<Item = std::ffi::OsString>>(args: I) -> Status {
     use std::io::Write;
 
     let argv: Vec<std::ffi::OsString> = args.into_iter().collect();
+    // `cargo test`'s doc stage is rustdoc's shape, not rustc's, and rustdoc is the
+    // one place a dependent crate's image is decoded by somebody else's encoder.
+    // `RUSTDOC=bustc` therefore serves the stage here, before any rustc flag is
+    // read: `--test-run-directory` is a flag this compiler does not have and a
+    // `--test` line's snippet semantics are none of the compile's.
+    if doctest::invoked_as_rustdoc(&argv) {
+        return doctest::run(&argv);
+    }
     // The format has to be read before the parse can fail, or a bad argument would
     // answer a JSON build with a human line — and cargo classifies on `code.code`,
     // so a refusal that carries no code is a refusal a build system cannot read.
@@ -202,6 +214,13 @@ fn wants_json(argv: &[std::ffi::OsString]) -> bool {
         }
     }
     false
+}
+
+/// The binary this driver runs in. The doc-test stage compiles its snippets by
+/// running it again, so the snippet is built by the same compiler that built the
+/// crate — never by one resolved from `PATH`.
+pub(crate) fn compiler_exe() -> std::path::PathBuf {
+    std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("bustc"))
 }
 
 /// The directory `bustc` runs from, for the one `--print=sysroot` line.

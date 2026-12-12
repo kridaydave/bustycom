@@ -8,15 +8,23 @@ process (`store_peak.py`), the phase stamps (`compiler_slice.py`). This measures
 both compilers on the same bytes, in one session, on one host.
 
 Two arms, one argv. Each input is compiled by `rustc` and by `bustc` with the
-identical command line -- `--edition`, `--crate-name`, `--crate-type lib`, one
-source path, one `-o` -- so what differs between the arms is the compiler and
-nothing else. Neither arm goes through `cargo`: a peak that included the driving
-cargo would be a peak of the build system. The repository's own plans compile a
-tier this way already (`costs-10x`'s `10k/rlib` case is this argv), so the peak
-measured here is of the same work the published rustc peaks describe.
+identical command line -- `--edition`, `--crate-name`, the input's
+`--crate-type`, one source path, one `-o` -- so what differs between the arms is
+the compiler and nothing else. Neither arm goes through `cargo`: a peak that
+included the driving cargo would be a peak of the build system. The
+repository's own plans compile a tier this way already (`costs-10x`'s `10k/rlib`
+case is this argv), so the peak measured here is of the same work the published
+rustc peaks describe.
 
-Inputs come in two classes:
+Inputs come in three classes:
 
+  bin       a tiny `fn main()` compiled as `--crate-type bin`, so the link path
+            is measured: both arms spawn the system linker (`cc`), and the row
+            says so (`children: true`). A lib rung spawns none -- `bustc` writes
+            its `.rlib` in process -- so its own `VmHWM` and its tree peak are
+            the same number by construction, and a ratio taken over a tree that
+            contains `cc` is a different claim from one taken over a compiler
+            alone. `hello` is `bench/hello/main.rs`.
   tier      a crate from `fixtures/tiers.json`, written by `harness.core.fixture`
             -- the sizes the 10x claim is about (10k and 100k lines by default).
   portable  a crate this script generates itself from the subset `bustc`
@@ -112,6 +120,7 @@ is missing -- nothing measured.
 
   ./scripts/head_to_head.py --tiers 10k,100k --text
   ./scripts/head_to_head.py --portable 2k,20k --reps 5 --compact
+  ./scripts/head_to_head.py --bins hello --tiers 10k --reps 3 --text
   ./scripts/head_to_head.py --tiers 10k --bustc compiler/target/debug/bustc
 """
 
@@ -139,6 +148,10 @@ PROFILE_PATH = re.compile(r"[\\/]target[\\/](debug|release)[\\/]")
 COMPILER_DIR = os.path.join(ROOT, "compiler")
 DEFAULT_TIERS = "10k,100k"
 DEFAULT_PORTABLE = "2k,20k"
+DEFAULT_BINS = ""
+# The binary rungs this script knows by name. `hello` is the smallest program the
+# link path can be measured on: one call, one relocatable, one linker run.
+BIN_SOURCES = {"hello": os.path.join(ROOT, "bench", "hello", "main.rs")}
 # The bar: bustc at a tenth of rustc's peak on the same input.
 BAR = 10.0
 # 10 ms, the interval every tree series in this repository is sampled at.
@@ -336,6 +349,32 @@ def tier_inputs(names):
     return out
 
 
+def bin_inputs(specs):
+    """A binary, so the link path is measured: `hello` links a real executable.
+
+    A bin rung is the only one here whose tree peak contains a process the
+    compiler spawned -- the system linker, `cc`, which `rustc` and `bustc` both
+    drive. The row carries `children: true` so a ratio taken over that tree is
+    never read as a compiler-only one.
+    """
+    out = []
+    for spec in specs:
+        path = BIN_SOURCES.get(spec) or spec
+        if not os.path.isfile(path):
+            raise SystemExit("busty: no bin source for %r (known: %s)"
+                             % (spec, ", ".join(sorted(BIN_SOURCES))))
+        with open(path, "rb") as f:
+            digest = hashlib.sha256(f.read()).hexdigest()
+        with open(path) as f:
+            lines = len(f.readlines())
+        label = spec if spec in BIN_SOURCES else os.path.splitext(os.path.basename(path))[0]
+        out.append({"name": "bin:%s" % label, "kind": "bin", "label": label,
+                    "crate_type": "bin", "children": True, "lines": lines, "files": 1,
+                    "dir": os.path.dirname(path), "path": path, "sha256": digest,
+                    "edition": str(fixture.definitions(ROOT).get("edition", "2024"))})
+    return out
+
+
 def portable_inputs(specs, out_dir):
     """The portable rungs; `2k` is 2,000 lines."""
     out = []
@@ -358,14 +397,23 @@ def portable_inputs(specs, out_dir):
 def argv_for(compiler, entry, out_path):
     """The one command line both arms are given, and the one `costs-10x` uses."""
     return [compiler, "--edition", entry["edition"], "--crate-name",
-            entry["name"].replace(":", "_"), "--crate-type", "lib",
+            entry["name"].replace(":", "_"),
+            "--crate-type", entry.get("crate_type", "lib"),
             entry["path"], "-o", out_path]
 
 
+def _out_suffix(entry):
+    """`.bin` for a binary rung, `.rlib` for a library one: the artifact it makes."""
+    return ".bin" if entry.get("crate_type") == "bin" else ".rlib"
+
+
 def _run_arm(compiler, entry, index, out_dir, timeout):
-    path = os.path.join(out_dir, "out%d.rlib" % index)
+    path = os.path.join(out_dir, "out%d%s" % (index, _out_suffix(entry)))
     if os.path.exists(path):
         os.remove(path)
+    # The 1-minute load as this arm starts, so a row can say what the host was
+    # doing around each arm rather than only at the ends of the sweep.
+    load = host.load_now()
     rec = ex.run(argv_for(compiler, entry, path), cwd=COMPILER_DIR, timeout=timeout,
                  monitor_tree=True, rss_interval_s=SAMPLE_INTERVAL_S, capture_head=CAPTURE,
                  stderr_keep_path=os.path.join(out_dir, "stderr%d.txt" % index))
@@ -385,6 +433,7 @@ def _run_arm(compiler, entry, index, out_dir, timeout):
         "tree_pss_kb": rec.get("tree_pss_kb"),
         "tree_samples": rec.get("tree_samples"),
         "wall_ms": rec.get("wall_ms"),
+        "load_before": {"load1": load.get("load1"), "load5": load.get("load5")},
         "bytes": os.path.getsize(path) if os.path.exists(path) else None,
         # The head, for a reader, and the path to the whole stream, which is what
         # `refusal_of` reads: a 10k-line crate earns tens of thousands of warnings
@@ -477,8 +526,19 @@ def _arm_summary(runs):
         "tree_samples": [r.get("tree_samples") for r in kept],
         "wall_ms": [r.get("wall_ms") for r in kept],
         "wall_median_ms": round(_median([r.get("wall_ms") for r in kept]) or 0, 1),
+        # The 1-minute load as each rep of this arm started: the number a reader
+        # checks before believing the arm was measured on a quiet host.
+        "load1_before": _range_of([(r.get("load_before") or {}).get("load1") for r in kept]),
         "bytes": _median([r.get("bytes") for r in kept]),
     }
+
+
+def _range_of(values):
+    """`{min, max, values}` over the readings that are there, or None for none."""
+    vals = [v for v in values if v is not None]
+    if not vals:
+        return None
+    return {"min": min(vals), "max": max(vals), "values": vals}
 
 
 def refusal_of(runs):
@@ -661,7 +721,10 @@ def measure(entries, bustc, reps, warmup, out_dir, timeout, budget, deadline,
         row = {
             "input": entry["name"], "kind": entry["kind"], "label": entry["label"],
             "lines": entry["lines"], "files": entry["files"], "source_sha256": entry["sha256"],
-            "dir": entry["dir"], "argv": argv_for("<compiler>", entry, "<out>.rlib"),
+            "crate_type": entry.get("crate_type", "lib"),
+            "children": bool(entry.get("children")),
+            "dir": entry["dir"],
+            "argv": argv_for("<compiler>", entry, "<out>" + _out_suffix(entry)),
             "status": status_of(outcome),
             "arms": {"rustc": _arm_summary(r_runs), "bustc": _arm_summary(b_runs)},
         }
@@ -1165,6 +1228,9 @@ def main(argv=None):
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--tiers", default=DEFAULT_TIERS,
                     help="comma-separated tier names from fixtures/tiers.json; empty to skip")
+    ap.add_argument("--bins", default=DEFAULT_BINS,
+                    help="comma-separated binary rungs, by name (`hello`) or by source path; "
+                         "empty to skip")
     ap.add_argument("--portable", default=DEFAULT_PORTABLE,
                     help="comma-separated line counts for portable crates; empty to skip")
     ap.add_argument("--reps", type=int, default=3, help="measured reps per arm (default 3)")
@@ -1212,6 +1278,8 @@ def main(argv=None):
     try:
         tiers = [t.strip() for t in (args.tiers or "").split(",") if t.strip()]
         portable = [p.strip() for p in (args.portable or "").split(",") if p.strip()]
+        bins = [b.strip() for b in (args.bins or "").split(",") if b.strip()]
+        entries += bin_inputs(bins)
         entries += tier_inputs(tiers)
         entries += portable_inputs(portable, out_dir)
     except SystemExit as exc:
@@ -1241,6 +1309,7 @@ def main(argv=None):
         "measured": summary["claimable"],
         "bustc": {"path": os.path.abspath(args.bustc),
                   "sha256": _sha256_file(os.path.abspath(args.bustc)),
+                  "md5": _md5_file(os.path.abspath(args.bustc)),
                   "profile": profile_of(args.bustc)},
         "rustc": _rustc_version(),
         "host": {"hostname": info.get("hostname"),
@@ -1276,6 +1345,18 @@ def profile_of(path):
 
 def _sha256_file(path):
     digest = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                digest.update(chunk)
+    except OSError:
+        return None
+    return digest.hexdigest()
+
+
+def _md5_file(path):
+    """`md5sum` of the measured binary: the identity every crew report quotes."""
+    digest = hashlib.md5()
     try:
         with open(path, "rb") as f:
             for chunk in iter(lambda: f.read(1 << 20), b""):

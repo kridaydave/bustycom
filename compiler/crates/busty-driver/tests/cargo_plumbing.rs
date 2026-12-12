@@ -581,3 +581,455 @@ fn a_struct_with_a_private_field_type_does_not_poison_the_image() {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "5\n");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `cargo test`'s doc stage, on the line cargo writes: `rustdoc --test <root>
+/// --test-run-directory <dir> --extern dep=<rlib>`. The stage is this compiler's —
+/// rustdoc decodes the dependency's image with rustc's encoder and stops at
+/// `E0786` — so the same line must read this compiler's image and report one row
+/// per fence.
+#[test]
+fn a_rustdoc_doc_test_line_runs_every_fence() {
+    let dir = scratch("doctest-line");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).expect("an output directory");
+    std::fs::write(
+        dir.join("dep.rs"),
+        "//! ```\n//! assert_eq!(dep::add(2, 3), 5);\n//! ```\n\n\
+         /// Adds two numbers.\n\
+         ///\n\
+         /// ```\n\
+         /// assert_eq!(dep::add(1, 1), 2);\n\
+         /// ```\n\
+         ///\n\
+         /// ```no_run\n\
+         /// let _path = \"https://example.invalid\";\n\
+         /// ```\n\
+         pub fn add(a: i64, b: i64) -> i64 { a + b }\n",
+    )
+    .expect("the crate");
+    let (code, _, stderr) = run(&[
+        "--crate-name".as_ref(),
+        "dep".as_ref(),
+        "--edition=2024".as_ref(),
+        "--crate-type".as_ref(),
+        "lib".as_ref(),
+        "--emit=dep-info,metadata,link".as_ref(),
+        "--out-dir".as_ref(),
+        out.as_os_str(),
+        dir.join("dep.rs").as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "the dependency compiles:\n{stderr}");
+    let extern_arg = format!("dep={}", out.join("libdep.rlib").display());
+    let (code, stdout, stderr) = run(&[
+        "--edition=2024".as_ref(),
+        "--crate-type".as_ref(),
+        "lib".as_ref(),
+        "--color".as_ref(),
+        "auto".as_ref(),
+        "--crate-name".as_ref(),
+        "dep".as_ref(),
+        "--test".as_ref(),
+        dir.join("dep.rs").as_os_str(),
+        "--test-run-directory".as_ref(),
+        dir.as_os_str(),
+        "--extern".as_ref(),
+        extern_arg.as_ref(),
+        "-C".as_ref(),
+        "embed-bitcode=no".as_ref(),
+        "--check-cfg".as_ref(),
+        "cfg(docsrs,test)".as_ref(),
+        "--error-format".as_ref(),
+        "human".as_ref(),
+    ]);
+    assert_eq!(code, Some(0), "the doc stage passes:\n{stderr}");
+    assert!(stdout.contains("running 3 tests"), "one row per fence:\n{stdout}");
+    // rustdoc names a row by the crate root as the line gave it, so the path here
+    // is the absolute one this test passed.
+    assert!(stdout.contains(" - (line 1) ... ok"), "the inner `//!` fence runs, named as rustdoc names it:\n{stdout}");
+    assert!(stdout.contains(" - add (line 7) ... ok"), "an item's fence runs:\n{stdout}");
+    assert!(stdout.contains(" - add (line 11) - compile ... ok"), "a `no_run` fence compiles and carries rustdoc's suffix:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 3 passed; 0 failed"), "rustdoc's summary line:\n{stdout}");
+
+    // And a fence that asserts something false fails the stage, with cargo's own
+    // exit code for a failed doc test.
+    std::fs::write(
+        dir.join("dep.rs"),
+        "/// ```\n/// assert_eq!(dep::add(2, 3), 6);\n/// ```\n\
+         pub fn add(a: i64, b: i64) -> i64 { a + b }\n",
+    )
+    .expect("the crate");
+    let (code, stdout, _) = run(&[
+        "--edition=2024".as_ref(),
+        "--test".as_ref(),
+        dir.join("dep.rs").as_os_str(),
+        "--test-run-directory".as_ref(),
+        dir.as_os_str(),
+        "--extern".as_ref(),
+        extern_arg.as_ref(),
+    ]);
+    assert_eq!(code, Some(1), "a wrong doc test exits 1:\n{stdout}");
+    assert!(stdout.contains("... FAILED"), "and is reported as a failure:\n{stdout}");
+    assert!(stdout.contains("test result: FAILED. 0 passed; 1 failed"), "the count says so:\n{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `--test` on its own is rustc's harness build, not rustdoc's stage: `bustc
+/// --test src/lib.rs` must keep reporting the crate's unit tests, because a stage
+/// that took them for doc tests would report the wrong tests as passed.
+#[test]
+fn a_bare_test_build_is_not_the_doc_stage() {
+    let dir = scratch("doc-stage-not-harness");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).expect("an output directory");
+    std::fs::write(
+        dir.join("tt.rs"),
+        "/// ```\n/// assert!(false);\n/// ```\n\
+         pub fn t() -> i64 { 1 }\n\
+         #[cfg(test)]\n\
+         mod tests {\n\
+             #[test]\n\
+             fn unit() { assert_eq!(super::t(), 1); }\n\
+         }\n",
+    )
+    .expect("the crate");
+    let (code, stdout, stderr) = run(&[
+        "--crate-name".as_ref(),
+        "tt".as_ref(),
+        "--edition=2024".as_ref(),
+        "--test".as_ref(),
+        "--emit=link".as_ref(),
+        "--out-dir".as_ref(),
+        out.as_os_str(),
+        dir.join("tt.rs").as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "the harness build compiles:\n{stderr}");
+    assert!(out.join("tt").exists(), "a test binary, not a doc verdict: {stderr}");
+    assert!(stdout.is_empty(), "and nothing on stdout:\n{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A documentation build renders HTML, which this compiler does not do. Answering
+/// it by compiling the crate would exit 0 and write no page.
+#[test]
+fn a_documentation_build_is_refused_by_name() {
+    let dir = scratch("doc-build");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).expect("an output directory");
+    let rustdoc = dir.join("rustdoc");
+    if std::fs::hard_link(bustc(), &rustdoc).is_err() {
+        std::fs::copy(bustc(), &rustdoc).expect("a rustdoc copy");
+    }
+    std::fs::write(dir.join("dep.rs"), "pub fn f() -> i64 { 1 }\n").expect("the crate");
+    let output = Command::new(&rustdoc)
+        .args([
+            "--crate-name",
+            "dep",
+            "--edition=2024",
+            "--crate-type",
+            "lib",
+            "--crate-version",
+            "0.1.0",
+            "-o",
+            out.to_str().expect("a utf-8 path"),
+        ])
+        .arg(dir.join("dep.rs"))
+        .output()
+        .expect("the compiler runs as rustdoc");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "nothing was rendered, so nothing was measured:\n{stderr}");
+    assert!(stderr.contains("does not render documentation"), "the refusal says what it is:\n{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A doc-test line with no crate root has nothing to read, so it must report no
+/// verdict rather than a `test result: ok` about no file.
+#[test]
+fn a_doc_test_line_without_a_source_root_reports_no_verdict() {
+    let dir = scratch("doc-no-root");
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    let (code, stdout, stderr) =
+        run(&["--test".as_ref(), "--test-run-directory".as_ref(), dir.as_os_str()]);
+    assert_eq!(code, Some(2), "the stage cannot run:\n{stderr}");
+    assert!(stdout.is_empty(), "and reports no verdict:\n{stdout}");
+    assert!(stderr.contains("no source root"), "the refusal names what is missing:\n{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A block doc comment (`/** */`) is a document rustdoc reads, so the stage must
+/// read it too. Both directions are pinned: the fence runs, and a wrong one fails.
+/// A stage that collects nothing here answers `ok` over an empty set, which is the
+/// one answer worse than a failure.
+#[test]
+fn a_block_doc_comment_fence_runs_and_can_fail() {
+    let dir = scratch("doctest-block-comment");
+    std::fs::create_dir_all(dir.join("out")).expect("an output directory");
+    std::fs::write(
+        dir.join("b.rs"),
+        "/**\n\
+         * Adds, in a block doc comment.\n\
+         *\n\
+         * ```\n\
+         * assert_eq!(2 + 2, 4);\n\
+         * ```\n\
+         */\n\
+         pub fn add(a: i64, b: i64) -> i64 { a + b }\n",
+    )
+    .expect("the crate");
+    let (code, stdout, stderr) = run(&[
+        "--edition=2024".as_ref(),
+        "--test".as_ref(),
+        dir.join("b.rs").as_os_str(),
+        "--test-run-directory".as_ref(),
+        dir.as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "a `/** */` fence runs:\n{stderr}{stdout}");
+    assert!(stdout.contains("running 1 tests"), "it is collected, not skipped:\n{stdout}");
+    // A block comment numbers its lines one lower than their physical line, which
+    // is rustdoc's own numbering: this fence is on physical line 4 and is reported at 3.
+    assert!(stdout.contains(" - add (line 3) ... ok"), "one row, named as rustdoc names it:\n{stdout}");
+
+    // The same fence, wrong: a stage that never saw it would report zero tests ok.
+    std::fs::write(
+        dir.join("b.rs"),
+        "/**\n\
+         * ```\n\
+         * assert_eq!(2 + 2, 5);\n\
+         * ```\n\
+         */\n\
+         pub fn add(a: i64, b: i64) -> i64 { a + b }\n",
+    )
+    .expect("the crate");
+    let (code, stdout, _) = run(&[
+        "--edition=2024".as_ref(),
+        "--test".as_ref(),
+        dir.join("b.rs").as_os_str(),
+        "--test-run-directory".as_ref(),
+        dir.as_os_str(),
+    ]);
+    assert_eq!(code, Some(1), "a wrong block fence fails the stage:\n{stdout}");
+    assert!(
+        stdout.contains("test result: FAILED. 0 passed; 1 failed"),
+        "and is counted, not answered `ok. 0 passed`:\n{stdout}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `fn main` in a snippet's prose or in a string is not the snippet's entry point.
+/// Skipping the wrapper there leaves ordinary statements at item level, so the
+/// stage reports a failure for a snippet rustdoc runs.
+#[test]
+fn a_fence_whose_prose_mentions_main_is_still_wrapped() {
+    let dir = scratch("doctest-main-in-prose");
+    std::fs::create_dir_all(dir.join("out")).expect("an output directory");
+    std::fs::write(
+        dir.join("m.rs"),
+        "/// The prose names an entry point this snippet does not have.\n\
+         /// ```\n\
+         /// // the fn main below is yours, not this snippet's\n\
+         /// let s = \"fn main() {}\";\n\
+         /// assert_eq!(s.len(), 12);\n\
+         /// ```\n\
+         pub fn prose() -> i64 { 1 }\n",
+    )
+    .expect("the crate");
+    let (code, stdout, stderr) = run(&[
+        "--edition=2024".as_ref(),
+        "--test".as_ref(),
+        dir.join("m.rs").as_os_str(),
+        "--test-run-directory".as_ref(),
+        dir.as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "statements are wrapped in `main`:\n{stderr}{stdout}");
+    assert!(stdout.contains("test result: ok. 1 passed"), "and the row passes:\n{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A flag the stage does not understand is refused, never dropped: `--cfg` can
+/// change what a snippet compiles to, so ignoring it would report a verdict about a
+/// program built differently from what the line asked for.
+#[test]
+fn an_ununderstood_doc_test_flag_is_refused() {
+    let dir = scratch("doctest-unknown-flag");
+    std::fs::create_dir_all(dir.join("out")).expect("an output directory");
+    std::fs::write(dir.join("f.rs"), "/// ```\n/// assert!(true);\n/// ```\npub fn f() -> i64 { 1 }\n")
+        .expect("the crate");
+    let (code, stdout, stderr) = run(&[
+        "--edition=2024".as_ref(),
+        "--test".as_ref(),
+        dir.join("f.rs").as_os_str(),
+        "--test-run-directory".as_ref(),
+        dir.as_os_str(),
+        "--cfg".as_ref(),
+        "docsrs".as_ref(),
+    ]);
+    assert_eq!(code, Some(2), "nothing was measured:\n{stderr}");
+    assert!(stderr.contains("`--cfg` is not a flag this doc-test stage understands"), "the flag is named:\n{stderr}");
+    assert!(stdout.is_empty(), "and no verdict is reported:\n{stdout}");
+
+    // The `--name=value` spelling is the one `RUSTDOCFLAGS` usually uses, so it has
+    // to be read the same way as the split form.
+    let (code, stdout, stderr) = run(&[
+        "--edition=2024".as_ref(),
+        "--test".as_ref(),
+        dir.join("f.rs").as_os_str(),
+        "--test-run-directory".as_ref(),
+        dir.as_os_str(),
+        "--cfg=docsrs".as_ref(),
+    ]);
+    assert_eq!(code, Some(2), "the inline spelling is refused too:\n{stderr}");
+    assert!(stderr.contains("`--cfg`"), "and named without its value:\n{stderr}");
+    assert!(stdout.is_empty(), "with no verdict:\n{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A block comment's line numbers are rustdoc's in both geometries: `/**` alone on
+/// its line excludes that line from the count, and `/** Summary.` does not. The row
+/// name is the item's either way, across a `///` block and a `/** */` block that
+/// document the same item.
+#[test]
+fn a_block_comment_is_numbered_and_named_like_rustdoc() {
+    let dir = scratch("doctest-block-geometry");
+    std::fs::create_dir_all(dir.join("out")).expect("an output directory");
+    std::fs::write(
+        dir.join("g.rs"),
+        "/** A summary on the opener line.\n\
+         *\n\
+         * ```\n\
+         * assert!(true);\n\
+         * ```\n\
+         */\n\
+         pub fn summary() -> i64 { 1 }\n\
+         \n\
+         /// A line document for the next item.\n\
+         ///\n\
+         /// ```\n\
+         /// assert!(true);\n\
+         /// ```\n\
+         /** A second document for the same item. */\n\
+         pub fn both() -> i64 { 2 }\n",
+    )
+    .expect("the crate");
+    let (code, stdout, stderr) = run(&[
+        "--edition=2024".as_ref(),
+        "--test".as_ref(),
+        dir.join("g.rs").as_os_str(),
+        "--test-run-directory".as_ref(),
+        dir.as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "both documents run:\n{stderr}{stdout}");
+    assert!(stdout.contains("running 2 tests"), "one row each:\n{stdout}");
+    // `/** Summary.` puts the fence on physical line 3 and rustdoc reports 3.
+    assert!(stdout.contains(" - summary (line 3) ... ok"), "an opener with content keeps the physical line:\n{stdout}");
+    // The `///` block's row names the item, not a `-`: the scan walks past the
+    // `/** */` document that follows it.
+    assert!(stdout.contains(" - both (line 11) ... ok"), "a following block document does not lose the name:\n{stdout}");
+
+    // The other half of the arithmetic, and the half that regressed once already: a
+    // bare `/**` opener excludes its own line, so a fence on physical line 20 is
+    // rowed at 19. Both spellings are pinned, because a stage that gets this wrong
+    // prints the wrong place for a test it did run.
+    std::fs::write(
+        dir.join("h.rs"),
+        "/** A summary on the opener line.\n\
+         *\n\
+         * ```\n\
+         * assert!(true);\n\
+         * ```\n\
+         */\n\
+         pub fn summary() -> i64 { 1 }\n\
+         \n\
+         /// A line document for the next item.\n\
+         ///\n\
+         /// ```\n\
+         /// assert!(true);\n\
+         /// ```\n\
+         /** A second document for the same item. */\n\
+         pub fn both() -> i64 { 2 }\n\
+         \n\
+         /**\n\
+         * A bare opener.\n\
+         *\n\
+         * ```\n\
+         * assert!(true);\n\
+         * ```\n\
+         */\n\
+         pub fn bare() -> i64 { 3 }\n",
+    )
+    .expect("the crate");
+    let (code, stdout, stderr) = run(&[
+        "--edition=2024".as_ref(),
+        "--test".as_ref(),
+        dir.join("h.rs").as_os_str(),
+        "--test-run-directory".as_ref(),
+        dir.as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "three documents run:\n{stderr}{stdout}");
+    assert!(stdout.contains(" - bare (line 19) ... ok"), "a bare opener subtracts its own line:\n{stdout}");
+
+    // `/*! */` is the inner spelling and numbers the same way; it has to sit at the
+    // top of the crate, which is why it is a file of its own.
+    std::fs::write(
+        dir.join("i.rs"),
+        "/*!\n\
+         * The inner spelling, bare opener.\n\
+         *\n\
+         * ```\n\
+         * assert!(true);\n\
+         * ```\n\
+         */\n\
+         pub fn inner_bare() -> i64 { 4 }\n",
+    )
+    .expect("the crate");
+    let (code, stdout, stderr) = run(&[
+        "--edition=2024".as_ref(),
+        "--test".as_ref(),
+        dir.join("i.rs").as_os_str(),
+        "--test-run-directory".as_ref(),
+        dir.as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "the inner spelling runs:\n{stderr}{stdout}");
+    assert!(stdout.contains(" - (line 3) ... ok"), "`/*! */` subtracts its opener line too, and has no item name:\n{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A row is named after the item rustdoc names it after, which is not always the
+/// keyword's following word: `impl` names its self type (`P<A,B>`, tight), `use`
+/// names its last segment or alias, and an `extern` block names nothing. Each form
+/// was measured against rustdoc 1.100 rather than guessed.
+#[test]
+fn item_rows_are_named_the_way_rustdoc_names_them() {
+    let dir = scratch("doctest-item-names");
+    std::fs::create_dir_all(dir.join("out")).expect("an output directory");
+    std::fs::write(
+        dir.join("n.rs"),
+        "pub struct P<A, B>(A, B);\n\
+         /// ```\n\
+         /// assert!(true);\n\
+         /// ```\n\
+         impl<A, B> P<A, B> { pub fn m(&self) {} }\n\
+         \n\
+         pub mod m { pub fn f() {} }\n\
+         /// ```\n\
+         /// assert!(true);\n\
+         /// ```\n\
+         pub use m::f as g;\n\
+         \n\
+         /// ```\n\
+         /// assert!(true);\n\
+         /// ```\n\
+         extern \"C\" { pub fn ext(); }\n",
+    )
+    .expect("the crate");
+    let (code, stdout, stderr) = run(&[
+        "--edition=2024".as_ref(),
+        "--test".as_ref(),
+        dir.join("n.rs").as_os_str(),
+        "--test-run-directory".as_ref(),
+        dir.as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "every item's fence runs:\n{stderr}{stdout}");
+    assert!(stdout.contains(" - P<A,B> (line 2) ... ok"), "`impl` names its self type, spaced like rustdoc:\n{stdout}");
+    assert!(stdout.contains(" - g (line 8) ... ok"), "`use` names its alias:\n{stdout}");
+    assert!(stdout.contains(" - (line 13) ... ok"), "an `extern` block names nothing:\n{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
