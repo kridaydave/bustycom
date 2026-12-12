@@ -69,9 +69,16 @@ pub struct ItemTree {
 /// Where an item sits: `modules` is the path of the `mod`s around it, and `seq` its
 /// place among the file's items, in the order the walk reaches them. An item a
 /// macro writes keeps the invocation's span, so the place cannot be read from one.
+///
+/// The path is shared rather than copied: every item in one module is stamped with
+/// the same list, lowering copies the stamp into the body's table slot, and at
+/// `tier:100k` a private `Vec<String>` per item was a megabyte of live heap held
+/// from lowering to the end of the compile — at the peak, on a build whose peak
+/// this campaign is measured by. `seq` still differs per item, so the scope itself
+/// stays a value; only the path it points at is behind the count.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MacroScope {
-    pub modules: Vec<String>,
+    pub modules: std::sync::Arc<Vec<String>>,
     pub seq: u32,
 }
 
@@ -1241,6 +1248,28 @@ pub fn drop_scopes(items: &mut [ItemTree]) {
             }
         }
     }
+}
+
+/// Release the source locations `proc_macro2` kept for every text this front end
+/// has parsed.
+///
+/// `proc_macro2`'s fallback lexer records each parsed string in a thread-local
+/// `SourceMap` so a span can answer `start()`/`end()`, and nothing ever removes an
+/// entry: one file's parse leaves its whole text plus a line table resident for the
+/// life of the thread. On `tier:100k` that is 859 file parses (2,508 kB) plus one
+/// entry per body the item pass re-reads through the `syn` fallback (262 B each) —
+/// retained forever, at the peak.
+///
+/// The truncation drops every entry but the dummy, so **spans taken before it
+/// become unreadable**: calling `start()`/`end()` on one afterwards panics in
+/// `SourceMap::find`. The contract is therefore that this is called only when every
+/// span the front end still holds has already been converted to a [`Span`] of this
+/// crate's own — which every parse does before it returns, and which nothing in
+/// expansion or lowering reverses. `drop_tokens` is the boundary where the last
+/// proc-macro2 token stream of the parse goes, and the item pass is a sequence of
+/// parse-and-rebase steps, so both are safe points.
+pub fn release_parsed_spans() {
+    proc_macro2::extra::invalidate_current_thread_spans();
 }
 
 pub fn drop_tokens(items: &mut [ItemTree]) {
@@ -4612,51 +4641,19 @@ pub fn parse_item_spanned(text: &str, at: Span, cfg: &CfgSet) -> Result<ItemTree
     }
 }
 
-/// Every item declared inside `body` — in its statements, in the blocks its
-/// expressions carry, and inside those items' own bodies — in source order.
-/// The driver hoists them to the enclosing module (see [`StmtForm::Item`]);
-/// cloning keeps this a read, so the body a caller parsed only to look inside
-/// it can be dropped whole.
-pub fn nested_items(body: &BodyTree) -> Vec<ItemTree> {
+/// Every item `body` itself declares — in its statements, and in the blocks and
+/// closures those carry — and none of the items the bodies of those items
+/// declare, which belong to the item that wrote them and get a walk of their own.
+/// The driver hoists them to the enclosing module (see [`StmtForm::Item`]) and
+/// records which body declared each, which is the scope rustc gives a block's
+/// items; cloning keeps this a read, so the body a caller parsed only to look
+/// inside it can be dropped whole.
+pub fn nested_items_here(body: &BodyTree) -> Vec<ItemTree> {
     fn from_item(item: &ItemTree, out: &mut Vec<ItemTree>) {
+        // The walk stops at the declaration: what is inside the item is the item's
+        // own body — or its own module's list — and the driver walks that one when
+        // it reaches the item, one scope deeper.
         out.push(item.clone());
-        match &item.data {
-            ItemData::Fn(f) => from_body(&f.body, out),
-            ItemData::Struct(_) | ItemData::Enum(_) => {}
-            ItemData::Trait(t) => {
-                for method in &t.methods {
-                    from_body(&method.f.body, out);
-                }
-                for konst in &t.consts {
-                    if let Some(value) = &konst.value {
-                        from_expr(value, out);
-                    }
-                }
-            }
-            ItemData::Impl(t) => {
-                for method in &t.methods {
-                    from_body(&method.body, out);
-                }
-                for konst in &t.consts {
-                    if let Some(value) = &konst.value {
-                        from_expr(value, out);
-                    }
-                }
-            }
-            ItemData::Mod(m) => {
-                if let Some(items) = &m.items {
-                    for nested in items {
-                        from_item(nested, out);
-                    }
-                }
-            }
-            ItemData::Const(c) => {
-                if let Some(value) = &c.value {
-                    from_expr(value, out);
-                }
-            }
-            _ => {}
-        }
     }
     fn from_body(b: &BodyTree, out: &mut Vec<ItemTree>) {
         for stmt in &b.stmts {
@@ -7359,6 +7356,11 @@ pub struct BuiltinExpansion {
     macro_use: Option<(Vec<String>, MacroScope)>,
     /// The module path of the items being expanded.
     module: Vec<String>,
+    /// The same path as the stamp hands it out, shared by every item in it. A
+    /// stamp's `modules` is behind a count, so the walk keeps one copy per module
+    /// rather than one per item; it is refreshed whenever `module` changes, which
+    /// the comparison makes impossible to miss.
+    module_shared: std::sync::Arc<Vec<String>>,
     /// How many items the walk has reached, which is how "written before the call"
     /// is decided — by the walk's order rather than by a source offset, because
     /// items a macro writes share the invocation's offset.
@@ -7457,7 +7459,17 @@ impl BuiltinExpansion {
     /// The scope an item written at this point in the walk is in.
     fn written_scope(&mut self) -> MacroScope {
         let seq = self.next_position();
-        MacroScope { modules: self.module.clone(), seq }
+        let modules = self.module_path();
+        MacroScope { modules, seq }
+    }
+
+    /// The path of the module the walk is in, as the stamp shares it: rebuilt only
+    /// when the walk has moved, so a crate's items share one list per module.
+    fn module_path(&mut self) -> std::sync::Arc<Vec<String>> {
+        if *self.module_shared != self.module {
+            self.module_shared = std::sync::Arc::new(self.module.clone());
+        }
+        std::sync::Arc::clone(&self.module_shared)
     }
 
     /// Register one `macro_rules!` item. Its arms are read back out of the item's
@@ -7485,10 +7497,10 @@ impl BuiltinExpansion {
                     .is_some_and(|(path, _)| self.module == *path);
                 let scope = match (&self.macro_use, imported) {
                     (Some((_, scope)), true) => scope.clone(),
-                    _ => self.context.clone().unwrap_or(MacroScope {
-                        modules: self.module.clone(),
-                        seq: self.position,
-                    }),
+                    _ => match self.context.clone() {
+                        Some(context) => context,
+                        None => MacroScope { modules: self.module_path(), seq: self.position },
+                    },
                 };
                 self.definition_scopes.push(scope);
                 self.definition_imported.push(imported);
@@ -7582,7 +7594,8 @@ impl BuiltinExpansion {
             item.origin = Some(origin.clone());
             // What a macro writes holds a place of its own in the walk, which is what
             // orders it against the file's definitions and the expansion's own.
-            item.scope = Some(MacroScope { modules: self.module.clone(), seq: self.next_position() });
+            let seq = self.next_position();
+            item.scope = Some(MacroScope { modules: self.module_path(), seq });
             self.context = item.scope.clone();
             match item.kind {
                 ItemKind::MacroDef => self.define(&item, diags),
@@ -8466,9 +8479,10 @@ impl BuiltinExpansion {
                             let saved = self.macro_use.take();
                             if tree.attrs.has("macro_use") {
                                 let seq = self.context.as_ref().map(|scope| scope.seq).unwrap_or(0);
+                                let modules = self.module_path();
                                 self.macro_use = Some((
                                     self.module.iter().cloned().chain(std::iter::once(tree.name.clone())).collect(),
-                                    MacroScope { modules: self.module.clone(), seq },
+                                    MacroScope { modules, seq },
                                 ));
                             }
                             // Two directories, because a module file's own `mod name;`
