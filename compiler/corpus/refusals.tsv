@@ -93,7 +93,6 @@ macro_recursion_limit.rs	BUSTY004	reached this build's expansion depth of 128
 macro_before_definition.rs	BUSTY002	used before its `macro_rules!` definition
 macro_hygiene.rs	BUSTY002	no macro hygiene
 macro_repeat_binding.rs	BUSTY002	a repetition whose transcriber binds `x`
-macro_ambiguous_shorthand.rs	BUSTY002	a brace holding `debug` alone
 macro_brace_body.rs	BUSTY002	a macro call in a transcriber whose braces name `n`
 array_of_array.rs	BUSTY002	an array of
 for_over_array_value.rs	BUSTY002	a `for` loop over `[{integer}; 3]`
@@ -219,3 +218,4 @@ const_parameter_at_type_slot.rs	BUSTY002	used where a type is expected
 compound_assignment_to_a_call.rs	BUSTY002	a compound assignment to `slots [index_of ()]`
 macro_block_fragment.rs	BUSTY002	the fragment specifier `block`
 macro_stmt_fragment.rs	BUSTY002	the fragment specifier `stmt`
+macro_vis_fragment.rs	BUSTY002	the fragment specifier `vis`
