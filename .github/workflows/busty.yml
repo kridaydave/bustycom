@@ -1916,3 +1916,130 @@ jobs:
             distance-run.json
             distance.txt
           retention-days: 90
+
+  memory-comment:
+    # The link-path row, under the pull request it measured. Kriday asked for
+    # `bustc` against `rustc` at every PR with the numbers in a comment, and the
+    # constraints that shape this job are that it must not slow the pipeline and
+    # must never hold a merge.
+    #
+    # ONE rung: `hello`, compiled as `--crate-type bin`. It is the measurement
+    # nothing else makes -- and the only rung here whose peak carries a child, the
+    # system linker `cc` both arms spawn -- so it is the one that shows the link
+    # path. The lib rung is NOT repeated here: `memory` already runs
+    # `scripts/head_to_head.py --tiers 10k` on every pull request (one rep), and a
+    # second sweep of the same tier would be the same number measured twice, on a
+    # different host, in a different job. The comment says so in words instead of
+    # quietly omitting it.
+    #
+    # Nothing to slow down: it is its own job with no `needs`, so it starts with
+    # the rest and nothing a merge waits on starts later because of it. It does not
+    # take `build`'s ~400 MB handoff either -- that download costs more than
+    # building the one binary this job needs -- it builds `bustc` itself from its
+    # own rust-cache scope (`pr-memory`, so it can never race `build` for the
+    # `compiler` cache entry), and the sweep is six compiles of a three-line
+    # program, a couple of seconds.
+    #
+    # Not holding a merge cannot be said in YAML on this repository: a private repo
+    # on the free plan has no required-check list (see `memory`'s tier step), so no
+    # job here can block one. What it can guarantee is that this job is never the
+    # reason a run reads red for its own subject matter -- a busy host, a refusal
+    # from `bustc`, a harness that died. Both the measuring step and the posting
+    # step carry `continue-on-error`, and the comment says "could not measure" with
+    # the reason rather than showing a zero; a 403 on a fork PR's read-only token
+    # therefore costs an annotation, not a red check.
+    #
+    # The comment is one comment. `scripts/pr_memory_comment.py` finds the body it
+    # wrote by a hidden marker and PATCHes it, so ten pushes leave one comment.
+    #
+    # The build is deliberately NOT `continue-on-error`: a branch that does not
+    # compile gets a red check and no comment, because a broken build is a red check
+    # rather than a missing measurement. Only the measuring and the posting steps
+    # below are allowed to fail without a verdict.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/rust-env
+        with:
+          # Its own scope, not `compiler`: a cache saved from this job's target
+          # tree (the driver and nothing else) must never be the entry `build`
+          # restores and finds no test binaries in.
+          shared-key: pr-memory
+          workspaces: compiler -> target
+          cache-targets: "true"
+          ir-assembler: true
+
+      - name: Build the compiler this row measures
+        # The driver only: no test binaries, no workspace sweep. A cold tree pays
+        # the workspace build once per branch, a warm one restores it.
+        env:
+          CARGO_INCREMENTAL: '0'
+        run: |
+          (cd compiler && cargo build -p busty-driver --bin bustc)
+          md5sum compiler/target/debug/bustc
+
+      - name: Measure the link path, bustc against rustc
+        # Five reps of a three-line program: the whole sweep is a few seconds, and
+        # a `hello` peak moves between reps, so the extra pair buys a tighter
+        # floor than the three a tier rung would take.
+        #
+        # The exit code is kept, not felt: the comment renders from the artifact
+        # when there is one and from this code when there is not, so a harness that
+        # fell over arrives at the PR as "could not measure" with its reason.
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p memory/pr-head-to-head
+          set +e
+          ./scripts/head_to_head.py --bins hello --tiers '' --portable '' \
+            --reps 5 --warmup 1 --budget-s 240 --input-timeout 120 \
+            --out memory/pr-head-to-head --text 2>&1 | tee memory/pr-head-to-head/measure.txt
+          code=$?
+          echo "$code" > memory/pr-head-to-head/exit-code
+          exit "$code"
+
+      - name: Post the row on this pull request, updating the one already there
+        continue-on-error: true
+        shell: bash
+        run: |
+          reason=""
+          if [ ! -s memory/pr-head-to-head/head-to-head.json ]; then
+            code="$(cat memory/pr-head-to-head/exit-code 2>/dev/null || echo '?')"
+            reason="the harness exited $code and wrote no artifact; last lines: $(tail -n 3 memory/pr-head-to-head/measure.txt 2>/dev/null | tr '\n' ' ' | cut -c1-300)"
+          fi
+          set +e
+          ./scripts/pr_memory_comment.py \
+            --artifact memory/pr-head-to-head/head-to-head.json \
+            --reason "$reason" \
+            --sha "$HEAD_SHA" \
+            --run-url "$RUN_URL" \
+            --summary "$GITHUB_STEP_SUMMARY"
+          code=$?
+          if [ "$code" -ne 0 ]; then
+            echo "::error::the measurement row could not be posted on the pull request (exit $code); the run above is still green because this check is informational"
+          fi
+          exit 0
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          # On a `pull_request` event `GITHUB_SHA` is the merge commit of the head
+          # into base, so a comment that named it sent a reader to a checkout they
+          # cannot fetch while the row was measured on the head. Same expression the
+          # `macro_host_cost` step uses.
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Keep the measurement
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: busty-pr-memory-${{ github.run_id }}
+          overwrite: true
+          path: memory/pr-head-to-head/
+          retention-days: 30

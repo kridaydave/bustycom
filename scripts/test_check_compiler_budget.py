@@ -113,6 +113,10 @@ class BudgetCheck(unittest.TestCase):
         body = lanes.split("harness() {", 1)[1].split("\n}", 1)[0]
         commands = [line.strip().rstrip("&").strip() for line in body.splitlines()
                     if line.strip() and not line.strip().startswith("#")]
+        # A gate that joins the lane appends its command here in the same change,
+        # so the list stays exact: the test still refuses a command that the lane
+        # runs without a gate behind it, and refuses a gate that is listed but no
+        # longer run. The list is the lane's contract, not this file's opinion of it.
         self.assertEqual(
             [c for c in commands if c],
             ["./busty selftest --json",
@@ -123,7 +127,8 @@ class BudgetCheck(unittest.TestCase):
              "./scripts/check_1m_baseline.py --mutate --json",
              "python3 scripts/test_check_1m_baseline.py -v",
              "python3 scripts/test_floor_math.py -v",
-             "python3 scripts/test_head_to_head.py -v"],
+             "python3 scripts/test_head_to_head.py -v",
+             "python3 scripts/test_pr_memory_comment.py -v"],
             "the harness lane must be exactly the checked commands, nothing appended")
 
 
