@@ -337,18 +337,19 @@ cannot express them, because `Vec<T>` and `Option<&T>` both refuse a *parameter*
 - **A runtime.** `compiler/crates/busty-driver/src/hashmap_runtime.c` is open
   addressing with linear probing, a byte of state per slot, a load factor of three
   quarters counting tombstones, and FNV-1a over the key's bytes — the value's own
-  width for a scalar, the string's content for a `&str`. The driver compiles it
-  with a C compiler named by `$CC` (default `cc`; its words are the program and its
-  arguments, so `CC="ccache cc"` works — no shell quoting, so a compiler path with
-  spaces is not one it honours), and links it into **every** binary
+  width for a scalar, the string's content for a `&str`. A C compiler named by
+  `$CC` at *build* time (default `cc`; its words are the program and its arguments,
+  so `CC="ccache cc"` works — no shell quoting, so a compiler path with spaces is
+  not one it honours) compiles it to an object when `busty-driver` is built, and
+  the driver carries that object inside itself and links it into **every** binary
   — not only one that names a map, because a library crate that uses one archives
-  calls the final link cannot see through an archive's symbol table. So every
-  binary link pays one `$CC -c -O2 -fPIC` of this file; the PR body carries the
-  device measurement of that compile, which this page does not re-derive, and a
-  library link is an `ar` and pays nothing. That is a toolchain requirement beside
-  the linker, not the linker itself: `-C linker` names the driver the final link is
-  handed to, and a host with no C compiler beside it refuses every binary with
-  `BUSTY002` naming the compiler it could not run. A build that links this
+  calls the final link cannot see through an archive's symbol table. So a binary
+  link writes the object where the linker can read it and runs no C compiler of its
+  own: before this, the first link on each host paid a `cc1` over 1,348 lines of
+  `std_runtime.c`, 37 MB of the 44.0 MB that link's process tree peaked at (it is
+  17.6 MB now), and a link on a host whose `$CC` is broken failed with `BUSTY002`
+  naming a compiler it did not need. A library link is an `ar` and pays nothing.
+  `-C linker` still names the driver the final link is handed to. A build that links this
   compiler's objects itself — `--emit=obj`, or an rlib carried somewhere else —
   has to link `hashmap_runtime.c` beside them: the runtime's definitions are not in
   any object this compiler emits. The algorithm is unit-tested
