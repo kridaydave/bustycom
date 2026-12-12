@@ -1985,6 +1985,13 @@ pub trait Expand {
     /// body is in the scope the item was written or produced in, and an item a
     /// macro wrote carries that scope from the walk that wrote it.
     fn set_scope(&mut self, scope: Option<MacroScope>);
+
+    /// Name the file `expand_file` is handed. A relative `include!` in it resolves
+    /// beside that file, which is rustc's rule, and the crate root is a file like
+    /// any other: `[lib] path = "other/lib.rs"` puts it outside `src/`. An engine
+    /// that is never told (a unit test's, `default()`) keeps the package-root
+    /// search `resolve_include` documents.
+    fn set_crate_root(&mut self, _file: Option<&std::path::Path>) {}
 }
 
 /// The v1 front end.
@@ -7188,6 +7195,10 @@ pub struct BuiltinExpansion {
     /// How many files this crate has `include!`d, for the bound that keeps a file
     /// which includes itself from splicing without end.
     included: usize,
+    /// The directory of the crate root — the file `expand_file` is handed — so a
+    /// relative `include!` written in the root resolves beside it as it does in
+    /// any other file. `None` when the caller never named the file.
+    root: Option<std::path::PathBuf>,
 }
 
 /// The most invocations one *crate* may expand. One engine serves the whole item
@@ -8145,9 +8156,9 @@ impl BuiltinExpansion {
     /// keeps rising across modules and across the items macros write.
     /// `dir` is the directory of the file whose items these are: a relative
     /// `include!` inside them names a file beside it, which is rustc's rule. The
-    /// crate root is the one file the walk is handed without a path (the parse
-    /// boundary gives it a `FileId` and a `&str`), so its `dir` is `None` and its
-    /// includes fall back to the package-root search `resolve_include` documents.
+    /// crate root gets its directory from `set_crate_root`; an engine that was
+    /// never told one walks with `None` and falls back to the package-root search
+    /// `resolve_include` documents.
     fn expand_items(
         &mut self,
         items: &mut Vec<ItemTree>,
@@ -8238,12 +8249,19 @@ impl BuiltinExpansion {
 #[cfg(feature = "syn-frontend")]
 impl Expand for BuiltinExpansion {
     fn expand_file(&mut self, items: &mut Vec<ItemTree>, diags: &mut Diags) {
-        // The crate root: the walk is handed its text without a path.
-        self.expand_items(items, diags, 0, None)
+        // Out of the engine for the walk, which takes `&mut self`, and back after:
+        // the root's directory is read once per crate, not per item.
+        let root = self.root.take();
+        self.expand_items(items, diags, 0, root.as_deref());
+        self.root = root;
     }
 
     fn set_scope(&mut self, scope: Option<MacroScope>) {
         self.context = scope;
+    }
+
+    fn set_crate_root(&mut self, file: Option<&std::path::Path>) {
+        self.root = file.and_then(std::path::Path::parent).map(std::path::Path::to_path_buf);
     }
 
     fn expand_body(&mut self, body: &BodyTree, diags: &mut Diags) -> Option<BodyTree> {
@@ -8557,15 +8575,18 @@ fn fold_value(tokens: &proc_macro2::TokenStream) -> LiteralMacro {
 /// file it came from, and the file a splice read is the one the walk descends
 /// into. Resolution there is therefore exact, with no search and no fallback.
 ///
-/// The crate root is the one file the walk is handed without a path — the parse
-/// boundary gives it a `FileId` and a `&str` — so a relative `include!` written
-/// there is looked for beside the two places a cargo build keeps a crate's
-/// sources: the package root (`CARGO_MANIFEST_DIR`, which cargo sets for the crate
-/// being compiled) and its `src/` directory, then the working directory and its
+/// The crate root is named through `set_crate_root`, because the parse boundary
+/// hands the expander its text (`FileId` and `&str`) and not its path, so a
+/// relative `include!` written in `[lib] path = "other/lib.rs"` resolves beside
+/// that file exactly as one in `src/lib.rs` does. An engine that was never told
+/// the file — a unit test's, `BuiltinExpansion::default()` — falls back to
+/// looking beside the two places a cargo build keeps a crate's sources: the
+/// package root (`CARGO_MANIFEST_DIR`, which cargo sets for the crate being
+/// compiled) with its `src/` directory, then the working directory with its
 /// `src/`. Exactly one file has to match: more than one is a choice this build
-/// cannot make, so it is refused by name rather than resolved from a guess. This
-/// is a fallback for the one file whose directory the walk cannot see, and it
-/// never applies to a file whose directory it can.
+/// cannot make, so it is refused by name rather than resolved from a guess. The
+/// fallback never applies to a file whose directory the walk knows, and a driver
+/// always names the root, so it is the shape a caller without paths gets.
 #[cfg(feature = "syn-frontend")]
 fn resolve_include(path: &str, dir: Option<&std::path::Path>) -> Result<std::path::PathBuf, String> {
     let written = std::path::Path::new(path);
@@ -10301,6 +10322,40 @@ mod tests {
             .collect();
         assert!(names.contains(&"from_sibling"), "the file beside the included one was spliced: {names:?}");
         assert!(!names.contains(&"from_root"), "the file beside the package root was spliced: {names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The crate root is a file with a path like any other, and its own `include!`
+    /// resolves beside it: `[lib] path = "other/lib.rs"` is a root outside `src/`,
+    /// so `other/b.rs` is the file it names and a `b.rs` beside the package root is
+    /// not. An engine never told the root's path keeps the search, which is why
+    /// this test names it.
+    #[test]
+    fn a_crate_roots_own_include_resolves_beside_the_root_file() {
+        let dir = scratch_dir("root");
+        std::fs::create_dir_all(dir.join("other")).expect("other");
+        std::fs::write(dir.join("b.rs"), "pub fn from_package_root() { }\n").expect("the decoy beside the package root");
+        std::fs::write(dir.join("other/b.rs"), "pub fn from_root_dir() { }\n").expect("the file beside the root");
+        let root = dir.join("other/lib.rs");
+        std::fs::write(&root, "include!(\"b.rs\");\n").expect("the crate root");
+        let mut diags = Diags::new();
+        let mut file = SynFrontend::default()
+            .parse_file(FileId(0), "include!(\"b.rs\");\n", &mut diags)
+            .expect("the root parses");
+        let mut engine = BuiltinExpansion::default();
+        engine.set_crate_root(Some(&root));
+        engine.expand_file(&mut file.items, &mut diags);
+        let message = diags.items().iter().map(|d| d.message.clone()).collect::<Vec<_>>().join("\n");
+        assert!(!diags.has_errors(), "{message}");
+        let names: Vec<&str> = file
+            .items
+            .iter()
+            .filter_map(|item| match &item.data {
+                ItemData::Fn(f) => Some(f.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, ["from_root_dir"], "the file beside the root was spliced, and only it");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
