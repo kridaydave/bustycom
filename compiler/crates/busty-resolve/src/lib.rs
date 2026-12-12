@@ -2665,6 +2665,32 @@ impl Resolution {
         name: &str,
         args: Option<&[Ty]>,
     ) -> Vec<Ty> {
+        // An associated type a trait does not declare itself is its supertrait's:
+        // `DoubleEndedIterator<Item = u32>` asks `Iterator` for `Item`, because
+        // that is where rustc declares it and an `impl DoubleEndedIterator for C`
+        // binds nothing of the sort. Following the chain is the rule, not a special
+        // case for the shipped iterator pair — any `trait A: B` whose subtrait-bound
+        // names one of `B`'s associated types answers the same way.
+        let mut trait_def = trait_def;
+        let mut depth = 0;
+        while let Some(def) = trait_def {
+            let Some(declared) = self.trait_of(def) else { break };
+            if declared.assoc_types.iter().any(|assoc| assoc.name == name) {
+                break;
+            }
+            // A bound cycle is the crate's to be refused elsewhere; the count here
+            // only keeps this walk from following one.
+            depth += 1;
+            if depth > 8 {
+                break;
+            }
+            match declared.supertraits.iter().find(|sup| {
+                self.trait_of(sup.def).is_some_and(|sup_decl| sup_decl.assoc_types.iter().any(|assoc| assoc.name == name))
+            }) {
+                Some(sup) => trait_def = Some(sup.def),
+                None => break,
+            }
+        }
         // `I: IntoIterator<Item = T>` against the shapes this build iterates: the
         // item is the element, and no impl row exists to say so.
         if let Some(trait_def) = trait_def {

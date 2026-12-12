@@ -1026,17 +1026,40 @@ pub mod core {
             fn into_iter(self) -> Self::IntoIter;
         }
 
+        /// `core::iter::DoubleEndedIterator`: the trait a walk from the end names,
+        /// with `next_back` as the required method. `DoubleEndedIterator: Iterator`
+        /// as rustc declares it, so `Self::Item` is the iterator's own item and an
+        /// `impl DoubleEndedIterator for T` without an `impl Iterator for T` is the
+        /// bound failure rustc reports.
+        pub trait DoubleEndedIterator: Iterator {
+            fn next_back(&mut self) -> Option<Self::Item>;
+        }
+
+        /// `core::iter::FusedIterator`: a marker, and only a marker. It promises
+        /// that a spent iterator keeps answering `None`; this build makes no use of
+        /// the promise, and a bound on it is satisfied by an `impl` that writes
+        /// nothing — which is exactly what rustc's own `impl`s write.
+        pub trait FusedIterator: Iterator {}
+
         /// `core::iter::Rev`: the adapter a reversed walk is named by, holding the
-        /// iterator it reverses. It is a declaration and not a lowering — its
-        /// `next` is `I::next_back`, which belongs to `DoubleEndedIterator`, and
-        /// that trait is not built here yet — so a crate may name `Rev<I>` in a
-        /// signature while a call that would walk one is still refused by name.
+        /// iterator it reverses. It is a declaration and not a lowering of its own —
+        /// `Rev<I>` is walked from the end by calling `I::next_back`, which the
+        /// checker does when a `for` loop's iterable is one, and `.rev()` over a type
+        /// with its own `impl DoubleEndedIterator` is the checker building this value.
         ///
-        /// It exists because naming it is a wall of its own: a crate that writes
-        /// `use core::iter::Rev;` is refused at the import, before any of the shapes
-        /// behind it are reached, and `memchr` writes exactly that on its first line.
+        /// `into_inner` is public because the checker's desugaring names it: a `for`
+        /// loop over a `Rev<I>` binds the inner iterator, and rustc reaches the same
+        /// place through `Rev`'s own `impl Iterator`, whose body this build cannot
+        /// write — a generic impl's signature may not mention `I::Item` (see the
+        /// refusal for a projection over a type the instantiation does not settle).
         pub struct Rev<I> {
             iter: I,
+        }
+
+        impl<I> Rev<I> {
+            pub fn into_inner(self) -> I {
+                self.iter
+            }
         }
 
 

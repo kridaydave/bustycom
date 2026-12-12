@@ -19,6 +19,19 @@ impl Iterator for Countdown {
     }
 }
 
+impl DoubleEndedIterator for Countdown {
+    fn next_back(&mut self) -> Option<u32> {
+        if self.n == 0 {
+            return None;
+        }
+        let last = self.n;
+        self.n = self.n - 1;
+        Some(last)
+    }
+}
+
+impl core::iter::FusedIterator for Countdown {}
+
 struct Pair {
     a: u32,
     b: u32,
@@ -43,6 +56,14 @@ impl Iterator for Pairs {
 fn take(c: &mut Countdown) -> Option<u32> {
     let v = c.next()?;
     Some(v * 10)
+}
+
+fn backwards<I: DoubleEndedIterator<Item = u32>>(it: I) -> u32 {
+    let mut total = 0;
+    for v in it.rev() {
+        total = total + v;
+    }
+    total
 }
 
 fn sum(c: Countdown) -> u32 {
@@ -98,4 +119,12 @@ fn main() {
         println!("kept {}", v);
     }
     println!("odds {}", odds);
+
+    let counting_down = Countdown { n: 3 };
+    for v in counting_down.rev() {
+        println!("back {}", v);
+    }
+
+    let reversed = Countdown { n: 4 };
+    println!("backwards {}", backwards(reversed));
 }
