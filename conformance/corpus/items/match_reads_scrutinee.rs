@@ -2,10 +2,10 @@
 // stdout = "wild\nafter wild\na wild\nafter enum\nnamed\ndropD 4\nafter named\ndropE\ndropD 3\ndropD 1\n"
 // exit = 0
 //
-// A `match` whose arms only read its scrutinee leaves the value where it is, so
-// the scope that owns it drops it, in that scope's order. One binding by value, as
-// in a named-wildcard arm, does take the value over, and then the arm's own end
-// drops it, ahead of the scope's other values.
+// A `match` on a named local whose arms only read it leaves the value where it is,
+// so the scope that owns the local drops it, in that scope's order. One binding by
+// value, as in a named-wildcard arm, does take the value over, and then the arm's
+// own end drops it, ahead of the scope's other values.
 //
 // On master the read-only matches lost all three drops: `lower_match` lowered the
 // scrutinee with the whole-value read, which clears the binding's drop flag (a

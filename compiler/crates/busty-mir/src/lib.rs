@@ -678,6 +678,10 @@ fn option_owns(store: &Store, ty: Ty) -> bool {
 /// whole scrutinee (`x => …`) or of one of its fields (`E::A(n) => …`). A `_`, a
 /// tag-only variant arm (`E::B => …`) and a literal read only, so the matched
 /// value stays where it is and the scope that owns it drops it.
+///
+/// `Some(_)` is not a read: the payload is bound either way, and only the shape of
+/// the pattern may be a wildcard, not the binding that carries it — which the type
+/// alone cannot tell, so an `Option` pattern counts as taking the value over.
 fn pattern_binds_value(pattern: &TPat) -> bool {
     match pattern {
         TPat::Bind(_) | TPat::OptionSome(_) | TPat::OptionTuple { .. } => true,
