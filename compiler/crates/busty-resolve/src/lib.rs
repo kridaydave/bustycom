@@ -1362,6 +1362,20 @@ impl Resolution {
         self.values.iter().find(|item| item.def == def)
     }
 
+    /// What a value-namespace def is called in a diagnostic, in rustc's words:
+    /// its notes read "a constant named `C`", "a static named `S`", "a function
+    /// named `f`".
+    pub fn value_kind_word(&self, store: &Store, def: DefId) -> &'static str {
+        match store.defs.get(def as usize).map(|row| row.kind) {
+            Some(def_kind::CONST) => match self.value_item(def) {
+                Some(item) if item.is_static => "static",
+                _ => "constant",
+            },
+            Some(def_kind::FN) | Some(def_kind::METHOD) => "function",
+            _ => "value",
+        }
+    }
+
     /// The item a *type* name names in `module`, if the module declares or
     /// imports one.
     pub fn lookup_type(&self, store: &Store, module: ModuleId, name: &str) -> Option<DefId> {
@@ -9563,6 +9577,21 @@ fn ty_of(
                 // signature is this build's `String` rather than an unknown name.
                 None if name == "String" => Some(Ty::String),
                 None => {
+                    // A name that is declared, but only in the value namespace —
+                    // a constant, a static, a function — is rustc's E0573, not
+                    // "cannot find a type": the name exists, in the wrong
+                    // namespace.
+                    if let Some(def) = res.lookup_value(store, module, name) {
+                        let kind = res.value_kind_word(store, def);
+                        diags.error(
+                            Code::EXPECTED_TYPE_FOUND_VALUE,
+                            span,
+                            format!(
+                                "cannot find type `{name}` in this scope: {what} (a {kind} named `{name}` exists in another namespace)"
+                            ),
+                        );
+                        return None;
+                    }
                     diags.error(Code::TYPE_NOT_FOUND, span, format!("cannot find type `{name}` in this scope: {what}"));
                     None
                 }
