@@ -2128,6 +2128,12 @@ struct Checker<'a> {
     /// Whether a refusal has already been reported for this expression, so the
     /// name-not-found error that would follow it is not printed as a second cause.
     suppressed: bool,
+    /// The impl bound that stopped the last method lookup: `Wrap<Plain>` names
+    /// `impl<T: Clone> Wrap<T>` and `Plain: Clone` is what does not hold. The
+    /// method exists, so saying no method was found would be false about a
+    /// program that declares one; [`Lookup::Missing`] is reported as rustc's
+    /// "its trait bounds were not satisfied" instead.
+    bound_failure: Option<(String, String, String)>,
     /// Every closure this body created, so their capture types can be resolved once
     /// the body's own inference has settled. A capture taken before its variable's
     /// type was known would otherwise lay its environment field out at the wrong
@@ -2651,6 +2657,7 @@ impl<'a> Checker<'a> {
             closure: None,
             inner_closures: Vec::new(),
             suppressed: false,
+            bound_failure: None,
             no_move: false,
             param_reads: Vec::new(),
             created_closures: Vec::new(),
@@ -7926,7 +7933,13 @@ self.is_place(base)
             hints.push(hint);
         }
         let checked = self.check_args(&shape, args, span, &hints, Some(def))?;
-        shape.ret = self.projection(shape.ret);
+        // The arguments are what settle the call's own parameters, so the answer is
+        // read from the signature again once they have: a return type built from
+        // them while they were still open names an instance the callee's body was
+        // never checked at, and nothing re-substitutes it afterwards.
+        let settled: Vec<Ty> = inst.iter().map(|ty| self.settled(*ty)).collect();
+        let ret = self.res.subst_shape(&mut *self.store, sig.ret, &settled);
+        shape.ret = self.projection(ret);
         Ok((shape, checked, inst))
     }
 
@@ -9140,6 +9153,10 @@ self.is_place(base)
     }
 
     fn applicable_method(&mut self, ty: Ty, name: &str, span: Span, needs_receiver: bool) -> Lookup {
+        // A bound that stops *this* lookup, not one an earlier lookup met: the
+        // candidates below may each be rejected for a different reason, and only
+        // this question's answer is reported.
+        self.bound_failure = None;
         let mut candidates: Vec<busty_resolve::Method> = self
             .res
             .candidates(ty, name)
@@ -9347,7 +9364,28 @@ self.is_place(base)
             return false;
         }
         let resolved: Vec<Ty> = vars.iter().map(|var| self.settled(*var)).collect();
-        self.res.bounds_hold(&method.impl_params, &resolved)
+        if self.res.bounds_hold(&method.impl_params, &resolved) {
+            return true;
+        }
+        // The receiver is one this impl's own self type is for — the method
+        // exists and the bounds are what do not hold. Which one, and for which
+        // argument, is the sentence the call reports.
+        if self.bound_failure.is_none() {
+            'params: for (index, param) in method.impl_params.iter().enumerate() {
+                let arg = resolved.get(index).copied().unwrap_or(Ty::Unit);
+                for (bound, bound_args) in self.res.param_bounds(param) {
+                    if !self.res.bound_holds_in(arg, bound, bound_args, &resolved) {
+                        self.bound_failure = Some((
+                            method.name.clone(),
+                            self.res.ty_name(arg),
+                            self.res.bound_name(bound, bound_args, &method.impl_params),
+                        ));
+                        break 'params;
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Whether this type is a template named without its arguments — `Outer` rather
@@ -10099,6 +10137,15 @@ self.is_place(base)
         // depends on the method's receiver (`&self` borrows, `self` moves), and
         // the method is not chosen yet. A receiver that is a bare local keeps its
         // identity so the move can be recorded once the receiver kind is known.
+        // `let v: Vec<i64> = [1, 2, 3].into_iter().collect()`: `collect`'s element
+        // comes from the position, and it has to reach the chain written at the
+        // receiver — rustc unifies the collection with the iterator's item. Without
+        // this the chain at the receiver settles its open literal on the fallback
+        // first, and a program rustc runs is refused with types it never had.
+        let receiver_expected = match (name, expected.map(|ty| self.representative(ty))) {
+            ("collect", Some(Ty::Vec { .. })) if matches!(receiver.kind, ExprKind::MethodCall(_)) => expected,
+            _ => None,
+        };
         let (mut receiver_expr, mut receiver_local) = match &receiver.kind {
             ExprKind::Path(payload) if payload.segments.len() == 1 => match self.lookup_local(&payload.segments[0]) {
                 Some(local) => (
@@ -10115,7 +10162,7 @@ self.is_place(base)
                     let (place, ty) = self.check_place(receiver)?;
                     (TExpr { ty, span: receiver.span, kind: TExprKind::Read { place } }, None)
                 }
-                false => (self.check_expr(receiver, None)?, None),
+                false => (self.check_expr(receiver, receiver_expected)?, None),
             },
         };
         // A receiver that is a reference to a container reads through it: `out.push(v)`
@@ -11304,7 +11351,14 @@ self.is_place(base)
                     });
                 }
                 // `o.into_iter()`: the payload as a one-item vector, or none.
+                // `o.into_iter()`: the payload as a one-item vector, or none. A
+                // position that asks for a wider collection settles the element
+                // through `expected`; anything left open falls back when the body is
+                // done, like every other element this build materialises.
                 if let ("into_iter", 0) = (name, args.len()) {
+                    if let Some(Ty::Vec { elem: want }) = expected.map(|ty| self.representative(ty)) {
+                        let _ = self.unify(elem.ty(), want.ty());
+                    }
                     return Ok(TExpr {
                         ty: Ty::Vec { elem },
                         span,
@@ -11654,6 +11708,13 @@ self.is_place(base)
                     return Err(());
                 }
                 Lookup::Missing => {
+                    // The impl the receiver is for declares this method and one of
+                    // its bounds does not hold: rustc's E0599 says the method exists
+                    // "but its trait bounds were not satisfied", and naming no
+                    // method at all would be false about a program that declares
+                    // one. Taken before the `Deref` attempts below, which each run a
+                    // lookup of their own and would overwrite the answer.
+                    let bound_failure = self.bound_failure.take();
                     // A sequence's own `len`/`is_empty` are built in rather than
                     // declared, and the fast path that answers them runs before this
                     // loop, on the receiver as written. A receiver that reached
@@ -11720,6 +11781,22 @@ self.is_place(base)
                             self.diags,
                             name_span,
                             "a method more than one wrapper deep through a user `Deref`",
+                        );
+                        return Err(());
+                    }
+                    if let Some((method, arg, bound)) = bound_failure {
+                        // The receiver as it is *after* the failed unification: the
+                        // impl's self type is what settled its open arguments, and
+                        // naming `Backwards<{generic}>` would hide the type rustc
+                        // names and the argument the sentence is about.
+                        let named = self.settled(base_ty);
+                        self.diags.error(
+                            Code::NO_METHOD,
+                            name_span,
+                            format!(
+                                "the method `{method}` exists for {}, but its trait bounds were not satisfied: `{arg}: {bound}` does not hold",
+                                self.res.type_kind_name(named)
+                            ),
                         );
                         return Err(());
                     }
@@ -12220,6 +12297,15 @@ self.is_place(base)
             }
             (ElemTy::Float(t), ElemTy::FloatVar(i)) => {
                 self.vars[i as usize].bound = Some(Ty::Float(t));
+                Some(a)
+            }
+            // Two struct elements are one type when the types are: a call's
+            // `Wrap<?0>` and a signature's `Wrap<T>` both stand for `Wrap`, and
+            // unifying the arguments is what says so — an instantiation built from
+            // an unsettled parameter is the same instance once the parameter is
+            // the one the other side holds.
+            (ElemTy::Adt(_), ElemTy::Adt(_)) => {
+                self.unify(Ty::Adt(a.adt()?), Ty::Adt(b.adt()?))?;
                 Some(a)
             }
             _ => None,
@@ -14029,6 +14115,70 @@ self.is_place(base)
         Ok(Some(self.check_expr(&desugared, Some(Ty::Unit))?))
     }
 
+    /// `for i in r` over a `Range<T>` held in a local: the walk `0..4` written in the
+    /// `in` position builds, read from the range's own two fields. `None` when the
+    /// value is not a range, so every other shape reaches the surface below.
+    fn for_over_range_value(
+        &mut self,
+        binding: &Option<(String, Span, bool)>,
+        value: &TExpr,
+        span: Span,
+    ) -> Result<Option<TExpr>, ()> {
+        let Ty::App(app) = self.representative(value.ty) else { return Ok(None) };
+        let Some((def, args)) = self.res.apps.get(app as usize).map(|(def, args)| (*def, args.to_vec())) else {
+            return Ok(None);
+        };
+        let floor_range = self.res.adt_name(def) == Some("Range") && self.res.is_floor(self.res.module_of(def));
+        if !floor_range || args.len() != 1 {
+            return Ok(None);
+        }
+        let read = match &value.kind {
+            TExprKind::Local(local) => crate::iter::place(*local),
+            TExprKind::Read { place } => place.clone(),
+            _ => return Ok(None),
+        };
+        // The two fields by name, because a layout's order is not the source's:
+        // `start` then `end` is what the walk reads.
+        let fields = self
+            .res
+            .adt(def)
+            .and_then(|adt| adt.variants.first())
+            .map(|variant| variant.fields.clone())
+            .unwrap_or_default();
+        let index = |name: &str| fields.iter().position(|field| field.name.as_deref() == Some(name)).map(|at| at as u32);
+        let (Some(start_field), Some(end_field)) = (index("start"), index("end")) else { return Ok(None) };
+        let element = args[0];
+        let Some(elem) = ElemTy::of(self.representative(element)) else {
+            refusal(self.diags, span, &format!("a `for` loop over a range of `{}`", self.shown(element)));
+            return Err(());
+        };
+        let elem = self.settle_elem(elem);
+        let _ = self.unify(element, elem.ty());
+        let field = |index: u32| TExpr {
+            ty: elem.ty(),
+            span,
+            kind: TExprKind::Read {
+                place: TPlace {
+                    local: read.local,
+                    projections: [read.projections.clone(), vec![TProjection::Field(index)]].concat(),
+                },
+            },
+        };
+        let var = self.open_loop_binding(binding, elem.ty(), span, true);
+        Ok(Some(TExpr {
+            ty: Ty::Unit,
+            span,
+            kind: TExprKind::ForRange {
+                var,
+                start: Box::new(field(start_field)),
+                end: Box::new(field(end_field)),
+                inclusive: false,
+                reversed: false,
+                body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false },
+            },
+        }))
+    }
+
     fn check_for(
         &mut self,
         binding: &Option<(String, Span, bool)>,
@@ -14247,7 +14397,14 @@ self.is_place(base)
                     return Ok(loop_expr);
                 }
                 let slice = self.check_expr(iter, None)?;
-                if let Some((result, ok, err)) = self.read_dir_result(self.representative(slice.ty)) {
+                // `for i in r` where `r` holds a range value: rustc's `Range<i32>` is
+                // an `Iterator`, so the loop walks the counter the range names — the
+                // same walk `0..4` in the `in` position builds, read out of the
+                // range's own two fields.
+                let range_value = self.for_over_range_value(binding, &slice, span)?;
+                if let Some(walk) = range_value {
+                    walk.kind
+                } else if let Some((result, ok, err)) = self.read_dir_result(self.representative(slice.ty)) {
                     // A directory is consumed by its loop, once: the iterator is
                     // moved before the first turn rather than borrowed, so what the
                     // back edge may not do is move something *after* that point.
@@ -14918,6 +15075,7 @@ self.is_place(base)
             frozen: Vec::new(),
             frozen_roots: Vec::new(),
             suppressed: false,
+            bound_failure: None,
             no_move: false,
             param_reads: self.param_reads.clone(),
             created_closures: Vec::new(),
@@ -21283,6 +21441,7 @@ impl Finalize<'_> {
                 None => ty,
             },
             Ty::Array { elem, len } => Ty::Array { elem: self.resolve_elem(elem), len },
+            Ty::Vec { elem } => Ty::Vec { elem: self.resolve_elem(elem) },
             Ty::Slice { elem, mutable } => Ty::Slice { elem: self.resolve_elem(elem), mutable },
             Ty::PrimRef { elem, mutable } => Ty::PrimRef { elem: self.resolve_elem(elem), mutable },
             Ty::RawPtr { elem, mutable } => Ty::RawPtr { elem: self.resolve_elem(elem), mutable },
