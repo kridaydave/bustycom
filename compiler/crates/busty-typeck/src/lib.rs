@@ -19743,6 +19743,7 @@ self.function_item_of(segments)
                         decl.init = true;
                         decl.assigned = true;
                         decl.moved = false;
+                        self.param_reads.retain(|(seen, _)| *seen != local);
                         (
                             Ty::Unit,
                             TExprKind::Assign {
@@ -19757,11 +19758,19 @@ self.function_item_of(segments)
                         let value = self.check_expr(value, Some(place_ty))?;
                         if place.projections.is_empty() {
                             // A fresh value: the binding is no longer moved-out, and
-                            // it holds one from here on.
-                            let decl = &mut self.locals[place.local as usize];
+                            // it holds one from here on. The reuse count a `Copy`-less
+                            // type parameter keeps is cleared with it, because an
+                            // assignment reinitialises the place: `a += b` on a
+                            // `T: AddAssign` arrives here as `a = a + b`, where the
+                            // right-hand side reads `a` and the assignment puts a
+                            // value back, and rustc's answer for that is a legal
+                            // program rather than a second use of one owner.
+                            let local = place.local;
+                            let decl = &mut self.locals[local as usize];
                             decl.moved = false;
                             decl.init = true;
                             decl.assigned = true;
+                            self.param_reads.retain(|(seen, _)| *seen != local);
                         }
                         (Ty::Unit, TExprKind::Assign { place, value: Box::new(value) })
                     }
