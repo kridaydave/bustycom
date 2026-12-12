@@ -1,6 +1,10 @@
-// Float arithmetic, observed through comparison: this build formats integers in
-// `println!` and refuses a float argument by name, so a float's value is read
-// the way a test reads it — by a branch it has to take.
+// Float arithmetic, observed through comparison: every result is compared with
+// the value it must have, and a branch prints a name only when it matches — so
+// the output is the list of the arithmetic this build got right, and a wrong
+// `f64`/`f32` result is a missing line. `println!` takes a float directly (float
+// `Display`/`Debug` are supported, as `conformance/corpus/fmt/float_display.rs`
+// pins), so the branches are the shape an arithmetic test is written in, not a
+// way around a missing format.
 fn main() {
     let a: f64 = 1.5;
     let b: f64 = 0.25;
