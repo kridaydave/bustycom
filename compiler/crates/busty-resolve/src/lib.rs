@@ -10483,20 +10483,25 @@ fn layout_of(
     Some(())
 }
 
-/// The layout a `#[repr(transparent)]` struct promises: the one field with a size,
-/// and nothing of its own.
+/// The layout a `#[repr(transparent)]` struct promises: the one non-trivial field's
+/// size and alignment, whatever else the declaration spells.
 ///
 /// rustc's rule is "at most one non-trivial field" — every other field must be a
-/// 1-ZST — and the promise is that the
-/// struct *is* that field — same size, same alignment, same ABI when passed by
-/// value. This is where the count can be checked, because a field's size needs the
-/// layouts the walk above has already computed; a shape that breaks the rule is
-/// refused in rustc's own code (`E0690`) rather than laid out from its fields and
-/// given a width the promise does not hold for.
+/// 1-ZST — and the promise is that the struct *is* that field: same size, same
+/// alignment, same ABI when passed by value. This is where the count can be checked,
+/// because a field's size needs the layouts the walk above has already computed; a
+/// shape that breaks the rule is refused in rustc's own code (`E0690`) rather than
+/// laid out from its fields and given a width the promise does not hold for.
 ///
-/// The declared `#[repr(align(N))]` stays a floor: `#[repr(transparent, align(16))]
-/// struct W(u32)` is 16 bytes at alignment 16 in rustc, so the alignment is the
-/// larger of the promise and the field's own.
+/// **Every declared field stays in the layout's list**, including the 1-ZSTs, even
+/// though only one of them can be non-trivial: a field projection indexes that list
+/// with the *declared* index (`busty-typeck`'s `Field(..)` read), so dropping a
+/// leading `()` would make the field after it unreachable. Keeping them costs
+/// nothing — a 1-ZST is zero bytes at alignment 1, so the sized field still lands at
+/// offset 0 and the size does not move.
+///
+/// `#[repr(align(N))]` never arrives here: rustc refuses it beside transparency
+/// (`E0692`, checked in `judge_attrs`), so there is no alignment floor to fold in.
 fn transparent_layout(
     adt: &AdtDef,
     layouts: &[(DefId, AdtLayout)],
@@ -10550,7 +10555,10 @@ fn transparent_layout(
     // no alignment floor to fold in.
     Some(AdtLayout {
         has_tag: false,
-        variants: vec![VariantLayout { first: 0, fields: sized.iter().map(|field| field.ty).collect() }],
+        variants: vec![VariantLayout { first: 0, fields: fields.iter().map(|field| field.ty).collect() }],
+        // `fields` keeps every declared field for the projection's sake; the
+        // alignment is still the one non-trivial field's, because a 1-ZST is
+        // alignment 1 and would only drag it down.
         align: sized.first().map(|field| busty_store::align_of(field.ty, layouts, tuples)).unwrap_or(0),
         no_size: false,
     })

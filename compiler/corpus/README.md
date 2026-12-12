@@ -1672,12 +1672,20 @@ because they are runtime behaviour this layer deliberately does not implement:
   and a dependent that names it meets `cannot find type` rather than a layout that
   quietly lost the alignment. Carrying the alignment in `busty_meta::MetaStruct` is
   the fix that would let these cross.
-- **`#[repr(transparent)]` is the one field's layout, and the rule is rustc's.**
-  `size_of`, `align_of` and every container of the type answer as the single
-  non-trivial field does — `struct Holder { a: u8, w: Wrapped(u32, ()) }` is 8 bytes
-  at alignment 4 in both compilers, because `()` is a **1-ZST** and changes nothing,
-  and a fieldless `#[repr(transparent)] struct Empty;` is 0 bytes at alignment 1
-  rather than an error (`items/transparent_layout`). Two shapes are refused in
+- **`#[repr(transparent)]` gives the type the layout of its one non-trivial field,
+  and the rule is rustc's.** `size_of`, `align_of`, the field read at the field's
+  offset and a container of the type all answer as that field does —
+  `struct Holder { a: u8, w: Wrapped(u32, ()) }` is 8 bytes at alignment 4 in both
+  compilers, because `()` is a **1-ZST** and changes nothing, and a fieldless
+  `#[repr(transparent)] struct Empty;` is 0 bytes at alignment 1 rather than an error
+  (`items/transparent_layout`). A 1-ZST before the value stays in the layout's field
+  list so the field is still readable at its declared position
+  (`items/transparent_field_read`); it costs no byte and moves no size. Two
+  divergences of this build's own model are still visible *through* a transparent
+  wrapper exactly as through any other type, and neither is transparency's doing:
+  `Option<T>` is un-niched (`Option<A(bool)>` is 2 here, 1 in rustc) and fields are
+  laid out in declaration order rather than reordered (`{ u8, W(u32), u8 }` is 12
+  here, 8 in rustc). Two shapes are refused in
   rustc's own codes rather than approximated: two non-trivial fields is `E0690` —
   and "non-trivial" means *not a 1-ZST*, so `[u64; 0]` counts even though it
   occupies no byte (`errors/transparent_aligned_zst_field`) — and transparency
