@@ -207,12 +207,27 @@ jobs:
           echo "BUSTY_BUILD_TAR=$handoff" >> "$GITHUB_ENV"
 
       - name: Keep the build for the gate that runs it
-        # Named for the run and the attempt, and scoped to this run: the gate can
-        # only ever download the binaries this run built.
+        # Named for the RUN, not the attempt, and overwritten when a later attempt
+        # rebuilds it -- `run_attempt` is not a value every job of a run agrees on.
+        # `gh run rerun --failed` advances it only for the jobs it re-runs, so the
+        # gate asked for `busty-build-<run>-2` while this job, which had already
+        # succeeded, had published `busty-build-<run>-1`, and the lane died with
+        # "Artifact not found" on a tree that was fine (TBE-368). The run id is the
+        # same in every job of the run, so producer and consumer cannot disagree;
+        # `overwrite` is what makes a re-run replace the previous attempt's binaries
+        # instead of failing on the name it already holds. Every artifact here that is
+        # named for the run or the commit carries `overwrite` for the same reason: a
+        # partial re-run re-uploads records that attempt 1 already published, and
+        # without it the lane dies on a name collision one step after the download that
+        # used to kill it. The per-attempt records `in-process` keeps --
+        # `busty-llvm-<arm>-<run>-<attempt>` -- keep the attempt on purpose: a
+        # per-attempt record wants a name of its own, and a distinct name cannot
+        # collide.
         uses: actions/upload-artifact@v4
         with:
-          name: busty-build-${{ github.run_id }}-${{ github.run_attempt }}
+          name: busty-build-${{ github.run_id }}
           path: ${{ env.BUSTY_BUILD_TAR }}
+          overwrite: true
           if-no-files-found: error
           retention-days: 3
 
@@ -712,11 +727,12 @@ jobs:
 
       - name: Take this run's build
         # The artifact this run's `build` job uploaded, whichever runner either job
-        # landed on — the handoff is a file named for the run and the attempt, not a
-        # path under one worker's `_work`.
+        # landed on — the handoff is a file named for the run, not a path under one
+        # worker's `_work`. A name for the run alone is also what lets a partial
+        # `gh run rerun --failed` find it: see `Keep the build for the gate`.
         uses: actions/download-artifact@v4
         with:
-          name: busty-build-${{ github.run_id }}-${{ github.run_attempt }}
+          name: busty-build-${{ github.run_id }}
           path: ${{ runner.temp }}/busty-build
 
       - name: Unpack this run's build
@@ -922,6 +938,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: proc-macro-host-cost-${{ github.event.pull_request.head.sha || github.sha }}
+          overwrite: true
           path: macro-host-cost.json
           # A measurement step that writes no file must fail here, not pass as an
           # empty artifact: the run's numbers are what a reviewer opens first.
@@ -933,6 +950,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: compiler-slice-stamps-${{ github.event.pull_request.head.sha || github.sha }}
+          overwrite: true
           path: slice-stamps.json
           retention-days: 90
 
@@ -941,6 +959,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: conformance-run-${{ github.event.pull_request.head.sha || github.sha }}
+          overwrite: true
           path: conformance-run.json
           # The record is the thing a reviewer is told to open first, so a job that
           # measured nothing must not report a successful upload of nothing: at
@@ -1013,11 +1032,13 @@ jobs:
 
       - name: Take this run's build
         # The artifact this run's `build` job uploaded: the writer runs hosted, where
-        # that is the only handoff, and naming it for the run and the attempt keeps a
-        # re-run from picking up its predecessor's binaries.
+        # that is the only handoff. The name carries no attempt (TBE-368): a partial
+        # re-run never re-runs `build`, and the attempt counter would then point at an
+        # artifact nobody published. A full re-run replaces it, which is what a
+        # rebuilt tree should do.
         uses: actions/download-artifact@v4
         with:
-          name: busty-build-${{ github.run_id }}-${{ github.run_attempt }}
+          name: busty-build-${{ github.run_id }}
           path: ${{ runner.temp }}/busty-build
 
       - name: Unpack this run's build
@@ -1079,6 +1100,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: derived-write-${{ github.run_id }}
+          overwrite: true
           path: |
             write.json
             corpus.json
@@ -1179,6 +1201,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: compat-inventory-${{ github.sha }}
+          overwrite: true
           path: compat-inventory/
           retention-days: 90
 
@@ -1641,6 +1664,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: busty-memory-${{ github.sha }}
+          overwrite: true
           path: |
             memory/
             runs/
@@ -1710,6 +1734,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: busty-codegen-${{ github.sha }}
+          overwrite: true
           path: |
             codegen/
             codegen-split/
@@ -1771,6 +1796,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: busty-${{ github.sha }}
+          overwrite: true
           path: |
             run.json
             doctor.json
@@ -1833,6 +1859,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: busty-coverage-${{ github.sha }}
+          overwrite: true
           path: |
             coverage.json
             runs/
@@ -1869,7 +1896,7 @@ jobs:
       - name: Take this run's build
         uses: actions/download-artifact@v4
         with:
-          name: busty-build-${{ github.run_id }}-${{ github.run_attempt }}
+          name: busty-build-${{ github.run_id }}
           path: ${{ runner.temp }}/busty-build
 
       - name: Unpack this run's build
@@ -1895,6 +1922,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: busty-distance-${{ github.sha }}
+          overwrite: true
           path: |
             distance-run.json
             distance.txt
