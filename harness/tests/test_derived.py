@@ -12,6 +12,10 @@ import importlib.util
 import json
 import os
 import unittest
+import shutil
+import subprocess
+import sys
+import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SCRIPT = os.path.join(ROOT, "scripts", "check_derived.py")
@@ -384,3 +388,127 @@ class SimulationTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MasterPushRuleTest(unittest.TestCase):
+    """A push to master is judged by its content, never by the identity that pushed it.
+
+    TBE-347: the publisher's five files were exempted for `github-actions[bot]`, but a
+    squash merge of the publisher's pull request is pushed by whoever performs the
+    merge, so the landing carrying those files was judged as a branch that had edited
+    a derived file by hand. The rule below asks what the push contains.
+    """
+
+    FIVE = sorted(check_derived.PUBLISHED)
+
+    def moved(self, path, before="a\n", after="b\n"):
+        return {path: {"base_text": before, "head_text": after}}
+
+    def test_a_push_touching_none_of_the_five_is_an_ordinary_landing(self):
+        problems = check_derived.judged(self.moved("compiler/driver/src/main.rs"), master_push=True)
+        self.assertEqual(problems, [], problems)
+
+    def test_a_push_touching_one_of_the_five_is_refused(self):
+        problems = check_derived.judged(self.moved("conformance/floor.json"), master_push=True)
+        self.assertTrue(problems, "a landing that edits the floor by hand passed")
+        self.assertIn("is not a measurement", problems[0])
+
+    def test_a_push_touching_all_five_is_the_publishers_change(self):
+        changes = {path: {"base_text": "a\n", "head_text": "b\n"} for path in self.FIVE}
+        self.assertEqual(check_derived.judged(changes, master_push=True), [])
+
+    def test_the_measurement_shape_the_real_landing_has_passes(self):
+        """The publisher's own pull request #246 lands three of the five: the record,
+        the block it renders and the floor. `compiler/corpus/floor.tsv` and its page did
+        not move because the corpus counts did not, and a rule that demanded all five
+        would refuse the landing it exists for."""
+        changes = {path: {"base_text": "a\n", "head_text": "b\n"}
+                   for path in ("conformance/scoreboard.json", "README.md", "conformance/floor.json")}
+        self.assertEqual(check_derived.judged(changes, master_push=True), [])
+
+    def test_a_floor_without_the_record_it_rose_from_is_refused(self):
+        problems = check_derived.judged(self.moved("conformance/floor.json"), master_push=True)
+        self.assertTrue(problems)
+        self.assertIn("is not a measurement", problems[0])
+
+    def test_a_push_touching_the_five_plus_a_code_file_is_refused(self):
+        changes = {path: {"base_text": "a\n", "head_text": "b\n"} for path in self.FIVE}
+        changes["compiler/driver/src/main.rs"] = {"base_text": "a\n", "head_text": "b\n"}
+        problems = check_derived.judged(changes, master_push=True)
+        self.assertTrue(problems, "a landing that rode a code change on the five passed")
+        self.assertIn("compiler/driver/src/main.rs", problems[0])
+
+    def test_a_corpus_case_is_still_an_ordinary_rule(self):
+        """Point 5: adding a case touches none of the five, so nothing publisher-shaped fires."""
+        changes = {"conformance/corpus/arrays/added_by_a_branch.rs":
+                   {"base_text": None, "head_text": "// kind = \"pass\"\n"}}
+        self.assertEqual(check_derived.judged(changes, master_push=True), [])
+        self.assertTrue(check_derived.judged(self.moved("conformance/floor.json")),
+                        "the pull-request rule stopped refusing a hand-edited floor")
+
+    def test_the_pull_request_rule_is_untouched(self):
+        for path in ("conformance/floor.json", "conformance/scoreboard.json", "compiler/corpus/floor.tsv"):
+            with self.subTest(path=path):
+                self.assertTrue(check_derived.judged(self.moved(path)),
+                                "a branch carried %s past the branch rule" % path)
+
+    def test_the_five_must_be_re_derivable_from_this_tree(self):
+        problems = check_derived.published_problems(check_derived.ROOT)
+        self.assertEqual(problems, [], "the five on this tree are not what their generators produce: %s" % problems)
+
+    def test_a_floor_below_its_corpus_is_not_re_derivable(self):
+        root = tempfile.mkdtemp()
+        try:
+            base = os.path.join(root, "compiler", "corpus")
+            os.makedirs(os.path.join(base, "src", "bin"))
+            os.makedirs(os.path.join(base, "refusals"))
+            for name in ("one.rs", "two.rs"):
+                open(os.path.join(base, "src", "bin", name), "w").close()
+            open(os.path.join(base, "refusals", "only.rs"), "w").close()
+            with open(os.path.join(base, "refusals.tsv"), "w", encoding="utf-8") as f:
+                f.write("case\tE0277\n")
+            with open(os.path.join(base, "floor.tsv"), "w", encoding="utf-8") as f:
+                f.write("min_programs\t1\nmin_refusals\t1\nmin_rustc_rows\t1\n")
+            problems = check_derived.published_problems(root)
+            self.assertTrue(any("min_programs" in p and "corpus holds 2" in p for p in problems),
+                            "a floor under its corpus passed: %s" % problems)
+            with open(os.path.join(base, "floor.tsv"), "w", encoding="utf-8") as f:
+                f.write("min_programs\t2\nmin_refusals\t1\nmin_rustc_rows\t1\n")
+            problems = check_derived.published_problems(root)
+            self.assertFalse(any("min_programs" in p for p in problems),
+                             "a floor that is what --raise-floors derives was refused: %s" % problems)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_a_record_that_is_not_the_sum_of_its_rows_is_not_re_derivable(self):
+        root = tempfile.mkdtemp()
+        try:
+            os.makedirs(os.path.join(root, "conformance"))
+            os.makedirs(os.path.join(root, "compiler", "corpus", "src", "bin"))
+            os.makedirs(os.path.join(root, "compiler", "corpus", "refusals"))
+            with open(os.path.join(root, "compiler", "corpus", "refusals.tsv"), "w", encoding="utf-8") as f:
+                f.write("case\tE0277\n")
+            with open(os.path.join(root, "compiler", "corpus", "floor.tsv"), "w", encoding="utf-8") as f:
+                f.write("min_programs\t0\nmin_refusals\t0\nmin_rustc_rows\t0\n")
+            # The real record, so the fixture cannot drift from what its renderer reads;
+            # one totals field is then made to disagree with the rows it claims to sum.
+            with open(os.path.join(ROOT, "conformance", "scoreboard.json"), encoding="utf-8") as f:
+                artifact = json.load(f)
+            artifact["totals"] = dict(artifact["totals"], passed=artifact["totals"]["passed"] + 1)
+            with open(os.path.join(root, "conformance", "scoreboard.json"), "w", encoding="utf-8") as f:
+                json.dump(artifact, f)
+            with open(os.path.join(root, "conformance", "floor.json"), "w", encoding="utf-8") as f:
+                json.dump({"min_cases": 1, "min_passed": 1}, f)
+            problems = check_derived.published_problems(root)
+            self.assertTrue(any("not the sum of its rows" in p for p in problems),
+                            "a totals field that disagrees with its rows passed: %s" % problems)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_write_still_refuses_without_as_writer(self):
+        """Point 7: the scheduled writer's flag is still the only way to `--write`."""
+        done = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "conformance.py"),
+                               "--write", "--json"], capture_output=True, text=True, timeout=120)
+        self.assertNotEqual(done.returncode, 0, "--write ran without --as-writer")
+        self.assertFalse(json.loads(done.stdout or "{}")["ok"] if done.stdout.strip().startswith("{") else False,
+                         "--write reported ok without --as-writer")

@@ -521,23 +521,28 @@ jobs:
             echo "::error::cannot resolve the base of this change set: no merge base with origin/master and no HEAD~1. Refusing to judge this branch against nothing."
             exit 4
           fi
-          # The publisher, which is the one caller that may move these files and only
-          # these files. Two callers are it: the push job on master, named by its actor;
-          # and the `capy/derive` pull request the push job opens when master refuses
-          # its commit (`GH006`: a `GITHUB_TOKEN` push cannot satisfy the required
-          # checks), named by its branch — that PR's CI starts when a person closes and
-          # reopens it, so the actor there is the person, not the bot. The branch-name
-          # door is safe only because `--writer` no longer skips the gate: the script
-          # refuses any change set holding a path outside the five files
-          # `scripts/derive_publish.py` owns, so naming the branch buys nothing a code
-          # change could ride in on. Never a commit title: a branch writes its own.
-          writer=''
-          if [ '${{ github.actor }}' = 'github-actions[bot]' ] && [ '${{ github.event_name }}' = 'push' ]; then
-            writer='--writer'
-          elif [ '${{ github.event_name }}' = 'pull_request' ] && [ '${{ github.head_ref }}' = 'capy/derive' ]; then
-            writer='--writer'
-          fi
-          python3 scripts/check_derived.py --check --base "$base" --text $writer
+          # The publisher may move these files and only these files, and the two doors
+          # it has are not named by an identity.
+          #
+          # A push to master is judged by its CONTENT: touching none of the five is an
+          # ordinary landing, touching exactly all five is the publisher's own change —
+          # whether the bot pushed it or a squash merge carried it, because a merge is
+          # pushed by the app that performs it and not by the `derive` job, which is what
+          # made every landing carrying these files red (TBE-347) — and touching one of
+          # the five, or the five plus a line of code, is refused. When the five land
+          # together the script also re-derives each one from the tree it lands on.
+          #
+          # The `capy/derive` pull request is the other door (`GH006`: a `GITHUB_TOKEN`
+          # push cannot satisfy the required checks), named by its branch. `--writer` is
+          # still not a skip: the script refuses any change set holding a path outside
+          # the five, so naming the branch buys nothing a code change could ride in on.
+          # Never a commit title: a branch writes its own.
+          publisher=''
+          case '${{ github.event_name }}' in
+            push) publisher='--master-push' ;;
+            pull_request) if [ '${{ github.head_ref }}' = 'capy/derive' ]; then publisher='--writer'; fi ;;
+          esac
+          python3 scripts/check_derived.py --check --base "$base" --text $publisher
           python3 scripts/check_derived.py --mutate --text
           python3 scripts/check_derived.py --simulate --text
           python3 scripts/check_derived.py --simulate --legacy 2>&1 | tee /tmp/legacy.txt || true
