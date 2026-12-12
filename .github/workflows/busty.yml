@@ -29,11 +29,6 @@ on:
         type: boolean
         default: false
         required: false
-      in_process:
-        description: "run the `in-process` job, which builds the compiler with the `llvm` feature and needs LLVM 23 headers on the runner"
-        type: boolean
-        default: false
-        required: false
 
 # One comparison per branch: two runs of the same commit must never share a box.
 concurrency:
@@ -253,27 +248,27 @@ jobs:
     # The `llvm` feature assembles IR inside the compiler by linking LLVM, which
     # needs LLVM 23's development headers. The two self-hosted workers have them
     # (LLVM 23.1.3); the hosted `ubuntu-24.04` runner ships LLVM 18, which
-    # `llvm-sys 231` does not build against, so this job runs on a pull request on
-    # the workers only. A worker without the right LLVM fails here by its version,
-    # not silently.
+    # `llvm-sys 231` does not build against. This job therefore installs LLVM 23
+    # from LLVM's own apt repository on the hosted runner, and the version check
+    # below still refuses a build against any other LLVM: the install is what makes
+    # the check pass, not a relaxation of it.
     #
-    # The check is what keeps the in-process path real: it builds the compiler with
-    # the feature and holds the whole conformance corpus to rustc with that binary.
-    # The default (subprocess) build is unchanged and its own bar stays `selftest`.
+    # The check is what keeps the in-process path real: it builds the compiler and
+    # the helper with the feature and holds the whole conformance corpus to rustc
+    # with that binary, with `BUSTY_BACKEND=llvm` selecting the LLVM backend the
+    # feature belongs to. The default (subprocess) build is unchanged and its own
+    # bar stays `selftest`; this is a second backend on the same corpus.
     #
-    # Off a pull request while `poopmachine` is offline: it needs LLVM 23 headers, and
-    # hosted `ubuntu-24.04` ships LLVM 18. `if: false` parked it, which is a check
-    # nobody can run and nobody can see: it reads as coverage in the file and as
-    # `skipped` in the check list, and that is how "no pull request runs the
-    # conformance corpus" came to be believed while `selftest` was running it. A
-    # dispatch input is the honest form of parked — reachable on a box that has the
-    # headers, absent from every pull request, and visibly its own job when it runs.
-    # Restoring PR-time gating is two lines, once the workers are back:
-    # `if: github.event_name == 'pull_request'` and
-    # `runs-on: ${{ github.event_name == 'pull_request' && fromJSON('["self-hosted","poopmachine"]') || 'ubuntu-24.04' }}`
-    if: github.event_name == 'workflow_dispatch' && inputs.in_process
+    # On a pull request, on the hosted runner: it ran on the workers only while
+    # they were online, and a job nobody can run is coverage in the file and
+    # `skipped` in the check list. Restore the worker lane — and its warm disk —
+    # with `runs-on: ${{ github.event_name == 'pull_request' && fromJSON('["self-hosted","poopmachine"]') || 'ubuntu-24.04' }}`
+    # once `poopmachine` is back.
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # The cold `--features llvm` build links `libLLVM-23`, and the corpus runs twice
+    # (in-process, then through one persistent helper) on one runner.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/rust-env
@@ -282,6 +277,49 @@ jobs:
           workspaces: compiler -> target
           ir-assembler: false
           cache-targets: false
+      - name: Install LLVM 23 development headers
+        # `llvm-sys 231` builds only against LLVM 23 and the hosted image ships
+        # LLVM 18, so this installs the release from LLVM's own apt repository.
+        # `llvm-toolchain-noble-23` is the 23.x release branch for `noble` and
+        # nothing else, and the packages carry a fixed major version, so the suite
+        # is what pins the compiler.
+        #
+        # The key is pinned too: it is fetched, its fingerprint checked against
+        # LLVM's packaging key, and only then named in a `signed-by` sources line,
+        # so this key can vouch for this suite and no other.
+        #
+        # The file is stored dearmored under a `.gpg` name on purpose. A keyring
+        # named `.asc` goes down apt's `apt-key` path, which dearmors the file
+        # again, imports nothing, and then reads every package in the suite as
+        # unsigned — measured here, not guessed.
+        #
+        # `libpolly-23-dev`, `libzstd-dev` and `zlib1g-dev` are what `llvm-sys`
+        # links: without them the build fails at `-lPolly`, then `-lzstd`.
+        shell: bash
+        run: |
+          set -euo pipefail
+          key=/usr/share/keyrings/apt.llvm.org.gpg
+          expected=6084F3CF814B57C1CF12EFD515CF4D18AF4F7421
+          curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor --yes --output "$key"
+          got=$(gpg --show-keys --with-colons "$key" | awk -F: '/^fpr:/{print $10; exit}')
+          echo "apt.llvm.org key fingerprint: $got"
+          if [ "$got" != "$expected" ]; then
+            echo "::error::the key at apt.llvm.org is $got, not LLVM's packaging key $expected"
+            exit 1
+          fi
+          echo "deb [signed-by=$key] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-23.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            llvm-23-dev libpolly-23-dev libzstd-dev zlib1g-dev
+          # `llvm-sys 231` looks for `llvm-config` on `PATH`, and the package
+          # installs `llvm-config-23`, so the 23 binary is what the name resolves to.
+          sudo ln -sfn /usr/lib/llvm-23/bin/llvm-config /usr/local/bin/llvm-config
+          dpkg-query -W -f='${Package} ${Version}\n' llvm-23-dev libpolly-23-dev
+          command -v llvm-config
+          llvm-config --version
+
       - name: Require LLVM 23 development headers
         shell: bash
         run: |
@@ -308,6 +346,12 @@ jobs:
         shell: bash
         env:
           TMPDIR: ${{ runner.temp }}
+          # The `llvm` feature belongs to the LLVM backend, which the default build
+          # does not select: without this the corpus would run the native backend,
+          # and neither the in-process assembler nor the helper below would be
+          # exercised at all. This is the variable that makes the record a verdict
+          # on the in-process path.
+          BUSTY_BACKEND: llvm
         # The build above is the debug profile (no `--release`), and the conformance
         # rig assembles every case with exactly this binary, so both name the same path.
         # Absolute: the rig hands this path straight to cargo as `RUSTC` and runs cargo
@@ -324,9 +368,28 @@ jobs:
         shell: bash
         env:
           TMPDIR: ${{ runner.temp }}
+          BUSTY_BACKEND: llvm
           BUSTY_ASM_HELPER: '1'
           BUSTY_ASM: ${{ github.workspace }}/compiler/target/debug/busty-asm
-        run: ./scripts/conformance.py --run --bustc "$PWD/compiler/target/debug/bustc" > helper-run.json
+        # Through a wrapper that records each spawn and hands over, because the
+        # record is a verdict on a *second* path only if the helper is what
+        # assembled it: a build where `BUSTY_ASM` went unread would run the
+        # in-process path twice and produce the same numbers, and nothing in the
+        # two files would say so. One spawn per compiled crate is the shape — the
+        # helper is per build, not per module — so the count must be positive.
+        run: |
+          spawns="$RUNNER_TEMP/busty-asm-spawns"
+          : > "$spawns"
+          wrapper="$RUNNER_TEMP/busty-asm-recording"
+          printf '#!/bin/sh\necho spawn >> "%s"\nexec "%s" "$@"\n' "$spawns" "$BUSTY_ASM" > "$wrapper"
+          chmod +x "$wrapper"
+          BUSTY_ASM="$wrapper" ./scripts/conformance.py --run --bustc "$PWD/compiler/target/debug/bustc" > helper-run.json
+          n=$(wc -l < "$spawns")
+          echo "the helper was started $n time(s); one per compiled crate"
+          if [ "$n" -lt 1 ]; then
+            echo "::error::the helper was never started: this record is the in-process path, not the helper's"
+            exit 1
+          fi
       - name: Fail on any corpus case that failed
         # `--run` is a recording and not a verdict: it exits 0 on a failing case, so a
         # step that only ran the corpus would go green on a broken one — the shape a
