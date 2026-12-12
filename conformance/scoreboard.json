@@ -10,11 +10,11 @@
     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
     "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
     "bustc": "rustc 1.99.0 (busty compiler 0.1.0)",
-    "bustc_sha256": "c1a207a58ad9f513"
+    "bustc_sha256": "bb7027daac583002"
   },
-  "host": "ip-10-0-138-231",
-  "measured_at": "2026-12-12T01:22:44Z",
-  "run_s": 196.3,
+  "host": "runnervmdxvd2",
+  "measured_at": "2026-12-12T02:14:22Z",
+  "run_s": 250.1,
   "totals": {
     "cases": 491,
     "passed": 455,
