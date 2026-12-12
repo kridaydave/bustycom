@@ -2017,6 +2017,12 @@ fn zero_is_default(ty: Ty) -> bool {
     }
 }
 
+/// Whether a return type is still an inference variable: a closure whose return
+/// comes from its caller's hint, before the body's tail has settled it.
+fn open_return(ty: Ty) -> bool {
+    matches!(ty, Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_))
+}
+
 struct Checker<'a> {
     store: &'a mut Store,
     res: &'a mut Resolution,
@@ -2027,6 +2033,14 @@ struct Checker<'a> {
     module: ModuleId,
     owner_name: String,
     ret: Ty,
+    /// `?` uses whose enclosing return type was still an open variable when the
+    /// operator was checked, with the span of each. A closure's body is checked
+    /// against the return slot its hint carries (`Option::and_then`'s `Option<U>`),
+    /// and that slot settles only once the tail is read, so the operator records
+    /// the use here and the closure verifies it after the body — where the slot is
+    /// either an `Option` it may propagate out of, or still open, which is a
+    /// program that has to say what it returns.
+    open_try_slots: Vec<(Ty, Span)>,
     /// The instantiation the body is checked under: the arguments of the clone
     /// whose def this body belongs to, empty for a non-generic item. Every
     /// [`Ty::Param`] a signature or an annotation names is read through it.
@@ -2616,6 +2630,7 @@ impl<'a> Checker<'a> {
             module,
             owner_name,
             ret,
+            open_try_slots: Vec::new(),
             subst,
             self_ty,
             owner,
@@ -9546,6 +9561,32 @@ self.is_place(base)
         self.check_expr(expr, None)
     }
 
+    /// `T::default()` as a value, for the payload types this build can write one
+    /// for: the value is the one `Default` gives them, and it is a literal rather
+    /// than a call, so it has no body to run and no side effects to place.
+    ///
+    /// `None` means the type's `Default` is a body this build cannot run — a
+    /// user's `impl Default`, an aggregate — and the caller refuses by naming the
+    /// type rather than inventing a zero value for it: a struct of the right shape
+    /// with the wrong contents is a silent wrong value, which is the one thing a
+    /// default must never be.
+    fn default_value(&mut self, ty: Ty, span: Span) -> Option<TExpr> {
+        let (ty, kind) = match self.representative(ty) {
+            Ty::Bool => (Ty::Bool, TExprKind::Bool(false)),
+            Ty::Int(int) => (Ty::Int(int), TExprKind::Int(0)),
+            Ty::Float(float) => (Ty::Float(float), TExprKind::Float(0.0)),
+            Ty::Char => (Ty::Char, TExprKind::Char(0)),
+            Ty::Str => (Ty::Str, TExprKind::Str(String::new())),
+            Ty::String => (
+                Ty::String,
+                TExprKind::StrToString(Box::new(TExpr { ty: Ty::Str, span, kind: TExprKind::Str(String::new()) })),
+            ),
+            Ty::Unit => (Ty::Unit, TExprKind::Unit),
+            _ => return None,
+        };
+        Some(TExpr { ty, span, kind })
+    }
+
     /// A method call: resolve through the receiver's type, check the receiver
     /// against the method's own receiver (borrowing it when the method asks for a
     /// reference), then the arguments.
@@ -10260,6 +10301,34 @@ self.is_place(base)
                     kind: TExprKind::ResultUnwrapOr { value: Box::new(receiver_expr), default: Box::new(default) },
                 });
             }
+            // `Result::unwrap_or_default()`: the `Ok` payload, or `T::default()`
+            // when the `Result` is `Err` — `unwrap_or` with the default written
+            // out, and refused by name for a payload this build has no default for.
+            _ if name == "unwrap_or_default"
+                && args.is_empty()
+                && self.store.prelude.is_some_and(|prelude| {
+                    self.res.decompose(base_ty).is_some_and(|(template, params)| template == prelude.result && params.len() == 2)
+                }) =>
+            {
+                let Some((_, params)) = self.res.decompose(base_ty) else { return Err(()) };
+                let ok_ty = params[0];
+                let Some(default) = self.default_value(ok_ty, span) else {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!(
+                            "`unwrap_or_default` on a `Result` whose payload is `{}`: this build has no default value for that type, only for numbers, `bool`, `char`, `()` and text",
+                            self.shown(ok_ty)
+                        ),
+                    );
+                    return Err(());
+                };
+                return Ok(TExpr {
+                    ty: ok_ty,
+                    span,
+                    kind: TExprKind::ResultUnwrapOr { value: Box::new(receiver_expr), default: Box::new(default) },
+                });
+            }
             // `Result::map` / `map_err`: the payload-transforming halves of the
             // `Result` surface, the same shape `Option::map` takes below. The
             // function is checked against the signature rustc's bound gives it.
@@ -10688,6 +10757,30 @@ self.is_place(base)
                     let elem_ty = elem.ty();
                     let default = self.check_expr_temp_ok(&args[0], Some(elem_ty))?;
                     let default = self.coerce(span, elem_ty, default)?;
+                    return Ok(TExpr {
+                        ty: elem_ty,
+                        span,
+                        kind: TExprKind::OptionUnwrapOr { option: Box::new(receiver_expr), default: Box::new(default) },
+                    });
+                }
+                // `o.unwrap_or_default()`: the payload, or `T::default()`. The
+                // default is the value `Default` gives a builtin payload, which is
+                // what makes this the same selection as `unwrap_or` with that value
+                // written out; a payload whose default is a body this build cannot
+                // run is refused by name instead.
+                if let ("unwrap_or_default", 0) = (name, args.len()) {
+                    let elem_ty = elem.ty();
+                    let Some(default) = self.default_value(elem_ty, span) else {
+                        refusal(
+                            self.diags,
+                            span,
+                            &format!(
+                                "`unwrap_or_default` on an `Option` whose payload is `{}`: this build has no default value for that type, only for numbers, `bool`, `char`, `()` and text",
+                                self.shown(elem_ty)
+                            ),
+                        );
+                        return Err(());
+                    };
                     return Ok(TExpr {
                         ty: elem_ty,
                         span,
@@ -12300,7 +12393,14 @@ self.is_place(base)
         // answered before the `Result` machinery asks for one.
         if let Ty::Option { elem } = ty {
             let ret = self.representative(self.ret);
-            if !matches!(ret, Ty::Option { .. }) {
+            if open_return(ret) {
+                // A closure's body is checked against the return slot its hint
+                // carries, and that slot settles only once the tail is read:
+                // `and_then(|s| Some(x?))` reaches here with the slot still open.
+                // Recording the use is what lets the closure ask the question
+                // after the body, where the answer exists.
+                self.open_try_slots.push((self.ret, span));
+            } else if !matches!(ret, Ty::Option { .. }) {
                 self.diags.error(
                     Code::TRAIT_NOT_IMPLEMENTED,
                     span,
@@ -12315,7 +12415,9 @@ self.is_place(base)
         // itself as the payload — a `Split`'s `haystack?` is the shape.
         if let Ty::OptRef { elem, mutable } = ty {
             let ret = self.representative(self.ret);
-            if !matches!(ret, Ty::Option { .. } | Ty::OptRef { .. }) {
+            if open_return(ret) {
+                self.open_try_slots.push((self.ret, span));
+            } else if !matches!(ret, Ty::Option { .. } | Ty::OptRef { .. }) {
                 self.diags.error(
                     Code::TRAIT_NOT_IMPLEMENTED,
                     span,
@@ -14103,6 +14205,7 @@ self.is_place(base)
             module: self.module,
             owner_name: name.clone(),
             ret: ret_hint.unwrap_or(Ty::Unit),
+            open_try_slots: Vec::new(),
             // A closure body is written in the same generic scope as the body that
             // writes it: `let y: T = t;` inside a closure of `fn go<T>(t: T)` names
             // the item's parameter, and the shim's own parameter list has no `T`.
@@ -14268,6 +14371,36 @@ self.is_place(base)
             }
             None => body_ty,
         };
+        // The `?` uses that could not see the return type when they were checked:
+        // the tail has settled the slot now, so each one is either an `Option` the
+        // operator may propagate out of, a type it cannot be used in, or still open
+        // — a closure whose return the program never named, which rustc answers
+        // with a missing annotation rather than by picking a type.
+        for (slot, try_span) in std::mem::take(&mut sub.open_try_slots) {
+            match sub.representative(slot) {
+                Ty::Option { .. } | Ty::OptRef { .. } => {}
+                open @ (Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_)) => {
+                    let shown = sub.shown(open);
+                    sub.diags.error(
+                        Code::TYPE_ANNOTATION_NEEDED,
+                        try_span,
+                        format!(
+                            "type annotations needed: this closure uses the `?` operator, so its return type has to be an `Option`, and `{shown}` is not one this build can read — write the closure's return type"
+                        ),
+                    );
+                    return Err(());
+                }
+                other => {
+                    let shown = sub.shown(other);
+                    sub.diags.error(
+                        Code::TRAIT_NOT_IMPLEMENTED,
+                        try_span,
+                        format!("the `?` operator can only be used in a function that returns `Option` (or another type that implements `FromResidual`), and this closure returns `{shown}`"),
+                    );
+                    return Err(());
+                }
+            }
+        }
         // The kind is what the body does to its captures: a write is `FnMut`, and a
         // capture the body moved out of is `FnOnce`. A `move` closure that only
         // reads is `Fn` like any other — its environment is *its own* copy, and
@@ -14673,13 +14806,33 @@ self.is_place(base)
                 self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this function takes 1 argument but {} were supplied", args.len()));
                 return Err(());
             }
-            // Bind the open generic to an Option of a fresh payload variable,
-            // then check the payload against it as the concrete arm does.
-            let payload_ty = self.fresh_var(false);
-            let payload_var = match payload_ty { Ty::IntVar(i) => i, _ => 0 };
-            let _ = self.unify(open, Ty::Option { elem: ElemTy::IntVar(payload_var) });
-            let value = self.check_expr(&args[0], Some(payload_ty))?;
-            let elem = ElemTy::of(self.representative(value.ty)).unwrap_or(ElemTy::IntVar(payload_var));
+            // The payload is read off the argument first: an open return slot is
+            // exactly the case `Option::and_then(|s| Some(..))` reaches, and a
+            // payload of a different type than the receiver's — `&str` in,
+            // `bool` out — is the common shape rather than the exception.
+            let value = self.check_expr(&args[0], None)?;
+            let value_ty = self.representative(value.ty);
+            if matches!(value_ty, Ty::IntVar(_) | Ty::FloatVar(_) | Ty::GenVar(_)) {
+                // Still open (`Some(3)` under an open slot): bind the slot to an
+                // option of a fresh payload variable and settle the payload
+                // against it, which is where an integer literal takes its
+                // fallback width — rustc's own order.
+                let payload_ty = self.fresh_var(false);
+                let payload_var = match payload_ty { Ty::IntVar(i) => i, _ => 0 };
+                let _ = self.unify(open, Ty::Option { elem: ElemTy::IntVar(payload_var) });
+                let value = self.check_expr(&args[0], Some(payload_ty))?;
+                let elem = ElemTy::of(self.representative(value.ty)).unwrap_or(ElemTy::IntVar(payload_var));
+                let _ = self.unify(open, Ty::Option { elem });
+                return Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::Some(Box::new(value)) });
+            }
+            let Some(elem) = ElemTy::of(value_ty) else {
+                refusal(
+                    self.diags,
+                    span,
+                    &format!("`Some(..)` whose payload is `{}`: this build has no `Option` of that payload", self.shown(value_ty)),
+                );
+                return Err(());
+            };
             let _ = self.unify(open, Ty::Option { elem });
             return Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::Some(Box::new(value)) });
         }
@@ -14713,12 +14866,26 @@ self.is_place(base)
                         format!("mismatched types: expected `{}`, found `Option<_>`", self.shown(found)),
                     );
                 }
+                // Nothing names the payload, so the payload names it: rustc reads
+                // `Some(expr)`'s payload type off `expr`, which is what makes
+                // `Some(true)`, `Some("-3")` and `Some(point)` usable as values.
+                // Only an argument whose own type is still open keeps the
+                // annotation error.
                 None => {
-                    self.diags.error(
-                        Code::TYPE_ANNOTATION_NEEDED,
-                        span,
-                        "type annotations needed: `Some(…)` takes its payload's type from the place it is used",
-                    );
+                    let value = self.check_expr(&args[0], None)?;
+                    let value_ty = self.representative(value.ty);
+                    let Some(elem) = ElemTy::of(value_ty) else {
+                        refusal(
+                            self.diags,
+                            span,
+                            &format!(
+                                "`Some(..)` whose payload is `{}`: this build has no `Option` of that payload",
+                                self.shown(value_ty)
+                            ),
+                        );
+                        return Err(());
+                    };
+                    return Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::Some(Box::new(value)) });
                 }
             }
             return Err(());

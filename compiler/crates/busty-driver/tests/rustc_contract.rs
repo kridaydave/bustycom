@@ -182,6 +182,33 @@ fn an_unsupported_construct_is_a_coded_refusal_through_cargo() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `unwrap_or_default` on a payload whose `Default` is a body this build cannot
+/// run is a coded refusal that names the payload type. A struct with no `Default`
+/// impl at all is the same wall from the other side: rustc calls it a missing
+/// bound, this build cannot read that bound off the type, and either way the
+/// value must not be invented.
+#[test]
+fn unwrap_or_default_names_the_payload_it_cannot_default() {
+    let dir = scratch("no-default-payload");
+    write_crate(
+        &dir,
+        "no_default",
+        "struct Count {\n    n: i32,\n}\n\nfn main() {\n    let o: Option<Count> = None;\n    println!(\"{}\", o.unwrap_or_default().n);\n}\n",
+    );
+
+    let build = cargo_build(&dir, None);
+    let stderr = String::from_utf8_lossy(&build.stderr);
+    assert!(!build.status.success(), "a refused crate must not build\n{stderr}");
+    assert!(stderr.contains("BUSTY002"), "the refusal carries its code:\n{stderr}");
+    assert!(
+        stderr.contains("unwrap_or_default") && stderr.contains("Count"),
+        "the refusal names the method and the payload type it cannot default:\n{stderr}"
+    );
+    assert!(!stderr.contains("panicked"), "a refusal is a diagnostic, never a panic:\n{stderr}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A bad argument is a coded refusal in the requested format, on stderr, with
 /// rustc's exit status — not a bare line a build system cannot classify.
 #[test]
