@@ -662,6 +662,18 @@ fn owns_buffer(ty: Ty) -> bool {
     matches!(ty, Ty::String | Ty::Vec { .. })
 }
 
+/// Whether an `Option` owns its payload's value: `Some(x)` releases `x`, `None`
+/// releases nothing, which is the tag's business at the drop site.
+fn option_owns(store: &Store, ty: Ty) -> bool {
+    match ty {
+        Ty::Option { elem } => {
+            let payload = elem.ty();
+            owns_something(store, payload) || owns_buffer(payload)
+        }
+        _ => false,
+    }
+}
+
 /// One lexical scope's locals.
 struct Scope {
     locals: Vec<Local>,
@@ -1193,7 +1205,7 @@ impl Builder<'_> {
                             } else {
                                 let value = self.lower_expr(init)?;
                                 self.assign(Local(*local), Rvalue::Use(value));
-                                if owns_something(self.store, init.ty) || owns_buffer(init.ty) {
+                                if owns_something(self.store, init.ty) || owns_buffer(init.ty) || option_owns(self.store, init.ty) {
                                     self.set_flag(Local(*local), true);
                                 }
                             }
@@ -1396,11 +1408,48 @@ impl Builder<'_> {
     /// nothing, so the statement only needs the coarse test.
     fn drop_local(&mut self, local: Local) {
         let Some(ty) = self.mir.locals.get(local.0 as usize).copied() else { return };
+        // An `Option` owns whatever its payload owns, and its payload is only
+        // there for the tag that says so: the drop is the payload's, taken out
+        // from behind the tag rather than the option's own (it has no glue).
+        if let Ty::Option { elem } = ty {
+            let payload = elem.ty();
+            if !owns_something(self.store, payload) && !owns_buffer(payload) {
+                return;
+            }
+            let flag = self.flag_of(local);
+            self.drop_option_if_held(local, elem, flag);
+            return;
+        }
         if !owns_something(self.store, ty) && !owns_buffer(ty) {
             return;
         }
         let flag = self.flag_of(local);
         self.drop_if_held(Place { local, projections: Vec::new() }, flag);
+    }
+
+    /// Drop an `Option` binding's payload when its tag says there is one, and
+    /// only when the binding's flag says it still holds the option: the payload
+    /// is the value that owns something, and an option's own layout has no glue
+    /// to release it.
+    fn drop_option_if_held(&mut self, local: Local, elem: ElemTy, flag: Local) {
+        if !self.open {
+            return;
+        }
+        let payload_ty = elem.ty();
+        let some_bb = self.new_block();
+        let join_bb = self.new_block();
+        self.terminate(Terminator::Switch { cond: Operand::Copy(flag), then_bb: some_bb, else_bb: join_bb });
+        self.switch_to(some_bb);
+        let held = self.temp(Ty::Bool);
+        self.assign(held, Rvalue::OptionTag { value: Operand::Copy(local), negated: false });
+        let drop_bb = self.new_block();
+        self.terminate(Terminator::Switch { cond: Operand::Copy(held), then_bb: drop_bb, else_bb: join_bb });
+        self.switch_to(drop_bb);
+        let payload = self.temp(payload_ty);
+        self.assign(payload, Rvalue::OptionPayload(Operand::Copy(local)));
+        self.drop_value(payload, payload_ty);
+        self.terminate(Terminator::Goto(join_bb));
+        self.switch_to(join_bb);
     }
 
     /// What an early exit leaves behind: every scope opened inside the loop (for
@@ -1502,7 +1551,7 @@ impl Builder<'_> {
                 // A whole-value use is a move: the checker has already refused a
                 // second use, and the value's new owner is the one that drops it.
                 // A type that owns nothing has no flag and nothing to clear.
-                if owns_something(self.store, expr.ty) {
+                if owns_something(self.store, expr.ty) || option_owns(self.store, expr.ty) {
                     self.set_flag(Local(*local), false);
                 }
                 // A buffer leaves through `MoveVec`, which empties the binding it
