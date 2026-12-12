@@ -690,6 +690,106 @@ class FloorContextTest(unittest.TestCase):
                                  % path)
 
 
+class RetirementTest(unittest.TestCase):
+    """The `retired` record: what a branch may spend, and what it may not.
+
+    A retirement deletes a refusal row and names the program that answers the same
+    question. Four things have to be true at once for it to buy a branch the right to sit
+    under master's floor, and each of these tests removes exactly one of them.
+    """
+
+    RETIRED_ROW = "compiler/corpus/refusals/gone.rs"
+    REPLACEMENT = "compiler/corpus/src/bin/p_new.rs"
+
+    def tree(self, record_line=True, replacement=True, stale_row=False):
+        root = tempfile.mkdtemp(prefix="retirement-")
+        self.addCleanup(shutil.rmtree, root, True)
+        for path, body in (("compiler/corpus/src/bin/p_new.rs", "fn main() {}\n"),
+                           ("compiler/corpus/refusals/only.rs", "// a refusal\n"),
+                           ("compiler/corpus/refusals.tsv", "only\tE0277\n"),
+                           ("compiler/corpus/floor.tsv",
+                            "min_programs\t1\nmin_refusals\t2\nmin_rustc_rows\t1\n")):
+            os.makedirs(os.path.dirname(os.path.join(root, path)), exist_ok=True)
+            if path == self.REPLACEMENT and not replacement:
+                continue
+            with open(os.path.join(root, path), "w", encoding="utf-8") as f:
+                f.write(body)
+        if stale_row:
+            os.makedirs(os.path.join(root, os.path.dirname(self.RETIRED_ROW)), exist_ok=True)
+            with open(os.path.join(root, self.RETIRED_ROW), "w", encoding="utf-8") as f:
+                f.write("// the row came back\n")
+        body = "# case\treplaced_by\n"
+        if record_line:
+            body += "%s\t%s\n" % (self.RETIRED_ROW, self.REPLACEMENT)
+        with open(os.path.join(root, "compiler/corpus/retirements.tsv"), "w", encoding="utf-8") as f:
+            f.write(body)
+        os.makedirs(os.path.join(root, "conformance"), exist_ok=True)
+        with open(os.path.join(root, "conformance", "floor.json"), "w", encoding="utf-8") as f:
+            f.write('{"min_cases": 0, "min_passed": 0}\n')
+        return root
+
+    def changes(self, record_is_new=True):
+        """The change set a retiring branch carries: the row deleted, the record moved.
+
+        `record_is_new=False` is a branch that inherited an entry master already has: the
+        line is in both the base and the head, which is exactly the shape a branch would
+        try to spend a second time.
+        """
+        header = "# case\treplaced_by\n"
+        line = "%s\t%s\n" % (self.RETIRED_ROW, self.REPLACEMENT)
+        base = header if record_is_new else header + line
+        return {self.RETIRED_ROW: {"base_text": None, "head_text": None},
+                check_derived.RETIRED: {"base_text": base, "head_text": header + line}}
+
+    def floor_problems(self, root, changes):
+        problems = check_derived.published_problems(root, floor_only=True, changes=changes)
+        return [problem for problem in problems if "min_refusals" in problem]
+
+    def test_a_retirement_that_names_its_replacement_lets_a_branch_sit_under_the_floor(self):
+        root = self.tree()
+        self.assertEqual(self.floor_problems(root, self.changes()), [],
+                         "a recorded retirement did not buy the branch its one row")
+
+    def test_a_retirement_with_no_replacement_is_a_shrink(self):
+        root = self.tree(replacement=False)
+        problems = check_derived.published_problems(root, floor_only=True, changes=self.changes())[0]
+        self.assertIn("no replacement program", problems)
+        self.assertIn(self.REPLACEMENT, problems)
+
+    def test_a_retired_row_that_comes_back_fails_the_record(self):
+        root = self.tree(stale_row=True)
+        problems = check_derived.published_problems(root, floor_only=True, changes=self.changes())
+        self.assertTrue(any("still holds it" in problem for problem in problems), problems)
+        spendable, _ = check_derived.retirements(root, self.changes())
+        self.assertEqual(spendable, 0, "a stale record still bought the branch a row")
+
+    def test_an_inherited_entry_cannot_be_spent_again(self):
+        root = self.tree()
+        problems = self.floor_problems(root, self.changes(record_is_new=False))
+        self.assertTrue(any("shrank below the floor" in problem for problem in problems),
+                        "a branch spent an entry it inherited: %s" % problems)
+
+    def test_the_writer_lowers_a_rung_only_by_the_landed_retirements(self):
+        root = self.tree()
+        counts, changed = check_derived.raise_corpus_floors(root)
+        self.assertEqual(counts["min_refusals"], 1)
+        self.assertTrue(changed)
+        with open(os.path.join(root, "compiler/corpus/floor.tsv"), encoding="utf-8") as f:
+            written = dict(line.split("\t") for line in f.read().splitlines()
+                           if "\t" in line and not line.startswith("#"))
+        self.assertEqual(int(written["min_refusals"]), 1,
+                         "the writer refused a fall its record accounts for")
+
+    def test_the_writer_does_not_lower_a_rung_its_record_does_not_account_for(self):
+        root = self.tree(record_line=False)
+        check_derived.raise_corpus_floors(root)
+        with open(os.path.join(root, "compiler/corpus/floor.tsv"), encoding="utf-8") as f:
+            written = dict(line.split("\t") for line in f.read().splitlines()
+                           if "\t" in line and not line.startswith("#"))
+        self.assertEqual(int(written["min_refusals"]), 2,
+                         "a fall with no record lowered the floor")
+
+
 class DirectRunTest(unittest.TestCase):
     """The file run directly, the way a reviewer runs it, must execute every rule in it.
 

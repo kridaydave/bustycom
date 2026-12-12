@@ -1,0 +1,16 @@
+# Retirements: a refusal row deleted because a program now answers the same question.
+#
+# One trade per line: `case<TAB>replaced_by`, the refusal file that went and the corpus
+# program that took its question. `case` is relative to the repository root.
+#
+# This file is what makes a falling `min_refusals` a derived value rather than a hand
+# edit. Without an entry, deleting a refusal row is a shrink and `check_derived.py`
+# refuses it on the branch that did it; with one, the gate lets the branch sit under
+# master's floor by exactly the entries the change set introduces, `--raise-floors`
+# writes the smaller number because the record accounts for it, and a row that comes back
+# or a replacement that disappears fails the gate as a stale record.
+#
+# A retirement with no replacement program is a shrink wearing the word, and the gate
+# says so with the path it expected.
+#
+# case	replaced_by
