@@ -103,6 +103,12 @@ pub mod std {
         fn __busty_release<T>(value: T) {
             loop {}
         }
+
+        // rustc declares the rest of this module in `core::mem` and re-exports it
+        // here, so a crate reaches `std::mem::size_of` and `core::mem::size_of` for
+        // the same function. `drop` stays declared above rather than re-exported
+        // because its body is this module's own.
+        pub use crate::core::mem::{align_of, forget, replace, size_of, size_of_val, swap, take, MaybeUninit};
     }
 
     /// `std::rc`: one allocation, a strong count, a weak count, and the value.
@@ -127,12 +133,6 @@ pub mod std {
     /// program that needs one meets a name that is not declared rather than a
     /// count that lies.
     pub mod rc {
-        /// The shipped `Option`, imported under a name that is not the word
-        /// `Option`: a type position wants the enum's own identity here, and the
-        /// builtin reading of the bare name would make the signature and the
-        /// constructor two different types.
-        pub use crate::std::option::Option as UpgradeResult;
-
         pub struct Rc<T> {
             p: __ptr<T>,
         }
@@ -216,7 +216,7 @@ pub mod std {
             loop {}
         }
 
-        fn __busty_weak_upgrade<T>(this: &Weak<T>) -> UpgradeResult<Rc<T>> {
+        fn __busty_weak_upgrade<T>(this: &Weak<T>) -> Option<Rc<T>> {
             loop {}
         }
 
@@ -228,6 +228,9 @@ pub mod std {
             loop {}
         }
     }
+    /// `std::hint`: rustc re-exports `core::hint`, which is where this build
+    /// declares `unreachable_unchecked`.
+    pub use crate::core::hint;
 
     pub mod sync {
         pub mod atomic {
@@ -696,6 +699,67 @@ pub mod std {
         }
     }
 
+    /// `core::cell`: a value that can be written through a shared reference.
+    ///
+    /// `Cell<T>` is the value and nothing else: `get` reads it, `set` writes it, and
+    /// the write is a store through a shared reference — a promise no source body can
+    /// keep, so it is the backend's (`__busty_cell_set`). `replace` is the two
+    /// composed, which is all rustc's is.
+    ///
+    /// `take` is **refused by name**, not modelled: rustc's needs `T: Default` and
+    /// this build has no `Default`. Its declaration names an intrinsic with no
+    /// emission, so calling it is a diagnostic that names `__busty_cell_take` rather
+    /// than a body that silently succeeds.
+    ///
+    /// **`RefCell` is not here at all**, and that is a different wall: a guard is
+    /// `borrow(&self) -> &T`, and a function that returns a reference to a *type
+    /// parameter* is refused by this build's own front end ("a function that returns
+    /// a reference (`&mut {type parameter}`) is not implemented"). Declaring it in
+    /// the splice would fail every build, so the module ships `Cell` and the crate
+    /// that wants `RefCell` meets the import wall instead.
+    pub mod cell {
+        pub struct Cell<T> {
+            value: T,
+        }
+
+        impl<T: Copy> Cell<T> {
+            pub fn new(value: T) -> Self {
+                Cell { value }
+            }
+
+            pub fn get(&self) -> T {
+                __busty_cell_get(self)
+            }
+
+            pub fn set(&self, value: T) {
+                __busty_cell_set(self, value)
+            }
+
+            pub fn replace(&self, value: T) -> T {
+                let old = __busty_cell_get(self);
+                __busty_cell_set(self, value);
+                old
+            }
+
+            pub fn take(&self) -> T {
+                __busty_cell_take(self)
+            }
+        }
+
+        fn __busty_cell_get<T>(this: &Cell<T>) -> T {
+            loop {}
+        }
+
+        fn __busty_cell_set<T>(this: &Cell<T>, value: T) {
+            loop {}
+        }
+
+        fn __busty_cell_take<T>(this: &Cell<T>) -> T {
+            loop {}
+        }
+
+    }
+
 
     pub mod result {
         pub enum Result<T, E> {
@@ -795,6 +859,11 @@ pub mod std {
     }
 
     pub mod alloc {
+        /// `std::alloc::Layout`: rustc declares it in `core::alloc` and re-exports
+        /// it here and in `alloc::alloc`; this build declares it once, beside the
+        /// allocator that allocates with it, so the three paths are one type.
+        pub use crate::__busty_alloc_crate::alloc::Layout;
+
         pub mod borrow {
             /// `alloc::borrow::Cow`: a borrowed or owned `B`, spelled by its
             /// tag byte. rustc's `Cow` is an enum with the borrow in the
@@ -831,6 +900,20 @@ pub mod std {
 
     pub mod borrow {
         pub use crate::std::alloc::borrow::Cow;
+    }
+
+    /// `std::num`: rustc re-exports `core::num` here, and a crate reaches the
+    /// wrappers through whichever of the two paths it writes. The items stay
+    /// declared in `core::num`, so `std::num::Wrapping` and `core::num::Wrapping`
+    /// are one type rather than two that happen to share a shape.
+    pub mod num {
+        pub use crate::core::num::{NonZeroU64, NonZeroUsize, Wrapping};
+    }
+
+    /// `std::string`: the one item rustc re-exports from `alloc::string` into this
+    /// module. `String` itself is a builtin of this build, reached by its own path.
+    pub mod string {
+        pub use crate::__busty_alloc_crate::string::ToString;
     }
 
     pub mod io {
@@ -2171,6 +2254,17 @@ pub fn classify(store: &mut busty_store::Store, res: &mut busty_resolve::Resolut
         .and_then(|core| module(core, "mem"))
         .map(|mem_mod| item(mem_mod, "MaybeUninit", true))
         .unwrap_or(0);
+    // `core::cell`'s two operations are the backend's: a load and a store through a
+    // shared reference. The other two names in that module are declared and left
+    // unbound on purpose, so calling one refuses by name.
+    // `core::cell` and `std::cell` are one module: the spliced one hangs off `std`,
+    // and a crate's `use core::cell::Cell` reaches it through the floor's core
+    // root, which is why the names are looked up where the splice put them.
+    let cell_mod = module(std_mod, "cell");
+    let (cell_get, cell_set) = match cell_mod.and_then(|cell| Some((item(cell, "__busty_cell_get", false), item(cell, "__busty_cell_set", false)))) {
+        Some((get, set)) if get != 0 && set != 0 => (get, set),
+        _ => (0, 0),
+    };
     let str_eq = item(ffi_mod, "__busty_str_eq", false);
     let path_exists = item(path_mod, "__busty_path_exists", false);
     let path_is_dir = item(path_mod, "__busty_path_is_dir", false);
@@ -2244,6 +2338,8 @@ pub fn classify(store: &mut busty_store::Store, res: &mut busty_resolve::Resolut
         (utf8_error, "valid_up_to", Intrinsic::Utf8ValidUpTo),
     ];
     let mut intrinsics: Vec<(busty_store::DefId, u8)> = vec![
+        (cell_get, Intrinsic::CellGet.code()),
+        (cell_set, Intrinsic::CellSet.code()),
         (fs_metadata, Intrinsic::FsMetadata.code()),
         (fs_create_dir, Intrinsic::FsCreateDir.code()),
         (fs_remove_dir, Intrinsic::FsRemoveDir.code()),

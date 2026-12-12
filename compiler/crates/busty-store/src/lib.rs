@@ -436,6 +436,11 @@ pub enum Intrinsic {
     WriteStrSpec,
     /// `busty_fmt_bool_spec`: a `bool` at a placeholder's flags.
     WriteBoolSpec,
+    /// `Cell::get(&self) -> T` — a load through a shared reference.
+    CellGet,
+    /// `Cell::set(&self, value)` — a store through a shared reference, which is the
+    /// one thing a source body cannot write and this backend can.
+    CellSet,
 }
 
 impl Intrinsic {
@@ -2271,10 +2276,16 @@ mod tests {
     /// fails to compile: the compiler then reaches a *different* intrinsic than the
     /// id names. The round-trip above catches an insertion that skips an id; these
     /// two pins catch the kind that moves one, `ArgsOs`'s id and the id the next
-    /// appended variant takes standing where they stand today.
+    /// appended variant takes standing where they stand today, and the newest two
+    /// keep the top of the enum under the same guard.
     #[test]
     fn an_inserted_intrinsic_does_not_move_the_ids_after_it() {
         assert_eq!(Intrinsic::ArgsOs.code(), 94);
         assert_eq!(Intrinsic::WriteBoolSpec.code(), 100);
+        // The top of the enum too, so an append that lands anywhere else is caught:
+        // `Cell`'s two were inserted at the front once, renumbering every intrinsic
+        // above them, and this is the line that would have caught it.
+        assert_eq!(Intrinsic::CellGet.code(), 101);
+        assert_eq!(Intrinsic::CellSet.code(), 102);
     }
 }
