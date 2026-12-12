@@ -12,6 +12,11 @@
 // build reads is `diagnostic::on_unimplemented`
 // (`corpus/items/diagnostic_on_unimplemented.rs`), and everything else in the
 // namespace is named here rather than dropped.
+//
+// This row pins the shape rather than discriminating a branch: master refuses it
+// too, as "an attribute this build has not classified". What the row holds is that
+// the namespace stays refused by name once one member of it is read, and that the
+// refusal is `BUSTY002` rather than an accepted attribute.
 // ---
 #[diagnostic::frobnicate]
 pub trait Marker {

@@ -1078,6 +1078,14 @@ pub struct Resolution {
     /// The `static`s among the module-level values: a `const` and a `static` share
     /// one def kind, and a privacy refusal names the one the crate wrote.
     statics: Vec<DefId>,
+    /// The reasons an accepted-and-not-applied attribute has already reported in
+    /// this crate. A namespace attribute is written once per item that carries it —
+    /// `serde_core` writes `#[diagnostic::on_unimplemented]` on 21 traits — so a
+    /// warning per attribute turns one decision into 21 lines of stderr for code
+    /// rustc compiles in silence. One line per reason per crate keeps the promise
+    /// that an accepted attribute is never dropped without a word, and stops the
+    /// promise from being the reason nobody reads the output.
+    reported_attr_reasons: std::collections::BTreeSet<&'static str>,
     /// Every def's generic parameters: a function's own, an ADT's, a trait's
     /// (`Self` first), or an impl's followed by a method's.
     pub generics: Table<Vec<GenericParam>>,
@@ -4154,7 +4162,7 @@ fn register_items<'a>(
                 // An attribute on the function is decided here, once: what remains is
                 // either honoured or reported, so a body's check never refuses a
                 // class of attributes again.
-                if judge_attrs(&f.attrs, Shape::Fn, item.span, &f.name, diags) {
+                if judge_attrs(&f.attrs, Shape::Fn, item.span, &f.name, res, diags) {
                 register_name(store, res, module, def, &f.name, &f.visibility, Span::new(row.file, row.span_lo, 0), diags);
                 // A body's `fn main` is that body's, not the program's: only an
                 // item of the crate root is the entry point.
@@ -4181,7 +4189,7 @@ fn register_items<'a>(
             // name is rustc's E0428 rather than a silent acceptance.
             (ItemData::Struct(s), def_kind::STRUCT) => {
                 let shape = Shape::Struct { fields: s.fields.len() };
-                if judge_attrs(&s.attrs, shape, item.span, &s.name, diags)
+                if judge_attrs(&s.attrs, shape, item.span, &s.name, res, diags)
                     && structure_is_plain(&s.generics, item.span, diags)
                 {
                     register_type_name(store, res, module, def, &s.name, &s.visibility, item.span, diags);
@@ -4197,7 +4205,7 @@ fn register_items<'a>(
                 // compiler declares was written into an `impl` from the enum's own
                 // variants, and a name it does not went to the proc-macro path and
                 // was refused there if it could not be answered.
-                if judge_attrs(&e.attrs, Shape::Enum, item.span, &e.name, diags)
+                if judge_attrs(&e.attrs, Shape::Enum, item.span, &e.name, res, diags)
                     && structure_is_plain(&e.generics, item.span, diags)
                 {
                     register_type_name(store, res, module, def, &e.name, &e.visibility, item.span, diags);
@@ -4211,7 +4219,7 @@ fn register_items<'a>(
             // constrains is decided there and in `register_trait`, not here.
             (ItemData::Trait(t), _) => {
                 let params: Vec<String> = t.generics.params.iter().map(|p| p.name.clone()).collect();
-                if !judge_attrs(&t.attrs, Shape::Trait { params: &params }, item.span, &t.name, diags) {
+                if !judge_attrs(&t.attrs, Shape::Trait { params: &params }, item.span, &t.name, res, diags) {
                 } else if let Some(text) = &t.generics.unsupported {
                     refusal(diags, item.span, text);
                 } else if t.generics.where_clause {
@@ -4270,7 +4278,7 @@ fn register_items<'a>(
                 // how the program is built (`#[global_allocator]`) is named here
                 // rather than dropped because the item's own shape lost the list.
                 // An attribute that refuses the item means it does not exist.
-                if judge_attrs(&c.attrs, Shape::Item, item.span, &c.name, diags) {
+                if judge_attrs(&c.attrs, Shape::Item, item.span, &c.name, res, diags) {
                     if c.mutable {
                         refusal(diags, item.span, "a `static mut` (only an immutable `static` is a value here)");
                     } else if c.value.is_none() {
@@ -4317,14 +4325,14 @@ fn register_items<'a>(
                         .imports
                         .push(Import { vis: tree.visibility.clone(), leaf: leaf.clone() });
                 }
-                judge_attrs(&tree.attrs, Shape::Use, item.span, "use", diags);
+                judge_attrs(&tree.attrs, Shape::Use, item.span, "use", res, diags);
             }
             _ => {
                 // An item of a shape this build does not register is refused
                 // elsewhere by name; its *attributes* are judged here, so an
                 // attribute that decides something (`#[global_allocator]` on a
                 // `static`) is named rather than lost in the item's own refusal.
-                if judge_attrs(&item.attrs, Shape::Item, item.span, "", diags) {
+                if judge_attrs(&item.attrs, Shape::Item, item.span, "", res, diags) {
                     register_name(store, res, module, def, "", &Vis::Private, Span::DUMMY, diags);
                 }
             }
@@ -4346,7 +4354,7 @@ fn register_module(
     span: Span,
     diags: &mut Diags,
 ) -> Option<ModuleId> {
-    if !judge_attrs(&tree.attrs, Shape::Mod, span, &tree.name, diags) {
+    if !judge_attrs(&tree.attrs, Shape::Mod, span, &tree.name, res, diags) {
         return None;
     }
     if !visibility_is_plain(res, &tree.visibility, parent, span, diags) {
@@ -6344,7 +6352,14 @@ fn classify(attr: &busty_syntax::Attr, shape: Shape<'_>) -> Verdict {
 /// blanket refusal of its own and no accepted attribute can be dropped in silence:
 /// an ignored one is reported as a warning naming what it decided that this build
 /// does not.
-fn judge_attrs(attrs: &busty_syntax::Attrs, shape: Shape<'_>, span: Span, name: &str, diags: &mut Diags) -> bool {
+fn judge_attrs(
+    attrs: &busty_syntax::Attrs,
+    shape: Shape<'_>,
+    span: Span,
+    name: &str,
+    res: &mut Resolution,
+    diags: &mut Diags,
+) -> bool {
     let mut accepted = true;
     // An item with no name to quote (a `static`, a `macro_rules!`) is named by its
     // shape alone, so the message reads `on this item` rather than `on this item ``.
@@ -6355,11 +6370,17 @@ fn judge_attrs(attrs: &busty_syntax::Attrs, shape: Shape<'_>, span: Span, name: 
     for attr in &attrs.list {
         match classify(attr, shape) {
             Verdict::Honoured => {}
-            Verdict::Ignored(reason) => diags.push(busty_diag::Diagnostic::warning(
-                None,
-                span,
-                format!("{} on {subject} is accepted and not applied: {}", attr.describe(), reason),
-            )),
+            // Said once per reason per crate: the message names the first item
+            // that carried the attribute, and every later item that decided the
+            // same thing decides it without a second line.
+            Verdict::Ignored(reason) if res.reported_attr_reasons.insert(reason) => diags.push(
+                busty_diag::Diagnostic::warning(
+                    None,
+                    span,
+                    format!("{} on {subject} is accepted and not applied: {}", attr.describe(), reason),
+                ),
+            ),
+            Verdict::Ignored(_) => {}
             Verdict::Refused(reason) => {
                 diags.error(
                     Code::UNSUPPORTED,
@@ -6553,6 +6574,7 @@ pub fn register(
         enum_variants: Vec::new(),
         opaques: Vec::new(),
         statics: Vec::new(),
+        reported_attr_reasons: std::collections::BTreeSet::new(),
         generics: Table::new(),
         aliases: Table::new(),
         instances: Instances::new(),
@@ -10919,7 +10941,7 @@ fn register_impl(
     derived: bool,
     diags: &mut Diags,
 ) {
-    if !judge_attrs(&tree.attrs, Shape::Impl, span, "impl", diags) {
+    if !judge_attrs(&tree.attrs, Shape::Impl, span, "impl", res, diags) {
         return;
     }
     if let Some(text) = &tree.generics.unsupported {

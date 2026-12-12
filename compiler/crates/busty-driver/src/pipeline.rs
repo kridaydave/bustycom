@@ -7125,16 +7125,20 @@ mod tests {
         let inv = inv_for(&path, "--crate-type lib --emit=metadata");
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
-        for named in ["`Greet`", "`Plain`"] {
-            let accepted = s
-                .diags
-                .items()
-                .iter()
-                .find(|d| d.message.contains(named) && d.message.contains("diagnostic::on_unimplemented"))
-                .unwrap_or_else(|| panic!("{named} is accepted and said out loud: {:?}", s.diags.items()));
-            assert_eq!(accepted.level, busty_diag::Level::Warning, "{}", accepted.message);
-            assert!(accepted.message.contains("read and not applied"), "{}", accepted.message);
-        }
+        // One line per reason per crate, naming the first item that carried the
+        // attribute: two traits here are 21 in serde_core, and a warning per
+        // attribute would be 21 lines of stderr for code rustc compiles in silence.
+        // Not zero — an accepted attribute is never dropped without a word.
+        let accepted: Vec<&busty_diag::Diagnostic> = s
+            .diags
+            .items()
+            .iter()
+            .filter(|d| d.message.contains("diagnostic::on_unimplemented"))
+            .collect();
+        assert_eq!(accepted.len(), 1, "{:?}", s.diags.items());
+        assert_eq!(accepted[0].level, busty_diag::Level::Warning, "{}", accepted[0].message);
+        assert!(accepted[0].message.contains("`Greet`"), "the first carrier is named: {}", accepted[0].message);
+        assert!(accepted[0].message.contains("read and not applied"), "{}", accepted[0].message);
 
         for (source, phrase) in [
             ("#[diagnostic::frobnicate]\npub trait T { }\n", "the `diagnostic` namespace"),
