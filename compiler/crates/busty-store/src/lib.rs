@@ -653,8 +653,7 @@ pub struct Prelude {
     /// `Option`: the tags a `?`, a `for` loop and a fallible call branch on.
     pub ok: u32,
     pub err: u32,
-    pub some: u32,
-}
+    pub some: u32,}
 
 /// A body row: its def, its HIR extent, and its statement count. Sixteen bytes,
 /// against the budget's 87.3 B per body, which is the prototype's measured row
@@ -1780,6 +1779,14 @@ pub struct Store {
     /// named. Filled by the driver right after registration and read by MIR
     /// (which callee variant a call becomes) and codegen (which call it is).
     pub intrinsics: Vec<(DefId, u8)>,
+    /// The parameters whose rustc signature is `C: AsRef<[u8]>`, as
+    /// `(def, index)`. This build's prelude spells each of them `&[u8]`, so the
+    /// view a text argument needs is the *declared contract of that position*
+    /// rather than of every `&[u8]` parameter: `fs::write`'s `contents` takes a
+    /// `&str` or a `String`, and a user `h(_: &[u8])` called with one is rustc's
+    /// E0308. Recorded by the prelude's own registrar, beside the intrinsic that
+    /// reads the bytes (TBE-380).
+    pub bytes_view: Vec<(DefId, u32)>,
     /// The prelude's own types, once registration has resolved them.
     pub prelude: Option<Prelude>,
     strings: StringInterner,
