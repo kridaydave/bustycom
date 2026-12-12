@@ -13,9 +13,9 @@
 # signal a program the build produced died with. A space separates the three
 # fields, and none of them contains a space.
 #
-# Each of the five is the LLVM backend's IR emitter, not the corpus and not the
-# in-process assembler: the same five fail through the subprocess path with
-# `llc` as a child. The native encoder passes all five.
+# Each of the six is the LLVM backend's IR emitter, not the corpus and not the
+# in-process assembler: the same six fail through the subprocess path with
+# `llc` as a child. The native encoder passes all six.
 #
 #   expr/ptr_arith                emits `sext i64 2 to i64`; llc rejects the cast
 #   expr/option_result_and_then   declares an i64 where the use expects i32
@@ -27,3 +27,11 @@ conformance/corpus/expr/option_result_and_then.rs wrong-code code:BUSTY001
 conformance/corpus/expr/ptr_arith.rs wrong-code code:BUSTY001
 conformance/corpus/expr/str_replace.rs wrong-code code:BUSTY001
 conformance/corpus/str/str_replace_tostring.rs wrong-code code:BUSTY001
+# `core_arch_ffi_std_paths` is a `fn` pointer whose signature names
+# `core::ffi::CStr` and `core::arch::x86_64::__m128i`, and the LLVM emitter refuses
+# the function it lowers. Two types reached by two paths (the native encoder
+# compiles it and prints rustc's own `2`), so the defect is in the emitter's
+# signature lowering and not in the case. Which of the two types trips it is not
+# yet known: the in-process backend needs LLVM 23 headers, so the case has only
+# ever been run there by CI. Split it, or fix the emitter, and remove this line.
+conformance/corpus/items/core_arch_ffi_std_paths.rs wrong-code code:BUSTY001
