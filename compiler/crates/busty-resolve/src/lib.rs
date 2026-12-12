@@ -1929,6 +1929,12 @@ impl Resolution {
     }
 
     /// The parameters a def declares, or an empty slice for a non-generic one.
+    /// The template an instantiated def was built from, when it is one: the def
+    /// whose parameter rows keep the bounds the instantiation dropped.
+    pub fn instantiation_of(&self, def: DefId) -> Option<DefId> {
+        self.instantiated_from.get(&def).copied()
+    }
+
     pub fn params(&self, def: DefId) -> &[GenericParam] {
         if let Some(params) = self.generics.get(def) {
             return params.as_slice();

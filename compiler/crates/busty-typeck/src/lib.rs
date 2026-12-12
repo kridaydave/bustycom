@@ -2122,6 +2122,9 @@ struct Checker<'a> {
     /// `Fn`/`FnMut` closure borrows the closure, and reading it as a value first
     /// would have consumed it.
     no_move: bool,
+    /// The by-value type parameters of the body being checked that declare no
+    /// `Copy` and have been read once: what the operator rule counts against.
+    param_consumed: Vec<LocalId>,
     /// The constants whose initialisers are being expanded right now: a constant
     /// that names itself is a dependency cycle, refused by name rather than
     /// expanded forever.
@@ -2631,6 +2634,7 @@ impl<'a> Checker<'a> {
             inner_closures: Vec::new(),
             suppressed: false,
             no_move: false,
+            param_consumed: Vec::new(),
             created_closures: Vec::new(),
             expanding_consts: Vec::new(),
             expanding_assoc_consts: Vec::new(),
@@ -3824,6 +3828,16 @@ impl<'a> Checker<'a> {
             .is_some_and(|item| !item.is_static)
         {
             return Ok(());
+        }
+        // A read of a by-value type parameter that declares no `Copy` consumes it,
+        // for the operator rule's benefit: this build checks the body at one
+        // instantiation, and the second read is what rustc refuses. Recorded here
+        // and refused there rather than refused here, because a body that only
+        // passes such a value around is the library's and the corpus's business.
+        if let Some(false) = self.generic_param_copies(local) {
+            if !self.param_consumed.contains(&local) {
+                self.param_consumed.push(local);
+            }
         }
         let ty = self.representative(self.locals[local as usize].ty);
         let moved = match ty {
@@ -6361,6 +6375,19 @@ self.is_place(base)
         span: Span,
         expected: Option<Ty>,
     ) -> Result<(Ty, TExprKind), ()> {
+        let left_tree = left;
+        let right_tree = right;
+        // Before the operands are read: an operator that reads a by-value type
+        // parameter a second time, where the parameter declares no `Copy`.
+        for operand in [left_tree, right_tree] {
+            if let Some(message) = self.operator_param_refusal(operand) {
+                // rustc's own code: the program really does read one value twice,
+                // and a second read of a `Copy`-less parameter is E0382 however the
+                // body came to be checked.
+                self.diags.error(Code::USE_OF_MOVED, span, message);
+                return Err(());
+            }
+        }
         // A comparison of two places of one type this crate declares is that
         // type's own `PartialEq`/`PartialOrd` impl, and a `&str` place compares
         // byte for byte. It is decided on the places themselves — borrowing them
@@ -13806,6 +13833,7 @@ self.is_place(base)
             frozen_roots: Vec::new(),
             suppressed: false,
             no_move: false,
+            param_consumed: self.param_consumed.clone(),
             created_closures: Vec::new(),
             expanding_consts: Vec::new(),
             expanding_assoc_consts: Vec::new(),
@@ -15366,8 +15394,96 @@ self.is_place(base)
         }
     }
 
+    /// Whether the local is one of the body's by-value parameters, and whether
+    /// that parameter declares `Copy`. `None` when the local is not a parameter, or
+    /// when the body has no parameters of its own — the instantiation's own
+    /// copyability is the answer there, and `move_out` already reads it.
+    /// A by-value type parameter without a `Copy` marker, whose operator
+    /// expression this build refuses.
+    ///
+    /// The body is checked at the instantiation it became, so `T` arrives as the
+    /// argument's type and looks copyable; rustc checks the body once, for every
+    /// instantiation. Reading the parameter twice — `(a + b) + b` — is E0382 there
+    /// and computes on a value whose ownership was already given away, so the
+    /// operator is refused by name instead. Narrow on purpose: a body that only
+    /// *passes* such a value around is untouched, and adding `Copy` is the fix a
+    /// crate writes.
+    fn operator_param_refusal(&mut self, expr: &ExprTree) -> Option<String> {
+        let ExprKind::Path(payload) = &expr.kind else { return None };
+        let segments = &payload.segments;
+        if segments.len() != 1 {
+            return None;
+        }
+        let local = self.lookup_local(&segments[0])?;
+        let Some(false) = self.generic_param_copies(local) else { return None };
+        if !self.param_consumed.contains(&local) {
+            // A first read is not the question; the second one is, and it is the one
+            // no instantiation of this body can promise anything about.
+            self.param_consumed.push(local);
+            return None;
+        }
+        let name = self.locals[local as usize].name.clone();
+        Some(format!("a second operator read of the type parameter `{name}` (the parameter declares no `Copy`)"))
+    }
+
+    fn generic_param_copies(&self, local: LocalId) -> Option<bool> {
+        let decl = self.locals.get(local as usize)?;
+        if !decl.param {
+            return None;
+        }
+        // A body in the shipped library is not a crate's declaration to check
+        // against the template's binders: `mem::replace` and its neighbours are
+        // written in this build's own source, and their parameters are read as the
+        // library means them.
+        if self.store.defs.get(self.param_owner as usize).is_some_and(|row| self.prelude.contains(&row.file)) {
+            return None;
+        }
+        // The type the signature *wrote*, the way the call-trait lookup above finds
+        // it: the body's own parameter list with the environment, if any, in front.
+        let ordinal = self.locals[..=local as usize].iter().filter(|inner| inner.param).count().checked_sub(1)?;
+        let total = self.locals.iter().filter(|inner| inner.param).count();
+        let written: Vec<Option<Ty>> = if self.written_params.is_empty() {
+            self.res.sig(self.owner)?.params.iter().map(|ty| Some(*ty)).collect()
+        } else {
+            self.written_params.clone()
+        };
+        let index = (written.len() + ordinal).checked_sub(total)?;
+        match written.get(index).copied() {
+            Some(Some(Ty::Param(generic))) => Some(self.param_copies(generic)),
+            // The signature read above is the instantiated one (the body was checked
+            // at the argument list it became), so the parameter's own type is gone.
+            // Its position still says which binder it is.
+            _ => {
+                let ty = decl.ty;
+                if self.subst.get(index) == Some(&ty) && index < self.res.params(self.param_owner).len() {
+                    Some(self.param_copies(index as u32))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Whether a generic parameter of the body being checked declares `Copy`.
+    /// Read off the bound list, not off an instantiation: the body is one body.
+    fn param_copies(&self, index: u32) -> bool {
+        // Keyed on the synthesised row: a crate's own `trait Copy` is a different
+        // trait and copies nothing. The bounds are the *template's*: a body checked
+        // at an instantiation carries its template's parameter row stripped of them,
+        // because they were a promise about the template rather than about the
+        // argument list this instance was built for.
+        let owner = self.res.instantiation_of(self.param_owner).unwrap_or(self.param_owner);
+        self.res.params(owner).get(index as usize).is_some_and(|param| {
+            // `Copy` is a marker, kept by name: it is accepted as no restriction at
+            // a call, which is exactly why the body's own bookkeeping has to read it
+            // here rather than asking the impls.
+            param.markers.iter().any(|marker| marker == "Copy")
+        })
+    }
+
     fn is_copy(&self, local: LocalId) -> bool {
         match self.representative(self.locals[local as usize].ty) {
+
             Ty::Int(_)
         | Ty::Float(_)
         | Ty::Bool
