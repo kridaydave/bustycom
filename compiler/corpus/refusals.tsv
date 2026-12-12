@@ -222,3 +222,4 @@ macro_vis_fragment.rs	BUSTY002	the fragment specifier `vis`
 alias_cycle.rs	E0391	cycle detected when expanding type alias
 alias_arity.rs	E0107	wrong number of type arguments for type alias
 alias_import.rs	BUSTY002	an import of the type alias
+include_str_missing.rs	BUSTY002	couldn't read

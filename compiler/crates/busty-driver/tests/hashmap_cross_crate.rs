@@ -14,12 +14,11 @@
 //! at all). It is built twice, once with `RUSTC` naming this compiler and once
 //! with rustc, and the two binaries' stdout is compared byte for byte.
 //!
-//! Each build gets a `TMPDIR` of its own and the test asserts that nothing but the
-//! runtime cache survives it: the scratch a runtime is built in is taken back by a
-//! guard, and a claim about that is worth the assertion. The objects themselves do
-//! stay — `cc -O2` on 1,840 lines of C was 0.27 s of every link — so the cache is
-//! named here as the one thing a link may keep, and `runtime_cache.rs` is where its
-//! reuse and its repair are the subject rather than a side note.
+//! Each build gets a `TMPDIR` of its own and the test asserts that nothing survives
+//! it: the objects are carried in the compiler and written into a scratch directory
+//! that a guard takes back, so a link leaves its `-o` and nothing else. A claim
+//! about the scratch is worth the assertion because it is the one path a link
+//! writes besides its output.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -131,25 +130,13 @@ fn a_library_that_uses_a_map_links_into_a_binary_that_does_not() {
     // It gates the location and the guard together — a scratch directory left beside
     // the object fails it, and so would one written somewhere this `TMPDIR` never
     // sees, which is why the guard itself is the driver's code and not this test's.
+    // Nothing at all survives: the two runtime objects are carried in the compiler
+    // and written into a scratch directory the guard takes back, so the link's `-o`
+    // is the only file it leaves in this tree.
     let mut left: Vec<String> = std::fs::read_dir(&ours.tmp)
         .expect("this build's temp root")
         .filter_map(|entry| entry.ok().map(|entry| entry.file_name().to_string_lossy().into_owned()))
         .collect();
     left.sort();
-    let strays: Vec<&String> = left.iter().filter(|name| !name.starts_with("busty-runtime-")).collect();
-    assert!(strays.is_empty(), "this compiler's link left {strays:?} in its temp root");
-    // The cache may hold the two objects and their stamps, and no source beside
-    // them: the `.c` a runtime was built from is scratch, and scratch is taken back.
-    let mut kept: Vec<String> = Vec::new();
-    for cache in &left {
-        for entry in std::fs::read_dir(ours.tmp.join(cache)).expect("a runtime cache directory") {
-            kept.push(entry.expect("a cache entry").file_name().to_string_lossy().into_owned());
-        }
-    }
-    kept.sort();
-    assert_eq!(
-        kept,
-        ["hashmap_runtime.o", "hashmap_runtime.stamp", "std_runtime.o", "std_runtime.stamp"],
-        "the runtime cache holds {kept:?}"
-    );
+    assert!(left.is_empty(), "this compiler's link left {left:?} in its temp root");
 }

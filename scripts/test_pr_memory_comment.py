@@ -100,6 +100,16 @@ class Rendering(unittest.TestCase):
         self.assertIn("1-minute load as each arm started", body)
         self.assertIn("reps 3", body)
 
+    def test_the_reproduce_block_names_the_release_binary(self):
+        # A reader reproduces the row on the binary it names. The harness's own
+        # default is `target/debug`, so a command without `--bustc` would rebuild a
+        # different compiler than the one the row measured.
+        body = self.render(_payload([_row()]))
+        self.assertIn("cargo build --release -p busty-driver --bin bustc", body)
+        self.assertIn("md5sum compiler/target/release/bustc", body)
+        self.assertIn("--bustc", body)
+        self.assertNotIn("target/debug", body)
+
     def test_a_ratio_inside_the_floor_is_not_quoted(self):
         body = self.render(_payload([_row(ratio=1.02, claimable=False)]))
         self.assertIn("inside the floor", body)
@@ -288,6 +298,18 @@ class Workflow(unittest.TestCase):
         _, job = self.job()
         build = job.split("- name: Build the compiler this row measures")[1].split("- name:")[0]
         self.assertNotIn("continue-on-error", build)
+
+    def test_the_row_measures_the_release_binary_it_names(self):
+        # The row is a claim about the compiler someone runs. It measured a debug
+        # `bustc` until #311: 9 MB of extra resident text made the same rung read
+        # 4.78x where the release compiler reads 7.49x.
+        _, job = self.job()
+        build = job.split("- name: Build the compiler this row measures")[1].split("- name:")[0]
+        self.assertIn("cargo build --release -p busty-driver --bin bustc", build)
+        self.assertIn("md5sum compiler/target/release/bustc", build)
+        measure = job.split("- name: Measure the link path")[1].split("- name:")[0]
+        self.assertIn('--bustc "$PWD/compiler/target/release/bustc"', measure)
+        self.assertNotIn("target/debug", measure)
 
     def test_the_rendered_body_is_what_gets_posted(self):
         _, job = self.job()

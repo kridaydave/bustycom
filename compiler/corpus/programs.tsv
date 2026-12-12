@@ -142,3 +142,5 @@ p_alias_generic	`type Pair<T> = (T, T);` substitutes its argument in a signature
 p_alias_nested	an alias naming another alias declared below it resolves to the same type
 zst_slot	a zero-sized marker field: the layout gives it the slot `()` gets and no bytes, so a struct holding one keeps the size and alignment of its real field and reads it back
 p_io_result_alias	`std::io::Result<T>` is a public type alias for the prelude `Result` with the io `Error`, nameable in a signature
+p_include_data	`include_str!`/`include_bytes!` read files beside the source at compile time — text with and without a trailing newline, and a binary blob with a zero byte
+p_include_stmt	`include!` at statement position splices a single expression into the block

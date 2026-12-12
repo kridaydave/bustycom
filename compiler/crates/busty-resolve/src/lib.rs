@@ -6026,7 +6026,15 @@ fn bind_item(
                 // internal-invariant code to reach a user program; a qualified path
                 // still names the alias.
                 def_kind::ALIAS => {
-                    refusal(diags, span, &format!("an import of the type alias `{name}`"));
+                    // Name the imported item, not the local binding: `use m::Pair as
+                    // P;` binds `P` but it is `Pair` the path refused.
+                    let item = store
+                        .defs
+                        .get(def as usize)
+                        .map(|row| row.name)
+                        .and_then(|name| store.get_str(name))
+                        .unwrap_or(name);
+                    refusal(diags, span, &format!("an import of the type alias `{item}`"));
                     return;
                 }
                 _ => {}
@@ -11288,6 +11296,18 @@ fn register_impl(
                             // import is — the wall should name the item the compiler
                             // is missing rather than claim no such trait exists,
                             // which is not true of a program rustc accepts.
+                            //
+                            // The test is the module, not the item: `impl
+                            // core::ops::Whatever` is told that `Whatever` is not
+                            // built yet, and rustc's answer is `E0405` because there
+                            // is no such trait anywhere. Told apart, the two would
+                            // need an inventory of the names this compiler has
+                            // deliberately not built — which is the one list a
+                            // compiler cannot keep, since anything it could name it
+                            // would have built. A floor module is the honest
+                            // approximation: the sentence is about a missing
+                            // surface, and a name that will never exist is a
+                            // surface that is missing too.
                             let qualifier = &segments[..segments.len() - 1];
                             let floor = !qualifier.is_empty()
                                 && leaf_modules(res, store, module, qualifier, false)
@@ -11551,6 +11571,12 @@ fn register_impl(
     // read before any method's signature, because `&mut Self::Buffer` in one of
     // them is the type bound here rather than a projection.
     let mut bindings: Vec<(String, Ty)> = Vec::new();
+    // An operator row declares `Output` and returns the subject itself, because
+    // nothing here selects a projection. The impl is what says which type it
+    // answers with, and the method's return has to be that type: `type Output =
+    // i64` with `fn add(..) -> S` would leave `a + b` typed `S` while
+    // `<S as Add>::Output` is `i64`.
+    let mut output_binding: Option<Ty> = None;
     if trait_def.is_none() && !tree.assoc_types.is_empty() {
         // `impl S { type T = i64; }`: an inherent associated type. rustc refuses it
         // as an unstable feature; a dropped binding would make `S::T` a missing
@@ -11623,6 +11649,9 @@ fn register_impl(
                         ),
                     );
                     return;
+                }
+                if assoc.name == "Output" {
+                    output_binding = Some(ty);
                 }
                 bindings.push((assoc.name.clone(), ty));
             }
@@ -11879,6 +11908,26 @@ fn register_impl(
             owner: res.nested.get(&def).copied(),
         };
         let Some(sig) = signature_of(store, res, module, def, f, receiver_ty, &method_scope, span, diags) else { continue };
+        // rustc's E0053, for the rows that declare `Output`: the method returns
+        // what the binding says or the impl does not implement the trait it
+        // claims to.
+        if let (Some(output), Some(trait_def)) = (output_binding, trait_def) {
+            let declared = res.trait_of(trait_def).map(|decl| is_operator_trait(&decl.name)).unwrap_or(false);
+            if declared && sig.ret != output {
+                diags.error(
+                    Code::IMPLEMENTED_METHOD_TYPE,
+                    f.name_span,
+                    format!(
+                        "method `{}` has an incompatible type for trait `{}`: expected `{}`, found `{}`",
+                        f.name,
+                        res.trait_name(store, trait_def),
+                        res.ty_name(output),
+                        res.ty_name(sig.ret)
+                    ),
+                );
+                continue;
+            }
+        }
         res.generics.push(def, method_params.clone());
         res.sigs.push(def, sig.clone());
         res.push_method(Method {

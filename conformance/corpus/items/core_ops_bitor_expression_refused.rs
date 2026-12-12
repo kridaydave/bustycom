@@ -1,16 +1,14 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = "100\n"
 // exit = 0
 //
-// An operator expression on a type that implements the trait: the impl exists,
-// rustc compiles this and prints 100, and nothing in this build lowers `|` to
-// `BitOr::bitor` yet. So the answer is the surface code with a sentence that is
-// true — the operator is not lowered — rather than rustc's `E0277`, which would
-// tell a crate its code is wrong when the compiler is the one that is unfinished.
-// The impl returns 100 on operands 1
-// and 4, so a fallback on the operands' representation would print 5 or 3 and
-// show up here as the wrong answer rather than as a refusal.
+// `a | b` where `E` implements `BitOr`. The operator is `BitOr::bitor(a, b)` —
+// the method the impl wrote, receiver by value, the impl's `Output` as the type —
+// so the impl returning 100 rather than 3 is the proof that the operator reached
+// it: a fallback on the operands' representation would print `1 | 4`, which is 5.
+//
+// This case was `refuse` while the traits existed and nothing lowered them, which
+// is promote debt paid here.
 // ---
 use core::ops::BitOr;
 
