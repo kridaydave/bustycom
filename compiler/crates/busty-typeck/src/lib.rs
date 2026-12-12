@@ -3495,6 +3495,47 @@ impl<'a> Checker<'a> {
             (Ty::Bool, Ty::Bool) => Some(Ty::Bool),
             (Ty::Unit, Ty::Unit) => Some(Ty::Unit),
             (Ty::Adt(a), Ty::Adt(b)) if a == b => Some(Ty::Adt(a)),
+            // One instantiated type, two spellings: a constructor such as
+            // `Option::ok_or` answers `res.app(..)` (a `Ty::App` row holding the
+            // arguments) while an annotation resolves to a specialised def (a
+            // `Ty::Adt`), and `decompose` already reads both as the same template
+            // and arguments. Comparing the two by their names is what made
+            // `Option<(Result<usize, bool>, i32)>` reject `ok_or`'s answer.
+            (Ty::Adt(a), Ty::App(app)) | (Ty::App(app), Ty::Adt(a)) => {
+                let (left, left_args) = self.res.decompose(Ty::Adt(a))?;
+                let (right, right_args) = self.res.decompose(Ty::App(app))?;
+                if left != right || left_args.len() != right_args.len() {
+                    return None;
+                }
+                for (one, other) in left_args.iter().zip(right_args.iter()) {
+                    self.unify(*one, *other)?;
+                }
+                // The specialised def is the spelling the rest of the checker
+                // substitutes through, so it is the answer: an applied row keeps
+                // its arguments too, but nothing rewrites through it, and
+                // answering it left `make::<T>`'s payload holding the parameter
+                // it was supposed to have replaced.
+                Some(Ty::Adt(a))
+            }
+            // Two tuples agree when their members do, and the joined tuple is a
+            // row of the joined members: a member spelled two ways — `Result`
+            // above — is the same member, and a member that is still open settles
+            // on the one it meets.
+            (Ty::Tuple(left), Ty::Tuple(right)) => {
+                if left == right {
+                    return Some(Ty::Tuple(left));
+                }
+                let one = self.store.tuple_of(left)?.to_vec();
+                let other = self.store.tuple_of(right)?.to_vec();
+                if one.len() != other.len() {
+                    return None;
+                }
+                let mut members = Vec::with_capacity(one.len());
+                for (a, b) in one.iter().zip(other.iter()) {
+                    members.push(self.unify(*a, *b)?);
+                }
+                Some(Ty::Tuple(self.store.intern_tuple(&members)))
+            }
             // A closure, a pointer signature, a function item and a captured
             // address are closed: two of them agree when they are the same one.
             (Ty::Closure(a), Ty::Closure(b)) if a == b => Some(Ty::Closure(a)),
@@ -6689,7 +6730,13 @@ self.is_place(base)
             // 83` on a `u128` is a `u128` shift, and the literal on either side
             // takes the other's width rather than the fallback. A shift's count is
             // the exception — it is any integer type — so it is left to itself.
-            (None, Ty::Int(_)) if !matches!(op, BinOp::Shl | BinOp::Shr) => self.check_expr(right, Some(left_ty))?,
+            // A borrow on the right takes the width from the value it reads, not
+            // from the left operand: `t += &y` names `y`'s type, and asking `&y`
+            // to be a `t` is the mismatch this arm would invent. The forwarding
+            // below settles it from the reference's own pointee.
+            (None, Ty::Int(_)) if !matches!(op, BinOp::Shl | BinOp::Shr) && !matches!(right.kind, busty_syntax::ExprKind::Ref { .. }) => {
+                self.check_expr(right, Some(left_ty))?
+            }
             _ => self.check_expr(right, None)?,
         };
         let right_ty = self.representative(right.ty);
@@ -6843,6 +6890,44 @@ self.is_place(base)
                 shape.ret,
                 TExprKind::MethodCall { callee, inst, receiver: Box::new(receiver), autoref: None, args: vec![argument] },
             ));
+        }
+        // rustc forwards an arithmetic operator through one reference:
+        // `impl Add<&i32> for i32` and `impl Add<i32> for &i32`, which is what a
+        // loop over `&v` writes — `total += x` with `x: &i32` desugars to
+        // `total = total + &x`. The reference is read through, so the answer is the
+        // value's own type. One side at a time: `&T op &T` is not this shape, and a
+        // pair the value's type does not accept falls through to the ordinary
+        // mismatch below.
+        if op.is_arithmetic() {
+            let pointee = |ty: Ty| match ty {
+                Ty::PrimRef { elem, mutable: false } => Some(elem.ty()),
+                _ => None,
+            };
+            let (left_pointee, right_pointee) = (pointee(left_ty), pointee(right_ty));
+            let forwarded = match (left_pointee, right_pointee) {
+                (Some(value), None) => self.unify(value, right.ty).map(|ty| {
+                    let read = TExpr { ty: value, span: left.span, kind: TExprKind::Deref(Box::new(left.clone())) };
+                    (read, right.clone(), ty)
+                }),
+                (None, Some(value)) => self.unify(value, left.ty).map(|ty| {
+                    let read = TExpr { ty: value, span: right.span, kind: TExprKind::Deref(Box::new(right.clone())) };
+                    (left.clone(), read, ty)
+                }),
+                // Both sides borrowed: rustc forwards these too (`&i32 + &i32`),
+                // and refusing them as E0369 would tell the reader that rustc
+                // refuses a program it runs.
+                (Some(left_value), Some(right_value)) if self.unify(left_value, right_value).is_some() => self
+                    .unify(left_value, right_value)
+                    .map(|ty| {
+                        let left = TExpr { ty: left_value, span: left.span, kind: TExprKind::Deref(Box::new(left.clone())) };
+                        let right = TExpr { ty: right_value, span: right.span, kind: TExprKind::Deref(Box::new(right.clone())) };
+                        (left, right, ty)
+                    }),
+                _ => None,
+            };
+            if let Some((left, right, ty)) = forwarded {
+                return Ok((ty, TExprKind::Binary(op, Box::new(left), Box::new(right))));
+            }
         }
         // The operator decides what the two sides must agree on. An open literal
         // variable takes the other side's type, which is how `let x: i64 = 1; x + 1`
@@ -15618,6 +15703,18 @@ self.is_place(base)
 
     /// `Some(value)`: the payload's type is the expected option's, because
     /// nothing else names it — rustc's E0282 where no expectation exists.
+    /// The `Option` this build holds a payload in: `Option<&T>` for a reference —
+    /// the [`Ty::OptRef`] shape, where the tag sits beside the address rather than
+    /// inside a payload word — and `Option<T>` for an element. A payload this build
+    /// has no shape for answers `None`, and the caller refuses by name.
+    fn option_of_payload(ty: Ty) -> Option<Ty> {
+        match ty {
+            Ty::Ref { def, mutable } => Some(Ty::OptRef { elem: ElemTy::Adt(def), mutable }),
+            Ty::PrimRef { elem, mutable } => Some(Ty::OptRef { elem, mutable }),
+            other => ElemTy::of(other).map(|elem| Ty::Option { elem }),
+        }
+    }
+
     fn check_some(&mut self, args: &[ExprTree], expected: Option<Ty>, span: Span) -> Result<TExpr, ()> {
         // An open generic expectation (`Option::and_then`'s hint, a closure's
         // fresh return slot) is settled by the constructor itself: bind it to
@@ -15647,7 +15744,7 @@ self.is_place(base)
                 let _ = self.unify(open, Ty::Option { elem });
                 return Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::Some(Box::new(value)) });
             }
-            let Some(elem) = ElemTy::of(value_ty) else {
+            let Some(opt_ty) = Self::option_of_payload(value_ty) else {
                 refusal(
                     self.diags,
                     span,
@@ -15655,8 +15752,8 @@ self.is_place(base)
                 );
                 return Err(());
             };
-            let _ = self.unify(open, Ty::Option { elem });
-            return Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::Some(Box::new(value)) });
+            let _ = self.unify(open, opt_ty);
+            return Ok(TExpr { ty: opt_ty, span, kind: TExprKind::Some(Box::new(value)) });
         }
         if args.len() != 1 {
             self.diags.error(
@@ -15706,7 +15803,7 @@ self.is_place(base)
                 None => {
                     let value = self.check_expr(&args[0], None)?;
                     let value_ty = self.representative(value.ty);
-                    let Some(elem) = ElemTy::of(value_ty) else {
+                    let Some(opt_ty) = Self::option_of_payload(value_ty) else {
                         refusal(
                             self.diags,
                             span,
@@ -15717,7 +15814,7 @@ self.is_place(base)
                         );
                         return Err(());
                     };
-                    return Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::Some(Box::new(value)) });
+                    return Ok(TExpr { ty: opt_ty, span, kind: TExprKind::Some(Box::new(value)) });
                 }
             }
             return Err(());
@@ -20101,8 +20198,16 @@ self.function_item_of(segments)
                                 mutable: *mutable,
                             }),
                             other => match ElemTy::of(other) {
-                                Some(elem) if !elem.is_open() => Some(Ty::PrimRef { elem, mutable: *mutable }),
-                                _ => None,
+                                // `&y` where nothing has settled `y`'s width: rustc's
+                                // fallback names it (`&2` is `&i32`), and a borrow has
+                                // no other way to take one — `let mut t = 0; t += &y;`
+                                // used to be refused here on a program rustc runs.
+                                Some(elem) => {
+                                    let settled = self.settle_elem(elem);
+                                    let _ = self.unify(elem.ty(), settled.ty());
+                                    Some(Ty::PrimRef { elem: settled, mutable: *mutable })
+                                }
+                                None => None,
                             },
                         };
                         let Some(borrowed) = borrowed else {
@@ -20242,8 +20347,15 @@ self.function_item_of(segments)
                     // `&s.v` where `v` is a number: the address of the field,
                     // which is the same pointer the layout already gives it.
                     other => match ElemTy::of(other) {
-                        Some(elem) if !elem.is_open() => Ty::PrimRef { elem, mutable: *mutable },
-                        _ => {
+                        // `&y` where nothing has settled `y`'s width takes rustc's
+                        // fallback: `let y = 2; let r = &y;` is `&i32`, and a borrow
+                        // has no other way to name one.
+                        Some(elem) => {
+                            let settled = self.settle_elem(elem);
+                            let _ = self.unify(elem.ty(), settled.ty());
+                            Ty::PrimRef { elem: settled, mutable: *mutable }
+                        }
+                        None => {
                             refusal(
                                 self.diags,
                                 span,
