@@ -1651,10 +1651,12 @@ because they are runtime behaviour this layer deliberately does not implement:
   (`core_ffi_cstr_reference_width`) — a bare slice `[CStr]` and `&[CStr]` are
   `E0277` as rustc has them, `Box<CStr>` is refused by name ("a `Box` of a
   zero-sized type"), and a `CStr` by value is refused as "a parameter of the
-  zero-sized type `CStr`" where rustc is `E0277`. **An ADT that arrives through a
-  metadata image keeps its natural alignment**, because the image carries no
-  attributes — a quiet difference that is a wall still to build, named here rather
-  than left to be found.
+  zero-sized type `CStr`" where rustc is `E0277`. **An ADT with an alignment larger
+  than its members' cannot cross a crate boundary**: the metadata image carries the
+  field types and not the alignment, so the writer drops such a public type from the
+  image with a coded `BUSTY002` warning and a dependent that names it meets `cannot
+  find type` rather than a layout that quietly lost the alignment. Carrying the
+  alignment in `busty_meta::MetaStruct` is the fix that would let these cross.
 - **`#[repr(align(N))]` is honoured in the layout model, and the emitted code does
   not honour it yet — which a program *can* see.** The value travels onto the ADT
   and both `align_of` and `size_of` read it, so it reaches containers, and every
@@ -1670,9 +1672,8 @@ because they are runtime behaviour this layer deliberately does not implement:
   Whoever teaches the encoders to pad and align has to remove this paragraph. Two
   walls remain, both by name:
   `align` on an *enum* is refused (this build's enum layout is a tag and a payload
-  it chooses), and an ADT from a metadata image keeps its natural alignment, because
-  the image carries no attributes and a dependent's `align_of` would otherwise
-  disagree with the library's.
+  it chooses), and an ADT from a metadata image, which is dropped from the image
+  rather than written down without its alignment.
   The scalar aliases rustc's `core::ffi` carries (`c_int`, `c_long`, `c_char`, …)
   are absent because each is a `pub type` and a type alias is refused by name here;
   they are the C ABI's sizes on this target and cannot be spelled another way.

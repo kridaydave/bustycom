@@ -3815,7 +3815,22 @@ fn metadata_image(
         })
         .cloned()
         .collect();
-    let mut kept = candidates.clone();
+    // An ADT whose declared alignment is greater than its members' cannot cross
+    // this boundary: the image carries the field types and not the alignment, so a
+    // dependent would lay the type out with its natural alignment and `align_of`
+    // would answer a number that is not the layout's. Dropped here, so the
+    // dependent meets a `cannot find type` rather than a wrong number.
+    let aligned_beyond_natural = |def: DefId| -> bool {
+        let Some(layout) = res.layouts.get(def) else { return false };
+        let natural = layout
+            .members()
+            .iter()
+            .map(|member| busty_store::align_of(*member, &res.layouts, &store.tuples))
+            .max()
+            .unwrap_or(1);
+        layout.align > natural
+    };
+    let mut kept: Vec<(DefId, String)> = candidates.iter().filter(|(def, _)| !aligned_beyond_natural(*def)).cloned().collect();
     loop {
         let snapshot = kept.clone();
         let name = |def: DefId| snapshot.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone());
@@ -3863,12 +3878,14 @@ fn metadata_image(
     // becomes a puzzle.
     for (def, path) in &candidates {
         if !kept.iter().any(|(kept_def, _)| kept_def == def) {
+            let why = match aligned_beyond_natural(*def) {
+                true => "it carries a `#[repr(align(N))]` larger than its members' and this build's metadata image has no field to carry an alignment, so a dependent would lay it out with its natural alignment",
+                false => "a field's type is not a type this image can spell (only local, carried types are)",
+            };
             diags.push(busty_diag::Diagnostic::warning(
-                None,
+                Some(Code::UNSUPPORTED),
                 Span::DUMMY,
-                format!(
-                    "the public type `{path}` is not in this crate's metadata image: a field's type is not a type this image can spell (only local, carried types are), so a dependent cannot name it"
-                ),
+                format!("the public type `{path}` is not in this crate's metadata image: {why}, so a dependent cannot name it"),
             ));
         }
     }
