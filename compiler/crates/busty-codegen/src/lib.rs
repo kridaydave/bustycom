@@ -4647,7 +4647,50 @@ fn intrinsic_call(
             ir.push_str(&format!("  br label %{after}\n"));
             ir.push_str(&format!("{after}:\n"));
         }
-        other => return Err(format!("the intrinsic `{other}` has no emission in this backend")),
+        // `Cell::get` and `Cell::set`: the only operations here that read and write a
+        // value through a **shared** reference. A source body cannot write one — a
+        // `&self` method reads its own fields and nothing else — so the store is the
+        // backend's, and it is what makes `Cell` a cell. The field is the struct's
+        // first member, which is where the layout puts the one field every `Cell`
+        // has, and the width is the pointee's, not a machine word's.
+        "__busty_cell_get" => {
+            // The value's type is the *return*, not the receiver: `param(0)` is
+            // `&Cell<T>`, and a width read from it is a pointer's.
+            let value_ty = sig.as_ref().map(|sig| sig.ret).unwrap_or(Ty::Unit);
+            let (this, this_ty) = argument(0, temps, ir)?;
+            let adt_ty = behind_ref(item, this_ty);
+            let Some((text, align)) = sized_llvm(item, value_ty) else {
+                return Err(format!("`Cell::get` where `{}` has no width to load", value_ty.name()));
+            };
+            let slot = temps.next();
+            let value = temps.next();
+            ir.push_str(&format!("  %{slot} = getelementptr {adt_ty}, ptr {this}, i32 0, i32 0\n"));
+            ir.push_str(&format!("  %{value} = load {text}, ptr %{slot}, align {align}\n"));
+            store_result(ir, &text, &format!("%{value}"));
+        }
+        "__busty_cell_set" => {
+            let value_ty = param(1);
+            let (this, this_ty) = argument(0, temps, ir)?;
+            let (value, _) = argument(1, temps, ir)?;
+            let adt_ty = behind_ref(item, this_ty);
+            let Some((text, align)) = sized_llvm(item, value_ty) else {
+                return Err(format!("`Cell::set` where `{}` has no width to store", value_ty.name()));
+            };
+            let slot = temps.next();
+            ir.push_str(&format!("  %{slot} = getelementptr {adt_ty}, ptr {this}, i32 0, i32 0\n"));
+            ir.push_str(&format!("  store {text} {value}, ptr %{slot}, align {align}\n"));
+        }
+        // A name the splice declares and this backend does not implement is a
+        // **surface** this build has not built, not an internal invariant: the
+        // `refused: ` prefix is what makes it `BUSTY002` rather than `BUSTY001`.
+        // `Cell::take` is the first such name; the next author to declare one gets
+        // the same wall for free.
+        other => {
+            return Err(format!(
+                "{}the intrinsic `{other}` has no emission in this backend: the operation it names is not implemented in this build",
+                CODEGEN_REFUSAL
+            ))
+        }
     }
     Ok(())
 }

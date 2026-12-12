@@ -572,6 +572,67 @@ pub mod std {
         }
     }
 
+    /// `core::cell`: a value that can be written through a shared reference.
+    ///
+    /// `Cell<T>` is the value and nothing else: `get` reads it, `set` writes it, and
+    /// the write is a store through a shared reference — a promise no source body can
+    /// keep, so it is the backend's (`__busty_cell_set`). `replace` is the two
+    /// composed, which is all rustc's is.
+    ///
+    /// `take` is **refused by name**, not modelled: rustc's needs `T: Default` and
+    /// this build has no `Default`. Its declaration names an intrinsic with no
+    /// emission, so calling it is a diagnostic that names `__busty_cell_take` rather
+    /// than a body that silently succeeds.
+    ///
+    /// **`RefCell` is not here at all**, and that is a different wall: a guard is
+    /// `borrow(&self) -> &T`, and a function that returns a reference to a *type
+    /// parameter* is refused by this build's own front end ("a function that returns
+    /// a reference (`&mut {type parameter}`) is not implemented"). Declaring it in
+    /// the splice would fail every build, so the module ships `Cell` and the crate
+    /// that wants `RefCell` meets the import wall instead.
+    pub mod cell {
+        pub struct Cell<T> {
+            value: T,
+        }
+
+        impl<T: Copy> Cell<T> {
+            pub fn new(value: T) -> Self {
+                Cell { value }
+            }
+
+            pub fn get(&self) -> T {
+                __busty_cell_get(self)
+            }
+
+            pub fn set(&self, value: T) {
+                __busty_cell_set(self, value)
+            }
+
+            pub fn replace(&self, value: T) -> T {
+                let old = __busty_cell_get(self);
+                __busty_cell_set(self, value);
+                old
+            }
+
+            pub fn take(&self) -> T {
+                __busty_cell_take(self)
+            }
+        }
+
+        fn __busty_cell_get<T>(this: &Cell<T>) -> T {
+            loop {}
+        }
+
+        fn __busty_cell_set<T>(this: &Cell<T>, value: T) {
+            loop {}
+        }
+
+        fn __busty_cell_take<T>(this: &Cell<T>) -> T {
+            loop {}
+        }
+
+    }
+
 
     pub mod result {
         pub enum Result<T, E> {
@@ -2070,6 +2131,17 @@ pub fn classify(store: &mut busty_store::Store, res: &mut busty_resolve::Resolut
         .and_then(|core| module(core, "mem"))
         .map(|mem_mod| item(mem_mod, "MaybeUninit", true))
         .unwrap_or(0);
+    // `core::cell`'s two operations are the backend's: a load and a store through a
+    // shared reference. The other two names in that module are declared and left
+    // unbound on purpose, so calling one refuses by name.
+    // `core::cell` and `std::cell` are one module: the spliced one hangs off `std`,
+    // and a crate's `use core::cell::Cell` reaches it through the floor's core
+    // root, which is why the names are looked up where the splice put them.
+    let cell_mod = module(std_mod, "cell");
+    let (cell_get, cell_set) = match cell_mod.and_then(|cell| Some((item(cell, "__busty_cell_get", false), item(cell, "__busty_cell_set", false)))) {
+        Some((get, set)) if get != 0 && set != 0 => (get, set),
+        _ => (0, 0),
+    };
     let str_eq = item(ffi_mod, "__busty_str_eq", false);
     let path_exists = item(path_mod, "__busty_path_exists", false);
     let path_is_dir = item(path_mod, "__busty_path_is_dir", false);
@@ -2143,6 +2215,8 @@ pub fn classify(store: &mut busty_store::Store, res: &mut busty_resolve::Resolut
         (utf8_error, "valid_up_to", Intrinsic::Utf8ValidUpTo),
     ];
     let mut intrinsics: Vec<(busty_store::DefId, u8)> = vec![
+        (cell_get, Intrinsic::CellGet.code()),
+        (cell_set, Intrinsic::CellSet.code()),
         (fs_metadata, Intrinsic::FsMetadata.code()),
         (fs_create_dir, Intrinsic::FsCreateDir.code()),
         (fs_remove_dir, Intrinsic::FsRemoveDir.code()),
