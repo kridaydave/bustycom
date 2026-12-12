@@ -1191,9 +1191,10 @@ impl LlvmBackend {
                     Rvalue::StrCharStep { at, .. } => vec![at],
                     Rvalue::StringFrom(operand) | Rvalue::StrPush { value: operand, .. } | Rvalue::CharPush { value: operand, .. } => vec![operand],
                     Rvalue::UnwrapOr { value, default } => vec![value, default],
-                    Rvalue::IntMethod { value, arg, .. } => match arg {
-                        Some(arg) => vec![value, arg],
-                        None => vec![value],
+                    Rvalue::IntMethod { value, arg, arg2, .. } => match (arg, arg2) {
+                        (Some(arg), Some(arg2)) => vec![value, arg, arg2],
+                        (Some(arg), None) | (None, Some(arg)) => vec![value, arg],
+                        (None, None) => vec![value],
                     },
                     Rvalue::PtrOffset { value, count } => vec![value, count],
                     Rvalue::PtrCopy { src, dst, count, .. } => vec![src, dst, count],
@@ -1279,13 +1280,25 @@ impl LlvmBackend {
                     | IntMethod::CheckedMul
                     | IntMethod::SaturatingAdd
                     | IntMethod::SaturatingSub
-                    | IntMethod::SaturatingMul => {
+                    | IntMethod::SaturatingMul
+                    | IntMethod::OverflowingAdd
+                    | IntMethod::OverflowingSub
+                    | IntMethod::OverflowingMul
+                    | IntMethod::CheckedNextPowerOfTwo
+                    | IntMethod::CheckedPow
+                    | IntMethod::OverflowingPow
+                    | IntMethod::SaturatingPow => {
                         let step = match (op, int.signed()) {
-                            (IntMethod::CheckedAdd, true) | (IntMethod::SaturatingAdd, true) => "sadd",
-                            (IntMethod::CheckedAdd, false) | (IntMethod::SaturatingAdd, false) => "uadd",
-                            (IntMethod::CheckedSub, true) | (IntMethod::SaturatingSub, true) => "ssub",
-                            (IntMethod::CheckedSub, false) | (IntMethod::SaturatingSub, false) => "usub",
-                            (IntMethod::CheckedMul, true) | (IntMethod::SaturatingMul, true) => "smul",
+                            (IntMethod::CheckedAdd, true)
+                            | (IntMethod::SaturatingAdd, true)
+                            | (IntMethod::OverflowingAdd, true) => "sadd",
+                            (IntMethod::CheckedAdd, false)
+                            | (IntMethod::SaturatingAdd, false)
+                            | (IntMethod::OverflowingAdd, false)
+                            | (IntMethod::CheckedNextPowerOfTwo, _) => "uadd",
+                            (IntMethod::CheckedSub, true) | (IntMethod::SaturatingSub, true) | (IntMethod::OverflowingSub, true) => "ssub",
+                            (IntMethod::CheckedSub, false) | (IntMethod::SaturatingSub, false) | (IntMethod::OverflowingSub, false) => "usub",
+                            (_, true) => "smul",
                             _ => "umul",
                         };
                         format!(
@@ -1330,6 +1343,9 @@ impl LlvmBackend {
                     }
                     Statement::Assign(_, Rvalue::VecWithCapacity { .. }) | Statement::Push { .. } => {
                         panics.push("capacity");
+                    }
+                    Statement::Assign(_, Rvalue::IntMethod { op, value, .. }) => {
+                        int_method_panics(&mut panics, item, *op, value);
                     }
                     _ => {}
                 }
@@ -1590,6 +1606,9 @@ impl LlvmBackend {
                     Statement::Assign(_, Rvalue::VecWithCapacity { .. }) | Statement::Push { .. } => {
                         panics.push("capacity");
                     }
+                    Statement::Assign(_, Rvalue::IntMethod { op, value, .. }) => {
+                        int_method_panics(&mut panics, item, *op, value);
+                    }
                     _ => {}
                 }
             }
@@ -1603,6 +1622,12 @@ impl LlvmBackend {
         }
         if !panics.is_empty() {
             ir.push_str("declare i32 @fprintf(ptr, ...)\n");
+            // The wide clamp panic writes its pieces with `fputs`, which the panic
+            // message above already declares: a second declaration of it in one
+            // module is what `clang` refuses as a redefinition.
+            if !needs_panic_message && panics.iter().any(|name| *name == "clamp_wide") {
+                ir.push_str("declare i32 @fputs(ptr noundef, ptr noundef)\n");
+            }
             for name in &panics {
                 ir.push_str(&panic_helper(name));
             }
@@ -2602,9 +2627,9 @@ impl LlvmBackend {
                         ));
                         ir.push_str(&format!("  store {payload_ty} %{chosen}, ptr %l{}\n", dest.0));
                     }
-                    Rvalue::IntMethod { op, value, arg } => {
+                    Rvalue::IntMethod { op, value, arg, arg2 } => {
                         let (value, ty) = value_of(item, value, &mut temps, &mut ir)?;
-                        let rendered = int_method(item, &mut temps, &mut ir, *op, &value, ty, arg.as_ref())?;
+                        let rendered = int_method(item, &mut temps, &mut ir, *op, &value, ty, dest_ty, arg.as_ref(), arg2.as_ref())?;
                         if item.llvm(dest_ty) != "void" {
                             ir.push_str(&format!("  store {} {rendered}, ptr %l{}\n", item.llvm(dest_ty), dest.0));
                         }
@@ -3504,9 +3529,12 @@ fn scan_rvalue_uses(rvalue: &Rvalue, site: u32, uses: &mut Vec<Vec<u32>>) -> boo
             note(a, site, uses);
             note(b, site, uses);
         }
-        Rvalue::IntMethod { value, arg, .. } => {
+        Rvalue::IntMethod { value, arg, arg2, .. } => {
             note(value, site, uses);
             if let Some(arg) = arg {
+                note(arg, site, uses);
+            }
+            if let Some(arg) = arg2 {
                 note(arg, site, uses);
             }
         }
@@ -6007,6 +6035,421 @@ fn cast_value(
     Ok(format!("%{temp}"))
 }
 
+/// One two-operand instruction of the integer-method lowering, as its SSA name.
+fn ir_bin(ir: &mut String, temps: &mut TempCounter, inst: &str, ty: &str, left: &str, right: &str) -> String {
+    let name = temps.next();
+    ir.push_str(&format!("  %{name} = {inst} {ty} {left}, {right}\n"));
+    format!("%{name}")
+}
+
+/// rustc's `<`/`>` over a receiver: `slt`/`sgt` when it is signed, `ult`/`ugt`
+/// when it is not.
+fn ir_test(ir: &mut String, temps: &mut TempCounter, signed: bool, rel: &str, ty: &str, left: &str, right: &str) -> String {
+    // `eq`/`ne` are the same predicate on a signed and an unsigned value; only
+    // the ordered four take the `s`/`u` prefix.
+    let pred = match rel {
+        "eq" | "ne" => rel.to_owned(),
+        _ => format!("{}{rel}", if signed { "s" } else { "u" }),
+    };
+    let name = temps.next();
+    ir.push_str(&format!("  %{name} = icmp {pred} {ty} {left}, {right}\n"));
+    format!("%{name}")
+}
+
+/// `cond ? on_true : on_false` at the receiver's own width.
+fn ir_pick(ir: &mut String, temps: &mut TempCounter, ty: &str, cond: &str, on_true: &str, on_false: &str) -> String {
+    let name = temps.next();
+    ir.push_str(&format!("  %{name} = select i1 {cond}, {ty} {on_true}, {ty} {on_false}\n"));
+    format!("%{name}")
+}
+
+/// The value with its bytes reversed, as `from_be_bytes(to_le_bytes())` without
+/// the array: the backend has no `bswap`, and this is a shift and a mask a byte.
+fn swap_bytes_of(llvm_ty: &str, bits: u32, value: &str, temps: &mut TempCounter, ir: &mut String) -> String {
+    let count = bits / 8;
+    if count <= 1 {
+        return value.to_owned();
+    }
+    let mut bytes: Vec<String> = Vec::with_capacity(count as usize);
+    for index in 0..count {
+        let shifted = match index {
+            0 => value.to_owned(),
+            _ => ir_bin(ir, temps, "lshr", llvm_ty, value, &(index * 8).to_string()),
+        };
+        bytes.push(ir_bin(ir, temps, "and", llvm_ty, &shifted, "255"));
+    }
+    let mut swapped: Option<String> = None;
+    for (index, byte) in bytes.iter().enumerate() {
+        let place = (count - 1 - index as u32) * 8;
+        let placed = match place {
+            0 => byte.clone(),
+            _ => ir_bin(ir, temps, "shl", llvm_ty, byte, &place.to_string()),
+        };
+        swapped = Some(match swapped {
+            None => placed,
+            Some(previous) => ir_bin(ir, temps, "or", llvm_ty, &previous, &placed),
+        });
+    }
+    swapped.expect("a byte swizzle of at least one byte")
+}
+
+/// Whether the value is the smallest of its width, as a register test: the only
+/// negative `v` whose own negation it is. Equality against the negative immediate
+/// would compare a sign-extended constant with a masked register, which is not the
+/// same question at the narrower widths.
+fn ir_is_minimum(ir: &mut String, temps: &mut TempCounter, llvm_ty: &str, value: &str) -> String {
+    // The smallest value is the one negation leaves where it was and does not
+    // start from zero: both tests are of computed values against a zero constant,
+    // because a sign-extended register and a masked one do not compare equal at the
+    // narrower widths.
+    let negated = ir_bin(ir, temps, "sub", llvm_ty, "0", value);
+    let drift = ir_bin(ir, temps, "sub", llvm_ty, &negated, value);
+    let unchanged = ir_test(ir, temps, false, "eq", llvm_ty, &drift, "0");
+    let nonzero = ir_test(ir, temps, false, "ne", llvm_ty, &negated, "0");
+    let name = temps.next();
+    ir.push_str(&format!("  %{name} = and i1 {unchanged}, {nonzero}\n"));
+    format!("%{name}")
+}
+
+/// The `false` an unsigned division's overflow flag always is, as an SSA name.
+fn ir_false(ir: &mut String, temps: &mut TempCounter) -> String {
+    let name = temps.next();
+    ir.push_str(&format!("  %{name} = icmp eq i1 false, true\n"));
+    format!("%{name}")
+}
+
+/// The `{ T, i1 }` an `overflowing_*` method answers: the value and the flag it
+/// overflowed by, laid out as rustc's `(T, bool)`.
+fn pair_of(temps: &mut TempCounter, ir: &mut String, ty: &str, value: &str, flag: &str) -> String {
+    let undef = temps.next();
+    ir.push_str(&format!("  %{undef} = insertvalue {{ {ty}, i1 }} undef, {ty} {value}, 0\n"));
+    let full = temps.next();
+    ir.push_str(&format!("  %{full} = insertvalue {{ {ty}, i1 }} %{undef}, i1 {flag}, 1\n"));
+    format!("%{full}")
+}
+
+/// Whether the method divides — `Some(true)` for a remainder — so a zero divisor
+/// is a panic the module has to carry.
+fn divides(op: IntMethod) -> Option<bool> {
+    match op {
+        IntMethod::WrappingDiv
+        | IntMethod::DivEuclid
+        | IntMethod::WrappingDivEuclid
+        | IntMethod::CheckedDivEuclid
+        | IntMethod::OverflowingDiv
+        | IntMethod::SaturatingDiv => Some(false),
+        IntMethod::WrappingRem
+        | IntMethod::WrappingRemEuclid
+        | IntMethod::RemEuclid
+        | IntMethod::CheckedRem
+        | IntMethod::CheckedRemEuclid
+        | IntMethod::OverflowingRem => Some(true),
+        _ => None,
+    }
+}
+
+/// Whether the method panics on `MIN / -1`, which is the mode-independent
+/// overflow rustc checks whatever the build asks for.
+fn division_panics(op: IntMethod) -> bool {
+    matches!(op, IntMethod::DivEuclid | IntMethod::RemEuclid)
+}
+
+/// Which run-time checks one integer method can reach, added to `panics` so the
+/// module defines exactly the helpers its bodies call.
+fn int_method_panics(panics: &mut Vec<&'static str>, item: &CodegenItem<'_>, op: IntMethod, value: &Operand) {
+    let signed = matches!(operand_ty(item, value), Some(Ty::Int(int)) if int.signed());
+    if matches!(op, IntMethod::Clamp) {
+        let wide = matches!(operand_ty(item, value), Some(Ty::Int(int)) if int.bits() > 64);
+        panics.push(match (signed, wide) {
+            (true, false) => "clamp",
+            (false, false) => "clamp_unsigned",
+            _ => "clamp_wide",
+        });
+    }
+    let Some(remainder) = divides(op) else { return };
+    panics.push(if remainder { "rem" } else { "div" });
+    // A euclidean quotient reads the remainder too, so its module carries both
+    // panics; a euclidean remainder is the truncating remainder alone.
+    if !remainder && reads_remainder(op) {
+        panics.push("rem");
+    }
+    if signed && division_panics(op) {
+        panics.push(if remainder { "rem_overflow" } else { "div_overflow" });
+        if !remainder && reads_remainder(op) {
+            panics.push("rem_overflow");
+        }
+    }
+}
+
+/// Whether the method reads both halves of a truncating division — the euclidean
+/// quotient and the remainder whose sign decides whether it moves — so the module
+/// carries both panics even where the method itself asks for one.
+fn reads_remainder(op: IntMethod) -> bool {
+    matches!(
+        op,
+        IntMethod::DivEuclid
+            | IntMethod::RemEuclid
+            | IntMethod::WrappingDivEuclid
+            | IntMethod::WrappingRemEuclid
+            | IntMethod::CheckedDivEuclid
+            | IntMethod::CheckedRemEuclid
+    )
+}
+
+/// A run-time check that ends the process when it fails: a branch to a block that
+/// reports `kind` — one of the messages `panic_helper` defines — and `unreachable`.
+/// The continuation is the block after it, so the instructions that follow run on
+/// the path the check allowed.
+fn ir_guard(ir: &mut String, temps: &mut TempCounter, cond: &str, kind: &str, args: &str) {
+    let id = temps.next();
+    ir.push_str(&format!("  br i1 {cond}, label %{id}.bad, label %{id}.ok\n"));
+    ir.push_str(&format!("{id}.bad:\n  call void @busty_panic_{kind}({args})\n  unreachable\n"));
+    ir.push_str(&format!("{id}.ok:\n"));
+}
+
+/// One integer at the width a panic message prints it in, which is `i64`: a value
+/// narrower than that is extended by its own signedness, and a wider one is cut
+/// down to it.
+fn as_i64(ir: &mut String, temps: &mut TempCounter, bits: u32, signed: bool, value: &str) -> String {
+    let name = temps.next();
+    match bits.cmp(&64) {
+        std::cmp::Ordering::Equal => value.to_owned(),
+        std::cmp::Ordering::Less => {
+            ir.push_str(&format!("  %{name} = {} i{bits} {value} to i64\n", if signed { "sext" } else { "zext" }));
+            format!("%{name}")
+        }
+        std::cmp::Ordering::Greater => {
+            ir.push_str(&format!("  %{name} = trunc i{bits} {value} to i64\n"));
+            format!("%{name}")
+        }
+    }
+}
+
+/// `self.pow(exp)` by repeated squaring, as a loop of blocks: the accumulator, the
+/// squared base and the remaining exponent are the loop's phis. With `flag` the
+/// accumulator's multiply is the checked intrinsic and its overflow is ORed into a
+/// fourth phi; the base's own squaring can overflow without the result doing so
+/// (`2u8.pow(6)` squares 2 to 4, 16 and then 256), which is why only the
+/// accumulator's step counts.
+fn emit_pow(
+    temps: &mut TempCounter,
+    ir: &mut String,
+    llvm_ty: &str,
+    bits: u32,
+    signed: bool,
+    value: &str,
+    exp: &str,
+    flag: bool,
+) -> (String, Option<String>) {
+    // rustc's own shape: `while exp > 1 { if exp & 1 { acc *= base } exp >>= 1;
+    // base *= base }` and then one last `acc *= base` when the exponent ended at
+    // one. Every one of those multiplies is the checked intrinsic when the flag is
+    // asked for, the base's own squaring included — `127i8.saturating_pow(2)`
+    // overflows there even though the answer it saturates to is the base.
+    let id = temps.next();
+    let (enter, head, latch, tail) = (
+        format!("p{id}enter"),
+        format!("p{id}head"),
+        format!("p{id}latch"),
+        format!("p{id}tail"),
+    );
+    let count = widen_count(temps, ir, llvm_ty, bits, exp);
+    let one = temps.next();
+    ir.push_str(&format!("  %{one} = add {llvm_ty} 0, 1\n"));
+    ir.push_str(&format!("  br label %{enter}\n{enter}:\n  br label %{head}\n{head}:\n"));
+    let (acc, base, e, overflow) = (temps.next(), temps.next(), temps.next(), temps.next());
+    let (acc_next, base_next, e_next, overflow_next) = (temps.next(), temps.next(), temps.next(), temps.next());
+    ir.push_str(&format!("  %{acc} = phi {llvm_ty} [ %{one}, %{enter} ], [ %{acc_next}, %{latch} ]\n"));
+    ir.push_str(&format!("  %{base} = phi {llvm_ty} [ {value}, %{enter} ], [ %{base_next}, %{latch} ]\n"));
+    ir.push_str(&format!("  %{e} = phi {llvm_ty} [ {count}, %{enter} ], [ %{e_next}, %{latch} ]\n"));
+    if flag {
+        ir.push_str(&format!("  %{overflow} = phi i1 [ false, %{enter} ], [ %{overflow_next}, %{latch} ]\n"));
+    }
+    let more = ir_test(ir, temps, false, "gt", llvm_ty, &format!("%{e}"), "1");
+    ir.push_str(&format!("  br i1 {more}, label %{latch}, label %{tail}\n{latch}:\n"));
+    let odd = temps.next();
+    ir.push_str(&format!("  %{odd} = and {llvm_ty} %{e}, 1\n"));
+    let bit = temps.next();
+    ir.push_str(&format!("  %{bit} = icmp ne {llvm_ty} %{odd}, 0\n"));
+    let (acc_prod, acc_over) = emit_pow_mul(temps, ir, llvm_ty, bits, signed, &format!("%{acc}"), &format!("%{base}"), flag);
+    ir.push_str(&format!("  %{acc_next} = select i1 %{bit}, {llvm_ty} {acc_prod}, {llvm_ty} %{acc}\n"));
+    let (base_prod, base_over) = emit_pow_mul(temps, ir, llvm_ty, bits, signed, &format!("%{base}"), &format!("%{base}"), flag);
+    ir.push_str(&format!("  %{base_next} = add {llvm_ty} {base_prod}, 0\n"));
+    ir.push_str(&format!("  %{e_next} = lshr {llvm_ty} %{e}, 1\n"));
+    if let (Some(acc_over), Some(base_over)) = (&acc_over, &base_over) {
+        let counted = temps.next();
+        ir.push_str(&format!("  %{counted} = select i1 %{bit}, i1 {acc_over}, i1 false\n"));
+        let both = temps.next();
+        ir.push_str(&format!("  %{both} = or i1 {base_over}, %{counted}\n"));
+        ir.push_str(&format!("  %{overflow_next} = or i1 %{overflow}, %{both}\n"));
+    }
+    ir.push_str(&format!("  br label %{head}\n{tail}:\n"));
+    // The last multiply, which rustc runs when the exponent has come down to one.
+    let last = ir_test(ir, temps, false, "eq", llvm_ty, &format!("%{e}"), "1");
+    let (final_prod, final_over) = emit_pow_mul(temps, ir, llvm_ty, bits, signed, &format!("%{acc}"), &format!("%{base}"), flag);
+    let result = temps.next();
+    ir.push_str(&format!("  %{result} = select i1 {last}, {llvm_ty} {final_prod}, {llvm_ty} %{acc}\n"));
+    let overflow = match (&final_over, flag) {
+        (Some(final_over), true) => {
+            let counted = temps.next();
+            ir.push_str(&format!("  %{counted} = select i1 {last}, i1 {final_over}, i1 false\n"));
+            let both = temps.next();
+            ir.push_str(&format!("  %{both} = or i1 %{overflow}, %{counted}\n"));
+            Some(format!("%{both}"))
+        }
+        _ => None,
+    };
+    (format!("%{result}"), overflow)
+}
+
+/// One multiply of `emit_pow`'s loop: the checked intrinsic when the caller wants
+/// the overflow flag, a plain `mul` otherwise.
+fn emit_pow_mul(
+    temps: &mut TempCounter,
+    ir: &mut String,
+    llvm_ty: &str,
+    bits: u32,
+    signed: bool,
+    left: &str,
+    right: &str,
+    flag: bool,
+) -> (String, Option<String>) {
+    if !flag {
+        return (ir_bin(ir, temps, "mul", llvm_ty, left, right), None);
+    }
+    let step = if signed { "smul" } else { "umul" };
+    let pair = temps.next();
+    ir.push_str(&format!(
+        "  %{pair} = call {{ {llvm_ty}, i1 }} @llvm.{step}.with.overflow.i{bits}({llvm_ty} {left}, {llvm_ty} {right})\n"
+    ));
+    let product = temps.next();
+    ir.push_str(&format!("  %{product} = extractvalue {{ {llvm_ty}, i1 }} %{pair}, 0\n"));
+    let over = temps.next();
+    ir.push_str(&format!("  %{over} = extractvalue {{ {llvm_ty}, i1 }} %{pair}, 1\n"));
+    (format!("%{product}"), Some(format!("%{over}")))
+}
+
+/// One division or remainder with the two checks rustc makes before it: a zero
+/// divisor always panics, and `MIN / -1` — which no machine can compute — panics
+/// or wraps to `MIN`/`0` as the mode asks. The wrapped divisor is replaced by 1 so
+/// nothing here can fault, and the answer is picked afterwards.
+fn emit_div(
+    temps: &mut TempCounter,
+    ir: &mut String,
+    llvm_ty: &str,
+    int: busty_store::IntTy,
+    value: &str,
+    divisor: &str,
+    remainder: bool,
+    panic_overflow: bool,
+    panic_zero: bool,
+) -> (String, String) {
+    let signed = int.signed();
+    let zero = ir_test(ir, temps, false, "eq", llvm_ty, divisor, "0");
+    if panic_zero {
+        ir_guard(ir, temps, &zero, if remainder { "rem" } else { "div" }, "i64 0, i64 0");
+    }
+    let over = match signed {
+        true => {
+            // `divisor + 1 == 0` is the register form of `divisor == -1`: an
+            // immediate -1 sign-extends where the divisor was masked to its width.
+            let plus_one = ir_bin(ir, temps, "add", llvm_ty, divisor, "1");
+            let neg_one = ir_test(ir, temps, false, "eq", llvm_ty, &plus_one, "0");
+            let lowest = ir_is_minimum(ir, temps, llvm_ty, value);
+            let both = temps.next();
+            ir.push_str(&format!("  %{both} = and i1 {neg_one}, {lowest}\n"));
+            Some(format!("%{both}"))
+        }
+        false => None,
+    };
+    // The divisor is replaced by 1 wherever the true one cannot be asked of the
+    // machine — a zero, or `MIN / -1`, which traps — and the answer is picked
+    // afterwards.
+    let mut safe = divisor.to_owned();
+    if let Some(over) = &over {
+        if panic_overflow {
+            ir_guard(ir, temps, over, if remainder { "rem_overflow" } else { "div_overflow" }, "i64 0, i64 0");
+        } else {
+            safe = ir_pick(ir, temps, llvm_ty, over, "1", &safe);
+        }
+    }
+    if !panic_zero {
+        safe = ir_pick(ir, temps, llvm_ty, &zero, "1", &safe);
+    }
+    let step = match (remainder, signed) {
+        (false, true) => "sdiv",
+        (false, false) => "udiv",
+        (true, true) => "srem",
+        (true, false) => "urem",
+    };
+    let result = ir_bin(ir, temps, step, llvm_ty, value, &safe);
+    let mut wrapped = result;
+    if let Some(over) = &over {
+        if !panic_overflow {
+            let extreme = if remainder { "0".to_owned() } else { int.min().to_string() };
+            wrapped = ir_pick(ir, temps, llvm_ty, over, &extreme, &wrapped);
+        }
+    }
+    if !panic_zero {
+        wrapped = ir_pick(ir, temps, llvm_ty, &zero, "0", &wrapped);
+    }
+    // The flag `checked_*` and `overflowing_*` report: the trap this build would
+    // not take, plus the zero divisor `checked_*` answers as an empty option.
+    let flag = match (&over, panic_zero) {
+        (Some(over), true) => over.clone(),
+        (Some(over), false) => {
+            let name = temps.next();
+            ir.push_str(&format!("  %{name} = or i1 {zero}, {over}\n"));
+            format!("%{name}")
+        }
+        (None, false) => zero,
+        (None, true) => ir_false(ir, temps),
+    };
+    (wrapped, flag)
+}
+
+/// `self.div_euclid(rhs)`/`rem_euclid`: the truncating answer, moved one step
+/// toward negative infinity when the remainder came out negative. `q` is the
+/// quotient and `r` the remainder the mode already settled, so a wrapping or a
+/// checked quotient adjusts the same way the panicking one does.
+fn euclid_adjust(
+    temps: &mut TempCounter,
+    ir: &mut String,
+    llvm_ty: &str,
+    signed: bool,
+    value: &str,
+    divisor: &str,
+    quotient: Option<&str>,
+    remainder: &str,
+) -> String {
+    if !signed {
+        return match quotient {
+            Some(q) => q.to_owned(),
+            None => remainder.to_owned(),
+        };
+    }
+    let negative = ir_test(ir, temps, true, "lt", llvm_ty, remainder, "0");
+    let positive_divisor = ir_test(ir, temps, true, "gt", llvm_ty, divisor, "0");
+    match quotient {
+        // The quotient steps down by one for a positive divisor and up by one for
+        // a negative one, which is `q + 1` or `q - 1`.
+        Some(q) => {
+            let less = ir_bin(ir, temps, "sub", llvm_ty, q, "1");
+            let more = ir_bin(ir, temps, "add", llvm_ty, q, "1");
+            let step = ir_pick(ir, temps, llvm_ty, &positive_divisor, &less, &more);
+            ir_pick(ir, temps, llvm_ty, &negative, &step, q)
+        }
+        // The remainder moves by the divisor's own sign: `r - rhs` under a negative
+        // divisor, `r + rhs` under a positive one.
+        None => {
+            let less = ir_bin(ir, temps, "sub", llvm_ty, remainder, divisor);
+            let more = ir_bin(ir, temps, "add", llvm_ty, remainder, divisor);
+            let step = ir_pick(ir, temps, llvm_ty, &positive_divisor, &more, &less);
+            ir_pick(ir, temps, llvm_ty, &negative, &step, remainder)
+        }
+    }
+}
+
 /// One integer method. `wrapping_*` is the arithmetic at the type's own width —
 /// the width is the definition, so no `nsw`/`nuw` is set — `checked_*` reports
 /// the overflow LLVM's own intrinsics see, and the zero counts are `cttz`/`ctlz`.
@@ -6035,14 +6478,30 @@ fn int_method(
     op: IntMethod,
     value: &str,
     ty: Ty,
+    dest: Ty,
     arg: Option<&Operand>,
+    arg2: Option<&Operand>,
 ) -> Result<String, String> {
-    let Ty::Int(int) = ty else {
-        return Err(format!("an integer method on `{}`", ty.name()));
+    // The receiver names the width, except for the byte-order conversions spelled
+    // as associated functions (`u32::from_le_bytes`), where the answer's own type
+    // is the only place the width appears.
+    let int = match ty {
+        Ty::Int(int) => int,
+        _ => match dest {
+            Ty::Int(int) => int,
+            other => return Err(format!("an integer method on `{}`", other.name())),
+        },
     };
-    let llvm_ty = item.llvm(ty);
+    // Every instruction here is at the answer's own width: for the byte-order
+    // conversions spelled as associated functions the receiver is the byte array,
+    // and naming that array's type would store the answer at the wrong width.
+    let llvm_ty = item.llvm(Ty::Int(int));
     let bits = int.bits();
     let typed_arg = match arg {
+        Some(arg) => Some(value_of(item, arg, temps, ir)?.0),
+        None => None,
+    };
+    let typed_arg2 = match arg2 {
         Some(arg) => Some(value_of(item, arg, temps, ir)?.0),
         None => None,
     };
@@ -6337,6 +6796,316 @@ fn int_method(
             };
             ir.push_str(&format!("  %{widened} = {op} {llvm_ty} %{counted} to i32\n"));
             Ok(format!("%{widened}"))
+        }
+        // ---- rustc's comparisons and the euclidean shapes ----
+        IntMethod::Max | IntMethod::Min => {
+            let other = typed_arg.ok_or_else(|| "a comparison with no second value".to_owned())?;
+            let less = ir_test(ir, temps, int.signed(), "lt", &llvm_ty, value, &other);
+            Ok(match op {
+                IntMethod::Max => ir_pick(ir, temps, &llvm_ty, &less, &other, value),
+                _ => ir_pick(ir, temps, &llvm_ty, &less, value, &other),
+            })
+        }
+        IntMethod::Clamp => {
+            let low = typed_arg.ok_or_else(|| "a clamp with no bounds".to_owned())?;
+            let high = typed_arg2.ok_or_else(|| "a clamp with one bound".to_owned())?;
+            // rustc asserts the bounds before it reads them, and prints both when
+            // they are inverted.
+            let inverted = ir_test(ir, temps, int.signed(), "gt", &llvm_ty, &low, &high);
+            // `printf` has no 128-bit integer to pass through its varargs, so a
+            // bound wider than 64 bits is printed by the panic's own decimal
+            // routine rather than cut down to `i64` — which would print a bound
+            // that is not the one written.
+            if bits > 64 {
+                let signed = if int.signed() { 1 } else { 0 };
+                ir_guard(ir, temps, &inverted, "clamp_wide", &format!("i1 {signed}, i128 {low}, i128 {high}"));
+            } else {
+                let shown_low = as_i64(ir, temps, bits, int.signed(), &low);
+                let shown_high = as_i64(ir, temps, bits, int.signed(), &high);
+                let kind = if int.signed() { "clamp" } else { "clamp_unsigned" };
+                ir_guard(ir, temps, &inverted, kind, &format!("i64 {shown_low}, i64 {shown_high}"));
+            }
+            let below = ir_test(ir, temps, int.signed(), "lt", &llvm_ty, value, &low);
+            let floor = ir_pick(ir, temps, &llvm_ty, &below, &low, value);
+            let above = ir_test(ir, temps, int.signed(), "gt", &llvm_ty, value, &high);
+            Ok(ir_pick(ir, temps, &llvm_ty, &above, &high, &floor))
+        }
+        IntMethod::Midpoint => {
+            // rustc's `midpoint` is `(self + rhs) / 2` — truncated toward zero, not
+            // floored — which cannot overflow. `(a & b) + ((a ^ b) >> 1)` is the
+            // floor of the same quotient, so it is the whole answer where the two
+            // agree and one step low where they do not:
+            //
+            //   * operands of opposite sign: `a + b` cannot overflow, so the
+            //     truncating division is the answer directly;
+            //   * operands of one sign: the floor formula is used, and a negative
+            //     sum that is odd (`(a ^ b) & 1`, the low bits differing) is one
+            //     step below the truncation, so one is added back.
+            //
+            // The shift is logical: in the branch that uses it `a ^ b` is
+            // non-negative, and a narrow signed `>>` is not this lowering's to
+            // trust (the native backend shifts a register that was not sign
+            // extended, at every width below 64).
+            let other = typed_arg.ok_or_else(|| "a midpoint with no second value".to_owned())?;
+            let either = ir_bin(ir, temps, "xor", &llvm_ty, value, &other);
+            let both = ir_bin(ir, temps, "and", &llvm_ty, value, &other);
+            let half = ir_bin(ir, temps, "lshr", &llvm_ty, &either, "1");
+            let floored = ir_bin(ir, temps, "add", &llvm_ty, &both, &half);
+            if !int.signed() {
+                return Ok(floored);
+            }
+            let opposite = ir_test(ir, temps, true, "lt", &llvm_ty, &either, "0");
+            let sum = ir_bin(ir, temps, "add", &llvm_ty, value, &other);
+            let truncated = ir_bin(ir, temps, "sdiv", &llvm_ty, &sum, "2");
+            let low = ir_bin(ir, temps, "and", &llvm_ty, &either, "1");
+            let odd = ir_test(ir, temps, false, "eq", &llvm_ty, &low, "1");
+            let negative = ir_test(ir, temps, true, "lt", &llvm_ty, value, "0");
+            let bump = temps.next();
+            ir.push_str(&format!("  %{bump} = and i1 {odd}, {negative}\n"));
+            let stepped = ir_bin(ir, temps, "add", &llvm_ty, &floored, "1");
+            let same_sign = ir_pick(ir, temps, &llvm_ty, &format!("%{bump}"), &stepped, &floored);
+            Ok(ir_pick(ir, temps, &llvm_ty, &opposite, &truncated, &same_sign))
+        }
+        IntMethod::Signum => {
+            // `(self > 0) - (self < 0)`. rustc has it on the signed widths only.
+            let above = ir_test(ir, temps, true, "gt", &llvm_ty, value, "0");
+            let one = ir_pick(ir, temps, &llvm_ty, &above, "1", "0");
+            let below = ir_test(ir, temps, true, "lt", &llvm_ty, value, "0");
+            Ok(ir_pick(ir, temps, &llvm_ty, &below, "-1", &one))
+        }
+        // ---- the power family ----
+        IntMethod::Pow
+        | IntMethod::WrappingPow
+        | IntMethod::CheckedPow
+        | IntMethod::OverflowingPow
+        | IntMethod::SaturatingPow => {
+            let exp = typed_arg.ok_or_else(|| "a power with no exponent".to_owned())?;
+            let flag = matches!(op, IntMethod::CheckedPow | IntMethod::OverflowingPow | IntMethod::SaturatingPow);
+            let (result, overflow) = emit_pow(temps, ir, &llvm_ty, bits, int.signed(), value, &exp, flag);
+            let overflow = overflow.unwrap_or_else(|| ir_false(ir, temps));
+            match op {
+                IntMethod::CheckedPow => {
+                    let ok = temps.next();
+                    ir.push_str(&format!("  %{ok} = xor i1 {overflow}, true\n"));
+                    wrap_option(temps, ir, &llvm_ty, &ok, result.trim_start_matches('%'))
+                }
+                IntMethod::OverflowingPow => Ok(pair_of(temps, ir, &llvm_ty, &result, &overflow)),
+                IntMethod::SaturatingPow => {
+                    // The extreme a power saturates to is `MIN` for a negative base
+                    // at an odd exponent and `MAX` otherwise.
+                    let saturated = match int.signed() {
+                        true => {
+                            let odd_shift = ir_bin(ir, temps, "and", "i32", &exp, "1");
+                            let odd = temps.next();
+                            ir.push_str(&format!("  %{odd} = icmp ne i32 {odd_shift}, 0\n"));
+                            let negative = ir_test(ir, temps, true, "lt", &llvm_ty, value, "0");
+                            let both = temps.next();
+                            ir.push_str(&format!("  %{both} = and i1 {negative}, %{odd}\n"));
+                            ir_pick(ir, temps, &llvm_ty, &format!("%{both}"), &int.min().to_string(), &int.max().to_string())
+                        }
+                        false => int.max().to_string(),
+                    };
+                    Ok(ir_pick(ir, temps, &llvm_ty, &overflow, &saturated, &result))
+                }
+                _ => Ok(result),
+            }
+        }
+        // ---- division and remainder, in the euclidean and the wrapping shapes ----
+        IntMethod::DivEuclid
+        | IntMethod::RemEuclid
+        | IntMethod::WrappingDiv
+        | IntMethod::WrappingRem
+        | IntMethod::WrappingDivEuclid
+        | IntMethod::WrappingRemEuclid
+        | IntMethod::CheckedRem
+        | IntMethod::CheckedDivEuclid
+        | IntMethod::CheckedRemEuclid
+        | IntMethod::OverflowingDiv
+        | IntMethod::OverflowingRem
+        | IntMethod::SaturatingDiv => {
+            let divisor = typed_arg.ok_or_else(|| "a division with no divisor".to_owned())?;
+            let euclid = matches!(
+                op,
+                IntMethod::DivEuclid
+                    | IntMethod::RemEuclid
+                    | IntMethod::WrappingDivEuclid
+                    | IntMethod::WrappingRemEuclid
+                    | IntMethod::CheckedDivEuclid
+                    | IntMethod::CheckedRemEuclid
+            );
+            let remainder = matches!(
+                op,
+                IntMethod::RemEuclid
+                    | IntMethod::WrappingRem
+                    | IntMethod::WrappingRemEuclid
+                    | IntMethod::CheckedRem
+                    | IntMethod::CheckedRemEuclid
+                    | IntMethod::OverflowingRem
+            );
+            // Only the euclidean shapes panic on `MIN / -1`; `saturating_div`
+            // wraps and then picks the extreme, as rustc's does.
+            let panic_overflow = matches!(op, IntMethod::DivEuclid | IntMethod::RemEuclid);
+            // rustc's `checked_*` answers an empty option for a zero divisor; every
+            // other division in the family panics on one.
+            let checked = matches!(op, IntMethod::CheckedRem | IntMethod::CheckedDivEuclid | IntMethod::CheckedRemEuclid);
+            let (result, overflow) = match euclid {
+                // The euclidean quotient needs both halves of the truncating
+                // answer, quotient first — rustc's `div_euclid` divides before it
+                // takes the remainder, and the overflow it reports is the
+                // division's. The euclidean remainder needs only itself.
+                true => match remainder {
+                    true => {
+                        let (rem, flag) = emit_div(temps, ir, &llvm_ty, int, value, &divisor, true, panic_overflow, !checked);
+                        let adjusted = euclid_adjust(temps, ir, &llvm_ty, int.signed(), value, &divisor, None, &rem);
+                        (adjusted, flag)
+                    }
+                    false => {
+                        let (quotient, flag) = emit_div(temps, ir, &llvm_ty, int, value, &divisor, false, panic_overflow, !checked);
+                        let (rem, _) = emit_div(temps, ir, &llvm_ty, int, value, &divisor, true, panic_overflow, !checked);
+                        let adjusted = euclid_adjust(temps, ir, &llvm_ty, int.signed(), value, &divisor, Some(&quotient), &rem);
+                        (adjusted, flag)
+                    }
+                },
+                false => emit_div(temps, ir, &llvm_ty, int, value, &divisor, remainder, panic_overflow, !checked),
+            };
+            match op {
+                IntMethod::CheckedRem | IntMethod::CheckedDivEuclid | IntMethod::CheckedRemEuclid => {
+                    let ok = temps.next();
+                    ir.push_str(&format!("  %{ok} = xor i1 {overflow}, true\n"));
+                    wrap_option(temps, ir, &llvm_ty, &ok, result.trim_start_matches('%'))
+                }
+                IntMethod::OverflowingDiv | IntMethod::OverflowingRem => {
+                    Ok(pair_of(temps, ir, &llvm_ty, &result, &overflow))
+                }
+                IntMethod::SaturatingDiv => Ok(ir_pick(ir, temps, &llvm_ty, &overflow, &int.max().to_string(), &result)),
+                _ => Ok(result),
+            }
+        }
+        // ---- the bit-level shapes ----
+        IntMethod::NextPowerOfTwo | IntMethod::CheckedNextPowerOfTwo => {
+            // rustc's `one_less_than_next_power_of_two`: the value minus one, smeared
+            // down over the bits below its highest set one, then that plus one.
+            let below_one = ir_test(ir, temps, false, "le", &llvm_ty, value, "1");
+            let mut smeared = ir_bin(ir, temps, "sub", &llvm_ty, value, "1");
+            let mut shift = 1;
+            while shift < bits {
+                let shifted = ir_bin(ir, temps, "lshr", &llvm_ty, &smeared, &shift.to_string());
+                smeared = ir_bin(ir, temps, "or", &llvm_ty, &smeared, &shifted);
+                shift *= 2;
+            }
+            let masked = ir_pick(ir, temps, &llvm_ty, &below_one, "0", &smeared);
+            let step = if int.signed() { "sadd" } else { "uadd" };
+            let pair = temps.next();
+            ir.push_str(&format!(
+                "  %{pair} = call {{ {llvm_ty}, i1 }} @llvm.{step}.with.overflow.i{bits}({llvm_ty} {masked}, {llvm_ty} 1)\n"
+            ));
+            let rounded = temps.next();
+            ir.push_str(&format!("  %{rounded} = extractvalue {{ {llvm_ty}, i1 }} %{pair}, 0\n"));
+            let overflow = temps.next();
+            ir.push_str(&format!("  %{overflow} = extractvalue {{ {llvm_ty}, i1 }} %{pair}, 1\n"));
+            match op {
+                // The overflow is rustc's `attempt to add with overflow`, which this
+                // build's arithmetic does not check; `checked_*` reports it instead.
+                IntMethod::CheckedNextPowerOfTwo => {
+                    let ok = temps.next();
+                    ir.push_str(&format!("  %{ok} = xor i1 %{overflow}, true\n"));
+                    wrap_option(temps, ir, &llvm_ty, &ok, &rounded)
+                }
+                _ => Ok(format!("%{rounded}")),
+            }
+        }
+        IntMethod::SwapBytes => Ok(swap_bytes_of(&llvm_ty, bits, value, temps, ir)),
+        IntMethod::ToLeBytes | IntMethod::ToBeBytes => {
+            // The bytes of the value in memory, which is what the conversion is:
+            // the register is stored at its own width and the answer is the byte
+            // array over it. A big-endian answer is the same store of the swapped
+            // value, so the machine's own byte order never enters into it.
+            let count = bits / 8;
+            let array_ty = format!("[{count} x i8]");
+            let stored = match op {
+                IntMethod::ToLeBytes => value.to_owned(),
+                _ => swap_bytes_of(&llvm_ty, bits, value, temps, ir),
+            };
+            let slot = temps.next();
+            ir.push_str(&format!("  %{slot} = alloca {llvm_ty}\n"));
+            ir.push_str(&format!("  store {llvm_ty} {stored}, ptr %{slot}\n"));
+            let bytes = temps.next();
+            ir.push_str(&format!("  %{bytes} = load {array_ty}, ptr %{slot}\n"));
+            Ok(format!("%{bytes}"))
+        }
+        IntMethod::FromLeBytes | IntMethod::FromBeBytes => {
+            // The reverse reading: the byte array is stored where the integer is
+            // loaded from, and a big-endian one is swapped back afterwards.
+            let count = bits / 8;
+            let array_ty = format!("[{count} x i8]");
+            let bytes = typed_arg.clone().unwrap_or_else(|| value.to_owned());
+            let slot = temps.next();
+            ir.push_str(&format!("  %{slot} = alloca {array_ty}\n"));
+            ir.push_str(&format!("  store {array_ty} {bytes}, ptr %{slot}\n"));
+            let read = temps.next();
+            // The slot is a byte array, so the integer is read at alignment 1
+            // rather than at the alignment the integer type would claim.
+            ir.push_str(&format!("  %{read} = load {llvm_ty}, ptr %{slot}, align 1\n"));
+            match op {
+                IntMethod::FromLeBytes => Ok(format!("%{read}")),
+                _ => Ok(swap_bytes_of(&llvm_ty, bits, &format!("%{read}"), temps, ir)),
+            }
+        }
+        // ---- the sign-aware magnitudes and negations ----
+        IntMethod::WrappingAbs | IntMethod::CheckedAbs | IntMethod::OverflowingAbs | IntMethod::SaturatingAbs => {
+            let magnitude = {
+                let negated = ir_bin(ir, temps, "sub", &llvm_ty, "0", value);
+                let negative = ir_test(ir, temps, true, "lt", &llvm_ty, value, "0");
+                ir_pick(ir, temps, &llvm_ty, &negative, &negated, value)
+            };
+            let lowest = ir_is_minimum(ir, temps, &llvm_ty, value);
+            match op {
+                IntMethod::WrappingAbs => Ok(magnitude),
+                IntMethod::CheckedAbs => {
+                    let ok = temps.next();
+                    ir.push_str(&format!("  %{ok} = xor i1 {lowest}, true\n"));
+                    wrap_option(temps, ir, &llvm_ty, &ok, magnitude.trim_start_matches('%'))
+                }
+                IntMethod::OverflowingAbs => Ok(pair_of(temps, ir, &llvm_ty, &magnitude, &lowest)),
+                _ => Ok(ir_pick(ir, temps, &llvm_ty, &lowest, &int.max().to_string(), &magnitude)),
+            }
+        }
+        IntMethod::CheckedNeg | IntMethod::OverflowingNeg => {
+            let negated = ir_bin(ir, temps, "sub", &llvm_ty, "0", value);
+            let lowest = match int.signed() {
+                true => ir_is_minimum(ir, temps, &llvm_ty, value),
+                // `-x` is not representable for any non-zero unsigned value, so the
+                // overflow is `self != 0` — rustc's `5u32.checked_neg()` is `None`.
+                false => ir_test(ir, temps, false, "ne", &llvm_ty, value, "0"),
+            };
+            match op {
+                IntMethod::CheckedNeg => {
+                    let ok = temps.next();
+                    ir.push_str(&format!("  %{ok} = xor i1 {lowest}, true\n"));
+                    wrap_option(temps, ir, &llvm_ty, &ok, negated.trim_start_matches('%'))
+                }
+                _ => Ok(pair_of(temps, ir, &llvm_ty, &negated, &lowest)),
+            }
+        }
+        IntMethod::OverflowingAdd | IntMethod::OverflowingSub | IntMethod::OverflowingMul => {
+            let other = typed_arg.ok_or_else(|| "an overflowing binary method with no argument".to_owned())?;
+            let step = match (op, int.signed()) {
+                (IntMethod::OverflowingAdd, true) => "sadd",
+                (IntMethod::OverflowingAdd, false) => "uadd",
+                (IntMethod::OverflowingSub, true) => "ssub",
+                (IntMethod::OverflowingSub, false) => "usub",
+                (IntMethod::OverflowingMul, true) => "smul",
+                _ => "umul",
+            };
+            let pair = temps.next();
+            ir.push_str(&format!(
+                "  %{pair} = call {{ {llvm_ty}, i1 }} @llvm.{step}.with.overflow.i{bits}({llvm_ty} {value}, {llvm_ty} {other})\n"
+            ));
+            let result = temps.next();
+            ir.push_str(&format!("  %{result} = extractvalue {{ {llvm_ty}, i1 }} %{pair}, 0\n"));
+            let overflow = temps.next();
+            ir.push_str(&format!("  %{overflow} = extractvalue {{ {llvm_ty}, i1 }} %{pair}, 1\n"));
+            Ok(pair_of(temps, ir, &llvm_ty, &format!("%{result}"), &format!("%{overflow}")))
         }
     }
 }
@@ -7530,8 +8299,111 @@ fn panic_helper(kind: &str) -> String {
              }}\n"
         );
     }
+    // A `clamp` bound wider than 64 bits cannot go through `printf`'s varargs, so
+    // the message is written in pieces and the bounds are printed by the decimal
+    // routine below. `signed` is an argument rather than a second function: a module
+    // can hold a signed and an unsigned wide clamp at once, and one definition is
+    // what keeps that a single helper.
+    if kind == "clamp_wide" {
+        let piece = |name: &str, text: &str| {
+            format!(
+                "@{name} = private unnamed_addr constant [{} x i8] c\"{}\"\n",
+                text.len() + 1,
+                escape_c_string(text)
+            )
+        };
+        let mut out = String::new();
+        out.push_str(&piece(".busty.clamp_wide.head", "thread 'main' panicked at 'min > max. min = "));
+        out.push_str(&piece(".busty.clamp_wide.mid", ", max = "));
+        out.push_str(&piece(".busty.clamp_wide.minus", "-"));
+        out.push_str(&piece(
+            ".busty.clamp_wide.tail",
+            "'\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+        ));
+        out.push_str(
+            r#"define internal void @busty_panic_put_bytes(ptr %text) {
+entry:
+  %err = load ptr, ptr @stderr
+  %written = call i32 @fputs(ptr noundef %text, ptr noundef %err)
+  ret void
+}
+
+define internal void @busty_panic_put_uint128(i128 %v) {
+entry:
+  %buf = alloca [41 x i8]
+  %end = getelementptr inbounds [41 x i8], ptr %buf, i64 0, i64 40
+  store i8 0, ptr %end
+  %p = alloca ptr
+  store ptr %end, ptr %p
+  br label %head
+head:
+  %v1 = phi i128 [ %v, %entry ], [ %q, %head ]
+  %pv = load ptr, ptr %p
+  %ten = urem i128 %v1, 10
+  %digit = trunc i128 %ten to i8
+  %digitc = add i8 %digit, 48
+  %next = getelementptr inbounds i8, ptr %pv, i64 -1
+  store i8 %digitc, ptr %next
+  store ptr %next, ptr %p
+  %q = udiv i128 %v1, 10
+  %zero = icmp eq i128 %q, 0
+  br i1 %zero, label %emit, label %head
+emit:
+  %start = load ptr, ptr %p
+  call void @busty_panic_put_bytes(ptr %start)
+  ret void
+}
+
+define internal void @busty_panic_put_int128(i128 %v) {
+entry:
+  %neg = icmp slt i128 %v, 0
+  br i1 %neg, label %minus, label %plain
+minus:
+  call void @busty_panic_put_bytes(ptr @.busty.clamp_wide.minus)
+  %mag = sub i128 0, %v
+  call void @busty_panic_put_uint128(i128 %mag)
+  ret void
+plain:
+  call void @busty_panic_put_uint128(i128 %v)
+  ret void
+}
+
+define internal void @busty_panic_clamp_wide(i1 %signed, i128 %min, i128 %max) {
+entry:
+  call void @busty_panic_put_bytes(ptr @.busty.clamp_wide.head)
+  br i1 %signed, label %smin, label %umin
+smin:
+  call void @busty_panic_put_int128(i128 %min)
+  br label %mid
+umin:
+  call void @busty_panic_put_uint128(i128 %min)
+  br label %mid
+mid:
+  call void @busty_panic_put_bytes(ptr @.busty.clamp_wide.mid)
+  br i1 %signed, label %smax, label %umax
+smax:
+  call void @busty_panic_put_int128(i128 %max)
+  br label %tail
+umax:
+  call void @busty_panic_put_uint128(i128 %max)
+  br label %tail
+tail:
+  call void @busty_panic_put_bytes(ptr @.busty.clamp_wide.tail)
+  call void @busty_unwind()
+  unreachable
+}
+"#,
+        );
+        return out;
+    }
     let (symbol, message) = match kind {
         "index" => ("busty_panic_index", "index out of bounds: the len is %lu but the index is %lu"),
+        "div" => ("busty_panic_div", "attempt to divide by zero"),
+        "rem" => ("busty_panic_rem", "attempt to calculate the remainder with a divisor of zero"),
+        "div_overflow" => ("busty_panic_div_overflow", "attempt to divide with overflow"),
+        "rem_overflow" => ("busty_panic_rem_overflow", "attempt to calculate the remainder with overflow"),
+        "clamp" => ("busty_panic_clamp", "min > max. min = %ld, max = %ld"),
+        "clamp_unsigned" => ("busty_panic_clamp_unsigned", "min > max. min = %lu, max = %lu"),
         "start" => ("busty_panic_slice_start", "range start index %lu out of range for slice of length %lu"),
         "end" => ("busty_panic_slice_end", "range end index %lu out of range for slice of length %lu"),
         _ => ("busty_panic_slice_order", "slice index starts at %lu but ends at %lu"),
