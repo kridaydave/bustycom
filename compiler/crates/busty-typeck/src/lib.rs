@@ -6352,15 +6352,22 @@ self.is_place(base)
         };
         let left = self.check_expr(left, hint)?;
         let left_ty = self.representative(left.ty);
+        // An operator on a type whose impl the crate wrote is that impl's method,
+        // and the right operand is its argument: it is checked against the
+        // parameter the impl declared, so `a + 300i64` is E0308 and not a struct
+        // read out of an integer's bytes.
+        let dispatched = self.operator_dispatch_target(op, left_ty);
+        let argument_ty = dispatched.as_ref().map(|(_, _, shape, _)| shape.params.get(1).copied());
         // An `Option` on the left names the right-hand side's payload: `next() !=
         // Some("rustc 1")` has nothing else to take the `Some`'s type from.
-        let right = match left_ty {
-            Ty::Option { .. } => self.check_expr(right, Some(left_ty))?,
+        let right = match (&dispatched, left_ty) {
+            (Some(_), _) => self.check_expr(right, argument_ty.flatten())?,
+            (None, Ty::Option { .. }) => self.check_expr(right, Some(left_ty))?,
             // A settled integer on the left names what the right one is: `n < 1 <<
             // 83` on a `u128` is a `u128` shift, and the literal on either side
             // takes the other's width rather than the fallback. A shift's count is
             // the exception — it is any integer type — so it is left to itself.
-            Ty::Int(_) if !matches!(op, BinOp::Shl | BinOp::Shr) => self.check_expr(right, Some(left_ty))?,
+            (None, Ty::Int(_)) if !matches!(op, BinOp::Shl | BinOp::Shr) => self.check_expr(right, Some(left_ty))?,
             _ => self.check_expr(right, None)?,
         };
         let right_ty = self.representative(right.ty);
@@ -6481,8 +6488,9 @@ self.is_place(base)
         // `a | b` is `BitOr::bitor(a, b)`, receiver by value, and the answer is the
         // impl's `Output`. Numbers and `bool`s have no impl row and fall through to
         // the instructions below.
-        if let Some((callee, inst, shape, found)) = self.operator_dispatch_target(op, left_ty) {
-            let receiver = match self.coerce(span, shape.params.first().copied().unwrap_or(left_ty), left) {
+        if let Some((callee, inst, shape, found)) = dispatched {
+            let receiver_ty = shape.params.first().copied().unwrap_or(left_ty);
+            let receiver = match self.coerce(span, receiver_ty, left) {
                 Ok(checked) => checked,
                 Err(()) => return Err(()),
             };
@@ -6491,6 +6499,21 @@ self.is_place(base)
                 Ok(checked) => checked,
                 Err(()) => return Err(()),
             };
+            // `coerce` answers a type it cannot convert unchanged, so it accepts a
+            // mismatch it should reject; the operands are judged against the
+            // parameters the impl declared, which is what makes a mismatched
+            // operand rustc's E0308 rather than a reinterpreted value.
+            for (want, got) in [(receiver_ty, receiver.ty), (argument_ty, argument.ty)] {
+                if self.unify(want, got).is_none() {
+                    let (want, got) = (self.shown(want), self.shown(got));
+                    self.diags.error(
+                        Code::TYPE_MISMATCH,
+                        span,
+                        format!("mismatched types: expected `{want}`, found `{got}`"),
+                    );
+                    return Err(());
+                }
+            }
             if self.check_own_bounds(&found, &inst, span).is_err() {
                 return Err(());
             }
