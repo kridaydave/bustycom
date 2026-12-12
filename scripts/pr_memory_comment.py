@@ -82,7 +82,8 @@ def _md5(path):
 
 
 def _mb(kb):
-    return None if kb is None else "%.1f MB" % (kb / 1000.0)
+    """A peak, or an em dash: a cell with no reading must not print `None`."""
+    return "—" if kb is None else "%.1f MB" % (kb / 1000.0)
 
 
 def _load(arm):
@@ -332,15 +333,18 @@ def _dependencies(facts, payload, sha, run_url):
         lines.append("- 1-minute load as each arm started: " + ", ".join(loads))
         noise = (payload.get("host") or {}).get("noise") or {}
         before = noise.get("before") or {}
-        after = ("after it `%s`" % noise.get("level"))
+        after = ("after it `%s`" % (noise.get("level") or "unstated"))
         if noise.get("level") == "busy":
             after += ", because our own compiles sit in the 1-minute average"
         load = before.get("load") or {}
-        lines.append("- host noise before the sweep `%s`: load1 %s on %s threads (%s per "
-                     "thread), %s — which is why the ratio is the paired one: the two "
-                     "arms alternate within each rep"
-                     % (before.get("level"), load.get("load1"), load.get("threads"),
-                        load.get("normalized"), after))
+        threads = load.get("threads")
+        where = ("%s thread%s" % (threads, "" if threads == 1 else "s")
+                 if threads is not None else "an unstated number of threads")
+        if load.get("normalized") is not None:
+            where += " (%s per thread)" % load["normalized"]
+        lines.append("- host noise before the sweep `%s`: load1 %s on %s, %s — which is why "
+                     "the ratio is the paired one: the two arms alternate within each rep"
+                     % (before.get("level") or "unstated", load.get("load1") or "—", where, after))
         lines.append("- reps %s measured (+%s warmup) per arm, order alternating, ratio = median "
                      "of the paired per-rep ratios; both arms given one identical argv per rung"
                      % (payload.get("reps"), payload.get("warmup")))

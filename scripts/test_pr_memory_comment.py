@@ -127,6 +127,34 @@ class Rendering(unittest.TestCase):
         self.assertIn("link-path", body)
         self.assertIn("judged on the tier rungs", body)
 
+    def test_a_peak_that_was_not_read_is_an_em_dash_not_none(self):
+        row = _row()
+        row["arms"]["bustc"]["median_kb"] = None
+        row["arms"]["bustc"]["median_mb"] = None
+        body = self.render(_payload([row]))
+        self.assertNotIn("None", body)
+        self.assertIn("| — |", body)
+
+    def test_a_sparse_artifact_prints_no_word_none(self):
+        """Every unreadable fact is an em dash or is omitted, never `None`."""
+        payload = _payload([_row()])
+        payload["host"] = {"noise": {"level": None, "before": {"level": None,
+                                                             "load": {"load1": None}}}}
+        payload["bustc"] = {"path": "/nonexistent/bustc"}
+        payload["rustc"] = {}
+        for arm in ("rustc", "bustc"):
+            payload["rows"][0]["arms"][arm]["median_kb"] = None
+            payload["rows"][0]["arms"][arm]["process_peak_kb"] = [None]
+            payload["rows"][0]["arms"][arm]["load1_before"] = None
+        body = self.render(payload)
+        self.assertNotIn("None", body)
+
+    def test_one_thread_is_a_thread(self):
+        payload = _payload([_row()])
+        payload["host"]["noise"]["before"]["load"] = {"load1": 0.2, "threads": 1,
+                                                      "normalized": 0.2}
+        self.assertIn("on 1 thread (", self.render(payload))
+
     def test_a_refusal_is_could_not_measure_with_the_reason_not_a_zero(self):
         body = self.render(_payload([_row(status="refused")]))
         self.assertIn("could not measure", body)
@@ -247,6 +275,19 @@ class Workflow(unittest.TestCase):
         self.assertGreaterEqual(job.count("continue-on-error: true"), 2,
                                 "the measuring and posting steps both carry it")
         self.assertIn("if: github.event_name == 'pull_request'", job)
+
+    def test_the_row_names_the_head_and_not_the_merge_commit(self):
+        # `GITHUB_SHA` on a `pull_request` is the merge commit, so a comment built
+        # from it sent a reader to a checkout they cannot fetch.
+        _, job = self.job()
+        self.assertIn("github.event.pull_request.head.sha || github.sha", job)
+        self.assertIn('--sha "$HEAD_SHA"', job)
+        self.assertNotIn('--sha "$GITHUB_SHA"', job)
+
+    def test_a_broken_build_stays_a_red_check(self):
+        _, job = self.job()
+        build = job.split("- name: Build the compiler this row measures")[1].split("- name:")[0]
+        self.assertNotIn("continue-on-error", build)
 
     def test_the_rendered_body_is_what_gets_posted(self):
         _, job = self.job()
