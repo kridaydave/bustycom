@@ -732,6 +732,39 @@ fn include_bytes_carries_high_bytes_exactly() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The same contract at the boundaries the first blob does not reach: a high byte
+/// at the *last* index, a length that is not a word multiple, and a `0xc3 0x28`
+/// pair that is not a UTF-8 sequence at all. A fold that round-tripped the file
+/// through text would either widen the buffer (0xc3 becoming 0xc3 0x83) or
+/// substitute U+FFFD's three bytes for the invalid lead; either one moves the
+/// length, and a blob whose high byte sits at the end is the one where an
+/// off-by-one in the literal's own length shows up as a value rather than a crash.
+#[test]
+fn include_bytes_carries_a_high_byte_at_the_end() {
+    let dir = scratch("include-bytes-tail");
+    let blob: [u8; 9] = [0xff, 0x00, 0xee, 0x41, 0x7f, 0xc3, 0x28, 0x9f, 0x81];
+    std::fs::write(dir.join("tail.bin"), blob).expect("the blob");
+    std::fs::write(
+        dir.join("bt.rs"),
+        "fn main() {\n    let blob = include_bytes!(\"tail.bin\");\n    println!(\"{}\", blob.len());\n    let mut i = 0;\n    while i < blob.len() {\n        println!(\"{}\", blob[i]);\n        i += 1;\n    }\n}\n",
+    )
+    .expect("a source file");
+    let out = Command::new(bustc())
+        .current_dir(&dir)
+        .args(["--crate-name", "bt", "--edition=2024", "--crate-type", "bin", "--emit=link", "-o", "bt"])
+        .arg("bt.rs")
+        .output()
+        .expect("bustc runs");
+    assert_eq!(out.status.code(), Some(0), "bustc builds it: {}", String::from_utf8_lossy(&out.stderr));
+    let ran = Command::new(dir.join("bt")).output().expect("the produced binary runs");
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout),
+        "9\n255\n0\n238\n65\n127\n195\n40\n159\n129\n",
+        "every byte is the file's own, the tail's 0x81 included"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `include_str!` refuses a file that is not valid UTF-8 by name: the bytes
 /// `hello` then `0xff 0xfe`. Nothing in the corpus can hold those bytes (it must
 /// stay valid UTF-8), so without this a fold that accepted non-UTF-8 text would go
