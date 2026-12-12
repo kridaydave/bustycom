@@ -594,6 +594,9 @@ pub struct Builtins {
     pub ordering: Option<DefId>,
     /// `std::sync::Arc`, `Mutex`, `MutexGuard`, `OnceLock`.
     pub arc: Option<DefId>,
+    /// `std::rc::Rc` and `std::rc::Weak`.
+    pub rc: Option<DefId>,
+    pub rc_weak: Option<DefId>,
     pub mutex: Option<DefId>,
     pub mutex_guard: Option<DefId>,
     pub once_lock: Option<DefId>,
@@ -630,10 +633,12 @@ pub struct Builtins {
 
 impl Builtins {
     /// The template defs, paired with what each one is.
-    pub fn templates(&self) -> [(Option<DefId>, BuiltinKind); 11] {
+    pub fn templates(&self) -> [(Option<DefId>, BuiltinKind); 13] {
         [
             (self.ordering, BuiltinKind::Ordering),
             (self.arc, BuiltinKind::Arc),
+            (self.rc, BuiltinKind::Rc),
+            (self.rc_weak, BuiltinKind::Weak),
             (self.mutex, BuiltinKind::Mutex),
             (self.mutex_guard, BuiltinKind::MutexGuard),
             (self.once_lock, BuiltinKind::OnceLock),
@@ -7676,6 +7681,8 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     };
     let ordering = lookup(res, &["std", "sync", "atomic", "Ordering"]);
     let arc = lookup(res, &["std", "sync", "Arc"]);
+    let rc = lookup(res, &["std", "rc", "Rc"]);
+    let rc_weak = lookup(res, &["std", "rc", "Weak"]);
     let mutex = lookup(res, &["std", "sync", "Mutex"]);
     let mutex_guard = lookup(res, &["std", "sync", "MutexGuard"]);
     let once_lock = lookup(res, &["std", "sync", "OnceLock"]);
@@ -7695,6 +7702,8 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     let char_is_alphanumeric = lookup_value(res, &["core", "fmt", "is_alphanumeric_char"]);
     res.builtins.ordering = ordering;
     res.builtins.arc = arc;
+    res.builtins.rc = rc;
+    res.builtins.rc_weak = rc_weak;
     res.builtins.mutex = mutex;
     res.builtins.mutex_guard = mutex_guard;
     res.builtins.once_lock = once_lock;

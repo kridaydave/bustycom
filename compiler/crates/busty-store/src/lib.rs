@@ -16,6 +16,12 @@ use busty_span::{BytePos, FileId, Footprint, Span};
 pub enum BuiltinKind {
     Ordering,
     Arc,
+    /// `std::rc::Rc`: one allocation, a strong count and a weak count, and the
+    /// value past both of them is at the block's own address.
+    Rc,
+    /// `std::rc::Weak`: a handle counted in the weak count, with no value of its
+    /// own, and a null block for `Weak::new`.
+    Weak,
     Mutex,
     MutexGuard,
     OnceLock,

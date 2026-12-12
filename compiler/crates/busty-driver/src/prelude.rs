@@ -105,6 +105,126 @@ pub mod std {
         }
     }
 
+    /// `std::rc`: one allocation, a strong count, a weak count, and the value.
+    ///
+    /// The block is `{ value: T, strong: i64, weak: i64 }`, with the two counts
+    /// past the value at a multiple of eight so the value's address is the
+    /// block's. `Rc::new` writes one strong count and one weak count — the
+    /// implicit weak every strong handle owns, which is what keeps a `Weak`'s
+    /// block alive after the last `Rc` is gone — `downgrade` adds a weak count,
+    /// `upgrade` takes a strong one only while some strong handle is alive, and
+    /// dropping the last strong handle runs the value's own glue and then gives
+    /// up the implicit weak. The weak count reaching zero returns the block to
+    /// the allocator, which is the only thing `Weak`'s own drop can do.
+    ///
+    /// The counters are plain integers, not atomics: an `Rc` is not `Sync`, so
+    /// there is no second thread whose ordering they would have to answer.
+    ///
+    /// `Rc::get_mut`/`make_mut`/`try_unwrap` are **not here**, and that is a
+    /// front-end wall rather than a gap: each returns a reference to the type
+    /// parameter's value (`&mut T`, `T` out of a shared handle), and a function
+    /// returning a reference to a *type parameter* is refused by this build. A
+    /// program that needs one meets a name that is not declared rather than a
+    /// count that lies.
+    pub mod rc {
+        pub use crate::std::option::Option;
+
+        pub struct Rc<T> {
+            p: __ptr<T>,
+        }
+
+        impl<T> Rc<T> {
+            pub fn new(value: T) -> Self {
+                __busty_rc_new(value)
+            }
+
+            pub fn clone(this: &Rc<T>) -> Self {
+                __busty_rc_clone(this)
+            }
+
+            pub fn strong_count(this: &Rc<T>) -> usize {
+                __busty_rc_strong_count(this)
+            }
+
+            pub fn weak_count(this: &Rc<T>) -> usize {
+                __busty_rc_weak_count(this)
+            }
+
+            pub fn downgrade(this: &Rc<T>) -> Weak<T> {
+                __busty_rc_downgrade(this)
+            }
+
+            pub fn ptr_eq(a: &Rc<T>, b: &Rc<T>) -> bool {
+                __busty_rc_ptr_eq(a, b)
+            }
+        }
+
+        pub struct Weak<T> {
+            p: __ptr<T>,
+        }
+
+        impl<T> Weak<T> {
+            pub fn new() -> Self {
+                __busty_weak_new()
+            }
+
+            /// `Some` only while some strong handle is alive. The read and the
+            /// count are one backend instruction pair and a single thread cannot
+            /// split them, which is what makes the answer exact.
+            pub fn upgrade(&self) -> Option<Rc<T>> {
+                __busty_weak_upgrade(self)
+            }
+
+            pub fn strong_count(&self) -> usize {
+                __busty_weak_strong_count(self)
+            }
+
+            pub fn weak_count(&self) -> usize {
+                __busty_weak_weak_count(self)
+            }
+        }
+
+        fn __busty_rc_new<T>(value: T) -> Rc<T> {
+            loop {}
+        }
+
+        fn __busty_rc_clone<T>(this: &Rc<T>) -> Rc<T> {
+            loop {}
+        }
+
+        fn __busty_rc_strong_count<T>(this: &Rc<T>) -> usize {
+            loop {}
+        }
+
+        fn __busty_rc_weak_count<T>(this: &Rc<T>) -> usize {
+            loop {}
+        }
+
+        fn __busty_rc_downgrade<T>(this: &Rc<T>) -> Weak<T> {
+            loop {}
+        }
+
+        fn __busty_rc_ptr_eq<T>(a: &Rc<T>, b: &Rc<T>) -> bool {
+            loop {}
+        }
+
+        fn __busty_weak_new<T>() -> Weak<T> {
+            loop {}
+        }
+
+        fn __busty_weak_upgrade<T>(this: &Weak<T>) -> Option<Rc<T>> {
+            loop {}
+        }
+
+        fn __busty_weak_strong_count<T>(this: &Weak<T>) -> usize {
+            loop {}
+        }
+
+        fn __busty_weak_weak_count<T>(this: &Weak<T>) -> usize {
+            loop {}
+        }
+    }
+
     pub mod sync {
         pub mod atomic {
             pub use crate::std::result::Result;
