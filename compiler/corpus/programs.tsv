@@ -145,5 +145,10 @@ p_io_result_alias	`std::io::Result<T>` is a public type alias for the prelude `R
 p_include_data	`include_str!`/`include_bytes!` read files beside the source at compile time — text with and without a trailing newline, and a binary blob with a zero byte
 p_include_stmt	`include!` at statement position splices a single expression into the block
 p_alias_import	`use m::Pair;` binds a type alias and a use expands through it
+p_ref_return_generic	a function returning `&T`/`&mut T` for a type parameter, sourced from a reference parameter, with the writes going through the returned reference
+p_zst_enum_payload	a zero-sized payload in an enum variant (`Result<T, Unit>`, `Option<Unit>`), whose tag is the whole value
+p_ref_return_plain	`fn f(p: &P) -> &P { p }` — the concrete reference return a parameter supplies, which replaces the retired `ref_return` refusal
 p40_user_iterator	the user-implementable iterator protocol: a struct with its own `impl Iterator` walked by `for`, by `while let` and by `?`, a struct item, an empty iterator whose body never runs, `break`/`continue` inside a walk of the user's `next`, and `impl DoubleEndedIterator`/`FusedIterator` walked backwards by `it.rev()` — by hand and behind an `I: DoubleEndedIterator<Item = u32>` bound
 p_alias_default_param	`type Res<T, E = Boom> = Result<T, E>;` takes its default in a one-argument use, the obvious two-argument use writes it, and a bare `Row` defaults every parameter
+p41_range_value_for	a `for` over a range value held in a local (`r = 0..4`) walks the counter the range names, with the bounds read from two locals as well as written in place
+asm_comment_barrier	an `asm!` block whose template is only a comment, over one `inout(reg)` place — the optimisation barrier `zmij` writes, which the program reads back unchanged

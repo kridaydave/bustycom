@@ -449,6 +449,11 @@ def _run_arm(compiler, entry, index, out_dir, timeout):
         "tree_pss_kb": rec.get("tree_pss_kb"),
         "tree_samples": rec.get("tree_samples"),
         "wall_ms": rec.get("wall_ms"),
+        # `wait4`'s own-time for this process: every thread it ran, no child it
+        # waited on. The pair to `wall_ms`, which carries a linker on a bin rung.
+        "user_ms": rec.get("user_ms"),
+        "sys_ms": rec.get("sys_ms"),
+        "cpu_ms": rec.get("cpu_ms"),
         "load_before": {"load1": load.get("load1"), "load5": load.get("load5")},
         "bytes": os.path.getsize(path) if os.path.exists(path) else None,
         # The head, for a reader, and the path to the whole stream, which is what
@@ -542,6 +547,11 @@ def _arm_summary(runs):
         "tree_samples": [r.get("tree_samples") for r in kept],
         "wall_ms": [r.get("wall_ms") for r in kept],
         "wall_median_ms": round(_median([r.get("wall_ms") for r in kept]) or 0, 1),
+        # The compiler process's own CPU, from `wait4`'s rusage: every thread it ran,
+        # and none of the children it waited on. The pair to `wall_ms`, which is the
+        # elapsed time from spawn to exit and therefore carries a linker on a bin rung.
+        "cpu_ms": [r.get("cpu_ms") for r in kept],
+        "cpu_median_ms": round(_median([r.get("cpu_ms") for r in kept]) or 0, 1),
         # The 1-minute load as each rep of this arm started: the number a reader
         # checks before believing the arm was measured on a quiet host.
         "load1_before": _range_of([(r.get("load_before") or {}).get("load1") for r in kept]),
@@ -602,12 +612,22 @@ def refusal_of(runs):
             "wall_ms": stopped.get("wall_ms")}
 
 
-def ratio_of(rustc_peaks, bustc_peaks):
+def _suffix(unit):
+    """The key suffix for a unit: `kb` and `ms` carry on the names the artifact already
+    used, so a reader that keyed on `noise_floor_kb` keeps finding it."""
+    return {"kB": "kb", "ms": "ms"}.get(unit, unit.lower())
+
+
+def ratio_of(rustc_peaks, bustc_peaks, unit="kB"):
     """The paired ratio, refused when it sits inside the instrument's own noise.
 
     `pairs` are rep i to rep i, so drift across the sweep moves both arms and
     the ratio stays the ratio. The floor is the wider arm's run-to-run spread,
     carried into ratio space below.
+
+    `unit` names what the series is in -- `kB` for a peak, `ms` for a time -- so a
+    refusal message quotes the quantity it is about instead of calling a wall time
+    a number of kilobytes.
     """
     pairs = [(r, b) for r, b in zip(rustc_peaks, bustc_peaks) if r and b]
     if len(pairs) < 2:
@@ -632,8 +652,8 @@ def ratio_of(rustc_peaks, bustc_peaks):
         "range": [round(ratios[0], 3), round(ratios[-1], 3)],
         "paired_reps": len(pairs),
         "pairing": "rep i to rep i, interleaved and order-alternating",
-        "diff_median_kb": round(statistics.median(diffs), 1),
-        "noise_floor_kb": round(floor_kb, 1),
+        ("diff_median_%s" % _suffix(unit)): round(statistics.median(diffs), 1),
+        ("noise_floor_%s" % _suffix(unit)): round(floor_kb, 1),
         "ratio_floor": round(ratio_floor, 3) if ratio_floor else None,
         "claimable": True,
         "resolved": True,
@@ -649,19 +669,21 @@ def ratio_of(rustc_peaks, bustc_peaks):
         out["claimable"] = False
         out["resolved"] = False
         out["refused"] = (
-            "the paired difference (%s kB) is inside the run-to-run floor (%s kB): "
-            "this instrument cannot resolve it" % (round(med_diff, 1), round(floor_kb, 1)))
+            "the paired difference (%s %s) is inside the run-to-run floor (%s %s): "
+            "this instrument cannot resolve it"
+            % (round(med_diff, 1), unit, round(floor_kb, 1), unit))
     elif med_diff <= 0:
         out["claimable"] = False
+        noun = "peak" if unit == "kB" else "time"
         out["refused"] = (
-            "bustc's peak is %s kB above rustc's (ratio %s): the difference is resolved, "
+            "bustc's %s is %s %s above rustc's (ratio %s): the difference is resolved, "
             "and it is the wrong way -- the bar is bustc below rustc"
-            % (round(-med_diff, 1), round(med, 3)))
+            % (noun, round(-med_diff, 1), unit, round(med, 3)))
     elif ratio_floor and med <= ratio_floor:
         out["claimable"] = False
-        out["refused"] = ("the ratio %s is at or below the noise floor %s (1 + %s kB / %s kB)"
-                          % (round(med, 3), round(ratio_floor, 3), round(floor_kb, 1),
-                             round(b_median, 1)))
+        out["refused"] = ("the ratio %s is at or below the noise floor %s (1 + %s %s / %s %s)"
+                          % (round(med, 3), round(ratio_floor, 3), round(floor_kb, 1), unit,
+                             round(b_median, 1), unit))
     return out
 
 
@@ -776,6 +798,15 @@ def measure(entries, bustc, reps, warmup, out_dir, timeout, budget, deadline,
             # verdict beside it -- a rung that links cannot carry a child into a
             # claim about a compiler, and a rung that links nothing has one number.
             row["own_ratio"] = ratio_of(*_peaks(row["arms"], "process"))
+            # The same two bases for time. `cpu_ratio` is the compilers' own CPU against
+            # each other; `wall_ratio` is spawn-to-exit, which on a rung that links
+            # carries the system linker both arms run. Neither is gated: a shared runner's
+            # wall moves by several percent between reps, and this file's job is to
+            # publish what it measured with the spread beside it.
+            row["cpu_ratio"] = ratio_of(row["arms"]["rustc"]["cpu_ms"],
+                                        row["arms"]["bustc"]["cpu_ms"], unit="ms")
+            row["wall_ratio"] = ratio_of(row["arms"]["rustc"]["wall_ms"],
+                                         row["arms"]["bustc"]["wall_ms"], unit="ms")
             if attribute:
                 row["attribution"] = attribution(entry, bustc,
                                                  os.path.join(sub, "attribution"), timeout)
@@ -1224,11 +1255,16 @@ def _text(payload):
         own = (row.get("own_ratio") or {}).get("value")
         tree = (row.get("ratio") or {}).get("value")
         bustc_cell = "-" if bb.get("partial") or not bb.get("median_mb") else "%.1f" % bb["median_mb"]
-        out.append("%-14s %7d lines  rustc %8s MB  bustc %8s MB  own %s  tree %s  %s"
+        cpu = (row.get("cpu_ratio") or {}).get("value")
+        wall = (row.get("wall_ratio") or {}).get("value")
+        out.append("%-14s %7d lines  rustc %8s MB  bustc %8s MB  own %s  tree %s  "
+                   "cpu %s  wall %s  %s"
                    % (row["input"], row["lines"],
                       "-" if not rr.get("median_mb") else "%.1f" % rr["median_mb"],
                       bustc_cell, "-" if not own else "%.2fx" % own,
-                      "-" if not tree else "%.2fx" % tree, row["status"]))
+                      "-" if not tree else "%.2fx" % tree,
+                      "-" if not cpu else "%.2fx" % cpu,
+                      "-" if not wall else "%.2fx" % wall, row["status"]))
         if row["status"] in ("refused", "timeout"):
             out.append("               %s: %s" % (row["status"], _stop_line(row)))
         elif (row.get("own_ratio") or {}).get("refused"):

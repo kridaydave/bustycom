@@ -164,7 +164,12 @@ comparison. Neither is a discovery.
 | `p_include_data` | `include_str!`/`include_bytes!` read files beside the source at compile time — text with and without a trailing newline, and a binary blob with a zero byte |
 | `p_include_stmt` | `include!` at statement position splices a single expression into the block |
 | `p_alias_import` | `use m::Pair;` binds a type alias and a use expands through it |
+| `p_ref_return_generic` | a function returning `&T`/`&mut T` for a type parameter, sourced from a reference parameter, with the writes going through the returned reference |
+| `p_zst_enum_payload` | a zero-sized payload in an enum variant (`Result<T, Unit>`, `Option<Unit>`), whose tag is the whole value |
+| `p_ref_return_plain` | `fn f(p: &P) -> &P { p }` — the concrete reference return a parameter supplies, which replaces the retired `ref_return` refusal |
+| `p40_user_iterator` | the user-implementable iterator protocol: a struct with its own `impl Iterator` walked by `for`, by `while let` and by `?`, a struct item, an empty iterator whose body never runs, `break`/`continue` inside a walk of the user's `next`, and `impl DoubleEndedIterator`/`FusedIterator` walked backwards by `it.rev()` — by hand and behind an `I: DoubleEndedIterator<Item = u32>` bound |
 | `p_alias_default_param` | `type Res<T, E = Boom> = Result<T, E>;` takes its default in a one-argument use, the obvious two-argument use writes it, and a bare `Row` defaults every parameter |
+| `p41_range_value_for` | a `for` over a range value held in a local (`r = 0..4`) walks the counter the range names, with the bounds read from two locals as well as written in place |
 
 <!-- /corpus:programs -->
 
@@ -1431,10 +1436,13 @@ because they are runtime behaviour this layer deliberately does not implement:
   alloc crate. A re-export names the same `DefId`; that is what makes
   `use core::result::Result;` bind the prelude's own `Result` rather than a second
   type spelled the same, and `conformance/corpus/crate/core_result_same_type.rs`
-  crosses the spellings in one program to hold it. `core::option::Option` is
-  deliberately still refused by name: `Option` exists here twice — the declared
-  enum and the builtin tag-and-payload — and importing the name binds the enum,
-  which does not unify with a `Some(..)` value (TBE-414).
+  crosses the spellings in one program to hold it.
+  `core::option::Option` was the last name to join them and joined by the same
+  `pub use`: until `Option` was one type (#336) the builtin tag-and-payload and the
+  declared enum sat side by side, so importing the name bound a type a `Some(..)`
+  value did not answer (TBE-414). `conformance/corpus/crate/option_same_type.rs`
+  now crosses that identity in both directions, and `crate/option_glob.rs` holds
+  the glob.
 - **`std::sync` excludes nothing and runs no destructors.** Every program in this
   corpus is single-threaded, so what the sync types buy here is ordering, not
   concurrency, and the build says so rather than pretending:
