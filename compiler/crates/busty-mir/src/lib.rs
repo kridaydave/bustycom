@@ -4724,7 +4724,7 @@ mod tests {
         let mut store = Store::new();
         let mut diags = Diags::new();
         let file = busty_syntax::ParsedFile { file: busty_span::FileId(0), items: Vec::new(), attrs: Vec::new() };
-        let res = busty_resolve::register(&mut store, &[file], Default::default(), &Default::default(), &mut diags);
+        let res = busty_resolve::register(&mut store, &[file], Default::default(), &Default::default(), &[], &mut diags);
         assert!(!diags.has_errors(), "an empty crate resolves without diagnostics: {:?}", diags.items());
         (store, res)
     }
