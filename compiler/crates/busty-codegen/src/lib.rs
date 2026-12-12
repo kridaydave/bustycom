@@ -1239,7 +1239,14 @@ impl LlvmBackend {
                 .iter()
                 .map(|ty| match ty {
                     Ty::Unit => "{}".to_owned(),
-                    other => item.llvm(*other),
+                    // A zero-sized field is a member with no value too: `void` is
+                    // only allowed as a function result, so a `{ void, i16 }` row
+                    // is a module clang rejects while the value it describes has a
+                    // layout like any other (`{ {}, i16 }`).
+                    other => match item.llvm(*other) {
+                        llvm if llvm == "void" => "{}".to_owned(),
+                        llvm => llvm,
+                    },
                 })
                 .collect();
             ir.push_str(&format!("%adt{def} = type {{ {} }}\n", members.join(", ")));
