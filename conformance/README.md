@@ -44,10 +44,14 @@ Every other `.rs` file must be reachable from `main.rs` through a `mod name;`
 declaration, resolved as `name.rs` or `name/mod.rs` in the module directory of the
 file that declares it — the declaring file's own directory for `mod.rs`, a directory
 named after its stem for any other file, and one more directory level for every
-inline `mod name { … }` above the declaration. An unreachable file is an error,
+inline `mod name { … }` above the declaration — or through an item-level
+`include!`, either one string literal or a `concat!` of them, resolved from the
+directory of the file that writes the invocation. An unreachable file is an error,
 because neither compiler would compile it and the case would count a file it never
-read. A case directory holds `.rs` files and the directories its modules live in, and
-nothing else. One directory is one case, whatever it holds.
+read. The `include!(concat!(env!("OUT_DIR"), …))` shape cannot be a case: the rig
+writes no build script, so no `OUT_DIR` exists to fold. A case directory holds
+`.rs` files and the directories its modules live in, and nothing else. One directory
+is one case, whatever it holds.
 
 Nothing under `corpus/` is invisible. A `.rs` file anywhere but
 `corpus/<category>/<name>.rs` or inside `corpus/<category>/<name>/` — at the root, or
