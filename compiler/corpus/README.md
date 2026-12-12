@@ -699,7 +699,9 @@ because they are runtime behaviour this layer deliberately does not implement:
   thing to fix and the reader is owed one place to start. A repeat's count is *not*
   a written length and is not held to 65535: `[v; N]` is one value and one length,
   and codegen fills the array with a loop, so `llc` is handed one store rather than
-  a node per element. A repeat's count is held to `busty_store::MAX_REPEAT_LEN`,
+  a node per element (`llvm`, the alternate backend, hands its module to clang and
+  keeps the 65535 bound, refusing an over-long array by name instead of crashing the
+  pass). A repeat's count is held to `busty_store::MAX_REPEAT_LEN`,
   1048576 — `conformance/corpus/arrays/large_byte_repeat.rs` is a 524288-element
   byte repeat whose elements read back at both ends, in the middle and in a full
   sum, `conformance/corpus/arrays/large_i64_repeat.rs` is 100000 eight-byte
@@ -716,9 +718,14 @@ because they are runtime behaviour this layer deliberately does not implement:
   `conformance/corpus/arrays/repeat_bytes_over_bound.rs` (`[0u16; 524289]`, two
   bytes past it, rustc runs it), and the shape that made the byte bound necessary —
   a 520-byte `Copy` struct repeated 1048576 times, 545 MB of array — is the pin
-  `refusals/repeat_bytes_too_large.rs`. Several large repeats in one frame still add
-  up: the ceiling bounds one array value, and the frame it lands in is the backend's
-  to keep in range. The aggregate measure above is the one this
+  `refusals/repeat_bytes_too_large.rs`. Several large repeats in one frame add up,
+  and what catches that is the *frame* bound: `native::lower`'s `MAX_FRAME_BYTES`
+  (5 MiB of a default 8 MiB stack, leaving three for the caller chain) refuses a
+  function whose whole frame is past what a stack holds, where each array on its own
+  was inside the byte ceiling — `conformance/corpus/arrays/frame_over_budget.rs` is
+  two 1 MiB repeats, refused by name. That case is a refusal `rustc` does not make
+  (rustc frames the same two arrays at 2 MiB and runs them), so it is a deliberate
+  surface loss stated here rather than a claim about rustc. The aggregate measure above is the one this
   written bound is still exercised against; a 1M-element shape of each refused kind
   was measured to assemble in 0.25 s on the native backend, so a wave that
   re-measures the written bound — and this paragraph with it — is planned rather

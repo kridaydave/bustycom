@@ -1266,6 +1266,29 @@ pub fn lower_define(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str, 
     Ok(fnout)
 }
 
+/// The largest frame this backend lays out, in bytes.
+///
+/// A frame is the local slots plus the temp pool, and a program asks for it at run
+/// time: past the stack the process was given, the prologue's page-by-page probe
+/// reaches the guard page and the process dies with a SIGSEGV. rustc accepts frames
+/// past this and dies the same way on a small stack; this build refuses the function
+/// by name, at lowering, so a program that cannot run is never a binary that
+/// segfaults.
+///
+/// Five MiB of a default 8 MiB stack leaves three for the frames below — the caller
+/// chain, the process's own start-up frames and libc — which is what a chain of
+/// frames needs to return into. The size is also what the slot addressing can reach:
+/// every slot is an `i32` `%rbp` displacement. The accumulator itself is an `i64`;
+/// it used to be an `i32`, which wrapped past 2 GiB and emitted a prologue with no
+/// `sub rsp` at all.
+///
+/// Measured, an array value is framed at 4.00x its own bytes: one 1 MiB array of
+/// bytes frames 4,195,696 and is admitted with a MiB to spare, two of them frame
+/// 6,293,064 and are refused with a MiB to spare. So the ceiling sits between the
+/// two — a program that asked for eight MiB of stack array would die on the guard
+/// page, and `rustc` runs it only because its arrays cost a quarter of ours.
+pub const MAX_FRAME_BYTES: i64 = 5 * 1024 * 1024;
+
 const TEMP_POOL_MIN: usize = 64;
 
 fn lower_define_pass(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str, &Declare>, defines_sig: &FxHashMap<&str,(&Ty,Vec<&Ty>,bool)>, globals_set: &FxHashSet<String>, pool: usize, tmp_sizes: &FxHashMap<u32,u64>) -> Result<(LoweredFn, u32, FxHashMap<u32,u64>), String> {
@@ -1280,8 +1303,11 @@ fn lower_define_pass(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str,
     let mut slots: FxHashMap<String,i32> = FxHashMap::with_capacity_and_hasher(est, BuildHasherDefault::default());
     let mut slot_ty: FxHashMap<String,Ty> = FxHashMap::with_capacity_and_hasher(est, BuildHasherDefault::default());
     // params slots (values)
-    let mut frame: i32 = 0;
-    let mut alloc_slot = |slots: &mut FxHashMap<String,i32>, slot_ty: &mut FxHashMap<String,Ty>, frame: &mut i32, name: &str, ty: &Ty| {
+    // Counted in `i64`: the frame is refused past `MAX_FRAME_BYTES` below, and an
+    // `i32` accumulator would wrap before that check could see how far past it the
+    // body went (it wrapped past 2 GiB and emitted a frame with no `sub rsp`).
+    let mut frame: i64 = 0;
+    let mut alloc_slot = |slots: &mut FxHashMap<String,i32>, slot_ty: &mut FxHashMap<String,Ty>, frame: &mut i64, name: &str, ty: &Ty| {
         if slots.contains_key(name) { return; }
         let mut seen=Vec::new(); let (sz, al) = layouts.size_align(ty, &mut seen);
         // A slot holds one value and is never packed beside another, while every
@@ -1289,9 +1315,9 @@ fn lower_define_pass(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str,
         // loaded as eight bytes, so the slot it lives in is at least eight wide
         // and the store cannot reach into its neighbour's.
         let al = al.max(1);
-        *frame = ((*frame + al as i32 - 1) / al as i32) * al as i32 + sz.max(8) as i32;
+        *frame = ((*frame + al as i64 - 1) / al as i64) * al as i64 + sz.max(8) as i64;
         // slot offset = -(*frame) gives [rbp - frame] as base of variable (size bytes)
-        slots.insert(name.to_string(), -*frame);
+        slots.insert(name.to_string(), -(*frame) as i32);
         slot_ty.insert(name.to_string(), ty.clone());
     };
     // params first (their incoming reg values stored in prologue)
@@ -1345,22 +1371,31 @@ fn lower_define_pass(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str,
     // register and per xmm register, each at a fixed offset the prologue
     // reads arithmetically. No temp can alias these.
     frame += 16;
-    let sret_reserved = -frame;
+    let sret_reserved = -frame as i32;
     let mut snap_gp = [0i32; 6];
-    for s in &mut snap_gp { frame += 8; *s = -frame; }
+    for s in &mut snap_gp { frame += 8; *s = -frame as i32; }
     let mut snap_xmm = [0i32; 8];
-    for s in &mut snap_xmm { frame += 8; *s = -frame; }
+    for s in &mut snap_xmm { frame += 8; *s = -frame as i32; }
     for i in 0..pool {
         let need = tmp_sizes.get(&(i as u32)).copied().unwrap_or(16).max(16);
         let sz = need.next_multiple_of(16).max(16) as i32;
-        frame += sz;
-        slots.insert(format!("__ntmp{i}"), -frame);
+        frame += sz as i64;
+        slots.insert(format!("__ntmp{i}"), -frame as i32);
         // No slot_ty entry for pool slots: the only readers look up MIR
         // variable names, and a temp is never one. (The entry used to be
         // a boxed Array type per slot per pass for no reader.)
     }
     // hidden sret / incoming aggregate param slots handled via param classification in prologue (params that are agg ptrs stored)
-    frame = align_up(frame as u64, 16) as i32;
+    // Refused here, before the prologue emits a byte: an over-large frame is a
+    // wall a reader can see, not a wrap and not a SIGSEGV on the guard page.
+    if frame > MAX_FRAME_BYTES {
+        return Err(format!(
+            "{}a function frame of {frame} bytes in `{}` (more than the {MAX_FRAME_BYTES} this backend lays out on a stack)",
+            crate::CODEGEN_REFUSAL,
+            def.name
+        ));
+    }
+    let frame = align_up(frame as u64, 16) as i32;
     let frame_size = frame;
     let is_main = def.name == "main";
     let ret_agg = is_main == false && is_agg_ty(&def.ret, layouts);

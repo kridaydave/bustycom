@@ -644,10 +644,12 @@ pub struct BodyData {
 pub const MAX_ARRAY_LEN: u64 = 65535;
 
 /// The most elements a repeat expression may be, past the [`MAX_ARRAY_LEN`] a
-/// written length is held to. `[v; N]` is one value and one length: the backend
-/// fills the array with a loop over the length, so `llc` is handed one store and
+/// written length is held to. `[v; N]` is one value and one length: the *native*
+/// backend fills the array with a loop over the length, so it is handed one store and
 /// never a node per element, and the array's type is a length it multiplies rather
-/// than a list it enumerates. Measured on the release binary, `[0u8; 524288]` (the
+/// than a list it enumerates. The `llvm` backend keeps [`MAX_ARRAY_LEN`]: it hands its
+/// module to clang, whose X86 instruction selection dies on an array past 65535
+/// elements however the fill is written, and it refuses such a function by name. Measured on the release binary, `[0u8; 524288]` (the
 /// 512 kB buffer `[0u8; 512 * 1024]` writes), `[0u8; 1048576]` and `[0i64; 100000]`
 /// assemble in 0.41 s and read back the value at both ends and the middle, at a flat
 /// 5.9–6.1 MB of compiler memory. The count alone is not the ceiling that matters —
@@ -657,17 +659,18 @@ pub const MAX_REPEAT_LEN: u64 = 1_048_576;
 
 /// The most bytes of element a repeat expression may frame: `count * size_of(elem)`.
 ///
-/// This is the ceiling that keeps the backend's frame arithmetic sound. A repeat is
-/// materialized, and the native backend reserves the array's bytes for the local and
-/// again for each temp the value passes through — measured from the emitted prologue
-/// at **4.00x** the array's bytes (a 1 MiB array frames 4,195,696 bytes; 131072 bytes
-/// frames 525,488–535,520 depending on use), and the accumulator is an `i32`, so an
-/// array past ~512 MiB wraps it and the stores land outside the frame. At this ceiling
-/// the frame is 4 MiB, which is inside a default 8 MiB stack and far inside the `i32`;
-/// the largest accepted shape (`[0u8; 1048576]`) runs, and the first refused one
-/// (`[0u16; 524289]`) is refused by name rather than framed. `rustc` accepts shapes
-/// past this and dies at run time on a small stack — a named refusal is the honest
-/// answer until the frame is `i64` and the 4x is cut.
+/// A repeat is materialized, and the native backend reserves the array's bytes for the
+/// local and again for each temp the value passes through — measured from the emitted
+/// prologue at **4.00x** the array's bytes (a 1 MiB array frames 4,195,696 bytes;
+/// 131072 bytes frames 525,488–535,520 depending on use). This ceiling keeps one
+/// array's frame at 4 MiB, inside a default 8 MiB stack; the largest accepted shape
+/// (`[0u8; 1048576]`) runs, and the first refused one (`[0u16; 524289]`) is refused by
+/// name rather than framed. `rustc` accepts shapes past this and dies at run time on a
+/// small stack — a named refusal is the honest answer while the frame factor is 4x.
+///
+/// This bounds one array; the frame bounds all of them. `native::lower`'s
+/// `MAX_FRAME_BYTES` refuses a function whose whole frame is past what a default stack
+/// holds, which is what catches two repeats that are each inside this budget.
 pub const MAX_REPEAT_BYTES: u64 = 1_048_576;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

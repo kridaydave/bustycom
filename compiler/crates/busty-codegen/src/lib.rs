@@ -469,6 +469,13 @@ impl Backend for RefuseBackend {
 }
 
 /// Codegen one item, reporting a refusal as a diagnostic.
+/// The prefix a lowering error carries when the program is one this backend
+/// declines to lay out — a frame no stack can hold, say — rather than one it broke
+/// on. A prefixed error is reported as the build's refusal code (`BUSTY002`), which
+/// a build system reads as "declined"; every other lowering error stays an internal
+/// invariant (`BUSTY001`), which it reads as a bug in this compiler.
+pub const CODEGEN_REFUSAL: &str = "refused: ";
+
 pub fn codegen_item(
     backend: &mut dyn Backend,
     item: CodegenItem<'_>,
@@ -479,12 +486,15 @@ pub fn codegen_item(
     match backend.codegen_item(item) {
         Ok(object) => Some(object),
         Err(reason) => {
-            diags.error(
-                Code::NOT_BUILT,
-                span,
-                format!("code generation for def {def} is not possible in this build (backend: {}): {reason}",
-                        backend.name()),
-            );
+            match reason.strip_prefix(CODEGEN_REFUSAL) {
+                Some(what) => diags.error(Code::UNSUPPORTED, span, what.to_owned()),
+                None => diags.error(
+                    Code::NOT_BUILT,
+                    span,
+                    format!("code generation for def {def} is not possible in this build (backend: {}): {reason}",
+                            backend.name()),
+                ),
+            }
             None
         }
     }
@@ -759,6 +769,23 @@ impl Backend for LlvmBackend {
         let Some(context) = self.pool.acquire() else {
             return Err("a second LLVM context was requested while one was live".to_owned());
         };
+        // This backend hands its module to clang, and clang's X86 instruction
+        // selection dies on an array past `MAX_ARRAY_LEN` elements — 65536 elements
+        // core-dump the pass, 65535 assemble and run — however the fill is written.
+        // The loop the native backend parses is beside the point: clang is what reads
+        // this module. So the bound the native backend moved past is kept here, and an
+        // over-long array is refused by name instead of becoming a clang crash.
+        for ty in item.mir.locals.iter() {
+            if let Ty::Array { len, .. } = ty {
+                if *len > busty_store::MAX_ARRAY_LEN {
+                    return Err(format!(
+                        "{}an array of {len} elements in a function this backend assembles with clang (more than the {} it assembles)",
+                        CODEGEN_REFUSAL,
+                        busty_store::MAX_ARRAY_LEN
+                    ));
+                }
+            }
+        }
         let module = self.module_text(&item)?;
         #[cfg(feature = "llvm")]
         let result = {

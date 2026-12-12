@@ -16976,11 +16976,18 @@ self.function_item_of(segments)
                     refusal(self.diags, *len_span, "a repeat length that is negative");
                     return Err(());
                 }
+                // A length folds as an `i128`, and a `usize` is narrower: `as` would
+                // truncate `18446744073709551617` to 1 and build a one-element array
+                // where rustc says the literal is out of range.
+                let Ok(count) = u64::try_from(count) else {
+                    refusal(self.diags, *len_span, "a repeat length that does not fit a `usize`");
+                    return Err(());
+                };
                 // A repeat's count is a length the backend fills in a loop, not a
                 // list it lays out an element at a time, so it is held to its own
                 // bound rather than to the one a written length is.
                 if !self.array_len_ok(
-                    count as u64,
+                    count,
                     busty_store::MAX_REPEAT_LEN,
                     *len_span,
                     "a repeat",
@@ -17011,7 +17018,7 @@ self.function_item_of(segments)
                 // `count * size_of(elem)` — checked here, where the element type is
                 // finally known, and refused by name rather than framed and wrapped.
                 let element_bytes = busty_store::size_of(elem.ty(), &self.res.layouts, &self.store.tuples);
-                let bytes = (count as u64).saturating_mul(element_bytes);
+                let bytes = count.saturating_mul(element_bytes);
                 if bytes > busty_store::MAX_REPEAT_BYTES {
                     refusal(
                         self.diags,
@@ -17037,7 +17044,7 @@ self.function_item_of(segments)
                         return Err(());
                     }
                 }
-                (Ty::Array { elem, len: count as u64 }, TExprKind::Repeat { value: Box::new(value), len: count as u64 })
+                (Ty::Array { elem, len: count }, TExprKind::Repeat { value: Box::new(value), len: count })
             }
             ExprKind::Index { base, index } => {
                 if matches!(index.kind, ExprKind::Range { .. }) {
@@ -18455,9 +18462,11 @@ impl Finalize<'_> {
         expr.ty = self.resolve(expr.ty);
         // An array is a length, not a list: a repeat's count is held to
         // `MAX_REPEAT_LEN` where it is read and a written length to `MAX_ARRAY_LEN`
-        // where it is written, so an array *value* is not measured again here as a
-        // laid-out list of elements — which is what let a `[0u8; 524288]` local be
-        // refused at its first read.
+        // where it is written, so an array *value* — any array value, not only a
+        // repeat's, since the type carries no provenance — is not measured again here
+        // as a laid-out list of elements. That re-measure is what refused a
+        // `[0u8; 524288]` local at its first read; what an array value costs is the
+        // frame, and `native::lower` refuses an over-large one by name.
         let measured = !matches!(expr.ty, Ty::Array { .. });
         if measured && !self.reported_size && self.span != Span::DUMMY {
             // A value the body builds or passes is refused here, with its own
