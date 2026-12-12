@@ -2495,12 +2495,18 @@ fn emit_call(ctx: &mut FnCtx, dest: Option<&str>, ret: &Ty, callee: &Callee, arg
     if total_stack>0 { ctx.asm.sub_rsp_imm(total_stack); }
     // sret temp
     let sret_tmp = if sret_needed { let t=ctx.tmp(); ctx.materialize_to_slot(&t, ret, &Operand::ZeroInit)?; Some(t) } else { None };
-    // materialize agg pointer args into temps first (before reg moves clobber)
-    let mut agg_temps: Vec<Option<String>> = Vec::new();
-    for (i,(aty,aop)) in args.iter().enumerate() {
+    // materialize agg pointer args and constant float args into temps first, before
+    // the register moves clobber them
+    let mut arg_temps: Vec<Option<String>> = Vec::new();
+    for (aty,aop) in args.iter() {
         if internal && (is_agg_ty(aty,&ctx.layouts) || matches!(aty,Ty::I128)) {
-            let t=ctx.tmp(); ctx.materialize_to_slot(&t, aty, aop)?; agg_temps.push(Some(t));
-        } else { agg_temps.push(None); }
+            let t=ctx.tmp(); ctx.materialize_to_slot(&t, aty, aop)?; arg_temps.push(Some(t));
+        } else if aty.is_float() && !matches!(aop, Operand::Var(_)) {
+            // `xmm0` is the only register a constant can be read into, so a constant
+            // argument is put in its slot here: read later, in the register loop, it
+            // would overwrite the argument already sitting in `xmm0`.
+            let t=ctx.tmp(); ctx.materialize_to_slot(&t, aty, aop)?; arg_temps.push(Some(t));
+        } else { arg_temps.push(None); }
     }
     // stack args first (offsets from rsp)
     let mut stk_off: i32 = 0;
@@ -2512,7 +2518,7 @@ fn emit_call(ctx: &mut FnCtx, dest: Option<&str>, ret: &Ty, callee: &Callee, arg
                 stk_off+=8;
             }
             "aggptr_stack" => {
-                let t=agg_temps[i].clone().unwrap();
+                let t=arg_temps[i].clone().unwrap();
                 let o=ctx.slot(&t);
                 ctx.asm.lea_r64_mem(RAX, Mem::BaseDisp(RBP,o));
                 ctx.asm.mov_mem_r64(Mem::BaseDisp(RSP,stk_off),RAX);
@@ -2531,17 +2537,22 @@ fn emit_call(ctx: &mut FnCtx, dest: Option<&str>, ret: &Ty, callee: &Callee, arg
             if reg!=RAX { ctx.mov_to_reg(reg,RAX); }
         } else if let Some(g)=cls.strip_prefix("aggptr") {
             let gi: usize=g.parse().unwrap(); let reg=gp_regs[gi];
-            let t=agg_temps[i].clone().unwrap(); let o=ctx.slot(&t);
+            let t=arg_temps[i].clone().unwrap(); let o=ctx.slot(&t);
             ctx.asm.lea_r64_mem(reg, Mem::BaseDisp(RBP,o));
         } else if let Some(x)=cls.strip_prefix("xmm") {
             let xi: usize=x.parse().unwrap();
-            match aop { Operand::Var(v) => { let o=ctx.slot(v); if matches!(aty,Ty::Float){ctx.asm.movss_xmm_mem(xi as u32,Mem::BaseDisp(RBP,o));}else{ctx.asm.movsd_xmm_mem(xi as u32,Mem::BaseDisp(RBP,o));} }, _ => { ctx.load_val(aop,aty); if xi!=0 { ctx.asm.raw(&[0x66,0x0F,0x28,0xF8 + (xi as u8)*8]); /* placeholder: movapd xmmN,xmm0 encoding varies; use movsd via memory temp instead */ } } }
-            if !matches!(aop, Operand::Var(_)) && xi!=0 {
-                // fix: store xmm0 to temp slot then load to xmmN
-                let t=ctx.tmp(); ctx.materialize_to_slot(&t, aty, aop)?;
-                let o=ctx.slot(&t);
-                if matches!(aty,Ty::Float){ctx.asm.movss_xmm_mem(xi as u32,Mem::BaseDisp(RBP,o));}else{ctx.asm.movsd_xmm_mem(xi as u32,Mem::BaseDisp(RBP,o));}
-            }
+            // The value goes into `xmm<xi>` from its own slot: a variable's slot, or
+            // the temp its constant was put in above. Reading a constant into `xmm0`
+            // and then renaming it was a placeholder whose opcode arithmetic overflows
+            // a byte at `xmm1`, which panicked the compiler in a debug build and wrote
+            // the wrong register in a release one.
+            let o = match (&arg_temps[i], aop) {
+                (Some(t), _) => ctx.slot(t),
+                (None, Operand::Var(v)) => ctx.slot(v),
+                (None, other) => return Err(format!("float argument {other:?} has no slot")),
+            };
+            if matches!(aty,Ty::Float){ctx.asm.movss_xmm_mem(xi as u32,Mem::BaseDisp(RBP,o));}
+            else {ctx.asm.movsd_xmm_mem(xi as u32,Mem::BaseDisp(RBP,o));}
         }
     }
     if sret_needed {
