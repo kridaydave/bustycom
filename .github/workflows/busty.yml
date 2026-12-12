@@ -298,7 +298,11 @@ jobs:
           TMPDIR: ${{ runner.temp }}
         # The build above is the debug profile (no `--release`), and the conformance
         # rig assembles every case with exactly this binary, so both name the same path.
-        run: ./scripts/conformance.py --run --bustc compiler/target/debug/bustc
+        # Absolute: the rig hands this path straight to cargo as `RUSTC` and runs cargo
+        # with the staged crate as its working directory, so a relative one resolves
+        # inside a temp dir and every case comes back `nocode` — "the compiler emitted
+        # no error message" — which measures this line rather than the assembler.
+        run: ./scripts/conformance.py --run --bustc "$PWD/compiler/target/debug/bustc" > in-process-run.json
       - name: Assemble the same corpus through one persistent helper
         # The helper keeps LLVM in its own process so the peak is a max, not a sum;
         # BUSTY_ASM_HELPER turns it on and BUSTY_ASM names the binary. One helper
@@ -310,7 +314,31 @@ jobs:
           TMPDIR: ${{ runner.temp }}
           BUSTY_ASM_HELPER: '1'
           BUSTY_ASM: ${{ github.workspace }}/compiler/target/debug/busty-asm
-        run: ./scripts/conformance.py --run --bustc compiler/target/debug/bustc
+        run: ./scripts/conformance.py --run --bustc "$PWD/compiler/target/debug/bustc" > helper-run.json
+      - name: Fail on any corpus case that failed
+        # `--run` is a recording and not a verdict: it exits 0 on a failing case, so a
+        # step that only ran the corpus would go green on a broken one — the shape a
+        # disabled check leaves behind. Both records above are read here, because the
+        # question this job answers is whether the in-process assembler reproduces
+        # rustc's behaviour, and a run that assembled nothing answers nothing.
+        shell: bash
+        run: |
+          python3 - in-process-run.json helper-run.json <<'PY'
+          import json, sys
+          bad = 0
+          for path in sys.argv[1:]:
+              run = json.load(open(path))
+              totals = run["totals"]
+              print("%s: %d cases, %d passed, %d refused, %d failed"
+                    % (path, totals["cases"], totals["passed"], totals["refused"], totals["failed"]))
+              for row in run["cases"]:
+                  if row["verdict"] == "failed":
+                      bad += 1
+                      print("::error::%s fails (%s): %s"
+                            % (row["case"], row.get("reason"), row.get("detail") or row.get("refusal") or ""))
+          if bad:
+              raise SystemExit("%d corpus case(s) failed: this build does not reproduce rustc" % bad)
+          PY
 
   selftest:
     # The merge bar, in one job and three lanes: the harness's own tests and the
@@ -503,6 +531,31 @@ jobs:
             fi
           done
           [ -f lane-all.log ] && tail -n 20 lane-all.log
+          # The conformance lane sends the rig's record to `conformance-run.json` and
+          # only its stderr to the lane log, so a `--gate` that exits 2 leaves an empty
+          # log and one line — "the conformance lane failed" — with no case named in it
+          # (run 48929522373: a deliberately wrong case produced exactly that). The
+          # record is what says which case and why, so it is printed here instead of
+          # being left for a reader to download and open.
+          if [ -s conformance-run.json ]; then
+            python3 - <<'PY' || true
+          import json
+          try:
+              run = json.load(open("conformance-run.json"))
+          except ValueError:
+              run = {}
+          totals = run.get("totals") or {}
+          if totals:
+              print("corpus: %d cases, %d passed, %d refused, %d failed"
+                    % (totals["cases"], totals["passed"], totals["refused"], totals["failed"]))
+          for row in run.get("cases") or []:
+              if isinstance(row, dict) and row.get("verdict") == "failed":
+                  print("  %s fails (%s): %s"
+                        % (row.get("case"), row.get("reason"), row.get("detail") or row.get("refusal") or ""))
+          for problem in run.get("problems") or []:
+              print("  %s" % problem)
+          PY
+          fi
           exit $rc
 
       - name: Gate the proc-macro hosting decision against its artifact
