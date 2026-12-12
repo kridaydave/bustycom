@@ -180,7 +180,7 @@ class StopClassification(unittest.TestCase):
         for outcome in ("refused", "failed", "budget", "timed_out", None, ""):
             self.assertNotEqual(h2h.status_of(outcome), "measured", outcome)
 
-    def test_a_row_that_read_no_compiler_peak_did_not_run(self):
+    def test_a_row_that_read_no_compiler_peak_is_not_a_measurement(self):
         """A stub compiler that exits 0 without doing anything is not a measurement.
 
         The row's `peak_kb` here is the harness's own `ru_maxrss`, not the child's
@@ -195,9 +195,11 @@ class StopClassification(unittest.TestCase):
         # What the old check saw, and passed: a peak comfortably over the floor.
         self.assertGreaterEqual(min(arm["peak_kb"]), h2h.MIN_PEAK_KB, arm["peak_kb"])
         problems = h2h.gate(rows)
-        self.assertTrue(any("compiler did not run" in p for p in problems)
-                        or any("under the %d kB floor" % h2h.MIN_PEAK_KB in p for p in problems),
-                        problems)
+        self.assertEqual(len(problems), 1, problems)
+        # Exit 0 is a compiler that ran: the row is unmeasured, it did not "not run".
+        self.assertIn("not a measurement", problems[0])
+        self.assertNotIn("did not run", problems[0])
+        self.assertNotIn("under the %d kB floor" % h2h.MIN_PEAK_KB, problems[0])
 
     def test_a_compiler_that_cannot_run_is_not_a_measurement(self):
         rows = self.measure([_case(self.tmp, "missing-case")],
@@ -220,8 +222,12 @@ class StopClassification(unittest.TestCase):
         problems = h2h.gate([row])
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("under the %d kB floor" % h2h.MIN_PEAK_KB, problems[0])
-        self.assertIn("before it finished starting", problems[0])
+        self.assertIn("read before it finished starting", problems[0])
         self.assertNotIn("did not run", problems[0])
+        self.assertNotIn("none of the", problems[0])
+        # One rep was read in the loader window and the other measured 1,016 kB:
+        # the row reports a median of its reps, so the dirty rep still fails it.
+        self.assertIn("1016", problems[0])
 
 
 def _rung(lines, rustc_tree, bustc_tree, rustc_process, bustc_process):

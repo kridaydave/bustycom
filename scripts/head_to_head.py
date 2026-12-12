@@ -42,11 +42,15 @@ Per arm and rep:
   wall           recorded on every row and never gated: a shared runner cannot
                  claim it, and RSS and byte counts survive one.
 
-A measured row has to have read the child's own peak at least once: a row with no
-such reading ran no compiler, whatever `ru_maxrss` says, and the `gate` says that
-in those words. A reading under `MIN_PEAK_KB` is a different fault — a process the
-sampler caught inside its loader window — and it is named as one, because the two
-are different bugs and a reader has to be able to tell which happened.
+A measured row has to carry a reading of the child's own peak, and **every** one of
+its reps has to clear `MIN_PEAK_KB`. With no reading at all there is nothing a
+ratio could have been taken from — the row is not a measurement, and that is what
+`gate` says rather than blaming the exit status it prints beside it. A reading
+under the floor is the other fault, a process the sampler caught inside its loader
+window: it is named as that, because it is a different bug and a reader has to be
+able to tell which one happened. One rep read in the loader window fails the row
+even when another rep measured: the number the row reports is a median of its
+reps, so a rep that was not a clean measurement is not a clean median either.
 
 Reps are interleaved and the order alternates (`rustc` then `bustc`, then
 `bustc` then `rustc`), so a box that gets busier mid-sweep moves both arms
@@ -922,17 +926,22 @@ def gate(rows):
                 # and `process_peak_kb` otherwise, and `process_peak_kb` falls back
                 # to `ru_maxrss`, whose floor is this harness's resident set at
                 # fork. Such a number is always large enough to pass, so it can
-                # never show that a compiler ran -- and a row that has no reading of
-                # the child's own peak is a row that did not run the compiler.
+                # never show that a compiler ran -- and a row that carries no reading
+                # of the child's own peak has nothing a ratio could have been taken
+                # from, whatever its exit status says.
                 own = [p for p in (arm.get("process_hwm_kb") or []) if p]
                 if not own:
+                    # The exits are printed beside it because they are the evidence:
+                    # a process that exited 0 did run, and was gone before it could
+                    # be read -- which is why this says "not a measurement" and not
+                    # "did not run".
                     problems.append("%s/%s: none of the %d reps read the compiler's own "
-                                    "peak (exits %r), so the compiler did not run"
+                                    "peak (exits %r), so this row is not a measurement"
                                     % (tag, name, arm.get("reps") or 0, arm.get("exits")))
                 elif min(own) < MIN_PEAK_KB:
                     problems.append("%s/%s: the compiler's own peak %r kB is under the %d kB "
-                                    "floor, so the process was read before it finished "
-                                    "starting and this row is not a measurement"
+                                    "floor: a rep that small was read before it finished "
+                                    "starting, so the row has no clean measurement"
                                     % (tag, name, own, MIN_PEAK_KB))
     return problems
 
