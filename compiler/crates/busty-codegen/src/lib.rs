@@ -308,6 +308,125 @@ impl<'a> CodegenItem<'a> {
         }
     }
 
+    /// Every function this module takes an address of: a function item used as a
+    /// value, and each closure's shim. One walk, two readers — the declarations
+    /// name these symbols, and `adt_defs` names the types those declarations
+    /// mention, so a signature reached only by an address still gets its struct
+    /// defined here. That second reader is why `fn f(_: __m128i)` passed as a
+    /// `fn(..)` value used to emit `%adt` as an argument type with no definition:
+    /// the walk that declares the symbol did not feed the walk that declares the
+    /// types.
+    fn addressed_defs(&self) -> Result<Vec<DefId>, String> {
+        let mut addressed: Vec<DefId> = Vec::new();
+        for block in &self.mir.blocks {
+            for statement in &block.statements {
+                let rvalue = match statement {
+                    Statement::Assign(_, rvalue) => rvalue,
+                    Statement::Store { value, .. }
+                    | Statement::StoreIndex { value, .. }
+                    | Statement::Push { value, .. } => {
+                        if let Operand::FnAddr(def) = value {
+                            addressed.push(*def);
+                        }
+                        continue;
+                    }
+                    Statement::VecExtend { .. } | Statement::VecSort { .. } => continue,
+                    Statement::Clear { .. }
+                    | Statement::DropVec { .. }
+                    | Statement::ReleaseVec { .. }
+                    | Statement::MoveVec { .. }
+                    | Statement::Drop(_)
+                    | Statement::FreeBox(_) => continue,
+                };
+                let operands: Vec<&Operand> = match rvalue {
+                    Rvalue::Use(operand)
+                    | Rvalue::ClosureFnPtr(operand)
+                    | Rvalue::Unary(_, operand)
+                    | Rvalue::Heap(operand)
+                    | Rvalue::MakeDyn { value: operand, .. } => vec![operand],
+                    Rvalue::Binary(_, left, right) => vec![left, right],
+                    // An address can also be a call's argument, which is how a
+                    // function item is passed to a `fn(..)` parameter.
+                    Rvalue::Call { args, callee } => {
+                        let mut all: Vec<&Operand> = args.iter().collect();
+                        match callee {
+                            Callee::Ptr(operand) | Callee::Closure(operand) => all.push(operand),
+                            Callee::Println(_)
+                            | Callee::Panic(_)
+                            | Callee::Func(_)
+                            | Callee::Intrinsic(_)
+                            | Callee::Vtable { .. } => {}
+                        }
+                        all
+                    }
+                    Rvalue::Aggregate { fields, .. } => fields.iter().collect(),
+                    Rvalue::Index { index, .. } | Rvalue::ElementRef { index, .. } => vec![index],
+                    Rvalue::SliceRange { start, end, .. } => vec![start, end],
+                    Rvalue::SliceDataPtr(operand) => vec![operand],
+                    Rvalue::ArrayLiteral(elements) => elements.iter().collect(),
+                    Rvalue::ArrayRepeat { value, .. } => vec![value],
+                    Rvalue::VecWithCapacity { cap, .. } => vec![cap],
+                    Rvalue::OptionTag { value, .. } => vec![value],
+                    Rvalue::OptionPayload(value) => vec![value],
+                    Rvalue::Deref(operand) => vec![operand],
+                    Rvalue::Cast { value, .. } => vec![value],
+                    Rvalue::ElementGet { index, .. } => vec![index],
+                    Rvalue::StrCharStep { at, .. } => vec![at],
+                    Rvalue::StringFrom(operand) | Rvalue::StrPush { value: operand, .. } | Rvalue::CharPush { value: operand, .. } => vec![operand],
+                    Rvalue::UnwrapOr { value, default } => vec![value, default],
+                    Rvalue::IntMethod { value, arg, arg2, .. } => match (arg, arg2) {
+                        (Some(arg), Some(arg2)) => vec![value, arg, arg2],
+                        (Some(arg), None) | (None, Some(arg)) => vec![value, arg],
+                        (None, None) => vec![value],
+                    },
+                    Rvalue::PtrOffset { value, count } => vec![value, count],
+                    Rvalue::PtrCopy { src, dst, count, .. } => vec![src, dst, count],
+                    Rvalue::OptionSome(value) | Rvalue::OptionPayload(value) => vec![value],
+                    Rvalue::OptionUnwrapOr { option, default } => vec![option, default],
+                    Rvalue::FloatMethod { value, .. } | Rvalue::FloatFromBits { value, .. } => vec![value],
+                    Rvalue::StrReplace { base, from, to } => vec![base, from, to],
+                    Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim(operand) | Rvalue::CowIntoOwned(operand) => vec![operand],
+                    Rvalue::StrTest { base, pat, .. } => vec![base, pat],
+                    Rvalue::BTreeInsert { key, value, .. } => vec![key, value],
+                    Rvalue::BTreeGet { key, .. } | Rvalue::BTreeContains { key, .. } | Rvalue::BTreeRemove { key, .. } | Rvalue::BTreeEntryNew { key, .. } => vec![key],
+                    Rvalue::BTreeOrInsert { entry, value } => vec![entry, value],
+                    Rvalue::CatchUnwind { callee, .. } => vec![callee],
+                    Rvalue::Read(_)
+                    | Rvalue::Borrow(_)
+                    | Rvalue::Discriminant(_)
+                    | Rvalue::Len(_)
+                    | Rvalue::MakeSlice { .. }
+                    | Rvalue::MakeStr(_)
+                    | Rvalue::StrLit { .. }
+                    | Rvalue::VecNew { .. }
+                    | Rvalue::Capacity(_)
+                    | Rvalue::Pop(_)
+                    | Rvalue::PopFront(_)
+                    | Rvalue::Closure { .. }
+                    | Rvalue::StringNew
+                    | Rvalue::StringView(_)
+                    | Rvalue::BTreeNew { .. }
+                    | Rvalue::BTreeLen(_)
+                    | Rvalue::BTreeNext { .. }
+                    | Rvalue::OptionNone { .. } => Vec::new(),
+                };
+                for operand in operands {
+                    if let Operand::FnAddr(def) = operand {
+                        addressed.push(*def);
+                    }
+                }
+                match rvalue {
+                    Rvalue::Closure { id, .. } => match self.closures.get(*id as usize) {
+                        Some(row) => addressed.push(row.shim),
+                        None => return Err(format!("a closure value of row {id}, which is not declared")),
+                    },
+                    _ => {}
+                }
+            }
+        }
+        Ok(addressed)
+    }
+
     /// Every ADT this module names, dependencies first, so a struct's definition
     /// precedes the definition that embeds it. A ZST has no definition: nothing in
     /// the module names it.
@@ -333,6 +452,16 @@ impl<'a> CodegenItem<'a> {
                 }
                 self.collect_adts(sig.ret, &mut order);
             }
+        }
+        // A symbol this module only takes the address of is declared with its real
+        // signature, so the types in that signature are named here even though no
+        // body in this module passes them.
+        for def in self.addressed_defs().unwrap_or_default() {
+            let Some(sig) = self.sig(def) else { continue };
+            for ty in &sig.params {
+                self.collect_adts(*ty, &mut order);
+            }
+            self.collect_adts(sig.ret, &mut order);
         }
         // A callee's declaration names its own parameter and return types, and a
         // generic instantiation is a type this module may only meet there: a
@@ -1347,113 +1476,7 @@ impl LlvmBackend {
         // value, and each closure's shim. A reference to a symbol needs its
         // declaration, and the declaration carries the real signature so LLVM can
         // check the address against the type it is used at.
-        let mut addressed: Vec<DefId> = Vec::new();
-        for block in &item.mir.blocks {
-            for statement in &block.statements {
-                let rvalue = match statement {
-                    Statement::Assign(_, rvalue) => rvalue,
-                    Statement::Store { value, .. }
-                    | Statement::StoreIndex { value, .. }
-                    | Statement::Push { value, .. } => {
-                        if let Operand::FnAddr(def) = value {
-                            addressed.push(*def);
-                        }
-                        continue;
-                    }
-                    Statement::VecExtend { .. } | Statement::VecSort { .. } => continue,
-                    Statement::Clear { .. }
-                    | Statement::DropVec { .. }
-                    | Statement::ReleaseVec { .. }
-                    | Statement::MoveVec { .. }
-                    | Statement::Drop(_)
-                    | Statement::FreeBox(_) => continue,
-                };
-                let operands: Vec<&Operand> = match rvalue {
-                    Rvalue::Use(operand)
-                    | Rvalue::ClosureFnPtr(operand)
-                    | Rvalue::Unary(_, operand)
-                    | Rvalue::Heap(operand)
-                    | Rvalue::MakeDyn { value: operand, .. } => vec![operand],
-                    Rvalue::Binary(_, left, right) => vec![left, right],
-                    // An address can also be a call's argument, which is how a
-                    // function item is passed to a `fn(..)` parameter.
-                    Rvalue::Call { args, callee } => {
-                        let mut all: Vec<&Operand> = args.iter().collect();
-                        match callee {
-                            Callee::Ptr(operand) | Callee::Closure(operand) => all.push(operand),
-                            Callee::Println(_)
-                            | Callee::Panic(_)
-                            | Callee::Func(_)
-                            | Callee::Intrinsic(_)
-                            | Callee::Vtable { .. } => {}
-                        }
-                        all
-                    }
-                    Rvalue::Aggregate { fields, .. } => fields.iter().collect(),
-                    Rvalue::Index { index, .. } | Rvalue::ElementRef { index, .. } => vec![index],
-                    Rvalue::SliceRange { start, end, .. } => vec![start, end],
-                    Rvalue::SliceDataPtr(operand) => vec![operand],
-                    Rvalue::ArrayLiteral(elements) => elements.iter().collect(),
-                    Rvalue::ArrayRepeat { value, .. } => vec![value],
-                    Rvalue::VecWithCapacity { cap, .. } => vec![cap],
-                    Rvalue::OptionTag { value, .. } => vec![value],
-                    Rvalue::OptionPayload(value) => vec![value],
-                    Rvalue::Deref(operand) => vec![operand],
-                    Rvalue::Cast { value, .. } => vec![value],
-                    Rvalue::ElementGet { index, .. } => vec![index],
-                    Rvalue::StrCharStep { at, .. } => vec![at],
-                    Rvalue::StringFrom(operand) | Rvalue::StrPush { value: operand, .. } | Rvalue::CharPush { value: operand, .. } => vec![operand],
-                    Rvalue::UnwrapOr { value, default } => vec![value, default],
-                    Rvalue::IntMethod { value, arg, arg2, .. } => match (arg, arg2) {
-                        (Some(arg), Some(arg2)) => vec![value, arg, arg2],
-                        (Some(arg), None) | (None, Some(arg)) => vec![value, arg],
-                        (None, None) => vec![value],
-                    },
-                    Rvalue::PtrOffset { value, count } => vec![value, count],
-                    Rvalue::PtrCopy { src, dst, count, .. } => vec![src, dst, count],
-                    Rvalue::OptionSome(value) | Rvalue::OptionPayload(value) => vec![value],
-                    Rvalue::OptionUnwrapOr { option, default } => vec![option, default],
-                    Rvalue::FloatMethod { value, .. } | Rvalue::FloatFromBits { value, .. } => vec![value],
-                    Rvalue::StrReplace { base, from, to } => vec![base, from, to],
-                    Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim(operand) | Rvalue::CowIntoOwned(operand) => vec![operand],
-                    Rvalue::StrTest { base, pat, .. } => vec![base, pat],
-                    Rvalue::BTreeInsert { key, value, .. } => vec![key, value],
-                    Rvalue::BTreeGet { key, .. } | Rvalue::BTreeContains { key, .. } | Rvalue::BTreeRemove { key, .. } | Rvalue::BTreeEntryNew { key, .. } => vec![key],
-                    Rvalue::BTreeOrInsert { entry, value } => vec![entry, value],
-                    Rvalue::CatchUnwind { callee, .. } => vec![callee],
-                    Rvalue::Read(_)
-                    | Rvalue::Borrow(_)
-                    | Rvalue::Discriminant(_)
-                    | Rvalue::Len(_)
-                    | Rvalue::MakeSlice { .. }
-                    | Rvalue::MakeStr(_)
-                    | Rvalue::StrLit { .. }
-                    | Rvalue::VecNew { .. }
-                    | Rvalue::Capacity(_)
-                    | Rvalue::Pop(_)
-                    | Rvalue::PopFront(_)
-                    | Rvalue::Closure { .. }
-                    | Rvalue::StringNew
-                    | Rvalue::StringView(_)
-                    | Rvalue::BTreeNew { .. }
-                    | Rvalue::BTreeLen(_)
-                    | Rvalue::BTreeNext { .. }
-                    | Rvalue::OptionNone { .. } => Vec::new(),
-                };
-                for operand in operands {
-                    if let Operand::FnAddr(def) = operand {
-                        addressed.push(*def);
-                    }
-                }
-                match rvalue {
-                    Rvalue::Closure { id, .. } => match item.closures.get(*id as usize) {
-                        Some(row) => addressed.push(row.shim),
-                        None => return Err(format!("a closure value of row {id}, which is not declared")),
-                    },
-                    _ => {}
-                }
-            }
-        }
+        let addressed = item.addressed_defs()?;
         for def in addressed {
             if def == item.def || declared.contains(&def) {
                 continue;
