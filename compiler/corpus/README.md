@@ -164,6 +164,7 @@ comparison. Neither is a discovery.
 | `p_include_data` | `include_str!`/`include_bytes!` read files beside the source at compile time — text with and without a trailing newline, and a binary blob with a zero byte |
 | `p_include_stmt` | `include!` at statement position splices a single expression into the block |
 | `p_alias_import` | `use m::Pair;` binds a type alias and a use expands through it |
+| `p40_user_iterator` | the user-implementable iterator protocol: a struct with its own `impl Iterator` walked by `for`, by `while let` and by `?`, a struct item, an empty iterator whose body never runs, `break`/`continue` inside a walk of the user's `next`, and `impl DoubleEndedIterator`/`FusedIterator` walked backwards by `it.rev()` — by hand and behind an `I: DoubleEndedIterator<Item = u32>` bound |
 | `p_alias_default_param` | `type Res<T, E = Boom> = Result<T, E>;` takes its default in a one-argument use, the obvious two-argument use writes it, and a bare `Row` defaults every parameter |
 
 <!-- /corpus:programs -->
