@@ -733,7 +733,11 @@ pub mod std {
     }
 
     pub mod io {
-        use crate::std::result::Result;
+        /// `std::io::Result<T>`: the `Result` this module's functions return, with
+        /// the io `Error` fixed as its error type. rustc models it as a public type
+        /// alias exactly here, so a signature writes `std::io::Result<()>` and names
+        /// this module's `Error` without importing the prelude enum.
+        pub type Result<T> = crate::std::result::Result<T, Error>;
 
         pub enum ErrorKind {
             NotFound,
@@ -848,15 +852,15 @@ pub mod std {
         }
 
         pub trait Read {
-            fn read(&mut self, buf: &mut [u8]) -> Result<usize, Error>;
+            fn read(&mut self, buf: &mut [u8]) -> Result<usize>;
         }
 
         pub trait Write {
-            fn write(&mut self, buf: &[u8]) -> Result<usize, Error>;
+            fn write(&mut self, buf: &[u8]) -> Result<usize>;
         }
 
         pub trait Seek {
-            fn seek(&mut self, pos: SeekFrom) -> Result<u64, Error>;
+            fn seek(&mut self, pos: SeekFrom) -> Result<u64>;
         }
     }
 
