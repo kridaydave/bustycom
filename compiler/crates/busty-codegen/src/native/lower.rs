@@ -173,41 +173,113 @@ impl Layouts {
 pub fn align_up(x: u64, a: u64) -> u64 { if a<=1 {x} else { (x + a - 1) / a * a } }
 
 // ---------- parser ----------
-pub fn parse_module(text: &str) -> Result<Module, String> {
-    let mut m = Module { named: FxHashMap::default(), globals: Vec::new(), declares: Vec::new(), defines: Vec::new() };
-    let mut lines = text.lines().peekable();
-    while let Some(raw) = lines.next() {
+/// A module assembled one item at a time.
+///
+/// Two feeds produce the same module: lines of IR text, which is what
+/// `parse_module` has always read, and whole `Instr` values, which is what a
+/// direct emitter can hand over without writing text first. They may interleave
+/// — the module is built in the order items arrive — so a converted site and an
+/// unconverted line keep their relative order inside a block.
+pub struct ModuleBuilder {
+    module: Module,
+    cur: Option<Define>,
+    label: String,
+    instrs: Vec<Instr>,
+    dirty: bool,
+}
+impl Default for ModuleBuilder { fn default() -> Self { Self::new() } }
+impl ModuleBuilder {
+    pub fn new() -> Self {
+        Self {
+            module: Module { named: FxHashMap::default(), globals: Vec::new(), declares: Vec::new(), defines: Vec::new() },
+            cur: None,
+            label: "entry".to_string(),
+            instrs: Vec::new(),
+            dirty: false,
+        }
+    }
+    /// One line of module text, classified exactly as the whole-text reader did.
+    pub fn line(&mut self, raw: &str) -> Result<(), String> {
         let line = raw.trim();
-        if line.is_empty() || line.starts_with(';') || line.starts_with("source_filename") || line.starts_with("target ") { continue; }
+        if self.cur.is_some() {
+            if line == "}" { self.close_define(); return Ok(()); }
+            if line.is_empty() || line.starts_with(';') { return Ok(()); }
+            if line.ends_with(':') && !line.contains(' ') {
+                self.end_block();
+                self.label = line[..line.len() - 1].to_string();
+                self.dirty = true;
+                return Ok(());
+            }
+            self.dirty = true;
+            let ins = parse_instr(line).map_err(|e| format!("{e} | in: {line}"))?;
+            self.instrs.push(ins);
+            return Ok(());
+        }
+        if line.is_empty() || line.starts_with(';') || line.starts_with("source_filename") || line.starts_with("target ") { return Ok(()); }
         if line.starts_with('%') {
-            // %name = type { ... }  or %name = type opaque? only first
             if let Some(eq) = line.find(" = type ") {
                 let name = line[..eq].trim().trim_start_matches('%').to_string();
-                let rhs = line[eq+8..].trim();
-                let ty = parse_type_full(rhs)?;
-                m.named.insert(name, ty);
-                continue;
+                let rhs = line[eq + 8..].trim();
+                self.module.named.insert(name, parse_type_full(rhs)?);
             }
-            continue;
+            return Ok(());
         }
         if line.starts_with('@') && line.contains(" = ") {
-            // global definition (may wrap? strings are single-line in this emitter)
-            let g = parse_global(line)?;
-            if let Some(g) = g { m.globals.push(g); }
-            continue;
+            if let Some(g) = parse_global(line)? { self.module.globals.push(g); }
+            return Ok(());
         }
         if line.starts_with("declare ") {
-            m.declares.push(parse_declare(line)?);
-            continue;
+            self.module.declares.push(parse_declare(line)?);
+            return Ok(());
         }
         if line.starts_with("define ") {
-            let d = parse_define(line, &mut lines)?;
-            m.defines.push(d);
-            continue;
+            self.cur = Some(parse_define_header(line)?);
+            self.label = "entry".to_string();
+            self.instrs.clear();
+            self.dirty = false;
+            return Ok(());
         }
         // attributes groups etc: ignore
+        Ok(())
     }
-    Ok(m)
+    /// One instruction the emitter built directly, in emission order.
+    pub fn instr(&mut self, i: Instr) -> Result<(), String> {
+        if self.cur.is_none() { return Err("an instruction arrived outside a define".into()); }
+        self.dirty = true;
+        self.instrs.push(i);
+        Ok(())
+    }
+    fn end_block(&mut self) {
+        let has_blocks = self.cur.as_ref().map(|d| !d.blocks.is_empty()).unwrap_or(false);
+        if self.dirty || !self.instrs.is_empty() || has_blocks {
+            let instrs = std::mem::take(&mut self.instrs);
+            let label = self.label.clone();
+            if let Some(d) = self.cur.as_mut() { d.blocks.push(Block { label, instrs }); }
+        }
+    }
+    fn close_define(&mut self) {
+        let instrs = std::mem::take(&mut self.instrs);
+        let label = std::mem::take(&mut self.label);
+        if let Some(mut d) = self.cur.take() {
+            d.blocks.push(Block { label, instrs });
+            self.module.defines.push(d);
+        }
+        self.dirty = false;
+    }
+    /// The module as built. An unterminated define is closed rather than refused,
+    /// which is what the line reader did when the text ran out inside one.
+    pub fn finish(mut self) -> Result<Module, String> {
+        if self.cur.is_some() { self.close_define(); }
+        Ok(self.module)
+    }
+}
+
+pub fn parse_module(text: &str) -> Result<Module, String> {
+    let mut b = ModuleBuilder::new();
+    for raw in text.lines() {
+        b.line(raw)?;
+    }
+    b.finish()
 }
 fn parse_global(line: &str) -> Result<Option<Global>, String> {
     // @name = [linkage] [unnamed_addr] (global|constant) <ty> <init>
@@ -311,7 +383,9 @@ fn parse_param_types(s: &str) -> (Vec<Ty>, bool) {
     }
     (out, variadic)
 }
-fn parse_define(line: &str, lines: &mut std::iter::Peekable<std::str::Lines>) -> Result<Define, String> {
+/// The `define` header: linkage, result type, name and parameters.
+/// Its body arrives line by line through `ModuleBuilder`.
+fn parse_define_header(line: &str) -> Result<Define, String> {
     // define [linkage] <ret> @name(params) {
     let rest = line.strip_prefix("define ").unwrap().trim();
     let mut linkage = String::new(); let mut r = rest;
@@ -332,30 +406,7 @@ fn parse_define(line: &str, lines: &mut std::iter::Peekable<std::str::Lines>) ->
             params.push((ty, pname));
         }
     }
-    let mut blocks: Vec<Block> = Vec::new();
-    let mut cur_label = "entry".to_string();
-    let mut cur: Vec<Instr> = Vec::new();
-    let mut cur_dirty = false;
-    while let Some(nl) = lines.next() {
-        let s = nl.trim();
-        if s == "}" { break; }
-        if s.is_empty() || s.starts_with(';') { continue; }
-        if s.ends_with(':') && !s.contains(' ') {
-            if cur_dirty || !cur.is_empty() || !blocks.is_empty() {
-                let prev = std::mem::take(&mut cur);
-                blocks.push(Block{ label: cur_label.clone(), instrs: prev });
-            }
-            cur_label = s[..s.len()-1].to_string();
-            cur_dirty = true;
-            continue;
-        }
-        // label with trailing comment? labels in this emitter are bare
-        cur_dirty = true;
-        cur.push(parse_instr(s).map_err(|e| format!("{e} | in: {s}"))?);
-    }
-    blocks.push(Block{ label: cur_label, instrs: cur });
-    // definitions without explicit first label: first block may be empty with entry label if instrs before any label
-    Ok(Define{ linkage, ret, name, params, blocks })
+    Ok(Define{ linkage, ret, name, params, blocks: Vec::new() })
 }
 fn parse_instr(s: &str) -> Result<Instr, String> {
     // assigned?
