@@ -703,3 +703,54 @@ fn list(dir: &Path) -> Vec<String> {
     names.sort();
     names
 }
+
+/// `include_bytes!` carries a file's bytes exactly, including bytes at or above
+/// 0x80. The corpus blob is all below 0x80 and `check_derived` keeps the corpus
+/// valid UTF-8, so a change that routed the fold through a `&str` — corrupting a
+/// high byte or changing the length — would pass every other gate silently. This
+/// stages the bytes outside the corpus and compares the literal values rustc
+/// prints for the same file.
+#[test]
+fn include_bytes_carries_high_bytes_exactly() {
+    let dir = scratch("include-bytes-high");
+    let blob: [u8; 7] = [0x00, 0x01, 0x02, 0x41, 0x80, 0x9f, 0xff];
+    std::fs::write(dir.join("blob.bin"), blob).expect("the blob");
+    std::fs::write(
+        dir.join("bb.rs"),
+        "fn main() {\n    let blob = include_bytes!(\"blob.bin\");\n    println!(\"{}\", blob.len());\n    println!(\"{} {} {} {}\", blob[3], blob[4], blob[5], blob[6]);\n}\n",
+    )
+    .expect("a source file");
+    let out = Command::new(bustc())
+        .current_dir(&dir)
+        .args(["--crate-name", "bb", "--edition=2024", "--crate-type", "bin", "--emit=link", "-o", "bb"])
+        .arg("bb.rs")
+        .output()
+        .expect("bustc runs");
+    assert_eq!(out.status.code(), Some(0), "bustc builds it: {}", String::from_utf8_lossy(&out.stderr));
+    let ran = Command::new(dir.join("bb")).output().expect("the produced binary runs");
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), "7\n65 128 159 255\n", "the bytes are exact, 0x80/0x9f/0xff included");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `include_str!` refuses a file that is not valid UTF-8 by name: the bytes
+/// `hello` then `0xff 0xfe`. Nothing in the corpus can hold those bytes (it must
+/// stay valid UTF-8), so without this a fold that accepted non-UTF-8 text would go
+/// unnoticed.
+#[test]
+fn include_str_refuses_non_utf8() {
+    let dir = scratch("include-str-non-utf8");
+    std::fs::write(dir.join("bad.txt"), b"hello\xff\xfe").expect("a non-UTF-8 file");
+    std::fs::write(dir.join("bs.rs"), "fn main() {\n    let s = include_str!(\"bad.txt\");\n    println!(\"{}\", s);\n}\n")
+        .expect("a source file");
+    let out = Command::new(bustc())
+        .current_dir(&dir)
+        .args(["--crate-name", "bs", "--edition=2024", "--crate-type", "bin", "--emit=link", "-o", "bs"])
+        .arg("bs.rs")
+        .output()
+        .expect("bustc runs");
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "a non-UTF-8 file is refused: {text}");
+    assert!(text.contains("BUSTY002"), "refused by name (BUSTY002): {text}");
+    assert!(text.contains("not valid UTF-8"), "the reason names the encoding: {text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

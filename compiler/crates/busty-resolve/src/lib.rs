@@ -6026,7 +6026,15 @@ fn bind_item(
                 // internal-invariant code to reach a user program; a qualified path
                 // still names the alias.
                 def_kind::ALIAS => {
-                    refusal(diags, span, &format!("an import of the type alias `{name}`"));
+                    // Name the imported item, not the local binding: `use m::Pair as
+                    // P;` binds `P` but it is `Pair` the path refused.
+                    let item = store
+                        .defs
+                        .get(def as usize)
+                        .map(|row| row.name)
+                        .and_then(|name| store.get_str(name))
+                        .unwrap_or(name);
+                    refusal(diags, span, &format!("an import of the type alias `{item}`"));
                     return;
                 }
                 _ => {}
