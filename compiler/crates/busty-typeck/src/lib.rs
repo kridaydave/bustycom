@@ -1899,7 +1899,7 @@ pub fn build_coherence(store: &Store, res: &Resolution, _diags: &mut Diags) -> C
 /// `bool`, a `char` and a `&str` do; a struct or an `Option` of one does not,
 /// and is refused by name rather than compared wrongly.
 fn comparable_elem(elem: ElemTy) -> bool {
-    matches!(elem, ElemTy::Bool | ElemTy::Char | ElemTy::Int(_) | ElemTy::Float(_) | ElemTy::Str)
+    matches!(elem, ElemTy::Bool | ElemTy::Char | ElemTy::Int(_) | ElemTy::Float(_) | ElemTy::Str | ElemTy::Bytes)
 }
 
 fn refusal(diags: &mut Diags, span: Span, what: &str) {
@@ -4905,6 +4905,21 @@ self.is_place(base)
         self.res.subst_ty(self.store, row.rhs, args)
     }
 
+    /// The type an alias names with no arguments, following a chain of aliases to
+    /// its end: `type A = S; type P = A;` reaches `S` from either name. `None`
+    /// when `def` is not an alias at all.
+    fn alias_target(&self, def: DefId) -> Option<Ty> {
+        let mut target = self.res.aliases.get(def)?.rhs;
+        // A chain ends where the type it names is not itself an alias; the count
+        // bounds a cycle, which the checker refuses separately as E0391.
+        for _ in 0..32 {
+            let Ty::Adt(next) = target else { break };
+            let Some(row) = self.res.aliases.get(next) else { break };
+            target = row.rhs;
+        }
+        Some(target)
+    }
+
     /// Whether a written call type-argument names an unsized type by its *def* —
     /// through an alias or a `use` as well as a written path. The written-path
     /// test ([`names_unsized_cstr`]) misses `type C = core::ffi::CStr;` and a bare
@@ -4945,7 +4960,7 @@ self.is_place(base)
 
     fn elem_is_unsized(&self, elem: ElemTy) -> bool {
         match elem {
-            ElemTy::Str => true,
+            ElemTy::Str | ElemTy::Bytes => true,
             ElemTy::Adt(def) => busty_resolve::is_box_of_unsized(self.store, self.res, def),
             _ => false,
         }
@@ -5107,11 +5122,27 @@ self.is_place(base)
                     None if name == "String" => Some(Ty::String),
                     None => {
                         if !self.ambiguous_name(name, Namespace::Type, span) {
-                            self.diags.error(
-                                Code::TYPE_NOT_FOUND,
-                                span,
-                                format!("cannot find type `{name}` in this scope"),
-                            );
+                            // A name declared only as a value — a constant, a
+                            // static, a function — is rustc's E0573: the name
+                            // exists, in the other namespace, and rustc says so
+                            // rather than claiming there is no such type.
+                            match self.res.lookup_value(self.store, self.module, name) {
+                                Some(def) => {
+                                    let kind = self.res.value_kind_word(self.store, def);
+                                    self.diags.error(
+                                        Code::EXPECTED_TYPE_FOUND_VALUE,
+                                        span,
+                                        format!(
+                                            "cannot find type `{name}` in this scope (a {kind} named `{name}` exists in another namespace)"
+                                        ),
+                                    );
+                                }
+                                None => self.diags.error(
+                                    Code::TYPE_NOT_FOUND,
+                                    span,
+                                    format!("cannot find type `{name}` in this scope"),
+                                ),
+                            }
                         }
                         None
                     }
@@ -6735,14 +6766,55 @@ self.is_place(base)
                 Some(AdtKind::Struct) => Ok((def, 0)),
                 Some(AdtKind::Enum) => {
                     let name = self.res.adt_name(def).unwrap_or("this enum").to_owned();
+                    // The sentence was E0574's already; the code beside it was
+                    // E0609, which says "no field of that name" and names nothing
+                    // about a literal. rustc answers a direct enum path here with
+                    // E0574, and an alias *of* an enum with E0071 below.
                     self.diags.error(
-                        Code::NO_FIELD,
+                        Code::STRUCT_LIT_NOT_STRUCT,
                         span,
                         format!("expected struct, variant or union type, found enum `{name}`"),
                     );
                     Err(())
                 }
-                None => Err(()),
+                // A type that is not a struct, variant or union: rustc's E0071,
+                // whose words name the type rather than the item. An alias of a
+                // struct *is* that struct's literal (`type P = S; P { x: 1 }`) and
+                // is the reason this arm resolves the chain instead of refusing:
+                // answering `Err` with no diagnostic here is what dropped the body
+                // of a program that parses and reached `BUSTY001`.
+                None => {
+                    let written = path.join("::");
+                    match self.alias_target(def) {
+                        Some(Ty::Adt(inner)) if self.res.adt(inner).is_some_and(|adt| adt.kind == AdtKind::Struct) => {
+                            Ok((inner, 0))
+                        }
+                        Some(target) => {
+                            let found = self.shown(target);
+                            self.diags.error(
+                                Code::STRUCT_LIT_NOT_A_TYPE,
+                                span,
+                                format!("expected struct, variant or union type, found `{found}`"),
+                            );
+                            Err(())
+                        }
+                        // A type-namespace name that is no alias either — a
+                        // trait — is a kind of item rather than a type, which is
+                        // the reading rustc's E0574 takes.
+                        None => {
+                            let kind = match self.store.defs.get(def as usize).map(|row| row.kind) {
+                                Some(busty_store::def_kind::TRAIT) => "trait",
+                                _ => "type",
+                            };
+                            self.diags.error(
+                                Code::STRUCT_LIT_NOT_STRUCT,
+                                span,
+                                format!("expected struct, variant or union type, found {kind} `{written}`"),
+                            );
+                            Err(())
+                        }
+                    }
+                }
             };
         }
         // A name two globs disagree about is rustc's E0659, whatever the literal
@@ -9218,13 +9290,24 @@ self.is_place(base)
     /// reading as the view. Every other source is `E0277` — the trait bound rustc
     /// names — including a `String`, which rustc's identity `impl<T> From<T> for T`
     /// accepts and this build does not.
-    fn check_string_ctor(&mut self, name: &str, args: &[ExprTree], span: Span) -> Result<TExpr, ()> {
+    fn check_string_ctor(&mut self, name: &str, args: &[ExprTree], expected: Option<Ty>, span: Span) -> Result<TExpr, ()> {
         match (name, args.len()) {
-            ("new", 0) => Ok(TExpr { ty: Ty::String, span, kind: TExprKind::StringNew }),
+            // `String` is the constructor's type, and the position's expectation is
+            // judged against it here: a `String` where an `i64`, a `bool` or a
+            // `&[u8]` is declared is rustc's E0308, and this constructor used to
+            // answer without ever being compared (`h(String::from("ab"))` at an
+            // `i64` parameter compiled and printed the fat pointer's bytes).
+            ("new", 0) => {
+                let ty = self.expect(span, Ty::String, expected)?;
+                Ok(TExpr { ty, span, kind: TExprKind::StringNew })
+            }
             ("from", 1) => {
                 let source = self.check_expr(&args[0], None)?;
                 match self.representative(source.ty) {
-                    Ty::Str => Ok(TExpr { ty: Ty::String, span, kind: TExprKind::StringFrom(Box::new(source)) }),
+                    Ty::Str => {
+                        let ty = self.expect(span, Ty::String, expected)?;
+                        Ok(TExpr { ty, span, kind: TExprKind::StringFrom(Box::new(source)) })
+                    }
                     // rustc answers `From<i64> for String` with `E0277`, the
                     // trait bound it is missing; this build has the one impl and
                     // says the same thing with the same code.
@@ -11871,9 +11954,10 @@ self.is_place(base)
     /// `strip_prefix`/`strip_suffix` composed from the tests and subslices
     /// this build already lowers: the byte test that guards it, the
     /// subslice past (or before) the pattern, and `None` past the guard.
-    /// The payload is held as `ElemTy::Str` — the same two words — because
-    /// `Option<&[T]>` has no element type here; a byte slice's answer
-    /// coerces back to `&[u8]` where the bytes are wanted.
+    /// The payload is a slice view — `ElemTy::Str` for a `&str` receiver and
+    /// `ElemTy::Bytes` for a byte slice, the two words either way — so
+    /// `bytes.strip_prefix(pat)` answers `Option<&[u8]>`, which is what rustc
+    /// answers and what a caller can read as bytes.
     fn strip_slice(&mut self, receiver_expr: TExpr, pat: TExpr, suffix: bool, span: Span) -> Result<TExpr, ()> {
         let Some((place, start, end, inclusive, elem)) = self.slice_parts_of(&receiver_expr) else {
             refusal(
@@ -11884,7 +11968,14 @@ self.is_place(base)
             return Err(());
         };
         let result_ty = self.representative(receiver_expr.ty);
-        let option_ty = Ty::Option { elem: ElemTy::Str };
+        // A byte slice's answer holds bytes; only a `&str` receiver's holds a text
+        // view. Getting this wrong is not a layout error — both are two words — but
+        // it is the difference between a payload a caller can read and one it cannot.
+        let payload = match result_ty {
+            Ty::Slice { .. } => ElemTy::Bytes,
+            _ => ElemTy::Str,
+        };
+        let option_ty = Ty::Option { elem: payload };
         let usize_ty = Ty::Int(IntTy::Usize);
         let pat_len = TExpr { ty: usize_ty, span, kind: TExprKind::Len(Box::new(pat.clone())) };
         let end_or_len = || match end.clone() {
@@ -11917,7 +12008,7 @@ self.is_place(base)
         };
         let otherwise = TBlock {
             stmts: Vec::new(),
-            tail: Some(Box::new(TExpr { ty: option_ty, span, kind: TExprKind::None { elem: ElemTy::Str } })),
+            tail: Some(Box::new(TExpr { ty: option_ty, span, kind: TExprKind::None { elem: payload } })),
             ty: option_ty,
             diverges: false,
         };
@@ -17657,7 +17748,7 @@ self.is_place(base)
                     && self.res.lookup_type(self.store, self.module, "String").is_none()
                     && matches!(item.as_str(), "new" | "from")
                 {
-                    return self.check_string_ctor(item, args, span);
+                    return self.check_string_ctor(item, args, expected, span);
                 }
             }
             // A vector constructor is recognised before any path is resolved:
@@ -18374,9 +18465,22 @@ self.function_item_of(segments)
                         }
                         (Ty::Adt(variant_enum), TExprKind::Struct { def: variant_enum, inst: Vec::new(), variant: Some(variant), fields: Vec::new() })
                     } else if let Some(adt_def) = self.lookup_type(&name) {
-                        // A unit struct is a value; a tuple struct and an enum are
-                        // types, and rustc refuses them in value position.
-                        let Some(adt) = self.res.adt(adt_def) else { return Err(()) };
+                        // A name in the type namespace with no value under it in
+                        // value position is rustc's E0423 whatever the type is:
+                        // `let x = E;` for an enum, `let x = P;` for an alias of a
+                        // number. An alias and a trait are the shapes that are not
+                        // a struct or an enum at all, and they are the reason this
+                        // arm must answer rather than return: a body that fails
+                        // without a diagnostic reaches `BUSTY001` in the pipeline,
+                        // which is an internal invariant, not a compiler message.
+                        let Some(adt) = self.res.adt(adt_def) else {
+                            self.diags.error(
+                                Code::EXPECTED_VALUE_FOUND_ENUM,
+                                span,
+                                format!("cannot find value `{name}` in this scope"),
+                            );
+                            return Err(());
+                        };
                         // The kind decides first: an enum has no value name at all,
                         // whatever its variants are — and an enum with no variants
                         // has no first one to read a shape from.
