@@ -1,7 +1,7 @@
 // kind = "error"
 // code = "E0594"
 //
-// `*w = v` on a wrapper with `Deref` but no `DerefMut`: the star yields a shared
+// A starred write on a wrapper with `Deref` but no `DerefMut`: the star yields a shared
 // place and the write cannot borrow it mutably, which rustc forbids with `E0594`
 // ("cannot assign to data in dereference of `W`"). The same code here rather than a
 // `BUSTY002`, so the shape reads as the error it is.
