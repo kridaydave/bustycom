@@ -142,6 +142,32 @@ This is a harness, not libtest. Stated limits, each a shape a crate can write:
   replaced, as rustc does: a test may call `main()`. The harness itself is a
   `fn __busty_test_main()` that registration makes the entry point.
 
-Doctests are rustdoc's, not this compiler's, and rustdoc cannot read the `.rlib`
-this compiler writes (it stops with `E0786 invalid metadata`). Use
-`cargo test --lib` — that is the target this harness serves.
+The doc-test stage is rustdoc's, and rustdoc is rustc: it decodes a dependency's
+`.rmeta` with rustc's own encoder, so on this compiler's image it stops with
+`E0786 invalid metadata files for crate`. That is the one stage of `cargo test` that
+reads metadata with the toolchain — `cargo test --lib`, the unit-test stage, needs
+no shim at all.
+
+The doc-test stage is served instead of shimmed away: `scripts/bustc-rustdoc` is a
+`RUSTDOC` that compiles and runs each snippet with the same compiler that built the
+crate, so a doc test sees exactly what a dependent crate sees. It honours the fence
+attributes (`no_run`, `ignore`, `should_panic`, `compile_fail`, editions), reports
+rustdoc's line-per-snippet shape, exits non-zero on a failure, and passes anything
+that is not `--test` through to the toolchain's rustdoc — which is why `cargo doc`
+over this compiler's output still stops at `E0786`.
+
+Either name it per command, or put both lines in the crate's `.cargo/config.toml`
+and `cargo build`, `cargo test` and `cargo run` all speak this compiler:
+
+```console
+$ RUSTC=compiler/target/release/bustc RUSTDOC=scripts/bustc-rustdoc cargo test
+```
+
+```toml
+[build]
+rustc = "/path/to/compiler/target/release/bustc"
+rustdoc = "/path/to/scripts/bustc-rustdoc"
+```
+
+The shim takes its compiler from `$BUSTC`, `$RUSTC`, or that same `build.rustc`
+key, so a configured workspace needs no environment at all.
