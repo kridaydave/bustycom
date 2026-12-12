@@ -785,6 +785,52 @@ class RetirementTest(unittest.TestCase):
         self.assertEqual(int(written["min_refusals"]), 1,
                          "the writer refused a fall its record accounts for")
 
+    def test_the_writer_lowers_a_floor_one_above_the_corpus_when_the_record_names_the_trade(self):
+        """The tree master actually shipped, at the numbers it actually shipped with.
+
+        #345 deleted `refusals/for_over_range_value.rs` and added `p41_range_value_for`
+        in the same landing, so master held 221 refusals under a floor of 222 and every
+        open pull request read `the refusal table has 221 entries and the floor is 222`.
+        The corpus here is the repository's own, so the numbers stay true as it grows: the
+        floor is set one above what the tree holds, and the writer may close that gap only
+        because the record names the row that went and the program that answered it.
+        """
+        real = os.path.join(check_derived.ROOT, "compiler", "corpus")
+        root = tempfile.mkdtemp(prefix="retirement-master-")
+        self.addCleanup(shutil.rmtree, root, True)
+        corpus = os.path.join(root, "compiler", "corpus")
+        os.makedirs(os.path.join(corpus, "src", "bin"), exist_ok=True)
+        shutil.copytree(os.path.join(real, "refusals"), os.path.join(corpus, "refusals"))
+        shutil.copy(os.path.join(real, "refusals.tsv"), os.path.join(corpus, "refusals.tsv"))
+        shutil.copy(os.path.join(real, "src", "bin", "p41_range_value_for.rs"),
+                    os.path.join(corpus, "src", "bin", "p41_range_value_for.rs"))
+        held = check_derived.corpus_counts(root)["min_refusals"]
+        self.assertGreater(held, 0, "the copied corpus holds no refusal rows")
+
+        def floor():
+            with open(os.path.join(corpus, "floor.tsv"), "w", encoding="utf-8") as f:
+                f.write("min_programs\t0\nmin_refusals\t%d\nmin_rustc_rows\t0\n" % (held + 1))
+
+        def written():
+            with open(os.path.join(corpus, "floor.tsv"), encoding="utf-8") as f:
+                return int(dict(line.split("\t") for line in f.read().splitlines()
+                                if "\t" in line and not line.startswith("#"))["min_refusals"])
+
+        floor()
+        check_derived.raise_corpus_floors(root)
+        self.assertEqual(written(), held + 1, "a fall with no record lowered the floor")
+
+        floor()
+        with open(os.path.join(corpus, "retirements.tsv"), "w", encoding="utf-8") as f:
+            f.write("# case\treplaced_by\n"
+                    "compiler/corpus/refusals/for_over_range_value.rs\t"
+                    "compiler/corpus/src/bin/p41_range_value_for.rs\n")
+        self.assertEqual(check_derived.landed_retirements(root), 1)
+        _, changed = check_derived.raise_corpus_floors(root)
+        self.assertTrue(changed, "the writer left a rung its record accounts for")
+        self.assertEqual(written(), held,
+                         "the record named the trade and the writer still refused the fall")
+
     def test_a_record_line_the_gate_cannot_read_is_refused_not_skipped(self):
         """A tab that arrived as a space must not read as "no entry yet".
 

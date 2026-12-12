@@ -14,3 +14,4 @@
 # says so with the path it expected.
 #
 # case	replaced_by
+compiler/corpus/refusals/for_over_range_value.rs	compiler/corpus/src/bin/p41_range_value_for.rs
