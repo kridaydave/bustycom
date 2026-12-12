@@ -13,11 +13,14 @@
 # signal a program the build produced died with. A space separates the three
 # fields, and none of them contains a space.
 #
-# Four of the five it carried were the LLVM backend's IR emitter and are fixed:
-# `ptr_arith` emitted `sext i64 2 to i64`, `str_replace` and
+# Nothing is listed: all five cases it carried are fixed. Four were the LLVM
+# backend's IR emitter (`ptr_arith` emitted `sext i64 2 to i64`, `str_replace` and
 # `str_replace_tostring` called `@busty_str_replace` without declaring it, and
 # `float_bits` produced a binary that segfaulted because `f32::to_bits` wrote
-# eight bytes into a four-byte slot. What is left is not the emitter: the type of
-# `Result::unwrap_or_else` is taken from the closure's return instead of being
-# unified with the payload, so an i64 payload is stored into an i32 slot.
-conformance/corpus/expr/option_result_and_then.rs wrong-code code:BUSTY001
+# eight bytes into a four-byte slot). The fifth was not the emitter and not
+# LLVM-only: `Result::unwrap_or_else` was typed from the closure's return instead
+# of being unified with the payload, so an i64 payload was stored into an i32 slot
+# and the native arm read back its low half.
+#
+# The list stays, and the gate still reads it: a failure that is not here fails
+# the job, which is the bar it existed to keep honest while the five were open.
