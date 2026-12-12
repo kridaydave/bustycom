@@ -10247,6 +10247,23 @@ fn resolve_fields(
             return None;
         }
         let ty = ty_of(store, res, module, &field.ty, scope, &format!("{what} `{}`", field.describe()), field.span, diags)?;
+        // A field whose *written* type holds the shipped unsized type by value has
+        // no place: rustc is `E0277` for `a: [CStr; 1]` and for `a: (CStr, u8)`,
+        // and the same rule reaches one level down through a generic argument. A
+        // field written as the unsized type itself is not this check's to answer:
+        // `zero_sized_uses_are_plain` refuses it with the build's own message.
+        if !matches!(field.ty, TySrc::Named(_) | TySrc::Path(_)) {
+            if let Some(name) = written_type_holds_unsized(store, res, module, &field.ty, field.span) {
+                diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    field.span,
+                    format!(
+                        "the size for values of type `[i8]` cannot be known at compilation time: `{name}` is an unsized slice of `c_char`, and a field holds its value in place"
+                    ),
+                );
+                return None;
+            }
+        }
         // A field whose type is an associated type has a layout only at an
         // instantiation, and this build reads a template's field types once:
         // `struct Holder<T: Sealed> { b: T::Buffer }` is a struct whose size depends
@@ -10424,6 +10441,69 @@ fn zero_sized_is_placeable(store: &Store, res: &Resolution, def: DefId) -> bool 
         && shipped_cstr(store, res) != Some(def)
 }
 
+/// The name of the shipped unsized type a written type places by value, if any.
+///
+/// rustc's rule is recursive: `core::ffi::CStr` is an unsized slice of `c_char`,
+/// so a type that puts one beside anything else — a tuple element, an array
+/// element, a generic argument — has no size either and no place can hold it.
+/// `Option<CStr>` is `E0277` in rustc for the same reason `(CStr, u8)` is. An
+/// indirection stops the walk: `&CStr`, `Box<CStr>` and `*const CStr` are words
+/// (wide ones), and the store sizes them by the `no_size` mark.
+///
+/// The head case — a field or a parameter written as the unsized type itself —
+/// is not this function's to answer: `zero_sized_uses_are_plain` refuses it with
+/// the build's own message, and a caller that wants both passes the written type
+/// rather than its head.
+pub fn written_type_holds_unsized(
+    store: &Store,
+    res: &Resolution,
+    module: ModuleId,
+    ty: &TySrc,
+    span: Span,
+) -> Option<String> {
+    match ty {
+        TySrc::Ref { .. } | TySrc::Ptr { .. } => None,
+        TySrc::Tuple(items) => items.iter().find_map(|item| written_type_holds_unsized(store, res, module, item, span)),
+        TySrc::Array { elem, .. } => written_type_holds_unsized(store, res, module, elem, span),
+        TySrc::App { name, args } => {
+            // `Box<T>` is one address whatever `T` is, and rustc declares its
+            // parameter `?Sized` for exactly that.
+            if name.rsplit("::").next().unwrap_or(name) == "Box" {
+                return None;
+            }
+            match written_type_def(store, res, module, ty, span) {
+                Some(def) if is_box_of_unsized(store, res, def) => {
+                    return Some(res.adt_name(def).unwrap_or("that type").to_owned())
+                }
+                _ => {}
+            }
+            args.iter().find_map(|arg| written_type_holds_unsized(store, res, module, arg, span))
+        }
+        _ => match written_type_def(store, res, module, ty, span) {
+            Some(def) if is_box_of_unsized(store, res, def) => {
+                Some(res.adt_name(def).unwrap_or("that type").to_owned())
+            }
+            _ => None,
+        },
+    }
+}
+
+/// The def a written type names, when it names one this crate can resolve.
+fn written_type_def(store: &Store, res: &Resolution, module: ModuleId, ty: &TySrc, span: Span) -> Option<DefId> {
+    match ty {
+        TySrc::Named(name) => res.lookup_type(store, module, name),
+        TySrc::Path(segments) => res.item_path(store, module, segments, false, Namespace::Type, span).ok(),
+        TySrc::App { name, .. } => match name.split("::").count() {
+            1 => res.lookup_type(store, module, name),
+            _ => {
+                let segments: Vec<String> = name.split("::").map(str::to_owned).collect();
+                res.item_path(store, module, &segments, false, Namespace::Type, span).ok()
+            }
+        },
+        _ => None,
+    }
+}
+
 /// Refuse a zero-sized struct where it would need a slot the model cannot give it.
 ///
 /// A field or a parameter of a zero-sized *struct* is legal Rust and is laid out
@@ -10510,6 +10590,18 @@ fn signature_of(
             diags,
         )?;
         params.push(ty);
+        if !matches!(param.ty, TySrc::Named(_) | TySrc::Path(_)) {
+            if let Some(name) = written_type_holds_unsized(store, res, module, &param.ty, param.span) {
+                diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    param.span,
+                    format!(
+                        "the size for values of type `[i8]` cannot be known at compilation time: `{name}` is an unsized slice of `c_char`, and a parameter is passed by value"
+                    ),
+                );
+                return None;
+            }
+        }
     }
     // `-> impl Trait`: an opaque type the tail of this body's check settles.
     // The bounds are resolved here, in the item's own scope, exactly as a
@@ -10568,6 +10660,16 @@ fn signature_of(
         }
         _ => ty_of(store, res, module, &f.ret, scope, &format!("the return type of `{}`", f.name), f.name_span, diags)?,
     };
+    if let Some(name) = written_type_holds_unsized(store, res, module, &f.ret, f.name_span) {
+        diags.error(
+            Code::TRAIT_NOT_IMPLEMENTED,
+            f.name_span,
+            format!(
+                "the size for values of type `[i8]` cannot be known at compilation time: `{name}` is an unsized slice of `c_char`, and a function cannot return one by value"
+            ),
+        );
+        return None;
+    }
     let ref_return = matches!(ret, Ty::Ref { .. } | Ty::ParamRef { .. }) && !matches!(receiver, Some(Ty::Ref { .. }));
     if ref_return || matches!(ret, Ty::Slice { .. }) {
         // A function returning a reference is a lifetime-annotated program, and
