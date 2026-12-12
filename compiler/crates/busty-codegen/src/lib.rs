@@ -4659,9 +4659,9 @@ fn intrinsic_call(
             let value_ty = sig.as_ref().map(|sig| sig.ret).unwrap_or(Ty::Unit);
             let (this, this_ty) = argument(0, temps, ir)?;
             let adt_ty = behind_ref(item, this_ty);
-            let Some((text, align)) = sized_llvm(item, value_ty) else {
-                return Err(format!("`Cell::get` where `{}` has no width to load", value_ty.name()));
-            };
+            // A zero-sized value is no bytes, and rustc accepts `Cell::new(()).get()`:
+            // a load of one is nothing to emit rather than something to refuse.
+            let Some((text, align)) = sized_llvm(item, value_ty) else { return Ok(()) };
             let slot = temps.next();
             let value = temps.next();
             ir.push_str(&format!("  %{slot} = getelementptr {adt_ty}, ptr {this}, i32 0, i32 0\n"));
@@ -4673,9 +4673,8 @@ fn intrinsic_call(
             let (this, this_ty) = argument(0, temps, ir)?;
             let (value, _) = argument(1, temps, ir)?;
             let adt_ty = behind_ref(item, this_ty);
-            let Some((text, align)) = sized_llvm(item, value_ty) else {
-                return Err(format!("`Cell::set` where `{}` has no width to store", value_ty.name()));
-            };
+            // Symmetric with `get`: a store of a zero-sized value moves no byte.
+            let Some((text, align)) = sized_llvm(item, value_ty) else { return Ok(()) };
             let slot = temps.next();
             ir.push_str(&format!("  %{slot} = getelementptr {adt_ty}, ptr {this}, i32 0, i32 0\n"));
             ir.push_str(&format!("  store {text} {value}, ptr %{slot}, align {align}\n"));
