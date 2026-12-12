@@ -71,7 +71,16 @@ class StopClassification(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp = self._tmp.name
         self.out = os.path.join(self.tmp, "out")
-        self.ok = _python(self.tmp, "ok", "import sys\nsys.exit(0)\n")
+        # The reference arm is a fake, and a Python one is unreadable by
+        # construction: `HwmSampler._opened` opens its gate only when the child's
+        # `/proc/<pid>/exe` differs from the harness's own, and this harness is
+        # Python -- so a Python fake shares the parent's identity and is never read,
+        # however long it lives. Hence a shell, and `bash` rather than `sh`: the
+        # sampled peak has to clear `MIN_PEAK_KB` with room to spare (`bash` +
+        # `sleep 0.2` reads 3,212-3,340 kB here; `sh` reads 1,076-1,084 kB, 5% over
+        # a 1,024 kB floor), and the sleep has to outlive the sampler's 1 ms cadence
+        # or no reading is taken at all.
+        self.ok = _write(self.tmp, "ok", "sleep 0.2\n", interpreter="/bin/bash")
 
     def tearDown(self):
         self._tmp.cleanup()
@@ -181,25 +190,46 @@ class StopClassification(unittest.TestCase):
             self.assertNotEqual(h2h.status_of(outcome), "measured", outcome)
 
     def test_a_row_that_read_no_compiler_peak_is_not_a_measurement(self):
-        """A stub compiler that exits 0 without doing anything is not a measurement.
+        """A row whose peak is the harness's own size is not a measurement.
 
-        The row's `peak_kb` here is the harness's own `ru_maxrss`, not the child's
-        peak -- a number that is always large enough to pass the floor. Judging the
-        floor on it is how a compiler that never ran used to read as measured.
+        The row is built, not measured. A stub compiler that exits 0 does leave
+        `process_hwm_kb` empty, but a process that lives a millisecond is read at
+        4 kB or at 780 kB or not at all, so a live stub cannot say which of the
+        gate's two faults it will earn -- and a test that reads a sampled number to
+        choose its own expected branch is racing its own instrument. `gate` is pure
+        over the row, so the row is the input.
+
+        `peak_kb` here is what the check saw before this fix, and passed:
+        `process_peak_kb` falls back to `ru_maxrss`, whose floor is this harness's
+        resident set at `fork` -- 13,924 kB for a compiler that did nothing.
         """
-        stub = _write(self.tmp, "stub", "exit 0\n")
-        rows = self.measure([_case(self.tmp, "stub-case")], stub)
-        arm = rows[0]["arms"]["bustc"]
-        self.assertEqual(rows[0]["status"], "measured")
-        self.assertEqual(arm["exits"], [0, 0])
-        # What the old check saw, and passed: a peak comfortably over the floor.
-        self.assertGreaterEqual(min(arm["peak_kb"]), h2h.MIN_PEAK_KB, arm["peak_kb"])
-        problems = h2h.gate(rows)
+        def arm(own, reported):
+            return {"reps": len(own), "exits": [0] * len(own), "peak_kb": reported,
+                    "process_hwm_kb": own, "process_peak_kb": reported}
+        row = {"input": "stub-case", "status": "measured",
+               "arms": {"rustc": arm([78000, 80100], [78000, 80100]),
+                        "bustc": arm([None, None], [13924, 13944])}}
+        # The old check's only input, and why it passed a compiler that did nothing.
+        self.assertGreaterEqual(min(row["arms"]["bustc"]["peak_kb"]), h2h.MIN_PEAK_KB)
+        problems = h2h.gate([row])
         self.assertEqual(len(problems), 1, problems)
+        self.assertIn("bustc", problems[0])
         # Exit 0 is a compiler that ran: the row is unmeasured, it did not "not run".
         self.assertIn("not a measurement", problems[0])
+        self.assertIn("exits [0, 0]", problems[0])
         self.assertNotIn("did not run", problems[0])
         self.assertNotIn("under the %d kB floor" % h2h.MIN_PEAK_KB, problems[0])
+
+    def test_a_live_stub_is_flagged_whichever_fault_the_sampler_catches(self):
+        """The same verdict end to end, without pinning a branch a 1 ms process flips."""
+        stub = _write(self.tmp, "stub-live", "exit 0\n")
+        rows = self.measure([_case(self.tmp, "stub-live-case")], stub)
+        self.assertEqual(rows[0]["status"], "measured")
+        self.assertEqual(rows[0]["arms"]["bustc"]["exits"], [0, 0])
+        problems = [p for p in h2h.gate(rows) if "bustc" in p]
+        self.assertEqual(len(problems), 1, problems)
+        self.assertTrue("not a measurement" in problems[0]
+                        or "under the %d kB floor" % h2h.MIN_PEAK_KB in problems[0], problems[0])
 
     def test_a_compiler_that_cannot_run_is_not_a_measurement(self):
         rows = self.measure([_case(self.tmp, "missing-case")],
