@@ -4037,6 +4037,12 @@ fn ty_to_meta(ty: Ty, adt_name: &impl Fn(DefId) -> Option<String>) -> Option<bus
             ElemTy::Float(float) => Some(MetaTy::Primitive(float.name().to_owned())),
             ElemTy::Adt(def) => adt_name(def).map(MetaTy::Adt),
             ElemTy::Str => Some(MetaTy::Str),
+            // A byte-slice payload is written as the slice it is, so a cross-crate
+            // `Option<&[u8]>` records as one rather than as an `Option<&str>`.
+            ElemTy::Bytes => Some(MetaTy::Slice {
+                elem: Box::new(MetaTy::Primitive("u8".to_owned())),
+                mutable: false,
+            }),
             ElemTy::IntVar(_) | ElemTy::FloatVar(_) => None,
             // The image has no spelling for a tuple; a signature that names one is
             // kept out of the public surface rather than written down wrong.
