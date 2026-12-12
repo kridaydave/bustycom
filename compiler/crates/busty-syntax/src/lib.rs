@@ -69,9 +69,16 @@ pub struct ItemTree {
 /// Where an item sits: `modules` is the path of the `mod`s around it, and `seq` its
 /// place among the file's items, in the order the walk reaches them. An item a
 /// macro writes keeps the invocation's span, so the place cannot be read from one.
+///
+/// The path is shared rather than copied: every item in one module is stamped with
+/// the same list, lowering copies the stamp into the body's table slot, and at
+/// `tier:100k` a private `Vec<String>` per item was a megabyte of live heap held
+/// from lowering to the end of the compile — at the peak, on a build whose peak
+/// this campaign is measured by. `seq` still differs per item, so the scope itself
+/// stays a value; only the path it points at is behind the count.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MacroScope {
-    pub modules: Vec<String>,
+    pub modules: std::sync::Arc<Vec<String>>,
     pub seq: u32,
 }
 
@@ -7345,6 +7352,11 @@ pub struct BuiltinExpansion {
     macro_use: Option<(Vec<String>, MacroScope)>,
     /// The module path of the items being expanded.
     module: Vec<String>,
+    /// The same path as the stamp hands it out, shared by every item in it. A
+    /// stamp's `modules` is behind a count, so the walk keeps one copy per module
+    /// rather than one per item; it is refreshed whenever `module` changes, which
+    /// the comparison makes impossible to miss.
+    module_shared: std::sync::Arc<Vec<String>>,
     /// How many items the walk has reached, which is how "written before the call"
     /// is decided — by the walk's order rather than by a source offset, because
     /// items a macro writes share the invocation's offset.
@@ -7443,7 +7455,17 @@ impl BuiltinExpansion {
     /// The scope an item written at this point in the walk is in.
     fn written_scope(&mut self) -> MacroScope {
         let seq = self.next_position();
-        MacroScope { modules: self.module.clone(), seq }
+        let modules = self.module_path();
+        MacroScope { modules, seq }
+    }
+
+    /// The path of the module the walk is in, as the stamp shares it: rebuilt only
+    /// when the walk has moved, so a crate's items share one list per module.
+    fn module_path(&mut self) -> std::sync::Arc<Vec<String>> {
+        if *self.module_shared != self.module {
+            self.module_shared = std::sync::Arc::new(self.module.clone());
+        }
+        std::sync::Arc::clone(&self.module_shared)
     }
 
     /// Register one `macro_rules!` item. Its arms are read back out of the item's
@@ -7471,10 +7493,10 @@ impl BuiltinExpansion {
                     .is_some_and(|(path, _)| self.module == *path);
                 let scope = match (&self.macro_use, imported) {
                     (Some((_, scope)), true) => scope.clone(),
-                    _ => self.context.clone().unwrap_or(MacroScope {
-                        modules: self.module.clone(),
-                        seq: self.position,
-                    }),
+                    _ => match self.context.clone() {
+                        Some(context) => context,
+                        None => MacroScope { modules: self.module_path(), seq: self.position },
+                    },
                 };
                 self.definition_scopes.push(scope);
                 self.definition_imported.push(imported);
@@ -7555,7 +7577,8 @@ impl BuiltinExpansion {
             item.origin = Some(origin.clone());
             // What a macro writes holds a place of its own in the walk, which is what
             // orders it against the file's definitions and the expansion's own.
-            item.scope = Some(MacroScope { modules: self.module.clone(), seq: self.next_position() });
+            let seq = self.next_position();
+            item.scope = Some(MacroScope { modules: self.module_path(), seq });
             self.context = item.scope.clone();
             match item.kind {
                 ItemKind::MacroDef => self.define(&item, diags),
@@ -8399,9 +8422,10 @@ impl BuiltinExpansion {
                             let saved = self.macro_use.take();
                             if tree.attrs.has("macro_use") {
                                 let seq = self.context.as_ref().map(|scope| scope.seq).unwrap_or(0);
+                                let modules = self.module_path();
                                 self.macro_use = Some((
                                     self.module.iter().cloned().chain(std::iter::once(tree.name.clone())).collect(),
-                                    MacroScope { modules: self.module.clone(), seq },
+                                    MacroScope { modules, seq },
                                 ));
                             }
                             // A `mod name;` the driver loaded records the file it
