@@ -2018,6 +2018,9 @@ pub fn classify(store: &mut busty_store::Store, res: &busty_resolve::Resolution,
     let iter_once = item(iter_mod, "once", false);
     let fs_create_dir_all = item(fs, "create_dir_all", false);
     let fs_remove_file = item(fs, "remove_file", false);
+    // `fs::write`'s `contents` is rustc's `C: AsRef<[u8]>`; this build spells it
+    // `&[u8]` and records the position here, which is what lets a text argument
+    // reach it without widening every other `&[u8]` parameter (TBE-380).
     let fs_write = item(fs, "write", false);
     let fs_read_dir = item(fs, "read_dir", false);
     let str_from_utf8 = item(str_mod, "from_utf8", false);
@@ -2185,5 +2188,6 @@ pub fn classify(store: &mut busty_store::Store, res: &busty_resolve::Resolution,
         some: some_variant as u32,
     });
     store.intrinsics = intrinsics;
+    store.bytes_view = vec![(fs_write, 1)];
     true
 }

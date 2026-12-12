@@ -239,7 +239,7 @@ pub mod core {
 
         impl<'a> Display for Arguments<'a> {
             fn fmt(&self, f: &mut Formatter) -> Result {
-                f.write_str(self.text.as_bytes());
+                f.write_str(self.text.as_str());
                 Result::Ok(())
             }
         }
@@ -393,7 +393,7 @@ pub mod core {
             pub fn flush(&mut self) {
                 loop {}
             }
-            pub fn write_str(&mut self, s: &[u8]) {
+            pub fn write_str(&mut self, s: &str) {
                 loop {}
             }
             pub fn write_int(&mut self, v: i64) {
