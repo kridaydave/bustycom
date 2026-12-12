@@ -2589,29 +2589,40 @@ impl Resolution {
     }
 
     /// The binding the impl that answers `self_ty: trait_def<args>` gave `name`,
-    /// read as that impl wrote it: `impl Add2<i64> for N { type Output = i64 }`
-    /// answers with `i64`. `None` means no impl row answers the instantiation.
+    /// as that impl's own parameters resolve for this instantiation:
+    /// `impl<T> Add2<Wrap<T>> for Wrap<T> { type Output = Wrap<T> }` answers
+    /// `Wrap<i64>` for `Wrap<i64>: Add2<Wrap<i64>>`, and
+    /// `impl Add2<i64> for N { type Output = i64 }` answers `i64`. `None` means no
+    /// impl row answers the instantiation.
     ///
-    /// This is the same question [`Resolution::assoc_bindings`] answers, without
-    /// the substitution that makes a projection concrete: a bound compares the
-    /// type the impl *promises*, so an impl that binds a parameter
-    /// (`type Output = T`) is visibly open and is not mistaken for the closed type
-    /// the bound asked for.
-    pub fn assoc_binding_for(&self, self_ty: Ty, trait_def: DefId, args: &[Ty], name: &str) -> Option<Ty> {
-        self.impls.iter().find_map(|header| {
+    /// The binding is *substituted* by what matching the row bound its parameters
+    /// to, exactly as [`Resolution::assoc_bindings`] substitutes it: comparing a
+    /// substituted wanted type against an unsubstituted binding fails on every impl
+    /// whose binding names its own parameter — every blanket and wrapper impl, which
+    /// is the shape operator traits are written for.
+    pub fn assoc_binding_for(&mut self, store: &mut Store, self_ty: Ty, trait_def: DefId, args: &[Ty], name: &str) -> Option<Ty> {
+        // The row that answers is the one whose subject *and* arguments match, so
+        // a row that matches the trait but not the instantiation is passed over
+        // rather than ending the search.
+        let mut found: Option<(Vec<Option<Ty>>, Ty)> = None;
+        for header in &self.impls {
             if header.trait_def != Some(trait_def) {
-                return None;
+                continue;
             }
-            let (_, binding) = header.assoc.iter().find(|(declared, _)| declared == name)?;
+            let Some((_, binding)) = header.assoc.iter().find(|(declared, _)| declared == name) else { continue };
             let mut binds: Vec<Option<Ty>> = vec![None; header.params.len()];
             if !self.match_template(header.self_ty, self_ty, &mut binds) {
-                return None;
+                continue;
             }
             if !self.trait_args_match(&header.trait_args, args, &mut binds, &[]) {
-                return None;
+                continue;
             }
-            Some(*binding)
-        })
+            found = Some((binds, *binding));
+            break;
+        }
+        let (binds, binding) = found?;
+        let filled: Vec<Ty> = binds.iter().map(|slot| slot.unwrap_or(Ty::Unit)).collect();
+        Some(self.subst_ty(store, binding, &filled).unwrap_or(binding))
     }
 
     /// The one type a projection over this self type selects. `None` means no impl
@@ -6828,7 +6839,7 @@ pub fn register(
             // part of it silently is how a wrong `Output` ships.
             for (name, wanted) in &supertrait.bindings {
                 let answered = res
-                    .assoc_binding_for(header.self_ty, supertrait.def, args, name)
+                    .assoc_binding_for(store, header.self_ty, supertrait.def, args, name)
                     .or_else(|| header_binding(&header, supertrait.def, args, name));
                 match answered {
                     Some(binding) if binding == *wanted => {}
@@ -6847,13 +6858,17 @@ pub fn register(
                     // is one the build answers itself (`Iterator`, `Into`,
                     // `Display`), and there is no row to disagree with.
                     None if !res.impls.iter().any(|other| other.trait_def == Some(supertrait.def)) => {}
-                    None => refusal(
-                        diags,
+                    // Nothing in the crate says what the instantiation binds `name`
+                    // to, so the promise is not kept — rustc's E0277 on the bound
+                    // rather than a refusal of the surface: the surface is read, the
+                    // answer is that there is none.
+                    None => diags.error(
+                        Code::TRAIT_NOT_IMPLEMENTED,
                         header.span,
-                        &format!(
-                            "the bound `{}` on `{}` pins `{}`, and this build cannot tell which impl answers it",
-                            bound,
+                        format!(
+                            "the trait bound `{}: {}` is not satisfied: nothing binds `{}` for this instantiation",
                             obligation_name(&res, header.self_ty, &header.params),
+                            bound,
                             name
                         ),
                     ),
@@ -11476,7 +11491,7 @@ fn trait_arg_bounds(
                         .find(|mine_bound| mine_bound.trait_def == assoc.trait_def && mine_bound.name == assoc.name)
                         .map(|mine_bound| mine_bound.ty)
                 }),
-                concrete => res.assoc_binding_for(*concrete, assoc.trait_def, &wrote, &assoc.name),
+                concrete => res.assoc_binding_for(store, *concrete, assoc.trait_def, &wrote, &assoc.name),
             };
             let arg_name = match arg {
                 Ty::Param(open) => own
@@ -11503,12 +11518,15 @@ fn trait_arg_bounds(
                 // No impl of the trait exists in this crate: the build answers it
                 // itself, and there is no row to disagree with.
                 None if !res.impls.iter().any(|row| row.trait_def == Some(assoc.trait_def)) => {}
+                // Nothing in the crate binds the name for this argument, so the
+                // promise is not kept: rustc's E0277 on the parameter's bound.
                 None => {
-                    refusal(
-                        diags,
+                    diags.error(
+                        Code::TRAIT_NOT_IMPLEMENTED,
                         span,
-                        &format!(
-                            "the bound on `{arg_name}` pins `{}`, and this build cannot tell which impl answers it",
+                        format!(
+                            "the trait bound `{arg_name}: {}` is not satisfied: nothing binds `{}` for this instantiation",
+                            res.bound_name(assoc.trait_def, &wrote, &declared),
                             assoc.name
                         ),
                     );

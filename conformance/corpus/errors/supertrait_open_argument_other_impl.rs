@@ -6,6 +6,11 @@
 // Other` promises nothing about `S`. Selecting the blanket row by the trait and
 // the arguments alone accepted this for any subject; rustc refuses with
 // `the trait bound `S: Add2<R>` is not satisfied`.
+//
+// A pin, not a master-versus-branch proof: `origin/master` reaches this same
+// E0277 for the wrong reason (it refuses every parameterised supertrait), so this
+// case cannot distinguish the two trees. It pins the defect the blanket scan
+// introduced, which only this branch can have.
 // ---
 trait Add2<T> {
     type Output;

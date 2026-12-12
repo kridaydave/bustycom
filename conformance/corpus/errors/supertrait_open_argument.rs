@@ -5,6 +5,11 @@
 // every `R`, and the crate only implements `Add2<i64>`. Answering the impl rows
 // with an argument the call has not settled skipped the comparison and accepted
 // this; rustc refuses it, because no impl promises every instantiation.
+//
+// A pin, not a master-versus-branch proof: `origin/master` reaches this same
+// E0277 for the wrong reason (it refuses every parameterised supertrait), so this
+// case cannot distinguish the two trees. It pins the defect the open-argument
+// selection introduced.
 // ---
 trait Add2<T> {
     type Output;
