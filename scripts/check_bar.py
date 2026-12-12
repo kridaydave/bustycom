@@ -71,6 +71,16 @@ RECORDED = {
     },
 }
 
+# The rungs this file cannot price, named so the coverage gap is in the run log instead
+# of being inferred from the absence of a row. Both are crates whose entry point needs
+# its own library built first, which is a cargo build rather than a single `--emit`.
+NOT_COVERED = {
+    "bench/app": ("a crate whose `src/main.rs` imports its own library; priced through "
+                  "cargo by `cargo_plumbing.py`, not by a single-file compile"),
+    "bench/mid": ("a crate whose `src/main.rs` imports its own library; priced through "
+                  "cargo by `cargo_plumbing.py`, not by a single-file compile"),
+}
+
 # Rungs exempt from the own-basis assertion, each with the reason it cannot hold.
 # Empty today: every rung this file prices clears 10x on its own peak. An entry here
 # is a statement that a rung *cannot* reach the bar, not that it currently does not.
@@ -144,9 +154,12 @@ def judge(payload, recorded=None, exempt=None, bar=BAR):
             continue
         priced.append(row)
 
+    not_covered = {name: reason for name, reason in NOT_COVERED.items()
+                   if name not in {r.get("input") for r in rows}}
+
     if not priced:
         return {"ok": False, "bar": bar, "basis": BASIS, "priced": 0, "skipped": skipped,
-                "rows": [],
+                "rows": [], "not_covered": not_covered,
                 "problems": ["nothing was priced: every rung was skipped or produced no "
                              "compiler peak, and a gate that clears because it measured "
                              "nothing is worse than no check"] + skipped}
@@ -189,7 +202,8 @@ def judge(payload, recorded=None, exempt=None, bar=BAR):
     problems += _record_problems(priced, recorded)
 
     return {"ok": not problems, "bar": bar, "basis": BASIS, "priced": len(priced),
-            "skipped": skipped, "problems": problems, "rows": out_rows}
+            "skipped": skipped, "problems": problems, "rows": out_rows,
+            "not_covered": not_covered}
 
 
 def _record_problems(priced, recorded):
@@ -326,6 +340,8 @@ def main(argv=None):
                      " (exempt: %s)" % row["exempt"] if row["exempt"] else ""))
         for reason in verdict["skipped"]:
             print("skipped: %s" % reason)
+        for name, reason in (verdict.get("not_covered") or {}).items():
+            print("not priced by this check: %s -- %s" % (name, reason))
     return _report(verdict["ok"], verdict["problems"], args.text, dict(facts, **verdict))
 
 

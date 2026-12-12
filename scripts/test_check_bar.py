@@ -107,6 +107,14 @@ class TheBar(unittest.TestCase):
         self.assertEqual(verdict["priced"], 1)
         self.assertEqual(len(verdict["skipped"]), 1)
 
+    def test_the_rungs_it_cannot_price_are_named_not_omitted(self):
+        """A coverage gap a reader has to infer from a missing row is the failure mode
+        this whole file exists to avoid."""
+        verdict = check_bar.judge(_payload([_row(own=13.26)]))
+        self.assertIn("bench/app", verdict["not_covered"])
+        self.assertIn("bench/mid", verdict["not_covered"])
+        self.assertIn("cargo_plumbing", verdict["not_covered"]["bench/app"])
+
     def test_an_empty_artifact_fails_rather_than_passing(self):
         verdict = check_bar.judge(_payload([]))
         self.assertFalse(verdict["ok"])
@@ -133,6 +141,53 @@ class TheBar(unittest.TestCase):
                                                  bustc_tree=7_500, bustc_own=7_000)]))
         self.assertFalse(verdict["ok"])
         self.assertIn("has to match the measurement it explains", " ".join(verdict["problems"]))
+
+
+class TheWiring(unittest.TestCase):
+    """The step in `memory`, asserted in the YAML rather than trusted.
+
+    Three properties, and each of them is a way the enforcement could quietly stop
+    being enforcement: the step could be moved before the release build (and then
+    measure a debug compiler), a non-bar outcome could be made red (and then a lane
+    flake reads as a 10x violation), or a bar violation could be swallowed with the
+    rest (and then nothing is enforced at all).
+    """
+
+    WORKFLOW = os.path.join(os.path.dirname(HERE), ".github", "workflows", "busty.yml")
+
+    def step(self):
+        with open(self.WORKFLOW) as f:
+            text = f.read()
+        start = text.index("- name: Assert the 10x bar on the compiler's own peak")
+        end = text.index("\n\n      - name:", start)
+        return text, text[start:end]
+
+    def test_the_bar_runs_after_the_release_build_it_measures(self):
+        text, _ = self.step()
+        build = text.index("cargo build --release -p busty-driver --bin bustc")
+        bar = text.index("- name: Assert the 10x bar on the compiler's own peak")
+        self.assertLess(build, bar, "the bar would measure a compiler built later, or none")
+
+    def test_it_measures_the_release_binary_by_absolute_path(self):
+        _, step = self.step()
+        self.assertIn('--bustc "$PWD/compiler/target/release/bustc"', step)
+        self.assertNotIn("target/debug", step)
+
+    def test_only_the_bar_can_fail_the_job(self):
+        _, step = self.step()
+        # exit 2 (bar violated) is red; 3 and 4 are a measurement that did not happen
+        self.assertIn("2) ", step)
+        self.assertIn("exit 2", step)
+        self.assertIn("3|4)", step)
+        self.assertIn("::warning::", step)
+
+    def test_the_artifact_is_kept(self):
+        _, step = self.step()
+        self.assertIn("memory/bar", step)
+        with open(self.WORKFLOW) as f:
+            text = f.read()
+        self.assertIn("path: |\n            memory/", text,
+                      "memory/bar has to be inside the job's upload or a red bar is unreadable")
 
 
 if __name__ == "__main__":
