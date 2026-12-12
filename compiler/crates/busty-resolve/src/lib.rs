@@ -2201,6 +2201,22 @@ impl Resolution {
                     other => other,
                 };
             }
+            // An option's payload substitutes like any other type, and
+            // `Option<Self::Item>` is how every iterator's `next` is declared:
+            // a binding written `type Item = I::Item` normalises to the type the
+            // instantiation selects (`Option<Counter::Item>` is `Option<u32>`),
+            // which is what the empty-argument return below would have skipped.
+            Ty::Option { elem } => {
+                let inner = self.subst_shape(store, elem.ty(), args);
+                return match inner {
+                    Ty::Ref { def, mutable } => Ty::OptRef { elem: ElemTy::Adt(def), mutable },
+                    Ty::PrimRef { elem, mutable } => Ty::OptRef { elem, mutable },
+                    other => match ElemTy::of(other) {
+                        Some(elem) => Ty::Option { elem },
+                        None => ty,
+                    },
+                };
+            }
             _ => {}
         }
         if args.is_empty() {
@@ -2229,6 +2245,17 @@ impl Resolution {
                     let mapped: Vec<Ty> = app_args.iter().map(|arg| self.subst_shape(store, *arg, args)).collect();
                     self.app(def, mapped)
                 }
+                None => ty,
+            },
+            // An option substitutes its payload, and to the same instance a
+            // signature substitution names: `Option<Wrap<T>>` at `Wrap<i64>` is
+            // `Option<Wrap<i64>>`, not the template's option with the parameter
+            // still open. The payload is an element rather than a `Ty`, so it goes
+            // through `subst_ty` — the substitution `instantiate` uses for a
+            // declared type — and a payload with no element shape (an option of an
+            // option) is left as it stands rather than guessed at.
+            Ty::Option { elem } => match self.subst_ty(store, elem.ty(), args) {
+                Some(mapped) => ElemTy::of(mapped).map(|elem| Ty::Option { elem }).unwrap_or(ty),
                 None => ty,
             },
             Ty::Ref { def, mutable } => match self.instance(def).cloned() {
@@ -4156,6 +4183,13 @@ pub fn option_payload(store: &Store, inner: Ty) -> Option<Ty> {
             Ty::Param(index) => Some(Ty::OptRef { elem: ElemTy::Param(index), mutable: false }),
             other => ElemTy::of(other).map(|elem| Ty::OptRef { elem, mutable: false }),
         },
+        // `Option<*const T>` / `Option<*mut T>`: a raw pointer is one word, the
+        // shape `Ty::OptRef` already is, and every pointee this build lays out is
+        // an element (`ElemTy::of`). The payload's own operations — `is_some`,
+        // `unwrap`, `?`, `map` — read the tag and the word, not the pointee's
+        // kind, so one shape answers both spellings. `memchr` asks for this at a
+        // closure signature (`impl FnMut(*const u8, *const u8) -> Option<*const u8>`).
+        Ty::RawPtr { elem, mutable } => Some(Ty::OptRef { elem, mutable }),
         other => match ElemTy::of(other) {
             Some(ElemTy::Param(_)) | None => None,
             Some(elem) => Some(Ty::Option { elem }),

@@ -629,7 +629,7 @@ match name.as_str() {
     /// An element with every inference variable settled: what the loops' locals and
     /// the vectors between them are typed by. rustc's fallback (`i32`, `f64`) is
     /// what an element nothing constrained becomes.
-    fn settle_elem(&mut self, elem: ElemTy) -> ElemTy {
+    pub(crate) fn settle_elem(&mut self, elem: ElemTy) -> ElemTy {
         if !elem.is_open() {
             return elem;
         }
@@ -1256,7 +1256,7 @@ fn read(local: LocalId, ty: Ty, span: Span) -> TExpr {
     TExpr { ty, span, kind: TExprKind::Local(local) }
 }
 
-fn place(local: LocalId) -> TPlace {
+pub(crate) fn place(local: LocalId) -> TPlace {
     TPlace { local, projections: Vec::new() }
 }
 
