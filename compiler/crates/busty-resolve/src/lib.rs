@@ -2247,7 +2247,12 @@ impl Resolution {
                 Some(Ty::App(id)) => Ty::AppRef { app: id, mutable },
                 Some(Ty::Param(index)) => Ty::ParamRef { index, mutable },
                 Some(Ty::GenVar(var)) => Ty::GenRef { var, mutable },
-                _ => ty,
+                // A number and a `bool` are referenceable here, as `Ty::PrimRef`:
+                // the same rule `subst_ty` already applies to a body's types, so a
+                // method that answers `&T` answers `&usize` at `T = usize` instead
+                // of leaving the caller holding an open parameter.
+                Some(other) => ElemTy::of(other).map_or(ty, |elem| Ty::PrimRef { elem, mutable }),
+                None => ty,
             },
             Ty::AppRef { app, mutable } => match self.apps.get(app as usize).map(|(d, a)| (*d, a.to_vec())) {
                 Some((def, app_args)) => {
@@ -2697,6 +2702,21 @@ impl Resolution {
         name: &str,
         args: Option<&[Ty]>,
     ) -> Vec<Ty> {
+        // An associated type a trait does not declare itself is a supertrait's:
+        // `DoubleEndedIterator<Item = u32>` asks `Iterator` for `Item`, because
+        // that is where rustc declares it and an `impl DoubleEndedIterator for C`
+        // binds nothing of the sort. The search follows the whole supertrait closure,
+        // not one hop, and it is not a special case for the shipped iterator pair:
+        // `trait Top: Mid` + `trait Mid: Base` + `type Item` on `Base` answers a
+        // `Top<Item = u32>` bound the same way rustc does.
+        let mut trait_def = trait_def;
+        if let Some(def) = trait_def {
+            if !self.trait_declares_assoc(def, name) {
+                if let Some(found) = self.supertrait_declaring_assoc(def, name) {
+                    trait_def = Some(found);
+                }
+            }
+        }
         // `I: IntoIterator<Item = T>` against the shapes this build iterates: the
         // item is the element, and no impl row exists to say so.
         if let Some(trait_def) = trait_def {
@@ -2750,6 +2770,38 @@ impl Resolution {
             }
         }
         out
+    }
+
+    /// Whether this trait declares the associated type `name` itself.
+    fn trait_declares_assoc(&self, def: DefId, name: &str) -> bool {
+        self.trait_of(def).is_some_and(|declared| declared.assoc_types.iter().any(|assoc| assoc.name == name))
+    }
+
+    /// The nearest trait in `def`'s supertrait closure that declares `name`, breadth
+    /// first so a trait written closer to the one asked answers first. `None` when
+    /// nothing in the closure declares it, and a cycle is bounded by the visited set
+    /// rather than by a count.
+    fn supertrait_declaring_assoc(&self, def: DefId, name: &str) -> Option<DefId> {
+        let mut seen: Vec<DefId> = vec![def];
+        let mut frontier: Vec<DefId> = vec![def];
+        while !frontier.is_empty() {
+            let mut next: Vec<DefId> = Vec::new();
+            for at in frontier {
+                let Some(declared) = self.trait_of(at) else { continue };
+                for sup in &declared.supertraits {
+                    if seen.contains(&sup.def) {
+                        continue;
+                    }
+                    seen.push(sup.def);
+                    if self.trait_declares_assoc(sup.def, name) {
+                        return Some(sup.def);
+                    }
+                    next.push(sup.def);
+                }
+            }
+            frontier = next;
+        }
+        None
     }
 
     /// The binding the impl that answers `self_ty: trait_def<args>` gave `name`,
@@ -2867,9 +2919,14 @@ impl Resolution {
         }
         // `Iterator` likewise: the vector a chain collects into is this
         // build's materialised iterator, so it implements the trait its
-        // consumers (`next`, the adapters) are answered from.
-        if self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "Iterator") {
-            return self.builtin_iter_item(ty).is_some();
+        // consumers (`next`, the adapters) are answered from. It is the one of
+        // the two a crate *also* implements itself, so the builtin answer is
+        // only the first: a type with its own `impl Iterator` is asked of the
+        // impls below rather than refused because it is not a vector.
+        if self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "Iterator")
+            && self.builtin_iter_item(ty).is_some()
+        {
+            return true;
         }
         // `Cow<str>: Display`: the checker's `CowView` answers a format
         // argument holding one, and no declared body can write that view,
@@ -4580,8 +4637,8 @@ fn register_module(
 /// crate's own `Vec` shadows the builtin.
 const CORE_FLOOR: &[&str] = &[
     "any", "alloc", "array", "ascii", "borrow", "boxed", "cell", "char", "clone", "cmp", "convert", "ffi", "fmt",
-    "hash", "hint", "iter", "marker", "mem", "num", "ops", "option", "ptr", "result", "slice", "str", "string",
-    "sync", "task", "vec", "f32", "f64", "time", "net",
+    "hash", "hint", "iter", "marker", "mem", "num", "ops", "option", "panic", "ptr", "result", "slice", "str",
+    "string", "sync", "task", "time", "vec", "f32", "f64", "net",
 ];
 
 /// The modules of `std` this build ships. `std` re-exports every `core` module
@@ -4589,8 +4646,9 @@ const CORE_FLOOR: &[&str] = &[
 /// name is still a module of its own here, because this build has no re-export of
 /// a whole module to give it.
 const STD_FLOOR: &[&str] = &[
-    "any", "alloc", "array", "ascii", "borrow", "boxed", "cell", "char", "clone", "cmp", "collections", "convert",
-    "env", "error", "ffi", "fmt", "fs", "hash", "hint", "io", "iter", "marker", "mem", "net", "num", "ops", "os",
+    "any", "alloc", "array", "ascii", "backtrace", "borrow", "boxed", "cell", "char", "clone", "cmp", "collections",
+    "convert", "env", "error", "ffi", "fmt", "fs", "hash", "hint", "io", "iter", "marker", "mem", "net", "num", "ops",
+    "os",
     "option", "panic", "path", "prelude", "process", "ptr", "result", "slice", "str", "string", "sync", "task",
     "thread", "time", "vec", "f32", "f64",
 ];
@@ -4621,22 +4679,28 @@ fn register_floor(store: &mut Store, res: &mut Resolution) {
             // `E0428`). It is a floor root for the same reason a created one is:
             // a name inside it that this build has not built is a surface it
             // still owes the crate, not a name the crate mistyped.
-            Some(root) => {
-                res.floor.push(root);
-                root
-            }
-            None => {
-                let root = push_floor_module(res, CRATE_ROOT, root_name);
-                res.floor.push(root);
-                root
-            }
+            Some(root) => root,
+            None => push_floor_module(res, CRATE_ROOT, root_name),
         };
         for name in children {
-            if res.child(store, root, name).is_some() || res.imports_name(root, name) {
+            // `core::ops` is a module the spliced floor source declares and this
+            // build fills one item at a time: the ten arithmetic traits are *rows*
+            // materialised on demand rather than items, and the range surface is
+            // declared beside them. So a name inside it that is not built is a
+            // surface this build still owes the crate — `impl core::ops::Index for
+            // S` is refused by name, not reported as a trait rustc does not have.
+            // The other declared modules (`core::mem`, `core::fmt`) ship their
+            // items, and a name missing there stays the ordinary unresolved import.
+            if let Some(child) = res.child(store, root, name).map(|child| child.module) {
+                if *name == "ops" {
+                    res.floor.push(child);
+                }
+                continue;
+            }
+            if res.imports_name(root, name) {
                 continue;
             }
             let child = push_floor_module(res, root, name);
-            res.floor.push(child);
             res.modules.modules[root as usize].children.push(Child {
                 name: store.intern_str(name),
                 module: child,
@@ -4644,6 +4708,14 @@ fn register_floor(store: &mut Store, res: &mut Resolution) {
                 imported: false,
             });
         }
+        // Every module below a shipped root is the floor, not only the ones this
+        // table creates: the prelude source beside it declares `core::cmp`,
+        // `core::num` and the rest, and a name missing from any of them is a
+        // surface this build owes rather than a name the crate mistyped. Marking
+        // only the created modules made `core::cmp::Reverse` answer `E0432
+        // unresolved import` while `core::option::Option` — in a module this table
+        // *did* create — answered with the named refusal, for the same kind of gap.
+        mark_floor(res, root);
         res.floor_roots.push((root_name.to_owned(), root));
     }
 }
@@ -4667,10 +4739,9 @@ fn push_floor_module(res: &mut Resolution, parent: ModuleId, name: &str) -> Modu
 /// build does not declare inside it is reported as a surface it owes rather than
 /// as a name the crate mistyped.
 fn mark_floor(res: &mut Resolution, module: ModuleId) {
-    if res.floor.contains(&module) {
-        return;
+    if !res.floor.contains(&module) {
+        res.floor.push(module);
     }
-    res.floor.push(module);
     let children: Vec<ModuleId> = res.module(module).children.iter().map(|child| child.module).collect();
     for child in children {
         mark_floor(res, child);

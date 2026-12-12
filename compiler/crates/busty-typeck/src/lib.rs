@@ -448,10 +448,10 @@ pub enum TExprKind {
     /// element (a struct's binding, as rustc's is) rather than a copy of it (a
     /// scalar's, which a copy reads the same and which this build has no `&T` for).
     ForSlice { var: LocalId, slice: Box<TExpr>, by_ref: bool, body: TBlock },
-    /// `for var in read_dir(…)`. There is no `Iterator` trait in this build, so a
-    /// directory is the one non-sequence a `for` loop walks: the loop reads one
-    /// entry per turn through the `ReadDirNext` intrinsic and ends when it reports
-    /// the directory is finished. `result` is the `Result<DirEntry, Error>` the
+    /// `for var in read_dir(…)`. A directory is not a value with an `impl
+    /// Iterator` here, so it is a `for` shape of its own: the loop reads one entry
+    /// per turn through the `ReadDirNext` intrinsic and ends when it reports the
+    /// directory is finished. `result` is the `Result<DirEntry, Error>` the
     /// binding holds, which the checker built because the backend cannot
     /// instantiate a type.
     ForReadDir { var: LocalId, iter: Box<TExpr>, result: Ty, ok: u32, err: u32, body: TBlock },
@@ -459,8 +459,8 @@ pub enum TExprKind {
     /// `Option<&str>` it is and bound as a `&str`.
     ForSplit { var: LocalId, split: Box<TExpr>, body: TBlock },
     /// `for c in s.chars()`: the Unicode scalar values of a `&str`, decoded one at
-    /// a time. There is no `Iterator` trait in this build and no adapter chain, so
-    /// `chars` is a `for` shape of its own rather than a value: a `chars()` outside
+    /// a time. There is no adapter chain here, so `chars` is a `for` shape of its
+    /// own rather than a value: a `chars()` outside
     /// a `for` head is refused by name. The decode is the backend's, because it is
     /// the one place a scalar is assembled from several bytes.
     ForChars { var: LocalId, string: Box<TExpr>, body: TBlock },
@@ -4096,10 +4096,14 @@ impl<'a> Checker<'a> {
     }
 
     /// `core::arch::x86_64`'s `imm8` ops take the count as a const generic in
-    /// rustc, which demands a literal that fits in 8 bits: `-1` and `300` are
+    /// rustc, which demands a constant that fits in 8 bits: `-1` and `300` are
     /// `E0080` there and a runtime value is `E0435`. This build reads the same
-    /// position, so it refuses the same three rather than folding an out-of-range
-    /// count to zero and answering a number rustc never would.
+    /// position, so it folds what rustc's const argument accepts — a literal, a
+    /// literal arithmetic expression (`2 + 2`), and a module-level `const` that
+    /// folds — and refuses the rest with the code each one deserves, rather than
+    /// folding an out-of-range count to zero and answering a number rustc never
+    /// would. A named `const` is how a kernel spells a shift count, so refusing it
+    /// would stop code rustc compiles.
     fn check_arch_immediate(&mut self, def: DefId, args: &[ExprTree]) -> Result<(), ()> {
         if !self.arch_immediate(def) {
             return Ok(());
@@ -4107,14 +4111,7 @@ impl<'a> Checker<'a> {
         let Some(second) = args.get(1) else {
             return Ok(());
         };
-        let value = match &second.kind {
-            ExprKind::Int { value, .. } => Some(value.get()),
-            ExprKind::Unary(UnOp::Neg, inner) => match &inner.kind {
-                ExprKind::Int { value, .. } => Some(-value.get()),
-                _ => None,
-            },
-            _ => None,
-        };
+        let value = self.fold_arch_immediate(second);
         match value {
             Some(n) if (0..=255).contains(&n) => Ok(()),
             Some(n) => {
@@ -4125,14 +4122,65 @@ impl<'a> Checker<'a> {
                 );
                 Err(())
             }
+            // A name that *is* a constant, whose initialiser this build cannot
+            // fold, is not the runtime value `E0435` names: refused by name, with
+            // the constant in the message.
             None => {
+                if let ExprKind::Path(payload) = &second.kind {
+                    if let [name] = payload.segments.as_slice() {
+                        if let Some(const_def) = self.lookup_value(name) {
+                            if self.res.value_item(const_def).is_some() {
+                                self.diags.error(
+                                    Code::UNSUPPORTED,
+                                    second.span,
+                                    format!("the immediate of this intrinsic is a const generic rustc folds at compile time, and this build cannot fold the constant `{name}`: it is refused here rather than read at run time"),
+                                );
+                                return Err(());
+                            }
+                        }
+                    }
+                }
                 self.diags.error(
                     Code::NOT_A_CONSTANT,
                     second.span,
-                    "attempt to use a non-constant value in a constant: the immediate of this intrinsic is a const generic rustc reads at compile time, so it must be a literal".to_owned(),
+                    "attempt to use a non-constant value in a constant: the immediate of this intrinsic is a const generic rustc reads at compile time, so it must be a literal or a `const` this build can fold".to_owned(),
                 );
                 Err(())
             }
+        }
+    }
+
+    /// The number a written immediate stands for, or `None` when it is not a
+    /// constant this build folds: a literal, a path to a module-level `const`
+    /// (whose initialiser is folded in the module that declared it), or an
+    /// expression over those — `2 + 2`, `1 << 3`, `size_of::<u64>() as i32`.
+    fn fold_arch_immediate(&mut self, second: &ExprTree) -> Option<i128> {
+        match &second.kind {
+            ExprKind::Int { value, .. } => return Some(value.get()),
+            ExprKind::Unary(UnOp::Neg, inner) => {
+                if let ExprKind::Int { value, .. } = &inner.kind {
+                    return Some(-value.get());
+                }
+            }
+            _ => {}
+        }
+        if let ExprKind::Path(payload) = &second.kind {
+            if let Some(const_def) = self.try_value_path(&payload.segments, second.span) {
+                let named = self.res.value_item(const_def).map(|item| (item.module, item.value.clone(), item.is_static));
+                if let Some((module, initialiser, is_static)) = named {
+                    if !is_static {
+                        if let busty_resolve::ScalarFold::Int(value) =
+                            busty_resolve::const_scalar_value(self.store, self.res, module, &initialiser)
+                        {
+                            return Some(value);
+                        }
+                    }
+                }
+            }
+        }
+        match busty_resolve::const_scalar_value(self.store, self.res, self.module, second) {
+            busty_resolve::ScalarFold::Int(value) => Some(value),
+            _ => None,
         }
     }
 
@@ -7552,6 +7600,70 @@ self.is_place(base)
         Ok(Some(TExpr { ty: Ty::Vec { elem }, span, kind: TExprKind::VecOnce { value: Box::new(value) } }))
     }
 
+    /// A zero-sized argument this build cannot pass. A parameter is passed by
+    /// value, and a zero-sized ADT has no register for one — the LLVM arm renders
+    /// the parameter as `void` and LLVM rejects the module. Resolve already refuses
+    /// a *declared* zero-sized parameter by name (`anstyle`'s `Reset`); this is the
+    /// same rule at the call an instantiation brings it in at, which the declared
+    /// signature cannot see: `fn show<R>(range: R)` is honest for every `R` except
+    /// the one a range literal `..` supplies.
+    fn refuse_zero_sized_argument(&mut self, shape: &FnSig, span: Span) -> bool {
+        // The *value* parameters, after substitution: a type argument is not a
+        // parameter, and `size_of::<Empty>()` names a zero-sized type it never
+        // passes — that call is implemented and must stay implemented.
+        for param in &shape.params {
+            let Ty::Adt(def) = self.representative(*param) else { continue };
+            if self.res.layout(def).is_none_or(|layout| !layout.is_zst()) {
+                continue;
+            }
+            let name = self.res.adt_name(def).unwrap_or("this type").to_owned();
+            refusal(self.diags, span, &format!("a call that passes the zero-sized type `{name}` by value"));
+            return true;
+        }
+        false
+    }
+
+    /// Pin an argument a bound settles by its *type* argument: `pick(0..3)` builds
+    /// `Range<?int>` and the callee's `R: RangeBounds<usize>` is the only thing in
+    /// the call that names the element type. rustc infers it the same way, by the
+    /// bound selecting the impl; here the selection is the narrow case where it is
+    /// forced rather than chosen — the argument's template has exactly one impl of
+    /// the bounded trait, and that impl's trait arguments are its own parameters in
+    /// order, so `Range<?int>: RangeBounds<usize>` can only read `?int` as `usize`.
+    /// Every other shape is left to the checker's existing rule, which reports the
+    /// bound rather than guessing an instantiation.
+    fn pin_open_from_bound(&mut self, def: DefId, inst: &[Ty]) {
+        let params = self.res.params(def).to_vec();
+        for (param, arg) in params.iter().zip(inst.iter()) {
+            for (bound, bound_args) in param.applied.clone() {
+                if bound_args.iter().any(|ty| !self.res.is_closed(*ty)) {
+                    continue;
+                }
+                let Some((template, open)) = self.decompose(self.representative(*arg)) else { continue };
+                if open.is_empty() || open.iter().all(|ty| self.res.is_closed(*ty)) {
+                    continue;
+                }
+                let identity: Vec<Ty> = (0..open.len() as u32).map(Ty::Param).collect();
+                let mut forced: Vec<Vec<Ty>> = Vec::new();
+                for header in self.res.impls.iter().filter(|header| header.trait_def == Some(bound)) {
+                    if header.trait_args != identity {
+                        continue;
+                    }
+                    let Some((head, self_args)) = self.decompose(header.self_ty) else { continue };
+                    if head == template && self_args == identity {
+                        forced.push(header.trait_args.clone());
+                    }
+                }
+                if forced.len() != 1 {
+                    continue;
+                }
+                for (slot, wanted) in open.iter().zip(bound_args.iter()) {
+                    let _ = self.unify(*slot, *wanted);
+                }
+            }
+        }
+    }
+
     /// Settle parameters a bound pins by associated type (`Item = T`): the
     /// impl's binding for the settled argument is what the pinned parameter
     /// stands for. Shared by free-function binding and method own-bounds,
@@ -7599,7 +7711,13 @@ self.is_place(base)
         {
             let params = self.res.params(def).to_vec();
             let inst = settled.2.clone();
+            self.pin_open_from_bound(def, &inst);
             self.settle_assoc_params(&params, &inst);
+            let settled_inst: Vec<Ty> = inst.iter().map(|ty| self.settled(*ty)).collect();
+            let shape = self.shape_of_sig(&settled.0, &settled_inst);
+            if self.refuse_zero_sized_argument(&shape, span) {
+                return Err(());
+            }
         }
         // A `where I: IntoIterator<Item = Comparator>` on the callee asks what the
         // instantiation's associated type is, and the call is where that is settled:
@@ -9021,6 +9139,9 @@ self.is_place(base)
                     self.res.trait_in_scope_owned(self.store, trait_def, self.module, Some(self.scope_owner))
                         || self.owner_trait == Some(trait_def)
                         || self.bound_reaches_trait(ty, trait_def)
+                        // `Iterator` is in rustc's prelude: an `impl Iterator` and a
+                        // `.next()` beside it need no import.
+                        || self.prelude_iterator(trait_def)
                 }
                 None => true,
             })
@@ -9221,11 +9342,62 @@ self.is_place(base)
         }
     }
 
+    /// The type arguments a bound on `ty` wrote for `trait_def`: `R: RangeBounds<usize>`
+    /// answers `[usize]` for `RangeBounds`, and a receiver that is the parameter
+    /// itself or its settled instantiation is the same question.
+    ///
+    /// A trait method reached through a bound is written in the trait's own
+    /// parameters (`start_bound` answers `Bound<&T>`), so the call has to substitute
+    /// the arguments the bound supplied, not fresh open variables: without them the
+    /// caller holds `Bound<&{generic}>` and cannot read the value it asked for.
+    fn bound_trait_args(&self, ty: Ty, trait_def: DefId) -> Option<Vec<Ty>> {
+        let ty = self.representative(ty);
+        let index = match ty {
+            Ty::Param(index) => Some(index),
+            Ty::ParamRef { index, .. } => Some(index),
+            _ => None,
+        };
+        let params = self.res.params(self.param_owner);
+        let of = |param: &busty_resolve::GenericParam| {
+            param.applied.iter().find(|(bound, _)| *bound == trait_def).map(|(_, args)| args.clone())
+        };
+        if let Some(index) = index {
+            return params.get(index as usize).and_then(of);
+        }
+        params.iter().enumerate().find_map(|(index, param)| {
+            self.subst.get(index).is_some_and(|settled| self.representative(*settled) == ty).then(|| of(param)).flatten()
+        })
+    }
+
     /// The instantiation arguments a call uses: one open generic per impl parameter,
     /// settled by unifying the impl's self type against the receiver. A body that
     /// names a bare template (`Outer::wrap(7)`) has nothing to settle them with, so
     /// they stay open and the written arguments settle them.
     fn instance_of(&mut self, method: &busty_resolve::Method, self_ty: Ty, span: Span) -> Vec<Ty> {
+        // A trait method reached through a bound takes the arguments the bound
+        // supplied: `R: RangeBounds<usize>` settles the trait's `T` at `usize`, so
+        // `start_bound` answers `Bound<&usize>` rather than `Bound<&{generic}>`.
+        if let Some(trait_def) = method.trait_def {
+            // Only arguments the caller settled are the trait's own: a bound like
+            // `C: Carrier<K>` names a parameter of the *enclosing* item, and
+            // substituting it here would read `&K` as a fixed type instead of the
+            // open reference the fresh-variable path gives.
+            if let Some(args) =
+                self.bound_trait_args(self_ty, trait_def).filter(|args| args.iter().all(|arg| self.res.is_closed(*arg)))
+            {
+                // The row's parameters are the trait's (`Self` first) for a
+                // declaration and the impl's for an answer; the bound's arguments
+                // are the trait's own either way, so which list they fill is the
+                // one that has a slot for `Self`.
+                let mut inst = Vec::with_capacity(args.len() + 1);
+                if args.len() + 1 == method.impl_params.len() {
+                    inst.push(self.representative(self_ty));
+                }
+                inst.extend(args);
+                inst.extend((0..method.own_params.len()).map(|_| self.fresh_generic(span)));
+                return inst;
+            }
+        }
         // A method's own parameters come after the impl's, and nothing settles them
         // until the written arguments are checked against the shape built from
         // them: `self.format(7u8)` settles `I` from the argument, the way a free
@@ -9464,6 +9636,65 @@ self.is_place(base)
             span,
             kind: TExprKind::Struct { def, inst, variant: Some(variant), fields },
         })
+    }
+
+    /// A range literal read as a value: `a..b`, `a..=b`, `a..`, `..b`, `..=b`,
+    /// `..` is the `core::ops` struct rustc's own literal is, holding its
+    /// endpoints. The types are the floor's declarations, so the `RangeBounds`
+    /// impls beside them are the ones a bound selects.
+    ///
+    /// A `for` loop and an index read a range as syntax and never reach here;
+    /// this is the reading a call, a `let` and a return take.
+    fn check_range_value(
+        &mut self,
+        start: Option<&ExprTree>,
+        end: Option<&ExprTree>,
+        inclusive: bool,
+        expected: Option<Ty>,
+        span: Span,
+    ) -> Result<TExpr, ()> {
+        let name = match (start.is_some(), end.is_some(), inclusive) {
+            (true, true, false) => "Range",
+            (true, true, true) => "RangeInclusive",
+            (true, false, _) => "RangeFrom",
+            (false, true, false) => "RangeTo",
+            (false, true, true) => "RangeToInclusive",
+            (false, false, _) => "RangeFull",
+        };
+        let path = ["core".to_owned(), "ops".to_owned(), name.to_owned()];
+        let Ok(def) = self.res.item_path(self.store, busty_resolve::CRATE_ROOT, &path, false, Namespace::Type, span) else {
+            refusal(self.diags, span, &format!("a range used as a value (`{name}` is not a type this build has)"));
+            return Err(());
+        };
+        let Some(variant) = self.res.adt(def).and_then(|adt| adt.variants.first()).cloned() else {
+            return Err(());
+        };
+        let param_count = self.res.params(def).len();
+        let inst: Vec<Ty> = match expected.map(|ty| self.decompose(self.representative(ty))) {
+            Some(Some((want, args))) if want == def && args.len() == param_count => args,
+            _ => (0..param_count).map(|_| self.fresh_generic(span)).collect(),
+        };
+        let mut fields = Vec::with_capacity(variant.fields.len());
+        for field in &variant.fields {
+            let ty = self.res.subst_shape(&mut *self.store, field.ty, &inst);
+            let value = match field.name.as_deref() {
+                Some("start") => start.map(|start| self.check_expr(start, Some(ty))),
+                Some("end") => end.map(|end| self.check_expr(end, Some(ty))),
+                // `RangeInclusive`'s third field: a range literal is never
+                // exhausted when it is built; a `for` loop is what consumes one,
+                // and this build never iterates a range value.
+                Some("exhausted") => Some(Ok(TExpr { ty, span, kind: TExprKind::Bool(false) })),
+                _ => None,
+            };
+            match value {
+                Some(value) => fields.push(value?),
+                None => {
+                    refusal(self.diags, span, &format!("a range used as a value (`{}` has a field this build cannot fill)", self.shown(Ty::Adt(def))));
+                    return Err(());
+                }
+            }
+        }
+        Ok(TExpr { ty: self.res.app(def, inst.clone()), span, kind: TExprKind::Struct { def, inst, variant: None, fields } })
     }
 
     /// `String::new()` and `String::from(&str)`.
@@ -9895,6 +10126,16 @@ self.is_place(base)
         // name. A receiver that is none of those is left to the surface below.
         if let Some(call) = self.iter_value_call(receiver_expr.clone(), name, args, span, expected)? {
             return Ok(call);
+        }
+        // `it.rev()` on a type with its own `impl DoubleEndedIterator`: the `Rev<I>`
+        // that holds it, which a `for` loop walks through `next_back`. rustc's `rev`
+        // is a provided method on the trait, and this build writes no trait method
+        // body, so the value is built here — `Rev { iter: it }`, the shape that
+        // method's body is.
+        if name == "rev" && args.is_empty() && type_args.is_empty() {
+            if let Some(call) = self.rev_call(receiver_expr.clone(), span)? {
+                return Ok(call);
+            }
         }
         // A receiver whose own `impl Deref` binds `Target = str` reads through its
         // `deref` call first: `n.len()` is `n.deref().len()`, and the string and
@@ -13477,6 +13718,280 @@ self.is_place(base)
         adt.variants.iter().position(|variant| variant.name == name).map(|index| index as u32)
     }
 
+    /// The shipped `core::iter::Iterator`, when the driver's floor declares it.
+    ///
+    /// Read by path rather than by name: a crate may declare a `trait Iterator` of
+    /// its own, and that one is not the protocol a `for` loop walks.
+    fn iterator_trait(&self) -> Option<DefId> {
+        let path = ["core".to_owned(), "iter".to_owned(), "Iterator".to_owned()];
+        self.res.item_path(self.store, busty_resolve::CRATE_ROOT, &path, false, busty_resolve::Namespace::Type, Span::DUMMY).ok()
+    }
+
+    /// One of the shipped `core::iter` traits a walk is written through.
+    fn iteration_trait(&self, name: &str) -> Option<DefId> {
+        let path = ["core".to_owned(), "iter".to_owned(), name.to_owned()];
+        self.res.item_path(self.store, busty_resolve::CRATE_ROOT, &path, false, busty_resolve::Namespace::Type, Span::DUMMY).ok()
+    }
+
+    /// Whether `trait_def` is the shipped `DoubleEndedIterator`.
+    fn double_ended_trait(&self) -> Option<DefId> {
+        self.iteration_trait("DoubleEndedIterator")
+    }
+
+    /// The shipped `core::iter::Rev` template, and the type `Rev<I>` names.
+    fn rev_type(&mut self, inner: Ty) -> Option<Ty> {
+        let rev = self.iteration_trait("Rev")?;
+        Some(self.res.app(rev, vec![inner]))
+    }
+
+    /// Whether `ty` is `Rev<I>`, and the `I` it holds.
+    fn rev_inner(&mut self, ty: Ty) -> Option<Ty> {
+        let rev = self.iteration_trait("Rev")?;
+        let (template, args) = self.res.decompose(self.representative(ty))?;
+        match (template == rev, args.len()) {
+            (true, 1) => Some(args[0]),
+            _ => None,
+        }
+    }
+
+    /// Whether `trait_def` is one of the shipped `core::iter` traits rustc's prelude
+    /// carries. A method reachable only through one of them is not "out of scope"
+    /// here either: a crate that writes `impl Iterator for T` and then `t.next()`
+    /// never imports it.
+    ///
+    /// The name is checked first only because this is asked of every candidate of
+    /// every method call; the path decides.
+    fn prelude_iterator(&self, trait_def: DefId) -> bool {
+        let Some(name) = self.res.trait_of(trait_def).map(|declared| declared.name.clone()) else { return false };
+        matches!(name.as_str(), "Iterator" | "DoubleEndedIterator" | "FusedIterator")
+            && self.iteration_trait(&name) == Some(trait_def)
+    }
+
+    /// `it.rev()` on a type with its own `impl DoubleEndedIterator`: the `Rev<I>`
+    /// value rustc's provided `rev` builds.
+    ///
+    /// `Rev { iter: it }` is that method's whole body, so it is the value built
+    /// here rather than a lowering: a `for` loop over the result walks the inner
+    /// iterator's own `next_back`, exactly as `Rev`'s own `Iterator` impl does.
+    ///
+    /// `Ok(None)` for a type with no `impl DoubleEndedIterator` — a `.rev()` on one
+    /// is then E0599 by name, which is rustc's answer too.
+    fn rev_call(&mut self, receiver: TExpr, span: Span) -> Result<Option<TExpr>, ()> {
+        let Some(dei) = self.double_ended_trait() else { return Ok(None) };
+        let inner = self.representative(receiver.ty);
+        // An inherent `rev` that takes the receiver **by value** wins over the
+        // trait's, exactly as an inherent method wins over a trait method found at
+        // the same step — and building a `Rev` here instead would answer a legal
+        // program with a call it never wrote.
+        //
+        // An inherent `&self rev` does *not* win: rustc's probe tries the by-value
+        // receiver first, so `DoubleEndedIterator::rev(self)` is the method a call
+        // on a value resolves to, and `Rev<C>` is what the expression is. That is
+        // the shape this hook builds, so the narrower test is the correct one.
+        let inherent_by_value = self
+            .res
+            .candidates(inner, "rev")
+            .iter()
+            .any(|method| method.trait_def.is_none() && matches!(method.receiver, Some(busty_syntax::ReceiverKind::Value)));
+        if inherent_by_value {
+            return Ok(None);
+        }
+        if !matches!(inner, Ty::Adt(_) | Ty::App(_)) || self.res.impl_method(inner, dei, "next_back").is_none() {
+            return Ok(None);
+        }
+        let (Some(rev_def), Some(rev_ty)) = (self.iteration_trait("Rev"), self.rev_type(inner)) else { return Ok(None) };
+        // `rev(self)` takes the iterator by value, so the receiver is moved — the
+        // same rule every by-value receiver has here: a binding is moved, a field
+        // of one is the partial move this build refuses rather than copies.
+        match &receiver.kind {
+            TExprKind::Local(local) => self.move_out(*local, span)?,
+            TExprKind::Read { place } if !place.projections.is_empty() => {
+                refusal(self.diags, span, "a `.rev()` on a field (the iterator would be copied out of a value that still owns it)");
+                return Err(());
+            }
+            _ => {}
+        }
+        Ok(Some(TExpr {
+            ty: rev_ty,
+            span,
+            kind: TExprKind::Struct { def: rev_def, inst: vec![inner], variant: None, fields: vec![receiver] },
+        }))
+    }
+
+    /// `for v in iterable` where `iterable`'s type has its own `impl Iterator`:
+    /// the loop is desugared into the user's `next`, exactly as rustc's is.
+    ///
+    /// It is written as the tree rustc's desugaring names —
+    ///
+    /// ```text
+    /// {
+    ///     let mut <iter> = iterable;
+    ///     loop {
+    ///         match <iter>.next() {
+    ///             Some(v) => { body }
+    ///             _ => break,
+    ///         }
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// — and then checked as source, so the `next` it calls is the same dispatch an
+    /// ordinary `it.next()` is resolved through: the impl's def, `&mut` receiver and
+    /// all. Nothing here knows a builtin iterator path, and there is none to fall
+    /// back on: a loop that iterated nothing, or iterated once, would be a wrong
+    /// program, and the only way to be sure of the user's `next` is to call it.
+    ///
+    /// `Ok(None)` when the iterable is not such a value, with the checker's state
+    /// put back — the probe below reads it and must not take it.
+    fn for_over_iterator(
+        &mut self,
+        binding: &Option<(String, Span, bool)>,
+        iter: &ExprTree,
+        body: &BodyTree,
+        span: Span,
+    ) -> Result<Option<TExpr>, ()> {
+        let Some(iterator) = self.iterator_trait() else { return Ok(None) };
+        let mark = self.diags.checkpoint();
+        let saved_moves = self.move_flags();
+        let saved_inits = self.init_flags();
+        let saved_vars = self.vars.clone();
+        let saved_generic = self.generic.clone();
+        let saved_locals = self.locals.len();
+        // A place is read for its type, not evaluated: `for v in v` over a name is
+        // the shape every crate writes, and reading it neither moves it nor runs
+        // anything twice.
+        let probed = match self.is_place(iter) {
+            true => self.check_place(iter).map(|(_, ty)| ty),
+            false => self.check_expr(iter, None).map(|value| value.ty),
+        };
+        self.locals.truncate(saved_locals);
+        self.restore_move_flags(&saved_moves);
+        self.restore_init_flags(&saved_inits);
+        self.vars = saved_vars;
+        self.generic = saved_generic;
+        self.diags.rewind(mark);
+        let Ok(probed) = probed else { return Ok(None) };
+        let ty = self.representative(probed);
+        // `Rev<I>` is a walk from the end: rustc's `Rev::next` is `I::next_back`, and
+        // this build walks the same call. Its `Item` is the iterator's own, so the
+        // binding is typed by that impl, and an `I` with no `impl DoubleEndedIterator`
+        // has nothing to step through.
+        let (backwards, stepped) = match self.rev_inner(ty) {
+            Some(inner) => {
+                let dei = self.double_ended_trait();
+                let inner = self.representative(inner);
+                let steps = dei.is_some_and(|dei| self.res.impl_method(inner, dei, "next_back").is_some());
+                if !steps {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!("a `for` loop over `Rev<{}>` whose iterator does not implement `DoubleEndedIterator`", self.shown(inner)),
+                    );
+                    return Err(());
+                }
+                (true, inner)
+            }
+            None => (false, ty),
+        };
+        // A value, not a borrow of one: `for x in &v` asks `&V: IntoIterator`, and
+        // no impl of that is modelled here. A reference is no iterator of its own.
+        if !backwards
+            && (!matches!(ty, Ty::Adt(_) | Ty::App(_)) || self.res.impl_method(ty, iterator, "next").is_none())
+        {
+            return Ok(None);
+        }
+        // The `Item` the loop binds has to resolve, or the loop has no element type
+        // to bind: an impl whose binding names a type nothing declares is refused
+        // where it is written, and one that never resolves is refused here rather
+        // than iterated as something.
+        let item = self.assoc_binding_in(stepped, iterator, "Item", span);
+        if item.is_none() {
+            return Err(());
+        }
+        let iter_name = "<the iterator of this for loop>";
+        let iter_span = iter.span;
+        let iter_path = ExprTree {
+            span: iter_span,
+            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![iter_name.to_owned()], span: iter_span })),
+        };
+        // The loop's own iterator: the value itself, or — for a `Rev<I>` — the `I` it
+        // wraps, which is the one `next_back` is a method of.
+        let taken = match backwards {
+            true => ExprTree {
+                span: iter_span,
+                kind: ExprKind::MethodCall(Box::new(MethodCallExpr {
+                    receiver: Box::new(iter.clone()),
+                    name: "into_inner".to_owned(),
+                    name_span: iter_span,
+                    type_args: Vec::new(),
+                    args: Vec::new(),
+                })),
+            },
+            false => iter.clone(),
+        };
+        let next_call = ExprTree {
+            span,
+            kind: ExprKind::MethodCall(Box::new(MethodCallExpr {
+                receiver: Box::new(iter_path),
+                name: match backwards {
+                    true => "next_back".to_owned(),
+                    false => "next".to_owned(),
+                },
+                name_span: span,
+                type_args: Vec::new(),
+                args: Vec::new(),
+            })),
+        };
+        let payload = match binding {
+            Some((name, name_span, mutable)) => {
+                PatTree::Binding { name: name.clone(), mutable: *mutable, span: *name_span }
+            }
+            // `for _ in c`: the turn's value is taken and dropped, as rustc's is.
+            None => PatTree::Wild,
+        };
+        let arms = vec![
+            ArmTree {
+                pattern: PatTree::Variant { path: vec!["Some".to_owned()], path_span: span, args: vec![payload], parens: true },
+                guard: None,
+                body: ExprTree { span, kind: ExprKind::Block(Box::new(body.clone())) },
+                span,
+            },
+            ArmTree {
+                pattern: PatTree::Wild,
+                guard: None,
+                body: ExprTree { span, kind: ExprKind::Break },
+                span,
+            },
+        ];
+        let turn = ExprTree {
+            span,
+            kind: ExprKind::Match(Box::new(MatchExpr { scrutinee: Box::new(next_call), arms })),
+        };
+        let walk = ExprTree {
+            span,
+            kind: ExprKind::Loop(Box::new(LoopExpr { body: BodyTree { stmts: Vec::new(), tail: Some(Box::new(turn)) } })),
+        };
+        let desugared = ExprTree {
+            span,
+            kind: ExprKind::Block(Box::new(BodyTree {
+                stmts: vec![StmtTree {
+                    span,
+                    form: StmtForm::Let(Box::new(LetStmt {
+                        name: iter_name.to_owned(),
+                        name_span: iter_span,
+                        // The iterator is stepped to the next turn, so the binding
+                        // is mutable — `next` (or `next_back`) takes `&mut self`.
+                        mutable: true,
+                        ty: None,
+                        init: Some(taken),
+                    })),
+                }],
+                tail: Some(Box::new(walk)),
+            })),
+        };
+        Ok(Some(self.check_expr(&desugared, Some(Ty::Unit))?))
+    }
+
     fn check_for(
         &mut self,
         binding: &Option<(String, Span, bool)>,
@@ -13689,6 +14204,11 @@ self.is_place(base)
                 }
             }
             _ => {
+                // A value of a type with its own `impl Iterator`: the loop is the
+                // user's `next` desugared, before any builtin shape is considered.
+                if let Some(loop_expr) = self.for_over_iterator(binding, iter, body, span)? {
+                    return Ok(loop_expr);
+                }
                 let slice = self.check_expr(iter, None)?;
                 if let Some((result, ok, err)) = self.read_dir_result(self.representative(slice.ty)) {
                     // A directory is consumed by its loop, once: the iterator is
@@ -13720,11 +14240,33 @@ self.is_place(base)
                         return Err(());
                     }
                     other => {
+                        // A type this crate declares and that has no `impl
+                        // Iterator` is not an iterator, and rustc rejects the loop
+                        // with E0277. Anything else here — a borrow, a shape this
+                        // build models no iterator for — is a surface it still owes
+                        // and is refused by name rather than given rustc's code for
+                        // an answer it has not reached.
+                        let declared = self
+                            .res
+                            .decompose(other)
+                            .is_some_and(|(def, _)| self.res.builtin_kind(def).is_none());
+                        if declared {
+                            self.diags.error(
+                                Code::TRAIT_NOT_IMPLEMENTED,
+                                span,
+                                format!(
+                                    "`{}` is not an iterator: the trait bound `{}: Iterator` is not satisfied",
+                                    self.shown(other),
+                                    self.shown(other)
+                                ),
+                            );
+                            return Err(());
+                        }
                         refusal(
                             self.diags,
                             span,
                             &format!(
-                                "a `for` loop over `{}` (this build iterates a range and a slice: `0..n`, `&arr`, and a slice)",
+                                "a `for` loop over `{}` (this build iterates `0..n`, `&arr`, a slice, a `Vec`, and a type with its own `impl Iterator`)",
                                 self.shown(other)
                             ),
                         );
@@ -19547,13 +20089,10 @@ self.function_item_of(segments)
                 }
                 (borrowed, TExprKind::Borrow { place, mutable: *mutable })
             }
-            ExprKind::Range { .. } => {
-                refusal(
-                    self.diags,
-                    span,
-                    "a range used as a value (a range is read by a `for` loop and by an index, and this build has no range type)",
-                );
-                return Err(());
+            ExprKind::Range { start, end, inclusive } => {
+                let value = self.check_range_value(start.as_deref(), end.as_deref(), *inclusive, expected, span)?;
+                let ty = self.expect(span, value.ty, expected)?;
+                (ty, value.kind)
             }
             ExprKind::Array { elements } => self.check_array_literal(elements, expected, span)?,
             ExprKind::VecLit { elements, repeat } => self.check_vec_lit(elements, repeat.as_deref(), expected, span)?,
@@ -20049,6 +20588,7 @@ self.function_item_of(segments)
                         decl.init = true;
                         decl.assigned = true;
                         decl.moved = false;
+                        self.param_reads.retain(|(seen, _)| *seen != local);
                         (
                             Ty::Unit,
                             TExprKind::Assign {
@@ -20063,11 +20603,19 @@ self.function_item_of(segments)
                         let value = self.check_expr(value, Some(place_ty))?;
                         if place.projections.is_empty() {
                             // A fresh value: the binding is no longer moved-out, and
-                            // it holds one from here on.
-                            let decl = &mut self.locals[place.local as usize];
+                            // it holds one from here on. The reuse count a `Copy`-less
+                            // type parameter keeps is cleared with it, because an
+                            // assignment reinitialises the place: `a += b` on a
+                            // `T: AddAssign` arrives here as `a = a + b`, where the
+                            // right-hand side reads `a` and the assignment puts a
+                            // value back, and rustc's answer for that is a legal
+                            // program rather than a second use of one owner.
+                            let local = place.local;
+                            let decl = &mut self.locals[local as usize];
                             decl.moved = false;
                             decl.init = true;
                             decl.assigned = true;
+                            self.param_reads.retain(|(seen, _)| *seen != local);
                         }
                         (Ty::Unit, TExprKind::Assign { place, value: Box::new(value) })
                     }

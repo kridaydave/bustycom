@@ -1202,6 +1202,120 @@ pub mod core {
         }
     }
 
+    // `core::ops`: the range types and the bound that describes them.
+    //
+    // The operator traits are not written here — this build materialises one row
+    // per operator on demand (`Add`, `Sub`, …) rather than declaring them — so
+    // this module holds the range surface, which is ordinary Rust: a range is a
+    // struct of two endpoints, and `RangeBounds` is the trait whose two methods
+    // answer them as `Bound<&T>`.
+    //
+    // `Bound` is the enum rustc declares, in rustc's variant order, so a program
+    // that matches on `start_bound()` reads the same three answers. `Unbounded`
+    // is what `..`, `a..` and `..b` answer on the side they leave open.
+    //
+    // `RangeInclusive` keeps rustc's third field (`exhausted`) and its private
+    // fields: a `for` loop over one toggles that flag in rustc, and this build
+    // never iterates a range *value*, so the field is declared to make the layout
+    // and the constructor's shape the same and is never read.
+    pub mod ops {
+        pub enum Bound<T> {
+            Included(T),
+            Excluded(T),
+            Unbounded,
+        }
+
+        pub trait RangeBounds<T> {
+            fn start_bound(&self) -> Bound<&T>;
+            fn end_bound(&self) -> Bound<&T>;
+        }
+
+        pub struct Range<T> {
+            pub start: T,
+            pub end: T,
+        }
+
+        pub struct RangeFrom<T> {
+            pub start: T,
+        }
+
+        pub struct RangeTo<T> {
+            pub end: T,
+        }
+
+        pub struct RangeToInclusive<T> {
+            pub end: T,
+        }
+
+        pub struct RangeInclusive<T> {
+            start: T,
+            end: T,
+            exhausted: bool,
+        }
+
+        pub struct RangeFull {}
+
+        impl<T> RangeBounds<T> for Range<T> {
+            fn start_bound(&self) -> Bound<&T> {
+                Bound::Included(&self.start)
+            }
+
+            fn end_bound(&self) -> Bound<&T> {
+                Bound::Excluded(&self.end)
+            }
+        }
+
+        impl<T> RangeBounds<T> for RangeFrom<T> {
+            fn start_bound(&self) -> Bound<&T> {
+                Bound::Included(&self.start)
+            }
+
+            fn end_bound(&self) -> Bound<&T> {
+                Bound::Unbounded
+            }
+        }
+
+        impl<T> RangeBounds<T> for RangeTo<T> {
+            fn start_bound(&self) -> Bound<&T> {
+                Bound::Unbounded
+            }
+
+            fn end_bound(&self) -> Bound<&T> {
+                Bound::Excluded(&self.end)
+            }
+        }
+
+        impl<T> RangeBounds<T> for RangeToInclusive<T> {
+            fn start_bound(&self) -> Bound<&T> {
+                Bound::Unbounded
+            }
+
+            fn end_bound(&self) -> Bound<&T> {
+                Bound::Included(&self.end)
+            }
+        }
+
+        impl<T> RangeBounds<T> for RangeInclusive<T> {
+            fn start_bound(&self) -> Bound<&T> {
+                Bound::Included(&self.start)
+            }
+
+            fn end_bound(&self) -> Bound<&T> {
+                Bound::Included(&self.end)
+            }
+        }
+
+        impl<T> RangeBounds<T> for RangeFull {
+            fn start_bound(&self) -> Bound<&T> {
+                Bound::Unbounded
+            }
+
+            fn end_bound(&self) -> Bound<&T> {
+                Bound::Unbounded
+            }
+        }
+    }
+
     // `core::marker`: the auto traits a crate binds with an `unsafe impl`. rustc
     // derives both for every type whose fields are likewise, so an `unsafe impl`
     // exists to *remove* that implicit promise rather than add one; this build has
@@ -1259,6 +1373,42 @@ pub mod core {
             type Item;
             type IntoIter;
             fn into_iter(self) -> Self::IntoIter;
+        }
+
+        /// `core::iter::DoubleEndedIterator`: the trait a walk from the end names,
+        /// with `next_back` as the required method. `DoubleEndedIterator: Iterator`
+        /// as rustc declares it, so `Self::Item` is the iterator's own item and an
+        /// `impl DoubleEndedIterator for T` without an `impl Iterator for T` is the
+        /// bound failure rustc reports.
+        pub trait DoubleEndedIterator: Iterator {
+            fn next_back(&mut self) -> Option<Self::Item>;
+        }
+
+        /// `core::iter::FusedIterator`: a marker, and only a marker. It promises
+        /// that a spent iterator keeps answering `None`; this build makes no use of
+        /// the promise, and a bound on it is satisfied by an `impl` that writes
+        /// nothing — which is exactly what rustc's own `impl`s write.
+        pub trait FusedIterator: Iterator {}
+
+        /// `core::iter::Rev`: the adapter a reversed walk is named by, holding the
+        /// iterator it reverses. It is a declaration and not a lowering of its own —
+        /// `Rev<I>` is walked from the end by calling `I::next_back`, which the
+        /// checker does when a `for` loop's iterable is one, and `.rev()` over a type
+        /// with its own `impl DoubleEndedIterator` is the checker building this value.
+        ///
+        /// `into_inner` is public because the checker's desugaring names it: a `for`
+        /// loop over a `Rev<I>` binds the inner iterator, and rustc reaches the same
+        /// place through `Rev`'s own `impl Iterator`, whose body this build cannot
+        /// write — a generic impl's signature may not mention `I::Item` (see the
+        /// refusal for a projection over a type the instantiation does not settle).
+        pub struct Rev<I> {
+            iter: I,
+        }
+
+        impl<I> Rev<I> {
+            pub fn into_inner(self) -> I {
+                self.iter
+            }
         }
 
 
@@ -1478,6 +1628,49 @@ pub mod core {
         pub trait Error: Debug + Display {
             fn description(&self) -> &str;
         }
+    }
+
+    // The names a crate reaches through `core` that this build declares elsewhere.
+    //
+    // rustc's `core` is where `Result` is *declared* and `std` is the re-export;
+    // this build declares it once, in the `std` source beside this one. The two
+    // spellings must still be one item, so it is a `pub use` and not a second
+    // declaration: a re-export names the same `DefId`, and a copy would be a
+    // different type under a different path — `use core::result::Result;` would
+    // then bind something the prelude's `Ok(..)` does not answer, which is a
+    // wrong-value defect no case can see. `core::result::Result` is also *not*
+    // `core::fmt::Result`: that one is a nominal enum of its own, declared above.
+    pub mod result {
+        pub use crate::std::result::Result;
+    }
+
+    // `core::option::Option` is deliberately *not* re-exported here yet, and the
+    // module is left to the floor table so the import refuses by name. This build
+    // carries `Option` twice — the prelude's declared enum and the builtin
+    // tag-and-payload `Ty::Option` that `Some`/`None` build — and importing the
+    // name binds the enum, so an annotation written with it does not unify with a
+    // `Some(..)` value: `let v: Option<i32> = Some(1);` after
+    // `use std::option::Option;` is `expected Option, found Option<_>`, which is a
+    // program rustc accepts. Resolving this path before that seam closes would hand
+    // a crate a name that is not the prelude's type (TBE-414). Once the one-`Option`
+    // change (kridaydave/bustycom#336) lands, this becomes the same one-line
+    // `pub use` `result` above is.
+
+    /// `core::sync::atomic`: rustc's defining module for the atomics, of which
+    /// this build models five plus `Ordering` — declared here under `std` for the
+    /// same reason `Result` is. The widths that are not here are named in
+    /// `compiler/corpus/README.md`.
+    pub mod sync {
+        pub mod atomic {
+            pub use crate::std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
+        }
+    }
+
+    /// `core::alloc::Layout`: a size and an alignment, declared beside the
+    /// allocator that allocates with it so one item serves `core::alloc`,
+    /// `alloc::alloc` and `std::alloc`.
+    pub mod alloc {
+        pub use crate::__busty_alloc_crate::alloc::Layout;
     }
 }
 
@@ -7366,15 +7559,18 @@ mod tests {
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
 
-        // A name inside a module the floor adds is not invented: `core::hint`
-        // ships `unreachable_unchecked` now, so a name it does not ship is the
-        // ordinary unresolved import, refused by its full path.
+        // A name inside a shipped module is not invented either, and a name the
+        // module does not ship is a surface this build owes rather than a typo in
+        // the crate: `core::hint` ships `unreachable_unchecked` and not
+        // `black_box`, so the import is refused by its full path. The floor covers
+        // the *spliced* modules too — this test used to expect `E0432` here, which
+        // is what TBE-371 named as the defect.
         let path = write_crate("use core::hint::black_box;\npub fn f() -> u8 { 1 }\n");
         let inv = inv_for(&path, "--crate-type lib --emit=metadata");
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Failure);
         let first = first_error(&s);
-        assert_eq!(first.code, Some(Code::UNRESOLVED_IMPORT), "{}", first.message);
+        assert_eq!(first.code, Some(Code::UNSUPPORTED), "{}", first.message);
         assert!(first.message.contains("core::hint::black_box"), "{}", first.message);
     }
 
@@ -7391,16 +7587,16 @@ mod tests {
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
 
-        // `core::mem` is a module with items now, so a name it does not ship is
-        // the ordinary unresolved import rustc reports rather than the "this build
-        // still owes the crate" refusal an empty floor module gives: the crate said
-        // `use core::mem::discriminant`, and there is no such item.
+        // `core::mem` is a module with items now, and a name it does not ship is
+        // the "this build still owes the crate" refusal, naming the item and the
+        // module it is missing from — not the unresolved import that would claim
+        // the crate mistyped a name rustc accepts (TBE-371).
         let path = write_crate("use core::mem::discriminant;\npub fn f() -> u8 { 1 }\n");
         let inv = inv_for(&path, "--crate-type lib --emit=metadata");
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Failure);
         let first = first_error(&s);
-        assert_eq!(first.code, Some(Code::UNRESOLVED_IMPORT), "{}", first.message);
+        assert_eq!(first.code, Some(Code::UNSUPPORTED), "{}", first.message);
         assert!(first.message.contains("core::mem::discriminant"), "{}", first.message);
     }
 

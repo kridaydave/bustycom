@@ -1389,6 +1389,45 @@ jobs:
         # arm it feeds is faster per rung than the debug one it is compared with.
         run: (cd compiler && cargo build --release -p busty-driver --bin bustc)
 
+      - name: Assert the 10x bar on the compiler's own peak
+        # Kriday's rule, as an exit code. `scripts/check_bar.py` reads the artifact
+        # `head_to_head.py` writes and fails when a *priced* rung's compiler-process
+        # ratio is under 10x; a linking rung's whole-tree figure is recorded beside it
+        # with the megabytes of `cc`/`collect2`/`ld` that make that ratio a link-path
+        # floor rather than a compiler number.
+        #
+        # It runs here because this job has just built the release compiler and owns
+        # the tier rungs: the check costs seconds and takes no queue slot, which is
+        # why the bar can be enforced on every pull request rather than read by hand.
+        #
+        # The exit codes are read apart, deliberately. 2 is the bar violated, and red.
+        # 3 (nothing priced) and 4 (no compiler) are a *measurement that did not
+        # happen* -- a refusal, a rung this check cannot enumerate, a missing build --
+        # and they are reported as skipped-not-passed with a warning, because a flake
+        # in this lane must not read as a 10x violation. Any other code is this job's
+        # own bug. `memory/bar` is inside the `memory/` upload below ('Keep the
+        # peaks'), so a red bar can be read without re-running anything.
+        #
+        # What a violation prints is the whole enforcement: the rung, the own ratio
+        # with both arms' medians, the whole-tree ratio with both, the rep count, and
+        # the sentence saying which basis it judged. It also names the rungs this
+        # check cannot price (`bench/app`, `bench/mid` -- entry points that need their
+        # libraries built, covered by `cargo_plumbing`), so the coverage gap is in the
+        # log instead of being inferred from an absent row.
+        run: |
+          set +e
+          mkdir -p memory/bar
+          ./scripts/check_bar.py --bustc "$PWD/compiler/target/release/bustc" \
+            --out memory/bar --text 2>&1 | tee memory/bar/report.txt
+          code=${PIPESTATUS[0]}
+          echo "check_bar exit: $code"
+          case "$code" in
+            0) echo "::notice::the 10x bar holds on every priced rung; see memory/bar/report.txt" ;;
+            2) echo "::error::the 10x bar is violated; see memory/bar/report.txt" ; exit 2 ;;
+            3|4) echo "::warning::the bar was not measured (exit $code) -- skipped, not passed; see memory/bar/report.txt" ;;
+            *) echo "::error::check_bar.py exited $code, which is this job's own fault" ; exit "$code" ;;
+          esac
+
       - name: Scale the ratio again, from a release build
         # The same ladder, the same rungs, the same reps, on the same host in the
         # same job -- only the build profile moves. Both slopes are published; the

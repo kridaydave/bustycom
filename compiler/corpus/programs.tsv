@@ -147,4 +147,5 @@ p_include_stmt	`include!` at statement position splices a single expression into
 p_alias_import	`use m::Pair;` binds a type alias and a use expands through it
 p_vec_element_owns_a_buffer	`Vec<Inner>` where `Inner` holds a `Vec` — the element's glue releases its buffer on `clear`, in a by-value `for`, and at the end of scope
 p_vec_of_hashtables	`Vec<HashMap<i64, i64>>` — each element's table block goes back where the vector gives the element up
+p40_user_iterator	the user-implementable iterator protocol: a struct with its own `impl Iterator` walked by `for`, by `while let` and by `?`, a struct item, an empty iterator whose body never runs, `break`/`continue` inside a walk of the user's `next`, and `impl DoubleEndedIterator`/`FusedIterator` walked backwards by `it.rev()` — by hand and behind an `I: DoubleEndedIterator<Item = u32>` bound
 p_alias_default_param	`type Res<T, E = Boom> = Result<T, E>;` takes its default in a one-argument use, the obvious two-argument use writes it, and a bare `Row` defaults every parameter
