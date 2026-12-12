@@ -6,9 +6,6 @@
 // `overflowing_abs`, `saturating_abs`, `checked_neg`, `overflowing_neg` and the
 // `overflowing_*` arithmetic beside them, each at its own edge.
 // ---
-// The magnitude and negation families: `wrapping_abs`, `checked_abs`,
-// `overflowing_abs`, `saturating_abs`, `checked_neg`, `overflowing_neg` and the
-// `overflowing_*` arithmetic beside them, each at its own edge.
 fn main() {
     println!("{} {} {}", (-7i64).abs(), (-7i64).wrapping_abs(), 7i64.wrapping_abs());
     println!("{:?} {:?}", (-5i8).checked_abs(), i8::MIN.checked_abs());

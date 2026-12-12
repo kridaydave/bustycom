@@ -5,8 +5,6 @@
 // The comparison methods a crate's argument parsing is written with: `max`, `min`,
 // `clamp`, `midpoint` and `signum`, at four widths and both signednesses.
 // ---
-// The comparison methods a crate's argument parsing is written with: `max`, `min`,
-// `clamp`, `midpoint` and `signum`, at four widths and both signednesses.
 fn main() {
     let a: i64 = -7;
     let b: i64 = 3;

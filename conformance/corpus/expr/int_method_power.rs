@@ -6,7 +6,6 @@
 // `127i8.saturating_pow(2)` overflows in the base's own squaring, which is the case the
 // flag has to catch.
 // ---
-// `pow` by repeated squaring, and the four overflow-reporting shapes beside it.
 fn main() {
     println!("{} {} {}", 3i64.pow(4), 2u32.pow(10), (-2i64).pow(3));
     println!("{} {}", 7u8.pow(0), 1i64.pow(63));

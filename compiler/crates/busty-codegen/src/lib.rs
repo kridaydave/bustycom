@@ -1311,25 +1311,7 @@ impl LlvmBackend {
                         panics.push("capacity");
                     }
                     Statement::Assign(_, Rvalue::IntMethod { op, value, .. }) => {
-                        let signed = matches!(operand_ty(item, value), Some(Ty::Int(int)) if int.signed());
-                        if matches!(op, IntMethod::Clamp) {
-                            panics.push(if signed { "clamp" } else { "clamp_unsigned" });
-                        }
-                        if let Some(remainder) = divides(*op) {
-                            panics.push(if remainder { "rem" } else { "div" });
-                            // A euclidean quotient reads the remainder too, so its
-                            // module carries both panics; a euclidean remainder is
-                            // the truncating remainder alone.
-                            if !remainder && reads_remainder(*op) {
-                                panics.push("rem");
-                            }
-                            if signed && division_panics(*op) {
-                                panics.push(if remainder { "rem_overflow" } else { "div_overflow" });
-                                if !remainder && reads_remainder(*op) {
-                                    panics.push("rem_overflow");
-                                }
-                            }
-                        }
+                        int_method_panics(&mut panics, item, *op, value);
                     }
                     _ => {}
                 }
@@ -1591,25 +1573,7 @@ impl LlvmBackend {
                         panics.push("capacity");
                     }
                     Statement::Assign(_, Rvalue::IntMethod { op, value, .. }) => {
-                        let signed = matches!(operand_ty(item, value), Some(Ty::Int(int)) if int.signed());
-                        if matches!(op, IntMethod::Clamp) {
-                            panics.push(if signed { "clamp" } else { "clamp_unsigned" });
-                        }
-                        if let Some(remainder) = divides(*op) {
-                            panics.push(if remainder { "rem" } else { "div" });
-                            // A euclidean quotient reads the remainder too, so its
-                            // module carries both panics; a euclidean remainder is
-                            // the truncating remainder alone.
-                            if !remainder && reads_remainder(*op) {
-                                panics.push("rem");
-                            }
-                            if signed && division_panics(*op) {
-                                panics.push(if remainder { "rem_overflow" } else { "div_overflow" });
-                                if !remainder && reads_remainder(*op) {
-                                    panics.push("rem_overflow");
-                                }
-                            }
-                        }
+                        int_method_panics(&mut panics, item, *op, value);
                     }
                     _ => {}
                 }
@@ -6132,6 +6096,28 @@ fn division_panics(op: IntMethod) -> bool {
     matches!(op, IntMethod::DivEuclid | IntMethod::RemEuclid)
 }
 
+/// Which run-time checks one integer method can reach, added to `panics` so the
+/// module defines exactly the helpers its bodies call.
+fn int_method_panics(panics: &mut Vec<&'static str>, item: &CodegenItem<'_>, op: IntMethod, value: &Operand) {
+    let signed = matches!(operand_ty(item, value), Some(Ty::Int(int)) if int.signed());
+    if matches!(op, IntMethod::Clamp) {
+        panics.push(if signed { "clamp" } else { "clamp_unsigned" });
+    }
+    let Some(remainder) = divides(op) else { return };
+    panics.push(if remainder { "rem" } else { "div" });
+    // A euclidean quotient reads the remainder too, so its module carries both
+    // panics; a euclidean remainder is the truncating remainder alone.
+    if !remainder && reads_remainder(op) {
+        panics.push("rem");
+    }
+    if signed && division_panics(op) {
+        panics.push(if remainder { "rem_overflow" } else { "div_overflow" });
+        if !remainder && reads_remainder(op) {
+            panics.push("rem_overflow");
+        }
+    }
+}
+
 /// Whether the method reads both halves of a truncating division — the euclidean
 /// quotient and the remainder whose sign decides whether it moves — so the module
 /// carries both panics even where the method itself asks for one.
@@ -6295,7 +6281,6 @@ fn emit_div(
     panic_overflow: bool,
     panic_zero: bool,
 ) -> (String, String) {
-    let bits = int.bits();
     let signed = int.signed();
     let zero = ir_test(ir, temps, false, "eq", llvm_ty, divisor, "0");
     if panic_zero {
@@ -6357,7 +6342,6 @@ fn emit_div(
         (None, false) => zero,
         (None, true) => ir_false(ir, temps),
     };
-    let _ = bits;
     (wrapped, flag)
 }
 
@@ -6445,7 +6429,10 @@ fn int_method(
             other => return Err(format!("an integer method on `{}`", other.name())),
         },
     };
-    let llvm_ty = item.llvm(ty);
+    // Every instruction here is at the answer's own width: for the byte-order
+    // conversions spelled as associated functions the receiver is the byte array,
+    // and naming that array's type would store the answer at the wrong width.
+    let llvm_ty = item.llvm(Ty::Int(int));
     let bits = int.bits();
     let typed_arg = match arg {
         Some(arg) => Some(value_of(item, arg, temps, ir)?.0),
@@ -6772,14 +6759,40 @@ fn int_method(
             Ok(ir_pick(ir, temps, &llvm_ty, &above, &high, &floor))
         }
         IntMethod::Midpoint => {
-            // `(a & b) + ((a ^ b) >> 1)`: the shared bits plus half the differing
-            // ones, which cannot overflow at any width.
+            // rustc's `midpoint` is `(self + rhs) / 2` — truncated toward zero, not
+            // floored — which cannot overflow. `(a & b) + ((a ^ b) >> 1)` is the
+            // floor of the same quotient, so it is the whole answer where the two
+            // agree and one step low where they do not:
+            //
+            //   * operands of opposite sign: `a + b` cannot overflow, so the
+            //     truncating division is the answer directly;
+            //   * operands of one sign: the floor formula is used, and a negative
+            //     sum that is odd (`(a ^ b) & 1`, the low bits differing) is one
+            //     step below the truncation, so one is added back.
+            //
+            // The shift is logical: in the branch that uses it `a ^ b` is
+            // non-negative, and a narrow signed `>>` is not this lowering's to
+            // trust (the native backend shifts a register that was not sign
+            // extended, at every width below 64).
             let other = typed_arg.ok_or_else(|| "a midpoint with no second value".to_owned())?;
-            let both = ir_bin(ir, temps, "and", &llvm_ty, value, &other);
             let either = ir_bin(ir, temps, "xor", &llvm_ty, value, &other);
-            let step = if int.signed() { "ashr" } else { "lshr" };
-            let half = ir_bin(ir, temps, step, &llvm_ty, &either, "1");
-            Ok(ir_bin(ir, temps, "add", &llvm_ty, &both, &half))
+            let both = ir_bin(ir, temps, "and", &llvm_ty, value, &other);
+            let half = ir_bin(ir, temps, "lshr", &llvm_ty, &either, "1");
+            let floored = ir_bin(ir, temps, "add", &llvm_ty, &both, &half);
+            if !int.signed() {
+                return Ok(floored);
+            }
+            let opposite = ir_test(ir, temps, true, "lt", &llvm_ty, &either, "0");
+            let sum = ir_bin(ir, temps, "add", &llvm_ty, value, &other);
+            let truncated = ir_bin(ir, temps, "sdiv", &llvm_ty, &sum, "2");
+            let low = ir_bin(ir, temps, "and", &llvm_ty, &either, "1");
+            let odd = ir_test(ir, temps, false, "eq", &llvm_ty, &low, "1");
+            let negative = ir_test(ir, temps, true, "lt", &llvm_ty, value, "0");
+            let bump = temps.next();
+            ir.push_str(&format!("  %{bump} = and i1 {odd}, {negative}\n"));
+            let stepped = ir_bin(ir, temps, "add", &llvm_ty, &floored, "1");
+            let same_sign = ir_pick(ir, temps, &llvm_ty, &format!("%{bump}"), &stepped, &floored);
+            Ok(ir_pick(ir, temps, &llvm_ty, &opposite, &truncated, &same_sign))
         }
         IntMethod::Signum => {
             // `(self > 0) - (self < 0)`. rustc has it on the signed widths only.
@@ -6987,7 +7000,9 @@ fn int_method(
             let negated = ir_bin(ir, temps, "sub", &llvm_ty, "0", value);
             let lowest = match int.signed() {
                 true => ir_is_minimum(ir, temps, &llvm_ty, value),
-                false => ir_false(ir, temps),
+                // `-x` is not representable for any non-zero unsigned value, so the
+                // overflow is `self != 0` — rustc's `5u32.checked_neg()` is `None`.
+                false => ir_test(ir, temps, false, "ne", &llvm_ty, value, "0"),
             };
             match op {
                 IntMethod::CheckedNeg => {

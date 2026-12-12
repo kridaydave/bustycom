@@ -936,7 +936,7 @@ impl IntMethod {
     /// The type one written argument of the method has. A shift, a rotation and a
     /// power take a `u32` count; `from_*_bytes` takes the byte array the width
     /// fixes; every other argument is the receiver's own type.
-    pub fn arg_ty(self, int: IntTy, index: usize) -> Ty {
+    pub fn arg_ty(self, int: IntTy, _index: usize) -> Ty {
         match self {
             IntMethod::WrappingShl
             | IntMethod::WrappingShr
@@ -948,7 +948,6 @@ impl IntMethod {
             | IntMethod::OverflowingPow
             | IntMethod::SaturatingPow => Ty::Int(IntTy::U32),
             IntMethod::FromLeBytes | IntMethod::FromBeBytes => {
-                let _ = index;
                 Ty::Array { elem: ElemTy::Int(IntTy::U8), len: (int.bits() / 8) as u64 }
             }
             _ => Ty::Int(int),

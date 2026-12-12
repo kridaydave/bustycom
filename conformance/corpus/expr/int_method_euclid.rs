@@ -6,8 +6,6 @@
 // every wrapper of it answers its own overflow — the wrapping and overflowing shapes
 // of `i64::MIN / -1`, and the `None` a checked division answers for a zero divisor.
 // ---
-// The euclidean division family: the quotient rounds toward negative infinity, and
-// every wrapper of it answers its own overflow.
 fn main() {
     println!("{} {}", (-7i64).div_euclid(3), (-7i64).rem_euclid(3));
     println!("{} {}", 7i64.div_euclid(-3), 7i64.rem_euclid(-3));

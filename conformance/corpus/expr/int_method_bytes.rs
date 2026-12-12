@@ -5,8 +5,6 @@
 // The byte-order conversions: `swap_bytes`, both `to_*_bytes` spellings and the
 // associated functions `u32::from_le_bytes`/`from_be_bytes` beside them.
 // ---
-// The byte-order conversions: `swap_bytes`, both `to_*_bytes` spellings and the
-// associated functions `u32::from_le_bytes`/`from_be_bytes` beside them.
 fn main() {
     println!("{} {}", 0x1234u16.swap_bytes(), (-2i32).swap_bytes());
     println!("{}", 0x0102_0304u32.swap_bytes());
