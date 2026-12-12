@@ -1,0 +1,15 @@
+# Promotions: a case the compiler grew into, moved from declining to passing.
+#
+# One line per case: `case<TAB>now_passes`, the path relative to the repository root.
+#
+# A promotion is not a retirement and it explains no floor. The refused tally is floored
+# by nothing, and a compiler-corpus refusal row that becomes a program is a `retired`
+# entry with its replacement. What this record buys is the sentence in a diff that says
+# why a case's expectation moved, and the gate's answer is whether the sentence is still
+# true: the case must still exist, and its header must still say `kind = "pass"`.
+#
+# Stack: the two explanations for a falling `min_refusals` are a `retired` entry with a
+# replacement program and a promotion like the ones below. A fall with neither is a shrink
+# and the gate refuses it.
+#
+# case	now_passes

@@ -692,6 +692,33 @@ pub fn find_matching(s: &str, open: usize) -> Result<usize, String> {
     Err("unbalanced".into())
 }
 pub fn split_top(s: &str, sep: char) -> Vec<String> {
+    let Some(sep) = (sep.is_ascii()).then_some(sep as u8) else { return split_top_unicode(s, sep) };
+    // Every separator the IR uses is ASCII, so walk bytes and slice the input
+    // instead of decoding chars into a fresh String one at a time.
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(4);
+    let mut start = 0usize;
+    let mut depth = 0i32;
+    let mut inq = false;
+    let mut esc = false;
+    for (i, &c) in b.iter().enumerate() {
+        if esc { esc = false; continue; }
+        if inq {
+            match c { b'\\' => esc = true, b'"' => inq = false, _ => {} }
+            continue;
+        }
+        match c {
+            b'"' => inq = true,
+            b'{' | b'[' | b'(' => depth += 1,
+            b'}' | b']' | b')' => depth -= 1,
+            _ if c == sep && depth == 0 => { out.push(s[start..i].to_string()); start = i + 1; }
+            _ => {}
+        }
+    }
+    out.push(s[start..].to_string());
+    out
+}
+fn split_top_unicode(s: &str, sep: char) -> Vec<String> {
     let mut out=Vec::new(); let mut depth=0i32; let mut cur=String::new(); let mut inq=false; let mut esc=false;
     for c in s.chars() {
         if esc { cur.push(c); esc=false; continue; }
@@ -3069,6 +3096,24 @@ mod prefix_tests {
         }
         for leaf in ["busty_map_new", "busty_btree_insert", "busty_catch_longjmp", "busty_str_replace"] {
             assert!(RUNTIME_LEAVES.contains(&leaf), "{leaf} must classify as a runtime leaf");
+        }
+    }
+}
+
+#[cfg(test)]
+mod split_top_tests {
+    use super::{split_top, split_top_unicode};
+    #[test]
+    fn ascii_fast_path_matches_char_loop() {
+        let cases = [
+            "", ",", "a,b", "a, ,b", "{i64, i64}, i32", "[2 x {i64, i64}], i8",
+            "call void @f(i64 1, i32 2), !dbg", "\"a,b\", i8", "\"a\\\",b\", i8",
+            "(ptr @g, i64 0), i8", "i64 5; i32 6", "ü, i8", "%x, %y", "\\,a",
+        ];
+        for c in cases {
+            for sep in [',', ';', 'ü'] {
+                assert_eq!(split_top(c, sep), split_top_unicode(c, sep), "case {c:?} sep {sep:?}");
+            }
         }
     }
 }

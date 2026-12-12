@@ -233,3 +233,4 @@ refcell_borrow_mut_refused.rs	BUSTY002	a call to `RefCell::borrow_mut`
 refcell_replace_refused.rs	BUSTY002	a call to `RefCell::replace`
 refcell_into_inner_refused.rs	BUSTY002	a call to `RefCell::into_inner`
 guard_deref_refused.rs	BUSTY002	a dereference of a `RefCell` guard
+asm_options_refused.rs	BUSTY002	an `asm!` with `options(…)`
