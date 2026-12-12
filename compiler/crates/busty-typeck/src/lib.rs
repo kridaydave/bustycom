@@ -2017,6 +2017,12 @@ fn zero_is_default(ty: Ty) -> bool {
     }
 }
 
+/// Whether a return type is still an inference variable: a closure whose return
+/// comes from its caller's hint, before the body's tail has settled it.
+fn open_return(ty: Ty) -> bool {
+    matches!(ty, Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_))
+}
+
 struct Checker<'a> {
     store: &'a mut Store,
     res: &'a mut Resolution,
@@ -2027,6 +2033,14 @@ struct Checker<'a> {
     module: ModuleId,
     owner_name: String,
     ret: Ty,
+    /// `?` uses whose enclosing return type was still an open variable when the
+    /// operator was checked, with the span of each. A closure's body is checked
+    /// against the return slot its hint carries (`Option::and_then`'s `Option<U>`),
+    /// and that slot settles only once the tail is read, so the operator records
+    /// the use here and the closure verifies it after the body — where the slot is
+    /// either an `Option` it may propagate out of, or still open, which is a
+    /// program that has to say what it returns.
+    open_try_slots: Vec<(Ty, Span)>,
     /// The instantiation the body is checked under: the arguments of the clone
     /// whose def this body belongs to, empty for a non-generic item. Every
     /// [`Ty::Param`] a signature or an annotation names is read through it.
@@ -2611,6 +2625,7 @@ impl<'a> Checker<'a> {
             module,
             owner_name,
             ret,
+            open_try_slots: Vec::new(),
             subst,
             self_ty,
             owner,
@@ -12167,7 +12182,14 @@ self.is_place(base)
         // answered before the `Result` machinery asks for one.
         if let Ty::Option { elem } = ty {
             let ret = self.representative(self.ret);
-            if !matches!(ret, Ty::Option { .. }) {
+            if open_return(ret) {
+                // A closure's body is checked against the return slot its hint
+                // carries, and that slot settles only once the tail is read:
+                // `and_then(|s| Some(x?))` reaches here with the slot still open.
+                // Recording the use is what lets the closure ask the question
+                // after the body, where the answer exists.
+                self.open_try_slots.push((self.ret, span));
+            } else if !matches!(ret, Ty::Option { .. }) {
                 self.diags.error(
                     Code::TRAIT_NOT_IMPLEMENTED,
                     span,
@@ -12182,7 +12204,9 @@ self.is_place(base)
         // itself as the payload — a `Split`'s `haystack?` is the shape.
         if let Ty::OptRef { elem, mutable } = ty {
             let ret = self.representative(self.ret);
-            if !matches!(ret, Ty::Option { .. } | Ty::OptRef { .. }) {
+            if open_return(ret) {
+                self.open_try_slots.push((self.ret, span));
+            } else if !matches!(ret, Ty::Option { .. } | Ty::OptRef { .. }) {
                 self.diags.error(
                     Code::TRAIT_NOT_IMPLEMENTED,
                     span,
@@ -13970,6 +13994,7 @@ self.is_place(base)
             module: self.module,
             owner_name: name.clone(),
             ret: ret_hint.unwrap_or(Ty::Unit),
+            open_try_slots: Vec::new(),
             // A closure body is written in the same generic scope as the body that
             // writes it: `let y: T = t;` inside a closure of `fn go<T>(t: T)` names
             // the item's parameter, and the shim's own parameter list has no `T`.
@@ -14134,6 +14159,36 @@ self.is_place(base)
             }
             None => body_ty,
         };
+        // The `?` uses that could not see the return type when they were checked:
+        // the tail has settled the slot now, so each one is either an `Option` the
+        // operator may propagate out of, a type it cannot be used in, or still open
+        // — a closure whose return the program never named, which rustc answers
+        // with a missing annotation rather than by picking a type.
+        for (slot, try_span) in std::mem::take(&mut sub.open_try_slots) {
+            match sub.representative(slot) {
+                Ty::Option { .. } | Ty::OptRef { .. } => {}
+                open @ (Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_)) => {
+                    let shown = sub.shown(open);
+                    sub.diags.error(
+                        Code::TYPE_ANNOTATION_NEEDED,
+                        try_span,
+                        format!(
+                            "type annotations needed: this closure uses the `?` operator, so its return type has to be an `Option`, and `{shown}` is not one this build can read — write the closure's return type"
+                        ),
+                    );
+                    return Err(());
+                }
+                other => {
+                    let shown = sub.shown(other);
+                    sub.diags.error(
+                        Code::TRAIT_NOT_IMPLEMENTED,
+                        try_span,
+                        format!("the `?` operator can only be used in a function that returns `Option` (or another type that implements `FromResidual`), and this closure returns `{shown}`"),
+                    );
+                    return Err(());
+                }
+            }
+        }
         // The kind is what the body does to its captures: a write is `FnMut`, and a
         // capture the body moved out of is `FnOnce`. A `move` closure that only
         // reads is `Fn` like any other — its environment is *its own* copy, and
