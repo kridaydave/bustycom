@@ -2559,6 +2559,12 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // copy of the crate held as token trees goes back here rather than at the
         // end of the compile. It is the largest thing the parsed list holds.
         busty_syntax::drop_tokens(&mut parsed.items);
+        // Every span this parse produced is one of this crate's own by now, and the
+        // token streams that could still hold a proc-macro2 span are what
+        // `drop_tokens` just released: the source text `proc_macro2` copied into its
+        // thread-local map to answer `start()` for each of those files goes back
+        // here, rather than staying resident for the rest of the compile.
+        busty_syntax::release_parsed_spans();
         // 4. Lower into the flat store. One item, one row; the store's arenas are
         //    the budget, and nothing here is kept per file.
         s.trace.push(Phase::Lower);
@@ -3128,6 +3134,12 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // check+codegen.
         if position % 4096 == 0 {
             crate::trim_heap();
+            // A body parsed through the `syn` fallback leaves its text in
+            // `proc_macro2`'s thread-local map, 262 B that never comes back. The
+            // parse rebased every span it produced onto this crate's own `Span`
+            // before it returned, so the last window's entries are readable by
+            // nobody and the map is bounded by the window rather than by the crate.
+            busty_syntax::release_parsed_spans();
         }
         if !wants_objects {
             drop(mir);
