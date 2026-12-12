@@ -150,11 +150,49 @@ no shim at all.
 
 The doc-test stage is served instead of shimmed away: `scripts/bustc-rustdoc` is a
 `RUSTDOC` that compiles and runs each snippet with the same compiler that built the
-crate, so a doc test sees exactly what a dependent crate sees. It honours the fence
-attributes (`no_run`, `ignore`, `should_panic`, `compile_fail`, editions), reports
-rustdoc's line-per-snippet shape, exits non-zero on a failure, and passes anything
-that is not `--test` through to the toolchain's rustdoc — which is why `cargo doc`
-over this compiler's output still stops at `E0786`.
+crate, so a doc test sees exactly what a dependent crate sees. It reports rustdoc's
+line-per-snippet shape, exits non-zero on a failure, and passes anything that is
+not `--test` through to the toolchain's rustdoc — which is why `cargo doc` over
+this compiler's output still stops at `E0786`.
+
+Its fence words are rustdoc 1.99's own, measured word by word rather than assumed:
+
+- The language word is `rust`, case-sensitive; a bare fence is Rust. The *first*
+  word decides a fence that does not name `rust`, exactly as rustdoc decides it —
+  a Rust attribute there (`no_run`, `ignore`, `compile_fail`, `should_panic`,
+  `test_harness`, `ignore-<target>`) makes the fence Rust, an edition makes it
+  Rust when every word is known, and anything else (`text`, `sh`, `toml`, `Rust`,
+  `playground`, a typo in the language slot) is a foreign-language marker, so the
+  fence is skipped as rustdoc skips it.
+- A word rustdoc does not know, on a fence that *is* Rust, is ignored and reported
+  as a warning on stderr; the snippet still runs and its verdict still counts. That
+  is rustdoc's behaviour (`rust,not_an_attribute` runs there), and it is the reason
+  `compile_fail,E0308` is not a test that disappears.
+- `ignore-<target>` ignores only when the host triple contains `<target>`, which
+  is rustdoc's rule: `ignore-linux` and `ignore-gnu` ignore here, and
+  `ignore-aarch64-apple-darwin` still runs. `only-<target>` is a no-op to rustdoc
+  1.99 and is a no-op here. `playground` and `noplayground` are HTML-only.
+- `should_panic(expected = "..")` is accepted and the message is not checked, and a
+  `compile_fail` code is accepted and not checked: rustdoc checks neither.
+  `test_harness` builds the snippet with `--test`, and `standalone_crate` is what
+  every snippet here already is.
+
+Where this stage can still disagree with rustdoc, stated because the numbers are
+not claimed to be equal in general: a snippet is compiled by this compiler, so one
+it refuses fails here and passes under rustdoc; and a `test_harness` snippet runs
+under this compiler's harness, not libtest. On the fixture
+`scripts/cargo_plumbing.py` uses — one fence per accepted and skipped word above —
+the counts and verdicts are compared against the toolchain's own `rustdoc --test`
+on the same file, and must match.
+
+The one thing it will not do is run under a compiler that did not build the crate.
+The compiler is named by `$BUSTC`, by the `$RUSTC` cargo hands the doc-test
+process, or by `[build] rustc`, and it is then checked by asking it to write one
+tiny metadata file and reading the magic: a compiler that writes rustc's metadata,
+or one that cannot compile an empty crate, stops the stage with exit 2 and a
+message instead of reporting a verdict. A doc test staged under rustc passes
+snippets this compiler refuses, so its `ok` is a wrong answer rather than a weaker
+one. There is no fallback to a `rustc` found on `PATH` alone.
 
 Either name it per command, or put both lines in the crate's `.cargo/config.toml`
 and `cargo build`, `cargo test` and `cargo run` all speak this compiler:
@@ -170,4 +208,6 @@ rustdoc = "/path/to/scripts/bustc-rustdoc"
 ```
 
 The shim takes its compiler from `$BUSTC`, `$RUSTC`, or that same `build.rustc`
-key, so a configured workspace needs no environment at all.
+key, so a configured workspace needs no environment at all — and it stops with
+exit 2 if the compiler it finds writes rustc's metadata instead of this
+compiler's, rather than reporting a doc test this compiler never ran.

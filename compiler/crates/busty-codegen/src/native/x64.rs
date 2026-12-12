@@ -28,11 +28,17 @@ impl Asm {
     pub fn here(&self) -> u32 { self.code.len() as u32 }
     pub fn label(&mut self, name: &str) { self.labels.insert(name.to_string(), self.here()); }
     fn b(&mut self, x: u8) { self.code.push(x); }
-    fn rex(&mut self, w: bool, r: bool, x: bool, bb: bool) {
+    fn rex(&mut self, w: bool, r: bool, x: bool, bb: bool) { self.rex_opt(w, r, x, bb, false); }
+    /// A REX prefix is implied by its extension bits, except on an 8-bit operand:
+    /// `spl`, `bpl`, `sil` and `dil` are register numbers 4..7 that exist only
+    /// under a prefix, and without one those numbers mean the legacy high bytes
+    /// `ah`/`ch`/`dh`/`bh`. `force` writes a bare 0x40 for them.
+    fn rex_opt(&mut self, w: bool, r: bool, x: bool, bb: bool, force: bool) {
         let mut v = 0x40u8;
         if w { v |= 8; } if r { v |= 4; } if x { v |= 2; } if bb { v |= 1; }
-        if v != 0x40 { self.b(v); }
+        if v != 0x40 || force { self.b(v); }
     }
+    fn byte_needs_rex(reg: u32) -> bool { (reg & 7) >= 4 }
     fn reg_reg(&mut self, reg: u32, rm: u32) { self.b(0xC0 | (((reg & 7) as u8) << 3) | (rm as u8 & 7)); }
     pub fn emit_reloc32(&mut self, name: &str, kind: RelocKind, add: i32) {
         let eff_add = match kind { RelocKind::Pc32 | RelocKind::Plt32 => add - 4, RelocKind::Abs64 => add };
@@ -51,29 +57,33 @@ impl Asm {
     pub fn mov_mem_r64(&mut self, m: Mem, src: u32) { self.op_rm(&[], 0x89, true, src, m); }
     pub fn mov_r32_mem(&mut self, dst: u32, m: Mem) { self.op_rm(&[], 0x8B, false, dst, m); }
     pub fn mov_mem_r32(&mut self, m: Mem, src: u32) { self.op_rm(&[], 0x89, false, src, m); }
-    pub fn mov_r8_mem(&mut self, dst: u32, m: Mem) { self.op_rm(&[], 0x8A, false, dst, m); }
-    pub fn mov_mem_r8(&mut self, m: Mem, src: u32) { self.op_rm(&[], 0x88, false, src, m); }
+    pub fn mov_r8_mem(&mut self, dst: u32, m: Mem) { self.op_rm_b(&[], 0x8A, false, dst, m, true); }
+    pub fn mov_mem_r8(&mut self, m: Mem, src: u32) { self.op_rm_b(&[], 0x88, false, src, m, true); }
     pub fn mov_r16_mem(&mut self, dst: u32, m: Mem) { self.op_rm(&[0x66], 0x8B, false, dst, m); }
     pub fn mov_mem_r16(&mut self, m: Mem, src: u32) { self.op_rm(&[0x66], 0x89, false, src, m); }
     fn needs_sib(b: u32) -> bool { (b & 7) == 4 }
-    fn op_rm(&mut self, prefix: &[u8], op: u8, w: bool, reg: u32, m: Mem) {
+    fn op_rm(&mut self, prefix: &[u8], op: u8, w: bool, reg: u32, m: Mem) { self.op_rm_b(prefix, op, w, reg, m, false); }
+    /// `byte`: the opcode addresses an 8-bit operand, so a register in the ModRM
+    /// reg field numbered 4..7 is `spl`/`bpl`/`sil`/`dil` and needs a REX prefix.
+    fn op_rm_b(&mut self, prefix: &[u8], op: u8, w: bool, reg: u32, m: Mem, byte: bool) {
         for p in prefix { self.b(*p); }
+        let force = byte && Self::byte_needs_rex(reg);
         let (rb, xb) = match m { Mem::Base(b) => (false,false), Mem::BaseDisp(b,_) => (((b>>3)&1)==1,false), Mem::BaseIdxDisp(b,ix,_) => (((b>>3)&1)==1,((ix>>3)&1)==1), Mem::Rip|Mem::RipDisp(_)|Mem::Sym(..) => (false,false) };
         let _ = rb;
         match m {
             Mem::Base(b) => {
                 let rex_b = ((b>>3)&1)==1; let rex_r = ((reg>>3)&1)==1;
                 if (b&7)==5 { // rbp/r13: need disp8 0
-                    self.rex(w, rex_r, false, rex_b); self.b(op);
+                    self.rex_opt(w, rex_r, false, rex_b, force); self.b(op);
                     self.b((1<<6)|(((reg&7) as u8)<<3)|5); self.b(0);
                 } else if Self::needs_sib(b) {
-                    self.rex(w, rex_r, false, rex_b); self.b(op);
+                    self.rex_opt(w, rex_r, false, rex_b, force); self.b(op);
                     self.b(((reg&7) as u8)<<3 | 4); self.b(0x24);
-                } else { self.rex(w, rex_r, false, rex_b); self.b(op); self.b(((reg&7) as u8)<<3 | (b as u8&7)); }
+                } else { self.rex_opt(w, rex_r, false, rex_b, force); self.b(op); self.b(((reg&7) as u8)<<3 | (b as u8&7)); }
             }
             Mem::BaseDisp(b, d) => {
                 let rex_b=((b>>3)&1)==1; let rex_r=((reg>>3)&1)==1;
-                self.rex(w, rex_r, false, rex_b); self.b(op);
+                self.rex_opt(w, rex_r, false, rex_b, force); self.b(op);
                 if d>=-128 && d<=127 {
                     self.b((1<<6)|(((reg&7) as u8)<<3)|(b as u8&7));
                     if Self::needs_sib(b) { self.b(0x24); }
@@ -86,19 +96,25 @@ impl Asm {
             }
             Mem::BaseIdxDisp(b, ix, d) => {
                 let rex_b=((b>>3)&1)==1; let rex_r=((reg>>3)&1)==1; let rex_x=((ix>>3)&1)==1;
-                self.rex(w, rex_r, rex_x, rex_b); self.b(op);
+                self.rex_opt(w, rex_r, rex_x, rex_b, force); self.b(op);
                 self.b((2<<6)|(((reg&7) as u8)<<3)|4);
                 self.b((((ix&7) as u8)<<3)|(b as u8&7));
                 self.code.extend_from_slice(&d.to_le_bytes());
             }
-            Mem::Rip => { self.rex(w, ((reg>>3)&1)==1, false,false); self.b(op); self.b(((reg&7) as u8)<<3|5); self.code.extend_from_slice(&0i32.to_le_bytes()); }
-            Mem::RipDisp(d) => { self.rex(w, ((reg>>3)&1)==1, false,false); self.b(op); self.b(((reg&7) as u8)<<3|5); self.code.extend_from_slice(&d.to_le_bytes()); }
-            Mem::Sym(n,k,a) => { self.rex(w, ((reg>>3)&1)==1, false,false); self.b(op); self.b(((reg&7) as u8)<<3|5); self.emit_reloc32(&n,k,a); }
+            Mem::Rip => { self.rex_opt(w, ((reg>>3)&1)==1, false, false, force); self.b(op); self.b(((reg&7) as u8)<<3|5); self.code.extend_from_slice(&0i32.to_le_bytes()); }
+            Mem::RipDisp(d) => { self.rex_opt(w, ((reg>>3)&1)==1, false, false, force); self.b(op); self.b(((reg&7) as u8)<<3|5); self.code.extend_from_slice(&d.to_le_bytes()); }
+            Mem::Sym(n,k,a) => { self.rex_opt(w, ((reg>>3)&1)==1, false, false, force); self.b(op); self.b(((reg&7) as u8)<<3|5); self.emit_reloc32(&n,k,a); }
         }
     }
     // ALU reg,reg : op in {add 01, or 09, adc 11, sbb 19, and 21, sub 29, xor 31, cmp 39}
-    pub fn alu_rr(&mut self, op: u8, w: bool, dst: u32, src: u32) { self.rex(w,(src>>3)&1==1,false,(dst>>3)&1==1); self.b(op); self.modrm_reg(src,dst); }
-    pub fn alu_rm(&mut self, op: u8, w: bool, reg: u32, m: Mem) { self.op_rm(&[], op, w, reg, m); }
+    // The ALU opcode byte's low bit is the operand width: 0x00/0x08/…/0x38 are the
+    // r/m8,r8 forms, 0x01/0x09/…/0x39 the 16/32/64-bit ones.
+    fn alu_byte_op(op: u8) -> bool { op & 1 == 0 }
+    pub fn alu_rr(&mut self, op: u8, w: bool, dst: u32, src: u32) {
+        let force = Self::alu_byte_op(op) && (Self::byte_needs_rex(src) || Self::byte_needs_rex(dst));
+        self.rex_opt(w, (src>>3)&1==1, false, (dst>>3)&1==1, force); self.b(op); self.modrm_reg(src, dst);
+    }
+    pub fn alu_rm(&mut self, op: u8, w: bool, reg: u32, m: Mem) { self.op_rm_b(&[], op, w, reg, m, Self::alu_byte_op(op)); }
     pub fn add_r64_r64(&mut self,d:u32,s:u32){self.alu_rr(0x01,true,d,s);}
     pub fn sub_r64_r64(&mut self,d:u32,s:u32){self.alu_rr(0x29,true,d,s);}
     pub fn cmp_r64_r64(&mut self,a:u32,b_:u32){self.alu_rr(0x39,true,a,b_);}
@@ -108,15 +124,15 @@ impl Asm {
     pub fn shl_cl(&mut self,d:u32){self.rex(true,false,false,(d>>3)&1==1);self.b(0xD3);self.reg_reg(4,d);}
     pub fn shr_cl(&mut self,d:u32){self.rex(true,false,false,(d>>3)&1==1);self.b(0xD3);self.reg_reg(5,d);}
     pub fn sar_cl(&mut self,d:u32){self.rex(true,false,false,(d>>3)&1==1);self.b(0xD3);self.reg_reg(7,d);}
-    pub fn shl8_cl(&mut self,d:u32){self.rex(false,false,false,(d>>3)&1==1);self.b(0xD2);self.reg_reg(4,d);}
-    pub fn shr8_cl(&mut self,d:u32){self.rex(false,false,false,(d>>3)&1==1);self.b(0xD2);self.reg_reg(5,d);}
-    pub fn sar8_cl(&mut self,d:u32){self.rex(false,false,false,(d>>3)&1==1);self.b(0xD2);self.reg_reg(7,d);}
+    pub fn shl8_cl(&mut self,d:u32){self.rex_opt(false,false,false,(d>>3)&1==1,Self::byte_needs_rex(d));self.b(0xD2);self.reg_reg(4,d);}
+    pub fn shr8_cl(&mut self,d:u32){self.rex_opt(false,false,false,(d>>3)&1==1,Self::byte_needs_rex(d));self.b(0xD2);self.reg_reg(5,d);}
+    pub fn sar8_cl(&mut self,d:u32){self.rex_opt(false,false,false,(d>>3)&1==1,Self::byte_needs_rex(d));self.b(0xD2);self.reg_reg(7,d);}
     pub fn rol_cl(&mut self,d:u32){self.rex(true,false,false,(d>>3)&1==1);self.b(0xD3);self.reg_reg(0,d);}
     pub fn ror_cl(&mut self,d:u32){self.rex(true,false,false,(d>>3)&1==1);self.b(0xD3);self.reg_reg(1,d);}
     pub fn not_r64(&mut self,d:u32){self.rex(true,false,false,(d>>3)&1==1);self.b(0xF7);self.reg_reg(2,d);}
     pub fn neg_r64(&mut self,d:u32){self.rex(true,false,false,(d>>3)&1==1);self.b(0xF7);self.reg_reg(3,d);}
     pub fn neg_r32(&mut self,d:u32){self.rex(false,false,false,(d>>3)&1==1);self.b(0xF7);self.reg_reg(3,d);}
-    pub fn neg_r8(&mut self,d:u32){self.rex(false,false,false,(d>>3)&1==1);self.b(0xF6);self.reg_reg(3,d);}
+    pub fn neg_r8(&mut self,d:u32){self.rex_opt(false,false,false,(d>>3)&1==1,Self::byte_needs_rex(d));self.b(0xF6);self.reg_reg(3,d);}
     pub fn push_r(&mut self,d:u32){ if ((d>>3)&1)==1 {self.b(0x41);} self.b(0x50|(d as u8&7)); }
     pub fn pop_r(&mut self,d:u32){ if ((d>>3)&1)==1 {self.b(0x41);} self.b(0x58|(d as u8&7)); }
     pub fn lea_r64_mem(&mut self,d:u32,m:Mem){self.op_rm(&[],0x8D,true,d,m);}
@@ -253,18 +269,18 @@ impl Asm {
     pub fn idiv_r64(&mut self, s: u32) { self.rex(true,false,false,(s>>3)&1==1); self.b(0xF7); self.reg_reg(7,s); }
     pub fn adc_r64_r64(&mut self, d: u32, s: u32) { self.alu_rr(0x11, true, d, s); }
     pub fn sbb_r64_r64(&mut self, d: u32, s: u32) { self.alu_rr(0x19, true, d, s); }
-    pub fn setcc_r8(&mut self, cc: u8, d: u32) { self.rex(false,false,false,(d>>3)&1==1); self.raw(&[0x0F, 0x90 | cc]); self.reg_reg(0, d); }
+    pub fn setcc_r8(&mut self, cc: u8, d: u32) { self.rex_opt(false,false,false,(d>>3)&1==1,Self::byte_needs_rex(d)); self.raw(&[0x0F, 0x90 | cc]); self.reg_reg(0, d); }
     pub fn cmov_r64_r64(&mut self, cc: u8, d: u32, s: u32) { self.rex(true, ((s>>3)&1)==1, false, ((d>>3)&1)==1); self.raw(&[0x0F, 0x40 | cc]); self.modrm_reg(s, d); }
     pub fn bsf_r64_r64(&mut self, d: u32, s: u32) { self.rex(true, ((s>>3)&1)==1, false, ((d>>3)&1)==1); self.raw(&[0x0F, 0xBC]); self.modrm_reg(d, s); }
     pub fn bsr_r64_r64(&mut self, d: u32, s: u32) { self.rex(true, ((s>>3)&1)==1, false, ((d>>3)&1)==1); self.raw(&[0x0F, 0xBD]); self.modrm_reg(d, s); }
     pub fn lock_xadd_r64_mem(&mut self, m: Mem, s: u32) { self.b(0xF0); self.rex(true, ((s>>3)&1)==1, false, match &m { Mem::Base(b)|Mem::BaseDisp(b,_)|Mem::BaseIdxDisp(b,_,_) => ((b>>3)&1)==1, _ => false }); self.raw(&[0x0F, 0xC1]); self.modrm_mem_pub(s, m); }
     pub fn lock_xchg_r64_mem(&mut self, m: Mem, s: u32) { self.b(0xF0); self.op_rm(&[], 0x87, true, s, m); }
     pub fn lock_xadd_r32_mem(&mut self, m: Mem, s: u32) { self.b(0xF0); self.rex(false, ((s>>3)&1)==1, false, match &m { Mem::Base(b)|Mem::BaseDisp(b,_)|Mem::BaseIdxDisp(b,_,_) => ((b>>3)&1)==1, _ => false }); self.raw(&[0x0F, 0xC1]); self.modrm_mem_pub(s, m); }
-    pub fn lock_xadd_r8_mem(&mut self, m: Mem, s: u32) { self.b(0xF0); self.rex(false, ((s>>3)&1)==1, false, match &m { Mem::Base(b)|Mem::BaseDisp(b,_)|Mem::BaseIdxDisp(b,_,_) => ((b>>3)&1)==1, _ => false }); self.raw(&[0x0F, 0xC0]); self.modrm_mem_pub(s, m); }
+    pub fn lock_xadd_r8_mem(&mut self, m: Mem, s: u32) { self.b(0xF0); self.rex_opt(false, ((s>>3)&1)==1, false, match &m { Mem::Base(b)|Mem::BaseDisp(b,_)|Mem::BaseIdxDisp(b,_,_) => ((b>>3)&1)==1, _ => false }, Self::byte_needs_rex(s)); self.raw(&[0x0F, 0xC0]); self.modrm_mem_pub(s, m); }
     pub fn lock_xchg_r32_mem(&mut self, m: Mem, s: u32) { self.b(0xF0); self.op_rm(&[], 0x87, false, s, m); }
-    pub fn lock_xchg_r8_mem(&mut self, m: Mem, s: u32) { self.b(0xF0); self.op_rm(&[], 0x86, false, s, m); }
+    pub fn lock_xchg_r8_mem(&mut self, m: Mem, s: u32) { self.b(0xF0); self.op_rm_b(&[], 0x86, false, s, m, true); }
     pub fn cmpxchg_r64_mem(&mut self, m: Mem, s: u32) { self.b(0xF0); self.rex(true, ((s>>3)&1)==1, false, match &m { Mem::Base(b)|Mem::BaseDisp(b,_)|Mem::BaseIdxDisp(b,_,_) => ((b>>3)&1)==1, _ => false }); self.raw(&[0x0F, 0xB1]); self.modrm_mem_pub(s, m); }
-    pub fn cmpxchg_r8_mem(&mut self, m: Mem, s: u32) { self.b(0xF0); self.rex(false, ((s>>3)&1)==1, false, match &m { Mem::Base(b)|Mem::BaseDisp(b,_)|Mem::BaseIdxDisp(b,_,_) => ((b>>3)&1)==1, _ => false }); self.raw(&[0x0F, 0xB0]); self.modrm_mem_pub(s, m); }
+    pub fn cmpxchg_r8_mem(&mut self, m: Mem, s: u32) { self.b(0xF0); self.rex_opt(false, ((s>>3)&1)==1, false, match &m { Mem::Base(b)|Mem::BaseDisp(b,_)|Mem::BaseIdxDisp(b,_,_) => ((b>>3)&1)==1, _ => false }, Self::byte_needs_rex(s)); self.raw(&[0x0F, 0xB0]); self.modrm_mem_pub(s, m); }
     pub fn cmpxchg_r32_mem(&mut self, m: Mem, s: u32) { self.b(0xF0); self.rex(false, ((s>>3)&1)==1, false, match &m { Mem::Base(b)|Mem::BaseDisp(b,_)|Mem::BaseIdxDisp(b,_,_) => ((b>>3)&1)==1, _ => false }); self.raw(&[0x0F, 0xB1]); self.modrm_mem_pub(s, m); }
     pub fn mock_xor_sign64(&mut self) { self.raw(&[0x49,0xBB]); self.code.extend_from_slice(&0x8000000000000000u64.to_le_bytes()); self.xor_r64_r64(RAX,R11); }
     pub fn rcl_r64_cl(&mut self, d: u32) { self.rex(true,false,false,(d>>3)&1==1); self.b(0xD3); self.reg_reg(2,d); }
