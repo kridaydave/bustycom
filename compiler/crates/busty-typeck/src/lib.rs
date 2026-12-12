@@ -15263,11 +15263,17 @@ self.is_place(base)
         let mut result_ty: Option<Ty> = None;
         let before_arms = self.move_flags();
         let before_inits = self.init_flags();
+        // Each arm is its own path through the body: a read of a `Copy`-less type
+        // parameter in one arm says nothing about what the next arm does, so the
+        // occurrences are counted per arm and the join starts from where the
+        // scrutinee left off.
+        let before_reads = self.param_reads.clone();
         let mut arm_moves: Vec<Vec<bool>> = Vec::with_capacity(arms.len());
         let mut arm_inits: Vec<Vec<bool>> = Vec::with_capacity(arms.len());
         for arm in arms {
             self.restore_move_flags(&before_arms);
             self.restore_init_flags(&before_inits);
+            self.param_reads = before_reads.clone();
             let scope = self.next_scope;
             self.next_scope += 1;
             self.scopes.push(scope);
@@ -15334,6 +15340,9 @@ self.is_place(base)
                 arm_inits.push(self.init_flags());
             }
         }
+        // The join is where the scrutinee left off: no single arm's reads are the
+        // body's, because every arm already counted its own.
+        self.param_reads = before_reads;
         // After the match, a local is moved when *every arm that can reach the
         // join* left it moved — the arms' own flags, OR'd together. Restoring the
         // pre-match baseline first would keep the scrutinee's own move (which an
@@ -19332,7 +19341,12 @@ self.function_item_of(segments)
                 // the two arms' flags are both taken and merged.
                 let before = self.move_flags();
                 let before_inits = self.init_flags();
+                // The two arms are two paths: an `if c { a } else { a }` moves `a`
+                // once on either path, so a read in one arm must not count against
+                // the other.
+                let before_reads = self.param_reads.clone();
                 let then_block = self.check_block(then, expected, span)?;
+                self.param_reads = before_reads.clone();
                 // A `then` arm that cannot complete never reaches the join, so its
                 // moves are not the join's business (the block already restored
                 // them; this is the belt to that braces).
@@ -19364,6 +19378,8 @@ self.function_item_of(segments)
                 // The `else` arm's flags are now current (an arm that diverges
                 // restored them at its own block's end); merge the `then` arm's if
                 // both paths can reach the join.
+                // The join: whichever arm ran, the reads inside it were that arm's.
+                self.param_reads = before_reads.clone();
                 let else_completes = match &else_expr {
                     Some(branch) => !self.expr_diverges(branch),
                     None => true,
