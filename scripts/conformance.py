@@ -373,6 +373,74 @@ def crate_root(directory, found):
     return root
 
 
+def named_crates(manifest):
+    """The crate directories one manifest declares, as paths relative to it.
+
+    The four shapes a case can use offline: a `path` in any dependency table (a
+    top-level one or one under `[target.<cfg>]`), a `[patch]` entry, and a
+    `[workspace]` member. A `[workspace] members` glob is refused rather than
+    expanded: a pattern is a crate the case does not name, and the rule this reader
+    serves is that a crate is staged only where the case says it is.
+    """
+    try:
+        data = tomllib.loads(manifest)
+    except tomllib.TOMLDecodeError as e:
+        raise CaseError("a `%s` a case's own manifests reach is not TOML: %s" % (CASE_MANIFEST, e))
+    named = []
+    tables = [data] + [entry for entry in (data.get("target") or {}).values() if isinstance(entry, dict)]
+    for table in tables:
+        for kind in ("dependencies", "dev-dependencies", "build-dependencies"):
+            for spec in (table.get(kind) or {}).values():
+                if isinstance(spec, dict) and isinstance(spec.get("path"), str):
+                    named.append(spec["path"])
+    for registry in (data.get("patch") or {}).values():
+        if not isinstance(registry, dict):
+            continue
+        for spec in registry.values():
+            if isinstance(spec, dict) and isinstance(spec.get("path"), str):
+                named.append(spec["path"])
+    for member in (data.get("workspace") or {}).get("members") or []:
+        if not isinstance(member, str):
+            continue
+        if "*" in member or "?" in member or "[" in member:
+            raise CaseError("a `[workspace] members` glob (%r) is not a crate the rig can stage: name the member"
+                            % member)
+        named.append(member)
+    return named
+
+
+def declared_crates(directory, found):
+    """The crate directories a case declares, relative to the case directory.
+
+    Followed from the root manifest through the manifests the case ships, transitively:
+    a crate the root declares is a crate the case builds, and so is one that crate
+    declares. A declared path that leaves the case directory is not followed — the case
+    stages nothing there, and cargo reads it wherever it points, which is what the page
+    says about the manifest — and a `Cargo.toml` the case holds that no declared crate
+    names is not a crate this rig knows about. That is the rule the walk enforces: a
+    second manifest is staged where the case says it is, not wherever one is found.
+    """
+    declared = set()
+    pending = [""]
+    seen = set()
+    while pending:
+        at = pending.pop()
+        if at in seen:
+            continue
+        seen.add(at)
+        manifest = found.get(os.path.join(at, CASE_MANIFEST) if at else CASE_MANIFEST)
+        if manifest is None:
+            continue
+        for named in named_crates(manifest):
+            where = os.path.normpath(os.path.join(at, named)) if at else os.path.normpath(named)
+            if os.path.isabs(where) or where == ".." or where.startswith(".." + os.sep):
+                continue
+            if where not in declared:
+                declared.add(where)
+                pending.append(where)
+    return declared
+
+
 def case_files(directory):
     """Every file under a case directory except the root, the root's path, and the
     manifest the case ships if it ships one.
@@ -385,6 +453,12 @@ def case_files(directory):
     exists to distinguish — `b.rs` beside a package root whose `other/main.rs`
     declares `mod b;` is the shape, and only one of those two files is the module
     rustc reads.
+
+    A manifest below the case root is a second crate, and it is a source only when the
+    case's own manifests reach it — the root's dependency tables, a `[patch]` entry, a
+    `[workspace]` member, and the same in a crate already reached from there. The walk
+    below resolves that relationship rather than the file's name, so a `Cargo.toml`
+    nothing declares is refused like any other file the case does not build.
     """
     found = {}
     for root, dirs, names in os.walk(directory, onerror=_walk_error):
@@ -395,16 +469,26 @@ def case_files(directory):
         for name in names:
             path = os.path.join(root, name)
             relative = os.path.relpath(path, directory)
-            if not name.endswith(".rs") and relative != CASE_MANIFEST:
-                raise CaseError("%s is in a case directory and is not a source: a case directory holds `%s`, the "
-                                "`.rs` files its `mod` declarations reach, and at most one `%s`"
-                                % (os.path.relpath(path, ROOT), CASE_ROOT, CASE_MANIFEST))
             try:
                 with open(path, "r", encoding="utf-8") as f:
                     found[relative] = f.read()
             except (OSError, UnicodeDecodeError) as e:
                 raise CaseError("%s cannot be read as UTF-8 source: %s" % (os.path.relpath(path, ROOT), e))
     root = crate_root(directory, found)
+    # What the case builds, by the relationship its manifests state: the root, and
+    # every crate a reached manifest names. A file that is neither a source nor the
+    # manifest of one of those is refused here, so a `Cargo.toml` nothing declares is
+    # an error rather than a crate staged on the strength of its name.
+    declared = {""} | declared_crates(directory, found)
+    for relative in sorted(found):
+        name = os.path.basename(relative)
+        if name.endswith(".rs"):
+            continue
+        if name == CASE_MANIFEST and os.path.dirname(relative) in declared:
+            continue
+        raise CaseError("%s is in a case directory and is not a source: a case directory holds `%s`, the `.rs` "
+                        "files its `mod` declarations reach, and the `%s` of a crate its manifests declare"
+                        % (os.path.relpath(os.path.join(directory, relative), ROOT), CASE_ROOT, CASE_MANIFEST))
     # What the crate loads: the root, then every `mod name;` in a file already
     # reached, resolved as `name.rs` or `name/mod.rs` beside the declaring place —
     # where the declaring place of an inline module is a directory named after it,
