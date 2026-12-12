@@ -4634,51 +4634,19 @@ pub fn parse_item_spanned(text: &str, at: Span, cfg: &CfgSet) -> Result<ItemTree
     }
 }
 
-/// Every item declared inside `body` — in its statements, in the blocks its
-/// expressions carry, and inside those items' own bodies — in source order.
-/// The driver hoists them to the enclosing module (see [`StmtForm::Item`]);
-/// cloning keeps this a read, so the body a caller parsed only to look inside
-/// it can be dropped whole.
-pub fn nested_items(body: &BodyTree) -> Vec<ItemTree> {
+/// Every item `body` itself declares — in its statements, and in the blocks and
+/// closures those carry — and none of the items the bodies of those items
+/// declare, which belong to the item that wrote them and get a walk of their own.
+/// The driver hoists them to the enclosing module (see [`StmtForm::Item`]) and
+/// records which body declared each, which is the scope rustc gives a block's
+/// items; cloning keeps this a read, so the body a caller parsed only to look
+/// inside it can be dropped whole.
+pub fn nested_items_here(body: &BodyTree) -> Vec<ItemTree> {
     fn from_item(item: &ItemTree, out: &mut Vec<ItemTree>) {
+        // The walk stops at the declaration: what is inside the item is the item's
+        // own body — or its own module's list — and the driver walks that one when
+        // it reaches the item, one scope deeper.
         out.push(item.clone());
-        match &item.data {
-            ItemData::Fn(f) => from_body(&f.body, out),
-            ItemData::Struct(_) | ItemData::Enum(_) => {}
-            ItemData::Trait(t) => {
-                for method in &t.methods {
-                    from_body(&method.f.body, out);
-                }
-                for konst in &t.consts {
-                    if let Some(value) = &konst.value {
-                        from_expr(value, out);
-                    }
-                }
-            }
-            ItemData::Impl(t) => {
-                for method in &t.methods {
-                    from_body(&method.body, out);
-                }
-                for konst in &t.consts {
-                    if let Some(value) = &konst.value {
-                        from_expr(value, out);
-                    }
-                }
-            }
-            ItemData::Mod(m) => {
-                if let Some(items) = &m.items {
-                    for nested in items {
-                        from_item(nested, out);
-                    }
-                }
-            }
-            ItemData::Const(c) => {
-                if let Some(value) = &c.value {
-                    from_expr(value, out);
-                }
-            }
-            _ => {}
-        }
     }
     fn from_body(b: &BodyTree, out: &mut Vec<ItemTree>) {
         for stmt in &b.stmts {
@@ -7533,6 +7501,7 @@ impl BuiltinExpansion {
         diags: &mut Diags,
         depth: usize,
         dir: Option<&std::path::Path>,
+        mod_dir: Option<&std::path::Path>,
     ) -> Vec<ItemTree> {
         let mut made = Vec::new();
         let ItemData::Macro(name) = &item.data else {
@@ -7585,9 +7554,21 @@ impl BuiltinExpansion {
         // A spliced `include!` inside what the macro wrote pushes its items back
         // here, so they are walked like the rest of the expansion's output — each
         // with the directory of the file it was read from.
-        let mut queue: std::collections::VecDeque<(ItemTree, Option<std::path::PathBuf>)> =
-            items.into_iter().map(|item| (item, dir.map(std::path::Path::to_path_buf))).collect();
-        while let Some((mut item, item_dir)) = queue.pop_front() {
+        let mut queue: std::collections::VecDeque<(
+            ItemTree,
+            Option<std::path::PathBuf>,
+            Option<std::path::PathBuf>,
+        )> = items
+            .into_iter()
+            .map(|item| {
+                (
+                    item,
+                    dir.map(std::path::Path::to_path_buf),
+                    mod_dir.map(std::path::Path::to_path_buf),
+                )
+            })
+            .collect();
+        while let Some((mut item, item_dir, item_mod_dir)) = queue.pop_front() {
             item.origin = Some(origin.clone());
             // What a macro writes holds a place of its own in the walk, which is what
             // orders it against the file's definitions and the expansion's own.
@@ -7598,36 +7579,53 @@ impl BuiltinExpansion {
                 ItemKind::MacroCall => match self.include_tokens(&item) {
                     Some(tokens) => {
                         if let Some((spliced, file)) = self.splice_include(&item, tokens, diags, item_dir.as_deref()) {
+                            // A textual splice: the included file's items are this
+                            // module's, so both the `include!` and the `mod` search
+                            // inside them use the included file's own directory.
                             let beside = file.parent().map(std::path::Path::to_path_buf);
                             for entry in spliced.into_iter().rev() {
-                                queue.push_front((entry, beside.clone()));
+                                queue.push_front((entry, beside.clone(), beside.clone()));
                             }
                         }
                     }
-                    None => made.extend(self.expand_item(&item, diags, depth + 1, item_dir.as_deref())),
+                    None => made.extend(self.expand_item(&item, diags, depth + 1, item_dir.as_deref(), item_mod_dir.as_deref())),
                 },
                 ItemKind::Mod => {
-                    // An inline module a macro wrote is expanded like a written
-                    // one; a `mod name;` declaration is a *file* the parse phase
-                    // loads, and expansion runs after that, so it is refused by
-                    // name rather than left as a module with no items.
-                    match &mut item.data {
-                        ItemData::Mod(tree) => match &mut tree.items {
-                            Some(nested) => {
-                                self.module.push(tree.name.clone());
-                                self.expand_items(nested, diags, depth + 1, item_dir.as_deref());
-                                self.module.pop();
+                    // An inline module a macro wrote is expanded like a written one.
+                    // A `mod name;` names a *file*: normally the parse phase loads it,
+                    // but a macro wrote this declaration after that phase ran, so it
+                    // is read here — beside the invocation (`dir/name.rs` or
+                    // `dir/name/mod.rs`), which is `serde`'s `crate_root!` emitting
+                    // `mod de;`.
+                    if matches!(&item.data, ItemData::Mod(module) if module.items.is_none()) {
+                        let (module_name, has_path) = match &item.data {
+                            ItemData::Mod(module) => (module.name.clone(), module.attrs.has("path")),
+                            _ => unreachable!("only a module reaches here"),
+                        };
+                        if let Some((loaded, path)) = self.load_file_module(&module_name, has_path, item_mod_dir.as_deref(), item.span, diags) {
+                            if let ItemData::Mod(module) = &mut item.data {
+                                module.file = Some(path.display().to_string());
+                                module.items = Some(loaded);
                             }
-                            None => diags.error(
-                                busty_diag::Code::UNSUPPORTED,
-                                item.span,
-                                format!(
-                                    "the macro `{name}!` produced `mod {};`, and modules are loaded from their files before expansion in this build",
-                                    tree.name
+                        }
+                    }
+                    if let ItemData::Mod(tree) = &mut item.data {
+                        if let Some(nested) = &mut tree.items {
+                            // Two directories for the same reason as `expand_items`: a
+                            // module file's `mod name;` children resolve in
+                            // `module_dir_of`, its relative `include!` beside the file
+                            // itself; an inline module's items keep the walk's both.
+                            let (child_include, child_mod) = match &tree.file {
+                                Some(file) => (
+                                    std::path::Path::new(file).parent().map(std::path::Path::to_path_buf),
+                                    module_dir_of(std::path::Path::new(file)),
                                 ),
-                            ),
-                        },
-                        _ => {}
+                                None => (item_dir.clone(), item_mod_dir.clone()),
+                            };
+                            self.module.push(tree.name.clone());
+                            self.expand_items(nested, diags, depth + 1, child_include.as_deref(), child_mod.as_deref());
+                            self.module.pop();
+                        }
                     }
                     made.push(item);
                 }
@@ -8382,6 +8380,7 @@ impl BuiltinExpansion {
         diags: &mut Diags,
         depth: usize,
         dir: Option<&std::path::Path>,
+        mod_dir: Option<&std::path::Path>,
     ) {
         let mut at = 0usize;
         while at < items.len() {
@@ -8408,7 +8407,11 @@ impl BuiltinExpansion {
                         // relative `include!` inside it names a file beside *it*.
                         let made = match self.splice_include(&item, tokens, diags, dir) {
                             Some((mut spliced, file)) => {
-                                self.expand_items(&mut spliced, diags, depth, file.parent());
+                                // `include!` is a textual splice: the file's items are
+                                // the including module's, so both the `include!` and the
+                                // `mod` search inside them use the included file's own
+                                // directory, exactly as a written file beside it would.
+                                self.expand_items(&mut spliced, diags, depth, file.parent(), file.parent());
                                 spliced
                             }
                             None => Vec::new(),
@@ -8418,7 +8421,7 @@ impl BuiltinExpansion {
                         at += count;
                         continue;
                     }
-                    let made = self.expand_item(&item, diags, depth, dir);
+                    let made = self.expand_item(&item, diags, depth, dir, mod_dir);
                     let count = made.len();
                     // The call is replaced by what it wrote, in the place it was
                     // written: an item-level macro inside a module produces items
@@ -8427,6 +8430,24 @@ impl BuiltinExpansion {
                     at += count;
                 }
                 ItemKind::Mod => {
+                    // A `mod name;` whose file nothing has read yet — one a macro
+                    // wrote after the parse phase ran, or one declared inside a
+                    // module this walk itself loaded — is read here. A module the
+                    // driver already loaded carries its items, so nothing is read.
+                    let mut loaded_child: Option<std::path::PathBuf> = None;
+                    if matches!(&items[at].data, ItemData::Mod(module) if module.items.is_none()) {
+                        let (name, has_path) = match &items[at].data {
+                            ItemData::Mod(module) => (module.name.clone(), module.attrs.has("path")),
+                            _ => unreachable!("only a module reaches here"),
+                        };
+                        if let Some((loaded, path)) = self.load_file_module(&name, has_path, mod_dir, items[at].span, diags) {
+                            loaded_child = module_dir_of(&path);
+                            if let ItemData::Mod(module) = &mut items[at].data {
+                                module.file = Some(path.display().to_string());
+                                module.items = Some(loaded);
+                            }
+                        }
+                    }
                     if let ItemData::Mod(tree) = &mut items[at].data {
                         if let Some(nested) = &mut tree.items {
                             // `#[macro_use] mod m;` imports m's own definitions
@@ -8440,17 +8461,26 @@ impl BuiltinExpansion {
                                     MacroScope { modules: self.module.clone(), seq },
                                 ));
                             }
-                            // A `mod name;` the driver loaded records the file it
-                            // came from, and its items resolve a relative `include!`
-                            // beside that file. An inline module's items are its own
-                            // declaring file's, so they keep the directory the walk is
-                            // in.
-                            let child = match &tree.file {
-                                Some(file) => std::path::Path::new(file).parent().map(std::path::Path::to_path_buf),
-                                None => dir.map(std::path::Path::to_path_buf),
-                            };
+                            // Two directories, because a module file's own `mod name;`
+                            // children and its relative `include!` resolve in different
+                            // places. A `mod name;` this walk just read has its children
+                            // in `module_dir_of` — `src/a/mod.rs` and `src/a.rs` both
+                            // look for `a/*.rs`; a module the driver loaded has its
+                            // children there too (`module_dir_of(tree.file)`), even
+                            // though its relative `include!` resolves beside the file
+                            // itself (that file's parent). An inline module's items are
+                            // its own declaring file's, so they keep the walk's both.
+                            let child_include = tree
+                                .file
+                                .as_ref()
+                                .and_then(|file| std::path::Path::new(file).parent().map(std::path::Path::to_path_buf))
+                                .or_else(|| dir.map(std::path::Path::to_path_buf));
+                            let child_mod = loaded_child
+                                .clone()
+                                .or_else(|| tree.file.as_ref().and_then(|file| module_dir_of(std::path::Path::new(file))))
+                                .or_else(|| mod_dir.map(std::path::Path::to_path_buf));
                             self.module.push(tree.name.clone());
-                            self.expand_items(nested, diags, depth, child.as_deref());
+                            self.expand_items(nested, diags, depth, child_include.as_deref(), child_mod.as_deref());
                             self.module.pop();
                             self.macro_use = saved;
                         }
@@ -8461,6 +8491,107 @@ impl BuiltinExpansion {
             }
         }
     }
+
+    /// Read the file a `mod name;` names, for a module the parse phase never saw —
+    /// one a macro wrote, or one declared inside a module this walk loaded. `mod
+    /// x;` beside `dir` is `dir/x.rs` or `dir/x/mod.rs`, the by-name search rustc
+    /// uses; `#[path]` names its own file and is refused by name rather than read
+    /// from the wrong place. Returns the parsed items and the file they came from.
+    ///
+    /// The count is `INCLUDE_LIMIT`, shared with `include!`, so a module that
+    /// (through a macro) declares itself again reads a bounded number of files and
+    /// is then refused — a cycle ends with a diagnostic, not a read loop.
+    fn load_file_module(
+        &mut self,
+        name: &str,
+        has_path: bool,
+        dir: Option<&std::path::Path>,
+        span: Span,
+        diags: &mut Diags,
+    ) -> Option<(Vec<ItemTree>, std::path::PathBuf)> {
+        if has_path {
+            diags.error(
+                busty_diag::Code::UNSUPPORTED,
+                span,
+                format!("a `#[path]` on `mod {name};` is not implemented in this build: it names its own file, and a module is otherwise resolved by name"),
+            );
+            return None;
+        }
+        let Some(dir) = dir else {
+            diags.error(
+                busty_diag::Code::UNSUPPORTED,
+                span,
+                format!("a macro wrote `mod {name};`, and this build has no directory to look for its file in"),
+            );
+            return None;
+        };
+        if self.included >= INCLUDE_LIMIT {
+            diags.error(
+                busty_diag::Code::UNSUPPORTED,
+                span,
+                format!("this crate reached {INCLUDE_LIMIT} `include!`s and module files and `mod {name};` asked for one more: refusing rather than reading without a bound"),
+            );
+            return None;
+        }
+        let flat = dir.join(format!("{name}.rs"));
+        let nested = dir.join(name).join("mod.rs");
+        let path = match (flat.is_file(), nested.is_file()) {
+            (true, true) => {
+                diags.error(
+                    busty_diag::Code::AMBIGUOUS_MODULE_FILE,
+                    span,
+                    format!("file for module `{name}` found at both {name}.rs and {name}/mod.rs"),
+                );
+                return None;
+            }
+            (true, false) => flat,
+            (false, true) => nested,
+            (false, false) => {
+                diags.error(
+                    busty_diag::Code::FILE_NOT_FOUND_FOR_MODULE,
+                    span,
+                    format!("file not found for module `{name}`: no {name}.rs or {name}/mod.rs beside it"),
+                );
+                return None;
+            }
+        };
+        self.included += 1;
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) => {
+                diags.error(busty_diag::Code::FILE_NOT_FOUND_FOR_MODULE, span, format!("could not read {}: {error}", path.display()));
+                return None;
+            }
+        };
+        let items = match parse_items(&text, span, &self.cfg) {
+            Ok(items) => items,
+            Err(err) => {
+                diags.error(
+                    busty_diag::Code::UNSUPPORTED,
+                    span,
+                    format!("module `{name}` at {} is not a list of items, because {err}", path.display()),
+                );
+                return None;
+            }
+        };
+        Some((items, path))
+    }
+}
+
+/// The directory a *module file*'s own `mod name;` children resolve in: a `mod.rs`
+/// uses its own directory and any other file a directory named after its stem — so
+/// `src/a/mod.rs` and `src/a.rs` both look for `a/*.rs`, as rustc has it. The crate
+/// root is not a module and uses its own directory instead. Mirrors the driver's
+/// `module_dir_of`, which a macro-produced module never reaches.
+#[cfg(feature = "syn-frontend")]
+fn module_dir_of(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let name = path.file_name()?.to_str()?;
+    let parent = path.parent()?;
+    if name == "mod.rs" {
+        return Some(parent.to_path_buf());
+    }
+    let stem = path.file_stem()?.to_str()?;
+    Some(parent.join(stem))
 }
 
 #[cfg(feature = "syn-frontend")]
@@ -8469,7 +8600,9 @@ impl Expand for BuiltinExpansion {
         // Out of the engine for the walk, which takes `&mut self`, and back after:
         // the root's directory is read once per crate, not per item.
         let root = self.root.take();
-        self.expand_items(items, diags, 0, root.as_deref());
+        // The crate root is not a module: `include!` and `mod name;` both resolve in
+        // its own directory, so the two are the same here.
+        self.expand_items(items, diags, 0, root.as_deref(), root.as_deref());
         self.root = root;
     }
 
@@ -8580,6 +8713,13 @@ fn expand_macro(
             }
         }
     }
+    // `stringify!` writes its argument tokens back as a string literal, before any
+    // expression exists. `serde` writes `stringify!($primitive)` and
+    // `stringify!($name)` this way; the tokens are JS-adjacent-printed by the same
+    // joint/spacing rule rustc's `stringify!` uses.
+    if !leading_colon && path.len() == 1 && path[0] == "stringify" {
+        return Some(ExprKind::Str(stringify_text(tokens)));
+    }
     // The whole path, not its last segment: `nosuchmodule::println!` compiled and
     // printed when only the tail was checked, which is acceptance of a path this
     // compiler cannot resolve (rustc's E0433).
@@ -8683,6 +8823,49 @@ enum LiteralMacro {
     Value(String),
     Missing(String),
     NotLiteral,
+}
+
+/// Print tokens the way `stringify!` does: a space between a mark and what follows
+/// unless the mark is joined to it, and a group's own delimiters hugging its
+/// contents.
+///
+/// An identifier or a literal prints exactly as rustc prints it, which is what real
+/// crates stringify (`serde` writes `stringify!($primitive)`/`stringify!($name)`).
+/// A multi-mark operator is spaced a little differently than rustc's own printer
+/// (`a::b` reads `a :: b` here): the printer joins by adjacency, and rustc's
+/// `stringify!` also knows which marks bind tight. It is a known difference for
+/// compound-token arguments, not for the identifiers and literals that reach it.
+#[cfg(feature = "syn-frontend")]
+fn stringify_text(tokens: &proc_macro2::TokenStream) -> String {
+    use proc_macro2::{Delimiter, Spacing, TokenTree};
+    fn render(tokens: proc_macro2::TokenStream, out: &mut String) {
+        let list: Vec<TokenTree> = tokens.into_iter().collect();
+        for (at, tree) in list.iter().enumerate() {
+            if at > 0 {
+                let joined = matches!(list.get(at - 1), Some(TokenTree::Punct(p)) if p.spacing() == Spacing::Joint);
+                if !joined {
+                    out.push(' ');
+                }
+            }
+            match tree {
+                TokenTree::Group(group) => {
+                    let (open, close) = match group.delimiter() {
+                        Delimiter::Parenthesis => ("(", ")"),
+                        Delimiter::Bracket => ("[", "]"),
+                        Delimiter::Brace => ("{", "}"),
+                        Delimiter::None => ("", ""),
+                    };
+                    out.push_str(open);
+                    render(group.stream(), out);
+                    out.push_str(close);
+                }
+                other => out.push_str(&other.to_string()),
+            }
+        }
+    }
+    let mut out = String::new();
+    render(tokens.clone(), &mut out);
+    out
 }
 
 /// Fold `env!`, `option_env!` and `concat!` over their tokens.
@@ -10646,13 +10829,50 @@ mod tests {
     }
 
     #[test]
-    fn a_module_declaration_a_macro_writes_is_refused_by_name() {
-        let (_, diags) = expand_all(
-            "macro_rules! decl { ($name:ident) => { mod $name; }; }\ndecl!(generated);\nfn main() { }\n",
-        );
+    fn a_module_declaration_a_macro_writes_is_read_from_its_file() {
+        // `serde`'s `crate_root!` emits `mod de;` after the parse phase ran, so the
+        // file has to be read during expansion. `generated.rs` beside the crate root
+        // is that file, and its item is the produced module's.
+        let dir = scratch_dir("macro-mod");
+        std::fs::write(dir.join("generated.rs"), "pub fn from_file() -> i64 { 1 }\n").expect("the module file");
+        let root = dir.join("lib.rs");
+        std::fs::write(&root, "").expect("the crate root");
+        let src = "macro_rules! decl { ($name:ident) => { mod $name; }; }\ndecl!(generated);\n";
+        let mut diags = Diags::new();
+        let mut file = SynFrontend::default().parse_file(FileId(0), src, &mut diags).expect("the root parses");
+        let mut engine = BuiltinExpansion::default();
+        engine.set_crate_root(Some(&root));
+        engine.expand_file(&mut file.items, &mut diags);
         let message = diags.items().iter().map(|d| d.message.clone()).collect::<Vec<_>>().join("\n");
-        assert!(message.contains("produced `mod generated;`"), "{message}");
-        assert_eq!(diags.items()[0].code, Some(busty_diag::Code::UNSUPPORTED));
+        assert!(!diags.has_errors(), "{message}");
+        let module = file
+            .items
+            .iter()
+            .find(|item| matches!(&item.data, ItemData::Mod(m) if m.name == "generated"))
+            .expect("the produced module");
+        let ItemData::Mod(tree) = &module.data else { panic!() };
+        let nested = tree.items.as_ref().expect("the file's items");
+        assert!(
+            nested.iter().any(|item| matches!(&item.data, ItemData::Fn(f) if f.name == "from_file")),
+            "the file's item is the module's: {nested:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_module_a_macro_writes_with_no_file_is_refused_by_name() {
+        let dir = scratch_dir("macro-mod-missing");
+        let root = dir.join("lib.rs");
+        std::fs::write(&root, "").expect("the crate root");
+        let src = "macro_rules! decl { ($name:ident) => { mod $name; }; }\ndecl!(generated);\n";
+        let mut diags = Diags::new();
+        let mut file = SynFrontend::default().parse_file(FileId(0), src, &mut diags).expect("the root parses");
+        let mut engine = BuiltinExpansion::default();
+        engine.set_crate_root(Some(&root));
+        engine.expand_file(&mut file.items, &mut diags);
+        let message = diags.items().iter().map(|d| d.message.clone()).collect::<Vec<_>>().join("\n");
+        assert!(message.contains("file not found for module `generated`"), "{message}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

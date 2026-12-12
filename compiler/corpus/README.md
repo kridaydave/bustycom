@@ -730,19 +730,20 @@ because they are runtime behaviour this layer deliberately does not implement:
   constant inside a larger expression
   (`refusals/array_len_associated_in_expr.rs`, where rustc accepts `[u8; Self::N +
   1]`), a negative value, a shift past the width, a division by zero, or a value
-  that does not fit a `usize`. It must also be at most
-  65535 elements (`refusals/array_too_long.rs`, `refusals/array_too_long_by_one.rs`
-  and the same bound through a type in `refusals/array_type_too_long.rs`): measured,
-  `llc` crashes in X86 instruction selection at 65536 elements and not at 65535, in
-  both element widths tried, so 65535 is the last length below the first failure
-  found — the boundary above it is not clean, since 65537 assembles. rustc accepts
-  all of them. That bound is one rule, checked wherever a length is written — a
-  literal (`refusals/array_literal_too_long.rs`), a repeat
-  (`refusals/array_too_long_by_one.rs`), an annotation
+  that does not fit a `usize`. A length that is *written* must also be at most
+  65535 elements (`refusals/array_too_long.rs` and the same bound through a type in
+  `refusals/array_type_too_long.rs`): measured, `llc` crashes in X86 instruction
+  selection at 65536 elements and not at 65535, in both element widths tried, so
+  65535 is the last length below the first failure found — the boundary above it is
+  not clean, since 65537 assembles. rustc accepts all of them. That bound is one
+  rule, checked wherever a length is written — a literal
+  (`refusals/array_literal_too_long.rs`), an annotation
   (`refusals/array_annotation_too_long.rs`) and a type in a signature or a field
-  (`refusals/array_type_too_long.rs`, `refusals/array_field_too_long.rs`) — and
-  measured again over a whole type, because `llc` builds one node per element of
-  the type it lays out: a struct's fields are summed
+  (`refusals/array_type_too_long.rs`, `refusals/array_field_too_long.rs`), plus
+  `conformance/corpus/arrays/written_len_over_bound.rs`, which pins an annotated
+  70000-element array beside an accepted repeat of the same count — and measured
+  again over a whole type, because `llc` builds one node per element of the type it
+  lays out: a struct's fields are summed
   (`refusals/aggregate_too_long.rs`), so are an enum's variant payloads
   (`refusals/enum_aggregate_too_long.rs`), and an array of an aggregate is its
   length times what the element holds (`refusals/array_of_aggregate_too_long.rs`),
@@ -761,8 +762,41 @@ because they are runtime behaviour this layer deliberately does not implement:
   (`refusals/instance_temporary_too_long.rs`), and a value that nests two
   instances is one diagnostic at the line that built it
   (`refusals/nested_instance_too_long.rs`), because one over-long type is one
-  thing to fix and the reader is owed one place to start. What a
-  *literal* pays and the others do not is the front end's cost on a very long single
+  thing to fix and the reader is owed one place to start. A repeat's count is *not*
+  a written length and is not held to 65535: `[v; N]` is one value and one length,
+  and codegen fills the array with a loop, so `llc` is handed one store rather than
+  a node per element (`llvm`, the alternate backend, hands its module to clang and
+  keeps the 65535 bound, refusing an over-long array by name instead of crashing the
+  pass). A repeat's count is held to `busty_store::MAX_REPEAT_LEN`,
+  1048576 — `conformance/corpus/arrays/large_byte_repeat.rs` is a 524288-element
+  byte repeat whose elements read back at both ends, in the middle and in a full
+  sum, `conformance/corpus/arrays/large_i64_repeat.rs` is 100000 eight-byte
+  elements, and
+  `refusals/array_too_long_by_one.rs` walks one past 1048576 — and the array a
+  repeat builds is not measured again as a laid-out list, so `a.len()` and
+  `let b = a` on one are accepted too. A count is not the ceiling that matters,
+  though: a repeat *frames* `count * size_of(elem)` bytes, and the native backend
+  reserves four times an array value's bytes in one `i32` frame — measured from the
+  emitted prologue, 4.00x, a 1 MiB array framing 4,195,696 bytes. So a repeat's
+  bytes are held to `busty_store::MAX_REPEAT_BYTES`, 1048576: the accepted side is
+  `conformance/corpus/arrays/repeat_bytes_at_bound.rs` (`[0u8; 1048576]`, exactly
+  the ceiling, a 4 MiB frame that runs), the first refused side is
+  `conformance/corpus/arrays/repeat_bytes_over_bound.rs` (`[0u16; 524289]`, two
+  bytes past it, rustc runs it), and the shape that made the byte bound necessary —
+  a 520-byte `Copy` struct repeated 1048576 times, 545 MB of array — is the pin
+  `refusals/repeat_bytes_too_large.rs`. Several large repeats in one frame add up,
+  and what catches that is the *frame* bound: `native::lower`'s `MAX_FRAME_BYTES`
+  (5 MiB of a default 8 MiB stack, leaving three for the caller chain) refuses a
+  function whose whole frame is past what a stack holds, where each array on its own
+  was inside the byte ceiling — `conformance/corpus/arrays/frame_over_budget.rs` is
+  two 1 MiB repeats, refused by name. That case is a refusal `rustc` does not make
+  (rustc frames the same two arrays at 2 MiB and runs them), so it is a deliberate
+  surface loss stated here rather than a claim about rustc. The aggregate measure above is the one this
+  written bound is still exercised against; a 1M-element shape of each refused kind
+  was measured to assemble in 0.25 s on the native backend, so a wave that
+  re-measures the written bound — and this paragraph with it — is planned rather
+  than shipped. What a *literal* pays and the others do not is the front end's cost
+  on a very long single
   line, which is this build's and not the bound's: a 4096-element literal on one line
   takes 2.8 s and laid out one element per line it takes 80 ms, so a generated table
   belongs one element per line. Within the bound codegen's cost does not grow with
