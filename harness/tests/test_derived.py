@@ -438,6 +438,24 @@ class MasterPushRuleTest(unittest.TestCase):
         self.assertTrue(problems, "a landing that rode a code change on the five passed")
         self.assertIn("compiler/driver/src/main.rs", problems[0])
 
+    def test_the_five_plus_a_corpus_case_is_refused(self):
+        """Nothing rides along — including a case, which is the ordinary thing a landing adds."""
+        changes = {path: {"base_text": "a\n", "head_text": "b\n"} for path in self.FIVE}
+        changes["conformance/corpus/arrays/added_by_a_landing.rs"] = {"base_text": None,
+                                                                      "head_text": "// kind = \"pass\"\n"}
+        problems = check_derived.judged(changes, master_push=True)
+        self.assertTrue(problems, "a landing rode a corpus case on the publisher's five")
+        self.assertIn("added_by_a_landing.rs", problems[0])
+
+    def test_the_measurement_three_plus_a_phase_stamp_is_refused(self):
+        """The other accidental combination: a measurement plus another generated artifact."""
+        changes = {path: {"base_text": "a\n", "head_text": "b\n"}
+                   for path in ("conformance/scoreboard.json", "README.md", "conformance/floor.json")}
+        changes["compiler/slice/phase-stamps.json"] = {"base_text": "{}", "head_text": "{\"a\": 1}"}
+        problems = check_derived.judged(changes, master_push=True)
+        self.assertTrue(problems, "a landing rode a phase-stamp artifact on a measurement")
+        self.assertIn("phase-stamps.json", problems[0])
+
     def test_a_corpus_case_is_still_an_ordinary_rule(self):
         """Point 5: adding a case touches none of the five, so nothing publisher-shaped fires."""
         changes = {"conformance/corpus/arrays/added_by_a_branch.rs":

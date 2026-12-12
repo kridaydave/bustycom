@@ -337,17 +337,27 @@ def judged(changes, publisher=False, master_push=False):
 
 def _script(name):
     """One of this directory's scripts, loaded by path, so `--check` pays for it only
-    when a publisher landing actually has to be re-derived."""
+    when a publisher landing actually has to be re-derived.
+
+    Nothing is written for it: a bytecode cache in `scripts/__pycache__` is a file this
+    gate would have put in the tree it is judging. Reading the tree and rendering in
+    memory is the whole of what a re-derivation is allowed to do.
+    """
     import importlib.util
+    import sys
     path = os.path.join(HERE, name + ".py")
     spec = importlib.util.spec_from_file_location("_derived_" + name, path)
     if spec is None or spec.loader is None:
         return None
     module = importlib.util.module_from_spec(spec)
+    was = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
     try:
         spec.loader.exec_module(module)
     except Exception:
         return None
+    finally:
+        sys.dont_write_bytecode = was
     return module
 
 
