@@ -386,6 +386,10 @@ pub struct SuperTrait {
     /// `trait UInt: Add<Output = Self>`: what the bound asks of the supertrait's
     /// associated types, in the same scope.
     pub bindings: Vec<(String, Ty)>,
+    /// How many arguments the declaration *wrote*. `args` may hold more when a
+    /// parameter default filled a position, and a diagnostic names the bound the
+    /// source wrote (`Add2<i64>`, not `Add2<i64, i64>`), as rustc does.
+    pub written: usize,
 }
 
 /// A `trait` declaration.
@@ -2519,7 +2523,26 @@ impl Resolution {
     /// one per matching impl, with the impl's own parameters substituted by what
     /// the match bound them to. An impl whose parameter bounds do not hold for
     /// those arguments does not answer.
+    ///
+    /// `args` is the trait's instantiation when the caller is asking about one:
+    /// `impl Add2<u8> for N` and `impl Add2<i64> for N` are two rows that bind the
+    /// same name to two types, and a projection over the self type selects neither
+    /// (`None`), while a bound that named `Add2<i64>` selects that row and no
+    /// other.
     pub fn assoc_bindings(&mut self, store: &mut Store, self_ty: Ty, trait_def: Option<DefId>, name: &str) -> Vec<Ty> {
+        self.assoc_bindings_at(store, self_ty, trait_def, name, None)
+    }
+
+    /// [`Resolution::assoc_bindings`] for a binding asked about one instantiation
+    /// of the trait: `args` selects the impl rows keyed with those arguments.
+    pub fn assoc_bindings_at(
+        &mut self,
+        store: &mut Store,
+        self_ty: Ty,
+        trait_def: Option<DefId>,
+        name: &str,
+        args: Option<&[Ty]>,
+    ) -> Vec<Ty> {
         // `I: IntoIterator<Item = T>` against the shapes this build iterates: the
         // item is the element, and no impl row exists to say so.
         if let Some(trait_def) = trait_def {
@@ -2534,18 +2557,23 @@ impl Resolution {
                 }
             }
         }
-        let headers: Vec<(Ty, Vec<GenericParam>, Vec<(String, Ty)>)> = self
+        let headers: Vec<(Ty, Vec<GenericParam>, Vec<(String, Ty)>, Vec<Ty>)> = self
             .impls
             .iter()
             .filter(|header| trait_def.is_none_or(|wanted| header.trait_def == Some(wanted)))
-            .map(|header| (header.self_ty, header.params.clone(), header.assoc.clone()))
+            .map(|header| (header.self_ty, header.params.clone(), header.assoc.clone(), header.trait_args.clone()))
             .collect();
         let mut out: Vec<Ty> = Vec::new();
-        for (template, params, assoc) in headers {
+        for (template, params, assoc, trait_args) in headers {
             let Some((_, binding)) = assoc.iter().find(|(declared, _)| declared == name) else { continue };
             let mut binds: Vec<Option<Ty>> = vec![None; params.len()];
             if !self.match_template(template, self_ty, &mut binds) {
                 continue;
+            }
+            if let Some(wanted) = args {
+                if !self.trait_args_match(&trait_args, wanted, &mut binds, &[]) {
+                    continue;
+                }
             }
             let args: Vec<Ty> = binds.into_iter().map(|slot| slot.unwrap_or(Ty::Unit)).collect();
             if !self.bounds_hold(&params, &args) {
@@ -2558,6 +2586,32 @@ impl Resolution {
             }
         }
         out
+    }
+
+    /// The binding the impl that answers `self_ty: trait_def<args>` gave `name`,
+    /// read as that impl wrote it: `impl Add2<i64> for N { type Output = i64 }`
+    /// answers with `i64`. `None` means no impl row answers the instantiation.
+    ///
+    /// This is the same question [`Resolution::assoc_bindings`] answers, without
+    /// the substitution that makes a projection concrete: a bound compares the
+    /// type the impl *promises*, so an impl that binds a parameter
+    /// (`type Output = T`) is visibly open and is not mistaken for the closed type
+    /// the bound asked for.
+    pub fn assoc_binding_for(&self, self_ty: Ty, trait_def: DefId, args: &[Ty], name: &str) -> Option<Ty> {
+        self.impls.iter().find_map(|header| {
+            if header.trait_def != Some(trait_def) {
+                return None;
+            }
+            let (_, binding) = header.assoc.iter().find(|(declared, _)| declared == name)?;
+            let mut binds: Vec<Option<Ty>> = vec![None; header.params.len()];
+            if !self.match_template(header.self_ty, self_ty, &mut binds) {
+                return None;
+            }
+            if !self.trait_args_match(&header.trait_args, args, &mut binds, &[]) {
+                return None;
+            }
+            Some(*binding)
+        })
     }
 
     /// The one type a projection over this self type selects. `None` means no impl
@@ -6284,7 +6338,7 @@ pub fn register(
     //    header written below can name one.
     for (def, item, module) in &pending {
         let params = match item {
-            PendingItem::Fn(f) => match generic_params(store, &mut res, *module, &f.generics, None, diags) {
+            PendingItem::Fn(f) => match generic_params(store, &mut res, *module, &f.generics, None, false, diags) {
                 // A clause this build cannot fold has already been refused by name;
                 // the parameters stay registered so the signature below names the
                 // one mistake rather than adding a second complaint about them.
@@ -6294,17 +6348,16 @@ pub fn register(
                 }
                 None => None,
             },
-            PendingItem::Struct(s) => generic_params(store, &mut res, *module, &s.generics, None, diags),
-            PendingItem::Enum(e) => generic_params(store, &mut res, *module, &e.generics, None, diags),
+            PendingItem::Struct(s) => generic_params(store, &mut res, *module, &s.generics, None, false, diags),
+            PendingItem::Enum(e) => generic_params(store, &mut res, *module, &e.generics, None, false, diags),
             // A trait's parameter list is `Self` first and then what it declared:
             // `trait Carrier<K: Kernel>` has two, and a method's signature names
             // them by those positions. A declaration this build cannot read has
             // already been refused by name; `Self` alone still goes in, so the
             // signatures below name one mistake rather than a second one about a
             // type the source did declare.
-            PendingItem::Trait(t) => match generic_params(store, &mut res, *module, &t.generics, None, diags) {
+            PendingItem::Trait(t) => match generic_params(store, &mut res, *module, &t.generics, Some(Ty::Param(0)), true, diags) {
                 Some(mut params) => {
-                    where_bounds(store, &mut res, *module, &t.generics, &mut params, None, diags);
                     params.insert(
                         0,
                         GenericParam {
@@ -6320,6 +6373,9 @@ pub fn register(
                             span: Span::DUMMY,
                         },
                     );
+                    // After `Self` is in place, so a clause's subject names the
+                    // parameter at the position the finished list gives it.
+                    where_bounds(store, &mut res, *module, &t.generics, &mut params, None, diags);
                     // `trait Add<Rhs = Self>`: a default is a type the trait's
                     // own parameters name, so it is read here, in the scope with
                     // `Self` at position 0 — the same position the trait's own
@@ -6459,7 +6515,7 @@ pub fn register(
                     bindings.push((assoc_name.clone(), ty));
                 }
             }
-            supertraits.push(SuperTrait { def: found, args, bindings });
+            supertraits.push(SuperTrait { def: found, args, bindings, written: written.len() });
         }
         if let Some(declared) = res.traits.iter_mut().find(|declared| declared.def == *def) {
             declared.supertraits = supertraits;
@@ -6729,6 +6785,8 @@ pub fn register(
         let Some(decl) = res.trait_of(trait_def).cloned() else { continue };
         for supertrait in &header.super_bounds {
             let Some(args) = &supertrait.args else { continue };
+            let shown = &args[..supertrait.written.min(args.len())];
+            let bound = res.bound_name(supertrait.def, shown, &header.params);
             if !obligation_holds_args(&res, header.self_ty, supertrait.def, args, &header.params) {
                 diags.error(
                     Code::TRAIT_NOT_IMPLEMENTED,
@@ -6736,7 +6794,7 @@ pub fn register(
                     format!(
                         "the trait bound `{}: {}` is not satisfied: `{}` requires it",
                         obligation_name(&res, header.self_ty, &header.params),
-                        res.bound_name(supertrait.def, args, &header.params),
+                        bound,
                         decl.name
                     ),
                 );
@@ -6744,29 +6802,47 @@ pub fn register(
             }
             // What the bound asks of the supertrait's associated types
             // (`trait UInt: Add<i64, Output = i64>`): the impl of the supertrait
-            // at those arguments has to bind the name to the type the bound
-            // wrote, which is rustc's E0271. Only a closed subject and closed
-            // arguments can be answered here; an open one is a question for the
-            // instantiation, and nothing is claimed about it.
-            if !res.is_closed(header.self_ty) || args.iter().any(|arg| !res.is_closed(*arg)) {
-                continue;
-            }
+            // *at the arguments the bound named* has to bind the name to the type
+            // the bound wrote, which is rustc's E0271. Asked by the same key as the
+            // obligation — trait and arguments — because `impl Add2<u8> for N` and
+            // `impl Add2<i64> for N` are two rows that bind the same name to two
+            // types, and a pooled answer accepts either.
+            //
+            // A binding this build cannot read is refused rather than accepted: the
+            // obligation is an identity (trait, arguments, bindings), and answering
+            // part of it silently is how a wrong `Output` ships.
             for (name, wanted) in &supertrait.bindings {
-                let found = res.assoc_bindings(store, header.self_ty, Some(supertrait.def), name);
-                if found.is_empty() || found.contains(wanted) {
-                    continue;
-                }
-                diags.error(
-                    Code::ASSOC_TYPE_MISMATCH,
-                    header.span,
-                    format!(
-                        "type mismatch resolving `<{} as {}>::{} == {}`",
-                        obligation_name(&res, header.self_ty, &header.params),
-                        res.bound_name(supertrait.def, args, &header.params),
-                        name,
-                        res.ty_name(*wanted)
+                let answered = res
+                    .assoc_binding_for(header.self_ty, supertrait.def, args, name)
+                    .or_else(|| header_binding(&header, supertrait.def, args, name));
+                match answered {
+                    Some(binding) if binding == *wanted => {}
+                    Some(binding) => diags.error(
+                        Code::ASSOC_TYPE_MISMATCH,
+                        header.span,
+                        format!(
+                            "type mismatch resolving `<{} as {}>::{} == {}`",
+                            obligation_name(&res, header.self_ty, &header.params),
+                            bound,
+                            name,
+                            res.ty_name(*wanted)
+                        ),
                     ),
-                );
+                    // No impl row of the supertrait exists in this crate: the trait
+                    // is one the build answers itself (`Iterator`, `Into`,
+                    // `Display`), and there is no row to disagree with.
+                    None if !res.impls.iter().any(|other| other.trait_def == Some(supertrait.def)) => {}
+                    None => refusal(
+                        diags,
+                        header.span,
+                        &format!(
+                            "the bound `{}` on `{}` pins `{}`, and this build cannot tell which impl answers it",
+                            bound,
+                            obligation_name(&res, header.self_ty, &header.params),
+                            name
+                        ),
+                    ),
+                }
             }
         }
         for (name, binding) in &header.assoc {
@@ -7331,6 +7407,10 @@ fn generic_params(
     module: ModuleId,
     generics: &busty_syntax::GenericsTree,
     self_ty: Option<Ty>,
+    // Whether the finished list begins with `Self`: a trait's does, and every
+    // parameter's position — and so every `Ty::Param` a bound resolves to — is
+    // the one it holds there, not the one it holds in the written list alone.
+    self_first: bool,
     diags: &mut Diags,
 ) -> Option<Vec<GenericParam>> {
     if let Some(text) = &generics.unsupported {
@@ -7341,22 +7421,37 @@ fn generic_params(
     // Every parameter is in scope in every bound, the way rustc has it: `fn
     // run<F: FnOnce() -> T, T>` names `T` before `T` is written, and resolving the
     // bounds in the order they appear refused it with `cannot find type T`.
-    let all: Vec<GenericParam> = generics
-        .params
-        .iter()
-        .map(|param| GenericParam {
-            name: param.name.clone(),
+    let mut all: Vec<GenericParam> = Vec::with_capacity(generics.params.len() + 1);
+    if self_first {
+        all.push(GenericParam {
+            name: "Self".to_owned(),
             bounds: Vec::new(),
             markers: Vec::new(),
             call: None,
             assoc: Vec::new(),
             applied: Vec::new(),
-            is_const: param.is_const,
+            is_const: false,
             const_ty: None,
             default: None,
-            span: param.span,
-        })
-        .collect();
+            span: Span::DUMMY,
+        });
+    }
+    all.extend(generics.params.iter().map(|param| GenericParam {
+        name: param.name.clone(),
+        bounds: Vec::new(),
+        markers: Vec::new(),
+        call: None,
+        assoc: Vec::new(),
+        applied: Vec::new(),
+        is_const: param.is_const,
+        const_ty: None,
+        default: None,
+        span: param.span,
+    }));
+    // `Self` holds position 0 of a trait's list, so the n-th written parameter
+    // holds position n+1 there: a bound written on it names that position, and the
+    // registered row has to agree or the argument shifts onto `Self`.
+    let offset = u32::from(self_first);
     let mut params: Vec<GenericParam> = Vec::with_capacity(generics.params.len());
     for (index, param) in generics.params.iter().enumerate() {
         let mut bounds = Vec::new();
@@ -7371,7 +7466,7 @@ fn generic_params(
                 module,
                 &all,
                 self_ty,
-                Some(Ty::Param(index as u32)),
+                Some(Ty::Param(index as u32 + offset)),
                 param.span,
                 bound,
                 &mut bounds,
@@ -10168,7 +10263,7 @@ fn register_trait(
         let mut method_params = res.params(def).to_vec();
         let mut own_params = Vec::new();
         if !method.f.generics.params.is_empty() {
-            let Some(own) = generic_params(store, res, module, &method.f.generics, Some(self_ty), diags) else { return };
+            let Some(own) = generic_params(store, res, module, &method.f.generics, Some(self_ty), false, diags) else { return };
             method_params.extend(own.iter().cloned());
             own_params = own;
         }
@@ -10257,7 +10352,7 @@ fn register_impl(
         refusal(diags, span, "a macro item inside an `impl` block");
         return;
     }
-    let mut params = match generic_params(store, res, module, &tree.generics, None, diags) {
+    let mut params = match generic_params(store, res, module, &tree.generics, None, false, diags) {
         Some(params) => params,
         None => return,
     };
@@ -10831,7 +10926,7 @@ fn register_impl(
         // parameters keep the positions `self_ty` already refers to.
         let mut method_params = res.params(impl_def).to_vec();
         if !f.generics.params.is_empty() {
-            let Some(own) = generic_params(store, res, module, &f.generics, Some(self_ty), diags) else { continue };
+            let Some(own) = generic_params(store, res, module, &f.generics, Some(self_ty), false, diags) else { continue };
             method_params.extend(own);
         }
         // A method's `where` clause constrains its own parameters and the impl's
@@ -11015,6 +11110,7 @@ fn register_impl(
                         .iter()
                         .map(|(name, ty)| (name.clone(), res.subst_shape(store, *ty, &subst)))
                         .collect(),
+                    written: supertrait.written,
                 })
                 .collect()
         }
@@ -11053,6 +11149,27 @@ fn obligation_holds_args(res: &Resolution, subject: Ty, bound: DefId, args: &[Ty
         }
     }
     res.implements_args(subject, bound, args, own, &[])
+}
+
+/// The binding the asking impl's own header wrote for `trait_def`'s `name`, at
+/// the arguments the obligation asked: `impl<T: Add2<i64, Output = i64>> UInt for
+/// T` says `T: Add2<i64, Output = i64>` itself, so no impl row has to answer the
+/// supertrait's binding. A header bound at another instantiation
+/// (`T: Add2<u8, Output = u8>`) says nothing about this one.
+fn header_binding(header: &ImplHeader, trait_def: DefId, args: &[Ty], name: &str) -> Option<Ty> {
+    let Ty::Param(index) = header.self_ty else { return None };
+    let mine = header.params.get(index as usize)?;
+    let wrote = mine
+        .applied
+        .iter()
+        .any(|(def, at)| *def == trait_def && at.len() == args.len() && at.iter().zip(args).all(|(mine, asked)| mine == asked));
+    if !wrote {
+        return None;
+    }
+    mine.assoc
+        .iter()
+        .find(|bound| bound.trait_def == trait_def && bound.name == name)
+        .map(|bound| bound.ty)
 }
 
 /// Whether a bound written with *no* argument list promises `wanted`: the same
