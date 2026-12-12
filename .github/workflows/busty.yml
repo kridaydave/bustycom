@@ -471,7 +471,12 @@ jobs:
         # following its artifact fails here rather than being nobody's check.
         run: |
           python3 scripts/conformance.py --mutate --text
-          python3 scripts/compiler_corpus.py --check --json > corpus-check.json
+          # Into the runner's temp, not the checkout: an untracked file left in the
+          # tree is part of the change set `check_derived.py` judges (it reads
+          # `git ls-files --others` so an added corpus case counts before anybody
+          # stages it), so writing this capture here made a publisher branch fail its
+          # own five-file rule on a file an earlier step of this job had produced.
+          python3 scripts/compiler_corpus.py --check --json > "$RUNNER_TEMP/corpus-check.json"
           python3 scripts/compiler_corpus.py --mutate --text
 
       - name: Gate the generated files against the branch that wrote them
