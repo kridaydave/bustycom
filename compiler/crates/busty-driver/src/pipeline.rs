@@ -1375,6 +1375,42 @@ pub mod core {
             fn into_iter(self) -> Self::IntoIter;
         }
 
+        /// `core::iter::DoubleEndedIterator`: the trait a walk from the end names,
+        /// with `next_back` as the required method. `DoubleEndedIterator: Iterator`
+        /// as rustc declares it, so `Self::Item` is the iterator's own item and an
+        /// `impl DoubleEndedIterator for T` without an `impl Iterator for T` is the
+        /// bound failure rustc reports.
+        pub trait DoubleEndedIterator: Iterator {
+            fn next_back(&mut self) -> Option<Self::Item>;
+        }
+
+        /// `core::iter::FusedIterator`: a marker, and only a marker. It promises
+        /// that a spent iterator keeps answering `None`; this build makes no use of
+        /// the promise, and a bound on it is satisfied by an `impl` that writes
+        /// nothing — which is exactly what rustc's own `impl`s write.
+        pub trait FusedIterator: Iterator {}
+
+        /// `core::iter::Rev`: the adapter a reversed walk is named by, holding the
+        /// iterator it reverses. It is a declaration and not a lowering of its own —
+        /// `Rev<I>` is walked from the end by calling `I::next_back`, which the
+        /// checker does when a `for` loop's iterable is one, and `.rev()` over a type
+        /// with its own `impl DoubleEndedIterator` is the checker building this value.
+        ///
+        /// `into_inner` is public because the checker's desugaring names it: a `for`
+        /// loop over a `Rev<I>` binds the inner iterator, and rustc reaches the same
+        /// place through `Rev`'s own `impl Iterator`, whose body this build cannot
+        /// write — a generic impl's signature may not mention `I::Item` (see the
+        /// refusal for a projection over a type the instantiation does not settle).
+        pub struct Rev<I> {
+            iter: I,
+        }
+
+        impl<I> Rev<I> {
+            pub fn into_inner(self) -> I {
+                self.iter
+            }
+        }
+
 
         /// One value, as a vector of one — rustc's `iter::once` in the materialised
         /// model this build's adapters use: a build script chains it with the
