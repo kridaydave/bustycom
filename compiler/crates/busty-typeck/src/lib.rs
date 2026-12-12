@@ -333,7 +333,7 @@ pub enum TExprKind {
     UnwrapOr { value: Box<TExpr>, default: Box<TExpr> },
     /// An integer's own method — `wrapping_shr`, `checked_add`, `trailing_zeros` —
     /// over one operand and, for the binary ones, a second.
-    IntMethod { op: IntMethod, value: Box<TExpr>, arg: Option<Box<TExpr>> },
+    IntMethod { op: IntMethod, value: Box<TExpr>, arg: Option<Box<TExpr>>, arg2: Option<Box<TExpr>> },
     /// `ptr.add(n)` / `ptr.offset(n)` / `ptr.wrapping_add(n)`: the address
     /// `n` elements on, signedness `offset`'s included. The element is the
     /// pointer's own; a byte offset is the caller's `as *const u8` already.
@@ -745,6 +745,44 @@ pub enum IntMethod {
     UnsignedAbs,
     RotateLeft,
     RotateRight,
+    Max,
+    Min,
+    Clamp,
+    Pow,
+    DivEuclid,
+    RemEuclid,
+    Midpoint,
+    Signum,
+    NextPowerOfTwo,
+    CheckedNextPowerOfTwo,
+    SwapBytes,
+    ToLeBytes,
+    ToBeBytes,
+    FromLeBytes,
+    FromBeBytes,
+    WrappingDiv,
+    WrappingRem,
+    WrappingDivEuclid,
+    WrappingRemEuclid,
+    WrappingPow,
+    WrappingAbs,
+    CheckedNeg,
+    CheckedRem,
+    CheckedAbs,
+    CheckedPow,
+    CheckedDivEuclid,
+    CheckedRemEuclid,
+    OverflowingAdd,
+    OverflowingSub,
+    OverflowingMul,
+    OverflowingDiv,
+    OverflowingRem,
+    OverflowingPow,
+    OverflowingNeg,
+    OverflowingAbs,
+    SaturatingDiv,
+    SaturatingPow,
+    SaturatingAbs,
 }
 
 impl IntMethod {
@@ -771,6 +809,44 @@ impl IntMethod {
             "leading_zeros" => IntMethod::LeadingZeros,
             "rotate_left" => IntMethod::RotateLeft,
             "rotate_right" => IntMethod::RotateRight,
+            "max" => IntMethod::Max,
+            "min" => IntMethod::Min,
+            "clamp" => IntMethod::Clamp,
+            "pow" => IntMethod::Pow,
+            "div_euclid" => IntMethod::DivEuclid,
+            "rem_euclid" => IntMethod::RemEuclid,
+            "midpoint" => IntMethod::Midpoint,
+            "signum" => IntMethod::Signum,
+            "next_power_of_two" => IntMethod::NextPowerOfTwo,
+            "checked_next_power_of_two" => IntMethod::CheckedNextPowerOfTwo,
+            "swap_bytes" => IntMethod::SwapBytes,
+            "to_le_bytes" => IntMethod::ToLeBytes,
+            "to_be_bytes" => IntMethod::ToBeBytes,
+            "from_le_bytes" => IntMethod::FromLeBytes,
+            "from_be_bytes" => IntMethod::FromBeBytes,
+            "wrapping_div" => IntMethod::WrappingDiv,
+            "wrapping_rem" => IntMethod::WrappingRem,
+            "wrapping_div_euclid" => IntMethod::WrappingDivEuclid,
+            "wrapping_rem_euclid" => IntMethod::WrappingRemEuclid,
+            "wrapping_pow" => IntMethod::WrappingPow,
+            "wrapping_abs" => IntMethod::WrappingAbs,
+            "checked_neg" => IntMethod::CheckedNeg,
+            "checked_rem" => IntMethod::CheckedRem,
+            "checked_abs" => IntMethod::CheckedAbs,
+            "checked_pow" => IntMethod::CheckedPow,
+            "checked_div_euclid" => IntMethod::CheckedDivEuclid,
+            "checked_rem_euclid" => IntMethod::CheckedRemEuclid,
+            "overflowing_add" => IntMethod::OverflowingAdd,
+            "overflowing_sub" => IntMethod::OverflowingSub,
+            "overflowing_mul" => IntMethod::OverflowingMul,
+            "overflowing_div" => IntMethod::OverflowingDiv,
+            "overflowing_rem" => IntMethod::OverflowingRem,
+            "overflowing_pow" => IntMethod::OverflowingPow,
+            "overflowing_neg" => IntMethod::OverflowingNeg,
+            "overflowing_abs" => IntMethod::OverflowingAbs,
+            "saturating_div" => IntMethod::SaturatingDiv,
+            "saturating_pow" => IntMethod::SaturatingPow,
+            "saturating_abs" => IntMethod::SaturatingAbs,
             _ => return None,
         })
     }
@@ -784,14 +860,99 @@ impl IntMethod {
             | IntMethod::Ilog10
             | IntMethod::Abs
             | IntMethod::UnsignedAbs
-            | IntMethod::WrappingNeg => 0,
+            | IntMethod::WrappingNeg
+            | IntMethod::Signum
+            | IntMethod::NextPowerOfTwo
+            | IntMethod::CheckedNextPowerOfTwo
+            | IntMethod::SwapBytes
+            | IntMethod::ToLeBytes
+            | IntMethod::ToBeBytes
+            | IntMethod::WrappingAbs
+            | IntMethod::CheckedNeg
+            | IntMethod::CheckedAbs
+            | IntMethod::OverflowingNeg
+            | IntMethod::OverflowingAbs
+            | IntMethod::SaturatingAbs => 0,
+            IntMethod::Clamp => 2,
 
             _ => 1,
         }
     }
 
     pub fn checked(self) -> bool {
-        matches!(self, IntMethod::CheckedAdd | IntMethod::CheckedSub | IntMethod::CheckedMul | IntMethod::CheckedDiv)
+        matches!(
+            self,
+            IntMethod::CheckedAdd
+                | IntMethod::CheckedSub
+                | IntMethod::CheckedMul
+                | IntMethod::CheckedDiv
+                | IntMethod::CheckedNeg
+                | IntMethod::CheckedRem
+                | IntMethod::CheckedAbs
+                | IntMethod::CheckedPow
+                | IntMethod::CheckedDivEuclid
+                | IntMethod::CheckedRemEuclid
+                | IntMethod::CheckedNextPowerOfTwo
+        )
+    }
+
+    /// Whether the result is the pair of the value and the overflow flag, which
+    /// is what `overflowing_*` answers.
+    pub fn overflowing(self) -> bool {
+        matches!(
+            self,
+            IntMethod::OverflowingAdd
+                | IntMethod::OverflowingSub
+                | IntMethod::OverflowingMul
+                | IntMethod::OverflowingDiv
+                | IntMethod::OverflowingRem
+                | IntMethod::OverflowingPow
+                | IntMethod::OverflowingNeg
+                | IntMethod::OverflowingAbs
+        )
+    }
+
+    /// The methods rustc has only on a signed receiver: on one of the unsigned
+    /// widths the name is not a method at all, and `E0599` is what rustc says.
+    pub fn signed_only(self) -> bool {
+        matches!(
+            self,
+            IntMethod::Abs
+                | IntMethod::UnsignedAbs
+                | IntMethod::WrappingAbs
+                | IntMethod::CheckedAbs
+                | IntMethod::OverflowingAbs
+                | IntMethod::SaturatingAbs
+                | IntMethod::Signum
+        )
+    }
+
+    /// The methods rustc has only on an unsigned receiver: `next_power_of_two`
+    /// was narrowed to the unsigned widths, and `signum` never existed on them.
+    pub fn unsigned_only(self) -> bool {
+        matches!(self, IntMethod::NextPowerOfTwo | IntMethod::CheckedNextPowerOfTwo)
+    }
+
+    /// The type one written argument of the method has. A shift, a rotation and a
+    /// power take a `u32` count; `from_*_bytes` takes the byte array the width
+    /// fixes; every other argument is the receiver's own type.
+    pub fn arg_ty(self, int: IntTy, index: usize) -> Ty {
+        match self {
+            IntMethod::WrappingShl
+            | IntMethod::WrappingShr
+            | IntMethod::RotateLeft
+            | IntMethod::RotateRight
+            | IntMethod::Pow
+            | IntMethod::WrappingPow
+            | IntMethod::CheckedPow
+            | IntMethod::OverflowingPow
+            | IntMethod::SaturatingPow => Ty::Int(IntTy::U32),
+            IntMethod::FromLeBytes | IntMethod::FromBeBytes => {
+                let _ = index;
+                Ty::Array { elem: ElemTy::Int(IntTy::U8), len: (int.bits() / 8) as u64 }
+            }
+            _ => Ty::Int(int),
+        }
     }
 }
 
@@ -1140,9 +1301,12 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(value);
             shift_expr(default);
         }
-        TExprKind::IntMethod { value, arg, .. } => {
+        TExprKind::IntMethod { value, arg, arg2, .. } => {
             shift_expr(value);
             if let Some(arg) = arg.as_mut() {
+                shift_expr(arg);
+            }
+            if let Some(arg) = arg2.as_mut() {
                 shift_expr(arg);
             }
         }
@@ -6202,6 +6366,40 @@ self.is_place(base)
                     if !type_args_ok(self, callee_span) {
                         return Err(());
                     }
+                    // `u32::from_le_bytes(b)`: rustc's byte-order conversions are
+                    // associated functions on the width, not methods on a value, so
+                    // the `::` spelling reaches the same lowering the value
+                    // spellings do.
+                    if let Ty::Int(int) = ty {
+                        let conversion = IntMethod::of(item)
+                            .filter(|op| matches!(op, IntMethod::FromLeBytes | IntMethod::FromBeBytes));
+                        if let Some(op) = conversion {
+                            if args.len() != 1 {
+                                self.diags.error(
+                                    Code::WRONG_ARG_COUNT,
+                                    callee_span,
+                                    format!(
+                                        "this function takes 1 argument but {} were supplied",
+                                        args.len()
+                                    ),
+                                );
+                                return Err(());
+                            }
+                            let arg_ty = op.arg_ty(int, 0);
+                            let arg = self.check_expr(&args[0], Some(arg_ty))?;
+                            let bytes = self.coerce(callee_span, arg_ty, arg)?;
+                            return Ok(TExpr {
+                                ty: Ty::Int(int),
+                                span,
+                                kind: TExprKind::IntMethod {
+                                    op,
+                                    value: Box::new(bytes),
+                                    arg: None,
+                                    arg2: None,
+                                },
+                            });
+                        }
+                    }
                     return self.check_assoc_on(ty, &qualifier[0], item, callee_span, args, hint, span);
                 }
             }
@@ -9873,7 +10071,7 @@ self.is_place(base)
                 // `abs`/`unsigned_abs` are signed-only in rustc: on an unsigned
                 // receiver they are not methods at all (E0599 there, and here).
                 let op = IntMethod::of(name).filter(|op| {
-                    !matches!(op, IntMethod::Abs | IntMethod::UnsignedAbs) || int.signed()
+                    (!op.signed_only() || int.signed()) && (!op.unsigned_only() || !int.signed())
                 });
                 if let Some(op) = op {
                     if args.len() != op.arity() {
@@ -9898,30 +10096,36 @@ self.is_place(base)
                         },
                         _ => receiver_expr,
                     };
-                    let arg = match op.arity() {
-                        0 => None,
-                        _ => {
-                            // A shift's count is a `u32` and every other method's
-                            // argument is the receiver's own type, which is rustc's
-                            // signature for each of them.
-                            let arg_ty = match op {
-                                IntMethod::WrappingShl
-                                | IntMethod::WrappingShr
-                                | IntMethod::RotateLeft
-                                | IntMethod::RotateRight => Ty::Int(IntTy::U32),
-                                _ => Ty::Int(int),
-                            };
-                            let arg = self.check_expr(&args[0], Some(arg_ty))?;
-                            Some(Box::new(self.coerce(span, arg_ty, arg)?))
-                        }
-                    };
+                    // A shift's, a rotation's and a power's count is a `u32`,
+                    // `from_*_bytes` reads the width's own byte array, and every
+                    // other method's argument is the receiver's own type — each of
+                    // them rustc's signature for the method.
+                    let mut written: Vec<Box<TExpr>> = Vec::with_capacity(args.len());
+                    for (index, arg) in args.iter().enumerate() {
+                        let arg_ty = op.arg_ty(int, index);
+                        let arg = self.check_expr(arg, Some(arg_ty))?;
+                        written.push(Box::new(self.coerce(span, arg_ty, arg)?));
+                    }
+                    let mut written = written.into_iter();
+                    let arg = written.next();
+                    let arg2 = written.next();
                     let ty = match op {
                         IntMethod::TrailingZeros | IntMethod::LeadingZeros | IntMethod::Ilog10 => Ty::Int(IntTy::U32),
                         IntMethod::UnsignedAbs => Ty::Int(int.unsigned()),
+                        IntMethod::ToLeBytes | IntMethod::ToBeBytes => {
+                            Ty::Array { elem: ElemTy::Int(IntTy::U8), len: (int.bits() / 8) as u64 }
+                        }
                         _ if op.checked() => Ty::Option { elem: ElemTy::Int(int) },
+                        // `overflowing_*` answers the value beside the flag it
+                        // overflowed by: rustc's `(T, bool)`.
+                        _ if op.overflowing() => Ty::Tuple(self.store.intern_tuple(&[Ty::Int(int), Ty::Bool])),
                         _ => Ty::Int(int),
                     };
-                    return Ok(TExpr { ty, span, kind: TExprKind::IntMethod { op, value: Box::new(value), arg } });
+                    return Ok(TExpr {
+                        ty,
+                        span,
+                        kind: TExprKind::IntMethod { op, value: Box::new(value), arg, arg2 },
+                    });
                 }
             }
             Ty::Float(float) => {
@@ -19844,9 +20048,12 @@ impl Finalize<'_> {
                 self.expr(value, false);
                 self.expr(default, false);
             }
-            TExprKind::IntMethod { value, arg, .. } => {
+            TExprKind::IntMethod { value, arg, arg2, .. } => {
                 self.expr(value, false);
                 if let Some(arg) = arg {
+                    self.expr(arg, false);
+                }
+                if let Some(arg) = arg2 {
                     self.expr(arg, false);
                 }
             }
