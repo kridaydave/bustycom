@@ -18824,12 +18824,17 @@ fn finalize_body(
         reachable: true,
         lints,
         reported: Vec::new(),
+        reported_bounds: Vec::new(),
         pending_instances: Vec::new(),
         reported_size: false,
         span: Span::DUMMY,
     };
     for local in &mut body.locals {
+        // The binding is the line a break found while its type settles is reported
+        // at: a settled type has no expression of its own to point at.
+        ctx.span = local.span;
         local.ty = ctx.resolve(local.ty);
+        ctx.span = Span::DUMMY;
         if ctx.pending_instances.first().is_some() {
             // The binding is where the type is written or settled, so it is the line
             // the refusal names, and the count is the count of the type at that line
@@ -18858,6 +18863,9 @@ struct Finalize<'a> {
     /// The generic variables already reported, so one unresolved call is one
     /// E0282 rather than one per place its type was read.
     reported: Vec<u32>,
+    /// The applications whose broken bound has been reported, so one instantiation
+    /// is one `E0277` rather than one per place its type was settled.
+    reported_bounds: Vec<u32>,
     /// Instances found oversized while a type was settled, which have no span of
     /// their own: the binding pass reports them at the binding's line, and the walk
     /// reports a value no binding carries at the expression that built it.
@@ -19039,6 +19047,12 @@ impl Finalize<'_> {
                 let Some((def, args)) = self.res.apps.get(id as usize).map(|(d, a)| (*d, a.to_vec())) else { return ty };
                 let args: Vec<Ty> = args.into_iter().map(|arg| self.resolve(arg)).collect();
                 let params = self.res.params(def).to_vec();
+                // One instantiation is one diagnostic: the same application is
+                // settled for its binding and again where its value is built, and
+                // the walk that reaches it with a span is not a second mistake.
+                if self.reported_bounds.contains(&id) {
+                    return ty;
+                }
                 for (arg, bound, bound_args) in self.res.broken_bounds(def, &args) {
                     let trait_name = self.res.bound_name(bound, &bound_args, &params);
                     let arg_name = self.res.ty_name(arg);
@@ -19047,6 +19061,7 @@ impl Finalize<'_> {
                         self.span,
                         format!("the trait bound `{arg_name}: {trait_name}` is not satisfied"),
                     );
+                    self.reported_bounds.push(id);
                     self.ok = false;
                     return ty;
                 }

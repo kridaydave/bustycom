@@ -7979,7 +7979,7 @@ fn where_bounds(
             WhereTarget::Param(name) => match params.iter().position(|param| &param.name == name) {
                 Some(index) => index,
                 None => {
-                    refusal(diags, *span, &format!("a `where` clause on `{name}`, which is not a parameter of the item"));
+                    refusal(diags, *span, &format!("a `where` clause on `{name}`, which is not a parameter of the item,"));
                     return None;
                 }
             },
