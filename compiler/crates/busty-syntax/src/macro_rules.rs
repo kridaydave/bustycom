@@ -885,6 +885,36 @@ fn operator_neighbour(items: &[Transcriber], at: usize) -> bool {
     operator(at.checked_sub(1).and_then(|back| items.get(back))) || operator(items.get(at + 1))
 }
 
+/// Whether an item parsed from these tokens carries a `fn` body anywhere inside
+/// it: a free `fn`, a method in an `impl`, a method with a default body in a
+/// `trait`, or any of those nested in a `mod { … }`.
+///
+/// [`strip_fn_bodies`](crate::strip_fn_bodies) blanks every function body in the
+/// source before a macro's arguments are tokenised, so a `fn` reached through an
+/// `:item` fragment holds an empty body here. The caller refuses it rather than
+/// expand a function whose body was silently dropped.
+fn item_carries_fn_body(tokens: &[TokenTree]) -> bool {
+    fn has_body(item: &syn::Item) -> bool {
+        match item {
+            // A free `fn` only parses as `Item::Fn` with a body present; the body
+            // is the stripped (empty) block, but its existence is what matters.
+            syn::Item::Fn(_) => true,
+            syn::Item::Impl(found) => found.items.iter().any(|i| matches!(i, syn::ImplItem::Fn(_))),
+            // A trait method declaration (`fn m();`) has no default body and is
+            // fine to forward; only a `{ … }` default carries one.
+            syn::Item::Trait(found) => found.items.iter().any(|i| matches!(i, syn::TraitItem::Fn(f) if f.default.is_some())),
+            syn::Item::Mod(found) => found
+                .content
+                .as_ref()
+                .map(|(_, items)| items.iter().any(has_body))
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
+    let stream: TokenStream = tokens.iter().cloned().collect();
+    syn::parse2::<syn::Item>(stream).map(|item| has_body(&item)).unwrap_or(false)
+}
+
 fn transcribe(
     items: &[Transcriber],
     bindings: &Bindings,
@@ -901,6 +931,20 @@ fn transcribe(
             }
             Transcriber::Var(name) => match bindings.get(name) {
                 Some(Binding::Tokens(tokens)) => {
+                    // This build blanks every function body before a macro sees
+                    // its arguments (`strip_fn_bodies`), so a `fn` forwarded
+                    // through an `:item` fragment arrives with an empty body and
+                    // the expansion would silently drop the real one. Refuse the
+                    // shape rather than mis-compile it: the body is not here to
+                    // carry, and a `()`-returning body would compile to nothing.
+                    if matches!(kinds.get(name), Some(Fragment::Item)) && item_carries_fn_body(tokens) {
+                        return Err(Failure::Unsupported(
+                            "a `fn` body carried through an `:item` fragment is not implemented in this build: \
+                             function bodies are stripped before a macro sees its arguments, so the forwarded \
+                             body would be lost. Write the function at item position instead of forwarding it"
+                                .to_owned(),
+                        ));
+                    }
                     // rustc substitutes a parsed fragment inside invisible
                     // delimiters, so `$e * 2` with `1 + 1` is `(1 + 1) * 2`. This
                     // has no invisible delimiter to use, so it writes the
@@ -2123,13 +2167,22 @@ mod tests {
 
     #[test]
     fn an_item_fragment_takes_a_whole_item_and_its_attributes() {
+        // A `fn` is refused rather than forwarded: `strip_fn_bodies` empties every
+        // function body before a macro sees its arguments, so a forwarded `fn`
+        // would compile to nothing. Refusing the shape is the loud answer.
+        assert!(matches!(
+            expand("macro_rules! m { ($i:item) => { $i } }", "#[inline] fn f() -> u8 { 1 }"),
+            Err(Failure::Unsupported(_))
+        ));
+        // A bodyless item — a braced `struct` with a field — is forwarded whole,
+        // attributes and all.
         assert_eq!(
             expand(
                 "macro_rules! m { ($i:item) => { $i } }",
-                "#[inline] fn f() -> u8 { 1 }",
+                "#[repr(C)] struct S { v: i64 }",
             )
             .unwrap(),
-            "# [inline] fn f () -> u8 { 1 }"
+            "# [repr (C)] struct S { v : i64 }"
         );
         // A `macro_rules!` definition is an item too, attributes and all: this is how
         // `anyhow`'s `__ensure!` carries `ensure!`'s `#[macro_export]` through.
