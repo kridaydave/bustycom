@@ -1,6 +1,7 @@
 //! Minimal x86-64 assembler: GP + SSE2, REX/ModRM/SIB, RIP-relative and
 //! symbolic relocations. Streaming: bytes append to one reusable buffer.
 use super::elf64::{Reloc, RelocKind};
+use super::lower::FxHashMap;
 
 pub const RAX: u32 = 0; pub const RCX: u32 = 1; pub const RDX: u32 = 2; pub const RBX: u32 = 3;
 pub const RSP: u32 = 4; pub const RBP: u32 = 5; pub const RSI: u32 = 6; pub const RDI: u32 = 7;
@@ -14,7 +15,7 @@ pub const SPL: u32 = 4; pub const BPL: u32 = 5; pub const SIL: u32 = 6; pub cons
 pub struct Asm {
     pub code: Vec<u8>,
     pub relocs: Vec<Reloc>,
-    pub labels: std::collections::HashMap<String, u32>,
+    pub labels: FxHashMap<String, u32>,
     pub fixups: Vec<(u32, String)>, // offset of rel32 field, label  (internal, filled at end)
 }
 #[derive(Clone, PartialEq)]

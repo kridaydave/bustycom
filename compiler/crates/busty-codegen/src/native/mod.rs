@@ -10,13 +10,20 @@ pub mod x64;
 use super::{Backend, CodegenItem, Object};
 use elf64::*;
 use lower::*;
-use std::collections::{HashMap, HashSet};
 
 pub struct NativeBackend {
     triple: String,
     #[allow(dead_code)]
     opt_level: u8,
     prefix: String,
+    // The LLVM-text shell `module_text_for_native` reads through, built
+    // once: rebuilding it (and cloning the triple/prefix strings) on every
+    // item was pure per-item overhead.
+    shell: super::LlvmBackend,
+    // Reused module-text buffer: one item's text is consumed (parsed) by
+    // `build_object` before the next item overwrites it, so the capacity
+    // is allocated once for the whole crate instead of per item.
+    buf: String,
     text: Vec<u8>,
     rodata: Vec<u8>,
     data: Vec<u8>,
@@ -27,23 +34,30 @@ pub struct NativeBackend {
 }
 impl NativeBackend {
     pub fn new(triple: impl Into<String>, opt_level: u8, prefix: impl Into<String>) -> NativeBackend {
-        NativeBackend { triple: triple.into(), opt_level, prefix: prefix.into(), text: Vec::new(), rodata: Vec::new(), data: Vec::new(), relas_text: Vec::new(), relas_rodata: Vec::new(), relas_data: Vec::new(), syms: Vec::new() }
+        let triple: String = triple.into();
+        let prefix: String = prefix.into();
+        let shell = super::LlvmBackend::new(triple.clone(), opt_level, prefix.clone());
+        NativeBackend { triple, opt_level, prefix, shell, buf: String::new(), text: Vec::new(), rodata: Vec::new(), data: Vec::new(), relas_text: Vec::new(), relas_rodata: Vec::new(), relas_data: Vec::new(), syms: Vec::new() }
     }
     pub fn with_llvm(triple: impl Into<String>, opt_level: u8, prefix: impl Into<String>) -> NativeBackend { Self::new(triple, opt_level, prefix) }
 }
 
 /// Emit one object from IR text. Exported for tests / driver reuse.
 pub fn build_object(module_text: &str) -> Result<Vec<u8>, String> {
-    let module = parse_module(module_text)?;
-    let layouts = Layouts { named: module.named.clone() };
-    let mut declares: HashMap<String, Declare> = HashMap::new();
-    for d in &module.declares { declares.insert(d.name.clone(), d.clone()); }
-    let mut defines_sig: HashMap<String, (Ty, Vec<Ty>, bool)> = HashMap::new();
+    let mut module = parse_module(module_text)?;
+    // Move (not clone) the named-type table into the layouts: nothing
+    // below reads `module.named` again.
+    let layouts = Layouts { named: std::mem::take(&mut module.named) };
+    // Borrowed views over the parsed module: lowering only reads
+    // signatures, so no per-item deep clone of every declare/define.
+    let mut declares: FxHashMap<&str, &Declare> = FxHashMap::default();
+    for d in &module.declares { declares.insert(d.name.as_str(), d); }
+    let mut defines_sig: FxHashMap<&str, (&Ty, Vec<&Ty>, bool)> = FxHashMap::default();
     for d in &module.defines {
-        let ps: Vec<Ty> = d.params.iter().map(|(t, _)| t.clone()).collect();
-        defines_sig.insert(d.name.clone(), (d.ret.clone(), ps, false));
+        let ps: Vec<&Ty> = d.params.iter().map(|(t, _)| t).collect();
+        defines_sig.insert(d.name.as_str(), (&d.ret, ps, false));
     }
-    let globals_set: HashSet<String> = module.globals.iter().map(|g| g.name.clone()).collect();
+    let globals_set: FxHashSet<String> = module.globals.iter().map(|g| g.name.clone()).collect();
 
     let mut text: Vec<u8> = Vec::new();
     let mut rodata: Vec<u8> = Vec::new();
@@ -52,7 +66,7 @@ pub fn build_object(module_text: &str) -> Result<Vec<u8>, String> {
     let mut relas_rodata: Vec<Reloc> = Vec::new();
     let mut relas_data: Vec<Reloc> = Vec::new();
     let mut syms: Vec<Symbol> = Vec::new();
-    let mut sym_off: HashMap<String, (usize, u64)> = HashMap::new(); // name -> (section idx-user, offset)
+    let mut sym_off: FxHashMap<&str, (usize, u64)> = FxHashMap::default(); // name -> (section idx-user, offset); keys borrow `module`
 
     // sections (user order): 0=.text 1=.rodata 2=.data 3=.bss 4=.note.GNU-stack
     // globals first: classify
@@ -69,7 +83,7 @@ pub fn build_object(module_text: &str) -> Result<Vec<u8>, String> {
         sec_buf.extend(emit_global_init(g, &layouts, &mut relas_rodata, &mut relas_data, sec_idx)?);
         for r in relas_rodata.iter_mut().skip(before_ro) { r.offset += off as u32; }
         for r in relas_data.iter_mut().skip(before_data) { r.offset += off as u32; }
-        sym_off.insert(g.name.clone(), (sec_idx, off));
+        sym_off.insert(g.name.as_str(), (sec_idx, off));
         let bind = if is_weak { STB_WEAK } else if g.linkage == "private" || g.linkage == "internal" { STB_LOCAL } else { STB_GLOBAL };
         syms.push(Symbol { name: g.name.clone(), bind, ty: STT_OBJECT, section: Some(sec_idx), value: off, size: global_size(g, &layouts), weak: is_weak });
     }
@@ -86,19 +100,19 @@ pub fn build_object(module_text: &str) -> Result<Vec<u8>, String> {
         let base = text.len() as u32;
         text.extend_from_slice(&lowered.code);
         for mut r in lowered.relocs { r.offset += base; relas_text.push(r); }
-        sym_off.insert(def.name.clone(), (0, off));
+        sym_off.insert(def.name.as_str(), (0, off));
         let bind = if def.linkage == "linkonce_odr" { STB_WEAK } else if def.linkage == "internal" || def.linkage == "private" { STB_LOCAL } else { STB_GLOBAL };
         syms.push(Symbol { name: def.name.clone(), bind, ty: STT_FUNC, section: Some(0), value: off, size: lowered.func_size, weak: def.linkage == "linkonce_odr" });
     }
     // declared (undefined) symbols referenced: collect from relocs + declares
-    let mut referenced: HashSet<String> = HashSet::new();
-    for r in relas_text.iter().chain(relas_rodata.iter()).chain(relas_data.iter()) { referenced.insert(r.sym.clone()); }
-    for name in &referenced {
+    let mut referenced: FxHashSet<&str> = FxHashSet::default();
+    for r in relas_text.iter().chain(relas_rodata.iter()).chain(relas_data.iter()) { referenced.insert(r.sym.as_str()); }
+    for name in referenced {
         if sym_off.contains_key(name) { continue; }
-        if syms.iter().any(|s| &s.name == name) { continue; }
+        if syms.iter().any(|s| s.name == name) { continue; }
         // function or object? decides STT; use declare lookup
-        let ty = if declares.contains_key(name) { STT_FUNC } else if module.globals.iter().any(|g| &g.name == name) { STT_OBJECT } else { STT_FUNC };
-        syms.push(Symbol { name: name.clone(), bind: STB_GLOBAL, ty, section: None, value: 0, size: 0, weak: false });
+        let ty = if declares.contains_key(name) { STT_FUNC } else if module.globals.iter().any(|g| g.name == name) { STT_OBJECT } else { STT_FUNC };
+        syms.push(Symbol { name: name.to_string(), bind: STB_GLOBAL, ty, section: None, value: 0, size: 0, weak: false });
     }
     // Also ensure every declare that is called gets a symbol even if reloc recorded under canonical name (calls already reloc). Done via relas.
 
@@ -155,10 +169,10 @@ fn emit_global_init(g: &Global, layouts: &Layouts, relas_ro: &mut Vec<Reloc>, re
 
 impl Backend for NativeBackend {
     fn codegen_item(&mut self, item: CodegenItem<'_>) -> Result<Object, String> {
-        // Reuse LlvmBackend's tested module_text (via a throwaway LlvmBackend shell).
-        let shell = super::LlvmBackend::new(self.triple.clone(), self.opt_level, self.prefix.clone());
-        let module_text = shell.module_text_for_native(&item)?;
-        let bytes = build_object(&module_text)?;
+        // Reuse LlvmBackend's tested module_text through the one shell
+        // this backend built at construction, into its one reused buffer.
+        self.shell.module_text_for_native_into(&item, &mut self.buf)?;
+        let bytes = build_object(&self.buf)?;
         Ok(Object { name: format!("{}.o", item.symbol), bytes })
     }
     fn name(&self) -> &'static str { "native" }

@@ -6,7 +6,57 @@
 //! rax/rcx/rdx/rsi/rdi/r8/r9/r10/r11 + xmm0/1. No regalloc in v1.
 use super::x64::*;
 use super::elf64::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// FxHash-style hasher (the rustc hash): rotate-xor-multiply over words.
+/// Deterministic and far cheaper than SipHash for the short string keys
+/// this backend hashes tens of millions of times per large crate.
+#[derive(Clone, Default)]
+pub struct FxHasher { hash: u64 }
+const FX_SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+impl FxHasher {
+    #[inline]
+    fn add(&mut self, word: u64) { self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(FX_SEED); }
+}
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 { self.hash }
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            self.add(u64::from_le_bytes(bytes[..8].try_into().unwrap()));
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            self.add(u32::from_le_bytes(bytes[..4].try_into().unwrap()) as u64);
+            bytes = &bytes[4..];
+        }
+        for &b in bytes { self.add(b as u64); }
+    }
+    #[inline]
+    fn write_u8(&mut self, n: u8) { self.add(n as u64); }
+    #[inline]
+    fn write_u16(&mut self, n: u16) { self.add(n as u64); }
+    #[inline]
+    fn write_u32(&mut self, n: u32) { self.add(n as u64); }
+    #[inline]
+    fn write_u64(&mut self, n: u64) { self.add(n); }
+    #[inline]
+    fn write_usize(&mut self, n: usize) { self.add(n as u64); }
+    #[inline]
+    fn write_i8(&mut self, n: i8) { self.add(n as u64); }
+    #[inline]
+    fn write_i16(&mut self, n: i16) { self.add(n as u64); }
+    #[inline]
+    fn write_i32(&mut self, n: i32) { self.add(n as u64); }
+    #[inline]
+    fn write_i64(&mut self, n: i64) { self.add(n as u64); }
+    #[inline]
+    fn write_isize(&mut self, n: isize) { self.add(n as u64); }
+}
+pub type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+pub type FxHashSet<T> = HashSet<T, BuildHasherDefault<FxHasher>>;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ty {
@@ -23,7 +73,7 @@ impl Ty {
 }
 
 pub struct Module {
-    pub named: HashMap<String, Ty>,
+    pub named: FxHashMap<String, Ty>,
     pub globals: Vec<Global>,
     pub declares: Vec<Declare>,
     pub defines: Vec<Define>,
@@ -73,7 +123,7 @@ pub enum Operand {
 pub enum ConstExpr { PtrToInt(Box<ConstExpr>), Gep(Ty, String, Vec<i128>) }
 
 // ---------- type layout ----------
-pub struct Layouts { pub named: HashMap<String, Ty> }
+pub struct Layouts { pub named: FxHashMap<String, Ty> }
 impl Layouts {
     pub fn size_align(&self, t: &Ty, seen: &mut Vec<String>) -> (u64, u64) {
         match t {
@@ -82,8 +132,13 @@ impl Layouts {
             Ty::Named(n) => {
                 if seen.contains(n) { return (8,8); }
                 seen.push(n.clone());
-                let inner = self.named.get(n).cloned().unwrap_or(Ty::Struct(vec![]));
-                let r = self.size_align(&inner, seen);
+                // Borrow the registered type instead of deep-cloning it on
+                // every size query: both borrows are shared, so the
+                // recursion can walk the map entry in place.
+                let r = match self.named.get(n) {
+                    Some(inner) => self.size_align(inner, seen),
+                    None => (0, 1),
+                };
                 seen.pop(); r
             }
             Ty::Struct(fields) => {
@@ -103,7 +158,7 @@ impl Layouts {
     }
     pub fn field_offset(&self, struct_ty: &Ty, idx: u32) -> (u64, Ty) {
         let mut seen = Vec::new();
-        let fields = match struct_ty { Ty::Struct(f) => f.clone(), Ty::Named(n) => { match self.named.get(n) { Some(Ty::Struct(f)) => f.clone(), _ => vec![] } }, _ => vec![] };
+        let fields: &[Ty] = match struct_ty { Ty::Struct(f) => f, Ty::Named(n) => { match self.named.get(n) { Some(Ty::Struct(f)) => f, _ => &[] } }, _ => &[] };
         let mut off = 0u64;
         for (i, f) in fields.iter().enumerate() {
             let (sz, al) = self.size_align(f, &mut seen);
@@ -119,7 +174,7 @@ pub fn align_up(x: u64, a: u64) -> u64 { if a<=1 {x} else { (x + a - 1) / a * a 
 
 // ---------- parser ----------
 pub fn parse_module(text: &str) -> Result<Module, String> {
-    let mut m = Module { named: HashMap::new(), globals: Vec::new(), declares: Vec::new(), defines: Vec::new() };
+    let mut m = Module { named: FxHashMap::default(), globals: Vec::new(), declares: Vec::new(), defines: Vec::new() };
     let mut lines = text.lines().peekable();
     while let Some(raw) = lines.next() {
         let line = raw.trim();
@@ -835,9 +890,17 @@ fn find_matching_brace(s: &str) -> Option<usize> {
 pub const GP_INT: [u32;6] = [RDI, RSI, RDX, RCX, R8, R9];
 pub struct FnCtx<'a> {
     pub asm: &'a mut Asm,
-    pub layouts: Layouts,
-    pub slots: HashMap<String, i32>, // var -> rbp offset (negative)
-    pub slot_ty: HashMap<String, Ty>,
+    pub layouts: &'a Layouts,
+    pub slots: FxHashMap<String, i32>, // var -> rbp offset (negative)
+    pub slot_ty: FxHashMap<String, Ty>,
+    // Reserved frame region for the prologue: the hidden sret pointer slot
+    // and the incoming-GP / incoming-xmm register snapshots. These are read
+    // by the prologue (and `sret_off` by every aggregate return), so they
+    // keep their own slots ahead of the temp pool and no `__ntmpN` temp —
+    // including `__ntmp0` — can ever alias them.
+    pub sret_reserved: i32,
+    pub snap_gp: [i32; 6],
+    pub snap_xmm: [i32; 8],
     pub frame_size: i32,
     pub is_main: bool,
     pub sret_off: Option<i32>, // rbp offset where hidden sret ptr stored (for ret agg)
@@ -846,23 +909,23 @@ pub struct FnCtx<'a> {
     pub tmp_counter: u32,
     pub label_counter: u32,
     // varargs/external knowledge
-    pub declares: HashMap<String, Declare>,
-    pub defines_sig: HashMap<String, (Ty, Vec<Ty>, bool)>, // name -> (ret, params, variadic)
-    pub globals_set: std::collections::HashSet<String>,
-    pub phi_map: std::collections::HashMap<String, Vec<(String, Ty, Vec<(Operand,String)>)>>,
+    pub declares: &'a FxHashMap<&'a str, &'a Declare>,
+    pub defines_sig: &'a FxHashMap<&'a str, (&'a Ty, Vec<&'a Ty>, bool)>, // name -> (ret, params, variadic)
+    pub globals_set: &'a FxHashSet<String>,
+    pub phi_map: FxHashMap<String, Vec<(String, Ty, Vec<(Operand,String)>)>>,
     pub cur_block: String,
-    pub alloca_vars: std::collections::HashSet<String>,
+    pub alloca_vars: FxHashSet<&'a str>,
     // The most bytes each `__ntmpN` slot has had materialized into it. The pool
     // is laid out from what the slots actually hold, not from the widest type in
     // the function: an array of ten thousand words through one temp would
     // otherwise put eighty kilobytes behind every slot the function has.
-    pub tmp_sizes: std::collections::HashMap<u32, u64>,
+    pub tmp_sizes: FxHashMap<u32, u64>,
 }
 impl<'a> FnCtx<'a> {
     pub fn sz(&self, t: &Ty) -> u64 { let mut s=Vec::new(); self.layouts.size_align(t,&mut s).0 }
     pub fn al(&self, t: &Ty) -> u64 { let mut s=Vec::new(); self.layouts.size_align(t,&mut s).1 }
     pub fn slot(&self, name: &str) -> i32 { *self.slots.get(name).unwrap_or(&0) }
-    pub fn tmp(&mut self) -> String { self.tmp_counter+=1; format!("__ntmp{}", self.tmp_counter) }
+    pub fn tmp(&mut self) -> String { let n = self.tmp_counter; self.tmp_counter+=1; format!("__ntmp{n}") }
     pub fn fresh_label(&mut self) -> String { self.label_counter+=1; format!("{}.L{}", self.label_prefix, self.label_counter) }
     pub fn is_agg(&self, t: &Ty) -> bool {
         match t { Ty::Void => false, Ty::Float|Ty::Double => false, Ty::Ptr => false,
@@ -896,7 +959,7 @@ impl<'a> FnCtx<'a> {
         match op {
             Operand::Var(v) => {
                 let o = self.slot(v);
-                if matches!(ty, Ty::Ptr) && self.alloca_vars.contains(v) { self.asm.lea_r64_mem(RAX, Mem::BaseDisp(RBP,o)); return; }
+                if matches!(ty, Ty::Ptr) && self.alloca_vars.contains(v.as_str()) { self.asm.lea_r64_mem(RAX, Mem::BaseDisp(RBP,o)); return; }
                 let m = Mem::BaseDisp(RBP,o);
                 match ty {
                     Ty::I1|Ty::I8 => { self.asm.mov_r8_mem(RAX, m); self.asm.movzx_r64_r8(RAX, RAX); }
@@ -1147,7 +1210,7 @@ impl<'a> FnCtx<'a> {
     }
     pub fn load_ptr_operand(&mut self, op: &Operand) -> Result<(), String> {
         match op {
-            Operand::Var(v) => { let o=self.slot(v); if self.alloca_vars.contains(v) { self.asm.lea_r64_mem(RAX, Mem::BaseDisp(RBP,o)); } else { self.asm.mov_r64_mem(RAX, Mem::BaseDisp(RBP,o)); } Ok(()) }
+            Operand::Var(v) => { let o=self.slot(v); if self.alloca_vars.contains(v.as_str()) { self.asm.lea_r64_mem(RAX, Mem::BaseDisp(RBP,o)); } else { self.asm.mov_r64_mem(RAX, Mem::BaseDisp(RBP,o)); } Ok(()) }
             Operand::Global(g) => { self.asm.lea_sym(RAX, g, RelocKind::Pc32); Ok(()) }
             Operand::Null => { self.load_imm64(0); Ok(()) }
             Operand::Int(v) => { self.load_imm64(*v as u64); Ok(()) }
@@ -1170,13 +1233,25 @@ impl<'a> FnCtx<'a> {
 // ================= per-function lowering =================
 pub struct LoweredFn { pub code: Vec<u8>, pub relocs: Vec<Reloc>, pub func_size: u64 }
 
-pub fn lower_define(def: &Define, layouts: &Layouts, declares: &HashMap<String, Declare>, defines_sig: &HashMap<String,(Ty,Vec<Ty>,bool)>, globals_set: &std::collections::HashSet<String>) -> Result<LoweredFn, String> {
+pub fn lower_define(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str, &Declare>, defines_sig: &FxHashMap<&str,(&Ty,Vec<&Ty>,bool)>, globals_set: &FxHashSet<String>) -> Result<LoweredFn, String> {
     // The temp pool's shape is only known once the body has been lowered — how
     // many temps it asks for and how wide each one is — and a body that outgrows
     // its pool would write past the frame into the saved registers. So lay the
     // body out once to learn both, then again with a pool that fits. The first
     // pass's code is discarded; only the count and the widths are kept.
-    let (_, needed, sizes) = lower_define_pass(def, layouts, declares, defines_sig, globals_set, TEMP_POOL_MIN, &std::collections::HashMap::new())?;
+    //
+    // The first pass lays its pool out at the 16-byte floor, so when the body
+    // asked for no more than TEMP_POOL_MIN temps and no temp ever held more
+    // than 16 bytes, the second pass would lay out the identical frame and
+    // emit identical code — in that case the first pass *is* the shipping
+    // pass and the redundant re-lowering (half of all lowering on ordinary
+    // scalar functions) is skipped. Temps are numbered from 0 so the count
+    // is the pool size with no offset; the prologue's snapshot/sret slots
+    // live in a reserved region ahead of the pool, never inside it.
+    let (first, needed, sizes) = lower_define_pass(def, layouts, declares, defines_sig, globals_set, TEMP_POOL_MIN, &FxHashMap::default())?;
+    if (needed as usize) <= TEMP_POOL_MIN && sizes.values().all(|&v| v <= 16) {
+        return Ok(first);
+    }
     let pool = (needed as usize).max(TEMP_POOL_MIN);
     let (fnout, again, grown) = lower_define_pass(def, layouts, declares, defines_sig, globals_set, pool, &sizes)?;
     if again as usize > pool { return Err(format!("{} outgrew its temp pool: {again} temps for {pool} slots", def.name)); }
@@ -1193,28 +1268,20 @@ pub fn lower_define(def: &Define, layouts: &Layouts, declares: &HashMap<String, 
 
 const TEMP_POOL_MIN: usize = 64;
 
-fn lower_define_pass(def: &Define, layouts: &Layouts, declares: &HashMap<String, Declare>, defines_sig: &HashMap<String,(Ty,Vec<Ty>,bool)>, globals_set: &std::collections::HashSet<String>, pool: usize, tmp_sizes: &std::collections::HashMap<u32,u64>) -> Result<(LoweredFn, u32, std::collections::HashMap<u32,u64>), String> {
+fn lower_define_pass(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str, &Declare>, defines_sig: &FxHashMap<&str,(&Ty,Vec<&Ty>,bool)>, globals_set: &FxHashSet<String>, pool: usize, tmp_sizes: &FxHashMap<u32,u64>) -> Result<(LoweredFn, u32, FxHashMap<u32,u64>), String> {
     let mut asm = Asm::new();
-    // prepass: collect slots: params, allocas, SSA dests, temps created during instr lowering (named __ntmpN known only dynamically)
-    // Strategy: two-phase: first scan for slot names & sizes with a dummy counter replicating tmp creation order is fragile.
-    // Instead: allocate slots for params+allocas+SSA dests, plus a fixed pool of 64 temp slots (8..128B each sized max 128?) -- temps are aggregates up to? field temps = field size <= struct size. Pool each temp slot size = max agg size in fn capped 4096, min 16.
-    // Compute max slot size.
-    let mut slots: HashMap<String,i32> = HashMap::new();
-    let mut slot_ty: HashMap<String,Ty> = HashMap::new();
-    let mut max_sz: u64 = 16;
-    let mut scan_sz = |t: &Ty, layouts: &Layouts| -> u64 { let mut s=Vec::new(); let v=layouts.size_align(t,&mut s).0; if v>max_sz { /* updated outside */ } v };
-    let _ = &mut scan_sz;
-    let szof = |t: &Ty| -> u64 { let mut s=Vec::new(); layouts.size_align(t,&mut s).0.max(1) };
-    // An `alloca` is already its own slot and is never copied through the temp
-    // pool, so it must not size the pool: one 4 KiB buffer in a function would
-    // otherwise put 4 KiB behind every one of the pool's 320 slots.
-    for ins in def.blocks.iter().flat_map(|b| b.instrs.iter()) {
-        if matches!(ins, Instr::Alloca{..}) { continue; }
-        for (_, t) in instr_dest_ty(ins) { max_sz = max_sz.max(szof(&t)); }
-    }
+    // Prepass: collect slots for params, allocas and SSA dests, then the
+    // reserved prologue region, then the `__ntmpN` temp pool. The pool's
+    // per-slot widths come from `tmp_sizes` (empty on the counting pass,
+    // where every slot takes the 16-byte floor).
+    // Pre-size the slot tables for this body plus the pool, so a
+    // per-function map does not rehash its way up from empty.
+    let est = pool + def.params.len() + def.blocks.iter().map(|b| b.instrs.len()).sum::<usize>() + 16;
+    let mut slots: FxHashMap<String,i32> = FxHashMap::with_capacity_and_hasher(est, BuildHasherDefault::default());
+    let mut slot_ty: FxHashMap<String,Ty> = FxHashMap::with_capacity_and_hasher(est, BuildHasherDefault::default());
     // params slots (values)
     let mut frame: i32 = 0;
-    let mut alloc_slot = |slots: &mut HashMap<String,i32>, slot_ty: &mut HashMap<String,Ty>, frame: &mut i32, name: &str, ty: &Ty| {
+    let mut alloc_slot = |slots: &mut FxHashMap<String,i32>, slot_ty: &mut FxHashMap<String,Ty>, frame: &mut i32, name: &str, ty: &Ty| {
         if slots.contains_key(name) { return; }
         let mut seen=Vec::new(); let (sz, al) = layouts.size_align(ty, &mut seen);
         // A slot holds one value and is never packed beside another, while every
@@ -1234,7 +1301,11 @@ fn lower_define_pass(def: &Define, layouts: &Layouts, declares: &HashMap<String,
             Instr::Alloca{dest,ty} => alloc_slot(&mut slots,&mut slot_ty,&mut frame,dest,ty),
             _ => {}
         }
-        for (d,t) in instr_dest_ty(ins) { alloc_slot(&mut slots,&mut slot_ty,&mut frame,&d,&t); }
+        match ins {
+            Instr::Gep{dest,..} => alloc_slot(&mut slots,&mut slot_ty,&mut frame,dest,&Ty::Ptr),
+            Instr::ICmp{dest,..}|Instr::FCmp{dest,..} => alloc_slot(&mut slots,&mut slot_ty,&mut frame,dest,&Ty::I1),
+            _ => if let Some((d,t)) = instr_dest_ty(ins) { alloc_slot(&mut slots,&mut slot_ty,&mut frame,d,t); },
+        }
     } }
     // Extract/Cmpxchg dests sized from parent types (slot_ty now populated for other dests)
     {
@@ -1253,40 +1324,48 @@ fn lower_define_pass(def: &Define, layouts: &Layouts, declares: &HashMap<String,
                 _ => {}
             }
         } }
-        for (n,ty) in extra { alloc_slot(&mut slots,&mut slot_ty,&mut frame,&n,&ty); max_sz = max_sz.max(szof(&ty)); }
+        for (n,ty) in extra { alloc_slot(&mut slots,&mut slot_ty,&mut frame,&n,&ty); }
     }
     // Temp pool: each slot is sized by what the counting pass saw it hold
-    // (tmp_sizes, empty on the first pass). The first pass falls back to
-    // max_sz so its discarded code is still well-formed; the second pass --
-    // the one that ships -- sizes each slot by its own max materialized
+    // (tmp_sizes, empty on the first pass). The second pass -- the one
+    // that ships when the first does not fit -- sizes each slot by its own
+    // max materialized
     // width, so a [0;10000] array through one temp costs one wide slot, not
     // a wide slot times every temp the function asks for.
     // A slot the counting pass never materialized into holds nothing on the
     // shipping pass either (temps are created deterministically), so it gets
-    // the 16-byte floor below rather than `max_sz`: sizing every pool slot by
-    // the function's widest aggregate put 80 KiB behind each of ~100 slots
-    // for two `[i64; 10000]` locals and inflated the frame past the process
-    // stack limit. Direct writes into a temp (prologue snapshots) are
-    // recorded in `note_tmp_size` callers/`tmp_sizes` via materialization;
-    // any slot a later pass asks for more than this layout gives is a loud
-    // error in `lower_define`, never a silent overlap.
-    let tmp_base = frame;
-    let counting_pass = tmp_sizes.is_empty();
-    for i in 1..=pool {
-        let need = tmp_sizes.get(&(i as u32)).copied().unwrap_or(if counting_pass { max_sz } else { 16 }).max(16);
+    // the 16-byte floor below. Direct writes into a temp are recorded in
+    // `note_tmp_size` callers/`tmp_sizes` via materialization (the prologue
+    // snapshots no longer write into temps at all — see the reserved region
+    // below); any slot a later pass asks for more than this layout gives is
+    // a loud error in `lower_define`, never a silent overlap.
+    // Both passes use this one sizing rule, which is what makes the
+    // counting pass shippable when it fits (see `lower_define`).
+    // Reserved region first: sret pointer, then one snapshot slot per GP
+    // register and per xmm register, each at a fixed offset the prologue
+    // reads arithmetically. No temp can alias these.
+    frame += 16;
+    let sret_reserved = -frame;
+    let mut snap_gp = [0i32; 6];
+    for s in &mut snap_gp { frame += 8; *s = -frame; }
+    let mut snap_xmm = [0i32; 8];
+    for s in &mut snap_xmm { frame += 8; *s = -frame; }
+    for i in 0..pool {
+        let need = tmp_sizes.get(&(i as u32)).copied().unwrap_or(16).max(16);
         let sz = need.next_multiple_of(16).max(16) as i32;
         frame += sz;
         slots.insert(format!("__ntmp{i}"), -frame);
-        slot_ty.insert(format!("__ntmp{i}"), Ty::Array(need, Box::new(Ty::I8)));
+        // No slot_ty entry for pool slots: the only readers look up MIR
+        // variable names, and a temp is never one. (The entry used to be
+        // a boxed Array type per slot per pass for no reader.)
     }
-    let _ = (tmp_base, max_sz);
     // hidden sret / incoming aggregate param slots handled via param classification in prologue (params that are agg ptrs stored)
     frame = align_up(frame as u64, 16) as i32;
     let frame_size = frame;
     let is_main = def.name == "main";
     let ret_agg = is_main == false && is_agg_ty(&def.ret, layouts);
     let label_prefix = sanitize_label(&def.name);
-    let mut ctx = FnCtx { asm: &mut asm, layouts: Layouts{ named: layouts.named.clone() }, slots, slot_ty, frame_size, is_main, sret_off: None, ret_ty: def.ret.clone(), label_prefix: label_prefix.clone(), tmp_counter: 100, label_counter: 100, tmp_sizes: std::collections::HashMap::new(), declares: declares.clone(), defines_sig: defines_sig.clone(), globals_set: globals_set.clone(), phi_map: std::collections::HashMap::new(), cur_block: String::new(), alloca_vars: def.blocks.iter().flat_map(|b| b.instrs.iter()).filter_map(|i| if let Instr::Alloca{dest,..}=i {Some(dest.clone())} else {None}).collect() };
+    let mut ctx = FnCtx { asm: &mut asm, layouts, slots, slot_ty, sret_reserved, snap_gp, snap_xmm, frame_size, is_main, sret_off: None, ret_ty: def.ret.clone(), label_prefix: label_prefix.clone(), tmp_counter: 0, label_counter: 100, tmp_sizes: FxHashMap::default(), declares, defines_sig, globals_set, phi_map: FxHashMap::default(), cur_block: String::new(), alloca_vars: def.blocks.iter().flat_map(|b| b.instrs.iter()).filter_map(|i| if let Instr::Alloca{dest,..}=i {Some(dest.as_str())} else {None}).collect() };
     // prologue
     ctx.asm.push_r(RBP);
     ctx.asm.mov_r64_r64(RBP, RSP);
@@ -1314,22 +1393,23 @@ pub fn is_agg_ty(t: &Ty, layouts: &Layouts) -> bool {
     match t { Ty::Void|Ty::Float|Ty::Double|Ty::Ptr => false, Ty::I64|Ty::I32|Ty::I16|Ty::I8|Ty::I1 => false, Ty::I128 => true, Ty::EmptyStruct => false, _ => { let mut s=Vec::new(); layouts.size_align(t,&mut s).0 > 8 } }
 }
 pub fn is_float_ty(t: &Ty) -> bool { matches!(t, Ty::Float|Ty::Double) }
-fn instr_dest_ty(ins: &Instr) -> Vec<(String,Ty)> {
+/// The destination slot type an instruction writes, borrowed in place.
+/// `None` for instructions with no ordinary dest slot: `Gep` (a pointer)
+/// and `ICmp`/`FCmp` (an `i1`) carry literal types the caller supplies,
+/// and `Extract`/`Cmpxchg` dests are sized from their parent types in the
+/// prepass's extra loop.
+fn instr_dest_ty(ins: &Instr) -> Option<(&str, &Ty)> {
     match ins {
-        Instr::Alloca{dest,ty} => vec![(dest.clone(), ty.clone())],
-        Instr::Load{dest,ty,..} => vec![(dest.clone(), ty.clone())],
-        Instr::Gep{dest,..} => vec![(dest.clone(), Ty::Ptr)],
-        Instr::BinOp{dest,ty,..} => vec![(dest.clone(), ty.clone())],
-        Instr::ICmp{dest,..}|Instr::FCmp{dest,..} => vec![(dest.clone(), Ty::I1)],
-        Instr::Cast{dest,to,..} => vec![(dest.clone(), to.clone())],
-        Instr::Phi{dest,ty,..} => vec![(dest.clone(), ty.clone())],
-        Instr::Call{dest:Some(d),ret,..} => if matches!(ret, Ty::Void) { vec![] } else { vec![(d.clone(), ret.clone())] },
-        Instr::Select{dest,ty,..} => vec![(dest.clone(), ty.clone())],
-        Instr::Extract{dest,..} => vec![],
-        Instr::Insert{dest,ty,..} => vec![(dest.clone(), ty.clone())],
-        Instr::Cmpxchg{dest,..} => vec![],
-        Instr::AtomicRmw{dest:Some(d),val_ty,..} => vec![(d.clone(), val_ty.clone())],
-        _ => vec![],
+        Instr::Alloca{dest,ty} => Some((dest, ty)),
+        Instr::Load{dest,ty,..} => Some((dest, ty)),
+        Instr::BinOp{dest,ty,..} => Some((dest, ty)),
+        Instr::Cast{dest,to,..} => Some((dest, to)),
+        Instr::Phi{dest,ty,..} => Some((dest, ty)),
+        Instr::Call{dest:Some(d),ret,..} => if matches!(ret, Ty::Void) { None } else { Some((d, ret)) },
+        Instr::Select{dest,ty,..} => Some((dest, ty)),
+        Instr::Insert{dest,ty,..} => Some((dest, ty)),
+        Instr::AtomicRmw{dest:Some(d),val_ty,..} => Some((d, val_ty)),
+        _ => None,
     }
 }
 fn emit_prologue_params(ctx: &mut FnCtx, def: &Define, ret_agg: bool) -> Result<(),String> {
@@ -1340,20 +1420,17 @@ fn emit_prologue_params(ctx: &mut FnCtx, def: &Define, ret_agg: bool) -> Result<
     let mut gp = 0usize; let mut xp = 0usize;
     let mut stack_off: i32 = 16; // [rbp+16] first stack arg
     if ret_agg {
-        // hidden sret ptr in RDI
-        let tmp = "__nsret".to_string();
-        // allocate via slots? insert a slot name manually: use a preallocated temp slot __ntmp1 as storage
-        let o = *ctx.slots.get("__ntmp1").unwrap_or(&-8);
+        // Hidden sret ptr (incoming in RDI) goes to its reserved slot; the
+        // `__nsret` alias and `sret_off` both name that offset for the body.
+        let o = ctx.sret_reserved;
         ctx.asm.mov_mem_r64(Mem::BaseDisp(RBP,o), RDI);
-        ctx.slots.insert(tmp.clone(), o);
+        ctx.slots.insert("__nsret".to_string(), o);
         ctx.sret_off = Some(o);
         gp += 1;
     }
-    // register-save: store incoming regs into param slots; for agg params slot holds pointer (copy to slot)
-    // First snapshot all incoming regs to temp area? Param slots are distinct; storing sequentially is fine since regs read before overwrite... but storing param2 from RSI while param1 slot store uses rax only - safe. Copies use rsi/rdi/rcx! memcpy clobbers. So snapshot regs to __ntmp2.. pool first.
-    // Snapshot: for each param in order, if scalar GP -> store reg to a snapshot slot __nsnap{i} (preallocated in slots map lazily? use temp pool slots __ntmp{10+i})
-    // Simpler: two-pass: first pass record (param, class, reg) ; snapshot GP regs to R10/R11? only 2. Use stack scratch: push regs? Frame already allocated; use temp pool slots.
-    // We'll copy incoming regs into dedicated snapshot slots allocated from temp pool (names __nsnapN inserted now - but frame layout already fixed! temp pool slots are within frame, reuse distinct pool slots per param i: __ntmp{20+i} (i<100))
+    // Register-save: snapshot every used incoming reg into its reserved
+    // slot first (agg-param copies below clobber rsi/rdi/rcx), then store
+    // each param from its snapshot, or copy it in for aggregates.
     let mut plan: Vec<(String,Ty,String,i32)> = Vec::new(); // after gp/xp assignment: (kind, regname)
     let mut classes: Vec<(bool,bool,u32)> = Vec::new(); // is_float, is_agg, gp_idx_or_xmm_idx
     for (ty, name) in &def.params {
@@ -1362,18 +1439,22 @@ fn emit_prologue_params(ctx: &mut FnCtx, def: &Define, ret_agg: bool) -> Result<
         else if is_agg_ty(ty, &ctx.layouts) { classes.push((false,true,gp as u32)); gp+=1; }
         else { classes.push((false,false,gp as u32)); gp+=1; }
     }
-    // snapshot GP regs rdi,rsi,rdx,rcx,r8,r9 (only those used) into pool slots __ntmp{30+k}
+    // Snapshot the incoming GP regs (rdi,rsi,rdx,rcx,r8,r9, only those
+    // used) and xmm regs into their reserved slots, aliasing each as
+    // `__nsnap{k}` / `__nsnapx{k}` for the assignment loop below. Copying
+    // an aggregate param uses rsi/rdi/rcx, so the snapshots must land
+    // before any param is stored.
     let gp_regs = [RDI,RSI,RDX,RCX,R8,R9];
     for (k,&r) in gp_regs.iter().enumerate().take(std::cmp::min(gp,6)) {
-        let nm = format!("__nsnap{k}");
-        let slotname = format!("__ntmp{}", 30+k);
-        if let Some(&o) = ctx.slots.get(&slotname) { ctx.asm.mov_mem_r64(Mem::BaseDisp(RBP,o), r); ctx.slots.insert(nm.clone(), o); }
+        let o = ctx.snap_gp[k];
+        ctx.asm.mov_mem_r64(Mem::BaseDisp(RBP,o), r);
+        ctx.slots.insert(format!("__nsnap{k}"), o);
     }
     let xmm_regs: Vec<u32> = (0..8).collect();
     for (k,&r) in xmm_regs.iter().enumerate().take(std::cmp::min(xp,8)) {
-        let nm = format!("__nsnapx{k}");
-        let slotname = format!("__ntmp{}", 40+k);
-        if let Some(&o) = ctx.slots.get(&slotname) { ctx.asm.movsd_mem_xmm(Mem::BaseDisp(RBP,o), r); ctx.slots.insert(nm.clone(), o); }
+        let o = ctx.snap_xmm[k];
+        ctx.asm.movsd_mem_xmm(Mem::BaseDisp(RBP,o), r);
+        ctx.slots.insert(format!("__nsnapx{k}"), o);
     }
     // now assign
     let mut stk = 16i32;
@@ -2187,8 +2268,8 @@ pub struct SigInfo { pub ret: Ty, pub params: Vec<Ty>, pub variadic: bool }
 pub fn sig_of(ctx: &FnCtx, callee: &Callee, args: &[(Ty,Operand)]) -> SigInfo {
     match callee {
         Callee::Sym(name) => {
-            if let Some(d) = ctx.declares.get(name) { return SigInfo{ ret: d.ret.clone(), params: d.params.clone(), variadic: d.variadic }; }
-            if let Some((r,p,v)) = ctx.defines_sig.get(name) { return SigInfo{ ret: r.clone(), params: p.clone(), variadic: *v }; }
+            if let Some(d) = ctx.declares.get(name.as_str()) { return SigInfo{ ret: d.ret.clone(), params: d.params.clone(), variadic: d.variadic }; }
+            if let Some((r,p,v)) = ctx.defines_sig.get(name.as_str()) { return SigInfo{ ret: (*r).clone(), params: p.iter().map(|t| (**t).clone()).collect(), variadic: *v }; }
             // infer from args
             SigInfo{ ret: Ty::I64, params: args.iter().map(|(t,_)| t.clone()).collect(), variadic: false }
         }
@@ -2405,7 +2486,7 @@ fn emit_call(ctx: &mut FnCtx, dest: Option<&str>, ret: &Ty, callee: &Callee, arg
     match callee {
         Callee::Sym(name) => {
             // in-module defines: call internal label (same section, rel32 local fixup via label resolution at link within object: emit PLT32 reloc to symbol name? For internal (STB_LOCAL) symbols, object-local call: use label fixup to .text offset if defined here, else PLT32 sym reloc.
-            if ctx.defines_sig.contains_key(name) && !ctx.globals_set.contains(name) {
+            if ctx.defines_sig.contains_key(name.as_str()) && !ctx.globals_set.contains(name) {
                 // same .text: use label name = sanitize? labels are per-block within fn; cross-fn labels collide. Use sym reloc PLT32 to function symbol (linker resolves locally). Correct & simple.
                 ctx.asm.call_sym(name);
             } else {
