@@ -854,7 +854,23 @@ because they are runtime behaviour this layer deliberately does not implement:
   generic function bounded by `RangeBounds<usize>` takes every form, and the
   bound's argument settles an unsuffixed literal's element type the way rustc's
   inference does); the reading that is still refused is iterating one, because a
-  `for` here is the lowering and not a call through `IntoIterator`. A non-`Copy`
+  `for` here is the lowering and not a call through `IntoIterator`.
+  **`RangeInclusive` carries rustc's value methods too**: `start`/`end` answer
+  `&T`, `is_empty` is rustc's `!(start <= end)` — not `start > end`, which differs
+  for a NaN — `contains(&T)` is `!is_empty() && start <= *item && *item <= end`,
+  and the type is `Clone` under `T: Clone`
+  (`core_ops_range_inclusive_value`, `core_ops_range_inclusive_narrow`). The bound
+  is `PartialOrd + Copy` where rustc's `contains` is generic over the item type
+  as well, so a `RangeInclusive<String>` is refused at the borrow rather than
+  compared, and `into_inner` is **absent**: its return is `(T, T)`, and a tuple of
+  a generic parameter comes back from an inherent method here unsubstituted, so
+  declaring it would be a method that type-checks and answers the wrong type; a
+  call to one is refused by its own name.
+  A borrow of an *unsuffixed* literal (`twice(&v)` for `let v = 7`, and
+  `(1..=3).contains(&2)`) is settled by the reference's expected type, which is
+  what makes those spellings compile (`borrow_settled_by_expected`); where both
+  sides are still open, rustc's fallback decides, as it would at the end of the
+  body. A non-`Copy`
   struct read out of an
   array (`let p = ps[0]`) is a *copy* here where rustc's `E0508` refuses to move
   one out, and an index or a range bound that is not `usize` (for one, `a[k]` or `&s[0..k]` with
