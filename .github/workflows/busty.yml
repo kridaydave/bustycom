@@ -909,6 +909,16 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
+      - name: PROOF ONLY — fail this job so a partial re-run can be observed
+        # TBE-368 evidence: `gh run rerun --failed` re-runs only the jobs that
+        # failed. This step makes `selftest` one of them, so the re-run's `Take this
+        # run's build` can be watched. It stays last, after every `if: always()`
+        # upload, so both attempts exercise the uploads as well. Not for merge.
+        if: always()
+        run: |
+          echo "::error::PROOF (TBE-368): deliberate failure of the selftest job, to observe a partial re-run"
+          exit 1
+
       - name: Remove this job's scratch
         # Two workers share one 237 GB disk, so a job that walks away from its
         # object files and staged crates fills it. `always()` because a red job
