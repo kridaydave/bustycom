@@ -1,5 +1,5 @@
 // kind = "pass"
-// stdout = "drop payload\nafter default\ndrop default\ndrop default\nafter payload\ndrop payload\n"
+// stdout = "drop payload\nafter default\ndrop default\nafter payload\ndrop payload\ndrop default\n"
 // exit = 0
 //
 // `Result::unwrap_or` releases the value it does not answer with, and the order
