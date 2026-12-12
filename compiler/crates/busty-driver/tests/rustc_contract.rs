@@ -158,14 +158,14 @@ fn hello_compiles_through_cargo_with_rustc_pointing_at_bustc_and_runs() {
 #[test]
 fn an_unsupported_construct_is_a_coded_refusal_through_cargo() {
     let dir = scratch("refusal");
-    // One construct above this compiler's surface: a range is read by a `for`
-    // loop and by an index, but a range *as a value* has no type here, so the
-    // value use is the construct the refusal has to name. (A tuple pattern
-    // used to be that construct; it is implemented now.)
+    // One construct above this compiler's surface: an empty array literal has no
+    // element type to give a slot, so the literal is the construct the refusal has
+    // to name. (A range as a value and a tuple pattern used to be that construct;
+    // both are implemented now.)
     write_crate(
         &dir,
         "refusal",
-        "fn main() {\n    let mut it = (0..3).into_iter();\n    println!(\"{}\", it.next().unwrap_or(9));\n}\n",
+        "fn main() {\n    let empty: [i32; 0] = [];\n    println!(\"{}\", empty.len());\n}\n",
     );
 
     let build = cargo_build(&dir, None);
@@ -173,10 +173,37 @@ fn an_unsupported_construct_is_a_coded_refusal_through_cargo() {
     assert!(!build.status.success(), "a refused crate must not build\n{stderr}");
     assert!(stderr.contains("BUSTY002"), "the refusal carries its code; cargo prints it as error[BUSTY002]:\n{stderr}");
     assert!(
-        stderr.contains("a range used as a value"),
+        stderr.contains("an empty array literal"),
         "the refusal names the construct it met, not a generic message:\n{stderr}"
     );
     assert!(!dir.join("target/debug/refusal").exists(), "a refused crate produces no executable");
+    assert!(!stderr.contains("panicked"), "a refusal is a diagnostic, never a panic:\n{stderr}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `unwrap_or_default` on a payload whose `Default` is a body this build cannot
+/// run is a coded refusal that names the payload type. A struct with no `Default`
+/// impl at all is the same wall from the other side: rustc calls it a missing
+/// bound, this build cannot read that bound off the type, and either way the
+/// value must not be invented.
+#[test]
+fn unwrap_or_default_names_the_payload_it_cannot_default() {
+    let dir = scratch("no-default-payload");
+    write_crate(
+        &dir,
+        "no_default",
+        "struct Count {\n    n: i32,\n}\n\nfn main() {\n    let o: Option<Count> = None;\n    println!(\"{}\", o.unwrap_or_default().n);\n}\n",
+    );
+
+    let build = cargo_build(&dir, None);
+    let stderr = String::from_utf8_lossy(&build.stderr);
+    assert!(!build.status.success(), "a refused crate must not build\n{stderr}");
+    assert!(stderr.contains("BUSTY002"), "the refusal carries its code:\n{stderr}");
+    assert!(
+        stderr.contains("unwrap_or_default") && stderr.contains("Count"),
+        "the refusal names the method and the payload type it cannot default:\n{stderr}"
+    );
     assert!(!stderr.contains("panicked"), "a refusal is a diagnostic, never a panic:\n{stderr}");
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -729,6 +756,39 @@ fn include_bytes_carries_high_bytes_exactly() {
     assert_eq!(out.status.code(), Some(0), "bustc builds it: {}", String::from_utf8_lossy(&out.stderr));
     let ran = Command::new(dir.join("bb")).output().expect("the produced binary runs");
     assert_eq!(String::from_utf8_lossy(&ran.stdout), "7\n65 128 159 255\n", "the bytes are exact, 0x80/0x9f/0xff included");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same contract at the boundaries the first blob does not reach: a high byte
+/// at the *last* index, a length that is not a word multiple, and a `0xc3 0x28`
+/// pair that is not a UTF-8 sequence at all. A fold that round-tripped the file
+/// through text would either widen the buffer (0xc3 becoming 0xc3 0x83) or
+/// substitute U+FFFD's three bytes for the invalid lead; either one moves the
+/// length, and a blob whose high byte sits at the end is the one where an
+/// off-by-one in the literal's own length shows up as a value rather than a crash.
+#[test]
+fn include_bytes_carries_a_high_byte_at_the_end() {
+    let dir = scratch("include-bytes-tail");
+    let blob: [u8; 9] = [0xff, 0x00, 0xee, 0x41, 0x7f, 0xc3, 0x28, 0x9f, 0x81];
+    std::fs::write(dir.join("tail.bin"), blob).expect("the blob");
+    std::fs::write(
+        dir.join("bt.rs"),
+        "fn main() {\n    let blob = include_bytes!(\"tail.bin\");\n    println!(\"{}\", blob.len());\n    let mut i = 0;\n    while i < blob.len() {\n        println!(\"{}\", blob[i]);\n        i += 1;\n    }\n}\n",
+    )
+    .expect("a source file");
+    let out = Command::new(bustc())
+        .current_dir(&dir)
+        .args(["--crate-name", "bt", "--edition=2024", "--crate-type", "bin", "--emit=link", "-o", "bt"])
+        .arg("bt.rs")
+        .output()
+        .expect("bustc runs");
+    assert_eq!(out.status.code(), Some(0), "bustc builds it: {}", String::from_utf8_lossy(&out.stderr));
+    let ran = Command::new(dir.join("bt")).output().expect("the produced binary runs");
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout),
+        "9\n255\n0\n238\n65\n127\n195\n40\n159\n129\n",
+        "every byte is the file's own, the tail's 0x81 included"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -269,12 +269,11 @@ def _rung(lines, rustc_tree, bustc_tree, rustc_process, bustc_process):
     `VmHWM` stays below. Both are honest measurements of different things.
     """
     ratio = h2h.ratio_of([rustc_tree, rustc_tree - 40], [bustc_tree, bustc_tree - 40])
-    resolved = ratio.get("resolved", ratio["claimable"])
+    own = h2h.ratio_of([rustc_process, rustc_process - 40], [bustc_process, bustc_process - 40])
     return {
         "input": "portable:%x" % lines, "lines": lines, "status": "measured",
-        "basis": "tree", "ratio": ratio,
-        "ten_x": ("met" if ratio["claimable"] and ratio["value"] >= h2h.BAR
-                  else "missed" if resolved else "unmeasured"),
+        "basis": "tree", "ratio": ratio, "own_ratio": own,
+        "ten_x": h2h._bar(own), "tree_ten_x": h2h._bar(ratio),
         "arms": {
             "rustc": {"median_kb": rustc_tree, "process_peak_kb": [rustc_process] * 2,
                       "tree_peak_kb": [rustc_tree] * 2},
@@ -290,6 +289,22 @@ def _ladder():
             _rung(10540, 115600, 168300, 113000, 110000),
             _rung(21068, 144900, 183300, 142000, 125000),
             _rung(52735, 244200, 230300, 240000, 172000)]
+
+
+class BinRungLabels(unittest.TestCase):
+    """Two crates' entry points are both `main.rs`, so a bin rung is named for its
+    directory. Two rows labelled `bin:main` are one rung measured twice as far as
+    anything downstream can tell -- `check_bar.py` keys its record on this name."""
+
+    def test_two_main_rs_in_different_directories_get_different_names(self):
+        entries = h2h.bin_inputs([os.path.join(h2h.ROOT, "bench", "hello", "main.rs"),
+                                  os.path.join(h2h.ROOT, "bench", "workload", "main.rs")])
+        self.assertEqual([e["name"] for e in entries], ["bin:hello", "bin:workload"])
+        self.assertEqual([e["label"] for e in entries], ["hello", "workload"])
+
+    def test_a_known_spec_keeps_the_name_it_is_known_by(self):
+        entries = h2h.bin_inputs(["hello"])
+        self.assertEqual(entries[0]["name"], "bin:hello")
 
 
 class ScalingFromMeasuredRungs(unittest.TestCase):

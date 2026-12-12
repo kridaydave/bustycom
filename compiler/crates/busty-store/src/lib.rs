@@ -931,6 +931,13 @@ pub enum ElemTy {
     /// payload type to hold, and so that `["-c", "exit 3"]` is an array a
     /// `Command::args` can be handed.
     Str,
+    /// `&[u8]`: the pointer and length a byte slice is, the same two words a
+    /// `&str` is. It exists so that a byte-walking API can answer the bytes it
+    /// walked — `[u8]::strip_prefix` answers `Option<&[u8]>` in rustc, and with
+    /// no element for it the answer had to be held as `Option<&str>`, which no
+    /// caller can then read as bytes. Only the immutable view: a `&mut [u8]`
+    /// payload is a shape no crate in the reference tree asks for.
+    Bytes,
     /// A tuple, by its row in [`Store::tuples`]: `Vec<(u128, u64)>` and
     /// `[(u128, u64); 2]` are elements this build lays out, because the row holds
     /// the element types their own layout is walked from.
@@ -946,6 +953,11 @@ pub enum ElemTy {
     /// templates; instantiation substitutes the binding (or the `OptRef` it
     /// becomes when the binding is a reference), so nothing downstream sees one.
     Assoc(u32),
+    /// A generic parameter as an element: `Option<T>` in a template, which the
+    /// prelude's own `impl<T> Option<T>` writes. Like [`ElemTy::Assoc`] it
+    /// exists only in templates; instantiation substitutes the argument, so a
+    /// settled `Ty::Option` never carries one.
+    Param(u32),
 }
 
 impl ElemTy {
@@ -959,9 +971,11 @@ impl ElemTy {
             Ty::Adt(def) => Some(ElemTy::Adt(def)),
             Ty::Tuple(index) => Some(ElemTy::Tuple(index)),
             Ty::Str => Some(ElemTy::Str),
+            Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false } => Some(ElemTy::Bytes),
             Ty::IntVar(index) => Some(ElemTy::IntVar(index)),
             Ty::FloatVar(index) => Some(ElemTy::FloatVar(index)),
             Ty::Assoc(index) => Some(ElemTy::Assoc(index)),
+            Ty::Param(index) => Some(ElemTy::Param(index)),
             _ => None,
         }
     }
@@ -975,15 +989,17 @@ impl ElemTy {
             ElemTy::Adt(def) => Ty::Adt(def),
             ElemTy::Tuple(index) => Ty::Tuple(index),
             ElemTy::Str => Ty::Str,
+            ElemTy::Bytes => Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false },
             ElemTy::IntVar(index) => Ty::IntVar(index),
             ElemTy::FloatVar(index) => Ty::FloatVar(index),
             ElemTy::Assoc(index) => Ty::Assoc(index),
+            ElemTy::Param(index) => Ty::Param(index),
         }
     }
 
     /// Whether the checker still has to settle this element.
     pub fn is_open(self) -> bool {
-        matches!(self, ElemTy::IntVar(_) | ElemTy::FloatVar(_))
+        matches!(self, ElemTy::IntVar(_) | ElemTy::FloatVar(_) | ElemTy::Param(_))
     }
 
     /// How a diagnostic names the element. A struct's name is the caller's, as

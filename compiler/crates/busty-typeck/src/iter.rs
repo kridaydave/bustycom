@@ -193,7 +193,7 @@ impl<'a> Checker<'a> {
         };
         let start = self.check_expr(start, None)?;
         let end = self.check_expr(end, Some(self.representative(start.ty)))?;
-        let var_ty = self.representative(start.ty);
+        let mut var_ty = self.representative(start.ty);
         // `into_iter` materialises the range into a vector of its element
         // type, and an open integer variable does not name one: the value
         // path refuses the range by name rather than letting
@@ -201,6 +201,14 @@ impl<'a> Checker<'a> {
         // needs no element type of its own and is left to the chain.
         if name == "into_iter" && matches!(var_ty, Ty::IntVar(_)) {
             return Ok(None);
+        }
+        // `rev` materialises too — it reverses a vector, not the counter — so an
+        // unsuffixed range's open integer has to become the width rustc gives it
+        // before the vector is built. Without this `(0..3).rev()` reached codegen
+        // as an open `Vec<{integer}>` and was answered with `BUSTY001`, the code
+        // that means the compiler broke, on a program rustc runs.
+        if name == "rev" && matches!(var_ty, Ty::IntVar(_)) && self.unify(var_ty, Ty::Int(IntTy::I32)).is_some() {
+            var_ty = Ty::Int(IntTy::I32);
         }
         if !matches!(var_ty, Ty::Int(_) | Ty::IntVar(_)) {
             refusal(self.diags, span, &format!("an iterator over a range of `{}`", self.shown(var_ty)));
@@ -414,10 +422,16 @@ match name.as_str() {
             let local = match &value.kind {
                 TExprKind::Local(local) => *local,
                 TExprKind::Read { place } if place.projections.is_empty() => place.local,
-                // A vector that is a field has no binding to empty, and the loop
-                // would free a buffer the field still names.
+                // A vector that is a field, or the temporary a materialising step
+                // built (`(0..3).rev().into_iter()`), has no binding to empty — the
+                // loop would free a buffer the field (or the expression that made it)
+                // still names.
                 _ => {
-                    refusal(self.diags, span, "iterating a vector held in a field of a place, by value");
+                    refusal(
+                        self.diags,
+                        span,
+                        "an `into_iter()` by value on a vector that is not a name (a field of a place, or the temporary a chain materialised), which has no binding to empty",
+                    );
                     return Err(());
                 }
             };
@@ -615,7 +629,7 @@ match name.as_str() {
     /// An element with every inference variable settled: what the loops' locals and
     /// the vectors between them are typed by. rustc's fallback (`i32`, `f64`) is
     /// what an element nothing constrained becomes.
-    fn settle_elem(&mut self, elem: ElemTy) -> ElemTy {
+    pub(crate) fn settle_elem(&mut self, elem: ElemTy) -> ElemTy {
         if !elem.is_open() {
             return elem;
         }
@@ -1242,7 +1256,7 @@ fn read(local: LocalId, ty: Ty, span: Span) -> TExpr {
     TExpr { ty, span, kind: TExprKind::Local(local) }
 }
 
-fn place(local: LocalId) -> TPlace {
+pub(crate) fn place(local: LocalId) -> TPlace {
     TPlace { local, projections: Vec::new() }
 }
 

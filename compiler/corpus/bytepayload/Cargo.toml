@@ -1,0 +1,7 @@
+# A two-crate workspace whose library answers an `Option<&[u8]>`: the payload's
+# element is written into the library's metadata and read back by the binary, so a
+# payload recorded as anything but a byte slice shows up here (see
+# `crates/busty-driver/tests/byte_payload_cross_crate.rs`).
+[workspace]
+members = ["dep", "app"]
+resolver = "2"

@@ -65,6 +65,14 @@ Reps are interleaved and the order alternates (`rustc` then `bustc`, then
 together instead of charging one of them. The ratio is the median of the paired
 per-rep ratios with the observed range beside it.
 
+Two ratios are recorded per measured row, with the basis named on each. `ratio` is the
+whole tree -- the compiler plus every process it spawned -- and that is what a build
+costs. `own_ratio` is the compiler process's own `VmHWM`, paired the same way, and that
+is what the compiler costs. `ten_x` reads the own basis, because the bar this repository
+stands on is a compiler bar; `tree_ten_x` carries the whole-tree verdict beside it, so a
+`bin` rung's link-path floor is stated rather than folded into a number it does not
+belong in. On a lib rung the two agree by construction: nothing is spawned.
+
 A ratio is only reported when it clears the instrument's noise. The floor is the
 larger of the two arms' run-to-run spread (1.4826 x MAD, the statistic
 `stats.compare` calls `noise_floor_abs`) and their full observed ranges, carried
@@ -367,7 +375,15 @@ def bin_inputs(specs):
             digest = hashlib.sha256(f.read()).hexdigest()
         with open(path) as f:
             lines = len(f.readlines())
-        label = spec if spec in BIN_SOURCES else os.path.splitext(os.path.basename(path))[0]
+        # A rung is named for the directory that holds it when its file is `main.rs`:
+        # two crates' entry points are both `main`, and two rows labelled `bin:main`
+        # are one rung measured twice as far as anything downstream can tell.
+        if spec in BIN_SOURCES:
+            label = spec
+        elif os.path.basename(path) == "main.rs":
+            label = os.path.basename(os.path.dirname(os.path.abspath(path)))
+        else:
+            label = os.path.splitext(os.path.basename(path))[0]
         out.append({"name": "bin:%s" % label, "kind": "bin", "label": label,
                     "crate_type": "bin", "children": True, "lines": lines, "files": 1,
                     "dir": os.path.dirname(path), "path": path, "sha256": digest,
@@ -753,15 +769,21 @@ def measure(entries, bustc, reps, warmup, out_dir, timeout, budget, deadline,
             basis = "tree" if _tree_basis(row["arms"]) else "process"
             row["basis"] = basis
             row["ratio"] = ratio_of(*_peaks(row["arms"], basis))
+            # Two bases and two ratios, both recorded, because they answer two
+            # questions: the whole tree is what a build costs, the process peak is
+            # what the compiler costs. The standing bar is a compiler bar, so
+            # `ten_x` reads the own basis and `tree_ten_x` keeps the whole-tree
+            # verdict beside it -- a rung that links cannot carry a child into a
+            # claim about a compiler, and a rung that links nothing has one number.
+            row["own_ratio"] = ratio_of(*_peaks(row["arms"], "process"))
             if attribute:
                 row["attribution"] = attribution(entry, bustc,
                                                  os.path.join(sub, "attribution"), timeout)
             # "missed" needs a resolved difference, not a claimable one: a ratio
             # that says bustc is above rustc was measured, and calling it
             # "unmeasured" hides the one result a reader most needs to see.
-            resolved = row["ratio"].get("resolved", row["ratio"]["claimable"])
-            row["ten_x"] = ("met" if row["ratio"]["claimable"] and row["ratio"]["value"] >= BAR
-                            else "missed" if resolved else "unmeasured")
+            row["ten_x"] = _bar(row["own_ratio"])
+            row["tree_ten_x"] = _bar(row["ratio"])
         else:
             row["ratio"] = None
             row["ten_x"] = "unmeasurable"
@@ -769,6 +791,20 @@ def measure(entries, bustc, reps, warmup, out_dir, timeout, budget, deadline,
         if outcome == "budget":
             break
     return rows
+
+
+def _bar(ratio):
+    """`met` / `missed` / `unmeasured` for one ratio, and never a zero for silence.
+
+    "missed" needs a resolved difference, not a claimable one: a ratio that says
+    bustc is above rustc was measured, and calling it "unmeasured" hides the one
+    result a reader most needs to see.
+    """
+    if not ratio:
+        return "unmeasurable"
+    resolved = ratio.get("resolved", ratio.get("claimable"))
+    return ("met" if ratio.get("claimable") and ratio["value"] >= BAR
+            else "missed" if resolved else "unmeasured")
 
 
 def _tree_basis(arms):
@@ -1011,12 +1047,14 @@ def gate(rows):
 
 def summary_of(rows):
     measured = [r for r in rows if r["status"] == "measured"]
-    claimable = [r for r in measured if r["ratio"] and r["ratio"]["claimable"]]
-    resolved = [r for r in measured if r["ratio"]
-                and r["ratio"].get("resolved", r["ratio"]["claimable"])]
+    # The bar is a compiler bar, so the verdict reads the compiler's own peak and
+    # never the tree a linker grew. `tree_ten_x` on each row carries the other one.
+    claimable = [r for r in measured if (r.get("own_ratio") or {}).get("claimable")]
+    resolved = [r for r in measured if (r.get("own_ratio") or {})
+                and r["own_ratio"].get("resolved", r["own_ratio"]["claimable"])]
     refused = [r for r in rows if r["status"] == "refused"]
     timed_out = [r for r in rows if r["status"] == "timeout"]
-    met = [r for r in claimable if r["ratio"]["value"] >= BAR]
+    met = [r for r in claimable if r["own_ratio"]["value"] >= BAR]
     if claimable and len(met) == len(claimable):
         verdict = "met"
     elif resolved:
@@ -1030,17 +1068,19 @@ def summary_of(rows):
     elif not resolved:
         detail = "no measured ratio cleared the noise floor"
     elif len(met) != len(claimable):
-        detail = ("%d of %d resolved rows are in bustc's favour and at or above %gx; the "
-                  "rest resolved with bustc's peak at or above rustc's"
-                  % (len(met), len(claimable), BAR))
+        detail = ("%d of %d resolved rows are in bustc's favour and at or above %gx on the "
+                  "compiler's own peak; the rest resolved with bustc's own peak at or above "
+                  "rustc's" % (len(met), len(claimable), BAR))
     else:
-        detail = "%d of %d claimable rows at or above %gx" % (len(met), len(claimable), BAR)
+        detail = ("%d of %d claimable rows at or above %gx on the compiler's own peak"
+                  % (len(met), len(claimable), BAR))
     return {
         "inputs": len(rows), "measured": len(measured), "claimable": len(claimable),
         "resolved": len(resolved),
         "refused": len(refused), "timed_out": len(timed_out),
         "failed": len([r for r in rows if r["status"] == "failed"]),
         "bar": BAR,
+        "basis": "process",
         "ten_x": verdict,
         "detail": detail,
         "wall_gated": False,
@@ -1140,25 +1180,28 @@ def render(payload):
                     "true" if noise.get("can_claim_differences") else "false",
                     payload.get("reps"), payload.get("warmup")))
     lines.append("")
-    lines.append("| input | lines | rustc peak | bustc peak | ratio | range | status |")
-    lines.append("|---|---:|---:|---:|---:|---|---|")
+    lines.append("| input | lines | rustc peak | bustc peak | ratio (own) | range | "
+                 "tree ratio | status |")
+    lines.append("|---|---:|---:|---:|---:|---|---:|---|")
     for row in rows:
         rr = row["arms"]["rustc"].get("median_mb")
         bb = None if row["arms"]["bustc"].get("partial") else row["arms"]["bustc"].get("median_mb")
-        ratio = (row.get("ratio") or {}).get("value")
-        rng = (row.get("ratio") or {}).get("range")
+        ratio = (row.get("own_ratio") or row.get("ratio") or {}).get("value")
+        rng = (row.get("own_ratio") or row.get("ratio") or {}).get("range")
+        tree = (row.get("ratio") or {}).get("value")
         status = row["status"]
         if status in ("refused", "timeout"):
             status = ("%s: %s" % (status, _stop_line(row))).replace("|", "/")
             status = status[:100] + "..." if len(status) > 100 else status
         elif ratio is None:
             status = "unmeasured"
-        lines.append("| %s | %d | %s | %s | %s | %s | %s |"
+        lines.append("| %s | %d | %s | %s | %s | %s | %s | %s |"
                      % (row["input"], row["lines"],
                         "-" if not rr else "%.1f MB" % rr,
                         "-" if not bb else "%.1f MB" % bb,
                         "-" if not ratio else "%.2fx" % ratio,
                         "-" if not rng else "%.2f-%.2f" % tuple(rng),
+                        "-" if not tree else "%.2fx" % tree,
                         status))
     lines.extend(_scaling_lines(payload))
     lines.append("")
@@ -1178,16 +1221,20 @@ def _text(payload):
         return "error: %s" % payload["error"]
     for row in payload.get("rows") or []:
         rr, bb = row["arms"]["rustc"], row["arms"]["bustc"]
-        ratio = (row.get("ratio") or {}).get("value")
+        own = (row.get("own_ratio") or {}).get("value")
+        tree = (row.get("ratio") or {}).get("value")
         bustc_cell = "-" if bb.get("partial") or not bb.get("median_mb") else "%.1f" % bb["median_mb"]
-        out.append("%-14s %7d lines  rustc %8s MB  bustc %8s MB  ratio %s  %s"
+        out.append("%-14s %7d lines  rustc %8s MB  bustc %8s MB  own %s  tree %s  %s"
                    % (row["input"], row["lines"],
                       "-" if not rr.get("median_mb") else "%.1f" % rr["median_mb"],
-                      bustc_cell, "-" if not ratio else "%.2fx" % ratio, row["status"]))
+                      bustc_cell, "-" if not own else "%.2fx" % own,
+                      "-" if not tree else "%.2fx" % tree, row["status"]))
         if row["status"] in ("refused", "timeout"):
             out.append("               %s: %s" % (row["status"], _stop_line(row)))
-        elif row.get("ratio") and row["ratio"].get("refused"):
-            out.append("               ratio refused: %s" % row["ratio"]["refused"])
+        elif (row.get("own_ratio") or {}).get("refused"):
+            out.append("               own ratio refused: %s" % row["own_ratio"]["refused"])
+        if (row.get("ratio") or {}).get("refused") and (row.get("ratio") or {}).get("resolved"):
+            out.append("               tree ratio refused: %s" % row["ratio"]["refused"])
     s = payload.get("summary") or {}
     out.append("%s: %s" % (s.get("ten_x"), s.get("detail")))
     scaling = payload.get("scaling")

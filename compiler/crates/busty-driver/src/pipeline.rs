@@ -196,25 +196,42 @@ pub mod core {
     /// vector kernel can name the type in a signature, a field or an associated
     /// type, and stops where it asks to *use* one instead of at its first line.
     ///
-    /// What is not here is any operation, and that is deliberate. This backend
-    /// emits no SIMD, so `_mm_add_epi64` written here could only be a scalar
-    /// emulation wearing the name of an instruction; a caller would have no way
-    /// to tell a correct answer from a wrong one, which is a silent miscompile,
-    /// while a clean refusal is a wall the campaign can remove when the backend
-    /// grows the instruction. The same rule refuses
-    /// `#[target_feature(enable = "sse2")]` — the attribute every vector kernel
-    /// in these crates is gated on — by name, so a crate that owns an SSE2 kernel
-    /// stops where it asks for the feature rather than where it calls through it.
+    /// The **integer** operations below are source, and they are exact. This
+    /// backend emits no SIMD, so each one is the lane arithmetic the instruction
+    /// performs written over the value's two 64-bit halves: a lane-wise add here
+    /// and a lane-wise `paddq` on the hardware answer the same 16 bytes for every
+    /// input, because an integer op has no rounding and no lane undefined. That
+    /// is the whole difference between these and the float ones, which are
+    /// **absent**: a float op's result at a rounding boundary is what the
+    /// instruction decides and this backend decides nothing there, so
+    /// `_mm_add_ps` and `_mm_mul_pd` have no spelling here and a crate that
+    /// imports one is refused at the import with the intrinsic's own name in the
+    /// message. The same holds for every integer op outside the set below, sse4.1
+    /// ones included (`_mm_shuffle_epi8`, `_mm_insert_epi64`, `_mm_mullo_epi32`,
+    /// `_mm_srli_epi32`, `_mm_storeu_si128`).
+    ///
+    /// The set is closed over what an sse2 vector kernel calls when sse4.1 is not
+    /// advertised — the sixteen-op path `zmij` takes at its `src/lib.rs:1042..1340`
+    /// — and nothing more, so it is a subset that can be read in one screen and
+    /// checked lane by lane. `#[target_feature(enable = "sse2")]` is still
+    /// refused by name: the attribute promises the *code generator* will use the
+    /// feature and this one does not, so a crate that owns an sse2 kernel gate is
+    /// a wall at the attribute until the backend does.
     ///
     /// Each type is what rustc's `#[repr(simd)]` version is: the same width and
     /// the same alignment, from the same fields, so `size_of` and `align_of` answer
     /// 16, 32, 16 and 16 in both compilers and a struct that holds one is padded
-    /// and aligned identically. The fields are private and no constructor exists,
-    /// so no value of one can be built, loaded or stored here except by
-    /// `mem::transmute`, which is byte order for byte order.
+    /// and aligned identically. `__m128i` is `Copy`, as rustc's is, because every
+    /// operation below takes and returns one by value, and every operation is
+    /// declared `unsafe fn` as rustc's is. The signature is the faithful part: this
+    /// build's checker enforces `unsafe` at the operation — a raw read, a
+    /// `get_unchecked` — and not at the call, so a call written outside an
+    /// `unsafe` block is accepted here where rustc answers `E0133`. The corpus
+    /// cases wrap every call, which is the spelling both compilers accept.
     pub mod arch {
         pub mod x86_64 {
             #[repr(C, align(16))]
+            #[derive(Clone, Copy)]
             pub struct __m128i {
                 lo: i64,
                 hi: i64,
@@ -240,6 +257,202 @@ pub mod core {
             pub struct __m128d {
                 a: f64,
                 b: f64,
+            }
+
+            /// One 64-bit half of a value: `which` is 0 for the low half, which
+            /// holds lanes 0.. of every narrower width.
+            fn half(v: __m128i, which: i32) -> u64 {
+                if which == 0 {
+                    v.lo as u64
+                } else {
+                    v.hi as u64
+                }
+            }
+
+            fn with_half(v: __m128i, which: i32, bits: u64) -> __m128i {
+                if which == 0 {
+                    __m128i { lo: bits as i64, hi: v.hi }
+                } else {
+                    __m128i { lo: v.lo, hi: bits as i64 }
+                }
+            }
+
+            /// Lane `index` of `width` bits, zero extended, numbered from the
+            /// least significant end of the whole 128-bit value — SSE2's order,
+            /// where lane 0 of an `epi32` is the lowest 32 bits.
+            fn lane(v: __m128i, index: i32, width: i32) -> u64 {
+                let bit = width * index;
+                let which = bit / 64;
+                let off = (bit - which * 64) as u64;
+                let mask = (1u64 << (width as u64)) - 1;
+                (half(v, which) >> off) & mask
+            }
+
+            /// The same value with lane `index` replaced by the low `width` bits
+            /// of `x`; every other bit is left as it was.
+            fn with_lane(v: __m128i, index: i32, width: i32, x: u64) -> __m128i {
+                let bit = width * index;
+                let which = bit / 64;
+                let off = (bit - which * 64) as u64;
+                let mask = ((1u64 << (width as u64)) - 1) << off;
+                let word = (half(v, which) & !mask) | ((x << off) & mask);
+                with_half(v, which, word)
+            }
+
+            /// A shift count the way an `imm8` op reads it: `0` shifts by
+            /// nothing and anything at or past the lane's width zeroes the lane.
+            fn count(imm: i32, width: i32) -> u64 {
+                if imm <= 0 {
+                    0
+                } else if imm >= width {
+                    width as u64
+                } else {
+                    imm as u64
+                }
+            }
+
+            fn shift_lanes(a: __m128i, imm: i32, width: i32, left: bool) -> __m128i {
+                let by = count(imm, width);
+                let mut out = __m128i { lo: 0, hi: 0 };
+                let mut i = 0;
+                while i < 128 / width {
+                    let x = lane(a, i, width);
+                    let y = if by >= width as u64 {
+                        0
+                    } else if left {
+                        x << by
+                    } else {
+                        x >> by
+                    };
+                    out = with_lane(out, i, width, y);
+                    i += 1;
+                }
+                out
+            }
+
+            pub unsafe fn _mm_setzero_si128() -> __m128i {
+                __m128i { lo: 0, hi: 0 }
+            }
+
+            pub unsafe fn _mm_set_epi64x(e1: i64, e0: i64) -> __m128i {
+                __m128i { lo: e0, hi: e1 }
+            }
+
+            pub unsafe fn _mm_set1_epi64x(a: i64) -> __m128i {
+                __m128i { lo: a, hi: a }
+            }
+
+            pub unsafe fn _mm_cvtsi128_si64(a: __m128i) -> i64 {
+                a.lo
+            }
+
+            pub unsafe fn _mm_add_epi64(a: __m128i, b: __m128i) -> __m128i {
+                __m128i { lo: a.lo.wrapping_add(b.lo), hi: a.hi.wrapping_add(b.hi) }
+            }
+
+            pub unsafe fn _mm_or_si128(a: __m128i, b: __m128i) -> __m128i {
+                __m128i { lo: a.lo | b.lo, hi: a.hi | b.hi }
+            }
+
+            pub unsafe fn _mm_srli_epi64(a: __m128i, imm: i32) -> __m128i {
+                let by = count(imm, 64);
+                let l = if by >= 64 { 0 } else { (a.lo as u64) >> by };
+                let h = if by >= 64 { 0 } else { (a.hi as u64) >> by };
+                __m128i { lo: l as i64, hi: h as i64 }
+            }
+
+            pub unsafe fn _mm_sub_epi16(a: __m128i, b: __m128i) -> __m128i {
+                let mut out = __m128i { lo: 0, hi: 0 };
+                let mut i = 0;
+                while i < 8 {
+                    out = with_lane(out, i, 16, lane(a, i, 16).wrapping_sub(lane(b, i, 16)));
+                    i += 1;
+                }
+                out
+            }
+
+            pub unsafe fn _mm_mullo_epi16(a: __m128i, b: __m128i) -> __m128i {
+                let mut out = __m128i { lo: 0, hi: 0 };
+                let mut i = 0;
+                while i < 8 {
+                    out = with_lane(out, i, 16, lane(a, i, 16) * lane(b, i, 16));
+                    i += 1;
+                }
+                out
+            }
+
+            pub unsafe fn _mm_mulhi_epu16(a: __m128i, b: __m128i) -> __m128i {
+                let mut out = __m128i { lo: 0, hi: 0 };
+                let mut i = 0;
+                while i < 8 {
+                    out = with_lane(out, i, 16, (lane(a, i, 16) * lane(b, i, 16)) >> 16);
+                    i += 1;
+                }
+                out
+            }
+
+            /// The low 32 bits of lanes 0 and 2, multiplied as unsigned into the
+            /// full 64-bit lanes 0 and 2: lanes 1 and 3 are the high halves and
+            /// answer zero.
+            pub unsafe fn _mm_mul_epu32(a: __m128i, b: __m128i) -> __m128i {
+                __m128i {
+                    lo: (lane(a, 0, 32) * lane(b, 0, 32)) as i64,
+                    hi: (lane(a, 2, 32) * lane(b, 2, 32)) as i64,
+                }
+            }
+
+            pub unsafe fn _mm_cmpgt_epi8(a: __m128i, b: __m128i) -> __m128i {
+                let mut out = __m128i { lo: 0, hi: 0 };
+                let mut i = 0;
+                while i < 16 {
+                    if (lane(a, i, 8) as u8 as i8) > (lane(b, i, 8) as u8 as i8) {
+                        out = with_lane(out, i, 8, 255);
+                    }
+                    i += 1;
+                }
+                out
+            }
+
+            /// One bit per byte, bit `i` set when byte `i`'s top bit is.
+            pub unsafe fn _mm_movemask_epi8(a: __m128i) -> i32 {
+                let mut mask = 0;
+                let mut i = 0;
+                while i < 16 {
+                    mask = mask | (((lane(a, i, 8) >> 7) as i32) << i);
+                    i += 1;
+                }
+                mask
+            }
+
+            /// Result lane `j` is lane `(imm >> 2j) & 3` of `a`, for all four
+            /// 32-bit lanes.
+            pub unsafe fn _mm_shuffle_epi32(a: __m128i, imm: i32) -> __m128i {
+                let mut out = __m128i { lo: 0, hi: 0 };
+                let mut j = 0;
+                while j < 4 {
+                    let from = ((imm as u32) >> (2 * j as u32)) as i32 & 3;
+                    out = with_lane(out, j, 32, lane(a, from, 32));
+                    j += 1;
+                }
+                out
+            }
+
+            pub unsafe fn _mm_slli_epi16(a: __m128i, imm: i32) -> __m128i {
+                shift_lanes(a, imm, 16, true)
+            }
+
+            pub unsafe fn _mm_slli_epi32(a: __m128i, imm: i32) -> __m128i {
+                shift_lanes(a, imm, 32, true)
+            }
+
+            pub unsafe fn _mm_srli_epi16(a: __m128i, imm: i32) -> __m128i {
+                shift_lanes(a, imm, 16, false)
+            }
+
+            /// A 16-byte aligned load. The pointer is the caller's promise, as in
+            /// rustc: this build reads the two halves and checks no alignment.
+            pub unsafe fn _mm_load_si128(p: *const __m128i) -> __m128i {
+                *p
             }
         }
     }
@@ -989,6 +1202,120 @@ pub mod core {
         }
     }
 
+    // `core::ops`: the range types and the bound that describes them.
+    //
+    // The operator traits are not written here — this build materialises one row
+    // per operator on demand (`Add`, `Sub`, …) rather than declaring them — so
+    // this module holds the range surface, which is ordinary Rust: a range is a
+    // struct of two endpoints, and `RangeBounds` is the trait whose two methods
+    // answer them as `Bound<&T>`.
+    //
+    // `Bound` is the enum rustc declares, in rustc's variant order, so a program
+    // that matches on `start_bound()` reads the same three answers. `Unbounded`
+    // is what `..`, `a..` and `..b` answer on the side they leave open.
+    //
+    // `RangeInclusive` keeps rustc's third field (`exhausted`) and its private
+    // fields: a `for` loop over one toggles that flag in rustc, and this build
+    // never iterates a range *value*, so the field is declared to make the layout
+    // and the constructor's shape the same and is never read.
+    pub mod ops {
+        pub enum Bound<T> {
+            Included(T),
+            Excluded(T),
+            Unbounded,
+        }
+
+        pub trait RangeBounds<T> {
+            fn start_bound(&self) -> Bound<&T>;
+            fn end_bound(&self) -> Bound<&T>;
+        }
+
+        pub struct Range<T> {
+            pub start: T,
+            pub end: T,
+        }
+
+        pub struct RangeFrom<T> {
+            pub start: T,
+        }
+
+        pub struct RangeTo<T> {
+            pub end: T,
+        }
+
+        pub struct RangeToInclusive<T> {
+            pub end: T,
+        }
+
+        pub struct RangeInclusive<T> {
+            start: T,
+            end: T,
+            exhausted: bool,
+        }
+
+        pub struct RangeFull {}
+
+        impl<T> RangeBounds<T> for Range<T> {
+            fn start_bound(&self) -> Bound<&T> {
+                Bound::Included(&self.start)
+            }
+
+            fn end_bound(&self) -> Bound<&T> {
+                Bound::Excluded(&self.end)
+            }
+        }
+
+        impl<T> RangeBounds<T> for RangeFrom<T> {
+            fn start_bound(&self) -> Bound<&T> {
+                Bound::Included(&self.start)
+            }
+
+            fn end_bound(&self) -> Bound<&T> {
+                Bound::Unbounded
+            }
+        }
+
+        impl<T> RangeBounds<T> for RangeTo<T> {
+            fn start_bound(&self) -> Bound<&T> {
+                Bound::Unbounded
+            }
+
+            fn end_bound(&self) -> Bound<&T> {
+                Bound::Excluded(&self.end)
+            }
+        }
+
+        impl<T> RangeBounds<T> for RangeToInclusive<T> {
+            fn start_bound(&self) -> Bound<&T> {
+                Bound::Unbounded
+            }
+
+            fn end_bound(&self) -> Bound<&T> {
+                Bound::Included(&self.end)
+            }
+        }
+
+        impl<T> RangeBounds<T> for RangeInclusive<T> {
+            fn start_bound(&self) -> Bound<&T> {
+                Bound::Included(&self.start)
+            }
+
+            fn end_bound(&self) -> Bound<&T> {
+                Bound::Included(&self.end)
+            }
+        }
+
+        impl<T> RangeBounds<T> for RangeFull {
+            fn start_bound(&self) -> Bound<&T> {
+                Bound::Unbounded
+            }
+
+            fn end_bound(&self) -> Bound<&T> {
+                Bound::Unbounded
+            }
+        }
+    }
+
     // `core::marker`: the auto traits a crate binds with an `unsafe impl`. rustc
     // derives both for every type whose fields are likewise, so an `unsafe impl`
     // exists to *remove* that implicit promise rather than add one; this build has
@@ -999,6 +1326,28 @@ pub mod core {
         pub trait Send {}
 
         pub trait Sync {}
+
+        /// `core::marker::PhantomData<T>`: the name a struct gives a type or a
+        /// lifetime it holds no value of. It is a unit struct here as in rustc —
+        /// `PhantomData` is a value and `PhantomData<X>` a type — so a field of it
+        /// occupies no bytes and is laid out the way `()` is (resolve's
+        /// `zero_sized_uses_are_plain` admits it for exactly this reason).
+        ///
+        /// The declaration carries no `?Sized` bound, because this build has no
+        /// sizedness bound to write; `PhantomData<[u8]>` is the one shape a caller
+        /// writes without a reference, and nothing here holds a value of it.
+        pub struct PhantomData<T>;
+
+        // rustc's marker is `Copy` and `Clone` for every `T`, and a struct that
+        // derives either over a `PhantomData` field needs the bound to hold
+        // (`memchr`'s `Iter` derives `Clone`).
+        impl<T> Copy for PhantomData<T> {}
+
+        impl<T> Clone for PhantomData<T> {
+            fn clone(&self) -> PhantomData<T> {
+                PhantomData
+            }
+        }
     }
 
     // `core::iter`: the trait a `for` loop and `Vec::from_iter` name. rustc's
@@ -1024,6 +1373,42 @@ pub mod core {
             type Item;
             type IntoIter;
             fn into_iter(self) -> Self::IntoIter;
+        }
+
+        /// `core::iter::DoubleEndedIterator`: the trait a walk from the end names,
+        /// with `next_back` as the required method. `DoubleEndedIterator: Iterator`
+        /// as rustc declares it, so `Self::Item` is the iterator's own item and an
+        /// `impl DoubleEndedIterator for T` without an `impl Iterator for T` is the
+        /// bound failure rustc reports.
+        pub trait DoubleEndedIterator: Iterator {
+            fn next_back(&mut self) -> Option<Self::Item>;
+        }
+
+        /// `core::iter::FusedIterator`: a marker, and only a marker. It promises
+        /// that a spent iterator keeps answering `None`; this build makes no use of
+        /// the promise, and a bound on it is satisfied by an `impl` that writes
+        /// nothing — which is exactly what rustc's own `impl`s write.
+        pub trait FusedIterator: Iterator {}
+
+        /// `core::iter::Rev`: the adapter a reversed walk is named by, holding the
+        /// iterator it reverses. It is a declaration and not a lowering of its own —
+        /// `Rev<I>` is walked from the end by calling `I::next_back`, which the
+        /// checker does when a `for` loop's iterable is one, and `.rev()` over a type
+        /// with its own `impl DoubleEndedIterator` is the checker building this value.
+        ///
+        /// `into_inner` is public because the checker's desugaring names it: a `for`
+        /// loop over a `Rev<I>` binds the inner iterator, and rustc reaches the same
+        /// place through `Rev`'s own `impl Iterator`, whose body this build cannot
+        /// write — a generic impl's signature may not mention `I::Item` (see the
+        /// refusal for a projection over a type the instantiation does not settle).
+        pub struct Rev<I> {
+            iter: I,
+        }
+
+        impl<I> Rev<I> {
+            pub fn into_inner(self) -> I {
+                self.iter
+            }
         }
 
 
@@ -1243,6 +1628,48 @@ pub mod core {
         pub trait Error: Debug + Display {
             fn description(&self) -> &str;
         }
+    }
+
+    // The names a crate reaches through `core` that this build declares elsewhere.
+    //
+    // rustc's `core` is where `Result` is *declared* and `std` is the re-export;
+    // this build declares it once, in the `std` source beside this one. The two
+    // spellings must still be one item, so it is a `pub use` and not a second
+    // declaration: a re-export names the same `DefId`, and a copy would be a
+    // different type under a different path — `use core::result::Result;` would
+    // then bind something the prelude's `Ok(..)` does not answer, which is a
+    // wrong-value defect no case can see. `core::result::Result` is also *not*
+    // `core::fmt::Result`: that one is a nominal enum of its own, declared above.
+    pub mod result {
+        pub use crate::std::result::Result;
+    }
+
+    // `core::option::Option`: the same one-line re-export `result` above is. It
+    // needed `Option` to be *one* type first — this build carried the prelude's
+    // declared enum and the builtin tag-and-payload `Ty::Option` side by side, so
+    // importing the name bound a type a `Some(..)` value did not answer (TBE-414,
+    // closed by kridaydave/bustycom#336). With that seam gone the two spellings are
+    // the same type in both directions, which `conformance/corpus/crate/
+    // option_same_type.rs` holds.
+    pub mod option {
+        pub use crate::std::option::Option;
+    }
+
+    /// `core::sync::atomic`: rustc's defining module for the atomics, of which
+    /// this build models five plus `Ordering` — declared here under `std` for the
+    /// same reason `Result` is. The widths that are not here are named in
+    /// `compiler/corpus/README.md`.
+    pub mod sync {
+        pub mod atomic {
+            pub use crate::std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
+        }
+    }
+
+    /// `core::alloc::Layout`: a size and an alignment, declared beside the
+    /// allocator that allocates with it so one item serves `core::alloc`,
+    /// `alloc::alloc` and `std::alloc`.
+    pub mod alloc {
+        pub use crate::__busty_alloc_crate::alloc::Layout;
     }
 }
 
@@ -4037,13 +4464,19 @@ fn ty_to_meta(ty: Ty, adt_name: &impl Fn(DefId) -> Option<String>) -> Option<bus
             ElemTy::Float(float) => Some(MetaTy::Primitive(float.name().to_owned())),
             ElemTy::Adt(def) => adt_name(def).map(MetaTy::Adt),
             ElemTy::Str => Some(MetaTy::Str),
+            // A byte-slice payload is written as the slice it is, so a cross-crate
+            // `Option<&[u8]>` records as one rather than as an `Option<&str>`.
+            ElemTy::Bytes => Some(MetaTy::Slice {
+                elem: Box::new(MetaTy::Primitive("u8".to_owned())),
+                mutable: false,
+            }),
             ElemTy::IntVar(_) | ElemTy::FloatVar(_) => None,
             // The image has no spelling for a tuple; a signature that names one is
             // kept out of the public surface rather than written down wrong.
             ElemTy::Tuple(_) => None,
-            // Nor for an associated type: a trait signature that names one in
-            // an option is a template, and templates are not spelled here.
-            ElemTy::Assoc(_) => None,
+            // Nor for an associated type or a parameter: a declaration that names
+            // one in an option is a template, and templates are not spelled here.
+            ElemTy::Assoc(_) | ElemTy::Param(_) => None,
         }
     };
     match ty {
@@ -7125,15 +7558,18 @@ mod tests {
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
 
-        // A name inside a module the floor adds is not invented: `core::hint`
-        // ships `unreachable_unchecked` now, so a name it does not ship is the
-        // ordinary unresolved import, refused by its full path.
+        // A name inside a shipped module is not invented either, and a name the
+        // module does not ship is a surface this build owes rather than a typo in
+        // the crate: `core::hint` ships `unreachable_unchecked` and not
+        // `black_box`, so the import is refused by its full path. The floor covers
+        // the *spliced* modules too — this test used to expect `E0432` here, which
+        // is what TBE-371 named as the defect.
         let path = write_crate("use core::hint::black_box;\npub fn f() -> u8 { 1 }\n");
         let inv = inv_for(&path, "--crate-type lib --emit=metadata");
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Failure);
         let first = first_error(&s);
-        assert_eq!(first.code, Some(Code::UNRESOLVED_IMPORT), "{}", first.message);
+        assert_eq!(first.code, Some(Code::UNSUPPORTED), "{}", first.message);
         assert!(first.message.contains("core::hint::black_box"), "{}", first.message);
     }
 
@@ -7150,16 +7586,16 @@ mod tests {
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
 
-        // `core::mem` is a module with items now, so a name it does not ship is
-        // the ordinary unresolved import rustc reports rather than the "this build
-        // still owes the crate" refusal an empty floor module gives: the crate said
-        // `use core::mem::discriminant`, and there is no such item.
+        // `core::mem` is a module with items now, and a name it does not ship is
+        // the "this build still owes the crate" refusal, naming the item and the
+        // module it is missing from — not the unresolved import that would claim
+        // the crate mistyped a name rustc accepts (TBE-371).
         let path = write_crate("use core::mem::discriminant;\npub fn f() -> u8 { 1 }\n");
         let inv = inv_for(&path, "--crate-type lib --emit=metadata");
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Failure);
         let first = first_error(&s);
-        assert_eq!(first.code, Some(Code::UNRESOLVED_IMPORT), "{}", first.message);
+        assert_eq!(first.code, Some(Code::UNSUPPORTED), "{}", first.message);
         assert!(first.message.contains("core::mem::discriminant"), "{}", first.message);
     }
 

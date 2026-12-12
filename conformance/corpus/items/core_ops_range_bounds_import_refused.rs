@@ -1,15 +1,13 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = "7\n"
 // exit = 0
 //
-// `proc-macro2` 1.0.107 writes `R: RangeBounds<usize>` in `lib.rs:188`, and that
-// bound is the wall this branch leaves standing: the ten arithmetic traits are
-// rows, `RangeBounds` is not. It is not cheaply declarable — `start_bound` and
-// `end_bound` answer `Bound<&T>`, and neither `Bound` nor `Range` is a type this
-// build has: a range here is `..` syntax and never a value, so there is no
-// `Ty::Range` for a `RangeBounds` impl to be checked against. Declaring the trait
-// without its methods would answer a bound this compiler cannot honour.
+// `proc-macro2` 1.0.107 writes `use core::ops::RangeBounds;` in `src/lib.rs:189`
+// and `R: RangeBounds<usize>` in `subspan`. This case was registered as a refusal
+// when the trait did not exist; it is a program now that `core::ops` declares the
+// trait and its two methods in the floor source, and the name it carries is the
+// one the scoreboard row still holds. The bare `0..3` is the interesting half:
+// rustc pins the element type to `usize` from the bound, and so does this build.
 // ---
 use core::ops::RangeBounds;
 
