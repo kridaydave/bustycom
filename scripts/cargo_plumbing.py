@@ -6,7 +6,7 @@ because every one of these paths is a *cargo* invocation, not a compiler flag: t
 compiler can accept `--extern` and still be unreachable if cargo is never handed
 back the artifact it asked for.
 
-Five scenarios, each a crate tree written to a scratch directory:
+Six scenarios, each a crate tree written to a scratch directory:
 
 - `dependency`: a two-crate workspace. `dep` is a library with a public function,
   a public struct and a `&str` return; `app` calls all three. Cargo compiles `dep`
@@ -24,6 +24,12 @@ Five scenarios, each a crate tree written to a scratch directory:
   nothing to compare byte for byte: this scenario is bustc-only by construction.
 - `tests`: `cargo test --lib` on a crate with three passing tests, one of them in
   a nested module.
+- `doctests`: `cargo test` over a two-crate workspace, unit and doc tests both.
+  The doc-test stage is rustdoc's, and rustdoc decodes a dependency's `.rmeta` with
+  rustc's encoder, which this compiler does not write (`E0786`) — so the stage runs
+  under `scripts/bustc-rustdoc`, which compiles and runs each snippet with the same
+  compiler that built the crate. The scenario then breaks the example and requires
+  the stage to fail: a doc test that cannot fail proves nothing.
 
 The portable scenarios run a second time under the toolchain's own `rustc`, and
 the outputs must match: "same as rustc" is the claim, so it is compared, not
@@ -48,6 +54,9 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_BUSTC = os.path.join(ROOT, "compiler", "target", "debug", "bustc")
+# The doc-test stage: `cargo` would otherwise hand doc tests to the toolchain's
+# rustdoc, which cannot read this compiler's `.rmeta`.
+RUSTDOC_WRAPPER = os.path.join(ROOT, "scripts", "bustc-rustdoc")
 
 
 def write(path, text):
@@ -61,7 +70,7 @@ def run(command, env, cwd):
     return completed.returncode, completed.stdout, completed.stderr
 
 
-def cargo_env(bustc, target):
+def cargo_env(bustc, target, rustdoc=None):
     env = dict(os.environ)
     env.update(
         {
@@ -72,10 +81,12 @@ def cargo_env(bustc, target):
     )
     if bustc:
         env["RUSTC"] = bustc
-        # A RUSTDOC that is not the toolchain's would be worse than none: cargo
-        # runs doctests only when asked, and every scenario here asks for unit
-        # tests, a build or a run.
-        env.pop("RUSTDOC", None)
+        # Only the doc-test scenario names a RUSTDOC: it is the stage's, and the
+        # rest ask for unit tests, a build or a run.
+        if rustdoc:
+            env["RUSTDOC"] = rustdoc
+        else:
+            env.pop("RUSTDOC", None)
     else:
         env.pop("RUSTC", None)
         env.pop("RUSTDOC", None)
@@ -189,6 +200,47 @@ def scenario_transitive(work):
     return ["run", "--quiet", "--manifest-path", os.path.join("app", "Cargo.toml")]
 
 
+def scenario_doctests(work):
+    write(
+        os.path.join(work, "Cargo.toml"),
+        "[workspace]\nmembers = [\"dep\", \"app\"]\nresolver = \"2\"\n",
+    )
+    write(os.path.join(work, "dep", "Cargo.toml"), manifest("dep"))
+    write(
+        os.path.join(work, "dep", "src", "lib.rs"),
+        "//! ```\n//! assert_eq!(dep::add(2, 3), 5);\n//! ```\n\n"
+        "pub fn add(a: i64, b: i64) -> i64 {\n    a + b\n}\n\n"
+        "#[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() {\n"
+        "        assert_eq!(super::add(1, 1), 2);\n    }\n}\n",
+    )
+    write(
+        os.path.join(work, "app", "Cargo.toml"),
+        manifest("app", "\n[dependencies]\ndep = { path = \"../dep\" }\n"),
+    )
+    write(
+        os.path.join(work, "app", "src", "main.rs"),
+        "fn main() {\n    println!(\"{}\", dep::add(2, 3));\n}\n\n"
+        "#[cfg(test)]\nmod tests {\n    #[test]\n    fn counted() {\n"
+        "        assert_eq!(1 + 1, 2);\n    }\n}\n",
+    )
+    return ["test", "--quiet"]
+
+
+def doctest_ran(stdout):
+    """Three stages ran one test each and passed, one of them dep's doc test.
+
+    `--quiet` hides cargo's own stage headers ("Doc-tests dep"), so the count of
+    result lines is what says the third stage ran at all, and the snippet's
+    `(line 1)` label is what says the third stage was the doc test.
+    """
+    stages = [line for line in stdout.splitlines() if line.startswith("test result:")]
+    return (
+        len(stages) == 3
+        and all("ok. 1 passed; 0 failed" in line for line in stages)
+        and "- (line 1)" in stdout
+    )
+
+
 SCENARIOS = [
     # name, builder, portable (comparable under rustc), expected marker in stdout
     ("dependency", scenario_dependency, True, "5\n7\nfrom dep\n"),
@@ -198,6 +250,11 @@ SCENARIOS = [
     ("build-script", scenario_build_script, True, "from-script\n"),
     ("out-dir", scenario_out_dir, False, None),
     ("tests", scenario_tests, True, "test result: ok. 3 passed; 0 failed"),
+    # bustc-only by construction: this compiler's `.rmeta` is its own format, so
+    # the doc-test stage is served by `scripts/bustc-rustdoc` rather than rustdoc,
+    # and there is no rustc run whose output it could match character for
+    # character. The stage is checked by what it does instead — see below.
+    ("doctests", scenario_doctests, False, None),
 ]
 
 
@@ -206,7 +263,8 @@ def one(bustc, name, builder, portable, marker, keep_root):
     try:
         arguments = builder(work)
         target_bustc = os.path.join(work, "target-bustc")
-        code, stdout, stderr = run(["cargo"] + arguments, cargo_env(bustc, target_bustc), work)
+        rustdoc = RUSTDOC_WRAPPER if name == "doctests" else None
+        code, stdout, stderr = run(["cargo"] + arguments, cargo_env(bustc, target_bustc, rustdoc), work)
         result = {
             "name": name,
             "bustc_exit": code,
@@ -217,6 +275,25 @@ def one(bustc, name, builder, portable, marker, keep_root):
         }
         if code != 0:
             result["detail"] = "the cargo run failed; stderr's last line is above"
+            return result
+        if name == "doctests":
+            result["ok"] = doctest_ran(stdout)
+            if not result["ok"]:
+                result["detail"] = "the doc-test stage did not run the crate's snippet"
+                return result
+            # A doc test that cannot fail proves nothing: break the example, and
+            # the stage must report it and cargo must exit non-zero.
+            write(
+                os.path.join(work, "dep", "src", "lib.rs"),
+                "//! ```\n//! assert_eq!(dep::add(2, 3), 6);\n//! ```\n\n"
+                "pub fn add(a: i64, b: i64) -> i64 {\n    a + b\n}\n",
+            )
+            code, stdout, stderr = run(
+                ["cargo"] + arguments, cargo_env(bustc, target_bustc, RUSTDOC_WRAPPER), work
+            )
+            result["ok"] = code != 0 and "FAILED" in stdout
+            if not result["ok"]:
+                result["detail"] = "a wrong doc test passed anyway (cargo exit %d)" % code
             return result
         if marker is not None:
             if name == "tests":
