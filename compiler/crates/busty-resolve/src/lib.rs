@@ -6265,14 +6265,21 @@ pub fn register(
                 BoundTree::Call { .. } => {
                     refusal(diags, t.name_span, "a supertrait that is not a trait this build declares");
                 }
-                BoundTree::Assoc { .. } => {
-                    refusal(diags, t.name_span, "a supertrait with an associated-type binding (`Trait<Item = T>`)");
-                }
-                // `trait Sub: Carrier<u8>`: the bound is a promise an impl of
-                // `Sub` must keep per instantiation, and nothing here chains a
-                // supertrait through its arguments.
-                BoundTree::Applied { .. } => {
-                    refusal(diags, t.name_span, "a supertrait with type arguments (`Carrier<K>`)");
+                // `trait UInt: Add<Output = Self>` and `trait U: Shl<u8>`: the
+                // trait the bound names is the supertrait, which is what carries
+                // its methods into scope and what `implies` walks. The arguments
+                // and the binding are the promise an impl of `UInt` keeps, and
+                // crates spell the binding out at the place they use it
+                // (`where I: Add<Output = Self>`), so the promise is not read
+                // from here.
+                BoundTree::Assoc { name, .. } | BoundTree::Applied { name, .. } => {
+                    match res.trait_path(store, *module, name) {
+                        Some(found) => supertraits.push(found),
+                        None if marker_bound(name) => {}
+                        None => {
+                            diags.error(Code::TRAIT_NOT_FOUND, t.name_span, format!("cannot find trait `{name}` in this scope"));
+                        }
+                    }
                 }
                 BoundTree::Unsupported(text) => refusal(diags, t.name_span, text),
             }
@@ -9710,16 +9717,17 @@ fn register_trait(
     // method's signature reads `K` as the second. They were registered at pass 2,
     // so a parameter may be named before the bound that constrains it.
     let params = res.params(def).to_vec();
-    // An associated type of a generic trait would be bound per instantiation
+    // An associated type of a generic trait is bound per instantiation
     // (`impl Carrier<u8> for X { type Out = u8; }` beside one at `i64`), and a
-    // projection is keyed on the trait, not on one of its instantiations: reading
-    // one through `T::Out` would take whichever impl answered first. Refused by
-    // name rather than resolved to the wrong type.
+    // projection names the trait rather than one instantiation, so `T::Out` is
+    // only answered where exactly one impl binds the self type: `assoc_unique`
+    // says nothing when two do, and the projection is then refused by name
+    // instead of resolving to whichever impl answered first. Declared here so a
+    // parameterised trait can promise one at all — `trait Add<Rhs = Self> { type
+    // Output; }` is the shape every operator trait has.
+    // An associated constant has no such fallback: nothing settles which
+    // instantiation's value a read means.
     if trait_param_count(res, def) > 0 {
-        if let Some(assoc) = tree.assoc_types.first() {
-            refusal(diags, assoc.span, "an associated type in a `trait` that takes type parameters");
-            return;
-        }
         if let Some(constant) = tree.consts.first() {
             refusal(diags, constant.span, "an associated constant in a `trait` that takes type parameters");
             return;
