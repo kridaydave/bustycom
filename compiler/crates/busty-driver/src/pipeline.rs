@@ -4882,11 +4882,16 @@ fn compact_bounds(bounds: &mut Vec<busty_syntax::BoundTree>) {
                     compact_ty(ty);
                 }
             }
-            busty_syntax::BoundTree::Applied { name, args } => {
+            busty_syntax::BoundTree::Applied { name, args, bindings } => {
                 name.shrink_to_fit();
                 args.shrink_to_fit();
                 for argument in args.iter_mut() {
                     compact_ty(argument);
+                }
+                bindings.shrink_to_fit();
+                for (bound_name, ty) in bindings.iter_mut() {
+                    bound_name.shrink_to_fit();
+                    compact_ty(ty);
                 }
             }
             busty_syntax::BoundTree::Unsupported(text) => text.shrink_to_fit(),

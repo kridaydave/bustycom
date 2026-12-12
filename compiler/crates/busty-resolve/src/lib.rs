@@ -11159,6 +11159,40 @@ fn register_impl(
 /// parameterised trait is keyed with an argument list, so a bare query fails for
 /// a type that does implement the trait.
 fn obligation_holds_args(res: &Resolution, subject: Ty, bound: DefId, args: &[Ty], own: &[GenericParam]) -> bool {
+    // An open argument asks the obligation of *every* type at that position:
+    // `trait G<R>: Add2<R>` makes `impl<R> G<R> for S` owe `S: Add2<R>` for all
+    // `R`. Only a blanket impl (`impl<R> Add2<R> for S`) promises that; an impl
+    // for one concrete instantiation (`impl Add2<i64> for S`) answers a question
+    // nobody asked. Asking the impl rows with an open argument answered "yes"
+    // from that row, because a subject the call has not settled is skipped there.
+    if args.iter().any(|arg| !res.is_closed(*arg)) {
+        if let Ty::Param(index) = subject {
+            if let Some(mine) = own.get(index as usize) {
+                let wrote = mine.bounds.iter().any(|declared| {
+                    let bare = !mine.applied.iter().any(|(applied, _)| applied == declared);
+                    (bare && implies_unargued(res, *declared, bound))
+                        || mine.applied.iter().any(|(applied, at)| {
+                            applied == declared
+                                && *applied == bound
+                                && at.len() == args.len()
+                                && at.iter().zip(args).all(|(mine, asked)| mine == asked)
+                        })
+                });
+                if wrote {
+                    return true;
+                }
+            }
+        }
+        return res.impls.iter().any(|row| {
+            row.trait_def == Some(bound)
+                && row.trait_args.len() == args.len()
+                && row
+                    .trait_args
+                    .iter()
+                    .zip(args)
+                    .all(|(wrote, asked)| matches!(wrote, Ty::Param(_) | Ty::ParamRef { .. }) || wrote == asked)
+        });
+    }
     if let Ty::Param(index) = subject {
         if let Some(mine) = own.get(index as usize) {
             let wrote = mine.bounds.iter().any(|declared| {
