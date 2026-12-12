@@ -19134,6 +19134,42 @@ self.is_place(base)
         self.check_expr_inner(expr, expected)
     }
 
+    /// The operand of `&expr`, settled by the reference's expected type when it
+    /// is a literal with no other evidence: `f(&v)` at `fn f(x: &i32)` and
+    /// `r.contains(&2)` at `contains(&self, item: &T)` both reach the borrow with
+    /// the element's type already written down, and only an unresolved element is
+    /// touched. Where the element itself is still open — `(1..=3).contains(&2)`,
+    /// with neither the range's element nor the literal settled — rustc's own
+    /// fallback decides, which is the answer it would give at the end of the body
+    /// anyway.
+    fn settle_referent(&mut self, inner: &ExprTree, expected: Option<Ty>) {
+        let Some(want) = expected else { return };
+        let pointee = match self.representative(want) {
+            Ty::PrimRef { elem, .. } => elem.ty(),
+            Ty::Ref { def, .. } => Ty::Adt(def),
+            Ty::AppRef { app, .. } => Ty::App(app),
+            _ => return,
+        };
+        match self.representative(pointee) {
+            Ty::IntVar(_) => {
+                let _ = self.unify(pointee, Ty::Int(IntTy::I32));
+            }
+            Ty::FloatVar(_) => {
+                let _ = self.unify(pointee, Ty::Float(FloatTy::F64));
+            }
+            _ => {}
+        }
+        let ExprKind::Path(payload) = &inner.kind else { return };
+        if payload.segments.len() != 1 {
+            return;
+        }
+        let Some(local) = self.lookup_local(&payload.segments[0]) else { return };
+        let ty = self.locals[local as usize].ty;
+        if matches!(self.representative(ty), Ty::IntVar(_) | Ty::FloatVar(_)) {
+            let _ = self.unify(ty, pointee);
+        }
+    }
+
     fn check_expr_inner(&mut self, expr: &ExprTree, expected: Option<Ty>) -> Result<TExpr, ()> {
         let span = expr.span;
         // An `unsafe` block is a scope and nothing else: what it admits is a
@@ -20187,6 +20223,12 @@ self.function_item_of(segments)
             }
             }
             ExprKind::Ref { mutable, inner } => {
+                // `&v` where `v`'s own type is a literal still waiting for its
+                // fallback (`let v = 7; f(&v)`, and `(1..=3).contains(&2)`): the
+                // reference's expected type settles it here, which is the same
+                // information `let v: i32` would have given. Without it the
+                // borrow has an open element to name and refuses.
+                self.settle_referent(inner, expected);
                 // `&a[i..j]` is a subslice, not a borrow of a place: the range is
                 // what makes it one, and it is checked against the base's length
                 // when the program runs.

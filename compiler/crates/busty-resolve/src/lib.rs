@@ -6088,6 +6088,15 @@ pub fn resolve_leaf(
     {
         return Ok((Target { module: None, defs: Vec::new() }, name));
     }
+    // `core::arch` is different from the rest of the floor: its content is a
+    // *declared* subset, so a name missing from it is one this build chose not
+    // to lower rather than one the crate mistyped. Refused by name and with the
+    // reason, ahead of the shipped-module sentence the floor gives, because that
+    // one says the item is missing and this one says why it is missing, so a
+    // vector op keeps the message that names it rather than the module's.
+    if let Some(intrinsic) = arch_intrinsic(&written) {
+        return Err(PathError { code: Code::UNSUPPORTED, message: arch_intrinsic_message(intrinsic) });
+    }
     if res.is_floor(module) {
         // The module is one this compiler ships and the item is one it has not
         // built: refused by name, so the next crate's first blocker says which
@@ -6114,14 +6123,6 @@ pub fn resolve_leaf(
                 written.join("::")
             ),
         });
-    }
-    // `core::arch` is different from the rest of the floor: its content is a
-    // *declared* subset, so a name missing from it is one this build chose not
-    // to lower rather than one the crate mistyped. Refused by name and with the
-    // reason, because `E0432` here would claim rustc rejects a program it
-    // accepts.
-    if let Some(intrinsic) = arch_intrinsic(&written) {
-        return Err(PathError { code: Code::UNSUPPORTED, message: arch_intrinsic_message(intrinsic) });
     }
     Err(PathError { code: Code::UNRESOLVED_IMPORT, message: format!("unresolved import `{}`", written.join("::")) })
 }
