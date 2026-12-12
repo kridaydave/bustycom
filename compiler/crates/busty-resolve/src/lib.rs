@@ -1184,6 +1184,18 @@ impl Resolution {
         matches!(self.builtin_kind(def), Some((BuiltinKind::Arc, _)))
     }
 
+    /// Whether a def is the shipped `Option`, template or instantiation. There
+    /// is one `Option` in this build — the tag-and-payload [`Ty::Option`] that
+    /// `Some`/`None` build — so a name that resolves to its declared item has to
+    /// read as that type, whether it was written bare or bound by a `use`.
+    pub fn is_option_def(&self, def: DefId) -> bool {
+        let template = match self.instance(def) {
+            Some(row) => row.template,
+            None => def,
+        };
+        self.builtins.option == Some(template)
+    }
+
     /// Every standard library type this crate names, template and instantiation.
     pub fn builtin_adts(&self) -> Vec<BuiltinAdt> {
         let mut out = Vec::new();
@@ -2251,6 +2263,20 @@ impl Resolution {
                     let mapped = self.subst_shape(store, row, args);
                     Ty::RefTo { pointee: store.intern_pointee(mapped), mutable }
                 }
+                None => ty,
+            },
+            // An option-of-address whose pointee is the parameter: `OnceLock<T>`'s
+            // `get` answers `Option<__ptr<T>>`, and at `OnceLock<Config>` that is
+            // the one-word shape over `Config` — and over `i32`, `&str` and every
+            // other element a pointee can be, not only a declared struct.
+            Ty::OptRef { elem: ElemTy::Param(index), mutable } => match args.get(index as usize).copied() {
+                Some(Ty::Adt(def)) => Ty::OptRef { elem: ElemTy::Adt(def), mutable },
+                Some(Ty::Param(index)) => Ty::OptRef { elem: ElemTy::Param(index), mutable },
+                Some(Ty::Assoc(id)) => Ty::OptRef { elem: ElemTy::Assoc(id), mutable },
+                Some(other) => match ElemTy::of(other) {
+                    Some(elem) => Ty::OptRef { elem, mutable },
+                    None => ty,
+                },
                 None => ty,
             },
             // The address a standard library smart pointer holds: the pointee is
@@ -3617,6 +3643,15 @@ impl Resolution {
                     other => ElemTy::of(other).map(|elem| Ty::Option { elem }),
                 }
             }
+            // `Option<__ptr<T>>` is an `OptRef` whose pointee is the parameter:
+            // instantiating the item substitutes the argument into the pointee
+            // the same way, so a settled option-of-address names a settled type.
+            Ty::OptRef { elem: ElemTy::Param(index), mutable } => match self.subst_ty(store, Ty::Param(index), args)? {
+                Ty::Adt(def) => Some(Ty::OptRef { elem: ElemTy::Adt(def), mutable }),
+                Ty::Assoc(id) => Some(Ty::OptRef { elem: ElemTy::Assoc(id), mutable }),
+                Ty::Param(index) => Some(Ty::OptRef { elem: ElemTy::Param(index), mutable }),
+                other => ElemTy::of(other).map(|elem| Ty::OptRef { elem, mutable }),
+            },
             // A tuple substitutes element by element and re-interns, so
             // `fn first<T>(p: (T, u8)) -> T` is one signature per `T`.
             Ty::Tuple(index) => {
@@ -4043,6 +4078,32 @@ pub fn builtin_trait_module(qualifier: &str) -> bool {
             | "std::default" | "core::clone" | "std::clone" | "core::cmp" | "std::cmp" | "core::hash"
             | "std::hash" | "std::marker" | "core::marker"
     )
+}
+
+/// The `Option` a written payload type names: the tag-and-payload shape
+/// `Some`/`None` build, or the tag-beside-address [`Ty::OptRef`] when the
+/// payload is an address — `&T`, and the `__ptr<T>` the prelude spells an
+/// address with. `None` when the payload is a shape an option cannot hold: a
+/// bare type parameter stands here for an argument only an instantiation knows,
+/// and no option this build lays out carries one.
+pub fn option_payload(store: &Store, inner: Ty) -> Option<Ty> {
+    match inner {
+        Ty::Ref { def, mutable } => Some(Ty::OptRef { elem: ElemTy::Adt(def), mutable }),
+        Ty::PrimRef { elem, mutable } => Some(Ty::OptRef { elem, mutable }),
+        // `Option<__ptr<T>>`: the payload is an address, which is the one-word
+        // shape `Ty::OptRef` is. The pointee's own type is what the reference
+        // names, so a template keeps its parameter there and instantiation
+        // substitutes it.
+        Ty::Ptr(pointee) => match *store.pointees.get(pointee as usize)? {
+            Ty::Adt(def) => Some(Ty::OptRef { elem: ElemTy::Adt(def), mutable: false }),
+            Ty::Param(index) => Some(Ty::OptRef { elem: ElemTy::Param(index), mutable: false }),
+            other => ElemTy::of(other).map(|elem| Ty::OptRef { elem, mutable: false }),
+        },
+        other => match ElemTy::of(other) {
+            Some(ElemTy::Param(_)) | None => None,
+            Some(elem) => Some(Ty::Option { elem }),
+        },
+    }
 }
 
 /// The sets of names an impl of a builtin trait may satisfy: it is complete when
@@ -6889,6 +6950,15 @@ pub fn register(
     if diags.has_errors() {
         sort_places(&mut res);
         return res;
+    }
+    // 2b. The one prelude type a *type position* has to read as a builtin, and
+    //     the earliest it can be known: `Option`, whose declared item is the
+    //     tag-and-payload type `Some`/`None` build. Every field, signature and
+    //     impl header lowered from here on asks [`Resolution::is_option_def`],
+    //     so the answer cannot wait for the rest of the builtin table (step 7).
+    {
+        let segments = ["std", "option", "Option"].map(str::to_owned);
+        res.builtins.option = res.item_path(store, CRATE_ROOT, &segments, false, Namespace::Type, Span::DUMMY).ok();
     }
 
     // 2. Every generic item's parameters, so a field, a signature or an impl
@@ -9737,6 +9807,40 @@ fn len_path_value(
     })
 }
 
+/// `Option<T>` written in a signature: the one type `Some`/`None` build, with
+/// the payload a rejection by name when it is a shape an option cannot hold.
+fn option_ty(
+    store: &mut Store,
+    res: &mut Resolution,
+    module: ModuleId,
+    args: &[TySrc],
+    scope: &Scope<'_>,
+    what: &str,
+    span: Span,
+    diags: &mut Diags,
+) -> Option<Ty> {
+    if args.len() != 1 {
+        diags.error(
+            Code::GENERIC_ARGS,
+            span,
+            format!("wrong number of type arguments for `Option`: expected 1, found {}", args.len()),
+        );
+        return None;
+    }
+    let inner = ty_of(store, res, module, &args[0], scope, what, span, diags)?;
+    match option_payload(store, inner) {
+        Some(ty) => Some(ty),
+        None => {
+            refusal(
+                diags,
+                span,
+                &format!("an `Option` of `{}` (an option's payload is a number, a bool, a struct or an enum)", res.ty_name(inner)),
+            );
+            None
+        }
+    }
+}
+
 fn ty_of(
     store: &mut Store,
     res: &mut Resolution,
@@ -10052,37 +10156,11 @@ fn ty_of(
                 return Some(Ty::Adt(res.instantiate(store, def, &concrete)?));
             }
             // `Option<T>` is built in: the tag-and-payload shape `Vec::pop`
-            // already returns, now nameable and constructible.
+            // already returns, now nameable and constructible. A name the crate
+            // bound with a `use` of the shipped enum is the same type (see the
+            // resolved-def branch below): there is one `Option` here.
             if name == "Option" && res.lookup_type(store, module, name).is_none() {
-                if args.len() != 1 {
-                    diags.error(
-                        Code::GENERIC_ARGS,
-                        span,
-                        format!("wrong number of type arguments for `Option`: expected 1, found {}", args.len()),
-                    );
-                    return None;
-                }
-                let inner = ty_of(store, res, module, &args[0], scope, what, span, diags)?;
-                // `Option<&T>` is the tag-beside-address shape (`Ty::OptRef`)
-                // a one-word reference already has — the mirror of the type
-                // checker's arm, so a field type and its signature agree.
-                if let Ty::Ref { def, mutable } = inner {
-                    return Some(Ty::OptRef { elem: ElemTy::Adt(def), mutable });
-                }
-                if let Ty::PrimRef { elem, mutable } = inner {
-                    return Some(Ty::OptRef { elem, mutable });
-                }
-                return match ElemTy::of(inner) {
-                    Some(elem) => Some(Ty::Option { elem }),
-                    None => {
-                        refusal(
-                            diags,
-                            span,
-                            &format!("an `Option` of `{}` (an option's payload is a number, a bool, a struct or an enum)", res.ty_name(inner)),
-                        );
-                        None
-                    }
-                };
+                return option_ty(store, res, module, args, scope, what, span, diags);
             }
             // `Vec<T>` is built in, beside the array and the slice, and a crate
             // declaring its own `Vec` shadows it the way it shadows a prelude name.
@@ -10135,6 +10213,13 @@ fn ty_of(
                     concrete.push(ty_of(store, res, module, arg, scope, what, span, diags)?);
                 }
                 return expand_alias(store, res, def, &concrete, name, span, diags);
+            }
+            // The name resolved to the shipped `Option` — an import of it, or a
+            // qualified path such as `std::option::Option<T>`. The type it names
+            // is the one `Some`/`None` build, not a second enum with the same
+            // name.
+            if res.is_option_def(def) {
+                return option_ty(store, res, module, args, scope, what, span, diags);
             }
             if !matches!(store.defs.get(def as usize).map(|row| row.kind), Some(def_kind::STRUCT | def_kind::ENUM)) {
                 refusal(diags, span, &format!("`{name}` applied to type arguments (it is not a struct or an enum)"));
