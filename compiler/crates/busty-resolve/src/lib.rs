@@ -2208,14 +2208,22 @@ impl Resolution {
             // which is what the empty-argument return below would have skipped.
             Ty::Option { elem } => {
                 let inner = self.subst_shape(store, elem.ty(), args);
-                return match inner {
-                    Ty::Ref { def, mutable } => Ty::OptRef { elem: ElemTy::Adt(def), mutable },
-                    Ty::PrimRef { elem, mutable } => Ty::OptRef { elem, mutable },
-                    other => match ElemTy::of(other) {
-                        Some(elem) => Ty::Option { elem },
-                        None => ty,
-                    },
+                let resolved = match inner {
+                    Ty::Ref { def, mutable } => Some(Ty::OptRef { elem: ElemTy::Adt(def), mutable }),
+                    Ty::PrimRef { elem, mutable } => Some(Ty::OptRef { elem, mutable }),
+                    // A payload this shape cannot name — `Wrap<T>` comes back an
+                    // open application, which `ElemTy::of` has no element for — is
+                    // *not* answered here. Returning the still-open `ty` shadowed
+                    // the general substitution below (which normalises the payload
+                    // to the one instance a written `Option<Wrap<i32>>` names, the
+                    // reason #353 exists), so an `Option<Wrap<T>>` return stayed
+                    // `{type parameter}` and every read of its field refused.
+                    // Falling through lets that arm finish the job.
+                    other => ElemTy::of(other).map(|elem| Ty::Option { elem }),
                 };
+                if let Some(resolved) = resolved {
+                    return resolved;
+                }
             }
             _ => {}
         }
@@ -2274,11 +2282,26 @@ impl Resolution {
                 Some(Ty::App(id)) => Ty::AppRef { app: id, mutable },
                 Some(Ty::Param(index)) => Ty::ParamRef { index, mutable },
                 Some(Ty::GenVar(var)) => Ty::GenRef { var, mutable },
-                // A number and a `bool` are referenceable here, as `Ty::PrimRef`:
-                // the same rule `subst_ty` already applies to a body's types, so a
-                // method that answers `&T` answers `&usize` at `T = usize` instead
-                // of leaving the caller holding an open parameter.
-                Some(other) => ElemTy::of(other).map_or(ty, |elem| Ty::PrimRef { elem, mutable }),
+                // A number, a `bool`, a `char` or a tuple: `&T` at `T = i32` is the
+                // reference a written `&i32` resolves to, so a field of type `&T`
+                // — a guard's `value: &'a T` — reads as `&i32` at that
+                // instantiation and not as an open parameter. Without this case
+                // the pointee stayed `ParamRef` and every read of it was E0308
+                // "expected `&i32`, found `&{type parameter}`", which is what kept
+                // `RefCell`'s guard unusable.
+                Some(other) => match ElemTy::of(other) {
+                    Some(elem) if !elem.is_open() => Ty::PrimRef { elem, mutable },
+                    // `&T` at `T = Vec<u8>`: a reference to a container this build
+                    // names but which has no reference variant of its own, which is
+                    // exactly the `RefTo` row a written `&Vec<u8>` resolves to.
+                    None if reference_pointee(other) => {
+                        Ty::RefTo { pointee: store.intern_pointee(other), mutable }
+                    }
+                    // A `&T` at a `T` no reference here can name (a `str`, a
+                    // reference itself) stays open, and the mismatch that reports
+                    // it is the one a written `&&str` already gets.
+                    _ => ty,
+                },
                 None => ty,
             },
             Ty::AppRef { app, mutable } => match self.apps.get(app as usize).map(|(d, a)| (*d, a.to_vec())) {
@@ -3753,6 +3776,44 @@ impl Resolution {
             out.push(self.subst_ty(store, *ty, args)?);
         }
         Some(out)
+    }
+
+    /// Whether a parameter can be the source of the reference a function returns.
+    ///
+    /// A `&T` parameter supplies a `&T` return and a `&mut T` parameter supplies
+    /// either, because a `&mut` reborrows as a shared one; never the other way,
+    /// since handing out a `&mut` through a shared reference is what rustc's E0596
+    /// refuses. The returned pointee has to be reachable from the parameter's: the
+    /// same type parameter, the same named type, or — `fn get<T>(s: &mut S<T>) ->
+    /// &mut T` — a parameter the borrowed pointee's arguments name. This build
+    /// checks no lifetimes, so this is the whole of the proof registration can
+    /// make; where the borrow actually comes from is the body's check.
+    pub fn borrow_source(&self, store: &Store, param: Ty, ret: Ty) -> bool {
+        match (param, ret) {
+            (Ty::ParamRef { index: from, mutable: from_mut }, Ty::ParamRef { index: to, mutable: to_mut }) => {
+                from == to && (from_mut || !to_mut)
+            }
+            (Ty::Ref { def: from, mutable: from_mut }, Ty::Ref { def: to, mutable: to_mut }) => {
+                from == to && (from_mut || !to_mut)
+            }
+            (Ty::AppRef { app, mutable: from_mut }, Ty::ParamRef { index, mutable: to_mut }) => {
+                (from_mut || !to_mut) && self.app_mentions(store, app, index)
+            }
+            (Ty::Ref { def, mutable: from_mut }, Ty::ParamRef { index, mutable: to_mut }) => {
+                (from_mut || !to_mut)
+                    && self.instance(def).is_some_and(|row| {
+                        row.args.iter().any(|arg| mentions_param(store, self, *arg, index, 0))
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether an open application's arguments name a type parameter.
+    fn app_mentions(&self, store: &Store, app: u32, index: u32) -> bool {
+        self.apps
+            .get(app as usize)
+            .is_some_and(|(_, args)| args.iter().any(|arg| mentions_param(store, self, *arg, index, 0)))
     }
 
     /// Expand a use of the type alias `def` applied to `written` arguments. The
@@ -8106,6 +8167,39 @@ fn reference_pointee(ty: Ty) -> bool {
     )
 }
 
+/// Whether a reference type names a type parameter anywhere inside it: `S<T>` does,
+/// `S<i32>` does not. It is the structural half of the elision rule — the lifetime a
+/// returned borrow has is the one of the reference whose pointee mentions it.
+fn mentions_param(store: &Store, res: &Resolution, ty: Ty, index: u32, depth: usize) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    match ty {
+        Ty::Param(own) => own == index,
+        Ty::App(id) => res
+            .apps
+            .get(id as usize)
+            .map(|(_, args)| args.iter().any(|arg| mentions_param(store, res, *arg, index, depth + 1)))
+            .unwrap_or(false),
+        Ty::Adt(def) => res
+            .instance(def)
+            .map(|row| row.args.iter().any(|arg| mentions_param(store, res, *arg, index, depth + 1)))
+            .unwrap_or(false),
+        Ty::RefTo { pointee, .. } | Ty::Ptr(pointee) | Ty::Box(pointee) => {
+            store.pointee_of(pointee).is_some_and(|row| mentions_param(store, res, row, index, depth + 1))
+        }
+        Ty::Tuple(id) => store
+            .tuple_of(id)
+            .map(|elements| elements.iter().any(|element| mentions_param(store, res, *element, index, depth + 1)))
+            .unwrap_or(false),
+        Ty::Array { elem: ElemTy::Tuple(id), .. } => store
+            .tuple_of(id)
+            .map(|elements| elements.iter().any(|element| mentions_param(store, res, *element, index, depth + 1)))
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
 /// The refusals every struct and enum shares: a parameter kind this build does
 /// not implement, and an attribute. A derive is not one of them: the expansion
 /// phase runs the macro and refuses what it cannot host. Each changes what the
@@ -11227,6 +11321,15 @@ fn transparent_layout(
 fn zero_sized_uses_are_plain(store: &Store, res: &Resolution, diags: &mut Diags) -> bool {
     let mut plain = true;
     for (_, adt) in &res.adts {
+        // An enum's payload of a zero-sized type is a variant that carries nothing:
+        // `Result<T, BorrowError>`, whose error is the unit struct rustc's really is.
+        // The payload member is zero bytes wide and the tag is the whole of the
+        // value, which is what the layout already says — a struct's *field* is a
+        // different question (the struct type would carry the member), and that one
+        // stays refused.
+        if adt.kind == AdtKind::Enum {
+            continue;
+        }
         for variant in &adt.variants {
             for field in &variant.fields {
                 if let Ty::Adt(def) = field.ty {
@@ -11373,6 +11476,23 @@ fn signature_of(
         }
         _ => ty_of(store, res, module, &f.ret, scope, &format!("the return type of `{}`", f.name), f.name_span, diags)?,
     };
+    // A function returning a reference is a lifetime-annotated program, and this
+    // build checks no lifetimes: a `&local` returned from a body would dangle, and
+    // rustc's borrow checker is what refuses it. So the *source* of the returned
+    // borrow is what decides here, and only two sources are accepted: the receiver
+    // of a method, whose elided return borrow is the receiver's (`Deref`'s
+    // `fn deref(&self) -> &Target` is the shape that needs it), and a parameter
+    // that already is a reference to the returned pointee (`fn borrow<T>(&self) ->
+    // &T` spelled as a free function: `fn id<T>(x: &T) -> &T`). Every other
+    // reference return is refused by name.
+    //
+    // A `&mut` return needs a `&mut` source: handing one out through a `&self`
+    // receiver or a shared `&T` parameter is a borrow rustc refuses (E0596), and
+    // accepting it here would let a body write through a shared reference this
+    // build cannot check.
+    // An unsized written return (`-> [i8; 0]` standing in for `CStr`) has no size a
+    // caller could hold; rustc's E0277, kept from master alongside the reference
+    // sourcing below.
     if let Some(name) = written_type_holds_unsized(store, res, module, &f.ret, f.name_span) {
         diags.error(
             Code::TRAIT_NOT_IMPLEMENTED,
@@ -11383,15 +11503,14 @@ fn signature_of(
         );
         return None;
     }
-    let ref_return = matches!(ret, Ty::Ref { .. } | Ty::ParamRef { .. }) && !matches!(receiver, Some(Ty::Ref { .. }));
-    if ref_return || matches!(ret, Ty::Slice { .. }) {
-        // A function returning a reference is a lifetime-annotated program, and
-        // this build checks none: a `&local` returned from a body would dangle and
-        // rustc's borrow checker is what refuses it. One shape is not
-        // lifetime-annotated — a method with a `&self`/`&mut self` receiver, whose
-        // elided return borrow is the receiver's, which is what makes `Deref`'s
-        // `fn deref(&self) -> &Target` lowerable — so that one is accepted and
-        // every other is refused by name.
+    let ref_return = matches!(ret, Ty::Ref { .. } | Ty::ParamRef { .. });
+    let mutable_return = matches!(ret, Ty::Ref { mutable: true, .. } | Ty::ParamRef { mutable: true, .. });
+    let sourced = match receiver {
+        Some(Ty::Ref { mutable: false, .. }) => !mutable_return,
+        Some(Ty::Ref { .. }) => true,
+        _ => params.iter().any(|param| res.borrow_source(store, *param, ret)),
+    };
+    if (ref_return && !sourced) || matches!(ret, Ty::Slice { .. }) {
         refusal(
             diags,
             item_span,
