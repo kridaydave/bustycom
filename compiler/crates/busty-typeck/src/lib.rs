@@ -9889,9 +9889,10 @@ self.is_place(base)
         }
     }
 
-    /// A length against its bound. Every shape takes `busty_store::MAX_ARRAY_LEN`
-    /// — the longest array the backend lays out — so `limit` is passed rather than
-    /// read here, and `why` is the reason a user is given.
+    /// A length against its bound. A written length takes `busty_store::MAX_ARRAY_LEN`
+    /// — the longest array the backend lays out as elements — and a repeat's count
+    /// takes `busty_store::MAX_REPEAT_LEN`, so `limit` is passed rather than read
+    /// here, and `why` is the reason a user is given.
     fn array_len_ok(&mut self, len: u64, limit: u64, span: Span, what: &str, why: &str) -> bool {
         if len <= limit {
             return true;
@@ -16975,12 +16976,15 @@ self.function_item_of(segments)
                     refusal(self.diags, *len_span, "a repeat length that is negative");
                     return Err(());
                 }
+                // A repeat's count is a length the backend fills in a loop, not a
+                // list it lays out an element at a time, so it is held to its own
+                // bound rather than to the one a written length is.
                 if !self.array_len_ok(
                     count as u64,
-                    busty_store::MAX_ARRAY_LEN,
+                    busty_store::MAX_REPEAT_LEN,
                     *len_span,
                     "a repeat",
-                    "the most this backend lays out",
+                    "the most this backend fills, one value per element",
                 ) {
                     return Err(());
                 }
@@ -18431,7 +18435,13 @@ impl Finalize<'_> {
     fn expr(&mut self, expr: &mut TExpr, negated_literal: bool) {
         self.span = expr.span;
         expr.ty = self.resolve(expr.ty);
-        if !self.reported_size && self.span != Span::DUMMY {
+        // An array is a length, not a list: a repeat's count is held to
+        // `MAX_REPEAT_LEN` where it is read and a written length to `MAX_ARRAY_LEN`
+        // where it is written, so an array *value* is not measured again here as a
+        // laid-out list of elements — which is what let a `[0u8; 524288]` local be
+        // refused at its first read.
+        let measured = !matches!(expr.ty, Ty::Array { .. });
+        if measured && !self.reported_size && self.span != Span::DUMMY {
             // A value the body builds or passes is refused here, with its own
             // count at its own line, when no binding already carried it.
             let elements = laid_out_shape(self.res, &mut *self.store, expr.ty);

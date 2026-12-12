@@ -637,8 +637,23 @@ pub struct BodyData {
 /// instruction selection and 65535 do not, in both element widths tried. The
 /// boundary above it is not clean — 65537 assembles — so this is the last length
 /// below the first failure found, not the largest length that works. rustc accepts
-/// longer ones, which is why `compiler/corpus/README.md` names the bound.
+/// longer ones, which is why `compiler/corpus/README.md` names the bound. A length
+/// is written in a literal list, an annotation, a field or a signature — every
+/// place a length is *written* is this bound. A repeat's count is not written as
+/// elements and is held to [`MAX_REPEAT_LEN`] instead.
 pub const MAX_ARRAY_LEN: u64 = 65535;
+
+/// The most elements a repeat expression may be, past the [`MAX_ARRAY_LEN`] a
+/// written length is held to. `[v; N]` is one value and one length: the backend
+/// fills the array with a loop over the length, so `llc` is handed one store and
+/// never a node per element, and the array's type is a length it multiplies rather
+/// than a list it enumerates. Measured on the release binary, `[0u8; 524288]` (the
+/// 512 kB buffer `[0u8; 512 * 1024]` writes), `[0u8; 1048576]` and `[0i64; 100000]`
+/// assemble in 0.25 s and read back the value at both ends and the middle. What a
+/// repeat does cost is its bytes on the stack, one local's worth — `rustc` reserves
+/// the same ones for the same array — so a count this large with an eight-byte
+/// element is past what a default 8 MiB stack runs, in both compilers.
+pub const MAX_REPEAT_LEN: u64 = 1_048_576;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum TyKind {
