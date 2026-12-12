@@ -1442,6 +1442,7 @@ impl LlvmBackend {
                         let params: Vec<String> = sig
                             .params
                             .iter()
+                            .filter(|ty| moves_bytes(item, **ty))
                             .map(|ty| format!("{} noundef", item.llvm(*ty)))
                             .collect();
                         declares.push_str(&format!(
@@ -1470,7 +1471,7 @@ impl LlvmBackend {
                     return Err(format!("a vtable entry naming def {method}, which has no registered signature"));
                 };
                 declared.push(*method);
-                let params: Vec<String> = sig.params.iter().map(|ty| format!("{} noundef", item.llvm(*ty))).collect();
+                let params: Vec<String> = sig.params.iter().filter(|ty| moves_bytes(item, **ty)).map(|ty| format!("{} noundef", item.llvm(*ty))).collect();
                 declares.push_str(&format!(
                     "declare {} @{}({})\n",
                     item.llvm(sig.ret),
@@ -1492,7 +1493,7 @@ impl LlvmBackend {
                 return Err(format!("an address taken of def {def}, which has no registered signature"));
             };
             declared.push(def);
-            let params: Vec<String> = sig.params.iter().map(|ty| format!("{} noundef", item.llvm(*ty))).collect();
+            let params: Vec<String> = sig.params.iter().filter(|ty| moves_bytes(item, **ty)).map(|ty| format!("{} noundef", item.llvm(*ty))).collect();
             declares.push_str(&format!(
                 "declare {} @{}({})\n",
                 item.llvm(sig.ret),
@@ -1947,9 +1948,9 @@ impl LlvmBackend {
                 "ptr noundef %busty_argv_in".to_owned(),
             ],
             false => (0..item.mir.params)
-            .map(|index| {
+            .filter_map(|index| {
                 let ty = item.mir.locals.get(index as usize).copied().unwrap_or(Ty::Unit);
-                format!("{} noundef %p{index}", item.llvm(ty))
+                moves_bytes(item, ty).then(|| format!("{} noundef %p{index}", item.llvm(ty)))
             })
             .collect()
         };
@@ -3240,8 +3241,13 @@ impl LlvmBackend {
                                 }
                                 .ok_or_else(|| "a call through a function pointer with no signature".to_owned())?;
                                 for (position, arg) in args.iter().enumerate() {
-                                    let (value, _) = value_of(item, arg, &mut temps, &mut ir)?;
                                     let param_ty = sig.params.get(position).copied().unwrap_or(Ty::Unit);
+                                    // A parameter that moves no byte is not
+                                    // passed: `void 0` is not a value.
+                                    if !moves_bytes(item, param_ty) {
+                                        continue;
+                                    }
+                                    let (value, _) = value_of(item, arg, &mut temps, &mut ir)?;
                                     rendered.push(format!("{} {value}", item.llvm(param_ty)));
                                 }
                                 let ret = item.llvm(sig.ret);
@@ -3301,8 +3307,13 @@ impl LlvmBackend {
                                     return Err(format!("a call to def {def} has no registered signature"));
                                 };
                                 for (position, arg) in args.iter().enumerate() {
-                                    let (value, _) = value_of(item, arg, &mut temps, &mut ir)?;
                                     let param_ty = sig.params.get(position).copied().unwrap_or(Ty::Unit);
+                                    // A parameter that moves no byte is not
+                                    // passed: `void 0` is not a value.
+                                    if !moves_bytes(item, param_ty) {
+                                        continue;
+                                    }
+                                    let (value, _) = value_of(item, arg, &mut temps, &mut ir)?;
                                     rendered.push(format!("{} {value}", item.llvm(param_ty)));
                                 }
                                 let callee_symbol = symbol_of_with(&self.prefix, item.externs, *def);
@@ -4177,6 +4188,19 @@ fn pointee_of(item: &CodegenItem<'_>, ty: Ty) -> Option<Ty> {
 /// The LLVM type and alignment a load or a store of `ty` is written with, and
 /// `None` for a value with no bytes: an `i8`-less `void` is not a type LLVM will
 /// load, and a zero-sized value has nothing to move.
+/// Whether a parameter or an argument of `ty` carries a byte. `void` is legal
+/// only as a function result, so a zero-sized parameter written into a
+/// signature is a module LLVM's parser rejects outright — `declare void
+/// @f(void noundef)` is the text that refused `Cell::new(())` on the in-process
+/// arm while the native lowering, which reads a `Void` parameter as no register,
+/// accepted the same text and ran the program. A parameter that moves nothing is
+/// dropped from the signature and from the call together, so the two keep one
+/// arity; the body never names it, because its slot is the one the locals loop
+/// already skips.
+fn moves_bytes(item: &CodegenItem<'_>, ty: Ty) -> bool {
+    item.llvm(ty) != "void"
+}
+
 fn sized_llvm(item: &CodegenItem<'_>, ty: Ty) -> Option<(String, u64)> {
     let text = item.llvm(ty);
     match text.as_str() {
@@ -4667,7 +4691,49 @@ fn intrinsic_call(
             ir.push_str(&format!("  br label %{after}\n"));
             ir.push_str(&format!("{after}:\n"));
         }
-        other => return Err(format!("the intrinsic `{other}` has no emission in this backend")),
+        // `Cell::get` and `Cell::set`: the only operations here that read and write a
+        // value through a **shared** reference. A source body cannot write one — a
+        // `&self` method reads its own fields and nothing else — so the store is the
+        // backend's, and it is what makes `Cell` a cell. The field is the struct's
+        // first member, which is where the layout puts the one field every `Cell`
+        // has, and the width is the pointee's, not a machine word's.
+        "__busty_cell_get" => {
+            // The value's type is the *return*, not the receiver: `param(0)` is
+            // `&Cell<T>`, and a width read from it is a pointer's.
+            let value_ty = sig.as_ref().map(|sig| sig.ret).unwrap_or(Ty::Unit);
+            let (this, this_ty) = argument(0, temps, ir)?;
+            let adt_ty = behind_ref(item, this_ty);
+            // A zero-sized value is no bytes, and rustc accepts `Cell::new(()).get()`:
+            // a load of one is nothing to emit rather than something to refuse.
+            let Some((text, align)) = sized_llvm(item, value_ty) else { return Ok(()) };
+            let slot = temps.next();
+            let value = temps.next();
+            ir.push_str(&format!("  %{slot} = getelementptr {adt_ty}, ptr {this}, i32 0, i32 0\n"));
+            ir.push_str(&format!("  %{value} = load {text}, ptr %{slot}, align {align}\n"));
+            store_result(ir, &text, &format!("%{value}"));
+        }
+        "__busty_cell_set" => {
+            let value_ty = param(1);
+            let (this, this_ty) = argument(0, temps, ir)?;
+            let (value, _) = argument(1, temps, ir)?;
+            let adt_ty = behind_ref(item, this_ty);
+            // Symmetric with `get`: a store of a zero-sized value moves no byte.
+            let Some((text, align)) = sized_llvm(item, value_ty) else { return Ok(()) };
+            let slot = temps.next();
+            ir.push_str(&format!("  %{slot} = getelementptr {adt_ty}, ptr {this}, i32 0, i32 0\n"));
+            ir.push_str(&format!("  store {text} {value}, ptr %{slot}, align {align}\n"));
+        }
+        // A name the splice declares and this backend does not implement is a
+        // **surface** this build has not built, not an internal invariant: the
+        // `refused: ` prefix is what makes it `BUSTY002` rather than `BUSTY001`.
+        // `Cell::take` is the first such name; the next author to declare one gets
+        // the same wall for free.
+        other => {
+            return Err(format!(
+                "{}the intrinsic `{other}` has no emission in this backend: the operation it names is not implemented in this build",
+                CODEGEN_REFUSAL
+            ))
+        }
     }
     Ok(())
 }

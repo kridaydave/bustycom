@@ -159,9 +159,12 @@ comparison. Neither is a discovery.
 | `p_alias_plain` | `type Name = T;` names an existing type, used in a binding and a signature |
 | `p_alias_generic` | `type Pair<T> = (T, T);` substitutes its argument in a signature and a local annotation |
 | `p_alias_nested` | an alias naming another alias declared below it resolves to the same type |
+| `zst_slot` | a zero-sized marker field: the layout gives it the slot `()` gets and no bytes, so a struct holding one keeps the size and alignment of its real field and reads it back |
 | `p_io_result_alias` | `std::io::Result<T>` is a public type alias for the prelude `Result` with the io `Error`, nameable in a signature |
 | `p_include_data` | `include_str!`/`include_bytes!` read files beside the source at compile time — text with and without a trailing newline, and a binary blob with a zero byte |
 | `p_include_stmt` | `include!` at statement position splices a single expression into the block |
+| `p_alias_import` | `use m::Pair;` binds a type alias and a use expands through it |
+| `p_alias_default_param` | `type Res<T, E = Boom> = Result<T, E>;` takes its default in a one-argument use, the obvious two-argument use writes it, and a bare `Row` defaults every parameter |
 
 <!-- /corpus:programs -->
 
@@ -1419,6 +1422,19 @@ because they are runtime behaviour this layer deliberately does not implement:
   crate that never mentions `std` emits no standard library objects at all.
   `Option`, `Result` and the two item `std::mem::drop` live here as well, each
   inside the module a program writes them through.
+  A name rustc declares at one path and re-exports at another is declared once
+  here and re-exported, never copied: `core::result::Result` is a `pub use` of
+  `std::result::Result`, `core::sync::atomic` re-exports the five atomics and
+  `Ordering` from `std::sync::atomic`, `std::num` re-exports `core::num`'s
+  `Wrapping` and `NonZero` types, `core::alloc::Layout` and `std::alloc::Layout`
+  are the `alloc::alloc` one, and `std::string::ToString` is the one under the
+  alloc crate. A re-export names the same `DefId`; that is what makes
+  `use core::result::Result;` bind the prelude's own `Result` rather than a second
+  type spelled the same, and `conformance/corpus/crate/core_result_same_type.rs`
+  crosses the spellings in one program to hold it. `core::option::Option` is
+  deliberately still refused by name: `Option` exists here twice — the declared
+  enum and the builtin tag-and-payload — and importing the name binds the enum,
+  which does not unify with a `Some(..)` value (TBE-414).
 - **`std::sync` excludes nothing and runs no destructors.** Every program in this
   corpus is single-threaded, so what the sync types buy here is ordering, not
   concurrency, and the build says so rather than pretending:
@@ -1715,6 +1731,17 @@ because they are runtime behaviour this layer deliberately does not implement:
   and a dependent that names it meets `cannot find type` rather than a layout that
   quietly lost the alignment. Carrying the alignment in `busty_meta::MetaStruct` is
   the fix that would let these cross.
+- **`core::cell::Cell` is written through a shared reference, and that store is the
+  backend's.** `Cell::new`/`get`/`set`/`replace` work on any `Copy` type — a byte into
+  a byte, a word into a word — and in a struct field as well as a local
+  (`items/cell_read_write`), which no source body could express: a `&self` method
+  reads its fields and nothing else. Two things are walls rather than gaps:
+  **`Cell::take` is refused by name** ("the operation it names is not implemented in
+  this build", `errors/cell_take_refused`) because rustc's needs `T: Default`, and
+  **`RefCell` is not declared at all**, because a guard is `borrow(&self) -> &T` and a
+  function returning a reference to a *type parameter* is refused by this front end
+  ("a function that returns a reference (`&mut {type parameter}`) is not
+  implemented"). A crate that imports `RefCell` still meets the import wall, named.
 - **`#[repr(transparent)]` gives the type the layout of its one non-trivial field,
   and the rule is rustc's.** `size_of`, `align_of`, the field read at the field's
   offset and a container of the type all answer as that field does —
