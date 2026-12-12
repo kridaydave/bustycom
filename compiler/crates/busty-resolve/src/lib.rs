@@ -1943,6 +1943,12 @@ impl Resolution {
     }
 
     /// The parameters a def declares, or an empty slice for a non-generic one.
+    /// The template an instantiated def was built from, when it is one: the def
+    /// whose parameter rows keep the bounds the instantiation dropped.
+    pub fn instantiation_of(&self, def: DefId) -> Option<DefId> {
+        self.instantiated_from.get(&def).copied()
+    }
+
     pub fn params(&self, def: DefId) -> &[GenericParam] {
         if let Some(params) = self.generics.get(def) {
             return params.as_slice();
@@ -2668,6 +2674,16 @@ impl Resolution {
         // `I: IntoIterator<Item = T>` against the shapes this build iterates: the
         // item is the element, and no impl row exists to say so.
         if let Some(trait_def) = trait_def {
+            // A primitive answers its own type for every operator trait's
+            // `Output`: `u32: BitOr<Output = u32>` is the impl rustc ships.
+            if name == "Output" {
+                if let Some(decl) = self.trait_of(trait_def).filter(|decl| decl.builtin && is_operator_trait(&decl.name)) {
+                    let stem = decl.name.strip_suffix("Assign").unwrap_or(&decl.name).to_owned();
+                    if primitive_operator(&stem, self_ty) {
+                        return vec![self_ty];
+                    }
+                }
+            }
             // The materialised iterator a chain builds is the vector it
             // collected into, so `Iterator` on that vector carries the same
             // item `IntoIterator` does: the element, by value.
@@ -2840,6 +2856,33 @@ impl Resolution {
                     if template == cow && args.len() == 1 && args[0] == Ty::Str {
                         return true;
                     }
+                }
+            }
+        }
+        // The operator traits for the primitive types: `u32: BitOr<Output = u32>`
+        // is true because rustc implements it, and this build has no row to write
+        // it. Answered here rather than as impl rows because the families differ
+        // per trait; a struct still answers through the impl the crate wrote.
+        if let Some(decl) = self.trait_of(trait_def).filter(|decl| decl.builtin && is_operator_trait(&decl.name)) {
+            let stem = decl.name.strip_suffix("Assign").unwrap_or(&decl.name).to_owned();
+            let settled = |asked: Ty| match asked {
+                Ty::Param(index) => subst.get(index as usize).copied().unwrap_or(asked),
+                other => other,
+            };
+            if primitive_operator(&stem, ty) {
+                // `Rhs`: a shift's count is any integer, and every other operator
+                // takes its own type. An argument nothing has settled yet says
+                // nothing decidable, which is the rule the conversion arms follow.
+                let rhs_ok = match args.first() {
+                    None => true,
+                    Some(arg) => match settled(*arg) {
+                        Ty::Param(_) => true,
+                        arg if matches!(stem.as_str(), "Shl" | "Shr") => matches!(arg, Ty::Int(_)),
+                        arg => arg == ty,
+                    },
+                };
+                if rhs_ok {
+                    return true;
                 }
             }
         }
@@ -10869,6 +10912,33 @@ const ASSIGN_TRAITS: &[(&str, &str)] = &[
 ];
 
 const UNARY_TRAITS: &[(&str, &str)] = &[("Neg", "neg"), ("Not", "not")];
+
+/// Whether a primitive type implements the operator `stem` intrinsically — the
+/// impls rustc ships for `u8`…`i128`, `usize`, `isize`, `f32`, `f64` and `bool`,
+/// which no crate writes and this build has no rows for.
+///
+/// The families differ and the difference is the point: the arithmetic traits are
+/// the numbers', the three bit operators are the integers' and `bool`'s, shifts
+/// are the integers', `Neg` is the signed numbers', and `Not` is the integers'
+/// and `bool`'s — a `bool` has no `+` and a float has no `|`.
+fn primitive_operator(stem: &str, ty: Ty) -> bool {
+    let signed = match ty {
+        Ty::Int(int) => int.signed(),
+        Ty::Float(_) => true,
+        _ => false,
+    };
+    let numeric = matches!(ty, Ty::Int(_) | Ty::Float(_));
+    let integral = matches!(ty, Ty::Int(_));
+    let flag = matches!(ty, Ty::Bool);
+    match stem {
+        "Add" | "Sub" | "Mul" | "Div" | "Rem" => numeric,
+        "BitAnd" | "BitOr" | "BitXor" => integral || flag,
+        "Shl" | "Shr" => integral,
+        "Neg" => signed,
+        "Not" => integral || flag,
+        _ => false,
+    }
+}
 
 /// Whether `name` is one of the operator traits a row is declared for: the one
 /// kind of synthesised row whose method list is exactly what an impl owes, so an

@@ -2123,6 +2123,11 @@ struct Checker<'a> {
     /// `Fn`/`FnMut` closure borrows the closure, and reading it as a value first
     /// would have consumed it.
     no_move: bool,
+    /// Every read of a by-value type parameter that declares no `Copy`, as the
+    /// binding it reads and the span it is read at. The span is what keeps one
+    /// occurrence counted once: a single read is walked more than once by this
+    /// checker, and a second *occurrence* is what rustc refuses.
+    param_reads: Vec<(LocalId, Span)>,
     /// The constants whose initialisers are being expanded right now: a constant
     /// that names itself is a dependency cycle, refused by name rather than
     /// expanded forever.
@@ -2632,6 +2637,7 @@ impl<'a> Checker<'a> {
             inner_closures: Vec::new(),
             suppressed: false,
             no_move: false,
+            param_reads: Vec::new(),
             created_closures: Vec::new(),
             expanding_consts: Vec::new(),
             expanding_assoc_consts: Vec::new(),
@@ -3826,6 +3832,28 @@ impl<'a> Checker<'a> {
         {
             return Ok(());
         }
+        // A by-value type parameter that declares no `Copy` is one value for the
+        // whole body, which rustc checks once for every instantiation. This build
+        // checks the body at the instantiation it became, where the argument may be
+        // copyable while the declaration is not, so the reuse is counted on the
+        // source instead: a second *occurrence* of the name is E0382. The span keeps
+        // one occurrence from counting twice, because a single read is walked more
+        // than once here.
+        //
+        // Deliberately a syntactic approximation: `let r = &a; use_it(a);` is legal
+        // rustc and refuses here, and so is a body that shadows the name. Being
+        // wrong in the direction of a refusal someone reports beats accepting a
+        // program that reads one value as two owners.
+        if let Some(false) = self.generic_param_copies(local) {
+            if !self.param_reads.iter().any(|(seen, at)| *seen == local && *at == span) {
+                if self.param_reads.iter().any(|(seen, _)| *seen == local) {
+                    let name = self.locals[local as usize].name.clone();
+                    self.diags.error(Code::USE_OF_MOVED, span, format!("use of moved value: `{name}`"));
+                    return Err(());
+                }
+                self.param_reads.push((local, span));
+            }
+        }
         let ty = self.representative(self.locals[local as usize].ty);
         let moved = match ty {
             // An applied type is a struct or an enum too: `Wrap { v: 1 }.bump()`
@@ -3922,17 +3950,8 @@ impl<'a> Checker<'a> {
         let broken = self.res.broken_assoc_bounds(self.store, &params, args);
         let Some((arg, trait_def, name, want, found)) = broken.into_iter().next() else { return true };
         self.res.reported_assoc = Some((arg, trait_def, name.clone()));
-        let trait_name = self.res.trait_name(self.store, trait_def);
-        let arg_name = self.shown(arg);
-        let want_name = self.res.ty_name(want);
-        let message = match found {
-            Some(found) => {
-                let found_name = self.res.ty_name(found);
-                format!("the trait bound `{arg_name}: {trait_name}` is not satisfied: the associated type `{name}` is `{found_name}`, not `{want_name}`")
-            }
-            None => format!("the trait bound `{arg_name}: {trait_name}` is not satisfied: nothing here binds the associated type `{name}`, and the bound asks for `{want_name}`"),
-        };
-        self.diags.error(Code::ASSOC_TYPE_MISMATCH, span, message);
+        let (code, message) = self.assoc_bound_error(arg, trait_def, &name, want, found);
+        self.diags.error(code, span, message);
         false
     }
 
@@ -5576,6 +5595,41 @@ self.is_place(base)
         Some((callee, inst, shape, found))
     }
 
+    /// rustc's code and sentence for a bound whose associated type does not
+    /// settle. Two cases, and rustc keeps them apart: a subject that does not
+    /// implement the trait at all is `E0277` and says only that, while a subject
+    /// that implements it with another binding is `E0271` and names both types.
+    /// Answering the first as the second told a crate its `Output` disagreed when
+    /// the truth was that the type had no operator at all.
+    fn assoc_bound_error(
+        &self,
+        arg: Ty,
+        trait_def: DefId,
+        name: &str,
+        want: Ty,
+        found: Option<Ty>,
+    ) -> (Code, String) {
+        let trait_name = self.res.trait_name(self.store, trait_def);
+        let arg_name = self.shown(arg);
+        let want_name = self.res.ty_name(want);
+        if !self.res.implements(arg, trait_def) {
+            return (Code::TRAIT_NOT_IMPLEMENTED, format!("the trait bound `{arg_name}: {trait_name}` is not satisfied"));
+        }
+        match found {
+            Some(found) => {
+                let found_name = self.res.ty_name(found);
+                (
+                    Code::ASSOC_TYPE_MISMATCH,
+                    format!("the trait bound `{arg_name}: {trait_name}` is not satisfied: the associated type `{name}` is `{found_name}`, not `{want_name}`"),
+                )
+            }
+            None => (
+                Code::ASSOC_TYPE_MISMATCH,
+                format!("the trait bound `{arg_name}: {trait_name}` is not satisfied: nothing here binds the associated type `{name}`, and the bound asks for `{want_name}`"),
+            ),
+        }
+    }
+
     /// rustc's phrasing for an arithmetic operand error, which differs per
     /// operator: `add X to Y`, `subtract X from Y`, `multiply X by Y`,
     /// `divide X by Y`, `calculate the remainder of X divided by Y`.
@@ -6390,6 +6444,10 @@ self.is_place(base)
         span: Span,
         expected: Option<Ty>,
     ) -> Result<(Ty, TExprKind), ()> {
+        let left_tree = left;
+        let right_tree = right;
+        // Before the operands are read: an operator that reads a by-value type
+        // parameter a second time, where the parameter declares no `Copy`.
         // A comparison of two places of one type this crate declares is that
         // type's own `PartialEq`/`PartialOrd` impl, and a `&str` place compares
         // byte for byte. It is decided on the places themselves — borrowing them
@@ -7317,18 +7375,9 @@ self.is_place(base)
         let settled_inst: Vec<Ty> = inst.iter().map(|ty| self.settled(*ty)).collect();
         let broken_assoc = self.res.broken_assoc_bounds(self.store, &params, &settled_inst).into_iter().next();
         if let Some((arg, trait_def, name, want, found)) = broken_assoc {
-            let trait_name = self.res.trait_name(self.store, trait_def);
-            let arg_name = self.shown(arg);
-            let want_name = self.res.ty_name(want);
-            let message = match found {
-                Some(found) => {
-                    let found_name = self.res.ty_name(found);
-                    format!("the trait bound `{arg_name}: {trait_name}` is not satisfied: the associated type `{name}` is `{found_name}`, not `{want_name}`")
-                }
-                None => format!("the trait bound `{arg_name}: {trait_name}` is not satisfied: nothing here binds the associated type `{name}`, and the bound asks for `{want_name}`"),
-            };
+            let (code, message) = self.assoc_bound_error(arg, trait_def, &name, want, found);
             self.res.reported_assoc = Some((arg, trait_def, name));
-            self.diags.error(Code::ASSOC_TYPE_MISMATCH, span, message);
+            self.diags.error(code, span, message);
             return Err(());
         }
         let ty = self.call_answer(def, sig.ret);
@@ -9121,17 +9170,8 @@ self.is_place(base)
         let own_broken = self.res.broken_assoc_bounds(self.store, &method.own_params, &settled);
         if let Some((arg, trait_def, name, want, found)) = own_broken.into_iter().next() {
             self.res.reported_assoc = Some((arg, trait_def, name.clone()));
-            let trait_name = self.res.trait_name(self.store, trait_def);
-            let arg_name = self.shown(arg);
-            let want_name = self.res.ty_name(want);
-            let message = match found {
-                Some(found) => {
-                    let found_name = self.res.ty_name(found);
-                    format!("the trait bound `{arg_name}: {trait_name}` is not satisfied: the associated type `{name}` is `{found_name}`, not `{want_name}`")
-                }
-                None => format!("the trait bound `{arg_name}: {trait_name}` is not satisfied: nothing here binds the associated type `{name}`, and the bound asks for `{want_name}`"),
-            };
-            self.diags.error(Code::ASSOC_TYPE_MISMATCH, span, message);
+            let (code, message) = self.assoc_bound_error(arg, trait_def, &name, want, found);
+            self.diags.error(code, span, message);
             return Err(());
         }
         if self.res.bounds_hold(&method.own_params, &settled) {
@@ -13905,6 +13945,7 @@ self.is_place(base)
             frozen_roots: Vec::new(),
             suppressed: false,
             no_move: false,
+            param_reads: self.param_reads.clone(),
             created_closures: Vec::new(),
             expanding_consts: Vec::new(),
             expanding_assoc_consts: Vec::new(),
@@ -15329,11 +15370,17 @@ self.is_place(base)
         let mut result_ty: Option<Ty> = None;
         let before_arms = self.move_flags();
         let before_inits = self.init_flags();
+        // Each arm is its own path through the body: a read of a `Copy`-less type
+        // parameter in one arm says nothing about what the next arm does, so the
+        // occurrences are counted per arm and the join starts from where the
+        // scrutinee left off.
+        let before_reads = self.param_reads.clone();
         let mut arm_moves: Vec<Vec<bool>> = Vec::with_capacity(arms.len());
         let mut arm_inits: Vec<Vec<bool>> = Vec::with_capacity(arms.len());
         for arm in arms {
             self.restore_move_flags(&before_arms);
             self.restore_init_flags(&before_inits);
+            self.param_reads = before_reads.clone();
             let scope = self.next_scope;
             self.next_scope += 1;
             self.scopes.push(scope);
@@ -15400,6 +15447,9 @@ self.is_place(base)
                 arm_inits.push(self.init_flags());
             }
         }
+        // The join is where the scrutinee left off: no single arm's reads are the
+        // body's, because every arm already counted its own.
+        self.param_reads = before_reads;
         // After the match, a local is moved when *every arm that can reach the
         // join* left it moved — the arms' own flags, OR'd together. Restoring the
         // pre-match baseline first would keep the scrutinee's own move (which an
@@ -15465,8 +15515,68 @@ self.is_place(base)
         }
     }
 
+    /// Whether the local is one of the body's by-value parameters, and whether
+    /// that parameter declares `Copy`. `None` when the local is not a parameter, or
+    /// when the body has no parameters of its own — the instantiation's own
+    /// copyability is the answer there, and `move_out` already reads it.
+    fn generic_param_copies(&self, local: LocalId) -> Option<bool> {
+        let decl = self.locals.get(local as usize)?;
+        if !decl.param {
+            return None;
+        }
+        // A body in the shipped library is not a crate's declaration to check
+        // against the template's binders: `mem::replace` and its neighbours are
+        // written in this build's own source, and their parameters are read as the
+        // library means them.
+        if self.store.defs.get(self.param_owner as usize).is_some_and(|row| self.prelude.contains(&row.file)) {
+            return None;
+        }
+        // The type the signature *wrote*, the way the call-trait lookup above finds
+        // it: the body's own parameter list with the environment, if any, in front.
+        let ordinal = self.locals[..=local as usize].iter().filter(|inner| inner.param).count().checked_sub(1)?;
+        let total = self.locals.iter().filter(|inner| inner.param).count();
+        let written: Vec<Option<Ty>> = if self.written_params.is_empty() {
+            self.res.sig(self.owner)?.params.iter().map(|ty| Some(*ty)).collect()
+        } else {
+            self.written_params.clone()
+        };
+        let index = (written.len() + ordinal).checked_sub(total)?;
+        match written.get(index).copied() {
+            Some(Some(Ty::Param(generic))) => Some(self.param_copies(generic)),
+            // The signature read above is the instantiated one (the body was checked
+            // at the argument list it became), so the parameter's own type is gone.
+            // Its position still says which binder it is.
+            _ => {
+                let ty = decl.ty;
+                if self.subst.get(index) == Some(&ty) && index < self.res.params(self.param_owner).len() {
+                    Some(self.param_copies(index as u32))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Whether a generic parameter of the body being checked declares `Copy`.
+    /// Read off the bound list, not off an instantiation: the body is one body.
+    fn param_copies(&self, index: u32) -> bool {
+        // Keyed on the synthesised row: a crate's own `trait Copy` is a different
+        // trait and copies nothing. The bounds are the *template's*: a body checked
+        // at an instantiation carries its template's parameter row stripped of them,
+        // because they were a promise about the template rather than about the
+        // argument list this instance was built for.
+        let owner = self.res.instantiation_of(self.param_owner).unwrap_or(self.param_owner);
+        self.res.params(owner).get(index as usize).is_some_and(|param| {
+            // `Copy` is a marker, kept by name: it is accepted as no restriction at
+            // a call, which is exactly why the body's own bookkeeping has to read it
+            // here rather than asking the impls.
+            param.markers.iter().any(|marker| marker == "Copy")
+        })
+    }
+
     fn is_copy(&self, local: LocalId) -> bool {
         match self.representative(self.locals[local as usize].ty) {
+
             Ty::Int(_)
         | Ty::Float(_)
         | Ty::Bool
@@ -19351,7 +19461,12 @@ self.function_item_of(segments)
                 // the two arms' flags are both taken and merged.
                 let before = self.move_flags();
                 let before_inits = self.init_flags();
+                // The two arms are two paths: an `if c { a } else { a }` moves `a`
+                // once on either path, so a read in one arm must not count against
+                // the other.
+                let before_reads = self.param_reads.clone();
                 let then_block = self.check_block(then, expected, span)?;
+                self.param_reads = before_reads.clone();
                 // A `then` arm that cannot complete never reaches the join, so its
                 // moves are not the join's business (the block already restored
                 // them; this is the belt to that braces).
@@ -19383,6 +19498,8 @@ self.function_item_of(segments)
                 // The `else` arm's flags are now current (an arm that diverges
                 // restored them at its own block's end); merge the `then` arm's if
                 // both paths can reach the join.
+                // The join: whichever arm ran, the reads inside it were that arm's.
+                self.param_reads = before_reads.clone();
                 let else_completes = match &else_expr {
                     Some(branch) => !self.expr_diverges(branch),
                     None => true,
