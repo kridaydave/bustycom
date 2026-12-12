@@ -473,6 +473,13 @@ impl Backend for RefuseBackend {
 }
 
 /// Codegen one item, reporting a refusal as a diagnostic.
+/// The prefix a lowering error carries when the program is one this backend
+/// declines to lay out — a frame no stack can hold, say — rather than one it broke
+/// on. A prefixed error is reported as the build's refusal code (`BUSTY002`), which
+/// a build system reads as "declined"; every other lowering error stays an internal
+/// invariant (`BUSTY001`), which it reads as a bug in this compiler.
+pub const CODEGEN_REFUSAL: &str = "refused: ";
+
 pub fn codegen_item(
     backend: &mut dyn Backend,
     item: CodegenItem<'_>,
@@ -483,12 +490,15 @@ pub fn codegen_item(
     match backend.codegen_item(item) {
         Ok(object) => Some(object),
         Err(reason) => {
-            diags.error(
-                Code::NOT_BUILT,
-                span,
-                format!("code generation for def {def} is not possible in this build (backend: {}): {reason}",
-                        backend.name()),
-            );
+            match reason.strip_prefix(CODEGEN_REFUSAL) {
+                Some(what) => diags.error(Code::UNSUPPORTED, span, what.to_owned()),
+                None => diags.error(
+                    Code::NOT_BUILT,
+                    span,
+                    format!("code generation for def {def} is not possible in this build (backend: {}): {reason}",
+                            backend.name()),
+                ),
+            }
             None
         }
     }
@@ -763,6 +773,23 @@ impl Backend for LlvmBackend {
         let Some(context) = self.pool.acquire() else {
             return Err("a second LLVM context was requested while one was live".to_owned());
         };
+        // This backend hands its module to clang, and clang's X86 instruction
+        // selection dies on an array past `MAX_ARRAY_LEN` elements — 65536 elements
+        // core-dump the pass, 65535 assemble and run — however the fill is written.
+        // The loop the native backend parses is beside the point: clang is what reads
+        // this module. So the bound the native backend moved past is kept here, and an
+        // over-long array is refused by name instead of becoming a clang crash.
+        for ty in item.mir.locals.iter() {
+            if let Ty::Array { len, .. } = ty {
+                if *len > busty_store::MAX_ARRAY_LEN {
+                    return Err(format!(
+                        "{}an array of {len} elements in a function this backend assembles with clang (more than the {} it assembles)",
+                        CODEGEN_REFUSAL,
+                        busty_store::MAX_ARRAY_LEN
+                    ));
+                }
+            }
+        }
         let module = self.module_text(&item)?;
         #[cfg(feature = "llvm")]
         let result = {
@@ -913,6 +940,7 @@ impl LlvmBackend {
         });
         let mut declared: Vec<DefId> = Vec::new();
         let mut used_intrinsics: Vec<Intrinsic> = Vec::new();
+        let mut uses_str_replace = false;
         // `for c in s.chars()` decodes UTF-8, and the decoder is one function of
         // this module's, emitted below when a turn of a loop uses it.
         let used_str_trim = item.mir.blocks.iter().any(|block| block.statements.iter().any(|s| matches!(s, Statement::Assign(_, Rvalue::StrTrim(_)))));
@@ -1009,8 +1037,14 @@ impl LlvmBackend {
                 if matches!(rvalue, Rvalue::PopFront(_)) && !needed_libc.contains(&"llvm.memcpy") {
                     needed_libc.push("llvm.memcpy");
                 }
-                if matches!(rvalue, Rvalue::StrReplace { .. }) && !needed_libc.contains(&"memcmp") {
-                    needed_libc.push("memcmp");
+                if matches!(rvalue, Rvalue::StrReplace { .. }) {
+                    // `str::replace` reaches the emitter as this rvalue, not as
+                    // `Intrinsic::StrReplace`, so the declaration below has to
+                    // follow the rvalue or the call goes out undeclared.
+                    uses_str_replace = true;
+                    if !needed_libc.contains(&"memcmp") {
+                        needed_libc.push("memcmp");
+                    }
                 }
                 match rvalue {
                     Rvalue::PtrCopy { overlapping: true, .. } if !needed_libc.contains(&"llvm.memmove") => {
@@ -1421,7 +1455,7 @@ impl LlvmBackend {
                 declares.push('\n');
             }
         }
-        if used_intrinsics.contains(&Intrinsic::StrReplace) {
+        if used_intrinsics.contains(&Intrinsic::StrReplace) || uses_str_replace {
             declares.push_str("declare ptr @busty_str_replace(ptr noundef, i64 noundef, ptr noundef, i64 noundef, ptr noundef, i64 noundef, ptr noundef, ptr noundef)\n");
         }
         if used_str_trim {
@@ -2582,12 +2616,20 @@ impl LlvmBackend {
                             Ty::RawPtr { elem, .. } => elem,
                             other => return Err(format!("an offset of a `{}`, which is not a raw pointer", other.name())),
                         };
+                        // A count that is already 64 bits is not widened: `isize`
+                        // is, and `sext i64 2 to i64` is not a cast LLVM will
+                        // verify. A narrower count keeps its own signedness.
                         let widened = match n_ty {
                             Ty::Int(busty_store::IntTy::Usize) => n,
+                            t if item.llvm(t) == "i64" => n,
                             t => {
                                 let temp = temps.next();
                                 let from = item.llvm(t);
-                                ir.push_str(&format!("  %{temp} = sext {from} {n} to i64\n"));
+                                let op = match t {
+                                    Ty::Int(int) if int.signed() => "sext",
+                                    _ => "zext",
+                                };
+                                ir.push_str(&format!("  %{temp} = {op} {from} {n} to i64\n"));
                                 format!("%{temp}")
                             }
                         };
@@ -5188,9 +5230,13 @@ fn emit_float_method(
             if is_f32 {
                 let bits = temps.next();
                 ir.push_str(&format!("  %{bits} = bitcast float {v} to i32\n"));
-                let widened = temps.next();
-                ir.push_str(&format!("  %{widened} = zext i32 %{bits} to i64\n"));
-                ir.push_str(&format!("  store i64 %{widened}, ptr %l{}\n", dest.0));
+                // At the destination's own type. The widening a format argument
+                // needs is the one emitted where the value is loaded (`load i32`,
+                // then `zext … to i64`), and an i64 written into this `alloca i32`
+                // is four bytes past the slot: LLVM accepts it, the native
+                // backend's eight-byte slot floor hides it in the slot's own
+                // padding, and a frame whose neighbour is live corrupts it.
+                ir.push_str(&format!("  store i32 %{bits}, ptr %l{}\n", dest.0));
             } else {
                 let bits = temps.next();
                 ir.push_str(&format!("  %{bits} = bitcast double {v} to i64\n"));
