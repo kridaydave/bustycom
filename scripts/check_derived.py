@@ -95,6 +95,7 @@ MASTER_ONLY = {
 
 CORPUS_FLOOR = "compiler/corpus/floor.tsv"
 RETIRED = "compiler/corpus/retirements.tsv"
+PROMOTED = "compiler/corpus/promotions.tsv"
 CORPUS = "compiler/corpus"
 
 # The corpus's cases: the files whose appearance or disappearance a floor is a promise
@@ -458,6 +459,65 @@ def retirement_rows(root=ROOT):
     return entries
 
 
+def promotion_rows(root=ROOT):
+    """`compiler/corpus/promotions.tsv`: the cases the compiler grew into.
+
+    One `case<TAB>now_passes` line each. A promotion is not a retirement and it explains
+    no floor: the refused tally is floored by nothing (`conformance.py` says so in as many
+    words), and a compiler-corpus row that becomes a program is a `retired` entry with its
+    replacement. What the record buys is the sentence in a diff that says why a case's
+    expectation moved, and the gate's answer is whether that sentence is still true.
+    """
+    path = os.path.join(root, PROMOTED)
+    cases = []
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return cases
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "\t" not in stripped:
+            continue
+        case, _, verdict = stripped.partition("\t")
+        cases.append((case.strip(), verdict.strip()))
+    return cases
+
+
+def promotions(root=ROOT):
+    """Whether each promoted case still says what the record claims it says."""
+    problems = []
+    for case, verdict in promotion_rows(root):
+        if not case:
+            problems.append("%s holds a line with no case in it" % PROMOTED)
+            continue
+        if verdict != "now_passes":
+            problems.append("%s names %s with %r: a promotion records `now_passes`, and anything else is a "
+                            "claim this gate cannot read" % (PROMOTED, case, verdict))
+            continue
+        path = os.path.join(root, case)
+        if not os.path.exists(path):
+            problems.append("%s records %s as promoted and this tree does not hold it: a promotion is a case "
+                            "that stayed, so a missing one is a deleted one" % (PROMOTED, case))
+            continue
+        header = []
+        try:
+            with open(path, encoding="utf-8") as f:
+                for line in f:
+                    if line.strip() == "// ---":
+                        break
+                    header.append(line)
+        except OSError as e:
+            problems.append("%s cannot be read: %s" % (case, e))
+            continue
+        kinds = [line.split("=", 1)[1].strip().strip('"') for line in header
+                 if line.strip().startswith("// kind") and "=" in line]
+        if kinds and kinds[0] != "pass":
+            problems.append("%s is recorded as promoted and its header still says `kind = %s`: the record and "
+                            "the case disagree, and the case is the one that runs" % (case, kinds[0]))
+    return problems
+
+
 def retirements(root=ROOT, changes=None):
     """What the record claims, and how much of it a branch may spend.
 
@@ -532,6 +592,7 @@ def published_problems(root=ROOT, publisher=False, floor_only=False, changes=Non
     counts = corpus_counts(root)
     spendable, retired_problems = retirements(root, changes)
     problems.extend(retired_problems)
+    problems.extend(promotions(root))
     values, floor_rows = {}, []
     try:
         with open(os.path.join(root, CORPUS_FLOOR), encoding="utf-8") as f:

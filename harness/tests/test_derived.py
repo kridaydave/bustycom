@@ -795,6 +795,44 @@ class RetirementTest(unittest.TestCase):
                          "a fall with no record lowered the floor")
 
 
+class PromotionTest(unittest.TestCase):
+    """The `promoted` record says a case moved to passing; the gate checks it still is.
+
+    A promotion explains no floor, and the tests say so by asserting on the record rather
+    than on a rung: the sentence in the diff is what the record is for, so the gate's job
+    is to keep the sentence true.
+    """
+
+    def tree(self, header='// kind = "pass"\n', record="conformance/corpus/x/promoted.rs"):
+        root = tempfile.mkdtemp(prefix="promotion-")
+        self.addCleanup(shutil.rmtree, root, True)
+        os.makedirs(os.path.join(root, "conformance/corpus/x"), exist_ok=True)
+        os.makedirs(os.path.join(root, "compiler/corpus"), exist_ok=True)
+        with open(os.path.join(root, "conformance/corpus/x/promoted.rs"), "w", encoding="utf-8") as f:
+            f.write(header + "// ---\n// the case\n")
+        with open(os.path.join(root, "compiler/corpus/promotions.tsv"), "w", encoding="utf-8") as f:
+            f.write("# case\tnow_passes\n%s\tnow_passes\n" % record)
+        return root
+
+    def test_a_promoted_case_that_still_passes_is_quiet(self):
+        self.assertEqual(check_derived.promotions(self.tree()), [])
+
+    def test_a_promoted_case_that_still_refuses_is_refused(self):
+        problems = check_derived.promotions(self.tree(header='// kind = "refuse"\n'))
+        self.assertTrue(any("still says `kind = refuse" in problem for problem in problems), problems)
+
+    def test_a_promoted_case_that_left_is_refused(self):
+        problems = check_derived.promotions(self.tree(record="conformance/corpus/x/gone.rs"))
+        self.assertTrue(any("does not hold it" in problem for problem in problems), problems)
+
+    def test_a_record_that_says_something_else_is_refused(self):
+        root = self.tree()
+        with open(os.path.join(root, "compiler/corpus/promotions.tsv"), "w", encoding="utf-8") as f:
+            f.write("conformance/corpus/x/promoted.rs\tnow_refuses\n")
+        problems = check_derived.promotions(root)
+        self.assertTrue(any("now_passes" in problem for problem in problems), problems)
+
+
 class DirectRunTest(unittest.TestCase):
     """The file run directly, the way a reviewer runs it, must execute every rule in it.
 
