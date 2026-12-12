@@ -142,7 +142,12 @@ def _tree_ratio_cell(row):
 
 
 def _own_median(arm):
-    """The arm's own `VmHWM` median: the highest of the rep peaks the harness read."""
+    """The arm's own `VmHWM` over its reps: the middle reading, not the largest.
+
+    The median because that is what the harness's own median is, and the two columns
+    have to be the same statistic: a noisy rep must not set the number a reader takes
+    away.
+    """
     peaks = [p for p in (arm.get("process_peak_kb") or []) if p]
     return sorted(peaks)[len(peaks) // 2] if peaks else None
 
@@ -328,6 +333,10 @@ def _bar_paragraph(measured):
         else:
             parts.append("%s **%.2fx** on the compiler's own peak, below the bar on this input."
                          % (_rung_name(row), ratio))
+        if not row.get("children") and own.get("value") and (row.get("ratio") or {}).get("value") is not None:
+            parts.append("It spawns no child, so the whole-tree figure beside it is the same "
+                         "process seen by the 10 ms sampler rather than its exact peak — which "
+                         "is why the two ratios differ in the second decimal.")
         tree = (row.get("ratio") or {}).get("value")
         kids = _children(row)["bustc"][0] if row.get("children") else None
         if row.get("children") and tree and own.get("value"):

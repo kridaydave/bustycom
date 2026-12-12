@@ -171,6 +171,13 @@ class Rendering(unittest.TestCase):
         self.assertIn("**9.48x**", body)
         self.assertIn("below the bar on this input", body)
 
+    def test_a_childless_rung_says_why_its_two_numbers_agree(self):
+        """A lib rung's own and tree peaks are one number; the comment has to say that
+        rather than leave a reader wondering why the two columns match."""
+        body = self.render(_payload([_row()]))
+        self.assertIn("spawns no child", body)
+        self.assertIn("second decimal", body)
+
     def test_a_peak_that_was_not_read_is_an_em_dash_not_none(self):
         row = _row()
         row["arms"]["bustc"]["median_kb"] = None
