@@ -21,3 +21,13 @@
 # `Result::unwrap_or_else` is taken from the closure's return instead of being
 # unified with the payload, so an i64 payload is stored into an i32 slot.
 conformance/corpus/expr/option_result_and_then.rs wrong-code code:BUSTY001
+# `core_arch_ffi_std_paths` is the other entry, and it is not the store width: it
+# is a `fn` pointer whose signature names `core::ffi::CStr` and
+# `core::arch::x86_64::__m128i`, and the LLVM emitter refuses the function it
+# lowers. The native encoder compiles it and prints rustc's own `2`. Measured, not
+# assumed: CI at `0535812` (in-process direct and helper) fails it with `BUSTY001`
+# after this line had been withdrawn, so it is a live defect and not a stale one.
+# Which of the two types trips the emitter is not known — the in-process backend
+# needs LLVM 23 headers and cannot be built off CI. Split the case or fix the
+# emitter, then remove this line.
+conformance/corpus/items/core_arch_ffi_std_paths.rs wrong-code code:BUSTY001
