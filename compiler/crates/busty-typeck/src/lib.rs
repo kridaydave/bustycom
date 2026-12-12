@@ -3495,6 +3495,47 @@ impl<'a> Checker<'a> {
             (Ty::Bool, Ty::Bool) => Some(Ty::Bool),
             (Ty::Unit, Ty::Unit) => Some(Ty::Unit),
             (Ty::Adt(a), Ty::Adt(b)) if a == b => Some(Ty::Adt(a)),
+            // One instantiated type, two spellings: a constructor such as
+            // `Option::ok_or` answers `res.app(..)` (a `Ty::App` row holding the
+            // arguments) while an annotation resolves to a specialised def (a
+            // `Ty::Adt`), and `decompose` already reads both as the same template
+            // and arguments. Comparing the two by their names is what made
+            // `Option<(Result<usize, bool>, i32)>` reject `ok_or`'s answer.
+            (Ty::Adt(a), Ty::App(app)) | (Ty::App(app), Ty::Adt(a)) => {
+                let (left, left_args) = self.res.decompose(Ty::Adt(a))?;
+                let (right, right_args) = self.res.decompose(Ty::App(app))?;
+                if left != right || left_args.len() != right_args.len() {
+                    return None;
+                }
+                for (one, other) in left_args.iter().zip(right_args.iter()) {
+                    self.unify(*one, *other)?;
+                }
+                // The specialised def is the spelling the rest of the checker
+                // substitutes through, so it is the answer: an applied row keeps
+                // its arguments too, but nothing rewrites through it, and
+                // answering it left `make::<T>`'s payload holding the parameter
+                // it was supposed to have replaced.
+                Some(Ty::Adt(a))
+            }
+            // Two tuples agree when their members do, and the joined tuple is a
+            // row of the joined members: a member spelled two ways — `Result`
+            // above — is the same member, and a member that is still open settles
+            // on the one it meets.
+            (Ty::Tuple(left), Ty::Tuple(right)) => {
+                if left == right {
+                    return Some(Ty::Tuple(left));
+                }
+                let one = self.store.tuple_of(left)?.to_vec();
+                let other = self.store.tuple_of(right)?.to_vec();
+                if one.len() != other.len() {
+                    return None;
+                }
+                let mut members = Vec::with_capacity(one.len());
+                for (a, b) in one.iter().zip(other.iter()) {
+                    members.push(self.unify(*a, *b)?);
+                }
+                Some(Ty::Tuple(self.store.intern_tuple(&members)))
+            }
             // A closure, a pointer signature, a function item and a captured
             // address are closed: two of them agree when they are the same one.
             (Ty::Closure(a), Ty::Closure(b)) if a == b => Some(Ty::Closure(a)),
@@ -15618,6 +15659,18 @@ self.is_place(base)
 
     /// `Some(value)`: the payload's type is the expected option's, because
     /// nothing else names it — rustc's E0282 where no expectation exists.
+    /// The `Option` this build holds a payload in: `Option<&T>` for a reference —
+    /// the [`Ty::OptRef`] shape, where the tag sits beside the address rather than
+    /// inside a payload word — and `Option<T>` for an element. A payload this build
+    /// has no shape for answers `None`, and the caller refuses by name.
+    fn option_of_payload(ty: Ty) -> Option<Ty> {
+        match ty {
+            Ty::Ref { def, mutable } => Some(Ty::OptRef { elem: ElemTy::Adt(def), mutable }),
+            Ty::PrimRef { elem, mutable } => Some(Ty::OptRef { elem, mutable }),
+            other => ElemTy::of(other).map(|elem| Ty::Option { elem }),
+        }
+    }
+
     fn check_some(&mut self, args: &[ExprTree], expected: Option<Ty>, span: Span) -> Result<TExpr, ()> {
         // An open generic expectation (`Option::and_then`'s hint, a closure's
         // fresh return slot) is settled by the constructor itself: bind it to
@@ -15647,7 +15700,7 @@ self.is_place(base)
                 let _ = self.unify(open, Ty::Option { elem });
                 return Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::Some(Box::new(value)) });
             }
-            let Some(elem) = ElemTy::of(value_ty) else {
+            let Some(opt_ty) = Self::option_of_payload(value_ty) else {
                 refusal(
                     self.diags,
                     span,
@@ -15655,8 +15708,8 @@ self.is_place(base)
                 );
                 return Err(());
             };
-            let _ = self.unify(open, Ty::Option { elem });
-            return Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::Some(Box::new(value)) });
+            let _ = self.unify(open, opt_ty);
+            return Ok(TExpr { ty: opt_ty, span, kind: TExprKind::Some(Box::new(value)) });
         }
         if args.len() != 1 {
             self.diags.error(
@@ -15706,7 +15759,7 @@ self.is_place(base)
                 None => {
                     let value = self.check_expr(&args[0], None)?;
                     let value_ty = self.representative(value.ty);
-                    let Some(elem) = ElemTy::of(value_ty) else {
+                    let Some(opt_ty) = Self::option_of_payload(value_ty) else {
                         refusal(
                             self.diags,
                             span,
@@ -15717,7 +15770,7 @@ self.is_place(base)
                         );
                         return Err(());
                     };
-                    return Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::Some(Box::new(value)) });
+                    return Ok(TExpr { ty: opt_ty, span, kind: TExprKind::Some(Box::new(value)) });
                 }
             }
             return Err(());
