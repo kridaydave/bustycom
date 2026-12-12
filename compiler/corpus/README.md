@@ -1689,6 +1689,17 @@ because they are runtime behaviour this layer deliberately does not implement:
   and a dependent that names it meets `cannot find type` rather than a layout that
   quietly lost the alignment. Carrying the alignment in `busty_meta::MetaStruct` is
   the fix that would let these cross.
+- **`core::cell::Cell` is written through a shared reference, and that store is the
+  backend's.** `Cell::new`/`get`/`set`/`replace` work on any `Copy` type — a byte into
+  a byte, a word into a word — and in a struct field as well as a local
+  (`items/cell_read_write`), which no source body could express: a `&self` method
+  reads its fields and nothing else. Two things are walls rather than gaps:
+  **`Cell::take` is refused by name** ("the operation it names is not implemented in
+  this build", `errors/cell_take_refused`) because rustc's needs `T: Default`, and
+  **`RefCell` is not declared at all**, because a guard is `borrow(&self) -> &T` and a
+  function returning a reference to a *type parameter* is refused by this front end
+  ("a function that returns a reference (`&mut {type parameter}`) is not
+  implemented"). A crate that imports `RefCell` still meets the import wall, named.
 - **`#[repr(transparent)]` gives the type the layout of its one non-trivial field,
   and the rule is rustc's.** `size_of`, `align_of`, the field read at the field's
   offset and a container of the type all answer as that field does —

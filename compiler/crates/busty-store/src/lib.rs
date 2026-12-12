@@ -430,6 +430,11 @@ pub enum Intrinsic {
     WriteStrSpec,
     /// `busty_fmt_bool_spec`: a `bool` at a placeholder's flags.
     WriteBoolSpec,
+    /// `Cell::get(&self) -> T` — a load through a shared reference.
+    CellGet,
+    /// `Cell::set(&self, value)` — a store through a shared reference, which is the
+    /// one thing a source body cannot write and this backend can.
+    CellSet,
 }
 
 impl Intrinsic {

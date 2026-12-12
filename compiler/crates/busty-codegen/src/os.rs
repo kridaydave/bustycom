@@ -27,8 +27,11 @@ use crate::{CodegenItem, TempCounter, elem_bytes, value_of};
 pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
     match intrinsic {
         // The `core::fmt` leaves are emitted as helpers beside the module, not
-        // called through a libc symbol.
-        Intrinsic::Open
+        // called through a libc symbol, and `Cell`'s two are a load and a store
+        // beside their own module.
+        Intrinsic::CellGet
+        | Intrinsic::CellSet
+        | Intrinsic::Open
         | Intrinsic::Take
         | Intrinsic::TakeString
         | Intrinsic::Append
@@ -176,8 +179,11 @@ pub fn emit(
 ) -> Result<(), String> {
     match intrinsic {
         // A `core::fmt` leaf is lowered by the caller, not here: this module is
-        // the kernel's own surface.
-        Intrinsic::Open
+        // the kernel's own surface. `Cell`'s two are lowered there for the same
+        // reason.
+        Intrinsic::CellGet
+        | Intrinsic::CellSet
+        | Intrinsic::Open
         | Intrinsic::Take
         | Intrinsic::TakeString
         | Intrinsic::Append
