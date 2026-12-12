@@ -612,38 +612,15 @@ pub mod std {
     }
 
     pub mod option {
+        // One `Option` in this build: the tag-and-payload type `Some` and `None`
+        // build, which a type position reads through this declared item's name
+        // whether the name was written bare or bound by a `use`. So the item is
+        // a name, not a second enum — no `impl` here, because every method
+        // (`is_some`, `is_none`, `unwrap`, `map`, …) is the checker's on that
+        // one shape, for the borrowed spellings as well as the owned ones.
         pub enum Option<T> {
             Some(T),
             None,
-        }
-
-        // The three a `std` caller reads an `Option` with. `unwrap` on a `None`
-        // unwinds and ends the process with rustc's exit status, without a message.
-        impl<T> Option<T> {
-            pub fn is_some(&self) -> bool {
-                match self {
-                    Option::Some(_) => true,
-                    Option::None => false,
-                }
-            }
-
-            pub fn is_none(&self) -> bool {
-                match self {
-                    Option::Some(_) => false,
-                    Option::None => true,
-                }
-            }
-
-            pub fn unwrap(self) -> T {
-                match self {
-                    Option::Some(value) => value,
-                    Option::None => __busty_panic(),
-                }
-            }
-        }
-
-        fn __busty_panic<T>() -> T {
-            loop {}
         }
     }
 

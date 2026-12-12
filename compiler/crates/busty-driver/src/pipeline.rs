@@ -4047,9 +4047,9 @@ fn ty_to_meta(ty: Ty, adt_name: &impl Fn(DefId) -> Option<String>) -> Option<bus
             // The image has no spelling for a tuple; a signature that names one is
             // kept out of the public surface rather than written down wrong.
             ElemTy::Tuple(_) => None,
-            // Nor for an associated type: a trait signature that names one in
-            // an option is a template, and templates are not spelled here.
-            ElemTy::Assoc(_) => None,
+            // Nor for an associated type or a parameter: a declaration that names
+            // one in an option is a template, and templates are not spelled here.
+            ElemTy::Assoc(_) | ElemTy::Param(_) => None,
         }
     };
     match ty {

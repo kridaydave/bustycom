@@ -4966,6 +4966,36 @@ self.is_place(base)
         }
     }
 
+    /// `Option<T>` written where a type goes: the one type `Some`/`None` build.
+    /// `Option<&T>` is the shape `get` already returns — a tag beside the
+    /// pointee's address (`Ty::OptRef`), which is what a one-word reference field
+    /// holds — and any other payload an option cannot hold is refused by name.
+    fn option_ty(&mut self, args: &[TySrc], span: Span) -> Option<Ty> {
+        if args.len() != 1 {
+            self.diags.error(
+                Code::GENERIC_ARGS,
+                span,
+                format!("wrong number of type arguments for `Option`: expected 1, found {}", args.len()),
+            );
+            return None;
+        }
+        let inner = self.ty_of(&args[0], span)?;
+        let inner = self.representative(inner);
+        if let Some(ty) = busty_resolve::option_payload(self.store, inner) {
+            return Some(ty);
+        }
+        // Named through the store: an element that is refused is still a type a
+        // reader has to recognise, and a trait object's name is the trait's,
+        // which only the store has.
+        let name = self.ty_text(inner);
+        refusal(
+            self.diags,
+            span,
+            &format!("an `Option` of `{name}` (an option's payload is a number, a bool, a struct or an enum)"),
+        );
+        None
+    }
+
     fn ty_of(&mut self, ty: &TySrc, span: Span) -> Option<Ty> {
         match ty {
             // An opaque type named in a body (a `let` annotation, a cast):
@@ -5220,42 +5250,7 @@ self.is_place(base)
                 // declaring its own `Vec` shadows it, exactly as it shadows a
                 // prelude name of rustc's.
                 if name == "Option" && self.res.lookup_type(self.store, self.module, name).is_none() {
-                    if args.len() != 1 {
-                        self.diags.error(
-                            Code::GENERIC_ARGS,
-                            span,
-                            format!("wrong number of type arguments for `Option`: expected 1, found {}", args.len()),
-                        );
-                        return None;
-                    }
-                    let inner = self.ty_of(&args[0], span)?;
-                    // `Option<&T>` is the shape `get` already returns: a tag
-                    // beside the pointee's address (`Ty::OptRef`), which is
-                    // what a one-word reference field holds — clap_lex's
-                    // `Split { haystack: Option<&'s OsStr>, .. }` is the case.
-                    // A fat reference (`&[T]`, `&str`) has no such shape here
-                    // and keeps the refusal below.
-                    if let Ty::Ref { def, mutable } = self.representative(inner) {
-                        return Some(Ty::OptRef { elem: ElemTy::Adt(def), mutable });
-                    }
-                    if let Ty::PrimRef { elem, mutable } = self.representative(inner) {
-                        return Some(Ty::OptRef { elem, mutable });
-                    }
-                    return match ElemTy::of(inner) {
-                        Some(elem) => Some(Ty::Option { elem }),
-                        None => {
-                            // Named through the store: an element that is refused is
-                            // still a type a reader has to recognise, and a trait
-                            // object's name is the trait's, which only the store has.
-                            let name = self.ty_text(inner);
-                            refusal(
-                                self.diags,
-                                span,
-                                &format!("an `Option` of `{name}` (an option's payload is a number, a bool, a struct or an enum)"),
-                            );
-                            None
-                        }
-                    };
+                    return self.option_ty(args, span);
                 }
                 if name == "Vec" && self.res.lookup_type(self.store, self.module, name).is_none() {
                     if args.len() != 1 {
@@ -5313,6 +5308,13 @@ self.is_place(base)
                         concrete.push(self.ty_of(arg, span)?);
                     }
                     return self.expand_alias(def, &concrete, name, span);
+                }
+                // The name resolved to the shipped `Option` — an import of it, or
+                // a qualified path such as `std::option::Option<T>`. The type it
+                // names is the one `Some`/`None` build, not a second enum with
+                // the same name.
+                if self.res.is_option_def(def) {
+                    return self.option_ty(args, span);
                 }
                 let expected = self.res.params(def).len();
                 if expected != args.len() {
@@ -9182,6 +9184,20 @@ self.is_place(base)
         hint: Option<Ty>,
         span: Span,
     ) -> Result<TExpr, ()> {
+        // `Option::Some(x)` / `Option::None`: the declared item names the one
+        // tag-and-payload `Option` this build has, so the qualified constructor
+        // builds that type and not a second enum with the same name.
+        if self.res.is_option_def(def) {
+            let name = self.variant_name(def, variant).unwrap_or_default();
+            return match name.as_str() {
+                "Some" => self.check_some(args, hint, span),
+                "None" => self.check_none(hint, span),
+                _ => {
+                    refusal(self.diags, span, &format!("constructing `Option::{name}`"));
+                    Err(())
+                }
+            };
+        }
         // A construction with nothing to infer from starts one open generic per
         // parameter: `Pair { a: 1, b: 2 }` settles them on the fields.
         let expected = self.res.params(def).len();
@@ -10901,6 +10917,20 @@ self.is_place(base)
                             ty: result_ty,
                             span,
                             kind: TExprKind::OptionMap { option: Box::new(receiver_expr), f: Box::new(f) },
+                        });
+                    }
+                    // `o.unwrap()` on `Option<&T>`: the address, or the panic a
+                    // `None` unwinds to. The payload of an `{ i1, ptr }` is the
+                    // pointer, so the answer is the reference the pointee names.
+                    ("unwrap", 0) => {
+                        let payload_ty = match elem {
+                            ElemTy::Adt(def) => Ty::Ref { def, mutable },
+                            other => Ty::PrimRef { elem: other, mutable },
+                        };
+                        return Ok(TExpr {
+                            ty: payload_ty,
+                            span,
+                            kind: TExprKind::OptionUnwrap { value: Box::new(receiver_expr) },
                         });
                     }
                     ("unwrap_or", 1) => {
@@ -14481,13 +14511,23 @@ self.is_place(base)
         }
         // `Some(&x)` where `Option<&T>` (the `OptRef` shape) is wanted: the
         // payload is the reference itself, and the tag sits beside its address.
+        // An address the prelude spells `__ptr<T>` — `OnceLock::get` — is that
+        // same word: it is read as the reference the pointee names, and only
+        // when the pointee is the very type the option is over.
         if let Some(Ty::OptRef { elem, mutable }) = expected.map(|ty| self.representative(ty)) {
             let payload_ty = match elem {
                 ElemTy::Adt(def) => Ty::Ref { def, mutable },
                 other => Ty::PrimRef { elem: other, mutable },
             };
-            let value = self.check_expr(&args[0], Some(payload_ty))?;
-            let value = self.coerce(span, payload_ty, value)?;
+            let value = self.check_expr(&args[0], None)?;
+            let value = match self.representative(value.ty) {
+                Ty::Ptr(pointee) | Ty::Box(pointee)
+                    if matches!(elem, ElemTy::Adt(def) if self.store.pointee_of(pointee) == Some(Ty::Adt(def))) =>
+                {
+                    TExpr { ty: payload_ty, ..value }
+                }
+                _ => self.coerce(span, payload_ty, value)?,
+            };
             return Ok(TExpr { ty: Ty::OptRef { elem, mutable }, span, kind: TExprKind::Some(Box::new(value)) });
         }
         let Some(Ty::Option { elem }) = expected.map(|ty| self.representative(ty)) else {
@@ -18280,6 +18320,12 @@ self.function_item_of(segments)
                         return Err(());
                     };
                     let Some(adt_def) = adt_def else { unreachable!("a variant names a struct or enum") };
+                    // `Option::None` is the empty half of the one tag-and-payload
+                    // `Option` this build has, so it takes its shape from the place
+                    // it is used exactly as a bare `None` does.
+                    if self.res.is_option_def(adt_def) && self.variant_name(adt_def, variant).as_deref() == Some("None") {
+                        return self.check_none(expected, span);
+                    }
                     // A generic enum's unit variant says nothing about its
                     // arguments, so one open generic per parameter is what the
                     // expected type or the fallback settles.
