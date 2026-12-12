@@ -158,7 +158,7 @@ pub enum Rvalue {
     /// `o.unwrap_or(d)`: the payload when the tag is set, `d` otherwise.
     UnwrapOr { value: Operand, default: Operand },
     /// An integer's own method. `arg` is absent for the ones that take none.
-    IntMethod { op: IntMethod, value: Operand, arg: Option<Operand> },
+    IntMethod { op: IntMethod, value: Operand, arg: Option<Operand>, arg2: Option<Operand> },
     /// `ptr.add(n)` / `ptr.offset(n)`: `n` elements on from the pointer.
     PtrOffset { value: Operand, count: Operand },
     /// `ptr::copy[_nonoverlapping](src, dst, count)`; `overlapping` is the
@@ -391,9 +391,10 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         Rvalue::Cast { value, .. } => vec![value],
         Rvalue::ElementGet { index, .. } => vec![index],
         Rvalue::UnwrapOr { value, default } => vec![value, default],
-        Rvalue::IntMethod { value, arg, .. } => match arg {
-            Some(arg) => vec![value, arg],
-            None => vec![value],
+        Rvalue::IntMethod { value, arg, arg2, .. } => match (arg, arg2) {
+            (Some(arg), Some(arg2)) => vec![value, arg, arg2],
+            (Some(arg), None) | (None, Some(arg)) => vec![value, arg],
+            (None, None) => vec![value],
         },
         Rvalue::PtrOffset { value, count } => vec![value, count],
         Rvalue::PtrCopy { src, dst, count, .. } => vec![src, dst, count],
@@ -862,7 +863,7 @@ impl Builder<'_> {
                     self.terminate(Terminator::Goto(join));
                     self.switch_to(join);
                 }
-                TFmtPart::VecDbg { expr: value, elem } => {
+                TFmtPart::VecDbg { expr: value, elem } | TFmtPart::SliceDbg { expr: value, elem } => {
                     // `[a, b, c]`: MIR has no phi nodes, so the loop is built
                     // the way `lower_option_map` builds its arms — a head
                     // block, a body block that leaves its tail in locals the
@@ -2093,14 +2094,18 @@ impl Builder<'_> {
                 self.assign(temp, Rvalue::UnwrapOr { value, default });
                 Ok(Operand::Copy(temp))
             }
-            TExprKind::IntMethod { op, value, arg } => {
+            TExprKind::IntMethod { op, value, arg, arg2 } => {
                 let value = self.lower_expr(value)?;
                 let arg = match arg {
                     Some(arg) => Some(self.lower_expr(arg)?),
                     None => None,
                 };
+                let arg2 = match arg2 {
+                    Some(arg) => Some(self.lower_expr(arg)?),
+                    None => None,
+                };
                 let temp = self.temp(expr.ty);
-                self.assign(temp, Rvalue::IntMethod { op: *op, value, arg });
+                self.assign(temp, Rvalue::IntMethod { op: *op, value, arg, arg2 });
                 Ok(Operand::Copy(temp))
             }
             TExprKind::PtrOffset { value, count } => {
@@ -4591,9 +4596,12 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                             read.extend(operand_local(value));
                             read.extend(operand_local(default));
                         }
-                        Rvalue::IntMethod { value, arg, .. } => {
+                        Rvalue::IntMethod { value, arg, arg2, .. } => {
                             read.extend(operand_local(value));
                             if let Some(arg) = arg {
+                                read.extend(operand_local(arg));
+                            }
+                            if let Some(arg) = arg2 {
                                 read.extend(operand_local(arg));
                             }
                         }

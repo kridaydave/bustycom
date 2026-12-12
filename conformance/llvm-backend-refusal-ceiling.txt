@@ -1,0 +1,46 @@
+# Cases the LLVM backend refuses on purpose, and the code it refuses them with.
+#
+# `scripts/llvm_arm_verdicts.py` reads this list. Its bar is that no case the
+# corpus declares `pass` may come back `refused` from the LLVM arm: a refusal
+# lands in the *refused* tally, which no floor reads, so without this a backend
+# could quietly decline programs the corpus says it must compile and the lane
+# would still report green. That is the shape of a lane that only looks for
+# failures — it cannot see a backend declining to compile.
+#
+# A case belongs here when the *backend* has a ceiling the corpus has stepped past,
+# not when the compiler has a defect: a defect goes in
+# `conformance/llvm-backend-known-failures.txt`, which is a bug budget with a
+# signature per case, and this file is a ceiling with a code per case. An entry is
+# ratcheted the other way too — a listed case the arm stops refusing fails the
+# job until its line is removed.
+#
+# `conformance/floor.json`'s `refused_exempt` is the other half of the allowance
+# and stays the writer's: it names the pass-cases *any* build of this compiler may
+# refuse, and it is written on master. This file names the refusal only the LLVM
+# backend makes, so a branch that adds such a case can name it in the same commit.
+#
+#   <case> <code>
+#
+# `<case>` is the path exactly as the corpus record spells it, from the repository
+# root — a name without `conformance/corpus/` matches nothing, because the key the
+# bar compares is the record's own. The line below is that shape, literally:
+#
+#   conformance/corpus/arrays/large_byte_repeat.rs BUSTY002
+#
+# `code` is always `BUSTY002`, the code for a surface this build does not
+# implement. `BUSTY001` is an internal invariant — a compiler bug — so a line that
+# named it would let a defect through as a ceiling, and `scripts/llvm_arm_verdicts.py`
+# rejects such a line.
+#
+# The three below are the LLVM backend's array ceiling and nothing else: this
+# backend hands its module to clang, whose X86 instruction selection dies on an
+# array past `MAX_ARRAY_LEN` (65535) elements, so it refuses one by name
+# (`busty-codegen/src/lib.rs`, the `CODEGEN_REFUSAL` message). The native backend reads a
+# repeat as a loop and compiles all three, which is why the corpus calls them
+# `pass`; the ceiling is the assembler's, so it is named here. The two pass-cases
+# the arm also refuses (`conformance/corpus/crate/enum_variant_payload.rs`,
+# `conformance/corpus/slice/empty_println.rs`) are not here: master's floor already
+# allows them, and they are not the LLVM backend's business to re-declare.
+conformance/corpus/arrays/large_byte_repeat.rs BUSTY002
+conformance/corpus/arrays/large_i64_repeat.rs BUSTY002
+conformance/corpus/arrays/repeat_bytes_at_bound.rs BUSTY002

@@ -407,6 +407,25 @@ pub enum Intrinsic {
     /// `Vec<OsString>` (this build's iterator shape, as a chain's source is).
     /// Appended so no existing variant's discriminant moves.
     ArgsOs,
+    // The spec'd format leaves, `busty_fmt_*_spec` in
+    // `busty-driver/src/std_runtime.c`, appended for the same reason as `EnvVar`:
+    // an id that moves is an id whose meaning moved. One per leaf, because each
+    // wraps a different C function, and each takes the placeholder's 48-byte
+    // `busty_spec` record beside the value. What lays that record, and what calls
+    // these, is the sequence that follows the parser that reads a spec.
+    /// `busty_fmt_i64_spec`: an `i64` at a placeholder's flags.
+    WriteIntSpec,
+    /// `busty_fmt_u64_spec`: a `u64` at a placeholder's flags.
+    WriteUintSpec,
+    /// `busty_fmt_f32_spec`: an `f32` at a placeholder's flags, by pointer.
+    WriteF32Spec,
+    /// `busty_fmt_f64_spec`: an `f64` at a placeholder's flags, by pointer.
+    WriteF64Spec,
+    /// `busty_fmt_str_spec`: a `&str` at a placeholder's flags: a width pads it,
+    /// a precision truncates it, and `{:?}` quotes and escapes it.
+    WriteStrSpec,
+    /// `busty_fmt_bool_spec`: a `bool` at a placeholder's flags.
+    WriteBoolSpec,
 }
 
 impl Intrinsic {
@@ -555,6 +574,12 @@ impl Intrinsic {
             92 => Intrinsic::WritePtr,
             93 => Intrinsic::SplitPredNext,
             94 => Intrinsic::ArgsOs,
+            95 => Intrinsic::WriteIntSpec,
+            96 => Intrinsic::WriteUintSpec,
+            97 => Intrinsic::WriteF32Spec,
+            98 => Intrinsic::WriteF64Spec,
+            99 => Intrinsic::WriteStrSpec,
+            100 => Intrinsic::WriteBoolSpec,
             _ => return None,
         })
     }
@@ -1256,9 +1281,22 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) -> 
         Ty::Int(int) => (int.bits() / 8).max(1) as u64,
         Ty::Float(FloatTy::F32) => 4,
         Ty::Float(FloatTy::F64) => 8,
-        Ty::Ref { .. }
-        | Ty::PrimRef { .. }
-        | Ty::RawPtr { .. }
+        // A reference to a type with no size is wide: rustc's `&CStr` is a data
+        // pointer beside a length, 16 bytes, and `&T` of a sized type stays one
+        // word. Nothing here can build one, so the width is all a program can read.
+        Ty::Ref { def, .. } => match layouts.iter().find(|(id, _)| *id == def).map(|(_, layout)| layout.no_size) {
+            Some(true) => 16,
+            _ => 8,
+        },
+        // The same rule for a raw pointer: rustc's `*const CStr` is wide.
+        Ty::RawPtr { elem, .. } => match elem.ty() {
+            Ty::Adt(def) => match layouts.iter().find(|(id, _)| *id == def).map(|(_, layout)| layout.no_size) {
+                Some(true) => 16,
+                _ => 8,
+            },
+            _ => 8,
+        },
+        Ty::PrimRef { .. }
         | Ty::RefTo { .. }
         | Ty::Ptr(_)
         | Ty::Box(_)
@@ -1284,7 +1322,11 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) -> 
             // is walked exactly as it is declared and the tag is counted once.
             Some(layout) => {
                 let mut offset = 0u64;
-                let mut align = 1u64;
+                // `#[repr(align(N))]` is a floor on the whole aggregate's
+                // alignment, so it pads the tail as a member of that alignment
+                // would: `struct A { v: u8 }` under `align(16)` is 16 bytes here
+                // exactly as it is in rustc.
+                let mut align = layout.align.max(1);
                 for member in layout.members() {
                     let member_align = align_of(member, layouts, tuples).max(1);
                     align = align.max(member_align);
@@ -1344,9 +1386,13 @@ pub fn align_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) ->
         Ty::Array { elem, .. } => align_of(elem.ty(), layouts, tuples).max(1),
         Ty::Option { elem } => align_of(elem.ty(), layouts, tuples).max(1),
         Ty::Adt(def) => match layouts.iter().find(|(id, _)| *id == def).map(|(_, layout)| layout) {
-            Some(layout) => {
-                layout.members().iter().map(|member| align_of(*member, layouts, tuples).max(1)).max().unwrap_or(1)
-            }
+            Some(layout) => layout
+                .members()
+                .iter()
+                .map(|member| align_of(*member, layouts, tuples).max(1))
+                .max()
+                .unwrap_or(1)
+                .max(layout.align),
             None => 1,
         },
         // An aggregate is as aligned as its most aligned member, and a tuple is one.
@@ -1536,6 +1582,14 @@ pub struct AdtDef {
     pub name: String,
     pub kind: AdtKind,
     pub variants: Vec<VariantDef>,
+    /// The alignment `#[repr(align(N))]` asks for, or 0 for the natural one.
+    ///
+    /// rustc reads `align(N)` as a floor on the type's alignment: the value is
+    /// placed on an N-byte boundary whatever its fields would have asked for.
+    /// Nothing here places a value, so the promise shows up in the two places a
+    /// program can read a layout: `align_of` and `size_of`, and through them the
+    /// containers the type is a member of.
+    pub align: u64,
 }
 
 impl AdtDef {
@@ -1606,6 +1660,18 @@ pub struct VariantLayout {
 pub struct AdtLayout {
     pub has_tag: bool,
     pub variants: Vec<VariantLayout>,
+    /// A floor on the type's alignment from `#[repr(align(N))]`, or 0 for none.
+    /// The members decide the rest, so an aggregate is as aligned as the widest of
+    /// the two.
+    pub align: u64,
+    /// Whether the type's body has no size: rustc's `core::ffi::CStr` is the one,
+    /// and a reference to it is a wide pointer.
+    ///
+    /// The front end cannot spell an unsized struct (a slice field is `E0106`), so
+    /// the prelude's `CStr` is marked here by the driver once the prelude is
+    /// classified. What it changes is the width of a pointer to it: rustc's `&CStr`
+    /// is data and length, 16 bytes, where `&T` of a sized type is 8.
+    pub no_size: bool,
 }
 
 impl AdtLayout {
@@ -2134,7 +2200,7 @@ mod tests {
             assert_eq!(intrinsic.code(), code, "{intrinsic:?} reports a code from_code does not read back");
             code += 1;
         }
-        assert_eq!(code, 95, "the intrinsic table has {code} codes; a new one takes the next number at the end");
+        assert_eq!(code, 101, "the intrinsic table has {code} codes; a new one takes the next number at the end");
     }
 
     #[test]
@@ -2170,5 +2236,16 @@ mod tests {
             assert!(store.add_file(format!("f{i}"), 0).is_some());
         }
         assert!(store.add_file("too-many", 0).is_none());
+    }
+
+    /// A variant inserted anywhere but the end moves every id after it, and nothing
+    /// fails to compile: the compiler then reaches a *different* intrinsic than the
+    /// id names. The round-trip above catches an insertion that skips an id; these
+    /// two pins catch the kind that moves one, `ArgsOs`'s id and the id the next
+    /// appended variant takes standing where they stand today.
+    #[test]
+    fn an_inserted_intrinsic_does_not_move_the_ids_after_it() {
+        assert_eq!(Intrinsic::ArgsOs.code(), 94);
+        assert_eq!(Intrinsic::WriteBoolSpec.code(), 100);
     }
 }

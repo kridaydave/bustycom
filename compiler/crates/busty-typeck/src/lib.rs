@@ -42,13 +42,53 @@ use busty_store::{
 };
 use busty_syntax::{
     AssignExpr, ArmTree, BinOp, BodyTree, CallExpr, CastExpr, ClosureExpr, ExprKind, ExprTree, FieldExpr, FmtExpr,
-    FmtPiece, FmtTarget, ForExpr, IfExpr, LetPatStmt, LetStmt, LoopExpr, MacroExpr, MatchExpr, MethodCallExpr, PatTree,
+    FmtKind, FmtPiece, FmtSpec, FmtTarget, ForExpr, IfExpr, LetPatStmt, LetStmt, LoopExpr, MacroExpr, MatchExpr,
+    MethodCallExpr, PatTree,
     PathExpr, QualifiedPathExpr, StmtForm, StmtTree, StructLitExpr, TySrc, UnOp, Vis, WhileExpr,
 };
 
 pub use busty_store::BodyId;
 
 pub type LocalId = u32;
+
+/// Whether a written type is the prelude's `core::ffi::CStr`, reached by a path
+/// that names the crate it comes from — `core::ffi::CStr` or `std::ffi::CStr`,
+/// however deep inside an array or an applied type it sits.
+///
+/// A bare `CStr` is not matched: a crate may declare one of its own, and the name
+/// alone cannot tell the two apart. The qualified path cannot be anything but the
+/// prelude's, because `core` and `std` are the shipped modules and a crate cannot
+/// declare one.
+fn names_unsized_cstr(ty: &TySrc) -> bool {
+    match ty {
+        TySrc::Path(segments) => {
+            let (root, rest) = segments.split_first().unwrap();
+            matches!(root.as_str(), "core" | "std")
+                && rest.len() >= 2
+                && matches!(rest[rest.len() - 1].as_str(), "CStr")
+                && rest[..rest.len() - 1].contains(&"ffi".to_owned())
+        }
+        TySrc::Array { elem, .. } => names_unsized_cstr(elem),
+        // A bare slice is unsized whatever its element is, and rustc requires a
+        // slice's element to be sized on top of that: `size_of::<[CStr]>()` is
+        // `E0277` there rather than the 16 a slice's pair of words would give.
+        TySrc::Slice { of, .. } => names_unsized_cstr(of),
+        // A reference is a *value* with a width of its own — rustc's `&CStr` is a
+        // wide pointer, 16 bytes — so a reference to `CStr` is sized and is not
+        // this case. A reference to a *slice* keeps the slice's element rule:
+        // `&[CStr]` is `E0277` in rustc too, while `&[u8]` is 16.
+        TySrc::Ref { of, .. } => match &**of {
+            TySrc::Slice { of: elem, .. } => names_unsized_cstr(elem),
+            _ => false,
+        },
+        // `Option<CStr>` is unsized in rustc and is this case; `Box<CStr>` is not
+        // (`Box` is a pointer, 16 bytes for an unsized pointee, and this build's is
+        // one word), so it is refused by name where the type is built rather than
+        // answered with 8 here.
+        TySrc::App { name, args } => name != "Box" && args.iter().any(names_unsized_cstr),
+        _ => false,
+    }
+}
 
 /// The `Vec` methods `std` has and this build does not. Each is refused by name
 /// under `BUSTY002` — a surface not implemented yet — rather than answered with
@@ -333,7 +373,7 @@ pub enum TExprKind {
     UnwrapOr { value: Box<TExpr>, default: Box<TExpr> },
     /// An integer's own method — `wrapping_shr`, `checked_add`, `trailing_zeros` —
     /// over one operand and, for the binary ones, a second.
-    IntMethod { op: IntMethod, value: Box<TExpr>, arg: Option<Box<TExpr>> },
+    IntMethod { op: IntMethod, value: Box<TExpr>, arg: Option<Box<TExpr>>, arg2: Option<Box<TExpr>> },
     /// `ptr.add(n)` / `ptr.offset(n)` / `ptr.wrapping_add(n)`: the address
     /// `n` elements on, signedness `offset`'s included. The element is the
     /// pointer's own; a byte offset is the caller's `as *const u8` already.
@@ -715,6 +755,11 @@ pub enum TFmtPart {
     OptionDbg { expr: Box<TExpr>, elem: ElemTy },
     /// `{:?}` on a `Vec`: `[a, b, c]`, each element through Debug.
     VecDbg { expr: Box<TExpr>, elem: ElemTy },
+    /// `{:?}` on a slice: the same `[a, b, c]`, which is rustc's `Debug` for
+    /// `[T]`. A slice is those two words a `Vec` is, so MIR answers both parts
+    /// with one loop; they are told apart because a slice is *not* a `Vec` —
+    /// `Debug` prints it the same way and `Display` has no impl for either.
+    SliceDbg { expr: Box<TExpr>, elem: ElemTy },
     /// `{:?}` on a raw pointer: `0x` and the address in lowercase hex, which
     /// is rustc's `Ptr` debug shape — the leaf a derived `Debug` over a
     /// `*const T` field writes through.
@@ -745,9 +790,59 @@ pub enum IntMethod {
     UnsignedAbs,
     RotateLeft,
     RotateRight,
+    Max,
+    Min,
+    Clamp,
+    Pow,
+    DivEuclid,
+    RemEuclid,
+    Midpoint,
+    Signum,
+    NextPowerOfTwo,
+    CheckedNextPowerOfTwo,
+    SwapBytes,
+    ToLeBytes,
+    ToBeBytes,
+    FromLeBytes,
+    FromBeBytes,
+    WrappingDiv,
+    WrappingRem,
+    WrappingDivEuclid,
+    WrappingRemEuclid,
+    WrappingPow,
+    WrappingAbs,
+    CheckedNeg,
+    CheckedRem,
+    CheckedAbs,
+    CheckedPow,
+    CheckedDivEuclid,
+    CheckedRemEuclid,
+    OverflowingAdd,
+    OverflowingSub,
+    OverflowingMul,
+    OverflowingDiv,
+    OverflowingRem,
+    OverflowingPow,
+    OverflowingNeg,
+    OverflowingAbs,
+    SaturatingDiv,
+    SaturatingPow,
+    SaturatingAbs,
 }
 
 impl IntMethod {
+    /// The associated function this name is, when this build has it. rustc writes
+    /// the byte-order reads on the width — `u32::from_le_bytes(b)` — and has no
+    /// method of that name at all: `5i32.from_le_bytes(b)` is E0599 there. Keeping
+    /// them out of `of` is what makes this build refuse the method spelling.
+    pub fn associated(name: &str) -> Option<IntMethod> {
+        Some(match name {
+            "from_le_bytes" => IntMethod::FromLeBytes,
+            "from_be_bytes" => IntMethod::FromBeBytes,
+            _ => return None,
+        })
+    }
+
     /// The method this name is, when this build has it.
     pub fn of(name: &str) -> Option<IntMethod> {
         Some(match name {
@@ -771,6 +866,42 @@ impl IntMethod {
             "leading_zeros" => IntMethod::LeadingZeros,
             "rotate_left" => IntMethod::RotateLeft,
             "rotate_right" => IntMethod::RotateRight,
+            "max" => IntMethod::Max,
+            "min" => IntMethod::Min,
+            "clamp" => IntMethod::Clamp,
+            "pow" => IntMethod::Pow,
+            "div_euclid" => IntMethod::DivEuclid,
+            "rem_euclid" => IntMethod::RemEuclid,
+            "midpoint" => IntMethod::Midpoint,
+            "signum" => IntMethod::Signum,
+            "next_power_of_two" => IntMethod::NextPowerOfTwo,
+            "checked_next_power_of_two" => IntMethod::CheckedNextPowerOfTwo,
+            "swap_bytes" => IntMethod::SwapBytes,
+            "to_le_bytes" => IntMethod::ToLeBytes,
+            "to_be_bytes" => IntMethod::ToBeBytes,
+            "wrapping_div" => IntMethod::WrappingDiv,
+            "wrapping_rem" => IntMethod::WrappingRem,
+            "wrapping_div_euclid" => IntMethod::WrappingDivEuclid,
+            "wrapping_rem_euclid" => IntMethod::WrappingRemEuclid,
+            "wrapping_pow" => IntMethod::WrappingPow,
+            "wrapping_abs" => IntMethod::WrappingAbs,
+            "checked_neg" => IntMethod::CheckedNeg,
+            "checked_rem" => IntMethod::CheckedRem,
+            "checked_abs" => IntMethod::CheckedAbs,
+            "checked_pow" => IntMethod::CheckedPow,
+            "checked_div_euclid" => IntMethod::CheckedDivEuclid,
+            "checked_rem_euclid" => IntMethod::CheckedRemEuclid,
+            "overflowing_add" => IntMethod::OverflowingAdd,
+            "overflowing_sub" => IntMethod::OverflowingSub,
+            "overflowing_mul" => IntMethod::OverflowingMul,
+            "overflowing_div" => IntMethod::OverflowingDiv,
+            "overflowing_rem" => IntMethod::OverflowingRem,
+            "overflowing_pow" => IntMethod::OverflowingPow,
+            "overflowing_neg" => IntMethod::OverflowingNeg,
+            "overflowing_abs" => IntMethod::OverflowingAbs,
+            "saturating_div" => IntMethod::SaturatingDiv,
+            "saturating_pow" => IntMethod::SaturatingPow,
+            "saturating_abs" => IntMethod::SaturatingAbs,
             _ => return None,
         })
     }
@@ -784,14 +915,98 @@ impl IntMethod {
             | IntMethod::Ilog10
             | IntMethod::Abs
             | IntMethod::UnsignedAbs
-            | IntMethod::WrappingNeg => 0,
+            | IntMethod::WrappingNeg
+            | IntMethod::Signum
+            | IntMethod::NextPowerOfTwo
+            | IntMethod::CheckedNextPowerOfTwo
+            | IntMethod::SwapBytes
+            | IntMethod::ToLeBytes
+            | IntMethod::ToBeBytes
+            | IntMethod::WrappingAbs
+            | IntMethod::CheckedNeg
+            | IntMethod::CheckedAbs
+            | IntMethod::OverflowingNeg
+            | IntMethod::OverflowingAbs
+            | IntMethod::SaturatingAbs => 0,
+            IntMethod::Clamp => 2,
 
             _ => 1,
         }
     }
 
     pub fn checked(self) -> bool {
-        matches!(self, IntMethod::CheckedAdd | IntMethod::CheckedSub | IntMethod::CheckedMul | IntMethod::CheckedDiv)
+        matches!(
+            self,
+            IntMethod::CheckedAdd
+                | IntMethod::CheckedSub
+                | IntMethod::CheckedMul
+                | IntMethod::CheckedDiv
+                | IntMethod::CheckedNeg
+                | IntMethod::CheckedRem
+                | IntMethod::CheckedAbs
+                | IntMethod::CheckedPow
+                | IntMethod::CheckedDivEuclid
+                | IntMethod::CheckedRemEuclid
+                | IntMethod::CheckedNextPowerOfTwo
+        )
+    }
+
+    /// Whether the result is the pair of the value and the overflow flag, which
+    /// is what `overflowing_*` answers.
+    pub fn overflowing(self) -> bool {
+        matches!(
+            self,
+            IntMethod::OverflowingAdd
+                | IntMethod::OverflowingSub
+                | IntMethod::OverflowingMul
+                | IntMethod::OverflowingDiv
+                | IntMethod::OverflowingRem
+                | IntMethod::OverflowingPow
+                | IntMethod::OverflowingNeg
+                | IntMethod::OverflowingAbs
+        )
+    }
+
+    /// The methods rustc has only on a signed receiver: on one of the unsigned
+    /// widths the name is not a method at all, and `E0599` is what rustc says.
+    pub fn signed_only(self) -> bool {
+        matches!(
+            self,
+            IntMethod::Abs
+                | IntMethod::UnsignedAbs
+                | IntMethod::WrappingAbs
+                | IntMethod::CheckedAbs
+                | IntMethod::OverflowingAbs
+                | IntMethod::SaturatingAbs
+                | IntMethod::Signum
+        )
+    }
+
+    /// The methods rustc has only on an unsigned receiver: `next_power_of_two`
+    /// was narrowed to the unsigned widths, and `signum` never existed on them.
+    pub fn unsigned_only(self) -> bool {
+        matches!(self, IntMethod::NextPowerOfTwo | IntMethod::CheckedNextPowerOfTwo)
+    }
+
+    /// The type one written argument of the method has. A shift, a rotation and a
+    /// power take a `u32` count; `from_*_bytes` takes the byte array the width
+    /// fixes; every other argument is the receiver's own type.
+    pub fn arg_ty(self, int: IntTy, _index: usize) -> Ty {
+        match self {
+            IntMethod::WrappingShl
+            | IntMethod::WrappingShr
+            | IntMethod::RotateLeft
+            | IntMethod::RotateRight
+            | IntMethod::Pow
+            | IntMethod::WrappingPow
+            | IntMethod::CheckedPow
+            | IntMethod::OverflowingPow
+            | IntMethod::SaturatingPow => Ty::Int(IntTy::U32),
+            IntMethod::FromLeBytes | IntMethod::FromBeBytes => {
+                Ty::Array { elem: ElemTy::Int(IntTy::U8), len: (int.bits() / 8) as u64 }
+            }
+            _ => Ty::Int(int),
+        }
     }
 }
 
@@ -945,6 +1160,8 @@ fn register_environment(
             name: name.to_owned(),
             kind: AdtKind::Struct,
             variants: vec![busty_store::VariantDef { name: String::new(), fields, tuple: true, named: false }],
+            // A tuple this build synthesises has no `repr` to read an alignment from.
+            align: 0,
         },
     );
 }
@@ -1115,6 +1332,7 @@ fn shift_expr(expr: &mut TExpr) {
                     | TFmtPart::Float { expr, .. }
                     | TFmtPart::ResultDbg { expr, .. }
                     | TFmtPart::OptionDbg { expr, .. } | TFmtPart::VecDbg { expr, .. }
+                    | TFmtPart::SliceDbg { expr, .. }
                     | TFmtPart::Call { expr, .. } | TFmtPart::Ptr(expr) => shift_expr(expr),
                 }
             }
@@ -1151,9 +1369,12 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(value);
             shift_expr(default);
         }
-        TExprKind::IntMethod { value, arg, .. } => {
+        TExprKind::IntMethod { value, arg, arg2, .. } => {
             shift_expr(value);
             if let Some(arg) = arg.as_mut() {
+                shift_expr(arg);
+            }
+            if let Some(arg) = arg2.as_mut() {
                 shift_expr(arg);
             }
         }
@@ -1682,6 +1903,61 @@ fn comparable_elem(elem: ElemTy) -> bool {
 
 fn refusal(diags: &mut Diags, span: Span, what: &str) {
     diags.error(Code::UNSUPPORTED, span, format!("{what} is not implemented in this build"));
+}
+
+/// The `core::fmt` trait a spec's type character names, as `rustc` spells it in a
+/// diagnostic: `{:x}` of an `f64` is `the trait bound `f64: LowerHex` is not
+/// satisfied`.
+fn trait_name(kind: FmtKind) -> &'static str {
+    match kind {
+        FmtKind::Display => "Display",
+        FmtKind::Debug => "Debug",
+        FmtKind::LowerHex => "LowerHex",
+        FmtKind::UpperHex => "UpperHex",
+        FmtKind::Octal => "Octal",
+        FmtKind::Binary => "Binary",
+        FmtKind::LowerExp => "LowerExp",
+        FmtKind::UpperExp => "UpperExp",
+    }
+}
+
+/// The trait a placeholder's spec requires of its value: the type character's,
+/// except that a **debug spec requires `Debug`**. `{:x?}` and `{:X?}` are `Debug`
+/// with the hex hint, not `LowerHex`/`UpperHex`: rustc refuses `{:x?}` of a struct
+/// with `` `S` doesn't implement `Debug` ``, and prints `1.5` for `{:x?}` of an
+/// `f64`, `true` for `{:X?}` of a `bool` and `"hi"` for `{:x?}` of a `str`. The
+/// radix only reaches a type whose `Debug` consults the flag, which is what an
+/// integer's does (`{:x?}` of `255u8` is `ff`).
+fn required_trait(spec: &FmtSpec) -> FmtKind {
+    match spec.debug {
+        true => FmtKind::Debug,
+        false => spec.kind,
+    }
+}
+
+/// Whether a value of `ty` renders with the trait `kind` names — the blanket
+/// formatting traits `rustc` gives the primitives, which are what a spec's type
+/// character has to find. Every integer width has all eight; a float has no radix
+/// (`{:x}` of an `f64` is `E0277`) but does have exponent form; text and `bool`
+/// have `Display` and `Debug` and nothing else. `kind` here is the trait
+/// [`required_trait`] settled, so a debug spec asks about `Debug` alone.
+///
+/// `None` is a type whose formatting traits this build does not resolve — a
+/// struct's own `impl Debug`, a `dyn` object — where the spec is only ever called
+/// unprintable, never wrong.
+fn spec_applies(kind: FmtKind, ty: &Ty) -> Option<bool> {
+    let text = matches!(kind, FmtKind::Display | FmtKind::Debug);
+    match ty {
+        Ty::Int(_) | Ty::IntVar(_) => Some(true),
+        Ty::Float(_) | Ty::FloatVar(_) => {
+            Some(matches!(kind, FmtKind::Display | FmtKind::Debug | FmtKind::LowerExp | FmtKind::UpperExp))
+        }
+        Ty::Bool | Ty::Str | Ty::String | Ty::Char => Some(text),
+        // A byte slice is not text: `[u8]` implements `Debug` and nothing else, so
+        // `{}` of a `&[u8]` is `E0277` and no radix trait is implemented for it.
+        Ty::Slice { elem: ElemTy::Int(IntTy::U8), .. } => Some(kind == FmtKind::Debug),
+        _ => None,
+    }
 }
 
 /// One primitive type by the name a path writes it: `u8`, `i128`, `f64`, `bool`,
@@ -3261,6 +3537,19 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// The type a formatting trait is implemented *for*, which is a reference's
+    /// pointee: rustc's `{:x}` of a `&str` says `` `str: LowerHex` ``, not
+    /// `` `&str: LowerHex` ``.
+    fn fmt_subject(&self, ty: Ty) -> Ty {
+        match self.representative(ty) {
+            Ty::PrimRef { elem, .. } => elem.ty(),
+            Ty::Ref { def, .. } => Ty::Adt(def),
+            Ty::AppRef { app, .. } => Ty::App(app),
+            Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee).unwrap_or(ty),
+            _ => ty,
+        }
+    }
+
     /// How a still-open variable prints in a diagnostic: rustc writes the
     /// fallback, and so does this.
     fn shown(&self, ty: Ty) -> String {
@@ -4053,6 +4342,39 @@ self.is_place(base)
         }
     }
 
+    /// Run a probe that reads the receiver to find out whether the call is the
+    /// shape the probe answers, and put the move marks back when it is not: the
+    /// read is a question about the receiver's type, not a use of the value, so
+    /// it must not cost the caller its receiver. `s.chars(); s.len();` compiles
+    /// in rustc, and the probe for `chars` marked `s` moved.
+    fn probe_without_moving<T>(
+        &mut self,
+        probe: impl FnOnce(&mut Self) -> Result<Option<T>, ()>,
+    ) -> Result<Option<T>, ()> {
+        let saved = self.move_flags();
+        let answer = probe(self);
+        // A probe that answers "not this call" or fails never took the value, so
+        // the marks go back before either leaves this function: a `?` here would
+        // return with them set and make the trap a rule.
+        if !matches!(answer, Ok(Some(_))) {
+            self.restore_move_flags(&saved);
+        }
+        answer
+    }
+
+    /// The same for a probe that answers a method taking `&self` (`as_ptr`,
+    /// `cast`, `to_string`, `chars`): the read never takes the value, so the
+    /// marks go back whether or not the call is that shape.
+    fn probe_borrowing<T>(
+        &mut self,
+        probe: impl FnOnce(&mut Self) -> Result<Option<T>, ()>,
+    ) -> Result<Option<T>, ()> {
+        let saved = self.move_flags();
+        let answer = probe(self);
+        self.restore_move_flags(&saved);
+        answer
+    }
+
     /// The flags after one branch, merged into what the other branch left: a value
     /// moved on either path is moved after the join, and a value moved on neither
     /// is not.
@@ -4707,6 +5029,15 @@ self.is_place(base)
                         refusal(self.diags, span, "a `Box` of `()`");
                         return None;
                     }
+                    // The prelude's `CStr` is zero-sized here and unsized in
+                    // rustc, and it is the one shape a `Box` of a type with no size
+                    // is refused for: the same rule and the same sentence the
+                    // declaration paths use, so a written type argument meets the
+                    // wall the README states rather than a second, older wording.
+                    Ty::Adt(def) if busty_resolve::is_box_of_unsized(self.store, self.res, def) => {
+                        refusal(self.diags, span, busty_resolve::BOX_OF_UNSIZED);
+                        return None;
+                    }
                     Ty::Adt(def) if self.res.layout(def).is_some_and(|layout| layout.is_zst()) => {
                         refusal(self.diags, span, "a `Box` of a zero-sized type");
                         return None;
@@ -5334,10 +5665,42 @@ self.is_place(base)
             self.unify(arg.ty, int);
             TFmtPart::Int { expr: Box::new(arg), unsigned: false }
         }
-        Ty::Slice { elem: ElemTy::Int(IntTy::U8), .. } => match debug {
-            true => TFmtPart::StrDebug(Box::new(arg)),
-            false => TFmtPart::Str(Box::new(arg)),
-        },
+        // A `&[u8]` is a slice, not text: its `{:?}` is the element list rustc
+        // writes for any slice, and its `{}` is rustc's E0277, because `[u8]`
+        // implements `Debug` and not `Display`. Reading it as text printed a
+        // quoted rendering of bytes that are not a string, and accepted `{}` on
+        // a value rustc refuses.
+        Ty::Slice { elem, .. } => {
+            if !debug {
+                // rustc names the unsized slice itself (`[u8]`), not the reference.
+                let name = format!("[{}]", self.ty_text(elem.ty()));
+                self.diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    arg.span,
+                    format!("`{name}` doesn't implement `std::fmt::Display`: a slice is formatted with `{{:?}}`"),
+                );
+                return Err(());
+            }
+            match elem {
+                ElemTy::Int(IntTy::U8) => TFmtPart::SliceDbg { expr: Box::new(arg), elem },
+                other => {
+                    let name = self.ty_text(ty);
+                    let _ = other;
+                    refusal(
+                        self.diags,
+                        arg.span,
+                        &format!("formatting a `{name}` with `Debug` (this build formats `&[u8]`, not every slice)"),
+                    );
+                    return Err(());
+                }
+            }
+        }
+        // `&[u8; N]` is the same bytes in a fixed array: rustc's `Debug` prints
+        // the element list, exactly as it does for the slice, so the array and
+        // the slice agree rather than the array being the one that refuses.
+        Ty::Array { elem: ElemTy::Int(IntTy::U8), .. } if debug => {
+            TFmtPart::SliceDbg { expr: Box::new(arg), elem: ElemTy::Int(IntTy::U8) }
+        }
         // A `&str` is the same two words a `&[u8]` slice is —
         // a pointer and a length — so a formatter writes it
         // through the same leaves rather than a second one.
@@ -6336,6 +6699,39 @@ self.is_place(base)
                 if let Some(ty) = self.param_ty(&qualifier[0]).or_else(|| primitive_ty(&qualifier[0])) {
                     if !type_args_ok(self, callee_span) {
                         return Err(());
+                    }
+                    // `u32::from_le_bytes(b)`: rustc's byte-order conversions are
+                    // associated functions on the width, not methods on a value, so
+                    // the `::` spelling reaches the same lowering the value
+                    // spellings do.
+                    if let Ty::Int(int) = ty {
+                        let conversion = IntMethod::associated(item);
+                        if let Some(op) = conversion {
+                            if args.len() != 1 {
+                                self.diags.error(
+                                    Code::WRONG_ARG_COUNT,
+                                    callee_span,
+                                    format!(
+                                        "this function takes 1 argument but {} were supplied",
+                                        args.len()
+                                    ),
+                                );
+                                return Err(());
+                            }
+                            let arg_ty = op.arg_ty(int, 0);
+                            let arg = self.check_expr(&args[0], Some(arg_ty))?;
+                            let bytes = self.coerce(callee_span, arg_ty, arg)?;
+                            return Ok(TExpr {
+                                ty: Ty::Int(int),
+                                span,
+                                kind: TExprKind::IntMethod {
+                                    op,
+                                    value: Box::new(bytes),
+                                    arg: None,
+                                    arg2: None,
+                                },
+                            });
+                        }
                     }
                     return self.check_assoc_on(ty, &qualifier[0], item, callee_span, args, hint, span);
                 }
@@ -8602,6 +8998,53 @@ self.is_place(base)
         Some(fields.into_iter().map(|ty| self.res.subst_shape(&mut *self.store, ty, inst)).collect())
     }
 
+    /// Check one placeholder's spec against the type its argument has: which
+    /// rendering the format string's type character asked for, and whether that
+    /// type has it. A spec this build reads but cannot print yet is refused by
+    /// name afterwards, so a program that asks for one is told what it asked for
+    /// rather than printed in the default form.
+    fn check_format_spec(&mut self, spec: &FmtSpec, ty: &Ty, span: Span) -> Result<(), ()> {
+        let required = required_trait(spec);
+        if spec_applies(required, ty) == Some(false) {
+            self.diags.error(
+                Code::TRAIT_NOT_IMPLEMENTED,
+                span,
+                {
+                    // A formatting trait's subject is the unsized pointee, which rustc
+                    // spells without the reference: `str: LowerHex` and `[u8]:
+                    // LowerHex`, where this build's `shown` writes `&str`.
+                    let subject = match self.fmt_subject(*ty) {
+                        Ty::Str => "str".to_owned(),
+                        Ty::Slice { elem, .. } => format!("[{}]", elem.name()),
+                        subject => self.shown(subject),
+                    };
+                    // `{}` and `{:?}` are sugar, and rustc words their refusal as
+                    // "`[u8]` doesn't implement `std::fmt::Display`"; every other
+                    // type character is a trait bound, refused as "the trait bound
+                    // `f64: LowerHex` is not satisfied".
+                    match required {
+                        FmtKind::Display => format!("`{subject}` doesn't implement `std::fmt::Display`"),
+                        FmtKind::Debug => format!("`{subject}` doesn't implement `Debug`"),
+                        other => format!("the trait bound `{subject}: {}` is not satisfied", trait_name(other)),
+                    }
+                },
+            );
+            return Err(());
+        }
+        // The spec is read and checked, and no phase lays its record or calls the
+        // runtime's leaf yet: it is refused by name, never printed in the default
+        // form. The phase that prints specs deletes this.
+        if !spec.is_plain() {
+            let asked = match (spec.width, spec.precision) {
+                (-1, -1) => "a format spec that asks for more than `{}` or `{:?}`".to_owned(),
+                _ => "a width or precision in a format spec".to_owned(),
+            };
+            refusal(self.diags, span, &asked);
+            return Err(());
+        }
+        Ok(())
+    }
+
     /// A formatting argument is *read*, never moved: `println!("{}", p)` borrows
     /// `p` for the duration of the call, so a type that is not `Copy` can be
     /// formatted twice. A bare local is read without a move; everything else is
@@ -8681,12 +9124,12 @@ self.is_place(base)
         // declares them, so they are read here like `len` — an array's address
         // is its place's, a slice's is its data word.
         if matches!(name, "as_ptr" | "as_mut_ptr") && args.is_empty() && type_args.is_empty() {
-            if let Some(call) = self.as_ptr_call(receiver, name == "as_mut_ptr", span, expected)? {
+            if let Some(call) = self.probe_borrowing(|c| c.as_ptr_call(receiver, name == "as_mut_ptr", span, expected))? {
                 return Ok(call);
             }
         }
         if name == "cast" && args.is_empty() && type_args.len() == 1 {
-            if let Some(call) = self.raw_ptr_cast_call(receiver, &type_args[0], span, expected)? {
+            if let Some(call) = self.probe_borrowing(|c| c.raw_ptr_cast_call(receiver, &type_args[0], span, expected))? {
                 return Ok(call);
             }
         }
@@ -8703,7 +9146,7 @@ self.is_place(base)
         // here declares — `Unsigned::fmt`'s `&mut Self::Buffer` parameter is
         // the shape that needs it.
         if name == "try_into" && args.is_empty() {
-            if let Some(call) = self.slice_try_into(receiver, span, expected)? {
+            if let Some(call) = self.probe_without_moving(|c| c.slice_try_into(receiver, span, expected))? {
                 return Ok(call);
             }
         }
@@ -8713,22 +9156,22 @@ self.is_place(base)
         // (`T: Into<U>`, `T: AsRef<str>`) settles to these at the instantiation
         // that chooses `T` and `U`.
         if name == "into" && args.is_empty() {
-            if let Some(call) = self.into_call(receiver, span, expected)? {
+            if let Some(call) = self.probe_without_moving(|c| c.into_call(receiver, span, expected))? {
                 return Ok(call);
             }
         }
         if name == "as_ref" && args.is_empty() {
-            if let Some(call) = self.as_ref_call(receiver, span, expected)? {
+            if let Some(call) = self.probe_borrowing(|c| c.as_ref_call(receiver, span, expected))? {
                 return Ok(call);
             }
         }
         if name == "to_string" && args.is_empty() {
-            if let Some(call) = self.to_string_call(receiver, span)? {
+            if let Some(call) = self.probe_borrowing(|c| c.to_string_call(receiver, span))? {
                 return Ok(call);
             }
         }
         if matches!(name, "char_indices" | "chars") && args.is_empty() {
-            if let Some(call) = self.str_iter_call(receiver, name, span)? {
+            if let Some(call) = self.probe_borrowing(|c| c.str_iter_call(receiver, name, span))? {
                 return Ok(call);
             }
         }
@@ -10101,7 +10544,7 @@ self.is_place(base)
                 // `abs`/`unsigned_abs` are signed-only in rustc: on an unsigned
                 // receiver they are not methods at all (E0599 there, and here).
                 let op = IntMethod::of(name).filter(|op| {
-                    !matches!(op, IntMethod::Abs | IntMethod::UnsignedAbs) || int.signed()
+                    (!op.signed_only() || int.signed()) && (!op.unsigned_only() || !int.signed())
                 });
                 if let Some(op) = op {
                     if args.len() != op.arity() {
@@ -10126,30 +10569,36 @@ self.is_place(base)
                         },
                         _ => receiver_expr,
                     };
-                    let arg = match op.arity() {
-                        0 => None,
-                        _ => {
-                            // A shift's count is a `u32` and every other method's
-                            // argument is the receiver's own type, which is rustc's
-                            // signature for each of them.
-                            let arg_ty = match op {
-                                IntMethod::WrappingShl
-                                | IntMethod::WrappingShr
-                                | IntMethod::RotateLeft
-                                | IntMethod::RotateRight => Ty::Int(IntTy::U32),
-                                _ => Ty::Int(int),
-                            };
-                            let arg = self.check_expr(&args[0], Some(arg_ty))?;
-                            Some(Box::new(self.coerce(span, arg_ty, arg)?))
-                        }
-                    };
+                    // A shift's, a rotation's and a power's count is a `u32`,
+                    // `from_*_bytes` reads the width's own byte array, and every
+                    // other method's argument is the receiver's own type — each of
+                    // them rustc's signature for the method.
+                    let mut written: Vec<Box<TExpr>> = Vec::with_capacity(args.len());
+                    for (index, arg) in args.iter().enumerate() {
+                        let arg_ty = op.arg_ty(int, index);
+                        let arg = self.check_expr(arg, Some(arg_ty))?;
+                        written.push(Box::new(self.coerce(span, arg_ty, arg)?));
+                    }
+                    let mut written = written.into_iter();
+                    let arg = written.next();
+                    let arg2 = written.next();
                     let ty = match op {
                         IntMethod::TrailingZeros | IntMethod::LeadingZeros | IntMethod::Ilog10 => Ty::Int(IntTy::U32),
                         IntMethod::UnsignedAbs => Ty::Int(int.unsigned()),
+                        IntMethod::ToLeBytes | IntMethod::ToBeBytes => {
+                            Ty::Array { elem: ElemTy::Int(IntTy::U8), len: (int.bits() / 8) as u64 }
+                        }
                         _ if op.checked() => Ty::Option { elem: ElemTy::Int(int) },
+                        // `overflowing_*` answers the value beside the flag it
+                        // overflowed by: rustc's `(T, bool)`.
+                        _ if op.overflowing() => Ty::Tuple(self.store.intern_tuple(&[Ty::Int(int), Ty::Bool])),
                         _ => Ty::Int(int),
                     };
-                    return Ok(TExpr { ty, span, kind: TExprKind::IntMethod { op, value: Box::new(value), arg } });
+                    return Ok(TExpr {
+                        ty,
+                        span,
+                        kind: TExprKind::IntMethod { op, value: Box::new(value), arg, arg2 },
+                    });
                 }
             }
             Ty::Float(float) => {
@@ -12105,10 +12554,20 @@ self.is_place(base)
         span: Span,
         expected: Option<Ty>,
     ) -> Result<Option<TExpr>, ()> {
+        // Whether the receiver is a raw pointer is a question about its type, and
+        // reading it must not cost this call the receiver: `p.add(3)` on a struct is
+        // an ordinary method call with an argument, and the read here would mark
+        // `p` moved on the way to discovering it is not a pointer at all — which the
+        // ordinary lookup then reported as E0382 on a program rustc compiles. The
+        // move marks are put back when this is not a pointer call.
+        let saved = self.move_flags();
         let value = self.check_expr(receiver, None)?;
         let (mutable, elem) = match self.representative(value.ty) {
             Ty::RawPtr { mutable, elem } => (mutable, elem),
-            _ => return Ok(None),
+            _ => {
+                self.restore_move_flags(&saved);
+                return Ok(None);
+            }
         };
         let _ = mutable;
         let count_ty = match name {
@@ -12976,6 +13435,7 @@ self.is_place(base)
                 tuple: true,
                 named: false,
             }],
+            align: 0,
         });
         // The env pointer's type: `Ty::Ptr` over the environment's own type, which
         // is what lets a capture be an ordinary `Deref, Field, Deref` place.
@@ -13577,6 +14037,10 @@ self.is_place(base)
         // A zero-sized pointee has no storage to allocate: the written form is
         // refused at registration, and the inferred one (`Box::new(Marker)`) here.
         if let Ty::Adt(def) = pointee {
+            if busty_resolve::is_box_of_unsized(self.store, self.res, def) {
+                refusal(self.diags, span, busty_resolve::BOX_OF_UNSIZED);
+                return Err(());
+            }
             if self.res.layout(def).is_some_and(|layout| layout.is_zst()) {
                 refusal(self.diags, span, "a `Box` of a zero-sized type");
                 return Err(());
@@ -16733,6 +17197,21 @@ self.is_place(base)
                 );
                 return Err(());
             }
+            // An unsized type argument is rustc's `E0277`: every item here carries
+            // rustc's implicit `T: Sized`, and `core::ffi::CStr` is the one type in
+            // the prelude whose body is unsized — rustc's is a slice of `c_char`
+            // behind a reference, and this build has no unsized type to give it one.
+            // `size_of::<CStr>()` and `f::<CStr>()` are refused where rustc refuses
+            // them instead of being answered with the 0 that this build's sized
+            // stand-in would otherwise report.
+            if !type_args.is_empty() && type_args.iter().any(|arg| names_unsized_cstr(arg)) {
+                self.diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    span,
+                    "the size for values of type `[i8]` cannot be known at compilation time: `core::ffi::CStr` is an unsized slice of `c_char`, and a call's type argument is `Sized`".to_owned(),
+                );
+                return Err(());
+            }
             // `Some(value)` is the built-in option's constructor: it is not an
             // item, so it is read here, at the expected type.
             if callee.len() == 1 && callee[0] == "Some" && self.res.lookup_value(self.store, self.module, "Some").is_none() {
@@ -18663,7 +19142,7 @@ self.function_item_of(segments)
                 (Ty::Never, TExprKind::Continue)
             }
             ExprKind::Fmt(payload) => {
-                let FmtExpr { target, pieces, .. } = &**payload;
+                let FmtExpr { target, pieces, specs } = &**payload;
 {
                 let fallback = &self.res.builtins;
                 let Some(formatter) = fallback.formatter else {
@@ -18672,12 +19151,25 @@ self.function_item_of(segments)
                 };
                 let builtins = fallback.clone();
                 let mut parts = Vec::with_capacity(pieces.len());
+                let mut spec_of = specs.iter();
                 for piece in pieces {
                     match piece {
                         FmtPiece::Lit(text) => parts.push(TFmtPart::Lit(text.clone())),
                         FmtPiece::Arg { expr, debug } => {
+                            // The placeholder's spec is the parser's, one per
+                            // argument: it is never re-read from the format string
+                            // here, so the two cannot disagree.
+                            let Some(spec) = spec_of.next() else {
+                                self.diags.error(
+                                    Code::NOT_BUILT,
+                                    span,
+                                    "a format placeholder with no spec: the parser and the checker disagree about a format string",
+                                );
+                                return Err(());
+                            };
                             let arg = self.check_format_arg(expr)?;
                             let ty = self.representative(arg.ty);
+                            self.check_format_spec(spec, &ty, span)?;
                             let made = self.fmt_parts(arg, ty, *debug, span)?;
                             parts.extend(made);
                         }
@@ -18844,12 +19336,17 @@ fn finalize_body(
         reachable: true,
         lints,
         reported: Vec::new(),
+        reported_bounds: Vec::new(),
         pending_instances: Vec::new(),
         reported_size: false,
         span: Span::DUMMY,
     };
     for local in &mut body.locals {
+        // The binding is the line a break found while its type settles is reported
+        // at: a settled type has no expression of its own to point at.
+        ctx.span = local.span;
         local.ty = ctx.resolve(local.ty);
+        ctx.span = Span::DUMMY;
         if ctx.pending_instances.first().is_some() {
             // The binding is where the type is written or settled, so it is the line
             // the refusal names, and the count is the count of the type at that line
@@ -18878,6 +19375,9 @@ struct Finalize<'a> {
     /// The generic variables already reported, so one unresolved call is one
     /// E0282 rather than one per place its type was read.
     reported: Vec<u32>,
+    /// The applications whose broken bound has been reported, so one instantiation
+    /// is one `E0277` rather than one per place its type was settled.
+    reported_bounds: Vec<u32>,
     /// Instances found oversized while a type was settled, which have no span of
     /// their own: the binding pass reports them at the binding's line, and the walk
     /// reports a value no binding carries at the expression that built it.
@@ -19059,6 +19559,12 @@ impl Finalize<'_> {
                 let Some((def, args)) = self.res.apps.get(id as usize).map(|(d, a)| (*d, a.to_vec())) else { return ty };
                 let args: Vec<Ty> = args.into_iter().map(|arg| self.resolve(arg)).collect();
                 let params = self.res.params(def).to_vec();
+                // One instantiation is one diagnostic: the same application is
+                // settled for its binding and again where its value is built, and
+                // the walk that reaches it with a span is not a second mistake.
+                if self.reported_bounds.contains(&id) {
+                    return ty;
+                }
                 for (arg, bound, bound_args) in self.res.broken_bounds(def, &args) {
                     let trait_name = self.res.bound_name(bound, &bound_args, &params);
                     let arg_name = self.res.ty_name(arg);
@@ -19067,6 +19573,7 @@ impl Finalize<'_> {
                         self.span,
                         format!("the trait bound `{arg_name}: {trait_name}` is not satisfied"),
                     );
+                    self.reported_bounds.push(id);
                     self.ok = false;
                     return ty;
                 }
@@ -20122,9 +20629,12 @@ impl Finalize<'_> {
                 self.expr(value, false);
                 self.expr(default, false);
             }
-            TExprKind::IntMethod { value, arg, .. } => {
+            TExprKind::IntMethod { value, arg, arg2, .. } => {
                 self.expr(value, false);
                 if let Some(arg) = arg {
+                    self.expr(arg, false);
+                }
+                if let Some(arg) = arg2 {
                     self.expr(arg, false);
                 }
             }
@@ -20162,7 +20672,9 @@ impl Finalize<'_> {
                         // expression: it settles here with the expression,
                         // or a payload left open at the format (`Option`
                         // of a range's counter) reaches MIR unresolved.
-                        TFmtPart::OptionDbg { expr, elem } | TFmtPart::VecDbg { expr, elem } => {
+                        TFmtPart::OptionDbg { expr, elem }
+                        | TFmtPart::VecDbg { expr, elem }
+                        | TFmtPart::SliceDbg { expr, elem } => {
                             *elem = self.resolve_elem(*elem);
                             self.expr(expr, false);
                         }
@@ -20545,3 +21057,63 @@ fn laid_out_shape(res: &mut Resolution, store: &mut busty_store::Store, ty: Ty) 
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The formatting traits a spec's type character has to find, on the values
+    /// this build names. Measured against rustc 1.99: `{:x}` of an `f64`, a `bool`,
+    /// a `str` and a `char` is `E0277`, while `{:e}` of an integer is `7e0`.
+    #[test]
+    fn a_specs_type_character_meets_the_traits_its_type_has() {
+        let int = Ty::Int(IntTy::I64);
+        for kind in [
+            FmtKind::Display,
+            FmtKind::Debug,
+            FmtKind::LowerHex,
+            FmtKind::UpperHex,
+            FmtKind::Octal,
+            FmtKind::Binary,
+            FmtKind::LowerExp,
+            FmtKind::UpperExp,
+        ] {
+            assert_eq!(spec_applies(kind, &int), Some(true), "an integer renders {}", trait_name(kind));
+        }
+        let float = Ty::Float(FloatTy::F64);
+        for kind in [FmtKind::LowerHex, FmtKind::UpperHex, FmtKind::Octal, FmtKind::Binary] {
+            assert_eq!(spec_applies(kind, &float), Some(false), "a float has no {}", trait_name(kind));
+        }
+        for kind in [FmtKind::Display, FmtKind::Debug, FmtKind::LowerExp, FmtKind::UpperExp] {
+            assert_eq!(spec_applies(kind, &float), Some(true), "a float renders {}", trait_name(kind));
+        }
+        for ty in [Ty::Bool, Ty::Str, Ty::String, Ty::Char] {
+            assert_eq!(spec_applies(FmtKind::Display, &ty), Some(true));
+            assert_eq!(spec_applies(FmtKind::Debug, &ty), Some(true));
+            assert_eq!(spec_applies(FmtKind::LowerHex, &ty), Some(false), "{ty:?} has no LowerHex");
+        }
+        // A struct's own `impl Debug` is not resolved here: a spec on one is never
+        // called wrong, only unprintable, which is a refusal by name.
+        assert_eq!(spec_applies(FmtKind::LowerHex, &Ty::Tuple(0)), None);
+        assert_eq!(spec_applies(FmtKind::Debug, &Ty::Tuple(0)), None);
+        // A debug spec requires `Debug` whatever its type character: `{:x?}` of a
+        // float, a `bool`, a `str` and a `char` all print their `Debug` rendering
+        // on rustc 1.99, and an integer's `Debug` honours the hex hint (`ff`).
+        for ty in [Ty::Float(FloatTy::F64), Ty::Bool, Ty::Str, Ty::Char, Ty::Int(IntTy::I64)] {
+            let spec = FmtSpec { kind: FmtKind::UpperHex, debug: true, ..FmtSpec::default() };
+            assert_eq!(required_trait(&spec), FmtKind::Debug, "{ty:?} under a debug spec");
+            assert_eq!(spec_applies(required_trait(&spec), &ty), Some(true), "{ty:?} has `Debug`");
+        }
+        // Without the flag, the same type character asks for the radix trait.
+        let plain_hex = FmtSpec { kind: FmtKind::UpperHex, ..FmtSpec::default() };
+        assert_eq!(required_trait(&plain_hex), FmtKind::UpperHex);
+        assert_eq!(spec_applies(required_trait(&plain_hex), &Ty::Bool), Some(false));
+    }
+
+    #[test]
+    fn every_kind_is_named_the_way_rustc_names_its_trait() {
+        assert_eq!(trait_name(FmtKind::LowerHex), "LowerHex");
+        assert_eq!(trait_name(FmtKind::UpperExp), "UpperExp");
+        assert_eq!(trait_name(FmtKind::Octal), "Octal");
+    }
+}
