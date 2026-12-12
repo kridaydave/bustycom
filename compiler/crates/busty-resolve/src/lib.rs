@@ -11102,6 +11102,18 @@ fn register_impl(
                             // import is — the wall should name the item the compiler
                             // is missing rather than claim no such trait exists,
                             // which is not true of a program rustc accepts.
+                            //
+                            // The test is the module, not the item: `impl
+                            // core::ops::Whatever` is told that `Whatever` is not
+                            // built yet, and rustc's answer is `E0405` because there
+                            // is no such trait anywhere. Told apart, the two would
+                            // need an inventory of the names this compiler has
+                            // deliberately not built — which is the one list a
+                            // compiler cannot keep, since anything it could name it
+                            // would have built. A floor module is the honest
+                            // approximation: the sentence is about a missing
+                            // surface, and a name that will never exist is a
+                            // surface that is missing too.
                             let qualifier = &segments[..segments.len() - 1];
                             let floor = !qualifier.is_empty()
                                 && leaf_modules(res, store, module, qualifier, false)

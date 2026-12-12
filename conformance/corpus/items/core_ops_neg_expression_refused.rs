@@ -1,12 +1,13 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = "-100\n"
 // exit = 0
 //
-// The unary shape of the case beside it: `-a` where `E` implements `Neg`, which
-// rustc negates through the impl and this build does not lower. Before the rows
-// existed this program stopped at the import with the same code; now the refusal
-// is about the operator, which is the wall that is actually standing.
+// `-a` where `E` implements `Neg`, which is `Neg::neg(a)`: the impl answers -100
+// on an operand holding 1, so a unary sign applied to the representation would
+// print -1 instead.
+//
+// This case was `refuse` while the traits existed and nothing lowered them, which
+// is promote debt paid here.
 // ---
 use core::ops::Neg;
 
