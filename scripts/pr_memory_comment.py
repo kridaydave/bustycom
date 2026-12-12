@@ -335,11 +335,12 @@ def _dependencies(facts, payload, sha, run_url):
         after = ("after it `%s`" % noise.get("level"))
         if noise.get("level") == "busy":
             after += ", because our own compiles sit in the 1-minute average"
-        lines.append("- host noise before the sweep `%s` (load1 %s on %s threads), %s — "
-                     "which is why the ratio is the paired one: the two arms alternate "
-                     "within each rep"
-                     % (before.get("level"), (before.get("load") or {}).get("load1"),
-                        (before.get("load") or {}).get("threads"), after))
+        load = before.get("load") or {}
+        lines.append("- host noise before the sweep `%s`: load1 %s on %s threads (%s per "
+                     "thread), %s — which is why the ratio is the paired one: the two "
+                     "arms alternate within each rep"
+                     % (before.get("level"), load.get("load1"), load.get("threads"),
+                        load.get("normalized"), after))
         lines.append("- reps %s measured (+%s warmup) per arm, order alternating, ratio = median "
                      "of the paired per-rep ratios; both arms given one identical argv per rung"
                      % (payload.get("reps"), payload.get("warmup")))
