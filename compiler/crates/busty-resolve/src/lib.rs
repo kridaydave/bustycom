@@ -2267,11 +2267,17 @@ impl Resolution {
             },
             // An option-of-address whose pointee is the parameter: `OnceLock<T>`'s
             // `get` answers `Option<__ptr<T>>`, and at `OnceLock<Config>` that is
-            // the one-word shape over `Config`.
+            // the one-word shape over `Config` — and over `i32`, `&str` and every
+            // other element a pointee can be, not only a declared struct.
             Ty::OptRef { elem: ElemTy::Param(index), mutable } => match args.get(index as usize).copied() {
                 Some(Ty::Adt(def)) => Ty::OptRef { elem: ElemTy::Adt(def), mutable },
                 Some(Ty::Param(index)) => Ty::OptRef { elem: ElemTy::Param(index), mutable },
-                _ => ty,
+                Some(Ty::Assoc(id)) => Ty::OptRef { elem: ElemTy::Assoc(id), mutable },
+                Some(other) => match ElemTy::of(other) {
+                    Some(elem) => Ty::OptRef { elem, mutable },
+                    None => ty,
+                },
+                None => ty,
             },
             // The address a standard library smart pointer holds: the pointee is
             // the type argument, so `OnceLock<Config>`'s `get` returns an address of
