@@ -133,6 +133,12 @@ pub mod std {
     /// program that needs one meets a name that is not declared rather than a
     /// count that lies.
     pub mod rc {
+        /// The shipped `Option`, imported under a name that is not the word
+        /// `Option`: a type position wants the enum's own identity here, and the
+        /// builtin reading of the bare name would make the signature and the
+        /// constructor two different types.
+        pub use crate::std::option::Option as UpgradeResult;
+
         pub struct Rc<T> {
             p: __ptr<T>,
         }
@@ -216,7 +222,7 @@ pub mod std {
             loop {}
         }
 
-        fn __busty_weak_upgrade<T>(this: &Weak<T>) -> Option<Rc<T>> {
+        fn __busty_weak_upgrade<T>(this: &Weak<T>) -> UpgradeResult<Rc<T>> {
             loop {}
         }
 
