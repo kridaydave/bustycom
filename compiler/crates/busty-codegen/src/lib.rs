@@ -6121,10 +6121,14 @@ fn int_method(
             // subtraction only downward; signed, the direction is the
             // operands' sign pattern (multiplication takes both).
             let (hi, lo) = if int.signed() {
-                let half = 1i128.checked_shl(bits - 1);
-                match half {
-                    Some(half) => ((half - 1).to_string(), (-half).to_string()),
-                    None => (i128::MAX.to_string(), i128::MIN.to_string()),
+                // The two extrema of the width. Half of `i128`'s own range is
+                // its minimum, which has no positive counterpart, so the two
+                // bounds are read off `i128`'s directly instead of by negation.
+                if bits < 128 {
+                    let half = 1i128 << (bits - 1);
+                    ((half - 1).to_string(), (-half).to_string())
+                } else {
+                    (i128::MAX.to_string(), i128::MIN.to_string())
                 }
             } else {
                 ("-1".to_owned(), "0".to_owned())
