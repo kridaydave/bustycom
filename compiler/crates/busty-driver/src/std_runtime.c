@@ -1,5 +1,6 @@
 /* The runtime leaves `std`'s surface needs and no source body can write:
- * float formatting, `str::replace`, and the checkpoint `catch_unwind` arms.
+ * float formatting, the format-specifier leaves, `str::replace`, and the
+ * checkpoint `catch_unwind` arms.
  *
  * Compiled by the same `cc` the link step already requires and linked into
  * every binary, exactly as `hashmap_runtime.c` is. Everything here is a leaf:
@@ -7,17 +8,19 @@
  *
  * Floats follow rustc's rule, which is shortest round-trip digits laid out
  * two ways. The digits are the shortest decimal that reads back to the same
- * bits: `snprintf` with `%.*g` at the smallest precision that round-trips
- * through `strtod` (9 digits suffice for an `f32`, 17 for an `f64`, and the
- * values `%.17g` cannot spell — subnormals — are reached by the same search
- * because `strtod` is correctly rounded). `ryu` would find the same digits;
- * the search finds them by asking the library, which is slower per print and
- * correct by construction. `Display` writes those digits as a full decimal
- * with no exponent and no trailing `.0`; `Debug` writes exponent form when
- * the decimal exponent is at least 16 or at most -5 (and the value is not
- * zero), and otherwise the full decimal with `.0` appended when it carries
- * no fraction. `NaN`, `inf` and `-inf` spell themselves in both, and the
- * sign of `-0.0` survives in both.
+ * bits: the value's exact expansion — `%.800e`, which for a double is its own
+ * digits and then padding, since the longest one is 751 — rounded at one, two,
+ * three … significant digits until the result reads back through `strtod` (9
+ * digits suffice for an `f32`, 17 for an `f64`). Ties round away from zero,
+ * the direction Rust's search takes and `%g`'s round-half-to-even does not.
+ * `ryu` would find the same digits; this finds them by asking the library for
+ * the expansion and rounding it here, which is slower per print and correct by
+ * construction. `Display` writes those digits as a full decimal with no
+ * exponent and no trailing `.0`; `Debug` writes exponent form when the decimal
+ * exponent is at least 16 or at most -5 (and the value is not zero), and
+ * otherwise the full decimal with `.0` appended when it carries no fraction.
+ * `NaN`, `inf` and `-inf` spell themselves in both, and the sign of `-0.0`
+ * survives in both.
  *
  * `malloc` failure writes one line to stderr and exits 101, rustc's
  * allocation-failure status, as the map runtime does.
@@ -50,40 +53,19 @@ static void *busty_std_alloc(size_t bytes) {
 
 /* ------------------------------------------------------------------ floats */
 
-/* The shortest digit string that round-trips, as `digits` (no sign, no dot)
- * and `exp10`, the decimal exponent of the first digit: value is
- * digits[0].digits[1..] * 10^exp10. A shortest `1e20` is digits "1" with
- * exp10 20. Zero answers digits "0", exp10 0. */
-static void busty_shortest_digits(double value, int is_f32, char *digits, int *ndigits, int *exp10) {
-    char buf[64];
-    int prec_max = is_f32 ? 9 : 17;
-    for (int prec = 1; prec <= prec_max; prec++) {
-        snprintf(buf, sizeof buf, "%.*g", prec, value);
-        char *end = NULL;
-        double back = strtod(buf, &end);
-        int same;
-        if (is_f32) {
-            float a = (float)value;
-            float b = (float)back;
-            uint32_t ua, ub;
-            memcpy(&ua, &a, sizeof ua);
-            memcpy(&ub, &b, sizeof ub);
-            same = ua == ub;
-        } else {
-            uint64_t ua, ub;
-            memcpy(&ua, &value, sizeof ua);
-            memcpy(&ub, &back, sizeof ub);
-            same = ua == ub;
-        }
-        if (same) {
-            break;
-        }
-    }
-    /* `buf` is `%g` output: digits, an optional dot, an optional exponent. */
+/* The exact decimal expansion of a finite, non-zero value: `digits` (no sign,
+ * no point), `*ndigits` significant digits, and `*exp10`, the decimal exponent
+ * of the first digit. Both `NaN` and `inf` are spelled before any caller asks
+ * for digits, and zero before any caller asks for a shortest form.
+ *
+ * A double's expansion is finite, and the longest one — `2^-1074`'s — is 751
+ * significant digits, so the 800 the `%e` asks for can never round: what is
+ * left in `buf` is the value's own digits and then padding zeros. */
+static void busty_exact_digits(double value, char *digits, int *ndigits, int *exp10) {
+    char buf[840];
+    snprintf(buf, sizeof buf, "%.800e", value);
     int n = 0;
     int exp = 0;
-    int seen_dot = 0;
-    int frac_digits = 0;
     for (char *p = buf; *p != '\0'; p++) {
         if (*p == '-') {
             continue;
@@ -93,28 +75,110 @@ static void busty_shortest_digits(double value, int is_f32, char *digits, int *n
             break;
         }
         if (*p == '.') {
-            seen_dot = 1;
             continue;
         }
         digits[n++] = *p;
-        if (seen_dot) {
-            frac_digits++;
-        }
-    }
-    /* value = digits * 10^(exp - frac_digits); the first digit sits at
-     * exp10 = exp + (position of the point)... normalise: strip leading
-     * zeros (only `0` itself has any), then the first digit's place is
-     * (n - 1 + exp - frac_digits). */
-    while (n > 1 && digits[0] == '0') {
-        memmove(digits, digits + 1, (size_t)(n - 1));
-        n--;
     }
     while (n > 1 && digits[n - 1] == '0') {
         n--;
     }
     *ndigits = n;
-    *exp10 = (n - 1) + exp - frac_digits;
+    *exp10 = exp;
     digits[n] = '\0';
+}
+
+/* `digits` × 10^exp10 rounded to `p` significant digits, ties away from zero.
+ *
+ * Away from zero is the rule Rust's shortest-digit search uses and the one
+ * `%g` does not: an `f32` holding 1543608.25 is `1543608.3` in rustc and
+ * `1543608.2` under round-half-to-even, because at that digit it is exactly
+ * half way between the two shortest forms. Trailing zeros are stripped, so the
+ * answer is a shortest form for its own rounding. */
+static void busty_round_digits(const char *digits, int ndigits, int exp10, int p, char *out, int *out_ndigits, int *out_exp10) {
+    if (p > ndigits) {
+        p = ndigits;
+    }
+    int up = ndigits > p && digits[p] >= '5';
+    for (int i = 0; i < p; i++) {
+        out[i] = digits[i];
+    }
+    int n = p;
+    if (up) {
+        int i = n - 1;
+        while (i >= 0 && out[i] == '9') {
+            out[i] = '0';
+            i--;
+        }
+        if (i < 0) {
+            /* every kept digit carried: 9.99 rounded to two is 10, one place up */
+            memmove(out + 1, out, (size_t)n);
+            out[0] = '1';
+            n++;
+            exp10++;
+        } else {
+            out[i] = (char)(out[i] + 1);
+        }
+    }
+    while (n > 1 && out[n - 1] == '0') {
+        n--;
+    }
+    *out_ndigits = n;
+    *out_exp10 = exp10;
+}
+
+/* Whether `digits` × 10^exp10 reads back as `value`. `strtod` is correctly
+ * rounded, so the test is the conversion the compiler itself would make. */
+static int busty_round_trips(const char *digits, int ndigits, int exp10, double value, int is_f32) {
+    char text[860];
+    int n = 0;
+    for (int i = 0; i < ndigits; i++) {
+        text[n++] = digits[i];
+    }
+    n += snprintf(text + n, sizeof text - (size_t)n, "e%d", exp10 - (ndigits - 1));
+    char *end = NULL;
+    double back = strtod(text, &end);
+    if (is_f32) {
+        float a = (float)value;
+        float b = (float)back;
+        uint32_t ua, ub;
+        memcpy(&ua, &a, sizeof ua);
+        memcpy(&ub, &b, sizeof ub);
+        return ua == ub;
+    }
+    uint64_t ua, ub;
+    memcpy(&ua, &value, sizeof ua);
+    memcpy(&ub, &back, sizeof ub);
+    return ua == ub;
+}
+
+/* The shortest digit string that round-trips, as `digits` (no sign, no dot)
+ * and `exp10`, the decimal exponent of the first digit: value is
+ * digits[0].digits[1..] * 10^exp10. A shortest `1e20` is digits "1" with
+ * exp10 20.
+ *
+ * The digits are the value's exact expansion rounded at one, two, three …
+ * significant digits until the result reads back — the nearest form of that
+ * length, and no shorter form round-trips when the nearest one does not. 9
+ * digits suffice for an `f32` and 17 for an `f64`. */
+static void busty_shortest_digits(double value, int is_f32, char *digits, int *ndigits, int *exp10) {
+    char exact[840];
+    int exact_len = 0;
+    int exact_exp = 0;
+    busty_exact_digits(value, exact, &exact_len, &exact_exp);
+    int prec_max = is_f32 ? 9 : 17;
+    char rounded[840];
+    int n = 0;
+    int e = 0;
+    for (int p = 1; p <= prec_max; p++) {
+        busty_round_digits(exact, exact_len, exact_exp, p, rounded, &n, &e);
+        if (busty_round_trips(rounded, n, e, value, is_f32)) {
+            break;
+        }
+    }
+    memcpy(digits, rounded, (size_t)n);
+    digits[n] = '\0';
+    *ndigits = n;
+    *exp10 = e;
 }
 
 /* Write the digits as a full decimal: `digits`, the point `exp10 + 1` places
@@ -285,6 +349,607 @@ size_t busty_fmt_f32_debug(const float *value, char *out) {
         return at;
     }
     return at + busty_write_debug((double)mag, 1, out + at);
+}
+
+/* ------------------------------------------------------- format specifiers */
+
+/* One placeholder's flags, laid by the compiler for the leaves below: the same
+ * eleven fields for every type, so a caller builds one record per placeholder
+ * and each leaf reads only the fields its type can use.
+ *
+ * `width` and `precision` are counts, or -1 when the format string named
+ * neither. `fill` is the pad byte, read only when `width` is set. `align` is 0
+ * when the format named none and then the type picks the default (right for
+ * numbers, left for text), or 1 for `<`, 2 for `>`, 3 for `^`. `sign` is 1 for
+ * `+` and 2 for ` ` (a space where a sign would be). `alt` is the `#` flag,
+ * which adds `0x`/`0o`/`0b` to a radix other than ten. `radix` is 10 unless the
+ * placeholder named `x`, `X`, `b` or `o`. `upper` uppercases the digits above
+ * nine and an exponent's `e`. `exp` selects exponent form for a float, `debug`
+ * the `?` rendering. */
+typedef struct {
+    int32_t width;
+    int32_t precision;
+    int32_t fill;
+    int32_t align;
+    int32_t sign;
+    int32_t alt;
+    int32_t zero;
+    int32_t radix;
+    int32_t upper;
+    int32_t exp;
+    int32_t debug;
+    int32_t bits;
+} busty_spec;
+
+/* The room a number's own digits take when the format names no precision: the
+ * 309 of a finite double's integer part, plenty of fraction, a point. A
+ * precision the format does name sizes the body itself, so no precision is
+ * silently dropped — rustc caps one at `u16::MAX` when it reads the format
+ * string, and this build reads the same strings. */
+#define BUSTY_SPEC_DIGITS 800
+
+/* How many characters `text` holds: a byte that is not a continuation byte
+ * starts one. */
+static size_t busty_utf8_len(const char *text, size_t len) {
+    size_t count = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (((unsigned char)text[i] & 0xC0) != 0x80) {
+            count++;
+        }
+    }
+    return count;
+}
+
+/* The byte at which the `n`th character of `text` starts, or `len` when the
+ * text holds fewer than that many. A precision spec truncates a string on a
+ * character boundary, as rustc's does. */
+static size_t busty_utf8_at(const char *text, size_t len, size_t n) {
+    size_t seen = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (((unsigned char)text[i] & 0xC0) != 0x80) {
+            if (seen == n) {
+                return i;
+            }
+            seen++;
+        }
+    }
+    return len;
+}
+
+/* Lay `prefix` + `body` out at the placeholder's width and answer the block
+ * holding it, with its length in `*out_len`. Padding is `spec->fill` (a space
+ * unless the format said otherwise) on the side `spec->align` names, or on the
+ * side `default_right` names when the format named none.
+ *
+ * The `0` flag is sign-aware and belongs to numbers only (`numeric`): it puts
+ * zeros between the prefix and the body, and it outranks an alignment the
+ * format did name — rustc prints `-0000005` for `{:08}` and for `{:>08}` alike.
+ * A *fill* of `'0'` with an alignment is a different thing and does not reach
+ * this branch: `{:0>5}` of -1 pads as text and spells `000-1`.
+ *
+ * An answer is always a fresh block; the caller appends it and frees it. */
+static char *busty_spec_pad(
+    const char *prefix,
+    size_t prefix_len,
+    const char *body,
+    size_t body_len,
+    size_t columns,
+    const busty_spec *spec,
+    int default_right,
+    int numeric,
+    size_t *out_len
+) {
+    size_t total = prefix_len + body_len;
+    /* The width counts columns, not bytes: rustc's `pad` measures a string in
+     * characters, so a two-byte character is one column. A number's columns are
+     * its bytes, and its caller says so. */
+    size_t filled = columns;
+    size_t width = spec->width > 0 ? (size_t)spec->width : 0;
+    char *out = NULL;
+    if (width <= filled) {
+        out = (char *)busty_std_alloc(total);
+        memcpy(out, prefix, prefix_len);
+        memcpy(out + prefix_len, body, body_len);
+        *out_len = total;
+        return out;
+    }
+    size_t pad = width - filled;
+    out = (char *)busty_std_alloc(total + pad);
+    size_t at = 0;
+    if (numeric && spec->zero) {
+        memcpy(out, prefix, prefix_len);
+        at = prefix_len;
+        memset(out + at, '0', pad);
+        at += pad;
+        memcpy(out + at, body, body_len);
+        at += body_len;
+        *out_len = at;
+        return out;
+    }
+    int align = spec->align != 0 ? spec->align : (default_right ? 2 : 1);
+    char fill = (char)spec->fill;
+    size_t before = align == 1 ? 0 : align == 2 ? pad : pad / 2;
+    size_t after = pad - before;
+    memset(out + at, fill, before);
+    at += before;
+    memcpy(out + at, prefix, prefix_len);
+    at += prefix_len;
+    memcpy(out + at, body, body_len);
+    at += body_len;
+    memset(out + at, fill, after);
+    at += after;
+    *out_len = at;
+    return out;
+}
+
+/* The digits of `magnitude` in the placeholder's radix, uppercase past nine
+ * when the format asked, written into `digits` from its end: the answer is the
+ * first digit. `digits` must hold 65 bytes, binary `u64::MAX` being 64. */
+static const char *busty_spec_digits(uint64_t magnitude, const busty_spec *spec, char *digits, size_t *ndigits) {
+    int radix = spec->radix == 0 ? 10 : spec->radix;
+    char *at = digits + 72;
+    if (magnitude == 0) {
+        *--at = '0';
+    }
+    while (magnitude != 0) {
+        unsigned digit = (unsigned)(magnitude % (uint64_t)radix);
+        *--at = (char)(digit < 10 ? '0' + digit : (spec->upper ? 'A' : 'a') + (digit - 10));
+        magnitude /= (uint64_t)radix;
+    }
+    *ndigits = (size_t)(digits + 72 - at);
+    return at;
+}
+
+/* A whole number at the placeholder's flags: `magnitude` with `negative` its
+ * sign. A radix other than ten is printed as an unsigned value — rustc's
+ * `LowerHex` on a signed integer writes the type's two's complement — so a
+ * caller passing one passes `negative` clear and the value already read at the
+ * type's own width. */
+static const char *busty_spec_integer(uint64_t magnitude, int negative, const busty_spec *spec, size_t *out_len) {
+    char digits[72];
+    size_t ndigits = 0;
+    const char *body = busty_spec_digits(magnitude, spec, digits, &ndigits);
+    char prefix[3];
+    size_t prefix_len = 0;
+    if (negative) {
+        prefix[prefix_len++] = '-';
+    } else if (spec->sign == 1) {
+        prefix[prefix_len++] = '+';
+    }
+    if (spec->alt && spec->radix != 0 && spec->radix != 10) {
+        /* The prefix is lowercase whatever the digits' case: rustc writes
+         * `{:#X}` of 255 as `0xFF`. */
+        prefix[prefix_len++] = '0';
+        prefix[prefix_len++] = spec->radix == 16 ? 'x' : spec->radix == 2 ? 'b' : 'o';
+    }
+    return busty_spec_pad(prefix, prefix_len, body, ndigits, prefix_len + ndigits, spec, 1, 1, out_len);
+}
+
+/* `i64` at a placeholder's flags. Precision does not reach an integer: rustc's
+ * `pad_integral` has no use for it, so `{:.2}` on 5 is `5`.
+ *
+ * A radix other than ten prints the value's two's complement at the type's own
+ * width — `{:x}` of -1 is `ffffffff` as an `i32` and `ffffffffffffffff` as an
+ * `i64` — which is what rustc's `LowerHex` writes, and the reason `bits` is in
+ * the record. Doing it here rather than asking the caller to zero-extend keeps
+ * a plumbing mistake from becoming a silent miscompile. */
+const char *busty_fmt_i64_spec(int64_t value, size_t *out_len, const busty_spec *spec) {
+    if (spec->radix != 0 && spec->radix != 10) {
+        int bits = spec->bits > 0 && spec->bits < 64 ? spec->bits : 64;
+        uint64_t mask = bits == 64 ? ~(uint64_t)0 : (((uint64_t)1 << bits) - 1);
+        return busty_spec_integer((uint64_t)value & mask, 0, spec, out_len);
+    }
+    if (value < 0) {
+        return busty_spec_integer((uint64_t)0 - (uint64_t)value, 1, spec, out_len);
+    }
+    return busty_spec_integer((uint64_t)value, 0, spec, out_len);
+}
+
+/* `u64` at a placeholder's flags. */
+const char *busty_fmt_u64_spec(uint64_t value, size_t *out_len, const busty_spec *spec) {
+    return busty_spec_integer(value, 0, spec, out_len);
+}
+
+/* The body of a finite, non-negative float at the placeholder's flags: the
+ * shortest digits that read back when no precision is named, or exactly
+ * `precision` fraction digits when one is (`snprintf` rounds correctly for the
+ * binary value, which is the rounding rustc's own algorithm does), in exponent
+ * form when `spec->exp` is set and plain otherwise. `debug` appends `.0` to a
+ * whole number and takes exponent form past a decimal exponent of 15, which is
+ * the shape `{:?}` has. */
+static size_t busty_spec_float_body(double mag, int is_f32, const busty_spec *spec, int debug, char *out, size_t room) {
+    int precision = spec->precision;
+    if (spec->exp) {
+        char letter = spec->upper ? 'E' : 'e';
+        size_t at = 0;
+        if (precision >= 0) {
+            int written = snprintf(out, room, "%.*e", precision, mag);
+            at = written < 0 ? 0 : (size_t)written;
+        } else {
+            char digits[32];
+            int ndigits = 0;
+            int exp10 = 0;
+            busty_shortest_digits(mag, is_f32, digits, &ndigits, &exp10);
+            out[at++] = digits[0];
+            if (ndigits > 1) {
+                out[at++] = '.';
+                for (int i = 1; i < ndigits; i++) {
+                    out[at++] = digits[i];
+                }
+            }
+            out[at++] = letter;
+            at += (size_t)snprintf(out + at, 16, "%d", exp10);
+            return at;
+        }
+        /* `snprintf` writes `1.23e+04`; rustc writes `1.23e4` — no sign on a
+         * non-negative exponent, no leading zeros. */
+        char *mark = strchr(out, 'e');
+        if (mark != NULL) {
+            int exp = atoi(mark + 1);
+            char *to = mark;
+            *to++ = letter;
+            if (exp < 0) {
+                *to++ = '-';
+                exp = -exp;
+            }
+            to += (size_t)snprintf(to, 16, "%d", exp);
+            at = (size_t)(to - out);
+        }
+        return at;
+    }
+    if (precision >= 0) {
+        int written = snprintf(out, room, "%.*f", precision, mag);
+        return written < 0 ? 0 : (size_t)written;
+    }
+    char digits[32];
+    int ndigits = 0;
+    int exp10 = 0;
+    busty_shortest_digits(mag, is_f32, digits, &ndigits, &exp10);
+    if (debug) {
+        return busty_write_debug(mag, is_f32, out);
+    }
+    return busty_write_plain(digits, ndigits, exp10, 0, out);
+}
+
+/* A float at the placeholder's flags, `value` already absolute: the sign and
+ * the `NaN`/`inf` spellings first, then the digits, then the padding. */
+static const char *busty_spec_float(double value, int is_f32, const busty_spec *spec, size_t *out_len) {
+    /* One more digit than the precision asks for, and the 309 an integer part
+     * can take, and a point, an exponent and a sign. */
+    size_t room = spec->precision > 0 ? (size_t)spec->precision + 340 : BUSTY_SPEC_DIGITS;
+    char *body = (char *)busty_std_alloc(room);
+    if (isnan(value)) {
+        memcpy(body, "NaN", 3);
+        const char *answer = busty_spec_pad("", 0, body, 3, 3, spec, 1, 1, out_len);
+        free(body);
+        return answer;
+    }
+    char prefix[1];
+    size_t prefix_len = 0;
+    if (signbit(value)) {
+        prefix[prefix_len++] = '-';
+    } else if (spec->sign == 1) {
+        prefix[prefix_len++] = '+';
+    }
+    if (isinf(value)) {
+        memcpy(body, "inf", 3);
+        const char *answer = busty_spec_pad(prefix, prefix_len, body, 3, prefix_len + 3, spec, 1, 1, out_len);
+        free(body);
+        return answer;
+    }
+    size_t body_len = busty_spec_float_body(signbit(value) ? -value : value, is_f32, spec, spec->debug, body, room);
+    const char *answer = busty_spec_pad(prefix, prefix_len, body, body_len, prefix_len + body_len, spec, 1, 1, out_len);
+    free(body);
+    return answer;
+}
+
+/* `f64` at a placeholder's flags. */
+const char *busty_fmt_f64_spec(const double *value, size_t *out_len, const busty_spec *spec) {
+    return busty_spec_float(*value, 0, spec, out_len);
+}
+
+/* `f32` at a placeholder's flags. */
+const char *busty_fmt_f32_spec(const float *value, size_t *out_len, const busty_spec *spec) {
+    return busty_spec_float((double)*value, 1, spec, out_len);
+}
+
+/* The scalar values `{:?}` of a `str` escapes, as inclusive (start, end) pairs
+ * in order — rustc's `char::escape_debug` in its string context, where a
+ * grapheme-extended character (`U+0301`, the accent in `"e\u{301}"`) is escaped
+ * too. Taken from rustc 1.99.0 itself: every scalar value was formatted and
+ * compared against its raw form, and the 910 runs that came back escaped are
+ * this table. A character it does not name is printed as its own bytes, which
+ * is why `é` and `日` stay as they are. */
+static const uint32_t BUSTY_ESCAPED_RANGES[] = {
+    0, 31, 34, 34, 92, 92, 127, 160, 173, 173, 768, 879, 888, 889, 896, 899, 907, 907, 909,
+    909, 930, 930, 1155, 1161, 1328, 1328, 1367, 1368, 1419, 1420, 1424, 1469, 1471, 1471,
+    1473, 1474, 1476, 1477, 1479, 1487, 1515, 1518, 1525, 1541, 1552, 1562, 1564, 1564,
+    1611, 1631, 1648, 1648, 1750, 1757, 1759, 1764, 1767, 1768, 1770, 1773, 1806, 1807,
+    1809, 1809, 1840, 1868, 1958, 1968, 1970, 1983, 2027, 2035, 2043, 2045, 2070, 2073,
+    2075, 2083, 2085, 2087, 2089, 2095, 2111, 2111, 2137, 2141, 2143, 2143, 2155, 2159,
+    2192, 2207, 2250, 2306, 2362, 2362, 2364, 2364, 2369, 2376, 2381, 2381, 2385, 2391,
+    2402, 2403, 2433, 2433, 2436, 2436, 2445, 2446, 2449, 2450, 2473, 2473, 2481, 2481,
+    2483, 2485, 2490, 2492, 2494, 2494, 2497, 2502, 2505, 2506, 2509, 2509, 2511, 2523,
+    2526, 2526, 2530, 2533, 2558, 2562, 2564, 2564, 2571, 2574, 2577, 2578, 2601, 2601,
+    2609, 2609, 2612, 2612, 2615, 2615, 2618, 2621, 2625, 2648, 2653, 2653, 2655, 2661,
+    2672, 2673, 2677, 2677, 2679, 2690, 2692, 2692, 2702, 2702, 2706, 2706, 2729, 2729,
+    2737, 2737, 2740, 2740, 2746, 2748, 2753, 2760, 2762, 2762, 2765, 2767, 2769, 2783,
+    2786, 2789, 2802, 2808, 2810, 2817, 2820, 2820, 2829, 2830, 2833, 2834, 2857, 2857,
+    2865, 2865, 2868, 2868, 2874, 2876, 2878, 2879, 2881, 2886, 2889, 2890, 2893, 2907,
+    2910, 2910, 2914, 2917, 2936, 2946, 2948, 2948, 2955, 2957, 2961, 2961, 2966, 2968,
+    2971, 2971, 2973, 2973, 2976, 2978, 2981, 2983, 2987, 2989, 3002, 3006, 3008, 3008,
+    3011, 3013, 3017, 3017, 3021, 3023, 3025, 3045, 3067, 3072, 3076, 3076, 3085, 3085,
+    3089, 3089, 3113, 3113, 3130, 3132, 3134, 3136, 3141, 3159, 3163, 3163, 3166, 3167,
+    3170, 3173, 3184, 3190, 3201, 3201, 3213, 3213, 3217, 3217, 3241, 3241, 3252, 3252,
+    3258, 3260, 3263, 3264, 3266, 3266, 3269, 3291, 3295, 3295, 3298, 3301, 3312, 3312,
+    3316, 3329, 3341, 3341, 3345, 3345, 3387, 3388, 3390, 3390, 3393, 3397, 3401, 3401,
+    3405, 3405, 3408, 3411, 3415, 3415, 3426, 3429, 3456, 3457, 3460, 3460, 3479, 3481,
+    3506, 3506, 3516, 3516, 3518, 3519, 3527, 3535, 3538, 3543, 3551, 3557, 3568, 3569,
+    3573, 3584, 3633, 3633, 3636, 3646, 3655, 3662, 3676, 3712, 3715, 3715, 3717, 3717,
+    3723, 3723, 3748, 3748, 3750, 3750, 3761, 3761, 3764, 3772, 3774, 3775, 3781, 3781,
+    3783, 3791, 3802, 3803, 3808, 3839, 3864, 3865, 3893, 3893, 3895, 3895, 3897, 3897,
+    3912, 3912, 3949, 3966, 3968, 3972, 3974, 3975, 3981, 4029, 4038, 4038, 4045, 4045,
+    4059, 4095, 4141, 4144, 4146, 4151, 4153, 4154, 4157, 4158, 4184, 4185, 4190, 4192,
+    4209, 4212, 4226, 4226, 4229, 4230, 4237, 4237, 4253, 4253, 4294, 4294, 4296, 4300,
+    4302, 4303, 4447, 4448, 4681, 4681, 4686, 4687, 4695, 4695, 4697, 4697, 4702, 4703,
+    4745, 4745, 4750, 4751, 4785, 4785, 4790, 4791, 4799, 4799, 4801, 4801, 4806, 4807,
+    4823, 4823, 4881, 4881, 4886, 4887, 4955, 4959, 4989, 4991, 5018, 5023, 5110, 5111,
+    5118, 5119, 5760, 5760, 5789, 5791, 5881, 5887, 5906, 5918, 5938, 5940, 5943, 5951,
+    5970, 5983, 5997, 5997, 6001, 6015, 6068, 6069, 6071, 6077, 6086, 6086, 6089, 6099,
+    6109, 6111, 6122, 6127, 6138, 6143, 6155, 6159, 6170, 6175, 6265, 6271, 6277, 6278,
+    6313, 6313, 6315, 6319, 6390, 6399, 6431, 6434, 6439, 6440, 6444, 6447, 6450, 6450,
+    6457, 6463, 6465, 6467, 6510, 6511, 6517, 6527, 6572, 6575, 6602, 6607, 6619, 6621,
+    6679, 6680, 6683, 6685, 6742, 6742, 6744, 6752, 6754, 6754, 6757, 6764, 6771, 6783,
+    6794, 6799, 6810, 6815, 6830, 6915, 6964, 6973, 6978, 6980, 6989, 6989, 7019, 7027,
+    7040, 7041, 7074, 7077, 7080, 7085, 7142, 7142, 7144, 7145, 7149, 7149, 7151, 7163,
+    7212, 7219, 7222, 7226, 7242, 7244, 7307, 7311, 7355, 7356, 7368, 7378, 7380, 7392,
+    7394, 7400, 7405, 7405, 7412, 7412, 7416, 7417, 7419, 7423, 7616, 7679, 7958, 7959,
+    7966, 7967, 8006, 8007, 8014, 8015, 8024, 8024, 8026, 8026, 8028, 8028, 8030, 8030,
+    8062, 8063, 8117, 8117, 8133, 8133, 8148, 8149, 8156, 8156, 8176, 8177, 8181, 8181,
+    8191, 8207, 8232, 8239, 8287, 8303, 8306, 8307, 8335, 8335, 8349, 8351, 8386, 8447,
+    8588, 8591, 9258, 9279, 9291, 9311, 11124, 11125, 11503, 11505, 11508, 11512, 11558,
+    11558, 11560, 11564, 11566, 11567, 11624, 11630, 11633, 11647, 11671, 11679, 11687,
+    11687, 11695, 11695, 11703, 11703, 11711, 11711, 11719, 11719, 11727, 11727, 11735,
+    11735, 11743, 11775, 11870, 11903, 11930, 11930, 12020, 12031, 12246, 12271, 12288,
+    12288, 12330, 12335, 12352, 12352, 12439, 12442, 12544, 12548, 12592, 12592, 12644,
+    12644, 12687, 12687, 12774, 12782, 12831, 12831, 42125, 42127, 42183, 42191, 42540,
+    42559, 42607, 42610, 42612, 42621, 42654, 42655, 42736, 42737, 42744, 42751, 42973,
+    42992, 43010, 43010, 43014, 43014, 43019, 43019, 43045, 43046, 43052, 43055, 43066,
+    43071, 43128, 43135, 43204, 43213, 43226, 43249, 43263, 43263, 43302, 43309, 43335,
+    43345, 43347, 43358, 43389, 43394, 43443, 43443, 43446, 43449, 43452, 43453, 43456,
+    43456, 43470, 43470, 43482, 43485, 43493, 43493, 43519, 43519, 43561, 43566, 43569,
+    43570, 43573, 43583, 43587, 43587, 43596, 43596, 43598, 43599, 43610, 43611, 43644,
+    43644, 43696, 43696, 43698, 43700, 43703, 43704, 43710, 43711, 43713, 43713, 43715,
+    43738, 43756, 43757, 43766, 43776, 43783, 43784, 43791, 43792, 43799, 43807, 43815,
+    43815, 43823, 43823, 43884, 43887, 44005, 44005, 44008, 44008, 44013, 44015, 44026,
+    44031, 55204, 55215, 55239, 55242, 55292, 63743, 64110, 64111, 64218, 64255, 64263,
+    64274, 64280, 64284, 64286, 64286, 64311, 64311, 64317, 64317, 64319, 64319, 64322,
+    64322, 64325, 64325, 64976, 65007, 65024, 65039, 65050, 65071, 65107, 65107, 65127,
+    65127, 65132, 65135, 65141, 65141, 65277, 65280, 65440, 65440, 65471, 65473, 65480,
+    65481, 65488, 65489, 65496, 65497, 65501, 65503, 65511, 65511, 65519, 65531, 65534,
+    65535, 65548, 65548, 65575, 65575, 65595, 65595, 65598, 65598, 65614, 65615, 65630,
+    65663, 65787, 65791, 65795, 65798, 65844, 65846, 65935, 65935, 65949, 65951, 65953,
+    65999, 66045, 66175, 66205, 66207, 66257, 66272, 66300, 66303, 66340, 66348, 66379,
+    66383, 66422, 66431, 66462, 66462, 66500, 66503, 66518, 66559, 66718, 66719, 66730,
+    66735, 66772, 66775, 66812, 66815, 66856, 66863, 66916, 66926, 66939, 66939, 66955,
+    66955, 66963, 66963, 66966, 66966, 66978, 66978, 66994, 66994, 67002, 67002, 67005,
+    67007, 67060, 67071, 67383, 67391, 67414, 67423, 67432, 67455, 67462, 67462, 67505,
+    67505, 67515, 67583, 67590, 67591, 67593, 67593, 67638, 67638, 67641, 67643, 67645,
+    67646, 67670, 67670, 67743, 67750, 67760, 67807, 67827, 67827, 67830, 67834, 67868,
+    67870, 67898, 67902, 67930, 67967, 68024, 68027, 68048, 68049, 68097, 68111, 68116,
+    68116, 68120, 68120, 68150, 68159, 68169, 68175, 68185, 68191, 68256, 68287, 68325,
+    68330, 68343, 68351, 68406, 68408, 68438, 68439, 68467, 68471, 68498, 68504, 68509,
+    68520, 68528, 68607, 68681, 68735, 68787, 68799, 68851, 68857, 68900, 68911, 68922,
+    68927, 68966, 68973, 68998, 69005, 69008, 69215, 69247, 69247, 69290, 69292, 69294,
+    69295, 69298, 69313, 69320, 69327, 69337, 69375, 69416, 69423, 69446, 69456, 69466,
+    69487, 69506, 69509, 69514, 69551, 69580, 69599, 69623, 69631, 69633, 69633, 69688,
+    69702, 69710, 69713, 69744, 69744, 69747, 69748, 69750, 69761, 69811, 69814, 69817,
+    69818, 69821, 69821, 69826, 69839, 69865, 69871, 69882, 69890, 69927, 69931, 69933,
+    69941, 69960, 69967, 70003, 70003, 70007, 70017, 70070, 70078, 70080, 70080, 70089,
+    70092, 70095, 70095, 70112, 70112, 70133, 70143, 70162, 70162, 70191, 70193, 70196,
+    70199, 70206, 70206, 70209, 70271, 70279, 70279, 70281, 70281, 70286, 70286, 70302,
+    70302, 70314, 70319, 70367, 70367, 70371, 70383, 70394, 70401, 70404, 70404, 70413,
+    70414, 70417, 70418, 70441, 70441, 70449, 70449, 70452, 70452, 70458, 70460, 70462,
+    70462, 70464, 70464, 70469, 70470, 70473, 70474, 70477, 70479, 70481, 70492, 70500,
+    70527, 70538, 70538, 70540, 70541, 70543, 70543, 70582, 70582, 70584, 70584, 70587,
+    70601, 70603, 70603, 70606, 70608, 70610, 70610, 70614, 70614, 70617, 70655, 70712,
+    70719, 70722, 70724, 70726, 70726, 70748, 70748, 70750, 70750, 70754, 70783, 70832,
+    70832, 70835, 70840, 70842, 70842, 70845, 70845, 70847, 70848, 70850, 70851, 70856,
+    70863, 70874, 71039, 71087, 71087, 71090, 71095, 71100, 71101, 71103, 71104, 71132,
+    71167, 71219, 71226, 71229, 71229, 71231, 71232, 71237, 71247, 71258, 71263, 71277,
+    71295, 71339, 71339, 71341, 71341, 71344, 71351, 71354, 71359, 71370, 71375, 71396,
+    71423, 71451, 71453, 71455, 71455, 71458, 71461, 71463, 71471, 71495, 71679, 71727,
+    71735, 71737, 71738, 71740, 71839, 71923, 71934, 71943, 71944, 71946, 71947, 71956,
+    71956, 71959, 71959, 71984, 71984, 71990, 71990, 71993, 71998, 72003, 72003, 72007,
+    72015, 72026, 72095, 72104, 72105, 72148, 72155, 72160, 72160, 72165, 72191, 72193,
+    72202, 72243, 72248, 72251, 72254, 72263, 72271, 72273, 72278, 72281, 72283, 72330,
+    72342, 72344, 72345, 72355, 72367, 72441, 72447, 72458, 72544, 72546, 72548, 72550,
+    72550, 72552, 72639, 72674, 72687, 72698, 72703, 72713, 72713, 72752, 72765, 72767,
+    72767, 72774, 72783, 72813, 72815, 72848, 72872, 72874, 72880, 72882, 72883, 72885,
+    72959, 72967, 72967, 72970, 72970, 73009, 73029, 73031, 73039, 73050, 73055, 73062,
+    73062, 73065, 73065, 73103, 73106, 73109, 73109, 73111, 73111, 73113, 73119, 73130,
+    73135, 73180, 73183, 73194, 73439, 73459, 73460, 73465, 73473, 73489, 73489, 73526,
+    73533, 73536, 73538, 73562, 73647, 73649, 73663, 73714, 73726, 74650, 74751, 74863,
+    74863, 74869, 74879, 75076, 77711, 77811, 77823, 78896, 78912, 78919, 78943, 82939,
+    82943, 83527, 90367, 90398, 90409, 90413, 90415, 90426, 92159, 92729, 92735, 92767,
+    92767, 92778, 92781, 92863, 92863, 92874, 92879, 92910, 92916, 92918, 92927, 92976,
+    92982, 92998, 93007, 93018, 93018, 93026, 93026, 93048, 93052, 93072, 93503, 93562,
+    93759, 93851, 93855, 93881, 93882, 93908, 93951, 94027, 94031, 94088, 94098, 94112,
+    94175, 94180, 94193, 94199, 94207, 101590, 101630, 101663, 101759, 101875, 110575,
+    110580, 110580, 110588, 110588, 110591, 110591, 110883, 110897, 110899, 110927, 110931,
+    110932, 110934, 110947, 110952, 110959, 111356, 113663, 113771, 113775, 113789, 113791,
+    113801, 113807, 113818, 113819, 113821, 113822, 113824, 117759, 118013, 118015, 118452,
+    118457, 118481, 118495, 118513, 118607, 118724, 118783, 119030, 119039, 119079, 119080,
+    119141, 119145, 119149, 119170, 119173, 119179, 119210, 119213, 119275, 119295, 119362,
+    119364, 119366, 119487, 119508, 119519, 119540, 119551, 119639, 119647, 119673, 119807,
+    119893, 119893, 119965, 119965, 119968, 119969, 119971, 119972, 119975, 119976, 119981,
+    119981, 119994, 119994, 119996, 119996, 120004, 120004, 120070, 120070, 120075, 120076,
+    120085, 120085, 120093, 120093, 120122, 120122, 120127, 120127, 120133, 120133, 120135,
+    120137, 120145, 120145, 120486, 120487, 120780, 120781, 121344, 121398, 121403, 121452,
+    121461, 121461, 121476, 121476, 121484, 122623, 122655, 122660, 122667, 122927, 122990,
+    123135, 123181, 123190, 123198, 123199, 123210, 123213, 123216, 123535, 123566, 123583,
+    123628, 123631, 123642, 123646, 123648, 124111, 124140, 124143, 124154, 124367, 124398,
+    124399, 124411, 124414, 124416, 124607, 124639, 124639, 124643, 124643, 124646, 124646,
+    124654, 124655, 124661, 124669, 124672, 124895, 124903, 124903, 124908, 124908, 124911,
+    124911, 124927, 124927, 125125, 125126, 125136, 125183, 125252, 125258, 125260, 125263,
+    125274, 125277, 125280, 126064, 126133, 126208, 126270, 126463, 126468, 126468, 126496,
+    126496, 126499, 126499, 126501, 126502, 126504, 126504, 126515, 126515, 126520, 126520,
+    126522, 126522, 126524, 126529, 126531, 126534, 126536, 126536, 126538, 126538, 126540,
+    126540, 126544, 126544, 126547, 126547, 126549, 126550, 126552, 126552, 126554, 126554,
+    126556, 126556, 126558, 126558, 126560, 126560, 126563, 126563, 126565, 126566, 126571,
+    126571, 126579, 126579, 126584, 126584, 126589, 126589, 126591, 126591, 126602, 126602,
+    126620, 126624, 126628, 126628, 126634, 126634, 126652, 126703, 126706, 126975, 127020,
+    127023, 127124, 127135, 127151, 127152, 127168, 127168, 127184, 127184, 127222, 127231,
+    127406, 127461, 127491, 127503, 127548, 127551, 127561, 127567, 127570, 127583, 127590,
+    127743, 128729, 128731, 128749, 128751, 128765, 128767, 128986, 128991, 129004, 129007,
+    129009, 129023, 129036, 129039, 129096, 129103, 129114, 129119, 129160, 129167, 129198,
+    129199, 129212, 129215, 129218, 129231, 129241, 129279, 129624, 129631, 129646, 129647,
+    129661, 129663, 129675, 129677, 129735, 129735, 129737, 129740, 129757, 129758, 129771,
+    129774, 129785, 129791, 129939, 129939, 130043, 131071, 173792, 173823, 178206, 178207,
+    183982, 183983, 191457, 191471, 192094, 194559, 195102, 196607, 201547, 201551, 210042,
+    1114111,
+};
+
+/* Whether rustc escapes `code`. */
+static int busty_escaped(uint32_t code) {
+    size_t count = sizeof BUSTY_ESCAPED_RANGES / sizeof BUSTY_ESCAPED_RANGES[0] / 2;
+    size_t lo = 0;
+    size_t hi = count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        uint32_t start = BUSTY_ESCAPED_RANGES[mid * 2];
+        uint32_t stop = BUSTY_ESCAPED_RANGES[mid * 2 + 1];
+        if (code < start) {
+            hi = mid;
+        } else if (code > stop) {
+            lo = mid + 1;
+        } else {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* `value` in lowercase hex with no padding: what rustc writes inside `\u{…}`.
+ * Written by hand rather than with `snprintf`, because a `snprintf` in this
+ * position is a call glibc's `_FORTIFY_SOURCE` checks against the block the
+ * caller declared, and a size argument that is merely large enough for the
+ * digits — not for the whole block — aborts the process. */
+static size_t busty_write_hex(char *out, uint32_t value) {
+    char digits[8];
+    size_t n = 0;
+    do {
+        unsigned digit = value & 0xF;
+        digits[n++] = (char)(digit < 10 ? '0' + digit : 'a' + digit - 10);
+        value >>= 4;
+    } while (value != 0);
+    for (size_t i = 0; i < n; i++) {
+        out[i] = digits[n - 1 - i];
+    }
+    return n;
+}
+
+/* The scalar value at `at` and how many bytes it took. A `&str` in this build
+ * is always well-formed — a literal is, and the only other way to get one is
+ * `String::as_str` on bytes this compiler wrote from valid scalars — so the
+ * decoder has no error path; a byte that starts no sequence is answered as
+ * itself rather than read past the end. */
+static uint32_t busty_utf8_decode(const char *text, size_t len, size_t at, size_t *width) {
+    unsigned char first = (unsigned char)text[at];
+    if (first < 0x80) {
+        *width = 1;
+        return first;
+    }
+    if ((first & 0xE0) == 0xC0 && at + 1 < len) {
+        *width = 2;
+        return ((uint32_t)(first & 0x1F) << 6) | ((unsigned char)text[at + 1] & 0x3F);
+    }
+    if ((first & 0xF0) == 0xE0 && at + 2 < len) {
+        *width = 3;
+        return ((uint32_t)(first & 0x0F) << 12) | (((uint32_t)((unsigned char)text[at + 1] & 0x3F)) << 6)
+             | ((unsigned char)text[at + 2] & 0x3F);
+    }
+    if ((first & 0xF8) == 0xF0 && at + 3 < len) {
+        *width = 4;
+        return ((uint32_t)(first & 0x07) << 18) | (((uint32_t)((unsigned char)text[at + 1] & 0x3F)) << 12)
+             | (((uint32_t)((unsigned char)text[at + 2] & 0x3F)) << 6) | ((unsigned char)text[at + 3] & 0x3F);
+    }
+    *width = 1;
+    return first;
+}
+
+/* The bytes a `{:?}` string writes: a quote, `text` with rustc's escapes, a
+ * quote. Six bytes is the most one input byte becomes (`\u{1f}`), and the
+ * quotes are two, so the block is that wide and no write can pass its end —
+ * each escape is written by hand and the hex digits of a scalar never exceed
+ * the room the scalar's own bytes left. */
+static const char *busty_spec_str_quoted(const char *text, size_t len, size_t *out_len) {
+    size_t cap = len * 6 + 2;
+    char *out = (char *)busty_std_alloc(cap);
+    size_t at = 0;
+    out[at++] = '"';
+    size_t i = 0;
+    while (i < len) {
+        size_t width = 1;
+        uint32_t code = busty_utf8_decode(text, len, i, &width);
+        if (code == 0x09) {
+            out[at++] = '\\';
+            out[at++] = 't';
+        } else if (code == 0x0A) {
+            out[at++] = '\\';
+            out[at++] = 'n';
+        } else if (code == 0x0D) {
+            out[at++] = '\\';
+            out[at++] = 'r';
+        } else if (code == 0x5C) {
+            out[at++] = '\\';
+            out[at++] = '\\';
+        } else if (code == 0x22) {
+            out[at++] = '\\';
+            out[at++] = '"';
+        } else if (code == 0) {
+            out[at++] = '\\';
+            out[at++] = '0';
+        } else if (busty_escaped(code)) {
+            out[at++] = '\\';
+            out[at++] = 'u';
+            out[at++] = '{';
+            at += busty_write_hex(out + at, code);
+            out[at++] = '}';
+        } else {
+            memcpy(out + at, text + i, width);
+            at += width;
+        }
+        i += width;
+    }
+    out[at++] = '"';
+    *out_len = at;
+    return out;
+}
+
+/* A string at the placeholder's flags: a precision truncates it to that many
+ * characters, and the width pads what is left, on the left when the format
+ * named no alignment — rustc's default for text. `{:?}` reads neither: rustc's
+ * `Debug` for a string writes the quotes and the escaped bytes itself and never
+ * reaches the formatter's padding, so `{:.2?}` of "abcdef" is the whole string
+ * quoted. */
+const char *busty_fmt_str_spec(const char *text, size_t len, size_t *out_len, const busty_spec *spec) {
+    if (spec->debug) {
+        return busty_spec_str_quoted(text, len, out_len);
+    }
+    size_t shown = spec->precision >= 0 ? busty_utf8_at(text, len, (size_t)spec->precision) : len;
+    return busty_spec_pad("", 0, text, shown, busty_utf8_len(text, shown), spec, 0, 0, out_len);
+}
+
+/* A `bool` at the placeholder's flags: the same two words a string writes, so a
+ * precision truncates `true` to `tru` and a width pads it, and `{:?}` spells
+ * them without the quotes a string's `Debug` adds. rustc's `Display` and `Debug`
+ * for a `bool` both hand the word to the formatter's padding; its `Debug` for a
+ * `str` writes its own quotes and escapes and pads nothing. */
+const char *busty_fmt_bool_spec(int value, size_t *out_len, const busty_spec *spec) {
+    busty_spec plain = *spec;
+    plain.debug = 0;
+    return busty_fmt_str_spec(value ? "true" : "false", value ? 4 : 5, out_len, &plain);
 }
 
 /* ------------------------------------------------------------- `str::replace` */

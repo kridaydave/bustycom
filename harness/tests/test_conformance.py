@@ -432,6 +432,28 @@ class CorpusTest(unittest.TestCase):
             ["shapes.rs", os.path.join("shapes", "point.rs")],
         )
 
+    def test_a_file_an_include_reaches_is_staged(self):
+        """`include!("sibling.rs")` splices a file no `mod` declares, and it is
+        resolved from the directory of the file that writes the invocation."""
+        with tempfile.TemporaryDirectory() as corpus:
+            case = os.path.join(corpus, "slice", "multi")
+            os.makedirs(os.path.join(case, "parts"))
+            with open(os.path.join(case, "main.rs"), "w") as f:
+                f.write('// kind = "pass"\n// stdout = ""\n// exit = 0\n// ---\n'
+                        "mod inner {\n    include!(\"parts/leaf.rs\");\n}\nfn main() {}\n")
+            with open(os.path.join(case, "parts", "leaf.rs"), "w") as f:
+                f.write("pub fn leaf() {}\n")
+            cases, _ = conformance.load_corpus(corpus)
+        self.assertEqual([name for name, _ in cases[0]["files"]], [os.path.join("parts", "leaf.rs")])
+
+    def test_an_include_folded_from_a_concat_reaches_its_file(self):
+        """`concat!("part_", "one.rs")` folds to the literal it equals, and an
+        argument this reader cannot fold — `env!("OUT_DIR")` — reaches nothing."""
+        self.assertEqual(conformance.included_files('include!(concat!("part_", "one.rs"));'),
+                         ["part_one.rs"])
+        self.assertEqual(conformance.included_files('include!(concat!(env!("OUT_DIR"), "/gen.rs"));'), [])
+        self.assertEqual(conformance.included_files('// include!("gone.rs");\nlet s = "include!(\"gone.rs\")";'), [])
+
     def test_a_file_no_mod_declaration_reaches_is_an_error(self):
         """Neither compiler would read an unreached file, so a case holding one would
         count a file it never compiled."""
