@@ -11728,6 +11728,11 @@ self.is_place(base)
         // the last is the coercion rustc applies, and the only one this build
         // lowers.
         let mut through_user_deref = false;
+        // The receiver the dereference chain started from: a method that is found
+        // nowhere is reported on it rather than on whatever the last `Deref`
+        // produced, which is what rustc's E0599 names.
+        let mut deref_subject: Option<Ty> = None;
+        let mut walked_user_deref = false;
         let (method, inst, base_ty) = 'lookup: loop {
             let base_ty = match receiver_ty {
                 Ty::Ref { def, .. } => Ty::Adt(def),
@@ -11817,6 +11822,23 @@ self.is_place(base)
                             return Ok(call);
                         }
                     }
+                    // A smart pointer's word holds its value, so `len` and
+                    // `is_empty` asked of the pointer are asked of that value: the
+                    // read is the one `(*p).len()` already builds, and the pair is
+                    // the compiler's own rather than a declared method, so it is
+                    // answered here rather than looked up.
+                    if args.is_empty() && self.smart_pointer_argument(base_ty).is_some() {
+                        if let Ok((via_field, target)) = self.smart_deref_target(base_ty, span) {
+                            let value = TExpr {
+                                ty: target,
+                                span,
+                                kind: TExprKind::DerefRead { base: Box::new(receiver_expr.clone()), via_field },
+                            };
+                            if let Some(answered) = self.sequence_len_call(value, name, span) {
+                                return Ok(answered);
+                            }
+                        }
+                    }
                     // One `Deref`/`DerefMut` level: `w.method()` on a wrapper
                     // implementing `Deref` runs the wrapper's own `deref` first, and
                     // `DerefMut` is the one that applies when the method needs a
@@ -11829,8 +11851,8 @@ self.is_place(base)
                             // The target the resolved `Deref` row names is what the
                             // method is looked up on, whether that is a struct or
                             // `str`, the one unsized target a `Deref` may bind.
-                            let search = match referent {
-                                Ty::Adt(_) => referent,
+                            let search = match self.representative(referent) {
+                                Ty::Adt(_) | Ty::App(_) | Ty::Vec { .. } | Ty::String => referent,
                                 Ty::Str => Ty::Str,
                                 _ => continue,
                             };
@@ -11839,20 +11861,31 @@ self.is_place(base)
                             // fits: `Deref` is tried before `DerefMut`, a `&mut self`
                             // method needs the mutable one, and a wrapper with only
                             // the second must use it.
-                            match self.applicable_method(search, name, span, true) {
-                                Lookup::Found(found, _) => {
-                                    let needs_mutable = matches!(found.receiver, Some(busty_syntax::ReceiverKind::MutRef));
-                                    if needs_mutable && !mutable {
-                                        continue;
-                                    }
+                            // A method whose receiver needs `&mut` uses the
+                            // mutable level and no earlier one: `Deref` is tried
+                            // before `DerefMut`, and a wrapper that implements
+                            // only the second must use it.
+                            if let Lookup::Found(found, _) = self.applicable_method(search, name, span, true) {
+                                let needs_mutable = matches!(found.receiver, Some(busty_syntax::ReceiverKind::MutRef));
+                                if needs_mutable && !mutable {
+                                    continue;
                                 }
-                                _ => continue,
                             }
+                            // `len` and `is_empty` on the target are answered by
+                            // the compiler rather than by a declared method, and
+                            // the builtin dispatch runs once, on the receiver as
+                            // written: the call the dereference built is answered
+                            // here instead of being handed back to that dispatch.
+                            if deref_subject.is_none() {
+                                deref_subject = Some(base_ty);
+                            }
+                            // A smart pointer's value is one word away and this
+                            // build walks it; a user `Deref` is the one level the
+                            // method lookup lowers, and a second wrapper under it
+                            // is the surface this build names instead.
+                            walked_user_deref |= self.smart_pointer_argument(base_ty).is_none();
+                            receiver_ty = call.ty;
                             receiver_expr = call;
-                            receiver_ty = match referent {
-                                Ty::Adt(def) => Ty::Ref { def, mutable },
-                                other => other,
-                            };
                             receiver_local = None;
                             through_user_deref = true;
                             continue 'lookup;
@@ -11861,6 +11894,10 @@ self.is_place(base)
                     // A second wrapper: rustc walks as many `Deref` levels as it
                     // needs, this build walks one. The name exists, so the surface
                     // is what is missing — E0599 would name a method rustc finds.
+                    if walked_user_deref {
+                        refusal(self.diags, name_span, "a method more than one wrapper deep through a user `Deref`");
+                        return Err(());
+                    }
                     if self
                         .deref_chain(base_ty)
                         .into_iter()
@@ -11903,7 +11940,7 @@ self.is_place(base)
                         name_span,
                         format!(
                             "no method named `{name}` found for {} in the current scope{hint}",
-                            self.res.type_kind_name(base_ty)
+                            self.res.type_kind_name(deref_subject.unwrap_or(base_ty))
                         ),
                     );
                     return Err(());
@@ -12135,16 +12172,48 @@ self.is_place(base)
         adt.field_index(0, field).is_some()
     }
 
+    /// A field a smart pointer does not have itself, read through the word that
+    /// holds its value: `arc.x` is `(*arc).x`, so a walk gains the two projections
+    /// a written `(*arc).x` builds and the field is the pointee's. `None` when the
+    /// pointer's own type is where the field lives.
+    fn through_smart_pointer(&mut self, ty: Ty, field: &FieldName, projections: &mut Vec<TProjection>) -> Option<Ty> {
+        let target = self.settled(self.smart_pointer_argument(self.representative(ty))?);
+        if !self.field_reaches(target, field) {
+            return None;
+        }
+        projections.push(TProjection::Field(0));
+        projections.push(TProjection::Deref);
+        Some(target)
+    }
+
     /// The target one user `Deref` level in, when the impl is this type's own:
     /// `deref_impl` matches by head, so a `W<i64>` would otherwise borrow the
     /// target of an `impl Deref for W<M>`.
-    fn deref_target(&self, ty: Ty, mutable: bool) -> Option<Ty> {
-        let row = self.res.deref_impl(ty, mutable)?;
-        (row.self_ty == ty).then_some(row.target)
+    fn deref_target(&mut self, ty: Ty, mutable: bool) -> Option<Ty> {
+        let row = self.res.deref_impl(ty, mutable)?.clone();
+        if row.self_ty == ty {
+            return Some(row.target);
+        }
+        // A generic impl's row holds `Target` as the open parameter it was
+        // written with (`impl<T> Deref for Arc<T> { type Target = T }`), so the
+        // target of a use is that shape substituted at the instantiation the
+        // receiver names: `Arc<String>` dereferences to `String`.
+        let args = match ty {
+            Ty::App(app) => self.res.apps.get(app as usize).map(|(_, args)| args.to_vec()),
+            Ty::Adt(def) => self.res.instance(def).map(|row| row.args.to_vec()),
+            _ => None,
+        };
+        match args {
+            Some(args) if !args.is_empty() => {
+                let substituted = self.res.subst_shape(&mut *self.store, row.target, &args);
+                Some(self.settled(substituted))
+            }
+            _ => Some(row.target),
+        }
     }
 
     /// Every target reachable through user `Deref` impls, nearest first.
-    fn deref_chain(&self, ty: Ty) -> Vec<Ty> {
+    fn deref_chain(&mut self, ty: Ty) -> Vec<Ty> {
         let mut chain = Vec::new();
         let mut current = ty;
         loop {
@@ -12171,11 +12240,26 @@ self.is_place(base)
             return None;
         };
         let shape = self.shape_of_sig(&method.sig, &inst);
-        // The call's own type is what `deref` promises — a reference to the target,
-        // which is `&str` when the target is `str` — and the row's target is what a
+        // The call's own type is the reference *to the resolved target* rather
+        // than the signature's raw return: a generic impl's signature still holds
+        // the open `&T`, and an open type on the call's temporary is what every
+        // reader after this one refuses. The row's substituted target is what a
         // lookup is then made on.
+        let target = self.deref_target(base_ty, mutable)?;
+        // The signature's own return is a reference already named (`&str` for a
+        // `Target = str`), and a reference to a resolved target is what an open
+        // `&T` needs instead: `&String` for `Target = T` on `Arc<String>`.
+        let call_ty = match target {
+            // `&str` is one spelling here, and it is the one the builtin `len`
+            // and `is_empty` paths are keyed on.
+            Ty::Str => Ty::Str,
+            _ => match self.reference_target(shape.ret) {
+                Some(_) => shape.ret,
+                None => self.reference_of(target, mutable),
+            },
+        };
         let call = TExpr {
-            ty: shape.ret,
+            ty: call_ty,
             span,
             kind: TExprKind::MethodCall {
                 callee: method.def,
@@ -12185,7 +12269,7 @@ self.is_place(base)
                 args: Vec::new(),
             },
         };
-        Some((call, row.target))
+        Some((call, target))
     }
 
     /// Whether `ty` dereferences through a **user** `Deref`/`DerefMut` impl: a
@@ -12675,10 +12759,27 @@ self.is_place(base)
             refusal(self.diags, span, "an index into a temporary value");
             return Err(());
         }
-        let (place, ty) = self.read_through_reference(base)?;
+        let (mut place, ty) = self.read_through_reference(base)?;
         match self.representative(ty) {
             Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Vec { elem } => Ok((place, elem)),
             other => {
+                // A smart pointer's word holds its value, so indexing one reads
+                // its pointee's index: `arc[1]` is `(*arc)[1]`, the same two
+                // projections the written form builds.
+                if let Some(target) = self.smart_pointer_argument(other) {
+                    let target = self.settled(target);
+                    let sequence = match self.representative(target) {
+                        Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Vec { elem } => Some(elem),
+                        _ => None,
+                    };
+                    if let Some(elem) = sequence {
+                        {
+                            place.projections.push(TProjection::Field(0));
+                            place.projections.push(TProjection::Deref);
+                            return Ok((place, elem));
+                        }
+                    }
+                }
                 refusal(
                     self.diags,
                     span,
@@ -13914,7 +14015,7 @@ self.is_place(base)
         if !matches!(name, "len" | "is_empty") {
             return None;
         }
-        if !matches!(self.representative(receiver_expr.ty), Ty::Array { .. } | Ty::Slice { .. } | Ty::Str) {
+        if !matches!(self.representative(receiver_expr.ty), Ty::Array { .. } | Ty::Slice { .. } | Ty::Str | Ty::String) {
             return None;
         }
         let at = receiver_expr.span;
@@ -15789,6 +15890,35 @@ self.is_place(base)
         }
     }
 
+    /// Whether this place's last step dereferences a shared handle: `*arc`, and
+    /// a field read through its word, rather than a box the star takes a value
+    /// out of.
+    fn shared_handle_of(&self, place: &TPlace) -> Option<Ty> {
+        if !matches!(place.projections.last(), Some(TProjection::Deref)) {
+            return None;
+        }
+        let mut ty = self.locals.get(place.local as usize)?.ty;
+        for projection in &place.projections[..place.projections.len() - 1] {
+            let holder = ty;
+            let next = self.project_type(ty, projection.clone())?;
+            // A smart pointer's value is one word behind its own field, so the
+            // step the `Deref` takes is through the handle when the place just
+            // walked that handle's pointer field.
+            if matches!(next, Ty::Ptr(_)) && self.smart_pointer_argument(holder).is_some() {
+                return Some(holder);
+            }
+            ty = next;
+        }
+        None
+    }
+
+    /// Whether a value read as a copy would leave two owners of one allocation:
+    /// the aggregates whose glue releases something, and the two builtin heap
+    /// values whose buffer a field of them would be a second owner of.
+    fn owns_a_read_value(&self, ty: Ty) -> bool {
+        matches!(self.representative(ty), Ty::String | Ty::Vec { .. }) || self.owns_a_droppable(ty)
+    }
+
     fn adt_owns_a_droppable(&self, def: DefId) -> bool {
         if self.res.drop_method(Ty::Adt(def)).is_some() {
             return true;
@@ -15854,6 +15984,18 @@ self.is_place(base)
             Ty::Adt(def) => self.res.is_copy_with(self.store, Ty::Adt(def)),
             _ => false,
         }
+    }
+
+    /// Whether a store through `ty`'s dereference has a `DerefMut` behind it. A
+    /// `MutexGuard` borrows its value exclusively and is written through; an
+    /// `Arc` hands out a shared block with no `DerefMut` to modify it with.
+    fn smart_pointer_writes(&self, ty: Ty) -> bool {
+        let template = match ty {
+            Ty::App(app) => self.res.apps.get(app as usize).map(|(def, _)| *def),
+            Ty::Adt(def) => Some(self.res.instance(def).map_or(def, |row| row.template)),
+            _ => None,
+        };
+        template.is_some_and(|template| self.res.builtins.mutex_guard == Some(template))
     }
 
     /// The argument a standard library smart pointer is of, for a type that may
@@ -16407,6 +16549,9 @@ self.is_place(base)
                     },
                     other => other,
                 };
+                if let Some(target) = self.through_smart_pointer(base_ty, field, &mut place.projections) {
+                    base_ty = target;
+                }
                 let (llvm, ty) = self.field_of(base_ty, field, *field_span)?;
                 place.projections.push(TProjection::Field(llvm));
                 Ok((place, ty))
@@ -16665,6 +16810,17 @@ self.is_place(base)
             };
             let Some(adt) = self.adt(def) else { return Err(()) };
             let Some(index) = adt.field_index(0, field) else {
+                // A smart pointer's word holds its value, so a field it does not
+                // have itself is the pointee's field read through that word:
+                // `arc.x` is `(*arc).x`, and the walk's two projections are the
+                // pair a written `(*arc).x` already builds.
+                if let Some(target) = self.through_smart_pointer(ty, field, &mut projections) {
+                    ty = target;
+                    let (llvm, field_ty) = self.field_of(self.representative(ty), field, place.span)?;
+                    ty = field_ty;
+                    projections.push(TProjection::Field(llvm));
+                    continue;
+                }
                 if self.deref_chain(self.representative(ty)).into_iter().any(|target| self.field_reaches(target, field)) {
                     refusal(self.diags, place.span, "a field access through a user `Deref`");
                     return Err(());
@@ -19680,7 +19836,19 @@ self.function_item_of(segments)
                         // A smart pointer's word holds its value, so the store is
                         // one field step and then the dereference — and the binding
                         // has to be `mut`, exactly as `*g = v` does in rustc.
+                        // That store needs the pointer's `DerefMut`, which a
+                        // `MutexGuard` has and an `Arc` does not: an `Arc` shares
+                        // one block between its handles, so a write through it is
+                        // rustc's E0596 rather than a store into shared data.
                         if let Some(pointee) = self.smart_pointer_argument(starred) {
+                            if !self.smart_pointer_writes(starred) {
+                                self.diags.error(
+                                    Code::ASSIGN_TO_FROZEN,
+                                    span,
+                                    "cannot assign to data in an `Arc`: `DerefMut` is required to modify through a dereference, and it is not implemented for it",
+                                );
+                                return Err(());
+                            }
                             self.check_place_can_write(&target, span, true)?;
                             target.projections.push(TProjection::Field(0));
                             target.projections.push(TProjection::Deref);
@@ -21125,6 +21293,27 @@ self.function_item_of(segments)
                 }
                 if self.is_place(expr) {
                     let (place, ty) = self.check_place(expr)?;
+                    // A read through a shared handle copies the word the pointer
+                    // holds, which is what `*arc` on a `Copy` payload is. A payload
+                    // that owns an allocation is a move in rustc — E0507, because
+                    // the handle's other owners still hold it — and copying it here
+                    // would leave two owners of one buffer. The check is its own
+                    // step rather than part of the box walk below, because a
+                    // `String` or a `Vec` is a copy this build reads by value
+                    // everywhere else.
+                    if let Some(handle) = self.shared_handle_of(&place) {
+                        if expected.is_some() && self.owns_a_read_value(ty) {
+                            self.diags.error(
+                                Code::MOVE_OUT_OF_REF,
+                                span,
+                                format!(
+                                    "cannot move out of {}: the value is shared, so a copy of it would own what it points at",
+                                    self.shown(handle)
+                                ),
+                            );
+                            return Err(());
+                        }
+                    }
                     // A non-`Copy` value read out of a box moves: the allocation's
                     // owner is the new binding now, so the box is released without
                     // the pointee's glue. Anything `Copy` is an ordinary copy and
