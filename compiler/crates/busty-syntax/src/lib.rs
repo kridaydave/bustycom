@@ -1738,7 +1738,8 @@ pub enum FmtPiece {
 /// eleven a format string can name, and [`FmtSpec::record`] lays them out in that
 /// order. `bits` is the twelfth and is not here: it is the value's own width
 /// (`8`, `16`, `32`, `64`, or `0` for an `i64`), which the checker knows by type
-/// and a format string cannot say.
+/// and a format string cannot say. The runtime reads it as
+/// `bits > 0 && bits < 64 ? bits : 64`, so `0` and `64` are the same request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FmtSpec {
     /// What the placeholder asked the value to render as: the type character of a
@@ -1754,7 +1755,10 @@ pub struct FmtSpec {
     pub fill: u8,
     /// Which side the padding goes on, when the spec named one.
     pub align: FmtAlign,
-    /// `+` or a space where a sign would be, when the spec named one.
+    /// `+` where a sign would be, when the spec named one. The record's alphabet
+    /// has a space there too, and [`FmtSign::Space`] records it, but no spec
+    /// produces one: trailing spaces are trimmed and a space before anything else
+    /// is not a spec.
     pub sign: FmtSign,
     /// The `#` flag: `0x`/`0o`/`0b` before a radix other than ten.
     pub alt: bool,
@@ -1774,7 +1778,7 @@ pub struct FmtSpec {
 impl FmtSpec {
     /// The twelve `int32_t`s of the runtime's `busty_spec` record, in the order it
     /// reads them, at the width `bits` names — the value's own, which is the
-    /// caller's to supply.
+    /// caller's to supply, with `0` and `64` both meaning an `i64`.
     pub fn record(&self, bits: u8) -> [i32; 12] {
         [
             self.width,
@@ -1794,9 +1798,10 @@ impl FmtSpec {
 
     /// Whether the spec asks for nothing beyond `{}` or `{:?}`: the shapes this
     /// build printed before it could read a spec, plus the empty `{:}`, which
-    /// names nothing at all.
+    /// names nothing at all. The checker asks this to refuse a spec it reads but
+    /// cannot print yet, so the two agree on which specs are printable.
     #[cfg(feature = "syn-frontend")]
-    fn is_plain(&self) -> bool {
+    pub fn is_plain(&self) -> bool {
         self.width == -1
             && self.precision == -1
             && self.fill == b' '
@@ -1868,8 +1873,10 @@ pub enum FmtSign {
     None,
     /// `+`: a plus on a non-negative value.
     Plus,
-    /// A space. `rustc` prints nothing for it — a lone space in a spec parses as
-    /// a fill character — and the runtime matches that.
+    /// A space, which the record's fourth field holds as `2`. No spec produces it:
+    /// a lone space is trimmed to nothing and a space before anything else is not a
+    /// spec, so the grammar here never sets it. It stays for the record's sake, and
+    /// because `rustc` prints nothing where a space was written.
     Space,
 }
 
@@ -8954,18 +8961,10 @@ fn format_pieces(
                         expr.clone()
                     }
                 };
-                // A spec that asks for more than `{}` or `{:?}` has no printer
-                // yet: it is parsed and carried on this tree, but no phase lays its
-                // record or calls the runtime's leaf, so it is refused by name
-                // rather than printed in the default form. The phase that lands
-                // that path deletes this refusal, and with it `is_plain`.
-                if !spec.is_plain() {
-                    refuse(
-                        diags,
-                        format!("`{macro_name}!` with the format spec `{{{placeholder}}}` is not implemented in this build: the spec is parsed but no phase prints it yet, so only `{{}}`, `{{:?}}`, `{{name}}` and `{{name:?}}` compile"),
-                    );
-                    return None;
-                }
+                // A spec the parser understands is carried on the tree whatever it
+                // asks for: whether it can be printed, and whether the value's type
+                // has the trait it names, is the checker's question — a parser that
+                // answered it would be deciding types it does not know.
                 if !text.is_empty() {
                     pieces.push(FmtPiece::Lit(std::mem::take(&mut text)));
                 }
@@ -9019,7 +9018,11 @@ fn format_pieces(
 #[cfg(feature = "syn-frontend")]
 fn parse_format_spec(spec: &str) -> Result<FmtSpec, String> {
     const SHAPE: &str = "a format spec is `[[fill]align][sign]['#']['0'][width]['.'precision][type]`";
-    let chars: Vec<char> = spec.chars().collect();
+    // `rustc` ignores a spec's trailing spaces: `{:5 }`, `{:? }` and `{:#x }` are
+    // `{:5}`, `{:?}` and `{:#x}`, and a spec of nothing but spaces (`{: }`) is the
+    // empty spec, printing the value as `{}` does. Trimming is what makes those
+    // the same spec here.
+    let chars: Vec<char> = spec.trim_end().chars().collect();
     let mut parsed = FmtSpec::default();
     let mut at = 0usize;
     // A fill character stands only beside an alignment: in `{:*<8}` the `*` pads
@@ -9038,13 +9041,17 @@ fn parse_format_spec(spec: &str) -> Result<FmtSpec, String> {
             at = 1;
         }
     }
+    // A space is a fill character, and a fill stands only beside an alignment
+    // (`{: >5}` took that branch above). `rustc` has no space sign: `{: }` is the
+    // empty spec once its trailing space is trimmed, and `{: 5}`, `{: +}`, `{:  x}`
+    // and `{: #5}` are not specs at all — measured on rustc 1.99, all four refuse
+    // with `` expected `}`, found … ``.
+    if at == 0 && chars.first() == Some(&' ') {
+        return Err("a space is a fill character, and a fill needs an alignment after it: `{: }` names nothing, and a space before anything else is not a spec".to_owned());
+    }
     match chars.get(at) {
         Some('+') => {
             parsed.sign = FmtSign::Plus;
-            at += 1;
-        }
-        Some(' ') => {
-            parsed.sign = FmtSign::Space;
             at += 1;
         }
         // `rustc` reads `-` as a sign and writes nothing for it: a negative
@@ -10002,8 +10009,18 @@ mod tests {
             ("0^7", 0, [7, -1, 48, 3, 0, 0, 0, 10, 0, 0, 0, 0]),
             // The sign flags, and `-`, which writes nothing extra.
             ("+", 0, [-1, -1, 32, 0, 1, 0, 0, 10, 0, 0, 0, 0]),
-            (" ", 0, [-1, -1, 32, 0, 2, 0, 0, 10, 0, 0, 0, 0]),
             ("-", 0, [-1, -1, 32, 0, 0, 0, 0, 10, 0, 0, 0, 0]),
+            // Trailing spaces are trimmed, so a spec of nothing but spaces is the
+            // empty spec, as `rustc` reads it.
+            (" ", 0, [-1, -1, 32, 0, 0, 0, 0, 10, 0, 0, 0, 0]),
+            ("  ", 0, [-1, -1, 32, 0, 0, 0, 0, 10, 0, 0, 0, 0]),
+            ("5  ", 0, [5, -1, 32, 0, 0, 0, 0, 10, 0, 0, 0, 0]),
+            ("? ", 0, [-1, -1, 32, 0, 0, 0, 0, 10, 0, 0, 1, 0]),
+            ("x ", 0, [-1, -1, 32, 0, 0, 0, 0, 16, 0, 0, 0, 0]),
+            ("#x ", 0, [-1, -1, 32, 0, 0, 1, 0, 16, 0, 0, 0, 0]),
+            // A space fill is still a fill: `{: >5}` pads with the space to the
+            // right of a width.
+            (" >5", 0, [5, -1, 32, 2, 0, 0, 0, 10, 0, 0, 0, 0]),
             // The radix letters, the sharp flag and the case flag.
             ("#x", 0, [-1, -1, 32, 0, 0, 1, 0, 16, 0, 0, 0, 0]),
             ("X", 0, [-1, -1, 32, 0, 0, 0, 0, 16, 1, 0, 0, 0]),
@@ -10047,6 +10064,11 @@ mod tests {
             ("{:5+}", "`+` is a flag after the width"),
             ("{:é>5}", "the fill character `é` is not one byte"),
             ("{:{}>5}", "a fill character cannot be a brace"),
+            // `rustc` has no space sign: a space is a fill, and only beside an
+            // alignment. Measured on 1.99, all three refuse there too.
+            ("{: 5}", "a space is a fill character"),
+            ("{: +}", "a space is a fill character"),
+            ("{:  x}", "a space is a fill character"),
         ];
         for (spec, reason) in cases {
             let src = format!("fn f() {{ println!(\"{spec}\", 1); }}");
@@ -10083,25 +10105,21 @@ mod tests {
         );
     }
 
-    /// A spec this build parses but cannot print yet is refused by name rather
-    /// than printed in the default form — the refusal the phase that lays the
-    /// record deletes.
+    /// A spec of nothing but spaces names nothing at all: `rustc` trims it, so
+    /// `{: }` and `{:  }` print the value exactly as `{}` does.
     #[test]
-    fn a_spec_with_no_printer_yet_is_refused_by_name() {
-        for spec in ["{:>5}", "{:x}", "{:.2}", "{:08}", "{: }", "{:+}"] {
-            let src = format!("fn f(n: i64) {{ println!(\"{spec}\", n); }}");
-            let (body, diags) = expand(&src);
-            assert!(body.is_none(), "`{spec}` has no printer yet, so it must not expand");
-            let messages: Vec<&str> = diags.items().iter().map(|item| item.message.as_str()).collect();
-            assert!(
-                messages.iter().any(|message| message.contains("the spec is parsed but no phase prints it yet")),
-                "the refusal for `{spec}` says what is missing, and it says {messages:?}"
-            );
-        }
-        // The inline form, which is the corpus's other refusal row.
-        let (body, diags) = expand("fn f() { let n = 42i64; println!(\"{n:>5}\"); }");
-        assert!(body.is_none(), "an inline argument's spec is refused the same way");
-        assert!(diags.has_errors());
+    fn a_spec_of_spaces_is_the_plain_spec() {
+        let (body, diags) = expand("fn f(x: i32) { println!(\"{: } {:  }\", x, x); }");
+        assert!(!diags.has_errors(), "{:?}", diags.items());
+        let body = body.expect("expands");
+        let StmtForm::Expr(expr) = &body.stmts[0].form else { panic!("an expression statement") };
+        let ExprKind::Fmt(payload) = &expr.kind else { panic!("a print") };
+        assert_eq!(payload.specs.len(), 2);
+        assert!(
+            payload.specs.iter().all(|spec| *spec == FmtSpec::default()),
+            "a trimmed spec names nothing: {:?}",
+            payload.specs
+        );
     }
 
     #[test]
@@ -10251,11 +10269,12 @@ mod tests {
         for (src, named) in [
             // `{}` and `{:?}` with an argument are the supported shapes now, so the
             // refusals below are the ones a format string can still meet: an
-            // argument count that does not match, a spec (`{:x}`) this build does
-            // not implement, an unmatched brace, a writer macro with no writer, and
-            // a format argument that is not a string literal.
+            // argument count that does not match, a malformed spec (`{:x5}`, whose
+            // type character is not one), an unmatched brace, a writer macro with no
+            // writer, and a format argument that is not a string literal. A
+            // well-formed spec is the checker's to refuse, not this phase's.
             ("fn main() { println!(\"a {}\"); }", "more format placeholders than the 0 arguments"),
-            ("fn main() { println!(\"{:x}\", 1); }", "format spec"),
+            ("fn main() { println!(\"{:x5}\", 1); }", "format spec"),
             ("fn main() { println!(\"\\x7d\"); }", "unmatched `}`"),
             ("fn main() { println!(\"\\x7b\\x7d\"); }", "more format placeholders than the 0 arguments"),
             ("fn main() { write!(\"hello\"); }", "needs a writer"),

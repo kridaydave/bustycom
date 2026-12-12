@@ -42,7 +42,8 @@ use busty_store::{
 };
 use busty_syntax::{
     AssignExpr, ArmTree, BinOp, BodyTree, CallExpr, CastExpr, ClosureExpr, ExprKind, ExprTree, FieldExpr, FmtExpr,
-    FmtPiece, FmtTarget, ForExpr, IfExpr, LetPatStmt, LetStmt, LoopExpr, MacroExpr, MatchExpr, MethodCallExpr, PatTree,
+    FmtKind, FmtPiece, FmtSpec, FmtTarget, ForExpr, IfExpr, LetPatStmt, LetStmt, LoopExpr, MacroExpr, MatchExpr,
+    MethodCallExpr, PatTree,
     PathExpr, QualifiedPathExpr, StmtForm, StmtTree, StructLitExpr, TySrc, UnOp, Vis, WhileExpr,
 };
 
@@ -1673,6 +1674,60 @@ fn refusal(diags: &mut Diags, span: Span, what: &str) {
     diags.error(Code::UNSUPPORTED, span, format!("{what} is not implemented in this build"));
 }
 
+/// The `core::fmt` trait a spec's type character names, as `rustc` spells it in a
+/// diagnostic: `{:x}` of an `f64` is `the trait bound `f64: LowerHex` is not
+/// satisfied`.
+fn trait_name(kind: FmtKind) -> &'static str {
+    match kind {
+        FmtKind::Display => "Display",
+        FmtKind::Debug => "Debug",
+        FmtKind::LowerHex => "LowerHex",
+        FmtKind::UpperHex => "UpperHex",
+        FmtKind::Octal => "Octal",
+        FmtKind::Binary => "Binary",
+        FmtKind::LowerExp => "LowerExp",
+        FmtKind::UpperExp => "UpperExp",
+    }
+}
+
+/// The trait a placeholder's spec requires of its value: the type character's,
+/// except that a **debug spec requires `Debug`**. `{:x?}` and `{:X?}` are `Debug`
+/// with the hex hint, not `LowerHex`/`UpperHex`: rustc refuses `{:x?}` of a struct
+/// with `` `S` doesn't implement `Debug` ``, and prints `1.5` for `{:x?}` of an
+/// `f64`, `true` for `{:X?}` of a `bool` and `"hi"` for `{:x?}` of a `str`. The
+/// radix only reaches a type whose `Debug` consults the flag, which is what an
+/// integer's does (`{:x?}` of `255u8` is `ff`).
+fn required_trait(spec: &FmtSpec) -> FmtKind {
+    match spec.debug {
+        true => FmtKind::Debug,
+        false => spec.kind,
+    }
+}
+
+/// Whether a value of `ty` renders with the trait `kind` names — the blanket
+/// formatting traits `rustc` gives the primitives, which are what a spec's type
+/// character has to find. Every integer width has all eight; a float has no radix
+/// (`{:x}` of an `f64` is `E0277`) but does have exponent form; text and `bool`
+/// have `Display` and `Debug` and nothing else. `kind` here is the trait
+/// [`required_trait`] settled, so a debug spec asks about `Debug` alone.
+///
+/// `None` is a type whose formatting traits this build does not resolve — a
+/// struct's own `impl Debug`, a `dyn` object — where the spec is only ever called
+/// unprintable, never wrong.
+fn spec_applies(kind: FmtKind, ty: &Ty) -> Option<bool> {
+    let text = matches!(kind, FmtKind::Display | FmtKind::Debug);
+    match ty {
+        Ty::Int(_) | Ty::IntVar(_) => Some(true),
+        Ty::Float(_) | Ty::FloatVar(_) => {
+            Some(matches!(kind, FmtKind::Display | FmtKind::Debug | FmtKind::LowerExp | FmtKind::UpperExp))
+        }
+        Ty::Bool | Ty::Str | Ty::String | Ty::Char => Some(text),
+        // A `&str` is a `&[u8]` in this build, and neither has a radix.
+        Ty::Slice { elem: ElemTy::Int(IntTy::U8), .. } => Some(text),
+        _ => None,
+    }
+}
+
 /// One primitive type by the name a path writes it: `u8`, `i128`, `f64`, `bool`,
 /// `char`. A qualifier naming one is a type a constant may sit on
 /// (`u8::MAX_STR_LEN`), and no item declares it.
@@ -3226,6 +3281,19 @@ impl<'a> Checker<'a> {
                 }
                 Some(one)
             }
+        }
+    }
+
+    /// The type a formatting trait is implemented *for*, which is a reference's
+    /// pointee: rustc's `{:x}` of a `&str` says `` `str: LowerHex` ``, not
+    /// `` `&str: LowerHex` ``.
+    fn fmt_subject(&self, ty: Ty) -> Ty {
+        match self.representative(ty) {
+            Ty::PrimRef { elem, .. } => elem.ty(),
+            Ty::Ref { def, .. } => Ty::Adt(def),
+            Ty::AppRef { app, .. } => Ty::App(app),
+            Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee).unwrap_or(ty),
+            _ => ty,
         }
     }
 
@@ -8460,6 +8528,46 @@ self.is_place(base)
     fn variant_field_tys(&mut self, def: DefId, inst: &[Ty], variant: u32) -> Option<Vec<Ty>> {
         let fields: Vec<Ty> = self.res.adt(def)?.variants.get(variant as usize)?.fields.iter().map(|f| f.ty).collect();
         Some(fields.into_iter().map(|ty| self.res.subst_shape(&mut *self.store, ty, inst)).collect())
+    }
+
+    /// Check one placeholder's spec against the type its argument has: which
+    /// rendering the format string's type character asked for, and whether that
+    /// type has it. A spec this build reads but cannot print yet is refused by
+    /// name afterwards, so a program that asks for one is told what it asked for
+    /// rather than printed in the default form.
+    fn check_format_spec(&mut self, spec: &FmtSpec, ty: &Ty, span: Span) -> Result<(), ()> {
+        let required = required_trait(spec);
+        if spec_applies(required, ty) == Some(false) {
+            self.diags.error(
+                Code::TRAIT_NOT_IMPLEMENTED,
+                span,
+                format!(
+                    "the trait bound `{}: {}` is not satisfied",
+                    match self.fmt_subject(*ty) {
+                        // A formatting trait's subject is the unsized pointee, which
+                        // rustc spells without the reference: `str: LowerHex` and
+                        // `[u8]: LowerHex`, where this build's `shown` writes `&str`.
+                        Ty::Str => "str".to_owned(),
+                        Ty::Slice { elem, .. } => format!("[{}]", elem.name()),
+                        subject => self.shown(subject),
+                    },
+                    trait_name(required)
+                ),
+            );
+            return Err(());
+        }
+        // The spec is read and checked, and no phase lays its record or calls the
+        // runtime's leaf yet: it is refused by name, never printed in the default
+        // form. The phase that prints specs deletes this.
+        if !spec.is_plain() {
+            let asked = match (spec.width, spec.precision) {
+                (-1, -1) => "a format spec that asks for more than `{}` or `{:?}`".to_owned(),
+                _ => "a width or precision in a format spec".to_owned(),
+            };
+            refusal(self.diags, span, &asked);
+            return Err(());
+        }
+        Ok(())
     }
 
     /// A formatting argument is *read*, never moved: `println!("{}", p)` borrows
@@ -18476,7 +18584,7 @@ self.function_item_of(segments)
                 (Ty::Never, TExprKind::Continue)
             }
             ExprKind::Fmt(payload) => {
-                let FmtExpr { target, pieces, .. } = &**payload;
+                let FmtExpr { target, pieces, specs } = &**payload;
 {
                 let fallback = &self.res.builtins;
                 let Some(formatter) = fallback.formatter else {
@@ -18485,12 +18593,25 @@ self.function_item_of(segments)
                 };
                 let builtins = fallback.clone();
                 let mut parts = Vec::with_capacity(pieces.len());
+                let mut spec_of = specs.iter();
                 for piece in pieces {
                     match piece {
                         FmtPiece::Lit(text) => parts.push(TFmtPart::Lit(text.clone())),
                         FmtPiece::Arg { expr, debug } => {
+                            // The placeholder's spec is the parser's, one per
+                            // argument: it is never re-read from the format string
+                            // here, so the two cannot disagree.
+                            let Some(spec) = spec_of.next() else {
+                                self.diags.error(
+                                    Code::NOT_BUILT,
+                                    span,
+                                    "a format placeholder with no spec: the parser and the checker disagree about a format string",
+                                );
+                                return Err(());
+                            };
                             let arg = self.check_format_arg(expr)?;
                             let ty = self.representative(arg.ty);
+                            self.check_format_spec(spec, &ty, span)?;
                             let made = self.fmt_parts(arg, ty, *debug, span)?;
                             parts.extend(made);
                         }
@@ -20350,3 +20471,63 @@ fn laid_out_shape(res: &mut Resolution, store: &mut busty_store::Store, ty: Ty) 
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The formatting traits a spec's type character has to find, on the values
+    /// this build names. Measured against rustc 1.99: `{:x}` of an `f64`, a `bool`,
+    /// a `str` and a `char` is `E0277`, while `{:e}` of an integer is `7e0`.
+    #[test]
+    fn a_specs_type_character_meets_the_traits_its_type_has() {
+        let int = Ty::Int(IntTy::I64);
+        for kind in [
+            FmtKind::Display,
+            FmtKind::Debug,
+            FmtKind::LowerHex,
+            FmtKind::UpperHex,
+            FmtKind::Octal,
+            FmtKind::Binary,
+            FmtKind::LowerExp,
+            FmtKind::UpperExp,
+        ] {
+            assert_eq!(spec_applies(kind, &int), Some(true), "an integer renders {}", trait_name(kind));
+        }
+        let float = Ty::Float(FloatTy::F64);
+        for kind in [FmtKind::LowerHex, FmtKind::UpperHex, FmtKind::Octal, FmtKind::Binary] {
+            assert_eq!(spec_applies(kind, &float), Some(false), "a float has no {}", trait_name(kind));
+        }
+        for kind in [FmtKind::Display, FmtKind::Debug, FmtKind::LowerExp, FmtKind::UpperExp] {
+            assert_eq!(spec_applies(kind, &float), Some(true), "a float renders {}", trait_name(kind));
+        }
+        for ty in [Ty::Bool, Ty::Str, Ty::String, Ty::Char] {
+            assert_eq!(spec_applies(FmtKind::Display, &ty), Some(true));
+            assert_eq!(spec_applies(FmtKind::Debug, &ty), Some(true));
+            assert_eq!(spec_applies(FmtKind::LowerHex, &ty), Some(false), "{ty:?} has no LowerHex");
+        }
+        // A struct's own `impl Debug` is not resolved here: a spec on one is never
+        // called wrong, only unprintable, which is a refusal by name.
+        assert_eq!(spec_applies(FmtKind::LowerHex, &Ty::Tuple(0)), None);
+        assert_eq!(spec_applies(FmtKind::Debug, &Ty::Tuple(0)), None);
+        // A debug spec requires `Debug` whatever its type character: `{:x?}` of a
+        // float, a `bool`, a `str` and a `char` all print their `Debug` rendering
+        // on rustc 1.99, and an integer's `Debug` honours the hex hint (`ff`).
+        for ty in [Ty::Float(FloatTy::F64), Ty::Bool, Ty::Str, Ty::Char, Ty::Int(IntTy::I64)] {
+            let spec = FmtSpec { kind: FmtKind::UpperHex, debug: true, ..FmtSpec::default() };
+            assert_eq!(required_trait(&spec), FmtKind::Debug, "{ty:?} under a debug spec");
+            assert_eq!(spec_applies(required_trait(&spec), &ty), Some(true), "{ty:?} has `Debug`");
+        }
+        // Without the flag, the same type character asks for the radix trait.
+        let plain_hex = FmtSpec { kind: FmtKind::UpperHex, ..FmtSpec::default() };
+        assert_eq!(required_trait(&plain_hex), FmtKind::UpperHex);
+        assert_eq!(spec_applies(required_trait(&plain_hex), &Ty::Bool), Some(false));
+    }
+
+    #[test]
+    fn every_kind_is_named_the_way_rustc_names_its_trait() {
+        assert_eq!(trait_name(FmtKind::LowerHex), "LowerHex");
+        assert_eq!(trait_name(FmtKind::UpperExp), "UpperExp");
+        assert_eq!(trait_name(FmtKind::Octal), "Octal");
+    }
+}

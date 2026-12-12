@@ -407,6 +407,25 @@ pub enum Intrinsic {
     /// `Vec<OsString>` (this build's iterator shape, as a chain's source is).
     /// Appended so no existing variant's discriminant moves.
     ArgsOs,
+    // The spec'd format leaves, `busty_fmt_*_spec` in
+    // `busty-driver/src/std_runtime.c`, appended for the same reason as `EnvVar`:
+    // an id that moves is an id whose meaning moved. One per leaf, because each
+    // wraps a different C function, and each takes the placeholder's 48-byte
+    // `busty_spec` record beside the value. What lays that record, and what calls
+    // these, is the sequence that follows the parser that reads a spec.
+    /// `busty_fmt_i64_spec`: an `i64` at a placeholder's flags.
+    WriteIntSpec,
+    /// `busty_fmt_u64_spec`: a `u64` at a placeholder's flags.
+    WriteUintSpec,
+    /// `busty_fmt_f32_spec`: an `f32` at a placeholder's flags, by pointer.
+    WriteF32Spec,
+    /// `busty_fmt_f64_spec`: an `f64` at a placeholder's flags, by pointer.
+    WriteF64Spec,
+    /// `busty_fmt_str_spec`: a `&str` at a placeholder's flags: a width pads it,
+    /// a precision truncates it, and `{:?}` quotes and escapes it.
+    WriteStrSpec,
+    /// `busty_fmt_bool_spec`: a `bool` at a placeholder's flags.
+    WriteBoolSpec,
 }
 
 impl Intrinsic {
@@ -555,6 +574,12 @@ impl Intrinsic {
             92 => Intrinsic::WritePtr,
             93 => Intrinsic::SplitPredNext,
             94 => Intrinsic::ArgsOs,
+            95 => Intrinsic::WriteIntSpec,
+            96 => Intrinsic::WriteUintSpec,
+            97 => Intrinsic::WriteF32Spec,
+            98 => Intrinsic::WriteF64Spec,
+            99 => Intrinsic::WriteStrSpec,
+            100 => Intrinsic::WriteBoolSpec,
             _ => return None,
         })
     }
@@ -2094,7 +2119,7 @@ mod tests {
             assert_eq!(intrinsic.code(), code, "{intrinsic:?} reports a code from_code does not read back");
             code += 1;
         }
-        assert_eq!(code, 95, "the intrinsic table has {code} codes; a new one takes the next number at the end");
+        assert_eq!(code, 101, "the intrinsic table has {code} codes; a new one takes the next number at the end");
     }
 
     #[test]
@@ -2130,5 +2155,16 @@ mod tests {
             assert!(store.add_file(format!("f{i}"), 0).is_some());
         }
         assert!(store.add_file("too-many", 0).is_none());
+    }
+
+    /// A variant inserted anywhere but the end moves every id after it, and nothing
+    /// fails to compile: the compiler then reaches a *different* intrinsic than the
+    /// id names. The round-trip above catches an insertion that skips an id; these
+    /// two pins catch the kind that moves one, `ArgsOs`'s id and the id the next
+    /// appended variant takes standing where they stand today.
+    #[test]
+    fn an_inserted_intrinsic_does_not_move_the_ids_after_it() {
+        assert_eq!(Intrinsic::ArgsOs.code(), 94);
+        assert_eq!(Intrinsic::WriteBoolSpec.code(), 100);
     }
 }
