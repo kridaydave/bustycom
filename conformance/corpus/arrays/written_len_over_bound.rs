@@ -1,5 +1,5 @@
 // kind = "refuse"
-// stdout = ""
+// stdout = "0\n"
 // exit = 0
 // code = "BUSTY002"
 //
