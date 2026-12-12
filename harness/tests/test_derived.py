@@ -785,6 +785,27 @@ class RetirementTest(unittest.TestCase):
         self.assertEqual(int(written["min_refusals"]), 1,
                          "the writer refused a fall its record accounts for")
 
+    def test_a_record_line_the_gate_cannot_read_is_refused_not_skipped(self):
+        """A tab that arrived as a space must not read as "no entry yet".
+
+        Skipping it would be the quietest failure in the gate: the line looks like a
+        record, buys nothing, and the publisher then refuses a floor it could never
+        lower. The message names the line and the separator.
+        """
+        root = self.tree(record_line=False)
+        with open(os.path.join(root, check_derived.RETIRED), "a", encoding="utf-8") as f:
+            f.write("%s %s\n" % (self.RETIRED_ROW, self.REPLACEMENT))
+        problems = check_derived.published_problems(root, floor_only=True, changes=self.changes())
+        self.assertTrue(any("separated by a tab" in problem for problem in problems), problems)
+        spendable, _ = check_derived.retirements(root, self.changes())
+        self.assertEqual(spendable, 0, "a line the gate cannot read bought the branch a row")
+        check_derived.raise_corpus_floors(root)
+        with open(os.path.join(root, "compiler/corpus/floor.tsv"), encoding="utf-8") as f:
+            written = dict(line.split("\t") for line in f.read().splitlines()
+                           if "\t" in line and not line.startswith("#"))
+        self.assertEqual(int(written["min_refusals"]), 2,
+                         "a line the gate cannot read lowered the floor")
+
     def test_the_writer_does_not_lower_a_rung_its_record_does_not_account_for(self):
         root = self.tree(record_line=False)
         check_derived.raise_corpus_floors(root)
@@ -824,6 +845,13 @@ class PromotionTest(unittest.TestCase):
     def test_a_promoted_case_that_left_is_refused(self):
         problems = check_derived.promotions(self.tree(record="conformance/corpus/x/gone.rs"))
         self.assertTrue(any("does not hold it" in problem for problem in problems), problems)
+
+    def test_a_record_line_with_no_tab_is_refused_not_skipped(self):
+        root = self.tree()
+        with open(os.path.join(root, "compiler/corpus/promotions.tsv"), "w", encoding="utf-8") as f:
+            f.write("conformance/corpus/x/promoted.rs now_passes\n")
+        problems = check_derived.promotions(root)
+        self.assertTrue(any("cannot read" in problem for problem in problems), problems)
 
     def test_a_record_that_says_something_else_is_refused(self):
         root = self.tree()

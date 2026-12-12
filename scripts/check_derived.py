@@ -425,6 +425,8 @@ def landed_retirements(root=ROOT):
     """
     counted = 0
     for entry in retirement_rows(root):
+        if not entry["case"] or not entry["replaced_by"]:
+            continue
         if not os.path.exists(os.path.join(root, entry["case"])) and \
                 os.path.exists(os.path.join(root, entry["replaced_by"])):
             counted += 1
@@ -452,7 +454,7 @@ def retirement_rows(root=ROOT):
         return entries
     for line in lines:
         stripped = line.strip()
-        if not stripped or stripped.startswith("#") or "\t" not in stripped:
+        if not stripped or stripped.startswith("#"):
             continue
         case, _, replacement = stripped.partition("\t")
         entries.append({"case": case.strip(), "replaced_by": replacement.strip()})
@@ -477,7 +479,7 @@ def promotion_rows(root=ROOT):
         return cases
     for line in lines:
         stripped = line.strip()
-        if not stripped or stripped.startswith("#") or "\t" not in stripped:
+        if not stripped or stripped.startswith("#"):
             continue
         case, _, verdict = stripped.partition("\t")
         cases.append((case.strip(), verdict.strip()))
