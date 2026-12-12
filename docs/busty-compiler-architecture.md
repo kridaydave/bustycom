@@ -345,10 +345,10 @@ cannot express them, because `Vec<T>` and `Option<&T>` both refuse a *parameter*
   — not only one that names a map, because a library crate that uses one archives
   calls the final link cannot see through an archive's symbol table. So a binary
   link writes the object where the linker can read it and runs no C compiler of its
-  own: before this, the first link on each host paid a `cc1` over 1,348 lines of
-  `std_runtime.c`, 37 MB of the 44.0 MB that link's process tree peaked at (it is
-  17.6 MB now), and a link on a host whose `$CC` is broken failed with `BUSTY002`
-  naming a compiler it did not need. A library link is an `ar` and pays nothing.
+  own. Before this the object was built at the first link on each host, so the C
+  front end compiling `std_runtime.c` sat inside that link's process tree, and a
+  host whose `$CC` was broken refused every binary with `BUSTY002` naming a
+  compiler the link did not need. A library link is an `ar` and pays nothing.
   `-C linker` still names the driver the final link is handed to. A build that links this
   compiler's objects itself — `--emit=obj`, or an rlib carried somewhere else —
   has to link `hashmap_runtime.c` beside them: the runtime's definitions are not in
