@@ -448,10 +448,10 @@ pub enum TExprKind {
     /// element (a struct's binding, as rustc's is) rather than a copy of it (a
     /// scalar's, which a copy reads the same and which this build has no `&T` for).
     ForSlice { var: LocalId, slice: Box<TExpr>, by_ref: bool, body: TBlock },
-    /// `for var in read_dir(…)`. There is no `Iterator` trait in this build, so a
-    /// directory is the one non-sequence a `for` loop walks: the loop reads one
-    /// entry per turn through the `ReadDirNext` intrinsic and ends when it reports
-    /// the directory is finished. `result` is the `Result<DirEntry, Error>` the
+    /// `for var in read_dir(…)`. A directory is not a value with an `impl
+    /// Iterator` here, so it is a `for` shape of its own: the loop reads one entry
+    /// per turn through the `ReadDirNext` intrinsic and ends when it reports the
+    /// directory is finished. `result` is the `Result<DirEntry, Error>` the
     /// binding holds, which the checker built because the backend cannot
     /// instantiate a type.
     ForReadDir { var: LocalId, iter: Box<TExpr>, result: Ty, ok: u32, err: u32, body: TBlock },
@@ -459,8 +459,8 @@ pub enum TExprKind {
     /// `Option<&str>` it is and bound as a `&str`.
     ForSplit { var: LocalId, split: Box<TExpr>, body: TBlock },
     /// `for c in s.chars()`: the Unicode scalar values of a `&str`, decoded one at
-    /// a time. There is no `Iterator` trait in this build and no adapter chain, so
-    /// `chars` is a `for` shape of its own rather than a value: a `chars()` outside
+    /// a time. There is no adapter chain here, so `chars` is a `for` shape of its
+    /// own rather than a value: a `chars()` outside
     /// a `for` head is refused by name. The decode is the backend's, because it is
     /// the one place a scalar is assembled from several bytes.
     ForChars { var: LocalId, string: Box<TExpr>, body: TBlock },
@@ -9100,6 +9100,9 @@ self.is_place(base)
                     self.res.trait_in_scope_owned(self.store, trait_def, self.module, Some(self.scope_owner))
                         || self.owner_trait == Some(trait_def)
                         || self.bound_reaches_trait(ty, trait_def)
+                        // `Iterator` is in rustc's prelude: an `impl Iterator` and a
+                        // `.next()` beside it need no import.
+                        || self.prelude_iterator(trait_def)
                 }
                 None => true,
             })
@@ -10084,6 +10087,16 @@ self.is_place(base)
         // name. A receiver that is none of those is left to the surface below.
         if let Some(call) = self.iter_value_call(receiver_expr.clone(), name, args, span, expected)? {
             return Ok(call);
+        }
+        // `it.rev()` on a type with its own `impl DoubleEndedIterator`: the `Rev<I>`
+        // that holds it, which a `for` loop walks through `next_back`. rustc's `rev`
+        // is a provided method on the trait, and this build writes no trait method
+        // body, so the value is built here — `Rev { iter: it }`, the shape that
+        // method's body is.
+        if name == "rev" && args.is_empty() && type_args.is_empty() {
+            if let Some(call) = self.rev_call(receiver_expr.clone(), span)? {
+                return Ok(call);
+            }
         }
         // A receiver whose own `impl Deref` binds `Target = str` reads through its
         // `deref` call first: `n.len()` is `n.deref().len()`, and the string and
@@ -13666,6 +13679,280 @@ self.is_place(base)
         adt.variants.iter().position(|variant| variant.name == name).map(|index| index as u32)
     }
 
+    /// The shipped `core::iter::Iterator`, when the driver's floor declares it.
+    ///
+    /// Read by path rather than by name: a crate may declare a `trait Iterator` of
+    /// its own, and that one is not the protocol a `for` loop walks.
+    fn iterator_trait(&self) -> Option<DefId> {
+        let path = ["core".to_owned(), "iter".to_owned(), "Iterator".to_owned()];
+        self.res.item_path(self.store, busty_resolve::CRATE_ROOT, &path, false, busty_resolve::Namespace::Type, Span::DUMMY).ok()
+    }
+
+    /// One of the shipped `core::iter` traits a walk is written through.
+    fn iteration_trait(&self, name: &str) -> Option<DefId> {
+        let path = ["core".to_owned(), "iter".to_owned(), name.to_owned()];
+        self.res.item_path(self.store, busty_resolve::CRATE_ROOT, &path, false, busty_resolve::Namespace::Type, Span::DUMMY).ok()
+    }
+
+    /// Whether `trait_def` is the shipped `DoubleEndedIterator`.
+    fn double_ended_trait(&self) -> Option<DefId> {
+        self.iteration_trait("DoubleEndedIterator")
+    }
+
+    /// The shipped `core::iter::Rev` template, and the type `Rev<I>` names.
+    fn rev_type(&mut self, inner: Ty) -> Option<Ty> {
+        let rev = self.iteration_trait("Rev")?;
+        Some(self.res.app(rev, vec![inner]))
+    }
+
+    /// Whether `ty` is `Rev<I>`, and the `I` it holds.
+    fn rev_inner(&mut self, ty: Ty) -> Option<Ty> {
+        let rev = self.iteration_trait("Rev")?;
+        let (template, args) = self.res.decompose(self.representative(ty))?;
+        match (template == rev, args.len()) {
+            (true, 1) => Some(args[0]),
+            _ => None,
+        }
+    }
+
+    /// Whether `trait_def` is one of the shipped `core::iter` traits rustc's prelude
+    /// carries. A method reachable only through one of them is not "out of scope"
+    /// here either: a crate that writes `impl Iterator for T` and then `t.next()`
+    /// never imports it.
+    ///
+    /// The name is checked first only because this is asked of every candidate of
+    /// every method call; the path decides.
+    fn prelude_iterator(&self, trait_def: DefId) -> bool {
+        let Some(name) = self.res.trait_of(trait_def).map(|declared| declared.name.clone()) else { return false };
+        matches!(name.as_str(), "Iterator" | "DoubleEndedIterator" | "FusedIterator")
+            && self.iteration_trait(&name) == Some(trait_def)
+    }
+
+    /// `it.rev()` on a type with its own `impl DoubleEndedIterator`: the `Rev<I>`
+    /// value rustc's provided `rev` builds.
+    ///
+    /// `Rev { iter: it }` is that method's whole body, so it is the value built
+    /// here rather than a lowering: a `for` loop over the result walks the inner
+    /// iterator's own `next_back`, exactly as `Rev`'s own `Iterator` impl does.
+    ///
+    /// `Ok(None)` for a type with no `impl DoubleEndedIterator` — a `.rev()` on one
+    /// is then E0599 by name, which is rustc's answer too.
+    fn rev_call(&mut self, receiver: TExpr, span: Span) -> Result<Option<TExpr>, ()> {
+        let Some(dei) = self.double_ended_trait() else { return Ok(None) };
+        let inner = self.representative(receiver.ty);
+        // An inherent `rev` that takes the receiver **by value** wins over the
+        // trait's, exactly as an inherent method wins over a trait method found at
+        // the same step — and building a `Rev` here instead would answer a legal
+        // program with a call it never wrote.
+        //
+        // An inherent `&self rev` does *not* win: rustc's probe tries the by-value
+        // receiver first, so `DoubleEndedIterator::rev(self)` is the method a call
+        // on a value resolves to, and `Rev<C>` is what the expression is. That is
+        // the shape this hook builds, so the narrower test is the correct one.
+        let inherent_by_value = self
+            .res
+            .candidates(inner, "rev")
+            .iter()
+            .any(|method| method.trait_def.is_none() && matches!(method.receiver, Some(busty_syntax::ReceiverKind::Value)));
+        if inherent_by_value {
+            return Ok(None);
+        }
+        if !matches!(inner, Ty::Adt(_) | Ty::App(_)) || self.res.impl_method(inner, dei, "next_back").is_none() {
+            return Ok(None);
+        }
+        let (Some(rev_def), Some(rev_ty)) = (self.iteration_trait("Rev"), self.rev_type(inner)) else { return Ok(None) };
+        // `rev(self)` takes the iterator by value, so the receiver is moved — the
+        // same rule every by-value receiver has here: a binding is moved, a field
+        // of one is the partial move this build refuses rather than copies.
+        match &receiver.kind {
+            TExprKind::Local(local) => self.move_out(*local, span)?,
+            TExprKind::Read { place } if !place.projections.is_empty() => {
+                refusal(self.diags, span, "a `.rev()` on a field (the iterator would be copied out of a value that still owns it)");
+                return Err(());
+            }
+            _ => {}
+        }
+        Ok(Some(TExpr {
+            ty: rev_ty,
+            span,
+            kind: TExprKind::Struct { def: rev_def, inst: vec![inner], variant: None, fields: vec![receiver] },
+        }))
+    }
+
+    /// `for v in iterable` where `iterable`'s type has its own `impl Iterator`:
+    /// the loop is desugared into the user's `next`, exactly as rustc's is.
+    ///
+    /// It is written as the tree rustc's desugaring names —
+    ///
+    /// ```text
+    /// {
+    ///     let mut <iter> = iterable;
+    ///     loop {
+    ///         match <iter>.next() {
+    ///             Some(v) => { body }
+    ///             _ => break,
+    ///         }
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// — and then checked as source, so the `next` it calls is the same dispatch an
+    /// ordinary `it.next()` is resolved through: the impl's def, `&mut` receiver and
+    /// all. Nothing here knows a builtin iterator path, and there is none to fall
+    /// back on: a loop that iterated nothing, or iterated once, would be a wrong
+    /// program, and the only way to be sure of the user's `next` is to call it.
+    ///
+    /// `Ok(None)` when the iterable is not such a value, with the checker's state
+    /// put back — the probe below reads it and must not take it.
+    fn for_over_iterator(
+        &mut self,
+        binding: &Option<(String, Span, bool)>,
+        iter: &ExprTree,
+        body: &BodyTree,
+        span: Span,
+    ) -> Result<Option<TExpr>, ()> {
+        let Some(iterator) = self.iterator_trait() else { return Ok(None) };
+        let mark = self.diags.checkpoint();
+        let saved_moves = self.move_flags();
+        let saved_inits = self.init_flags();
+        let saved_vars = self.vars.clone();
+        let saved_generic = self.generic.clone();
+        let saved_locals = self.locals.len();
+        // A place is read for its type, not evaluated: `for v in v` over a name is
+        // the shape every crate writes, and reading it neither moves it nor runs
+        // anything twice.
+        let probed = match self.is_place(iter) {
+            true => self.check_place(iter).map(|(_, ty)| ty),
+            false => self.check_expr(iter, None).map(|value| value.ty),
+        };
+        self.locals.truncate(saved_locals);
+        self.restore_move_flags(&saved_moves);
+        self.restore_init_flags(&saved_inits);
+        self.vars = saved_vars;
+        self.generic = saved_generic;
+        self.diags.rewind(mark);
+        let Ok(probed) = probed else { return Ok(None) };
+        let ty = self.representative(probed);
+        // `Rev<I>` is a walk from the end: rustc's `Rev::next` is `I::next_back`, and
+        // this build walks the same call. Its `Item` is the iterator's own, so the
+        // binding is typed by that impl, and an `I` with no `impl DoubleEndedIterator`
+        // has nothing to step through.
+        let (backwards, stepped) = match self.rev_inner(ty) {
+            Some(inner) => {
+                let dei = self.double_ended_trait();
+                let inner = self.representative(inner);
+                let steps = dei.is_some_and(|dei| self.res.impl_method(inner, dei, "next_back").is_some());
+                if !steps {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!("a `for` loop over `Rev<{}>` whose iterator does not implement `DoubleEndedIterator`", self.shown(inner)),
+                    );
+                    return Err(());
+                }
+                (true, inner)
+            }
+            None => (false, ty),
+        };
+        // A value, not a borrow of one: `for x in &v` asks `&V: IntoIterator`, and
+        // no impl of that is modelled here. A reference is no iterator of its own.
+        if !backwards
+            && (!matches!(ty, Ty::Adt(_) | Ty::App(_)) || self.res.impl_method(ty, iterator, "next").is_none())
+        {
+            return Ok(None);
+        }
+        // The `Item` the loop binds has to resolve, or the loop has no element type
+        // to bind: an impl whose binding names a type nothing declares is refused
+        // where it is written, and one that never resolves is refused here rather
+        // than iterated as something.
+        let item = self.assoc_binding_in(stepped, iterator, "Item", span);
+        if item.is_none() {
+            return Err(());
+        }
+        let iter_name = "<the iterator of this for loop>";
+        let iter_span = iter.span;
+        let iter_path = ExprTree {
+            span: iter_span,
+            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![iter_name.to_owned()], span: iter_span })),
+        };
+        // The loop's own iterator: the value itself, or — for a `Rev<I>` — the `I` it
+        // wraps, which is the one `next_back` is a method of.
+        let taken = match backwards {
+            true => ExprTree {
+                span: iter_span,
+                kind: ExprKind::MethodCall(Box::new(MethodCallExpr {
+                    receiver: Box::new(iter.clone()),
+                    name: "into_inner".to_owned(),
+                    name_span: iter_span,
+                    type_args: Vec::new(),
+                    args: Vec::new(),
+                })),
+            },
+            false => iter.clone(),
+        };
+        let next_call = ExprTree {
+            span,
+            kind: ExprKind::MethodCall(Box::new(MethodCallExpr {
+                receiver: Box::new(iter_path),
+                name: match backwards {
+                    true => "next_back".to_owned(),
+                    false => "next".to_owned(),
+                },
+                name_span: span,
+                type_args: Vec::new(),
+                args: Vec::new(),
+            })),
+        };
+        let payload = match binding {
+            Some((name, name_span, mutable)) => {
+                PatTree::Binding { name: name.clone(), mutable: *mutable, span: *name_span }
+            }
+            // `for _ in c`: the turn's value is taken and dropped, as rustc's is.
+            None => PatTree::Wild,
+        };
+        let arms = vec![
+            ArmTree {
+                pattern: PatTree::Variant { path: vec!["Some".to_owned()], path_span: span, args: vec![payload], parens: true },
+                guard: None,
+                body: ExprTree { span, kind: ExprKind::Block(Box::new(body.clone())) },
+                span,
+            },
+            ArmTree {
+                pattern: PatTree::Wild,
+                guard: None,
+                body: ExprTree { span, kind: ExprKind::Break },
+                span,
+            },
+        ];
+        let turn = ExprTree {
+            span,
+            kind: ExprKind::Match(Box::new(MatchExpr { scrutinee: Box::new(next_call), arms })),
+        };
+        let walk = ExprTree {
+            span,
+            kind: ExprKind::Loop(Box::new(LoopExpr { body: BodyTree { stmts: Vec::new(), tail: Some(Box::new(turn)) } })),
+        };
+        let desugared = ExprTree {
+            span,
+            kind: ExprKind::Block(Box::new(BodyTree {
+                stmts: vec![StmtTree {
+                    span,
+                    form: StmtForm::Let(Box::new(LetStmt {
+                        name: iter_name.to_owned(),
+                        name_span: iter_span,
+                        // The iterator is stepped to the next turn, so the binding
+                        // is mutable — `next` (or `next_back`) takes `&mut self`.
+                        mutable: true,
+                        ty: None,
+                        init: Some(taken),
+                    })),
+                }],
+                tail: Some(Box::new(walk)),
+            })),
+        };
+        Ok(Some(self.check_expr(&desugared, Some(Ty::Unit))?))
+    }
+
     fn check_for(
         &mut self,
         binding: &Option<(String, Span, bool)>,
@@ -13878,6 +14165,11 @@ self.is_place(base)
                 }
             }
             _ => {
+                // A value of a type with its own `impl Iterator`: the loop is the
+                // user's `next` desugared, before any builtin shape is considered.
+                if let Some(loop_expr) = self.for_over_iterator(binding, iter, body, span)? {
+                    return Ok(loop_expr);
+                }
                 let slice = self.check_expr(iter, None)?;
                 if let Some((result, ok, err)) = self.read_dir_result(self.representative(slice.ty)) {
                     // A directory is consumed by its loop, once: the iterator is
@@ -13909,11 +14201,33 @@ self.is_place(base)
                         return Err(());
                     }
                     other => {
+                        // A type this crate declares and that has no `impl
+                        // Iterator` is not an iterator, and rustc rejects the loop
+                        // with E0277. Anything else here — a borrow, a shape this
+                        // build models no iterator for — is a surface it still owes
+                        // and is refused by name rather than given rustc's code for
+                        // an answer it has not reached.
+                        let declared = self
+                            .res
+                            .decompose(other)
+                            .is_some_and(|(def, _)| self.res.builtin_kind(def).is_none());
+                        if declared {
+                            self.diags.error(
+                                Code::TRAIT_NOT_IMPLEMENTED,
+                                span,
+                                format!(
+                                    "`{}` is not an iterator: the trait bound `{}: Iterator` is not satisfied",
+                                    self.shown(other),
+                                    self.shown(other)
+                                ),
+                            );
+                            return Err(());
+                        }
                         refusal(
                             self.diags,
                             span,
                             &format!(
-                                "a `for` loop over `{}` (this build iterates a range and a slice: `0..n`, `&arr`, and a slice)",
+                                "a `for` loop over `{}` (this build iterates `0..n`, `&arr`, a slice, a `Vec`, and a type with its own `impl Iterator`)",
                                 self.shown(other)
                             ),
                         );

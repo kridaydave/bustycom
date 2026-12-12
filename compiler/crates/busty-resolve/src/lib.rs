@@ -2702,6 +2702,21 @@ impl Resolution {
         name: &str,
         args: Option<&[Ty]>,
     ) -> Vec<Ty> {
+        // An associated type a trait does not declare itself is a supertrait's:
+        // `DoubleEndedIterator<Item = u32>` asks `Iterator` for `Item`, because
+        // that is where rustc declares it and an `impl DoubleEndedIterator for C`
+        // binds nothing of the sort. The search follows the whole supertrait closure,
+        // not one hop, and it is not a special case for the shipped iterator pair:
+        // `trait Top: Mid` + `trait Mid: Base` + `type Item` on `Base` answers a
+        // `Top<Item = u32>` bound the same way rustc does.
+        let mut trait_def = trait_def;
+        if let Some(def) = trait_def {
+            if !self.trait_declares_assoc(def, name) {
+                if let Some(found) = self.supertrait_declaring_assoc(def, name) {
+                    trait_def = Some(found);
+                }
+            }
+        }
         // `I: IntoIterator<Item = T>` against the shapes this build iterates: the
         // item is the element, and no impl row exists to say so.
         if let Some(trait_def) = trait_def {
@@ -2755,6 +2770,38 @@ impl Resolution {
             }
         }
         out
+    }
+
+    /// Whether this trait declares the associated type `name` itself.
+    fn trait_declares_assoc(&self, def: DefId, name: &str) -> bool {
+        self.trait_of(def).is_some_and(|declared| declared.assoc_types.iter().any(|assoc| assoc.name == name))
+    }
+
+    /// The nearest trait in `def`'s supertrait closure that declares `name`, breadth
+    /// first so a trait written closer to the one asked answers first. `None` when
+    /// nothing in the closure declares it, and a cycle is bounded by the visited set
+    /// rather than by a count.
+    fn supertrait_declaring_assoc(&self, def: DefId, name: &str) -> Option<DefId> {
+        let mut seen: Vec<DefId> = vec![def];
+        let mut frontier: Vec<DefId> = vec![def];
+        while !frontier.is_empty() {
+            let mut next: Vec<DefId> = Vec::new();
+            for at in frontier {
+                let Some(declared) = self.trait_of(at) else { continue };
+                for sup in &declared.supertraits {
+                    if seen.contains(&sup.def) {
+                        continue;
+                    }
+                    seen.push(sup.def);
+                    if self.trait_declares_assoc(sup.def, name) {
+                        return Some(sup.def);
+                    }
+                    next.push(sup.def);
+                }
+            }
+            frontier = next;
+        }
+        None
     }
 
     /// The binding the impl that answers `self_ty: trait_def<args>` gave `name`,
@@ -2872,9 +2919,14 @@ impl Resolution {
         }
         // `Iterator` likewise: the vector a chain collects into is this
         // build's materialised iterator, so it implements the trait its
-        // consumers (`next`, the adapters) are answered from.
-        if self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "Iterator") {
-            return self.builtin_iter_item(ty).is_some();
+        // consumers (`next`, the adapters) are answered from. It is the one of
+        // the two a crate *also* implements itself, so the builtin answer is
+        // only the first: a type with its own `impl Iterator` is asked of the
+        // impls below rather than refused because it is not a vector.
+        if self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "Iterator")
+            && self.builtin_iter_item(ty).is_some()
+        {
+            return true;
         }
         // `Cow<str>: Display`: the checker's `CowView` answers a format
         // argument holding one, and no declared body can write that view,
