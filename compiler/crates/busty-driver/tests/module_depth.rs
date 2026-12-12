@@ -27,7 +27,9 @@ fn chain(name: &str, files: usize) -> PathBuf {
     for level in 1..files {
         let last = level + 1 == files;
         let body = if last {
-            "pub fn leaf() {}\n".to_owned()
+            // The innermost file prints, so the built crate is a program whose
+            // output says the whole chain resolved, not just that it linked.
+            "pub fn leaf() { println!(\"leaf\"); }\n".to_owned()
         } else {
             format!("mod m{level};\n\npub fn leaf() {{\n    m{level}::leaf();\n}}\n")
         };
@@ -56,16 +58,29 @@ fn a_path_attribute_on_a_mod_reads_the_named_file() {
     // by-name search beside it — proc-macro2's `#[path = "wrapper.rs"] mod imp;`
     // is the shape. (Every *other* attribute on a `mod` is judged like any other
     // item's — see `a_mod_attribute_that_decides_nothing_is_accepted`.)
+    //
+    // Both files exist and both print, so the assertion is what the program says,
+    // not that it linked: a loader that ignored the attribute would find `a.rs`
+    // beside the root and still produce a binary that exits 0 — one that prints
+    // the by-name file's line instead of the named one's.
     let dir = std::env::temp_dir().join(format!("bustc-mod-attr-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");
     std::fs::write(dir.join("main.rs"), "#[path = \"z.rs\"]\nmod a;\n\nfn main() {\n    a::f();\n}\n").expect("the root file");
-    std::fs::write(dir.join("z.rs"), "pub fn f() {}\n").expect("the file the attribute names");
+    std::fs::write(dir.join("z.rs"), "pub fn f() { println!(\"named file\"); }\n").expect("the file the attribute names");
+    std::fs::write(dir.join("a.rs"), "pub fn f() { println!(\"by name\"); }\n").expect("the decoy beside the root");
     let out = std::env::temp_dir().join(format!("bustc-mod-attr-out-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&out);
     std::fs::create_dir_all(&out).expect("an output directory");
     let (code, stderr) = compile(&dir.join("main.rs"), &out);
     assert_eq!(code, Some(0), "a `#[path]` module builds from the named file:\n{stderr}");
+    let ran = Command::new(out.join("chain")).output().expect("the program runs");
+    assert_eq!(ran.status.code(), Some(0), "{}", String::from_utf8_lossy(&ran.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout),
+        "named file\n",
+        "the module that ran is the file `#[path]` names, not the one beside the root"
+    );
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&out);
 }
@@ -80,13 +95,19 @@ fn a_mod_attribute_that_decides_nothing_is_accepted() {
     std::fs::create_dir_all(&dir).expect("a scratch directory");
     std::fs::write(dir.join("main.rs"), "#[allow(unused)]\nmod a;\n\nfn main() { a::f(); }\n")
         .expect("the root file");
-    std::fs::write(dir.join("a.rs"), "pub fn f() {}\n").expect("the module file");
+    std::fs::write(dir.join("a.rs"), "pub fn f() { println!(\"attributed module ran\"); }\n")
+        .expect("the module file");
     let out = std::env::temp_dir().join(format!("bustc-mod-allow-out-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&out);
     std::fs::create_dir_all(&out).expect("an output directory");
     let (code, stderr) = compile(&dir.join("main.rs"), &out);
     assert_eq!(code, Some(0), "an `#[allow]` on a module builds:\n{stderr}");
     assert!(stderr.contains("#[allow(unused)]"), "and is said out loud:\n{stderr}");
+    // Accepted is not the same as dropped: the attributed `mod` still names the
+    // file it names, so the program it built prints that file's line.
+    let ran = Command::new(out.join("chain")).output().expect("the program runs");
+    assert_eq!(ran.status.code(), Some(0), "{}", String::from_utf8_lossy(&ran.stderr));
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), "attributed module ran\n", "the module ran");
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&out);
 }
@@ -102,6 +123,13 @@ fn a_chain_at_the_bound_builds_and_one_file_deeper_is_refused() {
     let at_bound = chain("at", 65);
     let (code, stderr) = compile(&at_bound.join("main.rs"), &out);
     assert_eq!(code, Some(0), "a 65-file crate must build:\n{stderr}");
+    let ran = Command::new(out.join("chain")).output().expect("the program runs");
+    assert_eq!(ran.status.code(), Some(0), "{}", String::from_utf8_lossy(&ran.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout),
+        "leaf\n",
+        "the chain resolves through every file down to the innermost one"
+    );
 
     let over = chain("over", 66);
     let (code, stderr) = compile(&over.join("main.rs"), &out);
@@ -117,12 +145,16 @@ fn a_chain_at_the_bound_builds_and_one_file_deeper_is_refused() {
     let mut root = String::new();
     for index in 0..70 {
         root.push_str(&format!("mod m{index};\n"));
-        std::fs::write(wide.join(format!("m{index}.rs")), "pub fn leaf() {}\n").expect("a sibling module");
+        std::fs::write(wide.join(format!("m{index}.rs")), "pub fn leaf() { println!(\"wide\"); }\n")
+            .expect("a sibling module");
     }
     root.push_str("\nfn main() {\n    m0::leaf();\n}\n");
     std::fs::write(wide.join("main.rs"), root).expect("the root file");
     let (code, stderr) = compile(&wide.join("main.rs"), &out);
     assert_eq!(code, Some(0), "seventy sibling modules are one level each and must build:\n{stderr}");
+    let ran = Command::new(out.join("chain")).output().expect("the program runs");
+    assert_eq!(ran.status.code(), Some(0), "{}", String::from_utf8_lossy(&ran.stderr));
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), "wide\n", "and the sibling it calls is the one that ran");
 
     // And an inline `mod` is a level too: a chain wrapped in one inline module per
     // file reaches the bound at 34 files, where 33 build.
@@ -134,7 +166,7 @@ fn a_chain_at_the_bound_builds_and_one_file_deeper_is_refused() {
     for level in 1..34 {
         let last = level + 1 == 34;
         let body = if last {
-            "pub fn leaf() {}\n".to_owned()
+            "pub fn leaf() { println!(\"under\"); }\n".to_owned()
         } else {
             format!("mod inner {{\n    mod m{level};\n    pub use self::m{level}::leaf;\n}}\n\npub fn leaf() {{\n    inner::leaf();\n}}\n")
         };
@@ -159,7 +191,7 @@ fn a_chain_at_the_bound_builds_and_one_file_deeper_is_refused() {
     for level in 1..33 {
         let last = level + 1 == 33;
         let body = if last {
-            "pub fn leaf() {}\n".to_owned()
+            "pub fn leaf() { println!(\"under\"); }\n".to_owned()
         } else {
             format!("mod inner {{\n    mod m{level};\n    pub use self::m{level}::leaf;\n}}\n\npub fn leaf() {{\n    inner::leaf();\n}}\n")
         };
@@ -172,6 +204,13 @@ fn a_chain_at_the_bound_builds_and_one_file_deeper_is_refused() {
     }
     let (code, stderr) = compile(&under.join("main.rs"), &out);
     assert_eq!(code, Some(0), "33 wrapped files are 63 levels and must build:\n{stderr}");
+    let ran = Command::new(out.join("chain")).output().expect("the program runs");
+    assert_eq!(ran.status.code(), Some(0), "{}", String::from_utf8_lossy(&ran.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout),
+        "under\n",
+        "one inline `mod` per file still reads and runs to the bottom"
+    );
     let _ = std::fs::remove_dir_all(&under);
 
     let _ = std::fs::remove_dir_all(&wide);

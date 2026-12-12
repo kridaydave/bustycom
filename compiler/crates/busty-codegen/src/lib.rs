@@ -6121,10 +6121,14 @@ fn int_method(
             // subtraction only downward; signed, the direction is the
             // operands' sign pattern (multiplication takes both).
             let (hi, lo) = if int.signed() {
-                let half = 1i128.checked_shl(bits - 1);
-                match half {
-                    Some(half) => ((half - 1).to_string(), (-half).to_string()),
-                    None => (i128::MAX.to_string(), i128::MIN.to_string()),
+                // The two extrema of the width. Half of `i128`'s own range is
+                // its minimum, which has no positive counterpart, so the two
+                // bounds are read off `i128`'s directly instead of by negation.
+                if bits < 128 {
+                    let half = 1i128 << (bits - 1);
+                    ((half - 1).to_string(), (-half).to_string())
+                } else {
+                    (i128::MAX.to_string(), i128::MIN.to_string())
                 }
             } else {
                 ("-1".to_owned(), "0".to_owned())
@@ -6777,14 +6781,21 @@ fn fmt_runtime(used: &[Intrinsic], wide_int: bool) -> String {
         out.push_str("@.fmt.false = private unnamed_addr constant [6 x i8] c\"false\\00\"\n");
     }
     if has(Intrinsic::WriteStrDebug) || has(Intrinsic::WriteStringDebug) {
-        out.push_str("@.fmt.quote = private unnamed_addr constant [2 x i8] c\"\\22\\00\"\n");
-        out.push_str("@.fmt.esc_quote = private unnamed_addr constant [3 x i8] c\"\\5C\\22\\00\"\n");
-        out.push_str("@.fmt.esc_backslash = private unnamed_addr constant [3 x i8] c\"\\5C\\5C\\00\"\n");
-        out.push_str("@.fmt.esc_n = private unnamed_addr constant [3 x i8] c\"\\5C\\6E\\00\"\n");
-        out.push_str("@.fmt.esc_t = private unnamed_addr constant [3 x i8] c\"\\5C\\74\\00\"\n");
-        out.push_str("@.fmt.esc_r = private unnamed_addr constant [3 x i8] c\"\\5C\\72\\00\"\n");
-        out.push_str("@.fmt.esc_zero = private unnamed_addr constant [3 x i8] c\"\\5C\\30\\00\"\n");
-        out.push_str("@.fmt.esc_u = private unnamed_addr constant [7 x i8] c\"\\5C\\75\\7B\\25\\78\\7D\\00\"\n");
+        // One `busty_spec` record for `{:?}` of a string: no width, no precision,
+        // a space fill, radix ten and `debug` set, the rest zero. Twelve
+        // `int32_t` and nothing between them, so the leaf reads it as it stands —
+        // the escaping itself is the runtime's, against the table it verified
+        // against rustc over every scalar value, and not a rule restated here.
+        let mut spec = String::new();
+        for word in [-1i32, -1, ' ' as i32, 0, 0, 0, 0, 10, 0, 0, 1, 0] {
+            for byte in word.to_le_bytes() {
+                spec.push_str(&format!("\\{:02X}", byte));
+            }
+        }
+        out.push_str(&format!(
+            "@.fmt.spec.str_debug = private unnamed_addr constant [48 x i8] c\"{spec}\", align 4\n"
+        ));
+        out.push_str("declare ptr @busty_fmt_str_spec(ptr, i64, ptr, ptr)\n");
     }
     out.push_str(FMT_APPEND_RAW);
     if has(Intrinsic::Open) {
@@ -7319,73 +7330,11 @@ const FMT_WRITE_STR_DEBUG: &str = r#"define internal void @busty_fmt_write_str_d
 entry:
   %data = extractvalue { ptr, i64 } %s, 0
   %len = extractvalue { ptr, i64 } %s, 1
-  call void @busty_fmt_append_raw(ptr %f, ptr @.fmt.quote, i64 1)
-  %i = alloca i64
-  store i64 0, ptr %i
-  br label %head
-head:
-  %iv = load i64, ptr %i
-  %more = icmp ult i64 %iv, %len
-  br i1 %more, label %body, label %done
-body:
-  %bp = getelementptr inbounds i8, ptr %data, i64 %iv
-  %b = load i8, ptr %bp
-  %isq = icmp eq i8 %b, 34
-  br i1 %isq, label %q, label %c1
-q:
-  call void @busty_fmt_append_raw(ptr %f, ptr @.fmt.esc_quote, i64 2)
-  br label %step
-c1:
-  %isb = icmp eq i8 %b, 92
-  br i1 %isb, label %bs, label %c2
-bs:
-  call void @busty_fmt_append_raw(ptr %f, ptr @.fmt.esc_backslash, i64 2)
-  br label %step
-c2:
-  %isn = icmp eq i8 %b, 10
-  br i1 %isn, label %nl, label %c3
-nl:
-  call void @busty_fmt_append_raw(ptr %f, ptr @.fmt.esc_n, i64 2)
-  br label %step
-c3:
-  %ist = icmp eq i8 %b, 9
-  br i1 %ist, label %tb, label %c4
-tb:
-  call void @busty_fmt_append_raw(ptr %f, ptr @.fmt.esc_t, i64 2)
-  br label %step
-c4:
-  %isr = icmp eq i8 %b, 13
-  br i1 %isr, label %cr, label %c5
-cr:
-  call void @busty_fmt_append_raw(ptr %f, ptr @.fmt.esc_r, i64 2)
-  br label %step
-c5:
-  %isz = icmp eq i8 %b, 0
-  br i1 %isz, label %zero, label %c6
-zero:
-  call void @busty_fmt_append_raw(ptr %f, ptr @.fmt.esc_zero, i64 2)
-  br label %step
-c6:
-  %control = icmp ult i8 %b, 32
-  %delete = icmp eq i8 %b, 127
-  %escaped = or i1 %control, %delete
-  br i1 %escaped, label %unicode, label %plain
-unicode:
-  %ubuf = alloca [8 x i8]
-  %wide = zext i8 %b to i32
-  %written = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %ubuf, i64 8, ptr @.fmt.esc_u, i32 %wide)
-  %un = sext i32 %written to i64
-  call void @busty_fmt_append_raw(ptr %f, ptr %ubuf, i64 %un)
-  br label %step
-plain:
-  call void @busty_fmt_append_raw(ptr %f, ptr %bp, i64 1)
-  br label %step
-step:
-  %next = add i64 %iv, 1
-  store i64 %next, ptr %i
-  br label %head
-done:
-  call void @busty_fmt_append_raw(ptr %f, ptr @.fmt.quote, i64 1)
+  %outlen = alloca i64
+  %text = call ptr @busty_fmt_str_spec(ptr %data, i64 %len, ptr %outlen, ptr @.fmt.spec.str_debug)
+  %n = load i64, ptr %outlen
+  call void @busty_fmt_append_raw(ptr %f, ptr %text, i64 %n)
+  call void @free(ptr %text)
   ret void
 }
 "#;

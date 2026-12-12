@@ -1,7 +1,7 @@
 //! In-process GNU `ar` writer (`!<arch>\n`, `/` symbol index, BSD long names
 //! avoided via SysV `//` string table). No `ar` subprocess for `.rlib`s.
 use std::collections::BTreeMap;
-use std::io::{BufWriter, Write};
+use std::io::{BufReader, BufWriter, Write};
 
 pub struct Member { pub name: String, pub data: Vec<u8>, pub mtime: u64 }
 
@@ -174,23 +174,49 @@ pub fn archive_files_to(out: &std::path::Path, members: &[MemberRef<'_>]) -> std
 /// A single sequential pack file holding member payloads back to back, built
 /// as each object is produced: symbols are harvested from the in-memory bytes
 /// at append time and object bytes go straight to the one file, so no per-item
-/// `.o` file is ever created. Member names and symbol names live in two flat
-/// byte buffers with `(offset, member)` / `(name_off, size)` index rows —
-/// no `String` or `PathBuf` per item. Payloads carry no `ar` header in the
-/// pack: whether a `//` string table is needed is only known once every
-/// member name has been seen, so headers are written at finish, interleaved
-/// with a bounded copy of each payload out of the pack. The finished archive
-/// is byte-for-byte [`build_archive`]'s for the same members (mtime 0) and
-/// symbols in append order. Dropping a pack without finishing removes it.
+/// `.o` file is ever created. Payloads carry no `ar` header in the pack:
+/// whether a `//` string table is needed is only known once every member name
+/// has been seen, so headers are written at finish, interleaved with a bounded
+/// copy of each payload out of the pack. The finished archive is byte-for-byte
+/// [`build_archive`]'s for the same members (mtime 0) and symbols in append
+/// order. Dropping a pack without finishing removes it.
+///
+/// **The names are not held in memory.** A finish needs three tables —
+/// `names` (every member name, for the `//` table), `sym_names` and `syms`
+/// (every symbol name and the member it belongs to, for the `/` index) — and
+/// they are all known only at append time, which is why this used to be three
+/// flat buffers growing with every object. For a crate that emits an object
+/// per item that is 4.9 MB at `tier:100k` (42,353 members, 116 MB of archive),
+/// resident from the first item to the link and therefore at the item pass's
+/// peak. Instead each append writes a record beside the payload — the member's
+/// name, its symbol count and its symbols, NUL-terminated — to a scratch stream
+/// that `finish_into` appends to the pack itself, and the tables are read back
+/// out of the pack in one sequential pass each. What stays resident is
+/// `members` (8 B a member: where its payload starts and how long it is), the
+/// three totals the index size is computed from, and two reusable buffers.
 pub struct PackWriter {
     writer: Option<BufWriter<std::fs::File>>,
+    /// The record stream: one temp file beside the pack while the pass runs,
+    /// appended to the pack and removed by `finish_into`.
+    meta: Option<BufWriter<std::fs::File>>,
     path: std::path::PathBuf,
-    names: Vec<u8>,
+    meta_path: std::path::PathBuf,
+    /// Where each member's payload starts in the pack, and how long it is.
     members: Vec<(u32, u32)>,
+    payload_len: u64,
+    /// `Σ(name length + 2)` over the members: the size of the `//` table.
+    names_total: u64,
+    /// The symbols the `/` index holds, and the bytes their names take in it.
+    sym_total: u32,
+    sym_bytes_total: u64,
     needs_strtab: bool,
-    sym_names: Vec<u8>,
-    syms: Vec<(u32, u32)>,
+    /// One record under construction, reused.
+    record: Vec<u8>,
 }
+
+/// One record's header: total length, name length, symbol count. The name and
+/// the NUL-terminated symbols follow.
+const RECORD_HEADER: usize = 12;
 
 impl PackWriter {
     /// A pack file unique to this process and call, inside `dir` (created
@@ -203,83 +229,208 @@ impl PackWriter {
         let safe: String = stem.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
         let path = dir.join(format!(".busty-pack-{safe}-{}-{nth}.tmp", std::process::id()));
         let file = std::fs::File::create(&path)?;
-        Ok(PackWriter { writer: Some(BufWriter::with_capacity(64 * 1024, file)), path, names: Vec::new(), members: Vec::new(), needs_strtab: false, sym_names: Vec::new(), syms: Vec::new() })
+        let meta_path = dir.join(format!(".busty-pack-{safe}-{}-{nth}.records.tmp", std::process::id()));
+        let meta = std::fs::File::create(&meta_path)?;
+        Ok(PackWriter {
+            writer: Some(BufWriter::with_capacity(64 * 1024, file)),
+            meta: Some(BufWriter::with_capacity(64 * 1024, meta)),
+            path,
+            meta_path,
+            members: Vec::new(),
+            payload_len: 0,
+            names_total: 0,
+            sym_total: 0,
+            sym_bytes_total: 0,
+            needs_strtab: false,
+            record: Vec::new(),
+        })
     }
 
     pub fn path(&self) -> &std::path::Path { &self.path }
 
     pub fn member_count(&self) -> usize { self.members.len() }
 
-    /// Harvest `bytes`' symbols in RAM and append the payload to the pack.
+    /// Harvest `bytes`' symbols, write this member's record and append the
+    /// payload to the pack. The record carries the name and the symbols, so the
+    /// finish can rebuild the index from the pack instead of from three buffers
+    /// that would grow with every object.
     pub fn append(&mut self, name: &str, bytes: &[u8]) -> std::io::Result<()> {
-        let idx = self.members.len() as u32;
-        for s in symbols_of(bytes) {
-            self.syms.push((self.sym_names.len() as u32, idx));
-            self.sym_names.extend_from_slice(s.as_bytes());
-            self.sym_names.push(0);
+        let symbols = symbols_of(bytes);
+        let symbols_len: usize = symbols.iter().map(|symbol| symbol.len() + 1).sum();
+        let record_len = RECORD_HEADER + name.len() + symbols_len;
+        self.record.clear();
+        self.record.extend_from_slice(&(record_len as u32).to_le_bytes());
+        self.record.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        self.record.extend_from_slice(&(symbols.len() as u32).to_le_bytes());
+        self.record.extend_from_slice(name.as_bytes());
+        for symbol in &symbols {
+            self.record.extend_from_slice(symbol.as_bytes());
+            self.record.push(0);
         }
+        self.meta.as_mut().expect("pack records open").write_all(&self.record)?;
         if name.len() > 15 || name.contains(' ') { self.needs_strtab = true; }
-        let name_off = self.names.len() as u32;
-        self.names.extend_from_slice(name.as_bytes());
-        self.names.extend_from_slice(b"/\n");
-        self.writer.as_mut().expect("pack writer open").write_all(bytes)?;
-        self.members.push((name_off, bytes.len() as u32));
-        Ok(())
+        self.names_total += name.len() as u64 + 2;
+        self.sym_total += symbols.len() as u32;
+        self.sym_bytes_total += symbols_len as u64;
+        self.members.push((self.payload_len as u32, bytes.len() as u32));
+        self.payload_len += bytes.len() as u64;
+        self.writer.as_mut().expect("pack writer open").write_all(bytes)
     }
 
-    /// Close the pack and remove its file without writing an archive.
+    /// Close the pack and remove its files without writing an archive.
     pub fn discard(mut self) {
         if let Some(w) = self.writer.take() { drop(w); }
+        if let Some(m) = self.meta.take() { drop(m); }
         let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_file(&self.meta_path);
     }
 
     /// Write the finished archive to `out`: magic, `/` index, `//` string
     /// table, then each member header + payload copied out of the pack.
+    ///
+    /// The record stream is appended to the pack first, so the pack is still the
+    /// one artifact this run leaves behind, and then each table the archive is
+    /// written from is read out of it in one sequential pass: the index's member
+    /// offsets, the index's symbol names, the `//` table, and the member headers
+    /// beside the payload copy. The sizes those tables are laid out by come from
+    /// the three running totals [`PackWriter::append`] kept, so no pass reads
+    /// anything twice to learn how long it is.
     pub fn finish_into(mut self, out: &std::path::Path) -> std::io::Result<()> {
         if let Some(w) = self.writer.take() { let mut w = w; w.flush()?; }
-        let mut pack = std::fs::File::open(&self.path)?;
+        if let Some(m) = self.meta.take() { let mut m = m; m.flush()?; }
+        let records_at = self.payload_len;
+        {
+            let mut pack = std::fs::OpenOptions::new().append(true).open(&self.path)?;
+            let mut records = std::fs::File::open(&self.meta_path)?;
+            std::io::copy(&mut records, &mut pack)?;
+        }
+        let _ = std::fs::remove_file(&self.meta_path);
+
         let mut writer = BufWriter::with_capacity(64 * 1024, std::fs::File::create(out)?);
         writer.write_all(b"!<arch>\n")?;
-        if !self.syms.is_empty() {
-            let index_data_len = 4 + 4 * self.syms.len() + self.sym_names.len();
-            let mut off = 8usize + 60 + index_data_len + (index_data_len % 2);
-            if self.needs_strtab { off += 60 + self.names.len() + (self.names.len() % 2); }
-            let mut member_offsets: Vec<u32> = Vec::with_capacity(self.members.len());
-            for &(_, size) in &self.members { member_offsets.push(off as u32); off += 60 + size as usize + (size as usize % 2); }
-            writer.write_all(&header("/", index_data_len, 0))?;
-            writer.write_all(&(self.syms.len() as u32).to_be_bytes())?;
-            for &(_, mi) in &self.syms { writer.write_all(&member_offsets[mi as usize].to_be_bytes())?; }
-            writer.write_all(&self.sym_names)?;
+        let has_index = self.sym_total > 0;
+        let index_data_len = if has_index { 4 + 4 * self.sym_total as u64 + self.sym_bytes_total } else { 0 };
+        // Where each member's header lands, which depends on the index and the
+        // string table but on nothing else: both are sized from the totals.
+        let mut off = 8u64;
+        if has_index { off += 60 + index_data_len + index_data_len % 2; }
+        if self.needs_strtab { off += 60 + self.names_total + self.names_total % 2; }
+        let mut member_offsets: Vec<u32> = Vec::with_capacity(self.members.len());
+        for &(_, size) in &self.members {
+            member_offsets.push(off as u32);
+            off += 60 + size as u64 + (size as u64 % 2);
+        }
+        if has_index {
+            writer.write_all(&header("/", index_data_len as usize, 0))?;
+            writer.write_all(&(self.sym_total).to_be_bytes())?;
+            let mut read = Records::open(&self.path, records_at)?;
+            let mut record = Vec::new();
+            for (i, _) in self.members.iter().enumerate() {
+                let Some(view) = read.next(&mut record)? else { break };
+                for _ in 0..view.symbols {
+                    writer.write_all(&member_offsets[i].to_be_bytes())?;
+                }
+            }
+            let mut read = Records::open(&self.path, records_at)?;
+            for _ in 0..self.members.len() {
+                let Some(view) = read.next(&mut record)? else { break };
+                for symbol in view.symbol_names() {
+                    writer.write_all(symbol)?;
+                    writer.write_all(&[0])?;
+                }
+            }
             if index_data_len % 2 == 1 { writer.write_all(b"\n")?; }
         }
         if self.needs_strtab {
-            writer.write_all(&header("//", self.names.len(), 0))?;
-            writer.write_all(&self.names)?;
-            if self.names.len() % 2 == 1 { writer.write_all(b"\n")?; }
+            writer.write_all(&header("//", self.names_total as usize, 0))?;
+            let mut read = Records::open(&self.path, records_at)?;
+            let mut record = Vec::new();
+            for _ in 0..self.members.len() {
+                let Some(view) = read.next(&mut record)? else { break };
+                writer.write_all(view.name())?;
+                writer.write_all(b"/\n")?;
+            }
+            if self.names_total % 2 == 1 { writer.write_all(b"\n")?; }
         }
-        use std::io::Read as _;
-        for (i, &(name_off, size)) in self.members.iter().enumerate() {
-            let field = if self.needs_strtab {
-                format!("/{name_off}")
-            } else {
-                let end = self.members.get(i + 1).map(|m| m.0 as usize).unwrap_or(self.names.len()) - 2;
-                format!("{}/", std::str::from_utf8(&self.names[name_off as usize..end]).unwrap_or_default())
+        // Member headers and payloads. The payloads are contiguous from offset
+        // zero, so this copies them in one forward pass while a second cursor
+        // reads the records that name them.
+        let mut payload = std::fs::File::open(&self.path)?;
+        let mut read = Records::open(&self.path, records_at)?;
+        let mut record = Vec::new();
+        let mut name_off = 0usize;
+        for &(_, size) in &self.members {
+            let Some(view) = read.next(&mut record)? else { break };
+            let field = match self.needs_strtab {
+                true => format!("/{name_off}"),
+                false => format!("{}/", std::str::from_utf8(view.name()).unwrap_or_default()),
             };
+            name_off += view.name().len() + 2;
             writer.write_all(&header(&field, size as usize, 0))?;
-            std::io::copy(&mut std::io::Read::by_ref(&mut pack).take(size as u64), &mut writer)?;
+            let mut take = std::io::Read::take(&mut payload, size as u64);
+            std::io::copy(&mut take, &mut writer)?;
             if size % 2 == 1 { writer.write_all(b"\n")?; }
         }
         writer.flush()?;
         drop(writer);
-        drop(pack);
+        drop(payload);
         let _ = std::fs::remove_file(&self.path);
         Ok(())
+    }
+}
+
+/// A cursor over the record stream at the end of a pack: the length, name and
+/// symbols of one member at a time, read into one reused buffer.
+struct Records {
+    file: BufReader<std::fs::File>,
+}
+
+impl Records {
+    fn open(path: &std::path::Path, at: u64) -> std::io::Result<Records> {
+        use std::io::Seek as _;
+        let mut file = std::fs::File::open(path)?;
+        file.seek(std::io::SeekFrom::Start(at))?;
+        Ok(Records { file: BufReader::with_capacity(64 * 1024, file) })
+    }
+
+    /// The next record, read whole into `buf`. `None` at the end of the stream.
+    fn next<'a>(&mut self, buf: &'a mut Vec<u8>) -> std::io::Result<Option<RecordView<'a>>> {
+        use std::io::Read as _;
+        buf.clear();
+        buf.resize(RECORD_HEADER, 0);
+        if let Err(e) = self.file.read_exact(buf) { return match e.kind() { std::io::ErrorKind::UnexpectedEof => Ok(None), _ => Err(e) }; }
+        let record_len = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
+        let name_len = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as usize;
+        let symbols = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+        if record_len < RECORD_HEADER + name_len { return Ok(None); }
+        buf.resize(record_len, 0);
+        self.file.read_exact(&mut buf[RECORD_HEADER..])?;
+        Ok(Some(RecordView { bytes: buf, name_len, symbols }))
+    }
+}
+
+/// One record's slices: its member name and its NUL-terminated symbols.
+struct RecordView<'a> {
+    bytes: &'a [u8],
+    name_len: usize,
+    symbols: u32,
+}
+
+impl<'a> RecordView<'a> {
+    fn name(&self) -> &'a [u8] {
+        &self.bytes[RECORD_HEADER..RECORD_HEADER + self.name_len]
+    }
+
+    fn symbol_names(&self) -> impl Iterator<Item = &'a [u8]> {
+        let rest = &self.bytes[RECORD_HEADER + self.name_len..];
+        rest.split(|&byte| byte == 0).filter(|name| !name.is_empty())
     }
 }
 
 impl Drop for PackWriter {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_file(&self.meta_path);
     }
 }
 

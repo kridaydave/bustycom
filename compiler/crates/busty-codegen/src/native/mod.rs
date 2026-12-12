@@ -424,6 +424,37 @@ entry:
         pack.finish_into(&out_path).unwrap();
         assert_eq!(std::fs::read(&out_path).unwrap(), b"!<arch>\n");
         assert!(!pack_path.exists(), "pack file removed after finish");
+        assert_eq!(pack_temp_files(&dir).len(), 0, "neither does the record stream it appended to the pack");
+    }
+
+    /// Every scratch file a pack writes, by name: the pack itself and the record
+    /// stream beside it. A build that leaves one behind leaves a `.tmp` in the
+    /// caller's out-dir.
+    fn pack_temp_files(dir: &std::path::Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok())
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .filter(|name| name.contains(".busty-pack-"))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// A pack that is dropped without finishing — a build that failed after the
+    /// item pass — takes the record stream with it, so nothing of the run
+    /// survives in the out-dir.
+    #[test]
+    fn a_discarded_pack_leaves_no_temp_files() {
+        let obj = compile_ir("define i32 @main() { entry: ret i32 0 }");
+        let dir = std::env::temp_dir().join(format!("busty-ar-pack-discard-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut pack = ar::PackWriter::create_in(&dir, "discardtest").unwrap();
+        pack.append("main.o", &obj).unwrap();
+        assert_eq!(pack_temp_files(&dir).len(), 2, "the pack and its record stream exist while the pass runs");
+        pack.discard();
+        assert_eq!(pack_temp_files(&dir).len(), 0, "and both are gone after a discard");
     }
     #[test]
     fn small_adt_in_field_keeps_its_bytes() {

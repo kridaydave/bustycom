@@ -471,7 +471,12 @@ jobs:
         # following its artifact fails here rather than being nobody's check.
         run: |
           python3 scripts/conformance.py --mutate --text
-          python3 scripts/compiler_corpus.py --check --json > corpus-check.json
+          # Into the runner's temp, not the checkout: an untracked file left in the
+          # tree is part of the change set `check_derived.py` judges (it reads
+          # `git ls-files --others` so an added corpus case counts before anybody
+          # stages it), so writing this capture here made a publisher branch fail its
+          # own five-file rule on a file an earlier step of this job had produced.
+          python3 scripts/compiler_corpus.py --check --json > "$RUNNER_TEMP/corpus-check.json"
           python3 scripts/compiler_corpus.py --mutate --text
 
       - name: Gate the generated files against the branch that wrote them
@@ -495,12 +500,26 @@ jobs:
           # a branch has no pull request behind it, and `HEAD~1` there is the branch's
           # own previous commit: the rehearsal then read its own history as the change
           # and blamed the branch for the artifacts its parent had emptied.
-          base='${{ github.event.pull_request.base.sha }}'
+          #
+          # Not `github.event.pull_request.base.sha`: that label is the base branch's
+          # tip at the moment the pull request was opened and never moves again, so
+          # every landing since then re-enters the change set as if this branch had
+          # made it. A publisher pull request — whose change set is its five files and
+          # nothing else — then reads as a revert of everything master landed after it
+          # opened, and the one caller this gate exempts is the one it cannot pass.
+          # `merge-base` is where the branch diverged, which is what the pull request's
+          # own diff shows and what this rule is about.
+          case '${{ github.event_name }}' in
+            push) base="$(git rev-parse HEAD~1)" ;;
+            *) base="$(git merge-base HEAD origin/master 2>/dev/null || git rev-parse HEAD~1)" ;;
+          esac
+          # An empty base is not a change set of nothing: `--check` would fall back to
+          # whatever it can resolve itself, or refuse with exit 4, and either way the
+          # gate's own words would not say why. A clone that lost `origin/master` must
+          # fail here, loudly, rather than judge a branch against nothing.
           if [ -z "$base" ]; then
-            case '${{ github.event_name }}' in
-              push) base="$(git rev-parse HEAD~1)" ;;
-              *) base="$(git merge-base HEAD origin/master 2>/dev/null || git rev-parse HEAD~1)" ;;
-            esac
+            echo "::error::cannot resolve the base of this change set: no merge base with origin/master and no HEAD~1. Refusing to judge this branch against nothing."
+            exit 4
           fi
           # The publisher, which is the one caller that may move these files and only
           # these files. Two callers are it: the push job on master, named by its actor;
