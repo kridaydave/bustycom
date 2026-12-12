@@ -2247,6 +2247,17 @@ impl Resolution {
                 }
                 None => ty,
             },
+            // An option substitutes its payload, and to the same instance a
+            // signature substitution names: `Option<Wrap<T>>` at `Wrap<i64>` is
+            // `Option<Wrap<i64>>`, not the template's option with the parameter
+            // still open. The payload is an element rather than a `Ty`, so it goes
+            // through `subst_ty` — the substitution `instantiate` uses for a
+            // declared type — and a payload with no element shape (an option of an
+            // option) is left as it stands rather than guessed at.
+            Ty::Option { elem } => match self.subst_ty(store, elem.ty(), args) {
+                Some(mapped) => ElemTy::of(mapped).map(|elem| Ty::Option { elem }).unwrap_or(ty),
+                None => ty,
+            },
             Ty::Ref { def, mutable } => match self.instance(def).cloned() {
                 Some(row) => {
                     let mapped: Vec<Ty> = row.args.iter().map(|arg| self.subst_shape(store, *arg, args)).collect();
