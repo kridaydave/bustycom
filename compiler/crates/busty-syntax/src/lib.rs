@@ -4612,51 +4612,19 @@ pub fn parse_item_spanned(text: &str, at: Span, cfg: &CfgSet) -> Result<ItemTree
     }
 }
 
-/// Every item declared inside `body` — in its statements, in the blocks its
-/// expressions carry, and inside those items' own bodies — in source order.
-/// The driver hoists them to the enclosing module (see [`StmtForm::Item`]);
-/// cloning keeps this a read, so the body a caller parsed only to look inside
-/// it can be dropped whole.
-pub fn nested_items(body: &BodyTree) -> Vec<ItemTree> {
+/// Every item `body` itself declares — in its statements, and in the blocks and
+/// closures those carry — and none of the items the bodies of those items
+/// declare, which belong to the item that wrote them and get a walk of their own.
+/// The driver hoists them to the enclosing module (see [`StmtForm::Item`]) and
+/// records which body declared each, which is the scope rustc gives a block's
+/// items; cloning keeps this a read, so the body a caller parsed only to look
+/// inside it can be dropped whole.
+pub fn nested_items_here(body: &BodyTree) -> Vec<ItemTree> {
     fn from_item(item: &ItemTree, out: &mut Vec<ItemTree>) {
+        // The walk stops at the declaration: what is inside the item is the item's
+        // own body — or its own module's list — and the driver walks that one when
+        // it reaches the item, one scope deeper.
         out.push(item.clone());
-        match &item.data {
-            ItemData::Fn(f) => from_body(&f.body, out),
-            ItemData::Struct(_) | ItemData::Enum(_) => {}
-            ItemData::Trait(t) => {
-                for method in &t.methods {
-                    from_body(&method.f.body, out);
-                }
-                for konst in &t.consts {
-                    if let Some(value) = &konst.value {
-                        from_expr(value, out);
-                    }
-                }
-            }
-            ItemData::Impl(t) => {
-                for method in &t.methods {
-                    from_body(&method.body, out);
-                }
-                for konst in &t.consts {
-                    if let Some(value) = &konst.value {
-                        from_expr(value, out);
-                    }
-                }
-            }
-            ItemData::Mod(m) => {
-                if let Some(items) = &m.items {
-                    for nested in items {
-                        from_item(nested, out);
-                    }
-                }
-            }
-            ItemData::Const(c) => {
-                if let Some(value) = &c.value {
-                    from_expr(value, out);
-                }
-            }
-            _ => {}
-        }
     }
     fn from_body(b: &BodyTree, out: &mut Vec<ItemTree>) {
         for stmt in &b.stmts {
