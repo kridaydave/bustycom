@@ -1312,13 +1312,15 @@ fn phantom_debug_text(holder: &str, ty: &TySrc) -> Result<Option<String>, Refusa
 fn debug_check(holder: &str, ty: &TySrc) -> Result<(), Refusal> {
     match container_of(ty) {
         Some(container) => {
-            // A `Box` is transparent here as in the other walks: the pointee is
-            // printed through a dereference place (`(*self.field)`), which the
-            // formatter reads without moving it — an array behind the box
-            // (`Box<[Mask; 256]>`, memchr's `Finder`) prints element by element
-            // exactly as the array itself does, and a struct behind it through
-            // its own `Debug`. One container inside another that is not a box
-            // on either side keeps the refusal by name.
+            // A `Box` is unwrapped here as in the other walks: the pointee is
+            // printed through a dereference place (`(*self.field)`), and an array
+            // behind the box (`Box<[Mask; 256]>`, memchr's `Finder`) prints element
+            // by element exactly as the array itself does. A *struct* behind the box
+            // does not come out this way — a `Box<Inner<T>>` field refuses later, at
+            // the place rule ("moving a value out of a box reached through a field"),
+            // which is a gap of its own and not a promise this check makes. One
+            // container inside another that is not a box on either side keeps the
+            // refusal by name.
             if container_of(container.inner()).is_some()
                 && !matches!(&container, Container::Boxed(_))
                 && !matches!(container_of(container.inner()), Some(Container::Boxed(_)))
@@ -1347,6 +1349,13 @@ fn debug_check(holder: &str, ty: &TySrc) -> Result<(), Refusal> {
             // to spell exactly: `PhantomData<&[u8]>`. Anything whose name only
             // resolution knows is refused here rather than printed short.
             _ if phantom_debug_text(holder, ty)?.is_some() => Ok(()),
+            // Any other type with arguments — `Inner<u8>`, memchr's
+            // `generic::One<__m128i>` — prints through its own `Debug` impl, the
+            // same delegation a `Named` field gets: the source names the type, and
+            // whether that impl exists for this instantiation (its own bound on the
+            // argument, or the argument's `Debug`) is the checker's question. Its
+            // answer is rustc's `E0277`, not a refusal of a program rustc compiles.
+            TySrc::App { .. } => Ok(()),
             // A trait object is written through its vtable, and the floor's
             // formatter has no `Debug` entry point to dispatch: refused by name
             // rather than written as an impl the `{:?}` cannot reach.
