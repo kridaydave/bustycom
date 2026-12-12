@@ -1,0 +1,10 @@
+[package]
+name = "include_beside_root_outside_src"
+version = "0.0.0"
+edition = "2024"
+
+[[bin]]
+name = "include_beside_root_outside_src"
+path = "other/entry.rs"
+
+[workspace]
