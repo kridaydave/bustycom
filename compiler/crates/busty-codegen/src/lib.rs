@@ -4761,6 +4761,12 @@ fn adt_frees(item: &CodegenItem<'_>, def: DefId, seen: &mut Vec<DefId>) -> bool 
         return false;
     }
     seen.push(def);
+    // A counted handle frees its block from the glue itself, not from a field:
+    // `Arc` is the allocation this build owns, and its module must declare
+    // `free` even when its body never allocates.
+    if item.builtin_kind(def) == Some(busty_store::BuiltinKind::Arc) {
+        return true;
+    }
     let Some(layout) = item.layout(def) else { return false };
     for variant in &layout.variants {
         for field in &variant.fields {
