@@ -9299,7 +9299,17 @@ self.is_place(base)
                     // `unwrap_or_else` answers the payload itself, not a new
                     // `Result`: its type is the closure's return, so the
                     // instantiation above only named the payload's row.
-                    let ty = if name == "unwrap_or_else" { out_ty } else { Ty::Adt(out_def) };
+                    let ty = if name == "unwrap_or_else" {
+                        // `unwrap_or_else<F: FnOnce(E) -> T>(self, op: F) -> T`: the
+                        // closure's return is the payload's type. Taking it from the
+                        // closure instead decided the expression's type from a
+                        // literal body — `|_e| 7` on a `Result<i64, _>` answered
+                        // i32 — and MIR then stored the i64 payload into an i32
+                        // temporary: the value a reader got back was the low half
+                        // (measured: 1432778632 for an Ok of 0x1122334455667788).
+                        let _ = self.unify(out_ty, ok_ty);
+                        self.representative(ok_ty)
+                    } else { Ty::Adt(out_def) };
                     return Ok(TExpr { ty, span, kind });
                 }
             }
