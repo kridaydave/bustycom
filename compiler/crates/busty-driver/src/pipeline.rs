@@ -1293,6 +1293,13 @@ pub trait Linker {
     /// Put a library's objects into one archive: an `.rlib` is an `ar` archive of
     /// the objects a crate emitted, beside the metadata `cargo` reads.
     fn archive(&mut self, objects: &[Object], out: &Path) -> Result<(), String>;
+    /// Finish an archive whose member payloads were streamed into one pack
+    /// file as each item was emitted (see `Session::stream_archive`): the
+    /// in-process writer both linkers share. A linker that records rather
+    /// than writes overrides this to count the pack's members instead.
+    fn archive_packed(&mut self, pack: busty_codegen::native::ar::PackWriter, out: &Path) -> Result<(), String> {
+        pack.finish_into(out).map_err(|e| format!("could not write {}: {e}", out.display()))
+    }
 }
 
 /// The system C compiler, which is what rustc uses on this host too.
@@ -1578,6 +1585,17 @@ pub struct Session {
     /// a refusal that leaves an object behind hands a later link an artifact for
     /// a crate that did not compile.
     pub written: Vec<PathBuf>,
+    /// The sequential pack file archive members stream into as items are
+    /// emitted, in place of one `.o` file per item on disk. `Some` only for
+    /// an archive/static-archive build that did not ask for `--emit=obj`;
+    /// binaries, shared objects and obj-emitting builds keep per-item files
+    /// in `written`, because a link line names them. Created lazily on the
+    /// first streamed object and discarded by `finish` when not consumed.
+    pub pack: Option<busty_codegen::native::ar::PackWriter>,
+    /// Whether this build streams objects into `pack` instead of writing
+    /// them as files: decided at session creation from the crate types and
+    /// the emit set, never mid-pass.
+    pub stream_archive: bool,
     /// One lowered body per body row, in `bodies` order. A body is *taken* by the
     /// item pass and dropped with its object, which is the residency rule the
     /// measured per-body cost is a statement about; `None` is a body already
@@ -1720,6 +1738,8 @@ impl Session {
             items_checked: 0,
             objects: 0,
             written: Vec::new(),
+            pack: None,
+            stream_archive: matches!(Artifact::of(inv), Artifact::Archive | Artifact::StaticArchive) && !inv.emit.obj,
             bodies: Vec::new(),
             stop_request: std::env::var("BUSTY_STOP_AFTER").ok(),
             stop_after: None,
@@ -2432,6 +2452,9 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         .collect();
     let mut externs_index: busty_codegen::ByDef<String> = resolution.extern_symbols.iter().cloned().collect();
     let mut position = 0usize;
+    // The object stem every item's file/member name carries, built once
+    // rather than formatted per item.
+    let object_stem = format!("{}{}", inv.crate_name, inv.codegen.extra_filename);
     while let Some(job) = work.pop_front() {
         if s.store.defs.get(job.instance as usize).map(|row| Some(row.file) != s.prelude_file).unwrap_or(true) {
             s.items_checked += 1;
@@ -2737,9 +2760,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                 if s.store.defs.get(owner as usize).map(|row| Some(row.file) != s.prelude_file).unwrap_or(true) {
                     s.objects += 1;
                 }
-                let object_path = write_object(inv, &format!("{}{}", inv.crate_name, inv.codegen.extra_filename), owner, &object, &mut s.diags);
-                wrote_object(s, &object_path);
-                let _ = object_path;
+                record_object(s, inv, &object_stem, owner, &object);
                 items_with_objects.push(owner);
             }
             None => return finish(s, inv, input_path.as_deref()),
@@ -2775,15 +2796,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     if s.store.defs.get(closure.owner as usize).map(|row| Some(row.file) != s.prelude_file).unwrap_or(true) {
                         s.objects += 1;
                     }
-                    let object_path = write_object(
-                        inv,
-                        &format!("{}{}", inv.crate_name, inv.codegen.extra_filename),
-                        closure.owner,
-                        &object,
-                        &mut s.diags,
-                    );
-                    wrote_object(s, &object_path);
-                    let _ = object_path;
+                    record_object(s, inv, &object_stem, closure.owner, &object);
                     items_with_objects.push(closure.owner);
                 }
                 None => return finish(s, inv, input_path.as_deref()),
@@ -2893,7 +2906,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     }
     if inv.emit.link {
         s.trace.push(Phase::Link);
-        if s.written.is_empty() {
+        if s.written.is_empty() && s.pack.as_ref().map_or(true, |p| p.member_count() == 0) {
             // A crate whose items are all macros emits no object, and rustc archives
             // an `.rlib` for it anyway: cargo passes a dependent that archive by
             // `--extern`, so a missing one is a file nothing can link. An `ar`
@@ -2964,7 +2977,10 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                 linked
             }
             Artifact::Shared => s.linker.link_shared(&object_views(&s.written), &out, inv),
-            Artifact::Archive | Artifact::StaticArchive => s.linker.archive(&object_views(&s.written), &out),
+            Artifact::Archive | Artifact::StaticArchive => match s.pack.take() {
+                Some(pack) => s.linker.archive_packed(pack, &out),
+                None => s.linker.archive(&object_views(&s.written), &out),
+            },
         };
         if let Err(message) = result {
             s.diags.error(Code::UNSUPPORTED, Span::DUMMY, format!("linking failed: {message}"));
@@ -4883,6 +4899,31 @@ fn object_views(paths: &[PathBuf]) -> Vec<Object> {
     paths.iter().map(|p| Object { name: p.display().to_string(), bytes: Vec::new() }).collect()
 }
 
+/// Record one emitted object for the link step. A streaming archive build
+/// appends its bytes to the one pack file — symbols harvested in RAM, no
+/// `.o` on disk, no path recorded — and the member is named exactly as
+/// `write_object` would have named the file, so the archive is unchanged.
+/// Every other build writes the per-item file and records it in `written`.
+fn record_object(s: &mut Session, inv: &Invocation, stem: &str, def: DefId, object: &Object) {
+    if s.stream_archive {
+        let result = (|| -> Result<(), String> {
+            if s.pack.is_none() {
+                s.pack = Some(busty_codegen::native::ar::PackWriter::create_in(Path::new(&inv.out_dir), stem)
+                    .map_err(|e| format!("could not create {}: {e}", Path::new(&inv.out_dir).display()))?);
+            }
+            s.pack.as_mut().expect("pack just created")
+                .append(&format!("{stem}.{def}.o"), &object.bytes)
+                .map_err(|e| format!("could not write object for def {def}: {e}"))
+        })();
+        if let Err(message) = result {
+            s.diags.error(Code::UNSUPPORTED, Span::DUMMY, message);
+        }
+        return;
+    }
+    let object_path = write_object(inv, stem, def, object, &mut s.diags);
+    wrote_object(s, &object_path);
+}
+
 fn write_object(inv: &Invocation, stem: &str, def: DefId, object: &Object, diags: &mut Diags) -> PathBuf {
     // `-o` names the artifact rustc was asked for, and for an object-only build
     // that artifact is the object: `rustc --emit=obj -o x.o a.rs` writes `x.o`.
@@ -4992,6 +5033,12 @@ reading is reported for `{}`",
                 ),
             );
         }
+    }
+    // A pack the link step did not consume (a refusal, a stop boundary, a
+    // failed item) is this run's scratch: close and remove it here, on every
+    // terminal path, so no `.busty-pack-*` temp outlives the build.
+    if let Some(pack) = s.pack.take() {
+        pack.discard();
     }
     if s.diags.has_errors() {
         // A build that did not finish leaves nothing of its own behind: the objects
@@ -5160,6 +5207,12 @@ mod tests {
         fn archive(&mut self, objects: &[Object], _out: &Path) -> Result<(), String> {
             self.called += 1;
             self.objects = objects.len();
+            Ok(())
+        }
+
+        fn archive_packed(&mut self, pack: busty_codegen::native::ar::PackWriter, _out: &Path) -> Result<(), String> {
+            self.called += 1;
+            self.objects = pack.member_count();
             Ok(())
         }
     }

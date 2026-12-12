@@ -30,6 +30,19 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 
+# The hot per-item crates run at `opt-level = 2` while the driver and the
+# `syn` front end stay at `opt-level = "z"`: the size floor is the cold code's,
+# and the wall time on a large crate is these three crates' loops. Opt-level 2
+# measured against both the all-`z` profile and these crates at 3 on
+# tier:10k/100k (`/usr/bin/time -v`, wave-4B report): faster than 3 there, at
+# the same peaks, and the `empty` floor does not move.
+[profile.release.package.busty-codegen]
+opt-level = 2
+[profile.release.package.busty-mir]
+opt-level = 2
+[profile.release.package.busty-typeck]
+opt-level = 2
+
 [workspace.package]
 version = "0.1.0"
 edition = "2024"

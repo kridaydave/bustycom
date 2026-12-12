@@ -376,6 +376,42 @@ entry:
         assert!(listing.contains("main.o") && listing.contains("a_very_long_member_name_here.o"), "{listing}");
     }
     #[test]
+    fn ar_pack_matches_in_memory() {
+        // The pack finish must produce byte-for-byte the in-memory archive:
+        // short names (no strtab) and long names (strtab), odd and even sizes.
+        let obj = compile_ir("define i32 @main() { entry: ret i32 0 }");
+        let obj2 = compile_ir("define i32 @second_function() { entry: ret i32 7 }");
+        let dir = std::env::temp_dir().join(format!("busty-ar-pack-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (names, datas) in [
+            (vec!["main.o", "second.o"], vec![obj.clone(), obj2.clone()]),
+            (vec!["main.o", "a_very_long_member_name_here.o"], vec![obj.clone(), obj2.clone()]),
+        ] {
+            let mut members: Vec<ar::Member> = Vec::new();
+            let mut idx: Vec<(String, usize)> = Vec::new();
+            let mut pack = ar::PackWriter::create_in(&dir, "packtest").unwrap();
+            for (i, (name, data)) in names.iter().zip(&datas).enumerate() {
+                let syms = ar::symbols_of(data);
+                for s in &syms { idx.push((s.clone(), i)); }
+                pack.append(name, data).unwrap();
+                members.push(ar::Member { name: (*name).into(), data: data.clone(), mtime: 0 });
+            }
+            assert_eq!(pack.member_count(), members.len());
+            let out_path = dir.join("libpack.a");
+            pack.finish_into(&out_path).unwrap();
+            let got = std::fs::read(&out_path).unwrap();
+            let expected = ar::build_archive(&members, &idx);
+            assert_eq!(got, expected, "pack archive differs for {names:?}");
+        }
+        // An empty pack is the empty archive: magic only.
+        let pack = ar::PackWriter::create_in(&dir, "packtest").unwrap();
+        let out_path = dir.join("libempty.a");
+        let pack_path = pack.path().to_path_buf();
+        pack.finish_into(&out_path).unwrap();
+        assert_eq!(std::fs::read(&out_path).unwrap(), b"!<arch>\n");
+        assert!(!pack_path.exists(), "pack file removed after finish");
+    }
+    #[test]
     fn small_adt_in_field_keeps_its_bytes() {
         // A struct of eight bytes or less is a value, not a pointer: the bytes of
         // its fields are what a read of the containing struct must find.

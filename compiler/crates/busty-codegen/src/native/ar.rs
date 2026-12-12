@@ -171,6 +171,118 @@ pub fn archive_files_to(out: &std::path::Path, members: &[MemberRef<'_>]) -> std
     writer.flush()
 }
 
+/// A single sequential pack file holding member payloads back to back, built
+/// as each object is produced: symbols are harvested from the in-memory bytes
+/// at append time and object bytes go straight to the one file, so no per-item
+/// `.o` file is ever created. Member names and symbol names live in two flat
+/// byte buffers with `(offset, member)` / `(name_off, size)` index rows —
+/// no `String` or `PathBuf` per item. Payloads carry no `ar` header in the
+/// pack: whether a `//` string table is needed is only known once every
+/// member name has been seen, so headers are written at finish, interleaved
+/// with a bounded copy of each payload out of the pack. The finished archive
+/// is byte-for-byte [`build_archive`]'s for the same members (mtime 0) and
+/// symbols in append order. Dropping a pack without finishing removes it.
+pub struct PackWriter {
+    writer: Option<BufWriter<std::fs::File>>,
+    path: std::path::PathBuf,
+    names: Vec<u8>,
+    members: Vec<(u32, u32)>,
+    needs_strtab: bool,
+    sym_names: Vec<u8>,
+    syms: Vec<(u32, u32)>,
+}
+
+impl PackWriter {
+    /// A pack file unique to this process and call, inside `dir` (created
+    /// when missing) under a name carrying the crate `stem`.
+    pub fn create_in(dir: &std::path::Path, stem: &str) -> std::io::Result<PackWriter> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        std::fs::create_dir_all(dir)?;
+        let nth = NEXT.fetch_add(1, Ordering::Relaxed);
+        let safe: String = stem.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+        let path = dir.join(format!(".busty-pack-{safe}-{}-{nth}.tmp", std::process::id()));
+        let file = std::fs::File::create(&path)?;
+        Ok(PackWriter { writer: Some(BufWriter::with_capacity(64 * 1024, file)), path, names: Vec::new(), members: Vec::new(), needs_strtab: false, sym_names: Vec::new(), syms: Vec::new() })
+    }
+
+    pub fn path(&self) -> &std::path::Path { &self.path }
+
+    pub fn member_count(&self) -> usize { self.members.len() }
+
+    /// Harvest `bytes`' symbols in RAM and append the payload to the pack.
+    pub fn append(&mut self, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+        let idx = self.members.len() as u32;
+        for s in symbols_of(bytes) {
+            self.syms.push((self.sym_names.len() as u32, idx));
+            self.sym_names.extend_from_slice(s.as_bytes());
+            self.sym_names.push(0);
+        }
+        if name.len() > 15 || name.contains(' ') { self.needs_strtab = true; }
+        let name_off = self.names.len() as u32;
+        self.names.extend_from_slice(name.as_bytes());
+        self.names.extend_from_slice(b"/\n");
+        self.writer.as_mut().expect("pack writer open").write_all(bytes)?;
+        self.members.push((name_off, bytes.len() as u32));
+        Ok(())
+    }
+
+    /// Close the pack and remove its file without writing an archive.
+    pub fn discard(mut self) {
+        if let Some(w) = self.writer.take() { drop(w); }
+        let _ = std::fs::remove_file(&self.path);
+    }
+
+    /// Write the finished archive to `out`: magic, `/` index, `//` string
+    /// table, then each member header + payload copied out of the pack.
+    pub fn finish_into(mut self, out: &std::path::Path) -> std::io::Result<()> {
+        if let Some(w) = self.writer.take() { let mut w = w; w.flush()?; }
+        let mut pack = std::fs::File::open(&self.path)?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, std::fs::File::create(out)?);
+        writer.write_all(b"!<arch>\n")?;
+        if !self.syms.is_empty() {
+            let index_data_len = 4 + 4 * self.syms.len() + self.sym_names.len();
+            let mut off = 8usize + 60 + index_data_len + (index_data_len % 2);
+            if self.needs_strtab { off += 60 + self.names.len() + (self.names.len() % 2); }
+            let mut member_offsets: Vec<u32> = Vec::with_capacity(self.members.len());
+            for &(_, size) in &self.members { member_offsets.push(off as u32); off += 60 + size as usize + (size as usize % 2); }
+            writer.write_all(&header("/", index_data_len, 0))?;
+            writer.write_all(&(self.syms.len() as u32).to_be_bytes())?;
+            for &(_, mi) in &self.syms { writer.write_all(&member_offsets[mi as usize].to_be_bytes())?; }
+            writer.write_all(&self.sym_names)?;
+            if index_data_len % 2 == 1 { writer.write_all(b"\n")?; }
+        }
+        if self.needs_strtab {
+            writer.write_all(&header("//", self.names.len(), 0))?;
+            writer.write_all(&self.names)?;
+            if self.names.len() % 2 == 1 { writer.write_all(b"\n")?; }
+        }
+        use std::io::Read as _;
+        for (i, &(name_off, size)) in self.members.iter().enumerate() {
+            let field = if self.needs_strtab {
+                format!("/{name_off}")
+            } else {
+                let end = self.members.get(i + 1).map(|m| m.0 as usize).unwrap_or(self.names.len()) - 2;
+                format!("{}/", std::str::from_utf8(&self.names[name_off as usize..end]).unwrap_or_default())
+            };
+            writer.write_all(&header(&field, size as usize, 0))?;
+            std::io::copy(&mut std::io::Read::by_ref(&mut pack).take(size as u64), &mut writer)?;
+            if size % 2 == 1 { writer.write_all(b"\n")?; }
+        }
+        writer.flush()?;
+        drop(writer);
+        drop(pack);
+        let _ = std::fs::remove_file(&self.path);
+        Ok(())
+    }
+}
+
+impl Drop for PackWriter {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 /// [`symbols_of`] over a file, reading only what the symbol harvest needs:
 /// the 64-byte ELF header, every section header, the `.symtab` and its
 /// linked `.strtab`. Buffers are sized by those sections, never by the
