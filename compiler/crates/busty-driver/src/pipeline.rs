@@ -3509,8 +3509,8 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                 // an archive's symbol table to look for it.
                 let mut objects = object_views(&s.written);
                 let mut keeping = Vec::new();
-                for (source, stem) in [(MAP_RUNTIME, "hashmap_runtime"), (STD_RUNTIME, "std_runtime")] {
-                    match runtime_object(source, stem) {
+                for stem in ["hashmap_runtime", "std_runtime"] {
+                    match runtime_object(stem) {
                         Ok(runtime) => {
                             objects.push(runtime.object);
                             keeping.push(runtime.scratch);
@@ -3546,193 +3546,58 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     finish(s, inv, input_path.as_deref())
 }
 
-/// The map table's runtime, as it ships with this compiler. A program's source
-/// tree has no copy of it, so the link builds it from the text embedded here.
-const MAP_RUNTIME: &str = include_str!("hashmap_runtime.c");
-
-/// The std runtime (`std_runtime.c`): float formatting, `str::replace`, the
-/// `catch_unwind` checkpoint and the `BTreeMap` table. Built beside the map
-/// runtime at every binary link, for the same reason: a dependency's archived
-/// calls are only resolvable at the final link.
-const STD_RUNTIME: &str = include_str!("std_runtime.c");
-
-/// The flags the runtimes are built with. They are part of the object's identity —
-/// changing one changes its bytes — so they are a constant rather than an argument.
-const RUNTIME_FLAGS: [&str; 2] = ["-O2", "-fPIC"];
-
-/// The object one of the shipped C runtimes compiles to, built once per host and
-/// reused by every link after that, and the scratch directory holding it when the
-/// cache could not.
+/// The objects the two C runtimes compile to, built by this crate's build script
+/// (`build.rs`) and carried inside the compiler.
 ///
-/// `std_runtime.c` is 1,348 lines and costs 0.21 s under `-O2`, the map runtime
-/// another 0.06 s, and both were paid at *every* binary link: `hello` linked took
-/// 0.33 s against rustc's 0.06 s on the same source, and 0.27 s of that difference
-/// was these two `cc -c` runs. Nothing about the object varies with the program
-/// being linked — the source is embedded in this compiler and the flags are fixed —
-/// so it is keyed by everything it does depend on and kept under `$TMPDIR`, where
-/// the next link finds it.
+/// They were built at every binary link, then once per host behind a `$TMPDIR`
+/// cache (#287); both paid a `cc -c` over 1,348 + 492 lines of C at the point the
+/// link needed the object, and on a host with no cache yet the `cc1` doing it
+/// (37 MB) was the largest single process in the link's whole tree. Nothing in
+/// the object varies with the program being linked — the source is a literal in
+/// this crate and the flags are fixed — so it is built when the compiler is, and
+/// a link only writes it where the linker can read it.
+const MAP_RUNTIME_OBJECT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hashmap_runtime.o"));
+
+/// The std runtime's object: float formatting, `str::replace`, the `catch_unwind`
+/// checkpoint and the `BTreeMap` table.
+const STD_RUNTIME_OBJECT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/std_runtime.o"));
+
+/// The object one of the shipped C runtimes contributes to a link.
 ///
-/// A miss builds in a private scratch directory and renames the object into the
-/// cache: `rename` to a path in one directory is atomic, so a concurrent link sees
-/// the object whole or not at all. Two links racing on a cold cache both build and
-/// both publish, and since they publish identical bytes either wins; the loser's
-/// rename replaces the winner's file and its own scratch is taken back by the guard
-/// either way, so a race leaves no directory behind.
-fn runtime_object(source: &str, stem: &str) -> Result<Runtime, String> {
-    let (program, words) = cc_words();
-    let identity = cc_identity(&program, &words);
-    let cache = runtime_cache(&program, &words, &identity, source, stem);
-    let object = cache.join(format!("{stem}.o"));
-    if let Some(object) = verified(&object, &cache.join(format!("{stem}.stamp"))) {
-        return Ok(Runtime { object, scratch: None });
-    }
-    // The directory belongs to one build, not to the process: this compiler is
-    // called once per crate by cargo but many times over by its own tests, which
-    // link in parallel threads of one process. It is created exclusively — an
-    // existing path is an error rather than a directory this build writes into
-    // and then deletes.
+/// The compiler carries the bytes and the linker takes a path, so this writes the
+/// object into a private scratch directory and hands back the guard that removes
+/// it once the link has read it. The write is 33 kB in total and the directory is
+/// per build, not per process: this compiler is called once per crate by cargo but
+/// many times over by its own tests, which link in parallel threads of one process.
+fn runtime_object(stem: &str) -> Result<Runtime, String> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let bytes = match stem {
+        "std_runtime" => STD_RUNTIME_OBJECT,
+        _ => MAP_RUNTIME_OBJECT,
+    };
     let nth = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // Created exclusively: an existing path is an error rather than a directory
+    // this build writes into and then deletes.
     let dir = std::env::temp_dir().join(format!("busty-rt-{}-{nth}", std::process::id()));
     std::fs::create_dir(&dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
     // Armed only once the directory is this build's: a `create_dir` that refused
     // because the path exists must not hand the guard a path to delete.
-    let scratch = Scratch { dir: dir.clone() };
-    let text = dir.join(format!("{stem}.c"));
-    let built = dir.join(format!("{stem}.o"));
-    std::fs::write(&text, source).map_err(|e| format!("could not write {}: {e}", text.display()))?;
-    let output = std::process::Command::new(&program)
-        .args(&words)
-        .arg("-c")
-        .args(RUNTIME_FLAGS)
-        .arg("-o")
-        .arg(&built)
-        .arg(&text)
-        .output()
-        .map_err(|e| format!("could not run {program} to build the {stem} runtime: {e}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "the {stem} runtime did not compile: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    // Publishing is a cache that may say no. A root that cannot be written, a full
-    // disk, a rename that crosses a filesystem: none of them is a link that fails,
-    // because the object the link wants is in the scratch directory already — it
-    // simply does not outlive this build, and the guard keeps it until the linker
-    // has read it.
-    if std::fs::create_dir_all(&cache).is_ok() && std::fs::rename(&built, &object).is_ok() {
-        // The stamp follows the object, so a link that finds the object finds its
-        // digest too; a stamp that cannot be written costs the next link a rebuild
-        // rather than a wrong answer.
-        let _ = write_stamp(&object, &cache.join(format!("{stem}.stamp")));
-        drop(scratch);
-        return Ok(Runtime { object: at(&object), scratch: None });
-    }
-    Ok(Runtime { object: at(&built), scratch: Some(scratch) })
+    let scratch = Scratch { dir };
+    let object = scratch.dir.join(format!("{stem}.o"));
+    std::fs::write(&object, bytes).map_err(|e| format!("could not write {}: {e}", object.display()))?;
+    Ok(Runtime { object: at(&object), scratch })
 }
 
-/// The object one runtime contributes to a link, and the directory that holds it
-/// when it was built here rather than found cached. The link reads the path, so a
-/// scratch guard has to outlive this value's consumer.
+/// The object one runtime contributes to a link, and the scratch directory it was
+/// written into. The link reads the path, so the guard has to outlive this value.
 struct Runtime {
     object: Object,
-    scratch: Option<Scratch>,
+    scratch: Scratch,
 }
 
 /// An object the linker will read from a path.
 fn at(path: &Path) -> Object {
     Object { name: path.display().to_string(), bytes: Vec::new() }
-}
-
-/// `CC` as the program to run and the words before its flags. A C compiler, not the
-/// linker the crate names: `-C linker=ld` is a choice about linking, and `ld -c` is
-/// not a compile. It is split on whitespace rather than by a shell, so a value with
-/// quotes or a compiler path containing spaces is not one this build honours.
-fn cc_words() -> (String, Vec<String>) {
-    let named = std::env::var("CC").unwrap_or_else(|_| "cc".to_owned());
-    let mut words: Vec<String> = named.split_whitespace().map(str::to_owned).collect();
-    let program = match words.is_empty() {
-        true => "cc".to_owned(),
-        false => words.remove(0),
-    };
-    (program, words)
-}
-
-/// What the `cc` says it is — its first version line, or nothing if it will not
-/// say. It is in the cache key because the object's bytes are the compiler's
-/// output, and neither a path nor an mtime survives a shim that resolves to a
-/// different toolchain without changing its own file (`/usr/local/bin/cc` pointing
-/// at a version manager is the shape). The probe costs about a millisecond, which
-/// buys a key that a `cc` upgrade cannot silently defeat.
-fn cc_identity(program: &str, words: &[String]) -> String {
-    let probe = std::process::Command::new(program).args(words).arg("--version").output();
-    match probe {
-        Ok(output) if output.status.success() => {
-            String::from_utf8_lossy(&output.stdout).lines().next().unwrap_or_default().trim().to_owned()
-        }
-        _ => String::new(),
-    }
-}
-
-/// Where the object for one (stem, source, flags, compiler) combination lives. The
-/// key carries the compiler's own identity — its resolved path, size and mtime,
-/// which follow symlinks, plus the version it reports — because the object's bytes
-/// are its output.
-fn runtime_cache(program: &str, words: &[String], identity: &str, source: &str, stem: &str) -> PathBuf {
-    use std::hash::{Hash, Hasher};
-    let mut key = std::collections::hash_map::DefaultHasher::new();
-    stem.hash(&mut key);
-    source.hash(&mut key);
-    RUNTIME_FLAGS.hash(&mut key);
-    program.hash(&mut key);
-    words.hash(&mut key);
-    identity.hash(&mut key);
-    if let Some(resolved) = resolve_program(program) {
-        if let Ok(meta) = std::fs::metadata(&resolved) {
-            meta.len().hash(&mut key);
-            meta.modified().ok().hash(&mut key);
-        }
-    }
-    std::env::temp_dir().join(format!("busty-runtime-{:016x}", key.finish()))
-}
-
-/// The file a program name on `CC` refers to, so its identity can enter the cache
-/// key. A name with a separator is its own path; a bare name is looked for on
-/// `PATH`, the same way the compile itself will be.
-fn resolve_program(program: &str) -> Option<PathBuf> {
-    if program.contains(std::path::MAIN_SEPARATOR) {
-        return Some(PathBuf::from(program));
-    }
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).map(|dir| dir.join(program)).find(|candidate| candidate.is_file())
-}
-
-/// The cached object at `object`, if its stamp agrees with the bytes on disk. An
-/// entry written and then damaged — by a full disk, a killed write, or a hand that
-/// cleared half the directory — fails this and is rebuilt, because a silently
-/// truncated runtime object is a link error in somebody else's program rather than
-/// one here. Reading 33 kB to check is cheaper than trusting it.
-fn verified(object: &Path, stamp: &Path) -> Option<Object> {
-    let recorded = std::fs::read_to_string(stamp).ok()?;
-    let mut fields = recorded.split_whitespace();
-    let len: usize = fields.next()?.parse().ok()?;
-    let digest = fields.next()?.to_owned();
-    let bytes = std::fs::read(object).ok()?;
-    (bytes.len() == len && format!("{:016x}", digest_of(&bytes)) == digest).then(|| at(object))
-}
-
-/// The stamp that makes an entry verifiable: its length and a digest of its bytes.
-fn write_stamp(object: &Path, stamp: &Path) -> std::io::Result<()> {
-    let bytes = std::fs::read(object)?;
-    std::fs::write(stamp, format!("{} {:016x}\n", bytes.len(), digest_of(&bytes)))
-}
-
-/// FNV-1a over an object's bytes: the check is against a damaged file, not an
-/// adversary, so the cheapest digest that notices a changed or truncated one is
-/// the right one.
-fn digest_of(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf29ce484222325u64, |hash, byte| (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3))
 }
 
 /// A directory this build created and must take back, on success, on a failed

@@ -7514,6 +7514,11 @@ pub struct BuiltinExpansion {
     macro_use: Option<(Vec<String>, MacroScope)>,
     /// The module path of the items being expanded.
     module: Vec<String>,
+    /// The directory of each file the item walk has descended into, by `FileId`.
+    /// A relative `include_str!`/`include_bytes!` inside a file resolves beside
+    /// *that* file, as rustc reads it; a body/expression expanded later finds its
+    /// file here rather than trusting the process's working directory.
+    file_dirs: std::collections::HashMap<busty_span::FileId, std::path::PathBuf>,
     /// The same path as the stamp hands it out, shared by every item in it. A
     /// stamp's `modules` is behind a count, so the walk keeps one copy per module
     /// rather than one per item; it is refreshed whenever `module` changes, which
@@ -8107,6 +8112,10 @@ impl BuiltinExpansion {
                     &self.cfg,
                     *from_expansion,
                     expr.span,
+                    self.file_dirs
+                        .get(&expr.span.file)
+                        .map(|dir| dir.as_path())
+                        .or(self.root.as_deref()),
                     diags,
                 ) {
                     Some(kind) => keep(kind),
@@ -8359,8 +8368,101 @@ impl BuiltinExpansion {
                 *failed = true;
                 return vec![StmtTree { span: call.span, form: StmtForm::Unsupported(kind_name(&call.kind)) }];
             }
+            // Statement-position `include!`: rustc's textual splice inside a block.
+            // The file is parsed as a single expression — statement position is
+            // expression position in rustc — and its text stands where the
+            // invocation is. Its items and any `macro_rules!` are not hoisted.
+            if path[0] == "include" {
+                return match self.statement_include(tokens, call.span, diags, depth) {
+                    Some(stmts) => stmts,
+                    None => {
+                        *failed = true;
+                        vec![StmtTree { span: call.span, form: StmtForm::Unsupported(kind_name(&call.kind)) }]
+                    }
+                };
+            }
         }
         vec![StmtTree { span: call.span, form: StmtForm::Expr(self.expr(call, diags, failed, depth)) }]
+    }
+
+    /// Splice a statement-position `include!`: read the file beside the invoking
+    /// file, parse its text as a block, and hand back the block's statements. Its
+    /// items reach the enclosing block as [`StmtForm::Item`] (the driver hoists
+    /// them), and a `macro_rules!` it writes is registered for the statements after
+    /// the splice. `None` is a refusal, already reported.
+    fn statement_include(
+        &mut self,
+        tokens: &TokenStream,
+        at: Span,
+        diags: &mut Diags,
+        depth: usize,
+    ) -> Option<Vec<StmtTree>> {
+        let path = match fold_value(tokens) {
+            LiteralMacro::Value(path) => path,
+            LiteralMacro::Missing(variable) => {
+                diags.error(
+                    busty_diag::Code::UNSUPPORTED,
+                    at,
+                    format!("`include!` names the environment variable `{variable}`, and this build does not have it"),
+                );
+                return None;
+            }
+            LiteralMacro::NotLiteral => {
+                diags.error(
+                    busty_diag::Code::UNSUPPORTED,
+                    at,
+                    format!(
+                        "`include!({})`: this build splices a path that is a string literal or a `concat!` of literals and `env!`s, because the file is read at compile time",
+                        one_line(&tokens.to_string())
+                    ),
+                );
+                return None;
+            }
+        };
+        let dir = self.file_dirs.get(&at.file).map(|dir| dir.as_path()).or(self.root.as_deref());
+        let resolved = match resolve_include(&path, dir) {
+            Ok(resolved) => resolved,
+            Err(reason) => {
+                diags.error(busty_diag::Code::UNSUPPORTED, at, reason);
+                return None;
+            }
+        };
+        let text = match std::fs::read_to_string(&resolved) {
+            Ok(text) => text,
+            Err(error) => {
+                diags.error(
+                    busty_diag::Code::UNSUPPORTED,
+                    at,
+                    format!("`include!(\"{path}\")` could not read {}: {error}", resolved.display()),
+                );
+                return None;
+            }
+        };
+        // rustc parses an `include!` in statement position as an **expression**:
+        // the file must hold exactly one expression (no trailing semicolon), and a
+        // `let`, an item or a second expression is refused there ("include macro
+        // expected single expression in source"). Match that exactly.
+        let parsed = match syn::parse_str::<syn::Expr>(&text) {
+            Ok(expr) => expr,
+            Err(_) => {
+                diags.error(
+                    busty_diag::Code::UNSUPPORTED,
+                    at,
+                    format!(
+                        "statement-position `include!(\"{path}\")` reads {}, and rustc requires a single expression there (include macro expected single expression in source)",
+                        resolved.display()
+                    ),
+                );
+                return None;
+            }
+        };
+        let tree = expr_tree(&parsed, &SpanMap(at), at.file);
+        let mut failed = false;
+        let expanded = self.expr(&tree, diags, &mut failed, depth + 1);
+        if failed {
+            return None;
+        }
+        Some(vec![StmtTree { span: at, form: StmtForm::Expr(expanded) }])
     }
 
     fn expand_statements(
@@ -8563,6 +8665,12 @@ impl BuiltinExpansion {
         dir: Option<&std::path::Path>,
         mod_dir: Option<&std::path::Path>,
     ) {
+        // Remember this file's directory, so an `include_str!`/`include_bytes!`
+        // whose body/expression is expanded in a later pass still resolves its
+        // relative path beside the file that wrote it.
+        if let (Some(d), Some(first)) = (dir, items.first()) {
+            self.file_dirs.entry(first.span.file).or_insert_with(|| d.to_path_buf());
+        }
         let mut at = 0usize;
         while at < items.len() {
             // Every item records the scope it is in, so a call in its body — expanded
@@ -8817,6 +8925,7 @@ fn expand_macro(
     cfg: &CfgSet,
     from_expansion: bool,
     span: Span,
+    dir: Option<&std::path::Path>,
     diags: &mut Diags,
 ) -> Option<ExprKind> {
     let dotted = path.join("::");
@@ -8894,6 +9003,58 @@ fn expand_macro(
                 return None;
             }
         }
+    }
+    // `include_str!`/`include_bytes!` read a file at compile time and fold it to a
+    // value: the text as a `&str`, or the bytes as a `&[u8; N]` whose length is the
+    // file's exactly. The path is the same compile-time string `include!` takes,
+    // resolved beside the file that writes the invocation, as rustc reads it.
+    if !leading_colon && path.len() == 1 && matches!(path[0].as_str(), "include_str" | "include_bytes") {
+        let which = path[0].as_str();
+        let path_str = match fold_value(tokens) {
+            LiteralMacro::Value(value) => value,
+            LiteralMacro::Missing(variable) => {
+                refuse(diags, format!("`{which}!` names the environment variable `{variable}`, and this build does not have it"));
+                return None;
+            }
+            LiteralMacro::NotLiteral => {
+                refuse(
+                    diags,
+                    format!(
+                        "`{which}!({})`: this build folds a path that is a string literal or a `concat!` of literals and `env!`s, because the file is read at compile time",
+                        one_line(&tokens.to_string())
+                    ),
+                );
+                return None;
+            }
+        };
+        let target = match dir {
+            Some(dir) => dir.join(&path_str),
+            None => match resolve_include(&path_str, None) {
+                Ok(resolved) => resolved,
+                Err(reason) => {
+                    refuse(diags, reason);
+                    return None;
+                }
+            },
+        };
+        let bytes = match std::fs::read(&target) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                refuse(diags, format!("couldn't read `{path_str}`: {error}"));
+                return None;
+            }
+        };
+        return if which == "include_bytes" {
+            Some(ExprKind::ByteStr(bytes))
+        } else {
+            match String::from_utf8(bytes) {
+                Ok(text) => Some(ExprKind::Str(text)),
+                Err(_) => {
+                    refuse(diags, format!("`include_str!(\"{path_str}\")` reads {}, which is not valid UTF-8", target.display()));
+                    None
+                }
+            }
+        };
     }
     // `stringify!` writes its argument tokens back as a string literal, before any
     // expression exists. `serde` writes `stringify!($primitive)` and
