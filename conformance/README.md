@@ -79,6 +79,15 @@ right file. The manifest must name exactly one `[[bin]] path` and the case must 
 that file. A case that ships no manifest keeps the layout above exactly — the
 generated `Cargo.toml` and the `src/` staging included.
 
+The manifest is trusted as written, and nothing outside the case is checked: a
+`[dependencies]` entry with a `path`, a `[patch]` section and a `[lib] path` are
+followed wherever they point, so a case can build against a crate that lives outside
+its own directory. That is not a wider trust boundary — a case's binary is run, so a
+case is already code this rig executes — but it is why a manifest in a case is read
+as its author wrote it. A `.rs` file the case holds is staged at the path it holds
+even when it is a symbolic link, and the bytes it points at are what the crate
+compiles, which is the reading module files have always had.
+
 Nothing under `corpus/` is invisible. A `.rs` file anywhere but
 `corpus/<category>/<name>.rs` or inside `corpus/<category>/<name>/` — at the root, or
 one directory too deep — is an error, and so is any other file in the tree except a
