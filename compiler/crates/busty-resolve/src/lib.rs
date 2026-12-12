@@ -2208,14 +2208,22 @@ impl Resolution {
             // which is what the empty-argument return below would have skipped.
             Ty::Option { elem } => {
                 let inner = self.subst_shape(store, elem.ty(), args);
-                return match inner {
-                    Ty::Ref { def, mutable } => Ty::OptRef { elem: ElemTy::Adt(def), mutable },
-                    Ty::PrimRef { elem, mutable } => Ty::OptRef { elem, mutable },
-                    other => match ElemTy::of(other) {
-                        Some(elem) => Ty::Option { elem },
-                        None => ty,
-                    },
+                let resolved = match inner {
+                    Ty::Ref { def, mutable } => Some(Ty::OptRef { elem: ElemTy::Adt(def), mutable }),
+                    Ty::PrimRef { elem, mutable } => Some(Ty::OptRef { elem, mutable }),
+                    // A payload this shape cannot name — `Wrap<T>` comes back an
+                    // open application, which `ElemTy::of` has no element for — is
+                    // *not* answered here. Returning the still-open `ty` shadowed
+                    // the general substitution below (which normalises the payload
+                    // to the one instance a written `Option<Wrap<i32>>` names, the
+                    // reason #353 exists), so an `Option<Wrap<T>>` return stayed
+                    // `{type parameter}` and every read of its field refused.
+                    // Falling through lets that arm finish the job.
+                    other => ElemTy::of(other).map(|elem| Ty::Option { elem }),
                 };
+                if let Some(resolved) = resolved {
+                    return resolved;
+                }
             }
             _ => {}
         }
