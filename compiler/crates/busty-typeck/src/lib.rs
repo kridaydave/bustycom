@@ -4600,6 +4600,24 @@ self.is_place(base)
             StmtForm::Let(payload) => {
                 let LetStmt { name, mutable, ty, init, .. } = &**payload;
 {
+                // A binding is a place with a size, so an annotation that holds the
+                // unsized type by value is `E0277` in rustc — `let x: Option<CStr> =
+                // None;` and `let c: CStr = make();` both — and there is no place
+                // here to put one either.
+                if let Some(ty) = ty {
+                    if let Some(name) =
+                        busty_resolve::written_type_holds_unsized(self.store, self.res, self.module, ty, stmt.span)
+                    {
+                        self.diags.error(
+                            Code::TRAIT_NOT_IMPLEMENTED,
+                            stmt.span,
+                            format!(
+                                "the size for values of type `[i8]` cannot be known at compilation time: `{name}` is an unsized slice of `c_char`, and a binding is a place with a size"
+                            ),
+                        );
+                        return Err(());
+                    }
+                }
                 let declared = match ty {
                     None => None,
                     Some(ty) => match self.ty_of(ty, stmt.span) {
@@ -4888,6 +4906,12 @@ self.is_place(base)
     /// keyed on the def cannot be escaped by renaming.
     fn type_arg_is_unsized(&self, arg: &TySrc, span: Span) -> bool {
         if names_unsized_cstr(arg) {
+            return true;
+        }
+        // The recursive half: a tuple, an array or a generic argument that holds
+        // the unsized type by value is unsized too, so `size_of::<(CStr, u8)>()`
+        // is `E0277` rather than the `1` this build's layout would answer.
+        if busty_resolve::written_type_holds_unsized(self.store, self.res, self.module, arg, span).is_some() {
             return true;
         }
         let def = match arg {
@@ -18072,8 +18096,15 @@ self.function_item_of(segments)
                                         .first()
                                         .is_some_and(|variant| variant.fields.is_empty() && !variant.tuple && !variant.named);
                                 if unit {
-                                    let ty = Ty::Adt(value);
-                                    let kind = TExprKind::Struct { def: value, variant: Some(0), inst: Vec::new(), fields: Vec::new() };
+                                    let inst: Vec<Ty> = (0..self.res.params(value).len())
+                                        .map(|_| self.fresh_generic(span))
+                                        .collect();
+                                    let ty = if inst.is_empty() {
+                                        Ty::Adt(value)
+                                    } else {
+                                        self.res.app(value, inst.clone())
+                                    };
+                                    let kind = TExprKind::Struct { def: value, variant: Some(0), inst, fields: Vec::new() };
                                     return Ok(TExpr { ty, span, kind });
                                 }
                             }
@@ -18264,7 +18295,22 @@ self.function_item_of(segments)
                             );
                             return Err(());
                         }
-                        (Ty::Adt(adt_def), TExprKind::Struct { def: adt_def, inst: Vec::new(), variant: None, fields: Vec::new() })
+                        // A generic unit struct's value is an instantiation whose
+                        // arguments the context supplies: `let m: PhantomData<&[u8]>
+                        // = PhantomData` infers the one written on the field, and
+                        // one open variable per parameter is what lets the expected
+                        // type fill them in. A bare `PhantomData` where the context
+                        // asks for something else still fails to unify, as rustc's
+                        // missing-generic-arguments case does.
+                        let inst: Vec<Ty> = (0..self.res.params(adt_def).len())
+                            .map(|_| self.fresh_generic(span))
+                            .collect();
+                        let ty = if inst.is_empty() {
+                            Ty::Adt(adt_def)
+                        } else {
+                            self.res.app(adt_def, inst.clone())
+                        };
+                        (ty, TExprKind::Struct { def: adt_def, inst, variant: None, fields: Vec::new() })
                     } else if let Some(def) = self
                         .lookup_value(&name)
                         .filter(|def| self.res.sig(*def).is_some())

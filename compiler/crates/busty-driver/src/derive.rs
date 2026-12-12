@@ -1231,6 +1231,82 @@ fn debug_body(shape: &Shape) -> Result<String, Refusal> {
     Ok(lines.join("\n"))
 }
 
+/// The type argument of a `PhantomData<..>` field, when the field is one.
+///
+/// `core::marker::PhantomData<&'h [u8]>` is written with its path (`memchr`) and
+/// `PhantomData<T>` without, and both are the same declaration: the last segment
+/// decides.
+fn phantom_argument(ty: &TySrc) -> Option<&TySrc> {
+    let TySrc::App { name, args } = ty else { return None };
+    let last = name.rsplit("::").next().unwrap_or(name);
+    match args.as_slice() {
+        [only] if last == "PhantomData" => Some(only),
+        _ => None,
+    }
+}
+
+/// rustc's `type_name` for a type this build can spell from the source alone.
+///
+/// `PhantomData<T>`'s `Debug` prints `PhantomData<` + `type_name::<T>()` + `>`, so
+/// the text has to be rustc's character for character. These are the shapes whose
+/// name is in the source: numbers, `bool`, `char`, `str`, references (a lifetime
+/// is elided), slices, arrays with a literal length, tuples, raw pointers and
+/// function pointers. A path is **not** — rustc prints `core::option::Option<u8>`
+/// and `crate_name::Foo`, which only resolution can name, and printing
+/// `Option<u8>` there would be a silent wrong output — so a path answers `None`
+/// and the caller refuses.
+fn type_name_text(ty: &TySrc) -> Option<String> {
+    Some(match ty {
+        TySrc::Unit => "()".to_owned(),
+        TySrc::Never => "!".to_owned(),
+        TySrc::Bool => "bool".to_owned(),
+        TySrc::Char => "char".to_owned(),
+        TySrc::Str => "str".to_owned(),
+        TySrc::Int(int) => int.name().to_owned(),
+        TySrc::Float(float) => float.name().to_owned(),
+        TySrc::Ref { mutable, of } => {
+            format!("&{}{}", if *mutable { "mut " } else { "" }, type_name_text(of)?)
+        }
+        TySrc::Slice { mutable, of } => {
+            format!("&{}[{}]", if *mutable { "mut " } else { "" }, type_name_text(of)?)
+        }
+        TySrc::Ptr { mutable, of } => {
+            format!("*{} {}", if *mutable { "mut" } else { "const" }, type_name_text(of)?)
+        }
+        TySrc::Array { elem, len } => match len {
+            ArrayLen::Lit(length) => format!("[{}; {}]", type_name_text(elem)?, length),
+            _ => return None,
+        },
+        TySrc::Tuple(items) if items.len() == 1 => format!("({},)", type_name_text(&items[0])?),
+        TySrc::Tuple(items) => {
+            let written: Vec<String> = items.iter().map(type_name_text).collect::<Option<_>>()?;
+            format!("({})", written.join(", "))
+        }
+        TySrc::Fn { params, ret } => {
+            let written: Vec<String> = params.iter().map(type_name_text).collect::<Option<_>>()?;
+            match **ret {
+                TySrc::Unit => format!("fn({})", written.join(", ")),
+                _ => format!("fn({}) -> {}", written.join(", "), type_name_text(ret)?),
+            }
+        }
+        _ => return None,
+    })
+}
+
+/// The text a `PhantomData<..>` field's `{:?}` writes, or `None` when the field
+/// is not one. Refused when the type argument's name is not in the source: see
+/// `type_name_text`.
+fn phantom_debug_text(holder: &str, ty: &TySrc) -> Result<Option<String>, Refusal> {
+    let Some(inner) = phantom_argument(ty) else { return Ok(None) };
+    match type_name_text(inner) {
+        Some(text) => Ok(Some(text)),
+        None => Err(Refusal::not_built(format!(
+            "a `#[derive(Debug)]` on `{holder}` with a field of type {}: `PhantomData`'s `{{:?}}` writes the name of its type argument as rustc's `type_name` spells it, and this build can write that from the source for a number, a reference, a slice, an array of literal length, a tuple or a pointer — a named type's name carries the crate or module path rustc qualifies it with (`core::option::Option`), which only resolution knows",
+            describe(ty)
+        ))),
+    }
+}
+
 /// Whether `{:?}` writes this type in this build: a leaf the formatter has, or a
 /// container of one.
 fn debug_check(holder: &str, ty: &TySrc) -> Result<(), Refusal> {
@@ -1267,6 +1343,10 @@ fn debug_check(holder: &str, ty: &TySrc) -> Result<(), Refusal> {
             TySrc::Slice { of, .. } => debug_check(holder, of),
             TySrc::Named(_) | TySrc::Path(_) => Ok(()),
             TySrc::App { name, .. } if name == "String" => Ok(()),
+            // `PhantomData<T>` prints its own type argument, which the source has
+            // to spell exactly: `PhantomData<&[u8]>`. Anything whose name only
+            // resolution knows is refused here rather than printed short.
+            _ if phantom_debug_text(holder, ty)?.is_some() => Ok(()),
             // A trait object is written through its vtable, and the floor's
             // formatter has no `Debug` entry point to dispatch: refused by name
             // rather than written as an impl the `{:?}` cannot reach.
@@ -1347,6 +1427,15 @@ fn debug_value(
             }
             TySrc::Ref { of, .. } if !matches!(**of, TySrc::Str) => {
                 debug_value(of, &format!("(*{place})"), lines, depth, names)?;
+            }
+            // `PhantomData<T>`'s `{:?}` is `PhantomData<` + the argument's type
+            // name + `>`: no value is read, because there is none. `debug_check`
+            // has already refused a name the source cannot spell, so the text is
+            // in hand here.
+            _ if phantom_argument(ty).is_some() => {
+                let inner = phantom_argument(ty).expect("a `PhantomData` field");
+                let text = type_name_text(inner).expect("`debug_check` refused the name");
+                lines.push(format!("{pad}f.write_str({:?});", format!("PhantomData<{text}>")));
             }
             _ => lines.push(format!("{pad}write!(f, \"{{:?}}\", {place});")),
         },
