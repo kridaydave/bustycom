@@ -455,13 +455,19 @@ jobs:
           # a branch has no pull request behind it, and `HEAD~1` there is the branch's
           # own previous commit: the rehearsal then read its own history as the change
           # and blamed the branch for the artifacts its parent had emptied.
-          base='${{ github.event.pull_request.base.sha }}'
-          if [ -z "$base" ]; then
-            case '${{ github.event_name }}' in
-              push) base="$(git rev-parse HEAD~1)" ;;
-              *) base="$(git merge-base HEAD origin/master 2>/dev/null || git rev-parse HEAD~1)" ;;
-            esac
-          fi
+          #
+          # Not `github.event.pull_request.base.sha`: that label is the base branch's
+          # tip at the moment the pull request was opened and never moves again, so
+          # every landing since then re-enters the change set as if this branch had
+          # made it. A publisher pull request — whose change set is its five files and
+          # nothing else — then reads as a revert of everything master landed after it
+          # opened, and the one caller this gate exempts is the one it cannot pass.
+          # `merge-base` is where the branch diverged, which is what the pull request's
+          # own diff shows and what this rule is about.
+          case '${{ github.event_name }}' in
+            push) base="$(git rev-parse HEAD~1)" ;;
+            *) base="$(git merge-base HEAD origin/master 2>/dev/null || git rev-parse HEAD~1)" ;;
+          esac
           # The publisher, which is the one caller that may move these files and only
           # these files. Two callers are it: the push job on master, named by its actor;
           # and the `capy/derive` pull request the push job opens when master refuses
