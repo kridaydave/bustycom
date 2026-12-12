@@ -50,6 +50,45 @@ pub use busty_store::BodyId;
 
 pub type LocalId = u32;
 
+/// Whether a written type is the prelude's `core::ffi::CStr`, reached by a path
+/// that names the crate it comes from — `core::ffi::CStr` or `std::ffi::CStr`,
+/// however deep inside an array or an applied type it sits.
+///
+/// A bare `CStr` is not matched: a crate may declare one of its own, and the name
+/// alone cannot tell the two apart. The qualified path cannot be anything but the
+/// prelude's, because `core` and `std` are the shipped modules and a crate cannot
+/// declare one.
+fn names_unsized_cstr(ty: &TySrc) -> bool {
+    match ty {
+        TySrc::Path(segments) => {
+            let (root, rest) = segments.split_first().unwrap();
+            matches!(root.as_str(), "core" | "std")
+                && rest.len() >= 2
+                && matches!(rest[rest.len() - 1].as_str(), "CStr")
+                && rest[..rest.len() - 1].contains(&"ffi".to_owned())
+        }
+        TySrc::Array { elem, .. } => names_unsized_cstr(elem),
+        // A bare slice is unsized whatever its element is, and rustc requires a
+        // slice's element to be sized on top of that: `size_of::<[CStr]>()` is
+        // `E0277` there rather than the 16 a slice's pair of words would give.
+        TySrc::Slice { of, .. } => names_unsized_cstr(of),
+        // A reference is a *value* with a width of its own — rustc's `&CStr` is a
+        // wide pointer, 16 bytes — so a reference to `CStr` is sized and is not
+        // this case. A reference to a *slice* keeps the slice's element rule:
+        // `&[CStr]` is `E0277` in rustc too, while `&[u8]` is 16.
+        TySrc::Ref { of, .. } => match &**of {
+            TySrc::Slice { of: elem, .. } => names_unsized_cstr(elem),
+            _ => false,
+        },
+        // `Option<CStr>` is unsized in rustc and is this case; `Box<CStr>` is not
+        // (`Box` is a pointer, 16 bytes for an unsized pointee, and this build's is
+        // one word), so it is refused by name where the type is built rather than
+        // answered with 8 here.
+        TySrc::App { name, args } => name != "Box" && args.iter().any(names_unsized_cstr),
+        _ => false,
+    }
+}
+
 /// The `Vec` methods `std` has and this build does not. Each is refused by name
 /// under `BUSTY002` — a surface not implemented yet — rather than answered with
 /// `E0599`, "no method named … for `Vec<T>`", which would be a false statement
@@ -1115,6 +1154,8 @@ fn register_environment(
             name: name.to_owned(),
             kind: AdtKind::Struct,
             variants: vec![busty_store::VariantDef { name: String::new(), fields, tuple: true, named: false }],
+            // A tuple this build synthesises has no `repr` to read an alignment from.
+            align: 0,
         },
     );
 }
@@ -4867,6 +4908,15 @@ self.is_place(base)
                     }
                     Ty::Unit => {
                         refusal(self.diags, span, "a `Box` of `()`");
+                        return None;
+                    }
+                    // The prelude's `CStr` is zero-sized here and unsized in
+                    // rustc, and it is the one shape a `Box` of a type with no size
+                    // is refused for: the same rule and the same sentence the
+                    // declaration paths use, so a written type argument meets the
+                    // wall the README states rather than a second, older wording.
+                    Ty::Adt(def) if busty_resolve::is_box_of_unsized(self.store, self.res, def) => {
+                        refusal(self.diags, span, busty_resolve::BOX_OF_UNSIZED);
                         return None;
                     }
                     Ty::Adt(def) if self.res.layout(def).is_some_and(|layout| layout.is_zst()) => {
@@ -13179,6 +13229,7 @@ self.is_place(base)
                 tuple: true,
                 named: false,
             }],
+            align: 0,
         });
         // The env pointer's type: `Ty::Ptr` over the environment's own type, which
         // is what lets a capture be an ordinary `Deref, Field, Deref` place.
@@ -13779,6 +13830,10 @@ self.is_place(base)
         // A zero-sized pointee has no storage to allocate: the written form is
         // refused at registration, and the inferred one (`Box::new(Marker)`) here.
         if let Ty::Adt(def) = pointee {
+            if busty_resolve::is_box_of_unsized(self.store, self.res, def) {
+                refusal(self.diags, span, busty_resolve::BOX_OF_UNSIZED);
+                return Err(());
+            }
             if self.res.layout(def).is_some_and(|layout| layout.is_zst()) {
                 refusal(self.diags, span, "a `Box` of a zero-sized type");
                 return Err(());
@@ -16932,6 +16987,21 @@ self.is_place(base)
                         "`{}` with explicit type arguments (`::<…>`) is not implemented in this build: a built-in constructor is read at the expected type, so it has no instantiation for them to settle",
                         callee.join("::")
                     ),
+                );
+                return Err(());
+            }
+            // An unsized type argument is rustc's `E0277`: every item here carries
+            // rustc's implicit `T: Sized`, and `core::ffi::CStr` is the one type in
+            // the prelude whose body is unsized — rustc's is a slice of `c_char`
+            // behind a reference, and this build has no unsized type to give it one.
+            // `size_of::<CStr>()` and `f::<CStr>()` are refused where rustc refuses
+            // them instead of being answered with the 0 that this build's sized
+            // stand-in would otherwise report.
+            if !type_args.is_empty() && type_args.iter().any(|arg| names_unsized_cstr(arg)) {
+                self.diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    span,
+                    "the size for values of type `[i8]` cannot be known at compilation time: `core::ffi::CStr` is an unsized slice of `c_char`, and a call's type argument is `Sized`".to_owned(),
                 );
                 return Err(());
             }

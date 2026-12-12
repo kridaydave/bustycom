@@ -1257,9 +1257,22 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) -> 
         Ty::Int(int) => (int.bits() / 8).max(1) as u64,
         Ty::Float(FloatTy::F32) => 4,
         Ty::Float(FloatTy::F64) => 8,
-        Ty::Ref { .. }
-        | Ty::PrimRef { .. }
-        | Ty::RawPtr { .. }
+        // A reference to a type with no size is wide: rustc's `&CStr` is a data
+        // pointer beside a length, 16 bytes, and `&T` of a sized type stays one
+        // word. Nothing here can build one, so the width is all a program can read.
+        Ty::Ref { def, .. } => match layouts.iter().find(|(id, _)| *id == def).map(|(_, layout)| layout.no_size) {
+            Some(true) => 16,
+            _ => 8,
+        },
+        // The same rule for a raw pointer: rustc's `*const CStr` is wide.
+        Ty::RawPtr { elem, .. } => match elem.ty() {
+            Ty::Adt(def) => match layouts.iter().find(|(id, _)| *id == def).map(|(_, layout)| layout.no_size) {
+                Some(true) => 16,
+                _ => 8,
+            },
+            _ => 8,
+        },
+        Ty::PrimRef { .. }
         | Ty::RefTo { .. }
         | Ty::Ptr(_)
         | Ty::Box(_)
@@ -1285,7 +1298,11 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) -> 
             // is walked exactly as it is declared and the tag is counted once.
             Some(layout) => {
                 let mut offset = 0u64;
-                let mut align = 1u64;
+                // `#[repr(align(N))]` is a floor on the whole aggregate's
+                // alignment, so it pads the tail as a member of that alignment
+                // would: `struct A { v: u8 }` under `align(16)` is 16 bytes here
+                // exactly as it is in rustc.
+                let mut align = layout.align.max(1);
                 for member in layout.members() {
                     let member_align = align_of(member, layouts, tuples).max(1);
                     align = align.max(member_align);
@@ -1345,9 +1362,13 @@ pub fn align_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) ->
         Ty::Array { elem, .. } => align_of(elem.ty(), layouts, tuples).max(1),
         Ty::Option { elem } => align_of(elem.ty(), layouts, tuples).max(1),
         Ty::Adt(def) => match layouts.iter().find(|(id, _)| *id == def).map(|(_, layout)| layout) {
-            Some(layout) => {
-                layout.members().iter().map(|member| align_of(*member, layouts, tuples).max(1)).max().unwrap_or(1)
-            }
+            Some(layout) => layout
+                .members()
+                .iter()
+                .map(|member| align_of(*member, layouts, tuples).max(1))
+                .max()
+                .unwrap_or(1)
+                .max(layout.align),
             None => 1,
         },
         // An aggregate is as aligned as its most aligned member, and a tuple is one.
@@ -1537,6 +1558,14 @@ pub struct AdtDef {
     pub name: String,
     pub kind: AdtKind,
     pub variants: Vec<VariantDef>,
+    /// The alignment `#[repr(align(N))]` asks for, or 0 for the natural one.
+    ///
+    /// rustc reads `align(N)` as a floor on the type's alignment: the value is
+    /// placed on an N-byte boundary whatever its fields would have asked for.
+    /// Nothing here places a value, so the promise shows up in the two places a
+    /// program can read a layout: `align_of` and `size_of`, and through them the
+    /// containers the type is a member of.
+    pub align: u64,
 }
 
 impl AdtDef {
@@ -1607,6 +1636,18 @@ pub struct VariantLayout {
 pub struct AdtLayout {
     pub has_tag: bool,
     pub variants: Vec<VariantLayout>,
+    /// A floor on the type's alignment from `#[repr(align(N))]`, or 0 for none.
+    /// The members decide the rest, so an aggregate is as aligned as the widest of
+    /// the two.
+    pub align: u64,
+    /// Whether the type's body has no size: rustc's `core::ffi::CStr` is the one,
+    /// and a reference to it is a wide pointer.
+    ///
+    /// The front end cannot spell an unsized struct (a slice field is `E0106`), so
+    /// the prelude's `CStr` is marked here by the driver once the prelude is
+    /// classified. What it changes is the width of a pointer to it: rustc's `&CStr`
+    /// is data and length, 16 bytes, where `&T` of a sized type is 8.
+    pub no_size: bool,
 }
 
 impl AdtLayout {
