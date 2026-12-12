@@ -22,10 +22,10 @@ impl Fixed for Float {
 }
 
 fn main() {
-    let r = 1..=3;
-    println!("{} {} {}", r.start(), r.end(), r.contains(&2));
-    println!("{} {}", (1..=3).contains(&4), (10..=1).is_empty());
+    let r: RangeInclusive<i32> = 1..=3;
+    println!("{} {} {}", *r.start(), *r.end(), r.contains(&2));
+    println!("{} {}", (1..=3i32).contains(&4), (10..=1).is_empty());
     let s = r.clone();
-    println!("{} {}", s.end(), Float::FIXED.contains(&7));
-    println!("{} {}", Float::FIXED.start(), Float::FIXED.contains(&16));
+    println!("{} {}", *s.end(), Float::FIXED.contains(&7));
+    println!("{} {}", *Float::FIXED.start(), Float::FIXED.contains(&16));
 }
