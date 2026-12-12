@@ -146,6 +146,9 @@ comparison. Neither is a discovery.
 | `string_as_bytes` | a `String` passed where `&[u8]` is wanted (`fs::write`): the owned text is its own bytes, written whole |
 | `pattern_moves_payload` | a variant payload bound through a `&` scrutinee binds as `&payload` (rustc's default binding mode), so a field read on the binding goes through the reference; a `Copy` payload still binds by value |
 | `path_attr` | a `#[path = "..."]` module: the file the attribute names, beside the declaring file, is read instead of the by-name search (`name.rs` / `name/mod.rs`) |
+| `derive_generic_parameter` | a `#[derive]` on a generic type writes the trait as each parameter's bound, so the field walk operates through the bound (`self.inner.clone()` on `T: Clone`) at every instantiation |
+| `char_case` | `char::to_lowercase`/`to_uppercase` one-scalar mappings, `char::from_u32` at the range edges and the surrogate gap, and `_` elements in a tuple pattern |
+| `generic_bound_calls` | builtin-trait bounds (`Clone`, `PartialEq`, `Default`, `Debug`) dispatching through a generic receiver, as user traits do |
 
 <!-- /corpus:programs -->
 
@@ -1611,10 +1614,13 @@ Shapes rustc derives and this build refuses **by name** (`BUSTY002`), because th
 impl it would have to write does not compile here — a refusal, not a wrong answer.
 The rule is the field's *leaf*, reached through at most one container:
 
-- **A generic parameter.** `impl<T: Clone> Clone for W<T>` needs a method call
-  through a bound on a *builtin* trait, and this build resolves methods through
-  impls it can see rather than through bounds on undeclared traits. Every derive on
-  `struct W<T>` is refused (`refusals/derive_generic_parameter.rs`).
+- **A generic parameter** was refused here: `impl<T: Clone> Clone for W<T>`
+  needs a method call through a bound on a *builtin* trait, and this build
+  resolved methods through impls it could see rather than through bounds on
+  undeclared traits. Builtin bounds now dispatch through a generic receiver
+  like user traits do — the trait row materialises at the bound with its real
+  signatures, the derive writes the trait as each parameter's bound, and the
+  call settles at the instantiation (`src/bin/derive_generic_parameter.rs`).
 - **A container inside a container**, `Vec<Vec<i64>>` or `Option<Box<T>>`: one
   container at a time is the walk this build writes, because a vector's element
   here is a number, a `bool`, a `char`, a struct or an enum
