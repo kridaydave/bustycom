@@ -2556,7 +2556,10 @@ fn lower_overflow(ctx: &mut FnCtx, dest: Option<&str>, name: &str, args: &[(Ty,O
             // two to eight bytes in a slot that is eight at its floor, so an
             // eight-byte store there runs as many bytes past the slot as the type
             // is wide — into the variable the frame placed next to it, which is the
-            // operand temp a `saturating_*` reads straight afterwards.
+            // operand temp a `saturating_*` reads straight afterwards. R11 is a
+            // safe byte store (`mov [m], r11b`): `op_rm` sets REX.R for register
+            // numbers 8..15, and a byte access to rsi/rdi/rsp/rbp is only spelled
+            // correctly when the REX prefix exists at all.
             ctx.asm.mov_mem_r8(Mem::BaseDisp(RBP,doff+ctx.sz(&ty) as i32), R11);
         }
         return Ok(());
@@ -2612,7 +2615,11 @@ fn lower_overflow(ctx: &mut FnCtx, dest: Option<&str>, name: &str, args: &[(Ty,O
         let doff=ctx.slot(d);
         mask_int(ctx,&ty,RAX);
         ctx.asm.mov_mem_r64(Mem::BaseDisp(RBP,doff), RAX);
-        ctx.asm.mov_mem_r64(Mem::BaseDisp(RBP,doff+ctx.sz(&ty) as i32), R11);
+        // One byte, for the same reason as the narrow path above: what reads the
+        // flag reads a field, and a wider store than the field is a write the
+        // neighbouring slot never asked for. R11 again, so the encoding rule in
+        // the comment there applies to this store too.
+        ctx.asm.mov_mem_r8(Mem::BaseDisp(RBP,doff+ctx.sz(&ty) as i32), R11);
     }
     Ok(())
 }
@@ -2719,7 +2726,16 @@ fn lower_overflow128_full(ctx: &mut FnCtx, dest: Option<&str>, name: &str, args:
         }
         _ => return Err(format!("overflow128 {step}")),
     }
-    if let Some(d)=dest { store128_pair(ctx,d); let doff=ctx.slot(d); ctx.asm.mov_mem_r64(Mem::BaseDisp(RBP,doff+16), RSI); }
+    if let Some(d)=dest {
+        store128_pair(ctx,d);
+        let doff=ctx.slot(d);
+        // One byte, like the narrow path, and moved out of RSI first: a byte
+        // access to rsi is only `sil` with the REX prefix, which `op_rm` emits
+        // for register numbers 8..15 and not for this one — without it the same
+        // ModRM byte names `dh`, and the store wrote the value's high word.
+        ctx.mov_to_reg(R11, RSI);
+        ctx.asm.mov_mem_r8(Mem::BaseDisp(RBP,doff+16), R11);
+    }
     Ok(())
 }
 
