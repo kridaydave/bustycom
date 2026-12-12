@@ -1930,8 +1930,15 @@ impl Builder<'_> {
                 // payload owns something — a counted handle is the case — that is
                 // the frame's to release once the tag has been read.
                 let ty = value.ty;
-                let owned = !self.is_place_expr(value) && owns_something(self.store, ty);
-                let value = self.lower_expr(value)?;
+                let is_place = self.is_place_expr(value);
+                let owned = !is_place && owns_something(self.store, ty);
+                // Reading a tag is a borrow of the value, not a move out of it: a
+                // binding whose option is asked `is_some` still owns its payload,
+                // and the end of its scope is still what releases it.
+                let value = match value.kind {
+                    TExprKind::Local(local) if is_place => Operand::Copy(Local(local)),
+                    _ => self.lower_expr(value)?,
+                };
                 let temp = self.temp(Ty::Bool);
                 self.assign(temp, Rvalue::OptionTag { value, negated: *negated });
                 if owned {
