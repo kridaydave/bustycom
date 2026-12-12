@@ -1587,21 +1587,28 @@ because they are runtime behaviour this layer deliberately does not implement:
   - **Only `&dyn Trait` and `Box<dyn Trait>` are nameable.** `dyn Trait` by value
     has no size and is refused with rustc's E0277 (`refusals/dyn_by_value.rs`).
 
-- **`core::arch::x86_64`'s vector types are width-exact and nothing else.**
+- **`core::arch::x86_64`'s vector types are their layout and nothing else.**
   `__m128i`, `__m256i`, `__m128` and `__m128d` exist so a crate's import of one
   resolves and a field, an element or an associated type may name one, and each is
-  the width rustc's `#[repr(simd)]` version has, so `size_of` agrees
-  (`core_arch_vector_widths`). They are 8-byte aligned here where rustc's are 16 —
-  this build has no 16-byte-aligned type — and no operation on one exists: no
+  what rustc's `#[repr(simd)]` version is: the same fields, so `size_of` and
+  `align_of` answer 16/32/16/16 here and there and a struct holding one is padded
+  and aligned identically (`core_arch_vector_widths`, `core_arch_vector_alignment`).
+  No operation on one exists: no
   intrinsic is declared, because a scalar emulation wearing the name of an
   instruction is a silent miscompile and a clean refusal is not, and
   `#[target_feature(enable = "sse2")]`, which every vector kernel in these crates
   is gated on, is refused by name for the same reason. A crate whose SIMD path is
   behind that attribute therefore stops where it asks for the feature.
-- **`core::ffi` has `CStr` as a name and not a value**, reached as `std::ffi::CStr`
-  too, and the two are one type (`core_arch_ffi_std_paths`). rustc's is an unsized
-  slice of bytes behind a reference and this build has no unsized type beyond
-  `str`, so a `CStr` field is refused by name and no operation on one is declared.
+- **`core::ffi::CStr` has no size**, reached as `std::ffi::CStr` too, and the two
+  are one type (`core_arch_ffi_std_paths`). rustc's is an unsized slice of bytes
+  behind a reference and this build has no unsized type beyond `str`, so a `CStr`
+  is a name and not a value: a `CStr` field is refused by name, no operation on one
+  is declared, and a call whose *written* type argument is `core::ffi::CStr` or
+  `std::ffi::CStr` — bare or inside an array or an applied type — is rustc's
+  `E0277` ("the size for values of type `CStr` cannot be known at compilation
+  time") rather than the 0 this build's sized stand-in would report
+  (`errors/cstr_has_no_size`). A bare `CStr` name is not matched, because a crate
+  may declare its own; the qualified path is what identifies the prelude's.
   The scalar aliases rustc's `core::ffi` carries (`c_int`, `c_long`, `c_char`, …)
   are absent because each is a `pub type` and a type alias is refused by name here;
   they are the C ABI's sizes on this target and cannot be spelled another way.

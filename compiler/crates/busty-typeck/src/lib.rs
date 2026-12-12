@@ -50,6 +50,30 @@ pub use busty_store::BodyId;
 
 pub type LocalId = u32;
 
+/// Whether a written type is the prelude's `core::ffi::CStr`, reached by a path
+/// that names the crate it comes from — `core::ffi::CStr` or `std::ffi::CStr`,
+/// however deep inside an array or an applied type it sits.
+///
+/// A bare `CStr` is not matched: a crate may declare one of its own, and the name
+/// alone cannot tell the two apart. The qualified path cannot be anything but the
+/// prelude's, because `core` and `std` are the shipped modules and a crate cannot
+/// declare one.
+fn names_unsized_cstr(ty: &TySrc) -> bool {
+    match ty {
+        TySrc::Path(segments) => {
+            let (root, rest) = segments.split_first().unwrap();
+            matches!(root.as_str(), "core" | "std")
+                && rest.len() >= 2
+                && matches!(rest[rest.len() - 1].as_str(), "CStr")
+                && rest[..rest.len() - 1].contains(&"ffi".to_owned())
+        }
+        TySrc::Array { elem, .. } => names_unsized_cstr(elem),
+        TySrc::Ref { of, .. } | TySrc::Slice { of, .. } => names_unsized_cstr(of),
+        TySrc::App { args, .. } => args.iter().any(names_unsized_cstr),
+        _ => false,
+    }
+}
+
 /// The `Vec` methods `std` has and this build does not. Each is refused by name
 /// under `BUSTY002` — a surface not implemented yet — rather than answered with
 /// `E0599`, "no method named … for `Vec<T>`", which would be a false statement
@@ -934,6 +958,8 @@ fn register_environment(
             name: name.to_owned(),
             kind: AdtKind::Struct,
             variants: vec![busty_store::VariantDef { name: String::new(), fields, tuple: true, named: false }],
+            // A tuple this build synthesises has no `repr` to read an alignment from.
+            align: 0,
         },
     );
 }
@@ -12747,6 +12773,7 @@ self.is_place(base)
                 tuple: true,
                 named: false,
             }],
+            align: 0,
         });
         // The env pointer's type: `Ty::Ptr` over the environment's own type, which
         // is what lets a capture be an ordinary `Deref, Field, Deref` place.
@@ -16498,6 +16525,21 @@ self.is_place(base)
                         "`{}` with explicit type arguments (`::<…>`) is not implemented in this build: a built-in constructor is read at the expected type, so it has no instantiation for them to settle",
                         callee.join("::")
                     ),
+                );
+                return Err(());
+            }
+            // An unsized type argument is rustc's `E0277`: every item here carries
+            // rustc's implicit `T: Sized`, and `core::ffi::CStr` is the one type in
+            // the prelude whose body is unsized — rustc's is a slice of `c_char`
+            // behind a reference, and this build has no unsized type to give it one.
+            // `size_of::<CStr>()` and `f::<CStr>()` are refused where rustc refuses
+            // them instead of being answered with the 0 that this build's sized
+            // stand-in would otherwise report.
+            if !type_args.is_empty() && type_args.iter().any(|arg| names_unsized_cstr(arg)) {
+                self.diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    span,
+                    "the size for values of type `CStr` cannot be known at compilation time: a call's type argument is `Sized`, and `core::ffi::CStr` is not".to_owned(),
                 );
                 return Err(());
             }

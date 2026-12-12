@@ -206,21 +206,21 @@ pub mod core {
     /// in these crates is gated on — by name, so a crate that owns an SSE2 kernel
     /// stops where it asks for the feature rather than where it calls through it.
     ///
-    /// Each type is the width rustc's `#[repr(simd)]` version has, so
-    /// `size_of::<__m128i>()` answers 16 in both compilers. Alignment differs:
-    /// rustc's is 16-byte aligned and these are 8, because this build has no
-    /// 16-byte-aligned type. The fields are private and no constructor exists, so
-    /// no value of one can be built, loaded or stored here except by
+    /// Each type is what rustc's `#[repr(simd)]` version is: the same width and
+    /// the same alignment, from the same fields, so `size_of` and `align_of` answer
+    /// 16, 32, 16 and 16 in both compilers and a struct that holds one is padded
+    /// and aligned identically. The fields are private and no constructor exists,
+    /// so no value of one can be built, loaded or stored here except by
     /// `mem::transmute`, which is byte order for byte order.
     pub mod arch {
         pub mod x86_64 {
-            #[repr(C)]
+            #[repr(C, align(16))]
             pub struct __m128i {
                 lo: i64,
                 hi: i64,
             }
 
-            #[repr(C)]
+            #[repr(C, align(32))]
             pub struct __m256i {
                 a: i64,
                 b: i64,
@@ -228,7 +228,7 @@ pub mod core {
                 d: i64,
             }
 
-            #[repr(C)]
+            #[repr(C, align(16))]
             pub struct __m128 {
                 a: f32,
                 b: f32,
@@ -236,7 +236,7 @@ pub mod core {
                 d: f32,
             }
 
-            #[repr(C)]
+            #[repr(C, align(16))]
             pub struct __m128d {
                 a: f64,
                 b: f64,
@@ -6760,8 +6760,9 @@ mod tests {
             "pub fn one() -> u8 { 1 }\n",
             "#[repr(C)]\n",
             "pub struct Pair { a: u8, b: u32 }\n",
-            // An explicit alignment is a promise about an address, and nothing in
-            // this language observes one: accepted and said out loud.
+            // An explicit alignment is honoured: `align_of` and `size_of` answer a
+            // type's layout here, so the promise is carried onto the ADT (and
+            // through it to every container of one) rather than dropped as a hint.
             "#[repr(C, align(8))]\n",
             "pub struct Aligned { a: u8, b: u32 }\n",
             // An integer repr on an enum asks for a narrower tag than the
@@ -6779,7 +6780,15 @@ mod tests {
         let inv = inv_for(&path, "--crate-type lib --emit=metadata");
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
-        for named in ["#[inline]", "#[allow(unused)]", "#[rustfmt::skip]", "#[repr(C , align (8))]", "#[repr(u8)]"] {
+        // `align(8)` is the one attribute above that is *not* said out loud: it is
+        // honoured, and a warning here would be the old claim that this build does
+        // not read an alignment.
+        assert!(
+            !s.diags.items().iter().any(|d| d.message.contains("align")),
+            "an alignment is honoured rather than reported: {:?}",
+            s.diags.items()
+        );
+        for named in ["#[inline]", "#[allow(unused)]", "#[rustfmt::skip]", "#[repr(u8)]"] {
             assert!(
                 s.diags.items().iter().any(|d| d.level == busty_diag::Level::Warning && d.message.contains(named)),
                 "{named} is accepted and said out loud: {:?}",
