@@ -1658,18 +1658,20 @@ impl Builder<'_> {
                 // the value's owner until the store, unless it was moved out.
                 let target = place.local;
                 let whole_binding = place.projections.is_empty();
-                let target_owns = self
-                    .mir
-                    .locals
-                    .get(target.0 as usize)
-                    .copied()
-                    .is_some_and(|ty| owns_something(self.store, ty) || owns_buffer(ty));
+                let target_ty = self.mir.locals.get(target.0 as usize).copied();
+                let target_owns = target_ty
+                    .is_some_and(|ty| owns_something(self.store, ty) || owns_buffer(ty) || option_owns(self.store, ty));
                 if whole_binding && target_owns {
                     // A binding that was moved out of holds nothing: its new owner
                     // drops it, and freeing it here as well is a double free
-                    // (`let q = *b; b = Box::new(..);`).
+                    // (`let q = *b; b = Box::new(..);`). An `Option` binding
+                    // releases the payload behind its tag, not the option itself,
+                    // which has no glue (`o = None` drops what `o` held).
                     let flag = self.flag_of(target);
-                    self.drop_if_held(place.clone(), flag);
+                    match target_ty {
+                        Some(Ty::Option { elem }) => self.drop_option_if_held(target, elem, flag),
+                        _ => self.drop_if_held(place.clone(), flag),
+                    }
                     self.assign(target, Rvalue::Use(value));
                     // A store puts a value back into a binding that was moved out
                     // of.

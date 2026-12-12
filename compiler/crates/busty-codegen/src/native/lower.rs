@@ -1308,6 +1308,16 @@ fn lower_define_pass(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str,
         // scalar is moved as a full register: a four-byte struct is stored and
         // loaded as eight bytes, so the slot it lives in is at least eight wide
         // and the store cannot reach into its neighbour's.
+        //
+        // That width is load-bearing twice over, and it hides defects as well as
+        // it prevents them. It is why the native arm of `f32::to_bits` was right
+        // while emitting `store i64` into an `alloca i32`: the four extra bytes
+        // landed in this slot's own padding, so nothing observed the overrun. And
+        // it is why an over-wide store from an overflow-flag path overran into a
+        // *neighbouring* slot rather than past the frame. A slot-size floor is not
+        // a store-width check: the emitter must store at the destination's own
+        // type, and a check of that belongs where the store is emitted, compared
+        // against the pointee's size rather than this floored one.
         let al = al.max(1);
         *frame = ((*frame + al as i64 - 1) / al as i64) * al as i64 + sz.max(8) as i64;
         // slot offset = -(*frame) gives [rbp - frame] as base of variable (size bytes)
