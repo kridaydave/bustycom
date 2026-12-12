@@ -21,5 +21,10 @@
 #
 #   <case> <code>
 #
+# `code` is always `BUSTY002`, the code for a surface this build does not
+# implement. `BUSTY001` is an internal invariant — a compiler bug — so a line that
+# named it would let a defect through as a ceiling, and `scripts/llvm_arm_verdicts.py`
+# rejects such a line.
+#
 # Nothing is listed: the two pass-cases the arm refuses today are the ones master's
 # floor already allows (`crate/enum_variant_payload.rs`, `slice/empty_println.rs`).

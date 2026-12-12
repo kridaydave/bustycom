@@ -22,7 +22,10 @@ it holds two clauses, both keyed by case:
   the lane still reports green. That is the shape a lane of this kind has to close:
   a refusal looks like a result, and the user gets no program. A ceiling entry the
   arm stops refusing is red until its line is removed, so the allowance can only
-  shrink.
+  shrink. A ceiling entry's code must be `BUSTY002`, the surface code: `BUSTY001`
+  is an internal invariant, so a ceiling that named it would file a compiler bug as
+  a result. A record row whose `kind` is missing or unknown is red rather than
+  exempt, because a row with no kind cannot be held to this clause at all.
 
 The floor is read out of git (master's copy, because a branch's is its base's) and
 the two lists are read from the tree (a branch that fixes a case removes its line
@@ -43,6 +46,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 KNOWN = "conformance/llvm-backend-known-failures.txt"
 CEILING = "conformance/llvm-backend-refusal-ceiling.txt"
 FLOOR = "conformance/floor.json"
+KINDS = ("pass", "refuse", "error")
+SURFACE_CODE = "BUSTY002"
 
 
 def master_text(path, ref):
@@ -101,10 +106,25 @@ def check(record, known, exempt, ceiling, min_cases):
         problems.append("the corpus assembled %d cases, fewer than master's floor of %d: this run is "
                         "not a verdict on the corpus" % (totals.get("cases", 0), min_cases))
 
+    for case, (code,) in ceiling.items():
+        # A ceiling is the backend declining a surface, so its code is the surface
+        # code. `BUSTY001` is an internal invariant — a compiler bug — and a ceiling
+        # that named it would file the bug as a result the floor counts.
+        if code != SURFACE_CODE:
+            problems.append("%s names %s in %s: a ceiling is only ever the surface code %s, and this would "
+                            "allow a compiler bug through as a ceiling"
+                            % (case, code, CEILING, SURFACE_CODE))
+
     failed = set()
     ceilings_refused = set()
     for row in record.get("cases") or []:
         case = row.get("case", "")
+        # A row with no kind cannot be held to the pass-case clause, and silently
+        # skipping it would retire the clause for every row that lost its kind.
+        if row.get("kind") not in KINDS:
+            problems.append("%s has no usable kind (%r): a row with no kind cannot be held to the "
+                            "refusal clause, so it is an error rather than a silent exemption"
+                            % (case, row.get("kind")))
         if row.get("verdict") == "failed":
             failed.add(case)
             got = (row.get("reason") or "", signature(row))
@@ -153,7 +173,7 @@ def mutate():
     """Feed doctored records through both clauses; every one must be caught."""
     known = {"c/fails.rs": ("wrong-code", "code:BUSTY001")}
     exempt = {"c/exempt.rs": "BUSTY002"}
-    ceiling = {"c/ceiling.rs": ("BUSTY002",)}
+    ceiling = {"c/ceiling.rs": (SURFACE_CODE,)}
     base = {"totals": {"cases": 10, "passed": 8, "refused": 1, "failed": 1},
             "cases": [row("c/fails.rs", "failed", status="refused", code="BUSTY001", exit_code=None, reason="wrong-code"),
                       row("c/exempt.rs", "refused", status="refused", code="BUSTY002", exit_code=None),
@@ -161,8 +181,9 @@ def mutate():
                       row("c/ok.rs", "passed")]}
     trials = []
 
-    def trial(name, record, expected):
-        problems = check(record, known, exempt, ceiling, 5)
+    def trial(name, record, expected, ceiling_list=None, known_list=None):
+        problems = check(record, known if known_list is None else known_list, exempt,
+                         ceiling if ceiling_list is None else ceiling_list, 5)
         hit = any(expected in problem for problem in problems)
         trials.append((name, hit, problems))
 
@@ -188,6 +209,15 @@ def mutate():
     healed_ceiling = json.loads(json.dumps(base))
     healed_ceiling["cases"][2] = row("c/ceiling.rs", "passed")
     trial("a ceiling the arm stopped refusing", healed_ceiling, "c/ceiling.rs is listed as a refusal")
+    bug_ceiling = json.loads(json.dumps(base))
+    bug_ceiling["cases"].append(row("c/bug.rs", "refused", status="refused", code="BUSTY001", exit_code=None))
+    trial("a ceiling that names the internal invariant", bug_ceiling, "c/bug.rs names BUSTY001",
+          ceiling_list={"c/ceiling.rs": (SURFACE_CODE,), "c/bug.rs": ("BUSTY001",)})
+    kindless = json.loads(json.dumps(base))
+    no_kind = row("c/kindless.rs", "refused", status="refused", code=SURFACE_CODE, exit_code=None)
+    del no_kind["kind"]
+    kindless["cases"].append(no_kind)
+    trial("a refused row with no kind", kindless, "c/kindless.rs has no usable kind")
 
     caught = 0
     for name, hit, problems in trials:
