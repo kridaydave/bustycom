@@ -1253,6 +1253,22 @@ impl Resolution {
         self.floor.contains(&module)
     }
 
+    /// Whether an item was declared in the floor — the `core`/`std`/`alloc`
+    /// surface this compiler ships rather than one the crate declares. The floor
+    /// holds every module under a shipped root, but only a root is pushed as a
+    /// module of its own by [`register_floor`], so the walk goes up through the
+    /// parents.
+    pub fn names_a_floor_item(&self, def: DefId) -> bool {
+        let mut at = Some(self.module_of(def));
+        while let Some(module) = at {
+            if self.is_floor(module) {
+                return true;
+            }
+            at = self.module(module).parent;
+        }
+        false
+    }
+
     /// The module an item was declared in. An item this table does not know (a
     /// def the caller made up) reads as the crate root, which is where a
     /// resolution that never happened has to start.
@@ -2201,6 +2217,22 @@ impl Resolution {
                     other => other,
                 };
             }
+            // An option's payload substitutes like any other type, and
+            // `Option<Self::Item>` is how every iterator's `next` is declared:
+            // a binding written `type Item = I::Item` normalises to the type the
+            // instantiation selects (`Option<Counter::Item>` is `Option<u32>`),
+            // which is what the empty-argument return below would have skipped.
+            Ty::Option { elem } => {
+                let inner = self.subst_shape(store, elem.ty(), args);
+                return match inner {
+                    Ty::Ref { def, mutable } => Ty::OptRef { elem: ElemTy::Adt(def), mutable },
+                    Ty::PrimRef { elem, mutable } => Ty::OptRef { elem, mutable },
+                    other => match ElemTy::of(other) {
+                        Some(elem) => Ty::Option { elem },
+                        None => ty,
+                    },
+                };
+            }
             _ => {}
         }
         if args.is_empty() {
@@ -2434,6 +2466,15 @@ impl Resolution {
         // names is a different trait, and the row says which is which.
         if let Some(declared) = self.trait_of(trait_def) {
             if declared.builtin && prelude_trait_name(&declared.name) {
+                return true;
+            }
+            // A prelude trait the compiler ships as *source* rather than a
+            // synthesised row: `Iterator`, `IntoIterator` and `FromIterator` are
+            // declared in the spliced `core`, so the `builtin` row above misses
+            // them and rustc's prelude still puts them in scope everywhere. The
+            // floor is what says the declaration is the shipped one and not a
+            // crate's trait of the same name.
+            if prelude_trait_name(&declared.name) && self.names_a_floor_item(trait_def) {
                 return true;
             }
             // The language's own traits — `Drop`, `Deref`, `DerefMut` — are reached
@@ -2859,17 +2900,17 @@ impl Resolution {
     /// that wrote the bound, applying to the bound's own `Ty::Param`s.
     pub fn implements_args(&self, ty: Ty, trait_def: DefId, args: &[Ty], own: &[GenericParam], subst: &[Ty]) -> bool {
         let ty = ty_matched(self, ty);
-        // `IntoIterator` has no `impl` blocks here and needs none: the shapes its
-        // `for` lowering walks are the ones the trait is implemented for, and this
-        // is the same list `builtin_iter_item` yields items for.
-        if self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "IntoIterator") {
-            return self.builtin_iter_item(ty).is_some();
-        }
-        // `Iterator` likewise: the vector a chain collects into is this
-        // build's materialised iterator, so it implements the trait its
-        // consumers (`next`, the adapters) are answered from.
-        if self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "Iterator") {
-            return self.builtin_iter_item(ty).is_some();
+        // `Iterator`/`IntoIterator` carry an impl without an `impl` block for the
+        // shapes this build's iterators are: the vector a chain collects into, and
+        // the `Vec`/`[T; N]` a `for` lowers. That answer is a shortcut, not the
+        // whole trait: a crate declares `impl Iterator for Counter` and
+        // `impl<I: Iterator> Iterator for Backwards<I>` like any other impl, and a
+        // bound naming `Iterator` is a question about those rows. So the shape
+        // answers true, and everything else falls through to the impls below.
+        if self.builtin_iter_item(ty).is_some()
+            && self.traits.iter().any(|decl| decl.def == trait_def && matches!(decl.name.as_str(), "Iterator" | "IntoIterator"))
+        {
+            return true;
         }
         // `Cow<str>: Display`: the checker's `CowView` answers a format
         // argument holding one, and no declared body can write that view,

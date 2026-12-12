@@ -2128,6 +2128,12 @@ struct Checker<'a> {
     /// Whether a refusal has already been reported for this expression, so the
     /// name-not-found error that would follow it is not printed as a second cause.
     suppressed: bool,
+    /// The impl bound that stopped the last method lookup: `Wrap<Plain>` names
+    /// `impl<T: Clone> Wrap<T>` and `Plain: Clone` is what does not hold. The
+    /// method exists, so saying no method was found would be false about a
+    /// program that declares one; [`Lookup::Missing`] is reported as rustc's
+    /// "its trait bounds were not satisfied" instead.
+    bound_failure: Option<(String, String, String)>,
     /// Every closure this body created, so their capture types can be resolved once
     /// the body's own inference has settled. A capture taken before its variable's
     /// type was known would otherwise lay its environment field out at the wrong
@@ -2651,6 +2657,7 @@ impl<'a> Checker<'a> {
             closure: None,
             inner_closures: Vec::new(),
             suppressed: false,
+            bound_failure: None,
             no_move: false,
             param_reads: Vec::new(),
             created_closures: Vec::new(),
@@ -9013,6 +9020,10 @@ self.is_place(base)
     }
 
     fn applicable_method(&mut self, ty: Ty, name: &str, span: Span, needs_receiver: bool) -> Lookup {
+        // A bound that stops *this* lookup, not one an earlier lookup met: the
+        // candidates below may each be rejected for a different reason, and only
+        // this question's answer is reported.
+        self.bound_failure = None;
         let mut candidates: Vec<busty_resolve::Method> = self
             .res
             .candidates(ty, name)
@@ -9217,7 +9228,28 @@ self.is_place(base)
             return false;
         }
         let resolved: Vec<Ty> = vars.iter().map(|var| self.settled(*var)).collect();
-        self.res.bounds_hold(&method.impl_params, &resolved)
+        if self.res.bounds_hold(&method.impl_params, &resolved) {
+            return true;
+        }
+        // The receiver is one this impl's own self type is for — the method
+        // exists and the bounds are what do not hold. Which one, and for which
+        // argument, is the sentence the call reports.
+        if self.bound_failure.is_none() {
+            'params: for (index, param) in method.impl_params.iter().enumerate() {
+                let arg = resolved.get(index).copied().unwrap_or(Ty::Unit);
+                for (bound, bound_args) in self.res.param_bounds(param) {
+                    if !self.res.bound_holds_in(arg, bound, bound_args, &resolved) {
+                        self.bound_failure = Some((
+                            method.name.clone(),
+                            self.res.ty_name(arg),
+                            self.res.bound_name(bound, bound_args, &method.impl_params),
+                        ));
+                        break 'params;
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Whether this type is a template named without its arguments — `Outer` rather
@@ -11404,6 +11436,13 @@ self.is_place(base)
                     return Err(());
                 }
                 Lookup::Missing => {
+                    // The impl the receiver is for declares this method and one of
+                    // its bounds does not hold: rustc's E0599 says the method exists
+                    // "but its trait bounds were not satisfied", and naming no
+                    // method at all would be false about a program that declares
+                    // one. Taken before the `Deref` attempts below, which each run a
+                    // lookup of their own and would overwrite the answer.
+                    let bound_failure = self.bound_failure.take();
                     // A sequence's own `len`/`is_empty` are built in rather than
                     // declared, and the fast path that answers them runs before this
                     // loop, on the receiver as written. A receiver that reached
@@ -11470,6 +11509,22 @@ self.is_place(base)
                             self.diags,
                             name_span,
                             "a method more than one wrapper deep through a user `Deref`",
+                        );
+                        return Err(());
+                    }
+                    if let Some((method, arg, bound)) = bound_failure {
+                        // The receiver as it is *after* the failed unification: the
+                        // impl's self type is what settled its open arguments, and
+                        // naming `Backwards<{generic}>` would hide the type rustc
+                        // names and the argument the sentence is about.
+                        let named = self.settled(base_ty);
+                        self.diags.error(
+                            Code::NO_METHOD,
+                            name_span,
+                            format!(
+                                "the method `{method}` exists for {}, but its trait bounds were not satisfied: `{arg}: {bound}` does not hold",
+                                self.res.type_kind_name(named)
+                            ),
                         );
                         return Err(());
                     }
@@ -14338,6 +14393,7 @@ self.is_place(base)
             frozen: Vec::new(),
             frozen_roots: Vec::new(),
             suppressed: false,
+            bound_failure: None,
             no_move: false,
             param_reads: self.param_reads.clone(),
             created_closures: Vec::new(),
