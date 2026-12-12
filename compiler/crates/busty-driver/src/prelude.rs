@@ -103,7 +103,17 @@ pub mod std {
         fn __busty_release<T>(value: T) {
             loop {}
         }
+
+        // rustc declares the rest of this module in `core::mem` and re-exports it
+        // here, so a crate reaches `std::mem::size_of` and `core::mem::size_of` for
+        // the same function. `drop` stays declared above rather than re-exported
+        // because its body is this module's own.
+        pub use crate::core::mem::{align_of, forget, replace, size_of, size_of_val, swap, take, MaybeUninit};
     }
+
+    /// `std::hint`: rustc re-exports `core::hint`, which is where this build
+    /// declares `unreachable_unchecked`.
+    pub use crate::core::hint;
 
     pub mod sync {
         pub mod atomic {
@@ -671,6 +681,11 @@ pub mod std {
     }
 
     pub mod alloc {
+        /// `std::alloc::Layout`: rustc declares it in `core::alloc` and re-exports
+        /// it here and in `alloc::alloc`; this build declares it once, beside the
+        /// allocator that allocates with it, so the three paths are one type.
+        pub use crate::__busty_alloc_crate::alloc::Layout;
+
         pub mod borrow {
             /// `alloc::borrow::Cow`: a borrowed or owned `B`, spelled by its
             /// tag byte. rustc's `Cow` is an enum with the borrow in the
@@ -707,6 +722,20 @@ pub mod std {
 
     pub mod borrow {
         pub use crate::std::alloc::borrow::Cow;
+    }
+
+    /// `std::num`: rustc re-exports `core::num` here, and a crate reaches the
+    /// wrappers through whichever of the two paths it writes. The items stay
+    /// declared in `core::num`, so `std::num::Wrapping` and `core::num::Wrapping`
+    /// are one type rather than two that happen to share a shape.
+    pub mod num {
+        pub use crate::core::num::{NonZeroU64, NonZeroUsize, Wrapping};
+    }
+
+    /// `std::string`: the one item rustc re-exports from `alloc::string` into this
+    /// module. `String` itself is a builtin of this build, reached by its own path.
+    pub mod string {
+        pub use crate::__busty_alloc_crate::string::ToString;
     }
 
     pub mod io {

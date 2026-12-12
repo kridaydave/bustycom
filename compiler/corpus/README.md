@@ -1419,6 +1419,19 @@ because they are runtime behaviour this layer deliberately does not implement:
   crate that never mentions `std` emits no standard library objects at all.
   `Option`, `Result` and the two item `std::mem::drop` live here as well, each
   inside the module a program writes them through.
+  A name rustc declares at one path and re-exports at another is declared once
+  here and re-exported, never copied: `core::result::Result` is a `pub use` of
+  `std::result::Result`, `core::sync::atomic` re-exports the five atomics and
+  `Ordering` from `std::sync::atomic`, `std::num` re-exports `core::num`'s
+  `Wrapping` and `NonZero` types, `core::alloc::Layout` and `std::alloc::Layout`
+  are the `alloc::alloc` one, and `std::string::ToString` is the one under the
+  alloc crate. A re-export names the same `DefId`; that is what makes
+  `use core::result::Result;` bind the prelude's own `Result` rather than a second
+  type spelled the same, and `conformance/corpus/crate/core_result_same_type.rs`
+  crosses the spellings in one program to hold it. `core::option::Option` is
+  deliberately still refused by name: `Option` exists here twice — the declared
+  enum and the builtin tag-and-payload — and importing the name binds the enum,
+  which does not unify with a `Some(..)` value (TBE-414).
 - **`std::sync` excludes nothing and runs no destructors.** Every program in this
   corpus is single-threaded, so what the sync types buy here is ordering, not
   concurrency, and the build says so rather than pretending:

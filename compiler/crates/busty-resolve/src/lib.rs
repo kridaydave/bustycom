@@ -4585,8 +4585,8 @@ fn register_module(
 /// crate's own `Vec` shadows the builtin.
 const CORE_FLOOR: &[&str] = &[
     "any", "alloc", "array", "ascii", "borrow", "boxed", "cell", "char", "clone", "cmp", "convert", "ffi", "fmt",
-    "hash", "hint", "iter", "marker", "mem", "num", "ops", "option", "ptr", "result", "slice", "str", "string",
-    "sync", "task", "vec", "f32", "f64", "time", "net",
+    "hash", "hint", "iter", "marker", "mem", "num", "ops", "option", "panic", "ptr", "result", "slice", "str",
+    "string", "sync", "task", "time", "vec", "f32", "f64", "net",
 ];
 
 /// The modules of `std` this build ships. `std` re-exports every `core` module
@@ -4594,8 +4594,9 @@ const CORE_FLOOR: &[&str] = &[
 /// name is still a module of its own here, because this build has no re-export of
 /// a whole module to give it.
 const STD_FLOOR: &[&str] = &[
-    "any", "alloc", "array", "ascii", "borrow", "boxed", "cell", "char", "clone", "cmp", "collections", "convert",
-    "env", "error", "ffi", "fmt", "fs", "hash", "hint", "io", "iter", "marker", "mem", "net", "num", "ops", "os",
+    "any", "alloc", "array", "ascii", "backtrace", "borrow", "boxed", "cell", "char", "clone", "cmp", "collections",
+    "convert", "env", "error", "ffi", "fmt", "fs", "hash", "hint", "io", "iter", "marker", "mem", "net", "num", "ops",
+    "os",
     "option", "panic", "path", "prelude", "process", "ptr", "result", "slice", "str", "string", "sync", "task",
     "thread", "time", "vec", "f32", "f64",
 ];
@@ -4626,15 +4627,8 @@ fn register_floor(store: &mut Store, res: &mut Resolution) {
             // `E0428`). It is a floor root for the same reason a created one is:
             // a name inside it that this build has not built is a surface it
             // still owes the crate, not a name the crate mistyped.
-            Some(root) => {
-                res.floor.push(root);
-                root
-            }
-            None => {
-                let root = push_floor_module(res, CRATE_ROOT, root_name);
-                res.floor.push(root);
-                root
-            }
+            Some(root) => root,
+            None => push_floor_module(res, CRATE_ROOT, root_name),
         };
         for name in children {
             // `core::ops` is a module the spliced floor source declares and this
@@ -4655,7 +4649,6 @@ fn register_floor(store: &mut Store, res: &mut Resolution) {
                 continue;
             }
             let child = push_floor_module(res, root, name);
-            res.floor.push(child);
             res.modules.modules[root as usize].children.push(Child {
                 name: store.intern_str(name),
                 module: child,
@@ -4663,6 +4656,14 @@ fn register_floor(store: &mut Store, res: &mut Resolution) {
                 imported: false,
             });
         }
+        // Every module below a shipped root is the floor, not only the ones this
+        // table creates: the prelude source beside it declares `core::cmp`,
+        // `core::num` and the rest, and a name missing from any of them is a
+        // surface this build owes rather than a name the crate mistyped. Marking
+        // only the created modules made `core::cmp::Reverse` answer `E0432
+        // unresolved import` while `core::option::Option` — in a module this table
+        // *did* create — answered with the named refusal, for the same kind of gap.
+        mark_floor(res, root);
         res.floor_roots.push((root_name.to_owned(), root));
     }
 }
@@ -4686,10 +4687,9 @@ fn push_floor_module(res: &mut Resolution, parent: ModuleId, name: &str) -> Modu
 /// build does not declare inside it is reported as a surface it owes rather than
 /// as a name the crate mistyped.
 fn mark_floor(res: &mut Resolution, module: ModuleId) {
-    if res.floor.contains(&module) {
-        return;
+    if !res.floor.contains(&module) {
+        res.floor.push(module);
     }
-    res.floor.push(module);
     let children: Vec<ModuleId> = res.module(module).children.iter().map(|child| child.module).collect();
     for child in children {
         mark_floor(res, child);
