@@ -3921,17 +3921,8 @@ impl<'a> Checker<'a> {
         let broken = self.res.broken_assoc_bounds(self.store, &params, args);
         let Some((arg, trait_def, name, want, found)) = broken.into_iter().next() else { return true };
         self.res.reported_assoc = Some((arg, trait_def, name.clone()));
-        let trait_name = self.res.trait_name(self.store, trait_def);
-        let arg_name = self.shown(arg);
-        let want_name = self.res.ty_name(want);
-        let message = match found {
-            Some(found) => {
-                let found_name = self.res.ty_name(found);
-                format!("the trait bound `{arg_name}: {trait_name}` is not satisfied: the associated type `{name}` is `{found_name}`, not `{want_name}`")
-            }
-            None => format!("the trait bound `{arg_name}: {trait_name}` is not satisfied: nothing here binds the associated type `{name}`, and the bound asks for `{want_name}`"),
-        };
-        self.diags.error(Code::ASSOC_TYPE_MISMATCH, span, message);
+        let (code, message) = self.assoc_bound_error(arg, trait_def, &name, want, found);
+        self.diags.error(code, span, message);
         false
     }
 
@@ -5519,6 +5510,41 @@ self.is_place(base)
         let found = self.res.methods.iter().find(|found| found.def == callee).cloned()?;
         let shape = self.shape_of_sig(&found.sig, &inst);
         Some((callee, inst, shape, found))
+    }
+
+    /// rustc's code and sentence for a bound whose associated type does not
+    /// settle. Two cases, and rustc keeps them apart: a subject that does not
+    /// implement the trait at all is `E0277` and says only that, while a subject
+    /// that implements it with another binding is `E0271` and names both types.
+    /// Answering the first as the second told a crate its `Output` disagreed when
+    /// the truth was that the type had no operator at all.
+    fn assoc_bound_error(
+        &self,
+        arg: Ty,
+        trait_def: DefId,
+        name: &str,
+        want: Ty,
+        found: Option<Ty>,
+    ) -> (Code, String) {
+        let trait_name = self.res.trait_name(self.store, trait_def);
+        let arg_name = self.shown(arg);
+        let want_name = self.res.ty_name(want);
+        if !self.res.implements(arg, trait_def) {
+            return (Code::TRAIT_NOT_IMPLEMENTED, format!("the trait bound `{arg_name}: {trait_name}` is not satisfied"));
+        }
+        match found {
+            Some(found) => {
+                let found_name = self.res.ty_name(found);
+                (
+                    Code::ASSOC_TYPE_MISMATCH,
+                    format!("the trait bound `{arg_name}: {trait_name}` is not satisfied: the associated type `{name}` is `{found_name}`, not `{want_name}`"),
+                )
+            }
+            None => (
+                Code::ASSOC_TYPE_MISMATCH,
+                format!("the trait bound `{arg_name}: {trait_name}` is not satisfied: nothing here binds the associated type `{name}`, and the bound asks for `{want_name}`"),
+            ),
+        }
     }
 
     /// rustc's phrasing for an arithmetic operand error, which differs per
@@ -7221,18 +7247,9 @@ self.is_place(base)
         let settled_inst: Vec<Ty> = inst.iter().map(|ty| self.settled(*ty)).collect();
         let broken_assoc = self.res.broken_assoc_bounds(self.store, &params, &settled_inst).into_iter().next();
         if let Some((arg, trait_def, name, want, found)) = broken_assoc {
-            let trait_name = self.res.trait_name(self.store, trait_def);
-            let arg_name = self.shown(arg);
-            let want_name = self.res.ty_name(want);
-            let message = match found {
-                Some(found) => {
-                    let found_name = self.res.ty_name(found);
-                    format!("the trait bound `{arg_name}: {trait_name}` is not satisfied: the associated type `{name}` is `{found_name}`, not `{want_name}`")
-                }
-                None => format!("the trait bound `{arg_name}: {trait_name}` is not satisfied: nothing here binds the associated type `{name}`, and the bound asks for `{want_name}`"),
-            };
+            let (code, message) = self.assoc_bound_error(arg, trait_def, &name, want, found);
             self.res.reported_assoc = Some((arg, trait_def, name));
-            self.diags.error(Code::ASSOC_TYPE_MISMATCH, span, message);
+            self.diags.error(code, span, message);
             return Err(());
         }
         let ty = self.call_answer(def, sig.ret);
@@ -9025,17 +9042,8 @@ self.is_place(base)
         let own_broken = self.res.broken_assoc_bounds(self.store, &method.own_params, &settled);
         if let Some((arg, trait_def, name, want, found)) = own_broken.into_iter().next() {
             self.res.reported_assoc = Some((arg, trait_def, name.clone()));
-            let trait_name = self.res.trait_name(self.store, trait_def);
-            let arg_name = self.shown(arg);
-            let want_name = self.res.ty_name(want);
-            let message = match found {
-                Some(found) => {
-                    let found_name = self.res.ty_name(found);
-                    format!("the trait bound `{arg_name}: {trait_name}` is not satisfied: the associated type `{name}` is `{found_name}`, not `{want_name}`")
-                }
-                None => format!("the trait bound `{arg_name}: {trait_name}` is not satisfied: nothing here binds the associated type `{name}`, and the bound asks for `{want_name}`"),
-            };
-            self.diags.error(Code::ASSOC_TYPE_MISMATCH, span, message);
+            let (code, message) = self.assoc_bound_error(arg, trait_def, &name, want, found);
+            self.diags.error(code, span, message);
             return Err(());
         }
         if self.res.bounds_hold(&method.own_params, &settled) {
