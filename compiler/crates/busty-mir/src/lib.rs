@@ -3253,6 +3253,17 @@ impl Builder<'_> {
         Ok(Operand::Copy(dest))
     }
 
+    /// Release a value this expression threw away. A `String` and a `Vec` own a
+    /// buffer the runtime frees by its own statement, and everything else owns
+    /// what its glue releases.
+    fn drop_value(&mut self, local: Local, ty: Ty) {
+        let place = Place { local, projections: Vec::new() };
+        match ty {
+            Ty::String | Ty::Vec { .. } => self.emit(Statement::DropVec { base: place }),
+            _ => self.emit(Statement::Drop(place)),
+        }
+    }
+
     /// `r.unwrap_or(default)`: the `Ok` payload, or `default` when the `Result`
     /// is `Err`. The default is lowered before the tag is read, so whatever it
     /// calls has run by the time either arm is chosen — rustc evaluates the
@@ -3263,6 +3274,7 @@ impl Builder<'_> {
         let place = Place { local, projections: Vec::new() };
         let prelude = self.store.prelude.ok_or(())?;
         let ok_slot = self.payload_slot(value.ty, prelude.ok)?;
+        let err_slot = self.payload_slot(value.ty, prelude.err)?;
         let fallback = self.lower_expr(default)?;
         let fallback = self.materialise(fallback, default.ty);
         let (_, in_args) = self.res.decompose(value.ty).ok_or(())?;
@@ -3277,9 +3289,20 @@ impl Builder<'_> {
         let payload = self.temp(in_args[0]);
         self.assign(payload, Rvalue::Read(Place { local, projections: vec![Projection::Field(ok_slot)] }));
         self.assign(dest, Rvalue::Use(Operand::Copy(payload)));
+        // The default is this arm's cast-off: rustc evaluates the argument at the
+        // call and drops it unused when the payload is the answer. `dest` holds the
+        // payload, and the `Result` has nothing left to release — its `Ok` payload
+        // moved out and an enum only drops the variant its tag names.
+        self.drop_value(fallback, default.ty);
         self.terminate(Terminator::Goto(join));
         self.switch_to(err_bb);
         self.assign(dest, Rvalue::Use(Operand::Copy(fallback)));
+        // The `Err` payload is the value this call throws away, and its has to be
+        // released: read the payload out of the tag it is behind and drop that
+        // place, which is the payload's own glue rather than the enum's.
+        let stale = self.temp(in_args[1]);
+        self.assign(stale, Rvalue::Read(Place { local, projections: vec![Projection::Field(err_slot)] }));
+        self.drop_value(stale, in_args[1]);
         self.terminate(Terminator::Goto(join));
         self.switch_to(join);
         Ok(Operand::Copy(dest))
