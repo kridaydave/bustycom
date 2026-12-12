@@ -4612,207 +4612,158 @@ pub fn parse_item_spanned(text: &str, at: Span, cfg: &CfgSet) -> Result<ItemTree
     }
 }
 
-/// Every item declared inside `body` — in its statements, in the blocks its
-/// expressions carry, and inside those items' own bodies — in source order.
-/// The driver hoists them to the enclosing module (see [`StmtForm::Item`]);
-/// cloning keeps this a read, so the body a caller parsed only to look inside
-/// it can be dropped whole.
-pub fn nested_items(body: &BodyTree) -> Vec<ItemTree> {
-    nested_items_walk(body, true)
-}
-
 /// Every item `body` itself declares — in its statements, and in the blocks and
 /// closures those carry — and none of the items the bodies of those items
-/// declare. Those belong to the item that writes them, and the driver moves each
-/// body's items into a scope of its own, one level deeper for each nesting.
+/// declare, which belong to the item that wrote them and get a walk of their own.
+/// The driver hoists them to the enclosing module (see [`StmtForm::Item`]) and
+/// records which body declared each, which is the scope rustc gives a block's
+/// items; cloning keeps this a read, so the body a caller parsed only to look
+/// inside it can be dropped whole.
 pub fn nested_items_here(body: &BodyTree) -> Vec<ItemTree> {
-    nested_items_walk(body, false)
-}
-
-fn nested_items_walk(body: &BodyTree, deep: bool) -> Vec<ItemTree> {
-    fn from_item(item: &ItemTree, out: &mut Vec<ItemTree>, deep: bool) {
+    fn from_item(item: &ItemTree, out: &mut Vec<ItemTree>) {
+        // The walk stops at the declaration: what is inside the item is the item's
+        // own body — or its own module's list — and the driver walks that one when
+        // it reaches the item, one scope deeper.
         out.push(item.clone());
-        // The shallow walk stops at the declaration: what is inside this item is
-        // the item's own body, and that body gets the walk of its own.
-        if !deep {
-            return;
-        }
-        match &item.data {
-            ItemData::Fn(f) => from_body(&f.body, out, deep),
-            ItemData::Struct(_) | ItemData::Enum(_) => {}
-            ItemData::Trait(t) => {
-                for method in &t.methods {
-                    from_body(&method.f.body, out, deep);
-                }
-                for konst in &t.consts {
-                    if let Some(value) = &konst.value {
-                        from_expr(value, out, deep);
-                    }
-                }
-            }
-            ItemData::Impl(t) => {
-                for method in &t.methods {
-                    from_body(&method.body, out, deep);
-                }
-                for konst in &t.consts {
-                    if let Some(value) = &konst.value {
-                        from_expr(value, out, deep);
-                    }
-                }
-            }
-            ItemData::Mod(m) => {
-                if let Some(items) = &m.items {
-                    for nested in items {
-                        from_item(nested, out, deep);
-                    }
-                }
-            }
-            ItemData::Const(c) => {
-                if let Some(value) = &c.value {
-                    from_expr(value, out, deep);
-                }
-            }
-            _ => {}
-        }
     }
-    fn from_body(b: &BodyTree, out: &mut Vec<ItemTree>, deep: bool) {
+    fn from_body(b: &BodyTree, out: &mut Vec<ItemTree>) {
         for stmt in &b.stmts {
             match &stmt.form {
-                StmtForm::Item(item) => from_item(item, out, deep),
+                StmtForm::Item(item) => from_item(item, out),
                 StmtForm::Let(l) => {
                     if let Some(init) = &l.init {
-                        from_expr(init, out, deep);
+                        from_expr(init, out);
                     }
                 }
                 StmtForm::LetPat(l) => {
-                    from_expr(&l.init, out, deep);
+                    from_expr(&l.init, out);
                     if let Some(otherwise) = &l.otherwise {
-                        from_expr(otherwise, out, deep);
+                        from_expr(otherwise, out);
                     }
                 }
-                StmtForm::Expr(e) => from_expr(e, out, deep),
+                StmtForm::Expr(e) => from_expr(e, out),
                 _ => {}
             }
         }
         if let Some(tail) = &b.tail {
-            from_expr(tail, out, deep);
+            from_expr(tail, out);
         }
     }
-    fn from_expr(e: &ExprTree, out: &mut Vec<ItemTree>, deep: bool) {
+    fn from_expr(e: &ExprTree, out: &mut Vec<ItemTree>) {
         match &e.kind {
             ExprKind::Call(c) => {
                 for a in &c.args {
-                    from_expr(a, out, deep);
+                    from_expr(a, out);
                 }
             }
-            ExprKind::Field(f) => from_expr(&f.base, out, deep),
+            ExprKind::Field(f) => from_expr(&f.base, out),
             ExprKind::StructLit(s) => {
                 for (_, value, _) in &s.fields {
-                    from_expr(value, out, deep);
+                    from_expr(value, out);
                 }
             }
-            ExprKind::Unary(_, inner) => from_expr(inner, out, deep),
+            ExprKind::Unary(_, inner) => from_expr(inner, out),
             ExprKind::Binary(_, l, r) => {
-                from_expr(l, out, deep);
-                from_expr(r, out, deep);
+                from_expr(l, out);
+                from_expr(r, out);
             }
-            ExprKind::Ref { inner, .. } => from_expr(inner, out, deep),
+            ExprKind::Ref { inner, .. } => from_expr(inner, out),
             ExprKind::Array { elements } => {
                 for a in elements {
-                    from_expr(a, out, deep);
+                    from_expr(a, out);
                 }
             }
             ExprKind::Tuple(items) => {
                 for a in items {
-                    from_expr(a, out, deep);
+                    from_expr(a, out);
                 }
             }
             ExprKind::Repeat { value, len, .. } => {
-                from_expr(value, out, deep);
-                from_expr(len, out, deep);
+                from_expr(value, out);
+                from_expr(len, out);
             }
             ExprKind::VecLit { elements, repeat } => {
                 for a in elements {
-                    from_expr(a, out, deep);
+                    from_expr(a, out);
                 }
                 if let Some(repeat) = repeat {
-                    from_expr(repeat, out, deep);
+                    from_expr(repeat, out);
                 }
             }
             ExprKind::Index { base, index } => {
-                from_expr(base, out, deep);
-                from_expr(index, out, deep);
+                from_expr(base, out);
+                from_expr(index, out);
             }
             ExprKind::IndexAssign { base, index, value } => {
-                from_expr(base, out, deep);
-                from_expr(index, out, deep);
-                from_expr(value, out, deep);
+                from_expr(base, out);
+                from_expr(index, out);
+                from_expr(value, out);
             }
             ExprKind::DerefAssign { place, value } => {
-                from_expr(place, out, deep);
-                from_expr(value, out, deep);
+                from_expr(place, out);
+                from_expr(value, out);
             }
-            ExprKind::Unsafe(inner) => from_expr(inner, out, deep),
-            ExprKind::Cast(c) => from_expr(&c.value, out, deep),
+            ExprKind::Unsafe(inner) => from_expr(inner, out),
+            ExprKind::Cast(c) => from_expr(&c.value, out),
             ExprKind::Range { start, end, .. } => {
                 if let Some(x) = start {
-                    from_expr(x, out, deep);
+                    from_expr(x, out);
                 }
                 if let Some(x) = end {
-                    from_expr(x, out, deep);
+                    from_expr(x, out);
                 }
             }
             ExprKind::For(f) => {
-                from_expr(&f.iter, out, deep);
-                from_body(&f.body, out, deep);
+                from_expr(&f.iter, out);
+                from_body(&f.body, out);
             }
             ExprKind::MethodCall(m) => {
-                from_expr(&m.receiver, out, deep);
+                from_expr(&m.receiver, out);
                 for a in &m.args {
-                    from_expr(a, out, deep);
+                    from_expr(a, out);
                 }
             }
-            ExprKind::Closure(c) => from_expr(&c.body, out, deep),
+            ExprKind::Closure(c) => from_expr(&c.body, out),
             ExprKind::Match(m) => {
-                from_expr(&m.scrutinee, out, deep);
+                from_expr(&m.scrutinee, out);
                 for arm in &m.arms {
                     if let Some(guard) = &arm.guard {
-                        from_expr(guard, out, deep);
+                        from_expr(guard, out);
                     }
-                    from_expr(&arm.body, out, deep);
+                    from_expr(&arm.body, out);
                 }
             }
             ExprKind::If(i) => {
-                from_expr(&i.cond, out, deep);
-                from_body(&i.then, out, deep);
+                from_expr(&i.cond, out);
+                from_body(&i.then, out);
                 if let Some(otherwise) = &i.otherwise {
-                    from_expr(otherwise, out, deep);
+                    from_expr(otherwise, out);
                 }
             }
             ExprKind::While(w) => {
-                from_expr(&w.cond, out, deep);
-                from_body(&w.body, out, deep);
+                from_expr(&w.cond, out);
+                from_body(&w.body, out);
             }
-            ExprKind::Loop(l) => from_body(&l.body, out, deep),
-            ExprKind::Block(b) => from_body(b, out, deep),
-            ExprKind::Return(Some(inner)) => from_expr(inner, out, deep),
-            ExprKind::Try(inner) => from_expr(inner, out, deep),
-            ExprKind::Assign(a) => from_expr(&a.value, out, deep),
+            ExprKind::Loop(l) => from_body(&l.body, out),
+            ExprKind::Block(b) => from_body(b, out),
+            ExprKind::Return(Some(inner)) => from_expr(inner, out),
+            ExprKind::Try(inner) => from_expr(inner, out),
+            ExprKind::Assign(a) => from_expr(&a.value, out),
             ExprKind::Macro(m) => {
                 if let Some(first) = &m.first {
-                    from_expr(first, out, deep);
+                    from_expr(first, out);
                 }
                 for a in &m.args {
-                    from_expr(a, out, deep);
+                    from_expr(a, out);
                 }
             }
             ExprKind::Fmt(f) => {
                 if let FmtTarget::Writer(inner) = &f.target {
-                    from_expr(inner, out, deep);
+                    from_expr(inner, out);
                 }
                 for piece in &f.pieces {
                     if let FmtPiece::Arg { expr: inner, .. } = piece {
-                        from_expr(inner, out, deep);
+                        from_expr(inner, out);
                     }
                 }
             }
@@ -4820,7 +4771,7 @@ fn nested_items_walk(body: &BodyTree, deep: bool) -> Vec<ItemTree> {
         }
     }
     let mut out = Vec::new();
-    from_body(body, &mut out, deep);
+    from_body(body, &mut out);
     out
 }
 
