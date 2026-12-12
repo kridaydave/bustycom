@@ -10699,9 +10699,27 @@ fn transparent_layout(
 
 /// Refuse a zero-sized struct where it would need a slot: a parameter (the ABI
 /// gives it none) and a field (the struct type would carry a `void` member).
+/// Refuse a zero-sized type where this build cannot carry it: an enum variant's
+/// payload, an array's element, a `Box`, a slice.
+///
+/// A *struct* field and a *function parameter* are carried correctly and are not
+/// refused: a zero-sized field occupies no byte and does not move the offset of the
+/// field after it, and a parameter of a zero-sized type is passed as nothing. Measured
+/// against rustc 1.99 — `struct S { a: Reset, b: u8, c: u16 }` is 4 bytes with `c` at
+/// offset 2, `struct Mid { a: u8, m: Reset, b: u32 }` is 8 with `b` at 4, and
+/// `struct Tail { a: u16, t: Reset }` is 2 — and the corpus pins each of them.
+///
+/// An enum is the exception the measurement found: this build lays a variant's payload
+/// as a slot, so `enum E { A(Reset), B }` came out 4 bytes where rustc's is 1. A size
+/// the two compilers disagree about is the one failure this build must not have, so the
+/// payload stays refused by name until the tag-and-payload layout is taught about
+/// zero-sized payloads, and then the case that measures it flips.
 fn zero_sized_uses_are_plain(store: &Store, res: &Resolution, diags: &mut Diags) -> bool {
     let mut plain = true;
     for (_, adt) in &res.adts {
+        if !matches!(adt.kind, busty_store::AdtKind::Enum) {
+            continue;
+        }
         for variant in &adt.variants {
             for field in &variant.fields {
                 if let Ty::Adt(def) = field.ty {
@@ -10710,36 +10728,14 @@ fn zero_sized_uses_are_plain(store: &Store, res: &Resolution, diags: &mut Diags)
                             diags,
                             field.span,
                             &format!(
-                                "a field of the zero-sized type `{}` (`{}::{}`)",
+                                "a variant payload of the zero-sized type `{}` (`{}::{}`)",
                                 res.adt_name(def).unwrap_or("this type"),
                                 adt.name,
-                                field.name.clone().unwrap_or_else(|| "?".to_owned())
+                                variant.name
                             ),
                         );
                         plain = false;
                     }
-                }
-            }
-        }
-    }
-    for (def, sig) in &res.sigs {
-        for param in &sig.params {
-            if let Ty::Adt(inner) = param {
-                if res.layout(*inner).is_some_and(|layout| layout.is_zst()) {
-                    let span = store
-                        .defs
-                        .get(*def as usize)
-                        .map(|row| Span::new(row.file, row.span_lo, 0))
-                        .unwrap_or(Span::DUMMY);
-                    refusal(
-                        diags,
-                        span,
-                        &format!(
-                            "a parameter of the zero-sized type `{}`",
-                            res.adt_name(*inner).unwrap_or("this type")
-                        ),
-                    );
-                    plain = false;
                 }
             }
         }

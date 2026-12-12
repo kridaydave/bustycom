@@ -59,7 +59,6 @@ move_out_of_ref.rs	E0507	cannot move out of a reference
 assign_behind_shared.rs	E0594	which is behind a `&` reference
 receiver_not_mut.rs	E0596	as it is not declared as mutable
 duplicate_variant.rs	E0428	the name `A` is defined multiple times
-zst_slot.rs	BUSTY002	a field of the zero-sized type
 move_before_break.rs	E0382	borrow of moved value: `a`
 pattern_shadows_variant.rs	E0170	is named the same as one of the variants
 pattern_field_count.rs	E0023	but the corresponding tuple variant has
