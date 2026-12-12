@@ -6495,6 +6495,21 @@ pub fn register(
                     }
                 }
             };
+            // `trait UInt: Add<Output = Self>` passes `Self` — here, through the
+            // default `Rhs = Self` — to a supertrait's type parameter, and every
+            // parameter and associated type carries an implicit `Sized` bound. A
+            // trait's own `Self` is `?Sized`, so the declaration is only well
+            // formed when it promises `Sized` itself; rustc refuses it otherwise,
+            // and this build says so by name rather than accepting a promise about
+            // a size nobody promised.
+            if !declared_sized(t) && args.as_ref().is_some_and(|args| args.iter().any(|arg| *arg == Ty::Param(0))) {
+                refusal(
+                    diags,
+                    t.name_span,
+                    &format!("a supertrait applied to `Self` by value (`{name}` requires `Self: Sized`)"),
+                );
+                continue;
+            }
             let mut bindings = Vec::new();
             for (assoc_name, src) in bound_bindings {
                 let resolved = if matches!(src, TySrc::Str) {
@@ -7337,6 +7352,16 @@ fn marker_name(name: &str) -> &str {
 /// of every trait's parameter list, so the count is one less than the list's.
 fn trait_param_count(res: &Resolution, def: DefId) -> usize {
     res.params(def).len().saturating_sub(1)
+}
+
+/// Whether a trait declaration promises `Sized` of its own `Self`: the one
+/// promise that makes a supertrait applied to `Self` by value well formed.
+fn declared_sized(tree: &TraitTree) -> bool {
+    tree.supertraits.iter().any(|bound| match bound {
+        BoundTree::Trait(name) => marker_bound(name) && marker_name(name) == "Sized",
+        BoundTree::Applied { name, .. } => marker_bound(name) && marker_name(name) == "Sized",
+        _ => false,
+    })
 }
 
 /// Fold every default a parameter list writes into the row it was declared on:
