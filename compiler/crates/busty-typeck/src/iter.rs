@@ -468,26 +468,26 @@ match name.as_str() {
             "map" => {
                 let want = FnSig { params: vec![item], ret: self.fresh_generic(span) };
                 let (f, ret) = self.iter_closure(&args[0], &want, span)?;
-                // A closure answering a reference (`|s| s.as_os_str()`) is
-                // materialised as the pointee by value — the same reading
-                // this build already gives the items a chain hands its
-                // closures (values, not `&T`): the loop copies through the
-                // reference into the vector's element.
-                let to = match self.representative(ret) {
-                    Ty::Ref { def, .. } => Some(ElemTy::Adt(def)),
-                    Ty::PrimRef { elem, .. } => Some(elem),
-                    other => ElemTy::of(other),
-                };
-                let Some(to) = to else {
-                    refusal(
-                        self.diags,
-                        span,
-                        &format!(
-                            "a `map` to `{}`: the item of a chain is held in a vector, whose element is a number, a `bool`, a `char` or a struct",
-                            self.shown(ret)
-                        ),
-                    );
-                    return Err(());
+                // The element a `map` produces is the closure's answer, exactly:
+                // a closure that answers a reference (`|x| &x`, `|p| &p.x`) is
+                // refused by name. Holding the pointee instead would compile a
+                // different collection than the one written — `Vec<i32>` out of a
+                // `&&i32` item, where rustc's `Vec<i32>: FromIterator<&&i32>` does
+                // not hold — and a retyping under the caller is worse than a
+                // refusal.
+                let to = match ElemTy::of(self.representative(ret)) {
+                    Some(elem) => elem,
+                    None => {
+                        refusal(
+                            self.diags,
+                            span,
+                            &format!(
+                                "a `map` whose closure answers `{}`: a chain's item is a value held in a vector, whose element is a number, a `bool`, a `char`, a `&str` or a struct",
+                                self.shown(ret)
+                            ),
+                        );
+                        return Err(());
+                    }
                 };
                 chain.steps.push(Step::Map { f, to });
                 Ok(())
