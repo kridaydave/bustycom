@@ -487,9 +487,16 @@ class MasterPushRuleTest(unittest.TestCase):
         them. Running this on such a branch punished the behaviour the gate wants
         (TBE-367), so it skips there — loudly — and runs where the five are meant to be
         consistent: a tree whose corpus is master's, including the publisher's landing.
+
+        The condition is the CASE files and only them. Its first version asked whether
+        anything under `compiler/corpus` differed, and that directory holds the floor and
+        the page this check exists to judge, so the skip swallowed the case it was written
+        to catch: a tree carrying `min_programs` 120 against 125 programs went from a
+        failure to a skip (TBE-367's review, finding B).
         """
         diverged = subprocess.run(["git", "-C", ROOT, "diff", "--quiet", "origin/master", "--",
-                                   "conformance/corpus", "compiler/corpus"], capture_output=True)
+                                   "compiler/corpus/src/bin", "compiler/corpus/refusals",
+                                   "conformance/corpus"], capture_output=True)
         if diverged.returncode != 0:
             reason = ("this tree's corpus differs from master's, and a branch may not write the page or the "
                       "floor that lag behind it: the whole-tree check belongs to the publisher's landing")
@@ -592,6 +599,95 @@ class MasterPushRuleTest(unittest.TestCase):
         self.assertNotEqual(done.returncode, 0, "--write ran without --as-writer")
         self.assertFalse(json.loads(done.stdout or "{}")["ok"] if done.stdout.strip().startswith("{") else False,
                          "--write reported ok without --as-writer")
+
+
+class CorpusCallerTest(unittest.TestCase):
+    """The branch arm of the floor comparison has a caller a repository can reach.
+
+    The reviewer of #268 deleted a corpus program on a full clone and every gate on
+    that tree said ok, because the arm existed and nothing called it. This builds the
+    same tree and asks `check()`, which is the question the reviewer asked.
+    """
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="corpus-caller-")
+        subprocess.run(["git", "init", "-q"], cwd=self.dir, check=True)
+        for relative, body in (("compiler/corpus/src/bin/a.rs", ""),
+                               ("compiler/corpus/src/bin/b.rs", ""),
+                               ("compiler/corpus/refusals/only.rs", ""),
+                               ("compiler/corpus/refusals.tsv", "case\tE0277\n"),
+                               ("compiler/corpus/floor.tsv",
+                                "min_programs\t2\nmin_refusals\t1\nmin_rustc_rows\t1\n")):
+            self.write(relative, body)
+        self.commit("base")
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def write(self, relative, body):
+        path = os.path.join(self.dir, relative)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(body)
+
+    def commit(self, message):
+        env = dict(os.environ, **check_derived.IDENTITY)
+        subprocess.run(["git", "add", "-A"], cwd=self.dir, check=True)
+        subprocess.run(["git", "commit", "-qm", message], cwd=self.dir, check=True, env=env)
+
+    def gate(self):
+        return check_derived.check(base="HEAD~1", cwd=self.dir)
+
+    def test_a_branch_that_deletes_a_program_is_refused_by_the_gate(self):
+        os.remove(os.path.join(self.dir, "compiler", "corpus", "src", "bin", "b.rs"))
+        self.commit("delete a program")
+        problems = self.gate()
+        self.assertTrue(any("shrank below the floor" in problem for problem in problems),
+                        "the corpus held one program under its floor and the gate said ok: %s" % problems)
+
+    def test_a_branch_that_adds_a_program_is_not_refused(self):
+        self.write("compiler/corpus/src/bin/c.rs", "")
+        self.commit("add a program")
+        problems = self.gate()
+        self.assertEqual([problem for problem in problems if "min_programs" in problem], [],
+                         "a branch that grew the corpus was refused by its floor: %s" % problems)
+
+    def test_a_change_outside_the_corpus_asks_no_arm(self):
+        self.write("harness/notes.txt", "a note\n")
+        self.commit("a note")
+        problems = self.gate()
+        self.assertEqual([problem for problem in problems if "floor" in problem], [], problems)
+
+
+class FloorContextTest(unittest.TestCase):
+    """Which arm a change set asks for, and the two sets that decide it."""
+
+    def test_a_case_anywhere_in_the_corpus_asks_the_branch_arm(self):
+        for path in ("compiler/corpus/src/bin/new.rs",
+                     "compiler/corpus/refusals/new.rs",
+                     "conformance/corpus/slice/new.rs"):
+            with self.subTest(path=path):
+                self.assertEqual(check_derived.floor_context([path]), "branch")
+
+    def test_an_unrelated_change_asks_nothing(self):
+        self.assertIsNone(check_derived.floor_context(["harness/cli.py", "docs/x.md"]))
+
+    def test_the_publisher_landing_asks_the_publisher_arm(self):
+        self.assertEqual(check_derived.floor_context(sorted(check_derived.PUBLISHED), master_push=True),
+                         "publisher")
+
+    def test_the_publisher_arm_needs_a_push_to_master(self):
+        self.assertIsNone(check_derived.floor_context(sorted(check_derived.PUBLISHED)),
+                          "a branch carrying the five asked for the publisher's arm")
+
+    def test_the_ledgers_are_not_cases(self):
+        """The skip that hid a contradicting floor read this set, not the cases (finding B)."""
+        for path in ("compiler/corpus/floor.tsv", "compiler/corpus/README.md",
+                     "compiler/corpus/refusals.tsv"):
+            with self.subTest(path=path):
+                self.assertFalse(path.startswith(check_derived.CORPUS_CASES),
+                                 "%s is treated as a case, so a floor that contradicts the corpus is skipped"
+                                 % path)
 
 
 class DirectRunTest(unittest.TestCase):

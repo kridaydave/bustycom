@@ -96,6 +96,12 @@ MASTER_ONLY = {
 CORPUS_FLOOR = "compiler/corpus/floor.tsv"
 CORPUS = "compiler/corpus"
 
+# The corpus's cases: the files whose appearance or disappearance a floor is a promise
+# about. The ledgers and the floor itself are outside this set on purpose — a tree may
+# carry a stale page or floor and still be judged, so the check that reads them keeps a
+# condition as narrow as the claim it makes (TBE-367's reviewer found it was not).
+CORPUS_CASES = ("compiler/corpus/src/bin/", "compiler/corpus/refusals/", "conformance/corpus/")
+
 # What `--writer` may publish: exactly what `scripts/derive_publish.py` commits, named
 # the same way and for the same reason. The exemption is the publisher's output and
 # nothing else — a change set that holds one line of code beside these five is a
@@ -389,7 +395,27 @@ def _region_problem(root, path, expected, block_of, label):
     return None
 
 
-def published_problems(root=ROOT, publisher=False):
+def floor_context(changes, master_push=False):
+    """Which arm of the floor comparison a change set needs, if any.
+
+    A landing that carries the publisher's five is the one context where the floor must
+    cover the corpus it measured; a change set that touches a corpus case anywhere else
+    is a tree that has to be asked whether the corpus still holds what the floor
+    promised. Anything else needs no arm: no case moved, so no count can have.
+
+    Written as its own function because the arm this returns is the whole point of
+    TBE-367, and a rule whose only caller is a test is a rule with no caller at all —
+    the reviewer of #268 measured a corpus one program under its floor and every gate
+    on that tree said ok.
+    """
+    if master_push and changes and set(changes) <= PUBLISHED:
+        return "publisher"
+    if any(str(path).startswith(CORPUS_CASES) for path in changes):
+        return "branch"
+    return None
+
+
+def published_problems(root=ROOT, publisher=False, floor_only=False):
     """Whether each of the publisher's five files is what its generator produces.
 
     `judged` answers shape: which of the five a push carries. This answers content, and
@@ -448,6 +474,8 @@ def published_problems(root=ROOT, publisher=False):
             problems.append("%s states `%s` %d and this tree holds %d: the corpus shrank below the floor, and a "
                             "floor only rises — a branch that adds programs cannot raise it, and one that removes "
                             "them cannot pass it" % (CORPUS_FLOOR, key, values[key], count))
+    if floor_only:
+        return problems
 
     scoreboard = _json_at(root, "conformance/scoreboard.json", problems)
     floor = _json_at(root, "conformance/floor.json", problems)
@@ -559,8 +587,14 @@ def check(base=None, cwd=None, writer=False, master_push=False):
     # produces, which is the difference between publishing and editing. It runs for a
     # measurement's three as well as for all five, because that is the shape a real
     # landing has.
-    if master_push and changes and set(changes) <= PUBLISHED and not problems:
+    context = floor_context(changes, master_push=master_push)
+    if context == "publisher" and not problems:
         problems.extend(published_problems(root, publisher=True))
+    elif context == "branch":
+        # The floors and the cases they count, and nothing else: this tree may not carry
+        # the page or the floor that lag behind a corpus it grew, so the branch arm reads
+        # the counts and leaves the derived files to the landing.
+        problems.extend(published_problems(root, publisher=False, floor_only=True))
     # A marker a merge left behind is the same class arriving by hand: it is not
     # code, it is a resolution nobody finished, and it reads as prose in a table.
     problems.extend("%s:%d carries a merge marker: %s" % (row["path"], row["line"], row["text"])
