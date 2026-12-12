@@ -11,6 +11,10 @@
 // and the unsigned types were right, because those are the widths where nothing
 // is extended. Expected lines are rustc 1.99.0's own output for this file.
 //
+// This case guards the NATIVE x64 backend, which is where the defect lived: the
+// LLVM arm lowers the same IR correctly, so the case is not about the source
+// language but about the arm that was wrong.
+//
 // Two neighbours are deliberately not covered here, because they are different
 // decisions: a shift count at or past the width (rustc in a debug build panics,
 // this build masks the count, which is what rustc release does — filed with the
