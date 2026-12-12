@@ -69,6 +69,11 @@ pub enum Fragment {
     Tt,
     Path,
     Lifetime,
+    /// A whole item: a `fn`, `mod`, `use`, a `macro_rules!` with its outer
+    /// attributes, and so on. `anyhow`'s `__ensure!` takes one and hands it
+    /// back unchanged, which is how a macro definition carries its own
+    /// attributes (`#[macro_export]`, `#[cfg]`) through another macro.
+    Item,
 }
 
 impl Fragment {
@@ -82,6 +87,7 @@ impl Fragment {
             "tt" => Fragment::Tt,
             "path" => Fragment::Path,
             "lifetime" => Fragment::Lifetime,
+            "item" => Fragment::Item,
             _ => return None,
         })
     }
@@ -104,7 +110,7 @@ impl Fragment {
             Fragment::Lifetime => {
                 matches!(tokens, [TokenTree::Punct(p), TokenTree::Ident(_)] if p.as_char() == '\'')
             }
-            Fragment::Expr | Fragment::Ty | Fragment::Pat | Fragment::Path => {
+            Fragment::Expr | Fragment::Ty | Fragment::Pat | Fragment::Path | Fragment::Item => {
                 let stream: TokenStream = tokens.iter().cloned().collect();
                 match self {
                     Fragment::Expr => syn::parse2::<syn::Expr>(stream).is_ok(),
@@ -114,6 +120,10 @@ impl Fragment {
                     // by name when the expansion is read, not a "no rule matched".
                     Fragment::Pat => syn::parse::Parser::parse2(syn::Pat::parse_multi_with_leading_vert, stream).is_ok(),
                     Fragment::Path => syn::parse2::<syn::Path>(stream).is_ok(),
+                    // An item is a whole item tree: attributes plus a `fn`, `mod`,
+                    // `use` or `macro_rules!`. `syn::Item` is that parser, and it
+                    // consumes outer attributes along with the item they decorate.
+                    Fragment::Item => syn::parse2::<syn::Item>(stream).is_ok(),
                     _ => unreachable!(),
                 }
             }
@@ -330,7 +340,7 @@ fn matcher_sequence(stream: TokenStream) -> Result<Vec<Matcher>, String> {
                         };
                         let kind = Fragment::named(&kind.to_string()).ok_or_else(|| {
                             format!(
-                                "the fragment specifier `{}` of `${name}:{}` is not implemented in this build; it reads `expr`, `ty`, `ident`, `pat`, `literal`, `tt`, `path` and `lifetime`",
+                                "the fragment specifier `{}` of `${name}:{}` is not implemented in this build; it reads `expr`, `ty`, `ident`, `pat`, `literal`, `tt`, `path`, `lifetime` and `item`",
                                 kind, kind
                             )
                         })?;
@@ -368,25 +378,47 @@ fn matcher_sequence(stream: TokenStream) -> Result<Vec<Matcher>, String> {
 }
 
 fn transcriber_sequence(stream: TokenStream) -> Result<Vec<Transcriber>, String> {
+    transcriber_seq(stream, false)
+}
+
+/// Read one transcriber's tokens. `literal` is set while reading the arms of a
+/// `macro_rules!` written *inside* a transcriber: their `$name` metavariables
+/// belong to the inner macro, not to this one, so each `$` is left as a token for
+/// the inner definition's own read to bind.
+fn transcriber_seq(stream: TokenStream, literal: bool) -> Result<Vec<Transcriber>, String> {
     let tokens: Vec<TokenTree> = stream.into_iter().collect();
     let mut items = Vec::new();
     let mut at = 0usize;
     while at < tokens.len() {
+        // A nested `macro_rules!` definition carries its own metavariables: read the
+        // whole definition literally so its arms survive to be read back as the
+        // inner macro. `serde`'s `crate_root!` writes a `tri!` this way.
+        if !literal {
+            if let Some((nested, next)) = nested_macro_definition(&tokens, at)? {
+                items.extend(nested);
+                at = next;
+                continue;
+            }
+        }
         match &tokens[at] {
-            TokenTree::Punct(dollar) if dollar.as_char() == '$' => {
+            TokenTree::Punct(dollar) if dollar.as_char() == '$' && !literal => {
                 let Some(next) = tokens.get(at + 1) else {
                     return Err("a transcriber ends with a `$`".to_owned());
                 };
                 match next {
+                    // `$crate` is the defining crate's own root. A definition is
+                    // resolved only inside its own crate here, so that root is the
+                    // `crate` keyword's path; `$crate::a::b` is `crate::a::b`.
+                    TokenTree::Ident(name) if name == "crate" => {
+                        items.push(Transcriber::Token(next.clone()));
+                        at += 2;
+                    }
                     TokenTree::Ident(name) => {
-                        if name == "crate" {
-                            return Err("`$crate` in a transcriber is not implemented in this build: it has no crate-relative path".to_owned());
-                        }
                         items.push(Transcriber::Var(name.to_string()));
                         at += 2;
                     }
                     TokenTree::Group(group) if is_repeat_delimiter(group.delimiter()) => {
-                        let inner = transcriber_sequence(group.stream())?;
+                        let inner = transcriber_seq(group.stream(), false)?;
                         let (op, sep, used) = repetition_suffix(&tokens[at + 2..])?;
                         items.push(Transcriber::Repeat { items: inner, sep, op });
                         at += 2 + used;
@@ -395,7 +427,7 @@ fn transcriber_sequence(stream: TokenStream) -> Result<Vec<Transcriber>, String>
                 }
             }
             TokenTree::Group(group) => {
-                items.push(Transcriber::Group { delim: group.delimiter(), items: transcriber_sequence(group.stream())? });
+                items.push(Transcriber::Group { delim: group.delimiter(), items: transcriber_seq(group.stream(), literal)? });
                 at += 1;
             }
             other => {
@@ -405,6 +437,37 @@ fn transcriber_sequence(stream: TokenStream) -> Result<Vec<Transcriber>, String>
         }
     }
     Ok(items)
+}
+
+/// Read a `macro_rules!` definition written inside a transcriber, when the tokens at
+/// `at` begin one: `macro_rules ! name { arms }`. Every token is kept literally —
+/// each `$` included — up to and through the arms group, but the arms group itself
+/// is read in literal mode so the inner macro's own repetitions survive too.
+/// Returns the tokens to emit and where to resume, or `None` when `at` does not
+/// begin a definition.
+fn nested_macro_definition(tokens: &[TokenTree], at: usize) -> Result<Option<(Vec<Transcriber>, usize)>, String> {
+    let TokenTree::Ident(word) = &tokens[at] else { return Ok(None) };
+    if word != "macro_rules" {
+        return Ok(None);
+    }
+    // `macro_rules` as a path segment is not a definition: a definition writes `!`.
+    let Some(TokenTree::Punct(bang)) = tokens.get(at + 1) else { return Ok(None) };
+    if bang.as_char() != '!' {
+        return Ok(None);
+    }
+    // The arms are the first brace group after the name; the definition has no other
+    // brace before it.
+    let Some(arms_at) = tokens[at + 1..]
+        .iter()
+        .position(|token| matches!(token, TokenTree::Group(group) if group.delimiter() == Delimiter::Brace))
+        .map(|offset| at + 1 + offset)
+    else {
+        return Ok(None);
+    };
+    let mut emitted: Vec<Transcriber> = tokens[at..arms_at].iter().cloned().map(Transcriber::Token).collect();
+    let TokenTree::Group(arms) = &tokens[arms_at] else { unreachable!("position found a brace group") };
+    emitted.push(Transcriber::Group { delim: Delimiter::Brace, items: transcriber_seq(arms.stream(), true)? });
+    Ok(Some((emitted, arms_at + 1)))
 }
 
 /// The `sep?` and the `*`/`+`/`?` after a repetition's group. Returns the
@@ -662,7 +725,7 @@ fn binds_a_name(name: &proc_macro2::Ident, items: &[Transcriber], at: usize) -> 
     let word = name.to_string();
     if matches!(
         word.as_str(),
-        "mut" | "self" | "ref" | "true" | "false" | "let" | "match" | "if" | "else" | "fn" | "return" | "in" | "as"
+        "mut" | "self" | "crate" | "super" | "ref" | "true" | "false" | "let" | "match" | "if" | "else" | "fn" | "return" | "in" | "as"
             | "const" | "static" | "move" | "while" | "loop"
     ) || word.starts_with('_')
     {
@@ -2038,9 +2101,9 @@ mod tests {
 
     #[test]
     fn a_fragment_specifier_this_build_lacks_is_named_rather_than_matched_wrongly() {
-        let definition = definition("macro_rules! m { ($i:item) => { $i } }");
+        let definition = definition("macro_rules! m { ($m:meta) => { $m } }");
         match definition.expand(TokenStream::new(), 0, &mut Vec::new()) {
-            Err(Failure::Unsupported(message)) => assert!(message.contains("`item`"), "{message}"),
+            Err(Failure::Unsupported(message)) => assert!(message.contains("`meta`"), "{message}"),
             other => panic!("{other:?}"),
         }
     }
@@ -2052,12 +2115,46 @@ mod tests {
     }
 
     #[test]
-    fn dollar_crate_is_refused_by_name() {
-        let definition = definition("macro_rules! m { () => { $crate::f() } }");
-        match definition.expand(TokenStream::new(), 0, &mut Vec::new()) {
-            Err(Failure::Unsupported(message)) => assert!(message.contains("$crate"), "{message}"),
-            other => panic!("{other:?}"),
-        }
+    fn dollar_crate_is_the_crate_root_path() {
+        assert_eq!(expand("macro_rules! m { () => { $crate::f() } }", "").unwrap(), "crate :: f ()");
+        // `$crate` alone is the bare crate root, not a metavariable reference.
+        assert_eq!(expand("macro_rules! m { () => { $crate } }", "").unwrap(), "crate");
+    }
+
+    #[test]
+    fn an_item_fragment_takes_a_whole_item_and_its_attributes() {
+        assert_eq!(
+            expand(
+                "macro_rules! m { ($i:item) => { $i } }",
+                "#[inline] fn f() -> u8 { 1 }",
+            )
+            .unwrap(),
+            "# [inline] fn f () -> u8 { 1 }"
+        );
+        // A `macro_rules!` definition is an item too, attributes and all: this is how
+        // `anyhow`'s `__ensure!` carries `ensure!`'s `#[macro_export]` through.
+        assert_eq!(
+            expand(
+                "macro_rules! m { ($i:item) => { $i } }",
+                "#[macro_export] macro_rules! inner { () => { 1 } }",
+            )
+            .unwrap(),
+            "# [macro_export] macro_rules ! inner { () => { 1 } }"
+        );
+        // Something that is not an item does not match `:item`.
+        assert!(expand("macro_rules! m { ($i:item) => { $i } }", "1 + 2").is_err());
+    }
+
+    #[test]
+    fn a_nested_macro_definition_keeps_its_own_metavariables_literal() {
+        // `$expr` here belongs to the inner `tri!`, not to `m!`. It must survive the
+        // outer expansion verbatim so the inner definition can bind it later.
+        let out = expand(
+            "macro_rules! m { () => { macro_rules! tri { ($e:expr) => { $e } } } }",
+            "",
+        )
+        .unwrap();
+        assert_eq!(out, "macro_rules ! tri { ($ e : expr) => { $ e } }", "{out}");
     }
 }
 
