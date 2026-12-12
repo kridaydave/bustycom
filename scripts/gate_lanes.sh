@@ -16,7 +16,8 @@ harness() {
     ./scripts/check_1m_baseline.py --mutate --json &&
     python3 scripts/test_check_1m_baseline.py -v &&
     python3 scripts/test_floor_math.py -v &&
-    python3 scripts/test_head_to_head.py -v
+    python3 scripts/test_head_to_head.py -v &&
+    python3 scripts/test_pr_memory_comment.py -v
 }
 
 compiler() {
