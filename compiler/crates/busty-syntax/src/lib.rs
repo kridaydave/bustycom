@@ -7296,8 +7296,16 @@ impl BuiltinExpansion {
     }
 
     /// Expand one item-level invocation into the items it produced — expanding
-    /// those in turn, because a macro may write a macro call.
-    fn expand_item(&mut self, item: &ItemTree, diags: &mut Diags, depth: usize) -> Vec<ItemTree> {
+    /// those in turn, because a macro may write a macro call. `dir` is the
+    /// directory of the file the invocation was written in, for the same reason
+    /// `expand_items` takes one.
+    fn expand_item(
+        &mut self,
+        item: &ItemTree,
+        diags: &mut Diags,
+        depth: usize,
+        dir: Option<&std::path::Path>,
+    ) -> Vec<ItemTree> {
         let mut made = Vec::new();
         let ItemData::Macro(name) = &item.data else {
             diags.error(
@@ -7347,9 +7355,11 @@ impl BuiltinExpansion {
         };
         let origin = format!("`{name}!`, written in this file");
         // A spliced `include!` inside what the macro wrote pushes its items back
-        // here, so they are walked like the rest of the expansion's output.
-        let mut queue: std::collections::VecDeque<ItemTree> = items.into_iter().collect();
-        while let Some(mut item) = queue.pop_front() {
+        // here, so they are walked like the rest of the expansion's output — each
+        // with the directory of the file it was read from.
+        let mut queue: std::collections::VecDeque<(ItemTree, Option<std::path::PathBuf>)> =
+            items.into_iter().map(|item| (item, dir.map(std::path::Path::to_path_buf))).collect();
+        while let Some((mut item, item_dir)) = queue.pop_front() {
             item.origin = Some(origin.clone());
             // What a macro writes holds a place of its own in the walk, which is what
             // orders it against the file's definitions and the expansion's own.
@@ -7359,11 +7369,14 @@ impl BuiltinExpansion {
                 ItemKind::MacroDef => self.define(&item, diags),
                 ItemKind::MacroCall => match self.include_tokens(&item) {
                     Some(tokens) => {
-                        for spliced in self.splice_include(&item, tokens, diags).into_iter().rev() {
-                            queue.push_front(spliced);
+                        if let Some((spliced, file)) = self.splice_include(&item, tokens, diags, item_dir.as_deref()) {
+                            let beside = file.parent().map(std::path::Path::to_path_buf);
+                            for entry in spliced.into_iter().rev() {
+                                queue.push_front((entry, beside.clone()));
+                            }
                         }
                     }
-                    None => made.extend(self.expand_item(&item, diags, depth + 1)),
+                    None => made.extend(self.expand_item(&item, diags, depth + 1, item_dir.as_deref())),
                 },
                 ItemKind::Mod => {
                     // An inline module a macro wrote is expanded like a written
@@ -7374,7 +7387,7 @@ impl BuiltinExpansion {
                         ItemData::Mod(tree) => match &mut tree.items {
                             Some(nested) => {
                                 self.module.push(tree.name.clone());
-                                self.expand_items(nested, diags, depth + 1);
+                                self.expand_items(nested, diags, depth + 1, item_dir.as_deref());
                                 self.module.pop();
                             }
                             None => diags.error(
@@ -7424,8 +7437,18 @@ impl BuiltinExpansion {
     /// This is how a build script's `OUT_DIR` code reaches a crate —
     /// `include!(concat!(env!("OUT_DIR"), "/generated.rs"))` — which is the shape
     /// `serde`, `serde_core` and `serde_json` are built from.
-    fn splice_include(&mut self, item: &ItemTree, tokens: TokenStream, diags: &mut Diags) -> Vec<ItemTree> {
-        let mut made = Vec::new();
+    ///
+    /// Answers the items and the file they were read from: the walk descends into
+    /// them in that file's directory, because a relative `include!` inside the
+    /// included file names a file beside it and not beside the file that included
+    /// it. `None` is a refusal, already reported, and splices nothing.
+    fn splice_include(
+        &mut self,
+        item: &ItemTree,
+        tokens: TokenStream,
+        diags: &mut Diags,
+        dir: Option<&std::path::Path>,
+    ) -> Option<(Vec<ItemTree>, std::path::PathBuf)> {
         // The argument is a compile-time string the same way `env!`'s is: a
         // literal, or a `concat!` of literals and `env!`s. What this build cannot
         // fold is refused by name rather than resolved at run time, because rustc
@@ -7438,7 +7461,7 @@ impl BuiltinExpansion {
                     item.span,
                     format!("`include!` names the environment variable `{variable}`, and this build does not have it"),
                 );
-                return made;
+                return None;
             }
             LiteralMacro::NotLiteral => {
                 diags.error(
@@ -7449,7 +7472,7 @@ impl BuiltinExpansion {
                         one_line(&tokens.to_string())
                     ),
                 );
-                return made;
+                return None;
             }
         };
         if self.included >= INCLUDE_LIMIT {
@@ -7460,14 +7483,14 @@ impl BuiltinExpansion {
                     "this crate reached {INCLUDE_LIMIT} `include!`s and `include!(\"{path}\")` asked for one more: refusing rather than splicing without a bound, which is what a file that includes itself would do"
                 ),
             );
-            return made;
+            return None;
         }
         self.included += 1;
-        let resolved = match resolve_include(&path) {
+        let resolved = match resolve_include(&path, dir) {
             Ok(resolved) => resolved,
             Err(reason) => {
                 diags.error(busty_diag::Code::UNSUPPORTED, item.span, reason);
-                return made;
+                return None;
             }
         };
         let text = match std::fs::read_to_string(&resolved) {
@@ -7478,7 +7501,7 @@ impl BuiltinExpansion {
                     item.span,
                     format!("`include!(\"{path}\")` could not read {}: {error}", resolved.display()),
                 );
-                return made;
+                return None;
             }
         };
         // Parsed as a `syn::File`, which is what rustc parses an included file as,
@@ -7492,15 +7515,16 @@ impl BuiltinExpansion {
                     item.span,
                     format!("`include!(\"{path}\")` names {} which is not a list of items, because {err}", resolved.display()),
                 );
-                return made;
+                return None;
             }
         };
         let origin = format!("`include!(\"{path}\")`");
+        let mut made = Vec::new();
         for mut entry in items {
             entry.origin = Some(origin.clone());
             made.push(entry);
         }
-        made
+        Some((made, resolved))
     }
 
     /// A call whose name no definition before it declares. The message tells the
@@ -8119,7 +8143,18 @@ fn one_line(tokens: &str) -> String {
 impl BuiltinExpansion {
     /// The item walk itself: one engine serves the file, so the place a call holds
     /// keeps rising across modules and across the items macros write.
-    fn expand_items(&mut self, items: &mut Vec<ItemTree>, diags: &mut Diags, depth: usize) {
+    /// `dir` is the directory of the file whose items these are: a relative
+    /// `include!` inside them names a file beside it, which is rustc's rule. The
+    /// crate root is the one file the walk is handed without a path (the parse
+    /// boundary gives it a `FileId` and a `&str`), so its `dir` is `None` and its
+    /// includes fall back to the package-root search `resolve_include` documents.
+    fn expand_items(
+        &mut self,
+        items: &mut Vec<ItemTree>,
+        diags: &mut Diags,
+        depth: usize,
+        dir: Option<&std::path::Path>,
+    ) {
         let mut at = 0usize;
         while at < items.len() {
             // Every item records the scope it is in, so a call in its body — expanded
@@ -8139,13 +8174,23 @@ impl BuiltinExpansion {
                     if let Some(tokens) = self.include_tokens(&item) {
                         // A splice's items are walked like the file's own — they get
                         // scopes, definitions register and calls expand in source
-                        // order — so the walk stops *on* them rather than stepping
-                        // past the invocation, which is what a textual splice means.
-                        let made = self.splice_include(&item, tokens, diags);
+                        // order — so the walk descends into them where the invocation
+                        // stood, which is what a textual splice means. The directory
+                        // they are walked in is the included file's, because a
+                        // relative `include!` inside it names a file beside *it*.
+                        let made = match self.splice_include(&item, tokens, diags, dir) {
+                            Some((mut spliced, file)) => {
+                                self.expand_items(&mut spliced, diags, depth, file.parent());
+                                spliced
+                            }
+                            None => Vec::new(),
+                        };
+                        let count = made.len();
                         items.splice(at..=at, made);
+                        at += count;
                         continue;
                     }
-                    let made = self.expand_item(&item, diags, depth);
+                    let made = self.expand_item(&item, diags, depth, dir);
                     let count = made.len();
                     // The call is replaced by what it wrote, in the place it was
                     // written: an item-level macro inside a module produces items
@@ -8167,8 +8212,17 @@ impl BuiltinExpansion {
                                     MacroScope { modules: self.module.clone(), seq },
                                 ));
                             }
+                            // A `mod name;` the driver loaded records the file it
+                            // came from, and its items resolve a relative `include!`
+                            // beside that file. An inline module's items are its own
+                            // declaring file's, so they keep the directory the walk is
+                            // in.
+                            let child = match &tree.file {
+                                Some(file) => std::path::Path::new(file).parent().map(std::path::Path::to_path_buf),
+                                None => dir.map(std::path::Path::to_path_buf),
+                            };
                             self.module.push(tree.name.clone());
-                            self.expand_items(nested, diags, depth);
+                            self.expand_items(nested, diags, depth, child.as_deref());
                             self.module.pop();
                             self.macro_use = saved;
                         }
@@ -8184,7 +8238,8 @@ impl BuiltinExpansion {
 #[cfg(feature = "syn-frontend")]
 impl Expand for BuiltinExpansion {
     fn expand_file(&mut self, items: &mut Vec<ItemTree>, diags: &mut Diags) {
-        self.expand_items(items, diags, 0)
+        // The crate root: the walk is handed its text without a path.
+        self.expand_items(items, diags, 0, None)
     }
 
     fn set_scope(&mut self, scope: Option<MacroScope>) {
@@ -8496,23 +8551,38 @@ fn fold_value(tokens: &proc_macro2::TokenStream) -> LiteralMacro {
 /// "/generated.rs"))` needs no search at all.
 ///
 /// rustc resolves a *relative* path against the directory of the file that writes
-/// the invocation. This build's expansion phase is not given the crate's file
-/// names — the parse boundary hands it a `FileId` and a `&str`, never a path — so
-/// the path is looked for beside the two places a cargo build keeps a crate's
-/// sources, the package root (`CARGO_MANIFEST_DIR`, which cargo sets for the crate
-/// being compiled) and its `src/` directory, and then beside the working
-/// directory and its `src/`. Exactly one file has to match: none is a path this
-/// build could not find, and more than one is a choice the source did not make, so
-/// both are refused by name rather than compiled from a guess. A relative
-/// `include!` in a nested module therefore needs the path to be unique in the
-/// crate, and the refusal says which files the search found.
+/// the invocation and nothing else — a file beside the including file is the only
+/// file a relative path names. `dir` is that directory, and the walk knows it for
+/// every file it did not itself read: a `mod name;` the driver loaded records the
+/// file it came from, and the file a splice read is the one the walk descends
+/// into. Resolution there is therefore exact, with no search and no fallback.
+///
+/// The crate root is the one file the walk is handed without a path — the parse
+/// boundary gives it a `FileId` and a `&str` — so a relative `include!` written
+/// there is looked for beside the two places a cargo build keeps a crate's
+/// sources: the package root (`CARGO_MANIFEST_DIR`, which cargo sets for the crate
+/// being compiled) and its `src/` directory, then the working directory and its
+/// `src/`. Exactly one file has to match: more than one is a choice this build
+/// cannot make, so it is refused by name rather than resolved from a guess. This
+/// is a fallback for the one file whose directory the walk cannot see, and it
+/// never applies to a file whose directory it can.
 #[cfg(feature = "syn-frontend")]
-fn resolve_include(path: &str) -> Result<std::path::PathBuf, String> {
+fn resolve_include(path: &str, dir: Option<&std::path::Path>) -> Result<std::path::PathBuf, String> {
     let written = std::path::Path::new(path);
     if written.is_absolute() {
         return match written.is_file() {
             true => Ok(written.to_path_buf()),
             false => Err(format!("`include!(\"{path}\")` names a file that does not exist at {}", written.display())),
+        };
+    }
+    if let Some(dir) = dir {
+        let beside = dir.join(written);
+        return match beside.is_file() {
+            true => Ok(beside),
+            false => Err(format!(
+                "`include!(\"{path}\")` names a relative path, and rustc reads one beside the file that writes the invocation: {} is not a file",
+                beside.display()
+            )),
         };
     }
     let mut roots: Vec<std::path::PathBuf> = Vec::new();
@@ -10162,6 +10232,75 @@ mod tests {
         assert_eq!(found, [canonical], "one file, found through the root's `src/`");
         std::fs::write(dir.join("sibling.rs"), "pub fn two() -> i64 { 2 }\n").expect("a same-named file at the root");
         assert_eq!(include_beside(&[dir.clone()], std::path::Path::new("sibling.rs")).len(), 2, "two files is not a path");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// rustc's rule, and not the package root's: a relative `include!` names the
+    /// file beside the file that writes the invocation, so one name that exists in
+    /// two directories is the one in the including file's directory.
+    #[test]
+    fn a_relative_include_is_relative_to_the_including_file() {
+        let dir = scratch_dir("relative");
+        std::fs::create_dir_all(dir.join("sub")).expect("sub");
+        std::fs::write(dir.join("b.rs"), "pub fn which() -> i64 { 1 }\n").expect("the root's file");
+        std::fs::write(dir.join("sub/b.rs"), "pub fn which() -> i64 { 99 }\n").expect("the sibling");
+        assert_eq!(
+            resolve_include("b.rs", Some(&dir)).expect("beside the including file"),
+            dir.join("b.rs")
+        );
+        assert_eq!(
+            resolve_include("b.rs", Some(&dir.join("sub"))).expect("beside the including file"),
+            dir.join("sub/b.rs")
+        );
+        assert_eq!(
+            resolve_include("../b.rs", Some(&dir.join("sub"))).expect("a path is used as written"),
+            dir.join("sub/../b.rs"),
+            "`..` is the path's own, exactly as rustc reads it"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The package-root search is the crate root's alone. A file whose own
+    /// directory is known never falls back to it, because rustc does not: the file
+    /// is not beside the including file, so the path names nothing.
+    #[test]
+    fn an_include_beside_a_known_file_has_no_fallback() {
+        let dir = scratch_dir("nofallback");
+        std::fs::create_dir_all(dir.join("sub")).expect("sub");
+        std::fs::write(dir.join("only_root.rs"), "pub fn two() -> i64 { 2 }\n").expect("the root's file");
+        match resolve_include("only_root.rs", Some(&dir.join("sub"))) {
+            Err(reason) => assert!(reason.contains("only_root.rs"), "{reason}"),
+            Ok(found) => panic!("a file beside the package root is not beside the including file: {}", found.display()),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The shape a review found silently wrong: `src/main.rs` includes `sub/a.rs`,
+    /// and `a.rs` includes `b.rs` while a `b.rs` also sits beside the crate root
+    /// (`src/b.rs`). rustc splices `src/sub/b.rs`; the package-root search spliced
+    /// the root's file — the same program text, a different item, both exit 0.
+    #[test]
+    fn an_include_inside_an_included_file_resolves_beside_that_file() {
+        let dir = scratch_dir("nested");
+        std::fs::create_dir_all(dir.join("sub")).expect("sub");
+        std::fs::write(dir.join("sub/a.rs"), "include!(\"b.rs\");\n").expect("the including file");
+        std::fs::write(dir.join("sub/b.rs"), "pub fn which() -> i64 { 99 }\npub fn from_sibling() { }\n")
+            .expect("the sibling");
+        std::fs::write(dir.join("b.rs"), "pub fn which() -> i64 { 1 }\npub fn from_root() { }\n")
+            .expect("a same-named file beside the package root");
+        let src = format!("include!(\"{}\");\nfn main() -> i64 {{ which() }}\n", dir.join("sub/a.rs").display());
+        let (items, diags) = expand_all(&src);
+        let message = diags.items().iter().map(|d| d.message.clone()).collect::<Vec<_>>().join("\n");
+        assert!(!diags.has_errors(), "{message}");
+        let names: Vec<&str> = items
+            .iter()
+            .filter_map(|item| match &item.data {
+                ItemData::Fn(f) => Some(f.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(names.contains(&"from_sibling"), "the file beside the included one was spliced: {names:?}");
+        assert!(!names.contains(&"from_root"), "the file beside the package root was spliced: {names:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
