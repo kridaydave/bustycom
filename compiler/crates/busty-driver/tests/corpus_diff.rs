@@ -213,6 +213,15 @@ fn every_corpus_program_prints_what_rustc_prints() {
         let (our_stdout, our_exit) = run(&ours);
         let (their_stdout, their_exit) = run(&theirs);
         printed_lines += our_stdout.lines().count();
+        // A program that prints nothing is compared by its exit status alone —
+        // `""` equals `""` whatever the construct means. The corpus is one file
+        // per construct and each prints what it computed, so silence is a case
+        // that pins nothing rather than a case whose print is optional.
+        if their_stdout.is_empty() {
+            failures.push(format!(
+                "{name}: rustc's build of this program prints nothing, so nothing but the exit status compares it"
+            ));
+        }
         if our_stdout != their_stdout {
             failures.push(format!(
                 "{name}: stdout differs\n  busty: {our_stdout:?}\n  rustc: {their_stdout:?}"
