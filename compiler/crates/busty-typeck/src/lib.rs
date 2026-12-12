@@ -7869,7 +7869,13 @@ self.is_place(base)
             hints.push(hint);
         }
         let checked = self.check_args(&shape, args, span, &hints, Some(def))?;
-        shape.ret = self.projection(shape.ret);
+        // The arguments are what settle the call's own parameters, so the answer is
+        // read from the signature again once they have: a return type built from
+        // them while they were still open names an instance the callee's body was
+        // never checked at, and nothing re-substitutes it afterwards.
+        let settled: Vec<Ty> = inst.iter().map(|ty| self.settled(*ty)).collect();
+        let ret = self.res.subst_shape(&mut *self.store, sig.ret, &settled);
+        shape.ret = self.projection(ret);
         Ok((shape, checked, inst))
     }
 
@@ -12131,6 +12137,15 @@ self.is_place(base)
             }
             (ElemTy::Float(t), ElemTy::FloatVar(i)) => {
                 self.vars[i as usize].bound = Some(Ty::Float(t));
+                Some(a)
+            }
+            // Two struct elements are one type when the types are: a call's
+            // `Wrap<?0>` and a signature's `Wrap<T>` both stand for `Wrap`, and
+            // unifying the arguments is what says so — an instantiation built from
+            // an unsettled parameter is the same instance once the parameter is
+            // the one the other side holds.
+            (ElemTy::Adt(_), ElemTy::Adt(_)) => {
+                self.unify(Ty::Adt(a.adt()?), Ty::Adt(b.adt()?))?;
                 Some(a)
             }
             _ => None,
