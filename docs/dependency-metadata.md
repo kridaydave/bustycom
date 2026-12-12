@@ -148,12 +148,20 @@ The doc-test stage is rustdoc's, and rustdoc is rustc: it decodes a dependency's
 reads metadata with the toolchain — `cargo test --lib`, the unit-test stage, needs
 no shim at all.
 
-The doc-test stage is served instead of shimmed away: `scripts/bustc-rustdoc` is a
-`RUSTDOC` that compiles and runs each snippet with the same compiler that built the
-crate, so a doc test sees exactly what a dependent crate sees. It reports rustdoc's
-line-per-snippet shape, exits non-zero on a failure, and passes anything that is
-not `--test` through to the toolchain's rustdoc — which is why `cargo doc` over
-this compiler's output still stops at `E0786`.
+The doc-test stage is served instead of shimmed away: `bustc` is itself the
+`RUSTDOC` that runs it, so one binary is both stages and a doc test sees exactly
+what a dependent crate sees — each snippet is compiled and run by the compiler that
+built the crate, against this compiler's images. It reports rustdoc's
+line-per-snippet shape and exits non-zero when a snippet fails. It has no HTML
+renderer, so an invocation that is not `--test` (`cargo doc`) is refused by name
+instead of answered with nothing: a documentation build that wrote no page and
+exited 0 would be the silent pass this stage exists to remove.
+
+An invocation is rustdoc's when its program name contains `rustdoc`, or its line
+carries a flag rustc does not have (`--test-run-directory`, `--persist-doctests`,
+`--crate-version`, the `--markdown-*`/`--html-*` set). `--test` alone is not
+enough: that is rustc's own harness build, and `bustc --test src/lib.rs` still
+builds and runs the crate's unit tests.
 
 Its fence words are rustdoc 1.99's own, measured word by word rather than assumed:
 
@@ -185,29 +193,23 @@ under this compiler's harness, not libtest. On the fixture
 the counts and verdicts are compared against the toolchain's own `rustdoc --test`
 on the same file, and must match.
 
-The one thing it will not do is run under a compiler that did not build the crate.
-The compiler is named by `$BUSTC`, by the `$RUSTC` cargo hands the doc-test
-process, or by `[build] rustc`, and it is then checked by asking it to write one
-tiny metadata file and reading the magic: a compiler that writes rustc's metadata,
-or one that cannot compile an empty crate, stops the stage with exit 2 and a
-message instead of reporting a verdict. A doc test staged under rustc passes
-snippets this compiler refuses, so its `ok` is a wrong answer rather than a weaker
-one. There is no fallback to a `rustc` found on `PATH` alone.
+A doc-test line with no crate root has nothing to read, so it stops with exit 2 and
+reports no verdict rather than a `test result: ok` about no file. Nothing else
+needs naming: the stage's compiler is the binary it is running in, so a doc test
+cannot be staged by a compiler that did not build the crate.
 
-Either name it per command, or put both lines in the crate's `.cargo/config.toml`
-and `cargo build`, `cargo test` and `cargo run` all speak this compiler:
+Either name both variables per command, or put both lines in the crate's
+`.cargo/config.toml` and `cargo build`, `cargo test` and `cargo run` all speak this
+compiler:
 
 ```console
-$ RUSTC=compiler/target/release/bustc RUSTDOC=scripts/bustc-rustdoc cargo test
+$ RUSTC=compiler/target/release/bustc RUSTDOC=compiler/target/release/bustc cargo test
 ```
 
 ```toml
 [build]
 rustc = "/path/to/compiler/target/release/bustc"
-rustdoc = "/path/to/scripts/bustc-rustdoc"
+rustdoc = "/path/to/compiler/target/release/bustc"
 ```
 
-The shim takes its compiler from `$BUSTC`, `$RUSTC`, or that same `build.rustc`
-key, so a configured workspace needs no environment at all — and it stops with
-exit 2 if the compiler it finds writes rustc's metadata instead of this
-compiler's, rather than reporting a doc test this compiler never ran.
+A configured workspace then needs no environment at all.

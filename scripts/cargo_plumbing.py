@@ -30,18 +30,19 @@ Six scenarios, each a crate tree written to a scratch directory:
   requires the three marks, the three `... ok` rows and the count — so a harness
   that reports tests it did not run, or a compiler that gets the arithmetic or the
   loop wrong, prints a different line and fails here.
-- `doctests`: `cargo test` over a two-crate workspace, unit and doc tests both.
-  The doc-test stage is rustdoc's, and rustdoc decodes a dependency's `.rmeta` with
-  rustc's encoder, which this compiler does not write (`E0786`) — so the stage runs
-  under `scripts/bustc-rustdoc`, which compiles and runs each snippet with the same
-  compiler that built the crate. One clean run must report both of the crate's doc
-  tests, one of them `compile_fail,E0308` — a stage that does not know the code
-  word and drops the fence reports one, and fails here. Five more runs each hold a
-  property the stage may not lose: a fence with an unknown attribute is refused,
-  not skipped, and the run exits non-zero; a snippet the compiler refuses is
-  reported failed, never passed; a wrong example fails; and a run under the
-  toolchain's rustc — driven by cargo, and hand-run — is refused loudly instead of
-  reporting a verdict about a program this compiler never saw.
+- `doctests`: `cargo test` over a two-crate workspace, unit and doc tests both,
+  with `RUSTC` and `RUSTDOC` naming the same `bustc`. The doc-test stage is
+  rustdoc's, and rustdoc decodes a dependency's `.rmeta` with rustc's encoder,
+  which this compiler does not write (`E0786`) — so `bustc` itself serves the
+  stage, compiling and running each snippet with the compiler that built the crate.
+  One clean run must report both of the crate's doc tests, one of them
+  `compile_fail,E0308` — a stage that does not know the code word and drops the
+  fence reports one, and fails here. Four more runs each hold a property the stage
+  may not lose: a fence with an unknown attribute is refused, not skipped, and the
+  run exits non-zero; a snippet the compiler refuses is reported failed, never
+  passed; a wrong example fails; and the invocations that are not doc tests — a
+  documentation build, and a `--test` line with no source root — are refused
+  loudly instead of answered with a verdict about nothing.
 
 The portable scenarios run a second time under the toolchain's own `rustc`, and
 the outputs must match: "same as rustc" is the claim, so it is compared, not
@@ -67,9 +68,6 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_BUSTC = os.path.join(ROOT, "compiler", "target", "debug", "bustc")
-# The doc-test stage: `cargo` would otherwise hand doc tests to the toolchain's
-# rustdoc, which cannot read this compiler's `.rmeta`.
-RUSTDOC_WRAPPER = os.path.join(ROOT, "scripts", "bustc-rustdoc")
 
 
 def write(path, text):
@@ -394,34 +392,33 @@ def doctest_stages(bustc, arguments, work, target):
     if reference[1]:
         return False, "the reference fixture has a failing doc test (%d failed)" % reference[1]
 
-    code, stdout, _ = cargo_test(cargo_env(bustc, target, RUSTDOC_WRAPPER))
+    code, stdout, _ = cargo_test(cargo_env(bustc, target, bustc))
     if code != 0:
         return False, "the doc-test run failed (cargo exit %d)" % code
     if not doctest_ran(stdout, reference):
         return False, "the doc-test stage did not report what rustdoc reports for the same file"
 
-    # The same parity, taken directly: the wrapper on the crate root against
-    # rustdoc on the crate root. One refusal or one skip moves a number here, so
-    # a word rustdoc accepts and this stage does not cannot slip through.
-    wrapper_env = dict(os.environ)
-    wrapper_env.pop("BUSTC", None)
-    wrapper_env["RUSTC"] = bustc
+    # The same parity, taken directly: this compiler on the crate root against
+    # rustdoc on the crate root. One refusal or one skip moves a number here, so a
+    # word rustdoc accepts and this stage does not cannot slip through.
     code, stdout, stderr = run(
-        [RUSTDOC_WRAPPER, "--test", "--edition", "2021", "dep/src/lib.rs"], wrapper_env, work
+        [bustc, "--test", "--edition", "2021", "--test-run-directory", work, "dep/src/lib.rs"],
+        without_bustc_runtime(),
+        work,
     )
     if code != 0 or doc_counts(stdout) != reference:
-        return False, "the wrapper reported %r where rustdoc reports %r" % (doc_counts(stdout), reference)
+        return False, "the stage reported %r where rustdoc reports %r" % (doc_counts(stdout), reference)
 
     # A word rustdoc does not know must not make a fence disappear: the fence runs,
     # so a false assertion inside it now fails the stage, as it does under rustdoc.
     write(dep_lib, DOC_LIB.replace(UNKNOWN_FENCE_BODY, "/// assert_eq!(1 + 1, 3);\n"))
-    code, stdout, stderr = cargo_test(cargo_env(bustc, target, RUSTDOC_WRAPPER))
+    code, stdout, stderr = cargo_test(cargo_env(bustc, target, bustc))
     if code == 0 or "FAILED" not in stdout:
         return False, "a fence with an unknown attribute was skipped instead of run"
 
     # A snippet the compiler refuses is a failed test, never a passing one.
     write(dep_lib, DOC_LIB.replace("```compile_fail,E0308", "```"))
-    code, stdout, stderr = cargo_test(cargo_env(bustc, target, RUSTDOC_WRAPPER))
+    code, stdout, stderr = cargo_test(cargo_env(bustc, target, bustc))
     if code == 0 or "FAILED" not in stdout:
         return False, "a snippet the compiler refused was reported as passed"
 
@@ -432,35 +429,30 @@ def doctest_stages(bustc, arguments, work, target):
         "//! ```\n//! assert_eq!(dep::add(2, 3), 6);\n//! ```\n\n"
         "pub fn add(a: i64, b: i64) -> i64 {\n    a + b\n}\n",
     )
-    code, stdout, stderr = cargo_test(cargo_env(bustc, target, RUSTDOC_WRAPPER))
+    code, stdout, stderr = cargo_test(cargo_env(bustc, target, bustc))
     if code == 0 or "FAILED" not in stdout:
         return False, "a wrong doc test passed anyway (cargo exit %d)" % code
 
-    # The stage must run under the compiler that built the crate. Here cargo
-    # builds with the toolchain's rustc and hands that same rustc to the stage
-    # through `$RUSTC`, which is exactly the false pass a wrapper that trusts the
-    # path produces: rustc accepts what this compiler refuses, and the run says
-    # "ok" about a program this compiler never saw.
+    # Not a doc test at all. `cargo doc` renders HTML, which this compiler does not
+    # do; a stage that compiled the crate and exited 0 instead would report a
+    # documentation build that wrote no page.
     write(dep_lib, DOC_LIB)
-    environment = cargo_env(shutil.which("rustc") or "rustc", target, RUSTDOC_WRAPPER)
-    environment.pop("BUSTC", None)
-    code, stdout, stderr = cargo_test(environment)
-    if code == 0 or not refuses(stdout, stderr, "is not this compiler"):
-        return False, "the stage ran under rustc and reported a verdict instead of refusing"
+    code, stdout, stderr = run(["cargo", "doc"], cargo_env(bustc, target, bustc), work)
+    if code == 0 or not refuses(stdout, stderr, "does not render documentation"):
+        return False, "a documentation build was not refused (cargo exit %d)" % code
 
-    # The same, hand-run: `RUSTC=rustc scripts/bustc-rustdoc --test src/lib.rs`.
-    hand = without_bustc_runtime()
-    hand["RUSTC"] = shutil.which("rustc") or "rustc"
-    code, stdout, stderr = run([RUSTDOC_WRAPPER, "--test", "dep/src/lib.rs"], hand, work)
-    if code == 0 or "is not this compiler" not in stderr or "test result: ok" in stdout:
-        return False, "a hand run under rustc reported a verdict instead of refusing"
+    # A doc-test line with no crate root has nothing to read, so it reports no
+    # verdict: exit 2 and no result line.
+    code, stdout, stderr = run(
+        [bustc, "--test", "--test-run-directory", work], without_bustc_runtime(), work
+    )
+    if code != 2 or "test result:" in stdout:
+        return False, "a doc-test line without a source root reported a verdict (exit %d)" % code
     return True, ""
 
 
 def refuses(stdout, stderr, marker):
     return marker in stdout or marker in stderr
-
-
 SCENARIOS = [
     # name, builder, portable (comparable under rustc), expected marker in stdout
     ("dependency", scenario_dependency, True, "5\n7\nfrom dep\n"),
@@ -475,9 +467,10 @@ SCENARIOS = [
     # values the tests assert, three `... ok` rows, and the count.
     ("tests", scenario_tests, True, None),
     # bustc-only by construction: this compiler's `.rmeta` is its own format, so
-    # the doc-test stage is served by `scripts/bustc-rustdoc` rather than rustdoc,
-    # and there is no rustc run whose output it could match character for
-    # character. The stage is checked by what it does instead — see below.
+    # the doc-test stage is served by `bustc` in rustdoc's place rather than by the
+    # toolchain's rustdoc, and there is no rustc run whose output it could match
+    # character for character. The stage is checked by what it does instead — see
+    # below.
     ("doctests", scenario_doctests, False, None),
 ]
 
@@ -487,7 +480,9 @@ def one(bustc, name, builder, portable, marker, keep_root):
     try:
         arguments = builder(work)
         target_bustc = os.path.join(work, "target-bustc")
-        rustdoc = RUSTDOC_WRAPPER if name == "doctests" else None
+        # `cargo` would otherwise hand doc tests to the toolchain's `rustdoc`,
+        # which cannot read this compiler's `.rmeta`: the compiler serves them.
+        rustdoc = bustc if name == "doctests" else None
         code, stdout, stderr = run(["cargo"] + arguments, cargo_env(bustc, target_bustc, rustdoc), work)
         result = {
             "name": name,

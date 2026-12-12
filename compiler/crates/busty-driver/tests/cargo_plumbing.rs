@@ -581,3 +581,176 @@ fn a_struct_with_a_private_field_type_does_not_poison_the_image() {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "5\n");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `cargo test`'s doc stage, on the line cargo writes: `rustdoc --test <root>
+/// --test-run-directory <dir> --extern dep=<rlib>`. The stage is this compiler's —
+/// rustdoc decodes the dependency's image with rustc's encoder and stops at
+/// `E0786` — so the same line must read this compiler's image and report one row
+/// per fence.
+#[test]
+fn a_rustdoc_doc_test_line_runs_every_fence() {
+    let dir = scratch("doctest-line");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).expect("an output directory");
+    std::fs::write(
+        dir.join("dep.rs"),
+        "//! ```\n//! assert_eq!(dep::add(2, 3), 5);\n//! ```\n\n\
+         /// Adds two numbers.\n\
+         ///\n\
+         /// ```\n\
+         /// assert_eq!(dep::add(1, 1), 2);\n\
+         /// ```\n\
+         ///\n\
+         /// ```no_run\n\
+         /// let _path = \"https://example.invalid\";\n\
+         /// ```\n\
+         pub fn add(a: i64, b: i64) -> i64 { a + b }\n",
+    )
+    .expect("the crate");
+    let (code, _, stderr) = run(&[
+        "--crate-name".as_ref(),
+        "dep".as_ref(),
+        "--edition=2024".as_ref(),
+        "--crate-type".as_ref(),
+        "lib".as_ref(),
+        "--emit=dep-info,metadata,link".as_ref(),
+        "--out-dir".as_ref(),
+        out.as_os_str(),
+        dir.join("dep.rs").as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "the dependency compiles:\n{stderr}");
+    let extern_arg = format!("dep={}", out.join("libdep.rlib").display());
+    let (code, stdout, stderr) = run(&[
+        "--edition=2024".as_ref(),
+        "--crate-type".as_ref(),
+        "lib".as_ref(),
+        "--color".as_ref(),
+        "auto".as_ref(),
+        "--crate-name".as_ref(),
+        "dep".as_ref(),
+        "--test".as_ref(),
+        dir.join("dep.rs").as_os_str(),
+        "--test-run-directory".as_ref(),
+        dir.as_os_str(),
+        "--extern".as_ref(),
+        extern_arg.as_ref(),
+        "-C".as_ref(),
+        "embed-bitcode=no".as_ref(),
+        "--check-cfg".as_ref(),
+        "cfg(docsrs,test)".as_ref(),
+        "--error-format".as_ref(),
+        "human".as_ref(),
+    ]);
+    assert_eq!(code, Some(0), "the doc stage passes:\n{stderr}");
+    assert!(stdout.contains("running 3 tests"), "one row per fence:\n{stdout}");
+    // rustdoc names a row by the crate root as the line gave it, so the path here
+    // is the absolute one this test passed.
+    assert!(stdout.contains(" - - (line 1) ... ok"), "the inner `//!` fence runs:\n{stdout}");
+    assert!(stdout.contains(" - add (line 7) ... ok"), "an item's fence runs:\n{stdout}");
+    assert!(stdout.contains(" - add (line 11) ... ok"), "a `no_run` fence compiles and does not run:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 3 passed; 0 failed"), "rustdoc's summary line:\n{stdout}");
+
+    // And a fence that asserts something false fails the stage, with cargo's own
+    // exit code for a failed doc test.
+    std::fs::write(
+        dir.join("dep.rs"),
+        "/// ```\n/// assert_eq!(dep::add(2, 3), 6);\n/// ```\n\
+         pub fn add(a: i64, b: i64) -> i64 { a + b }\n",
+    )
+    .expect("the crate");
+    let (code, stdout, _) = run(&[
+        "--edition=2024".as_ref(),
+        "--test".as_ref(),
+        dir.join("dep.rs").as_os_str(),
+        "--test-run-directory".as_ref(),
+        dir.as_os_str(),
+        "--extern".as_ref(),
+        extern_arg.as_ref(),
+    ]);
+    assert_eq!(code, Some(1), "a wrong doc test exits 1:\n{stdout}");
+    assert!(stdout.contains("... FAILED"), "and is reported as a failure:\n{stdout}");
+    assert!(stdout.contains("test result: FAILED. 0 passed; 1 failed"), "the count says so:\n{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `--test` on its own is rustc's harness build, not rustdoc's stage: `bustc
+/// --test src/lib.rs` must keep reporting the crate's unit tests, because a stage
+/// that took them for doc tests would report the wrong tests as passed.
+#[test]
+fn a_bare_test_build_is_not_the_doc_stage() {
+    let dir = scratch("doc-stage-not-harness");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).expect("an output directory");
+    std::fs::write(
+        dir.join("tt.rs"),
+        "/// ```\n/// assert!(false);\n/// ```\n\
+         pub fn t() -> i64 { 1 }\n\
+         #[cfg(test)]\n\
+         mod tests {\n\
+             #[test]\n\
+             fn unit() { assert_eq!(super::t(), 1); }\n\
+         }\n",
+    )
+    .expect("the crate");
+    let (code, stdout, stderr) = run(&[
+        "--crate-name".as_ref(),
+        "tt".as_ref(),
+        "--edition=2024".as_ref(),
+        "--test".as_ref(),
+        "--emit=link".as_ref(),
+        "--out-dir".as_ref(),
+        out.as_os_str(),
+        dir.join("tt.rs").as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "the harness build compiles:\n{stderr}");
+    assert!(out.join("tt").exists(), "a test binary, not a doc verdict: {stderr}");
+    assert!(stdout.is_empty(), "and nothing on stdout:\n{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A documentation build renders HTML, which this compiler does not do. Answering
+/// it by compiling the crate would exit 0 and write no page.
+#[test]
+fn a_documentation_build_is_refused_by_name() {
+    let dir = scratch("doc-build");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).expect("an output directory");
+    let rustdoc = dir.join("rustdoc");
+    if std::fs::hard_link(bustc(), &rustdoc).is_err() {
+        std::fs::copy(bustc(), &rustdoc).expect("a rustdoc copy");
+    }
+    std::fs::write(dir.join("dep.rs"), "pub fn f() -> i64 { 1 }\n").expect("the crate");
+    let output = Command::new(&rustdoc)
+        .args([
+            "--crate-name",
+            "dep",
+            "--edition=2024",
+            "--crate-type",
+            "lib",
+            "--crate-version",
+            "0.1.0",
+            "-o",
+            out.to_str().expect("a utf-8 path"),
+        ])
+        .arg(dir.join("dep.rs"))
+        .output()
+        .expect("the compiler runs as rustdoc");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "nothing was rendered, so nothing was measured:\n{stderr}");
+    assert!(stderr.contains("does not render documentation"), "the refusal says what it is:\n{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A doc-test line with no crate root has nothing to read, so it must report no
+/// verdict rather than a `test result: ok` about no file.
+#[test]
+fn a_doc_test_line_without_a_source_root_reports_no_verdict() {
+    let dir = scratch("doc-no-root");
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    let (code, stdout, stderr) =
+        run(&["--test".as_ref(), "--test-run-directory".as_ref(), dir.as_os_str()]);
+    assert_eq!(code, Some(2), "the stage cannot run:\n{stderr}");
+    assert!(stdout.is_empty(), "and reports no verdict:\n{stdout}");
+    assert!(stderr.contains("no source root"), "the refusal names what is missing:\n{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
