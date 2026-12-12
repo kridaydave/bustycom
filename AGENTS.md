@@ -13,6 +13,10 @@ tool; humans read `results/report.md`, agents drive `./busty`.
   A busy host makes unpaired deltas meaningless; interleaved paired deltas survive.
   Never report a difference smaller than `noise_floor_abs`.
 - **Failed cases are data.** A run with `counts.failed > 0` still finishes; report which cases failed and why.
+- **Compile a corpus case somewhere else.** `bustc conformance/corpus/<category>/<case>.rs` leaves a
+  `busty_out.objN/` directory beside the case. It is gitignored, so `git status` stays clean, and the
+  next `conformance.py --gate` fails the whole run with `cannot be read as UTF-8 source` — an
+  artefact you cannot see from the working tree. Copy the case to `~/.capy/work/tmp` first.
 
 ## Where to look
 

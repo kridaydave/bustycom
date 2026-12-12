@@ -1184,6 +1184,18 @@ impl Resolution {
         matches!(self.builtin_kind(def), Some((BuiltinKind::Arc, _)))
     }
 
+    /// Whether a def is the shipped `Option`, template or instantiation. There
+    /// is one `Option` in this build — the tag-and-payload [`Ty::Option`] that
+    /// `Some`/`None` build — so a name that resolves to its declared item has to
+    /// read as that type, whether it was written bare or bound by a `use`.
+    pub fn is_option_def(&self, def: DefId) -> bool {
+        let template = match self.instance(def) {
+            Some(row) => row.template,
+            None => def,
+        };
+        self.builtins.option == Some(template)
+    }
+
     /// Every standard library type this crate names, template and instantiation.
     pub fn builtin_adts(&self) -> Vec<BuiltinAdt> {
         let mut out = Vec::new();
@@ -1943,6 +1955,12 @@ impl Resolution {
     }
 
     /// The parameters a def declares, or an empty slice for a non-generic one.
+    /// The template an instantiated def was built from, when it is one: the def
+    /// whose parameter rows keep the bounds the instantiation dropped.
+    pub fn instantiation_of(&self, def: DefId) -> Option<DefId> {
+        self.instantiated_from.get(&def).copied()
+    }
+
     pub fn params(&self, def: DefId) -> &[GenericParam] {
         if let Some(params) = self.generics.get(def) {
             return params.as_slice();
@@ -2183,6 +2201,22 @@ impl Resolution {
                     other => other,
                 };
             }
+            // An option's payload substitutes like any other type, and
+            // `Option<Self::Item>` is how every iterator's `next` is declared:
+            // a binding written `type Item = I::Item` normalises to the type the
+            // instantiation selects (`Option<Counter::Item>` is `Option<u32>`),
+            // which is what the empty-argument return below would have skipped.
+            Ty::Option { elem } => {
+                let inner = self.subst_shape(store, elem.ty(), args);
+                return match inner {
+                    Ty::Ref { def, mutable } => Ty::OptRef { elem: ElemTy::Adt(def), mutable },
+                    Ty::PrimRef { elem, mutable } => Ty::OptRef { elem, mutable },
+                    other => match ElemTy::of(other) {
+                        Some(elem) => Ty::Option { elem },
+                        None => ty,
+                    },
+                };
+            }
             _ => {}
         }
         if args.is_empty() {
@@ -2213,6 +2247,17 @@ impl Resolution {
                 }
                 None => ty,
             },
+            // An option substitutes its payload, and to the same instance a
+            // signature substitution names: `Option<Wrap<T>>` at `Wrap<i64>` is
+            // `Option<Wrap<i64>>`, not the template's option with the parameter
+            // still open. The payload is an element rather than a `Ty`, so it goes
+            // through `subst_ty` — the substitution `instantiate` uses for a
+            // declared type — and a payload with no element shape (an option of an
+            // option) is left as it stands rather than guessed at.
+            Ty::Option { elem } => match self.subst_ty(store, elem.ty(), args) {
+                Some(mapped) => ElemTy::of(mapped).map(|elem| Ty::Option { elem }).unwrap_or(ty),
+                None => ty,
+            },
             Ty::Ref { def, mutable } => match self.instance(def).cloned() {
                 Some(row) => {
                     let mapped: Vec<Ty> = row.args.iter().map(|arg| self.subst_shape(store, *arg, args)).collect();
@@ -2229,7 +2274,12 @@ impl Resolution {
                 Some(Ty::App(id)) => Ty::AppRef { app: id, mutable },
                 Some(Ty::Param(index)) => Ty::ParamRef { index, mutable },
                 Some(Ty::GenVar(var)) => Ty::GenRef { var, mutable },
-                _ => ty,
+                // A number and a `bool` are referenceable here, as `Ty::PrimRef`:
+                // the same rule `subst_ty` already applies to a body's types, so a
+                // method that answers `&T` answers `&usize` at `T = usize` instead
+                // of leaving the caller holding an open parameter.
+                Some(other) => ElemTy::of(other).map_or(ty, |elem| Ty::PrimRef { elem, mutable }),
+                None => ty,
             },
             Ty::AppRef { app, mutable } => match self.apps.get(app as usize).map(|(d, a)| (*d, a.to_vec())) {
                 Some((def, app_args)) => {
@@ -2245,6 +2295,20 @@ impl Resolution {
                     let mapped = self.subst_shape(store, row, args);
                     Ty::RefTo { pointee: store.intern_pointee(mapped), mutable }
                 }
+                None => ty,
+            },
+            // An option-of-address whose pointee is the parameter: `OnceLock<T>`'s
+            // `get` answers `Option<__ptr<T>>`, and at `OnceLock<Config>` that is
+            // the one-word shape over `Config` — and over `i32`, `&str` and every
+            // other element a pointee can be, not only a declared struct.
+            Ty::OptRef { elem: ElemTy::Param(index), mutable } => match args.get(index as usize).copied() {
+                Some(Ty::Adt(def)) => Ty::OptRef { elem: ElemTy::Adt(def), mutable },
+                Some(Ty::Param(index)) => Ty::OptRef { elem: ElemTy::Param(index), mutable },
+                Some(Ty::Assoc(id)) => Ty::OptRef { elem: ElemTy::Assoc(id), mutable },
+                Some(other) => match ElemTy::of(other) {
+                    Some(elem) => Ty::OptRef { elem, mutable },
+                    None => ty,
+                },
                 None => ty,
             },
             // The address a standard library smart pointer holds: the pointee is
@@ -2665,9 +2729,34 @@ impl Resolution {
         name: &str,
         args: Option<&[Ty]>,
     ) -> Vec<Ty> {
+        // An associated type a trait does not declare itself is a supertrait's:
+        // `DoubleEndedIterator<Item = u32>` asks `Iterator` for `Item`, because
+        // that is where rustc declares it and an `impl DoubleEndedIterator for C`
+        // binds nothing of the sort. The search follows the whole supertrait closure,
+        // not one hop, and it is not a special case for the shipped iterator pair:
+        // `trait Top: Mid` + `trait Mid: Base` + `type Item` on `Base` answers a
+        // `Top<Item = u32>` bound the same way rustc does.
+        let mut trait_def = trait_def;
+        if let Some(def) = trait_def {
+            if !self.trait_declares_assoc(def, name) {
+                if let Some(found) = self.supertrait_declaring_assoc(def, name) {
+                    trait_def = Some(found);
+                }
+            }
+        }
         // `I: IntoIterator<Item = T>` against the shapes this build iterates: the
         // item is the element, and no impl row exists to say so.
         if let Some(trait_def) = trait_def {
+            // A primitive answers its own type for every operator trait's
+            // `Output`: `u32: BitOr<Output = u32>` is the impl rustc ships.
+            if name == "Output" {
+                if let Some(decl) = self.trait_of(trait_def).filter(|decl| decl.builtin && is_operator_trait(&decl.name)) {
+                    let stem = decl.name.strip_suffix("Assign").unwrap_or(&decl.name).to_owned();
+                    if primitive_operator(&stem, self_ty) {
+                        return vec![self_ty];
+                    }
+                }
+            }
             // The materialised iterator a chain builds is the vector it
             // collected into, so `Iterator` on that vector carries the same
             // item `IntoIterator` does: the element, by value.
@@ -2708,6 +2797,38 @@ impl Resolution {
             }
         }
         out
+    }
+
+    /// Whether this trait declares the associated type `name` itself.
+    fn trait_declares_assoc(&self, def: DefId, name: &str) -> bool {
+        self.trait_of(def).is_some_and(|declared| declared.assoc_types.iter().any(|assoc| assoc.name == name))
+    }
+
+    /// The nearest trait in `def`'s supertrait closure that declares `name`, breadth
+    /// first so a trait written closer to the one asked answers first. `None` when
+    /// nothing in the closure declares it, and a cycle is bounded by the visited set
+    /// rather than by a count.
+    fn supertrait_declaring_assoc(&self, def: DefId, name: &str) -> Option<DefId> {
+        let mut seen: Vec<DefId> = vec![def];
+        let mut frontier: Vec<DefId> = vec![def];
+        while !frontier.is_empty() {
+            let mut next: Vec<DefId> = Vec::new();
+            for at in frontier {
+                let Some(declared) = self.trait_of(at) else { continue };
+                for sup in &declared.supertraits {
+                    if seen.contains(&sup.def) {
+                        continue;
+                    }
+                    seen.push(sup.def);
+                    if self.trait_declares_assoc(sup.def, name) {
+                        return Some(sup.def);
+                    }
+                    next.push(sup.def);
+                }
+            }
+            frontier = next;
+        }
+        None
     }
 
     /// The binding the impl that answers `self_ty: trait_def<args>` gave `name`,
@@ -2825,9 +2946,14 @@ impl Resolution {
         }
         // `Iterator` likewise: the vector a chain collects into is this
         // build's materialised iterator, so it implements the trait its
-        // consumers (`next`, the adapters) are answered from.
-        if self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "Iterator") {
-            return self.builtin_iter_item(ty).is_some();
+        // consumers (`next`, the adapters) are answered from. It is the one of
+        // the two a crate *also* implements itself, so the builtin answer is
+        // only the first: a type with its own `impl Iterator` is asked of the
+        // impls below rather than refused because it is not a vector.
+        if self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "Iterator")
+            && self.builtin_iter_item(ty).is_some()
+        {
+            return true;
         }
         // `Cow<str>: Display`: the checker's `CowView` answers a format
         // argument holding one, and no declared body can write that view,
@@ -2840,6 +2966,33 @@ impl Resolution {
                     if template == cow && args.len() == 1 && args[0] == Ty::Str {
                         return true;
                     }
+                }
+            }
+        }
+        // The operator traits for the primitive types: `u32: BitOr<Output = u32>`
+        // is true because rustc implements it, and this build has no row to write
+        // it. Answered here rather than as impl rows because the families differ
+        // per trait; a struct still answers through the impl the crate wrote.
+        if let Some(decl) = self.trait_of(trait_def).filter(|decl| decl.builtin && is_operator_trait(&decl.name)) {
+            let stem = decl.name.strip_suffix("Assign").unwrap_or(&decl.name).to_owned();
+            let settled = |asked: Ty| match asked {
+                Ty::Param(index) => subst.get(index as usize).copied().unwrap_or(asked),
+                other => other,
+            };
+            if primitive_operator(&stem, ty) {
+                // `Rhs`: a shift's count is any integer, and every other operator
+                // takes its own type. An argument nothing has settled yet says
+                // nothing decidable, which is the rule the conversion arms follow.
+                let rhs_ok = match args.first() {
+                    None => true,
+                    Some(arg) => match settled(*arg) {
+                        Ty::Param(_) => true,
+                        arg if matches!(stem.as_str(), "Shl" | "Shr") => matches!(arg, Ty::Int(_)),
+                        arg => arg == ty,
+                    },
+                };
+                if rhs_ok {
+                    return true;
                 }
             }
         }
@@ -3574,6 +3727,15 @@ impl Resolution {
                     other => ElemTy::of(other).map(|elem| Ty::Option { elem }),
                 }
             }
+            // `Option<__ptr<T>>` is an `OptRef` whose pointee is the parameter:
+            // instantiating the item substitutes the argument into the pointee
+            // the same way, so a settled option-of-address names a settled type.
+            Ty::OptRef { elem: ElemTy::Param(index), mutable } => match self.subst_ty(store, Ty::Param(index), args)? {
+                Ty::Adt(def) => Some(Ty::OptRef { elem: ElemTy::Adt(def), mutable }),
+                Ty::Assoc(id) => Some(Ty::OptRef { elem: ElemTy::Assoc(id), mutable }),
+                Ty::Param(index) => Some(Ty::OptRef { elem: ElemTy::Param(index), mutable }),
+                other => ElemTy::of(other).map(|elem| Ty::OptRef { elem, mutable }),
+            },
             // A tuple substitutes element by element and re-interns, so
             // `fn first<T>(p: (T, u8)) -> T` is one signature per `T`.
             Ty::Tuple(index) => {
@@ -3591,6 +3753,62 @@ impl Resolution {
             out.push(self.subst_ty(store, *ty, args)?);
         }
         Some(out)
+    }
+
+    /// Expand a use of the type alias `def` applied to `written` arguments. The
+    /// trailing positions the use left out take the parameters' declared defaults
+    /// — `type Result<T, E = Error> = core::result::Result<T, E>;` written as
+    /// `Result<T>` means `Result<T, Error>` — and the completed list is
+    /// substituted into the template the declaration built.
+    ///
+    /// A position with no default has to be written: too many arguments or too
+    /// few is rustc's E0107. A default the declaration wrote but this build
+    /// could not read into a type is refused by name too, rather than filled with
+    /// a type nobody wrote.
+    pub fn alias_ty(
+        &mut self,
+        store: &mut Store,
+        def: DefId,
+        written: &[Ty],
+        name: &str,
+        span: Span,
+        diags: &mut Diags,
+    ) -> Option<Ty> {
+        let params = self.params(def).to_vec();
+        let arity = params.len();
+        // The positions a use must write are the ones before the first default:
+        // the declaration refused a default that is not trailing, so every
+        // position from here on declares one.
+        let required = params.iter().position(|param| param.default.is_some()).unwrap_or(arity);
+        if written.len() > arity || written.len() < required {
+            let expected = if required == arity { arity.to_string() } else { format!("at least {required}") };
+            diags.error(
+                Code::GENERIC_ARGS,
+                span,
+                format!(
+                    "wrong number of type arguments for type alias `{name}`: expected {expected}, found {}",
+                    written.len()
+                ),
+            );
+            return None;
+        }
+        let mut filled = written.to_vec();
+        for slot in written.len()..arity {
+            let Some(default) = params[slot].default else {
+                diags.error(
+                    Code::GENERIC_ARGS,
+                    span,
+                    format!(
+                        "the default for the type alias parameter `{}` of `{name}` names no type this build can fill",
+                        params[slot].name
+                    ),
+                );
+                return None;
+            };
+            filled.push(self.subst_shape(store, default, &filled));
+        }
+        let row = *self.aliases.get(def)?;
+        self.subst_ty(store, row.rhs, &filled)
     }
 
     /// Instantiate a template with concrete (or, for a template used inside
@@ -3946,6 +4164,39 @@ pub fn builtin_trait_module(qualifier: &str) -> bool {
     )
 }
 
+/// The `Option` a written payload type names: the tag-and-payload shape
+/// `Some`/`None` build, or the tag-beside-address [`Ty::OptRef`] when the
+/// payload is an address — `&T`, and the `__ptr<T>` the prelude spells an
+/// address with. `None` when the payload is a shape an option cannot hold: a
+/// bare type parameter stands here for an argument only an instantiation knows,
+/// and no option this build lays out carries one.
+pub fn option_payload(store: &Store, inner: Ty) -> Option<Ty> {
+    match inner {
+        Ty::Ref { def, mutable } => Some(Ty::OptRef { elem: ElemTy::Adt(def), mutable }),
+        Ty::PrimRef { elem, mutable } => Some(Ty::OptRef { elem, mutable }),
+        // `Option<__ptr<T>>`: the payload is an address, which is the one-word
+        // shape `Ty::OptRef` is. The pointee's own type is what the reference
+        // names, so a template keeps its parameter there and instantiation
+        // substitutes it.
+        Ty::Ptr(pointee) => match *store.pointees.get(pointee as usize)? {
+            Ty::Adt(def) => Some(Ty::OptRef { elem: ElemTy::Adt(def), mutable: false }),
+            Ty::Param(index) => Some(Ty::OptRef { elem: ElemTy::Param(index), mutable: false }),
+            other => ElemTy::of(other).map(|elem| Ty::OptRef { elem, mutable: false }),
+        },
+        // `Option<*const T>` / `Option<*mut T>`: a raw pointer is one word, the
+        // shape `Ty::OptRef` already is, and every pointee this build lays out is
+        // an element (`ElemTy::of`). The payload's own operations — `is_some`,
+        // `unwrap`, `?`, `map` — read the tag and the word, not the pointee's
+        // kind, so one shape answers both spellings. `memchr` asks for this at a
+        // closure signature (`impl FnMut(*const u8, *const u8) -> Option<*const u8>`).
+        Ty::RawPtr { elem, mutable } => Some(Ty::OptRef { elem, mutable }),
+        other => match ElemTy::of(other) {
+            Some(ElemTy::Param(_)) | None => None,
+            Some(elem) => Some(Ty::Option { elem }),
+        },
+    }
+}
+
 /// The sets of names an impl of a builtin trait may satisfy: it is complete when
 /// it writes every name in *one* of these. Only `PartialOrd` has more than one
 /// set, and for rustc's reason: the library requires `partial_cmp` and *provides*
@@ -4105,10 +4356,11 @@ impl Hoisted {
 }
 
 /// Expand a use of a type alias: check the argument count against the alias's
-/// parameters, then substitute the arguments into the template its declaration
-/// built. A wrong count is rustc's `E0107`; an alias whose right-hand side never
-/// settled has already been refused where it was written, so a use of it is a
-/// silent `None` rather than a second diagnostic.
+/// parameters — an omitted trailing argument takes the parameter's default — and
+/// substitute the resulting list into the template its declaration built. A wrong
+/// count is rustc's `E0107`; an alias whose right-hand side never settled has
+/// already been refused where it was written, so a use of it is a silent `None`
+/// rather than a second diagnostic.
 fn expand_alias(
     store: &mut Store,
     res: &mut Resolution,
@@ -4118,17 +4370,7 @@ fn expand_alias(
     span: Span,
     diags: &mut Diags,
 ) -> Option<Ty> {
-    let arity = res.params(def).len();
-    if args.len() != arity {
-        diags.error(
-            Code::GENERIC_ARGS,
-            span,
-            format!("wrong number of type arguments for type alias `{name}`: expected {arity}, found {}", args.len()),
-        );
-        return None;
-    }
-    let row = *res.aliases.get(def)?;
-    res.subst_ty(store, row.rhs, args)
+    res.alias_ty(store, def, args, name, span, diags)
 }
 
 /// The def kind lowering writes for an item of this shape.
@@ -4429,8 +4671,8 @@ fn register_module(
 /// crate's own `Vec` shadows the builtin.
 const CORE_FLOOR: &[&str] = &[
     "any", "alloc", "array", "ascii", "borrow", "boxed", "cell", "char", "clone", "cmp", "convert", "ffi", "fmt",
-    "hash", "hint", "iter", "marker", "mem", "num", "ops", "option", "ptr", "result", "slice", "str", "string",
-    "sync", "task", "vec",
+    "hash", "hint", "iter", "marker", "mem", "num", "ops", "option", "panic", "ptr", "result", "slice", "str",
+    "string", "sync", "task", "time", "vec", "f32", "f64", "net",
 ];
 
 /// The modules of `std` this build ships. `std` re-exports every `core` module
@@ -4438,10 +4680,11 @@ const CORE_FLOOR: &[&str] = &[
 /// name is still a module of its own here, because this build has no re-export of
 /// a whole module to give it.
 const STD_FLOOR: &[&str] = &[
-    "any", "alloc", "array", "ascii", "borrow", "boxed", "cell", "char", "clone", "cmp", "collections", "convert",
-    "env", "error", "ffi", "fmt", "fs", "hash", "hint", "io", "iter", "marker", "mem", "net", "num", "ops", "os",
+    "any", "alloc", "array", "ascii", "backtrace", "borrow", "boxed", "cell", "char", "clone", "cmp", "collections",
+    "convert", "env", "error", "ffi", "fmt", "fs", "hash", "hint", "io", "iter", "marker", "mem", "net", "num", "ops",
+    "os",
     "option", "panic", "path", "prelude", "process", "ptr", "result", "slice", "str", "string", "sync", "task",
-    "thread", "time", "vec",
+    "thread", "time", "vec", "f32", "f64",
 ];
 
 /// Register the shipped `core` and `std` modules.
@@ -4470,22 +4713,28 @@ fn register_floor(store: &mut Store, res: &mut Resolution) {
             // `E0428`). It is a floor root for the same reason a created one is:
             // a name inside it that this build has not built is a surface it
             // still owes the crate, not a name the crate mistyped.
-            Some(root) => {
-                res.floor.push(root);
-                root
-            }
-            None => {
-                let root = push_floor_module(res, CRATE_ROOT, root_name);
-                res.floor.push(root);
-                root
-            }
+            Some(root) => root,
+            None => push_floor_module(res, CRATE_ROOT, root_name),
         };
         for name in children {
-            if res.child(store, root, name).is_some() || res.imports_name(root, name) {
+            // `core::ops` is a module the spliced floor source declares and this
+            // build fills one item at a time: the ten arithmetic traits are *rows*
+            // materialised on demand rather than items, and the range surface is
+            // declared beside them. So a name inside it that is not built is a
+            // surface this build still owes the crate — `impl core::ops::Index for
+            // S` is refused by name, not reported as a trait rustc does not have.
+            // The other declared modules (`core::mem`, `core::fmt`) ship their
+            // items, and a name missing there stays the ordinary unresolved import.
+            if let Some(child) = res.child(store, root, name).map(|child| child.module) {
+                if *name == "ops" {
+                    res.floor.push(child);
+                }
+                continue;
+            }
+            if res.imports_name(root, name) {
                 continue;
             }
             let child = push_floor_module(res, root, name);
-            res.floor.push(child);
             res.modules.modules[root as usize].children.push(Child {
                 name: store.intern_str(name),
                 module: child,
@@ -4493,6 +4742,14 @@ fn register_floor(store: &mut Store, res: &mut Resolution) {
                 imported: false,
             });
         }
+        // Every module below a shipped root is the floor, not only the ones this
+        // table creates: the prelude source beside it declares `core::cmp`,
+        // `core::num` and the rest, and a name missing from any of them is a
+        // surface this build owes rather than a name the crate mistyped. Marking
+        // only the created modules made `core::cmp::Reverse` answer `E0432
+        // unresolved import` while `core::option::Option` — in a module this table
+        // *did* create — answered with the named refusal, for the same kind of gap.
+        mark_floor(res, root);
         res.floor_roots.push((root_name.to_owned(), root));
     }
 }
@@ -4516,10 +4773,9 @@ fn push_floor_module(res: &mut Resolution, parent: ModuleId, name: &str) -> Modu
 /// build does not declare inside it is reported as a surface it owes rather than
 /// as a name the crate mistyped.
 fn mark_floor(res: &mut Resolution, module: ModuleId) {
-    if res.floor.contains(&module) {
-        return;
+    if !res.floor.contains(&module) {
+        res.floor.push(module);
     }
-    res.floor.push(module);
     let children: Vec<ModuleId> = res.module(module).children.iter().map(|child| child.module).collect();
     for child in children {
         mark_floor(res, child);
@@ -5763,7 +6019,91 @@ pub fn resolve_leaf(
             ),
         });
     }
+    // `core::arch` is different from the rest of the floor: its content is a
+    // *declared* subset, so a name missing from it is one this build chose not
+    // to lower rather than one the crate mistyped. Refused by name and with the
+    // reason, because `E0432` here would claim rustc rejects a program it
+    // accepts.
+    if let Some(intrinsic) = arch_intrinsic(&written) {
+        return Err(PathError { code: Code::UNSUPPORTED, message: arch_intrinsic_message(intrinsic) });
+    }
     Err(PathError { code: Code::UNRESOLVED_IMPORT, message: format!("unresolved import `{}`", written.join("::")) })
+}
+
+/// The last segment of a `core::arch::…`/`std::arch::…` import: the vector
+/// intrinsic (or vector type) a crate asked for by name.
+fn arch_intrinsic(written: &[String]) -> Option<&str> {
+    if written.len() < 3 {
+        return None;
+    }
+    if written[0] != "core" && written[0] != "std" {
+        return None;
+    }
+    if written[1] != "arch" {
+        return None;
+    }
+    written.last().map(String::as_str)
+}
+
+/// Whether `segments` names a `core::arch` item this build does not carry: an
+/// explicit `core::arch::<arch>::…` path, or a bare name a glob over that module
+/// was supposed to bring in. The last segment has to look like one of the
+/// module's (`_mm_…`, `__m…`) before a glob is consulted, so a crate that simply
+/// forgot to import its own `_helper` is not told about a vector op it never
+/// wrote.
+pub fn arch_missing(res: &Resolution, from: ModuleId, segments: &[String]) -> bool {
+    let Some(last) = segments.last() else {
+        return false;
+    };
+    if segments.len() >= 3 && (segments[0] == "core" || segments[0] == "std") && segments[1] == "arch" {
+        return true;
+    }
+    if !(last.starts_with("_mm_") || last.starts_with("__m")) {
+        return false;
+    }
+    let mut cursor = Some(from);
+    while let Some(module) = cursor {
+        let scope = res.module(module);
+        let arch = scope.globs.iter().any(|glob| match glob.source {
+            GlobSource::Module(source) => res.module_name(source) == "core::arch::x86_64",
+            GlobSource::Enum(_) => false,
+        });
+        if arch {
+            return true;
+        }
+        cursor = scope.parent;
+    }
+    false
+}
+
+/// Why `core::arch`'s `name` is absent. A float op is absent on principle — its
+/// result at a rounding boundary is the instruction's decision — and an integer
+/// op outside the lowered set is absent because the set is closed over what an
+/// sse2 kernel calls.
+pub fn arch_intrinsic_message(name: &str) -> String {
+    if name == "asm" || name == "global_asm" {
+        return format!(
+            "`{name}!` is not implemented in this build: an `asm!` block is machine code that this backend does not emit, so the name is refused rather than treated as a no-op"
+        );
+    }
+    if name.starts_with("__m") {
+        return format!(
+            "the vector type `{name}` is not one this build declares: it carries `__m128i`, `__m256i`, `__m128` and `__m128d`, at rustc's widths and alignments"
+        );
+    }
+    let float = name.ends_with("_ps")
+        || name.ends_with("_pd")
+        || name.ends_with("_ss")
+        || name.ends_with("_sd");
+    if float {
+        format!(
+            "the vector op `{name}` is not lowered in this build: a float op's result at a rounding boundary is the instruction's decision and this backend decides nothing there, so the name is refused rather than emulated"
+        )
+    } else {
+        format!(
+            "the vector op `{name}` is not lowered in this build: the subset is `__m128i`'s sse2 loads, lane arithmetic, shifts, `cmpgt_epi8`, `movemask_epi8` and `shuffle_epi32`, and every name outside it — sse4.1 and later included — is refused by name"
+        )
+    }
 }
 
 /// Whether `use <module>::<last>;` names one of the three collection types this
@@ -6716,6 +7056,15 @@ pub fn register(
         sort_places(&mut res);
         return res;
     }
+    // 2b. The one prelude type a *type position* has to read as a builtin, and
+    //     the earliest it can be known: `Option`, whose declared item is the
+    //     tag-and-payload type `Some`/`None` build. Every field, signature and
+    //     impl header lowered from here on asks [`Resolution::is_option_def`],
+    //     so the answer cannot wait for the rest of the builtin table (step 7).
+    {
+        let segments = ["std", "option", "Option"].map(str::to_owned);
+        res.builtins.option = res.item_path(store, CRATE_ROOT, &segments, false, Namespace::Type, Span::DUMMY).ok();
+    }
 
     // 2. Every generic item's parameters, so a field, a signature or an impl
     //    header written below can name one.
@@ -6767,7 +7116,7 @@ pub fn register(
                     // own parameters name, so it is read here, in the scope with
                     // `Self` at position 0 — the same position the trait's own
                     // `Self` holds everywhere after this pass.
-                    trait_param_defaults(store, &mut res, *module, &t.generics, &mut params, diags);
+                    param_defaults(store, &mut res, *module, &t.generics, &mut params, DefaultSite::Trait, diags);
                     Some(params)
                 }
                 None => Some(vec![GenericParam {
@@ -6788,8 +7137,15 @@ pub fn register(
             PendingItem::Const(_) => None,
             // A type alias's parameters are plain, and positions are what a use
             // site substitutes by: `type Pair<A, B> = (B, A)` names them at 0 and
-            // 1 as written.
-            PendingItem::TypeAlias(a) => generic_params(store, &mut res, *module, &a.generics, None, false, diags),
+            // 1 as written. A default on a trailing parameter is folded here, so
+            // a use that omits it (`Result<T>`) takes it at the same pass.
+            PendingItem::TypeAlias(a) => match generic_params(store, &mut res, *module, &a.generics, None, false, diags) {
+                Some(mut params) => {
+                    param_defaults(store, &mut res, *module, &a.generics, &mut params, DefaultSite::Alias, diags);
+                    Some(params)
+                }
+                None => None,
+            },
         };
         if let Some(params) = params {
             if !params.is_empty() {
@@ -7767,10 +8123,13 @@ fn structure_is_plain(generics: &busty_syntax::GenericsTree, span: Span, diags: 
     true
 }
 
-/// The alias parameter list this build implements: plain type parameters and
-/// nothing else. A bound, a `where` clause or a parameter default would change
-/// what the alias means, so a shape that writes one is refused by name rather
-/// than accepted and then ignored.
+/// The alias parameter list this build implements: plain type parameters, and a
+/// default on the trailing ones (`type Result<T, E = Error> = …`). A bound or a
+/// `where` clause would change what the alias means, so a shape that writes one
+/// is refused by name rather than accepted and then ignored. A default that is
+/// not in the trailing run is refused in rustc's own words: an omitted argument
+/// fills positions from the end, so a position with no default after one with a
+/// default is a use this build would have to read out of order.
 fn alias_generics_plain(generics: &busty_syntax::GenericsTree, span: Span, diags: &mut Diags) -> bool {
     if let Some(text) = &generics.unsupported {
         refusal(diags, span, text);
@@ -7780,6 +8139,7 @@ fn alias_generics_plain(generics: &busty_syntax::GenericsTree, span: Span, diags
         refusal(diags, span, "a `where` clause on a type alias");
         return false;
     }
+    let mut defaulted = false;
     for param in &generics.params {
         if param.is_const {
             refusal(diags, span, &format!("the const parameter `{}` on a type alias", param.name));
@@ -7789,9 +8149,17 @@ fn alias_generics_plain(generics: &busty_syntax::GenericsTree, span: Span, diags
             refusal(diags, span, &format!("a bound on the type alias parameter `{}`", param.name));
             return false;
         }
-        if param.default.is_some() {
-            refusal(diags, span, &format!("a default on the type alias parameter `{}`", param.name));
-            return false;
+        match (param.default.is_some(), defaulted) {
+            (true, _) => defaulted = true,
+            (false, true) => {
+                diags.error(
+                    Code::UNSUPPORTED,
+                    param.span,
+                    "generic parameters with a default must be trailing".to_owned(),
+                );
+                return false;
+            }
+            (false, false) => {}
         }
     }
     true
@@ -7842,16 +8210,27 @@ fn declared_sized(tree: &TraitTree) -> bool {
     })
 }
 
+/// Where a parameter list's defaults are read: a trait's are types the trait's
+/// own parameters name (`trait Add<Rhs = Self>` fills `Rhs` with `Ty::Param(0)`),
+/// while an alias's are substituted at a use site that has no parameter scope at
+/// all, so a default that names a parameter is a shape this build refuses.
+#[derive(Clone, Copy, PartialEq)]
+enum DefaultSite {
+    Trait,
+    Alias,
+}
+
 /// Fold every default a parameter list writes into the row it was declared on:
 /// `trait Add<Rhs = Self>` gives `Rhs`'s row `Ty::Param(0)`, the `Self` the trait
 /// is implemented for. `params` is the finished list — a trait's holds `Self`
 /// first — so the written parameters are its tail, in declaration order.
-fn trait_param_defaults(
+fn param_defaults(
     store: &mut Store,
     res: &mut Resolution,
     module: ModuleId,
     generics: &busty_syntax::GenericsTree,
     params: &mut [GenericParam],
+    site: DefaultSite,
     diags: &mut Diags,
 ) {
     let offset = params.len().saturating_sub(generics.params.len());
@@ -7860,6 +8239,31 @@ fn trait_param_defaults(
         let slot = offset + index;
         if slot >= params.len() {
             continue;
+        }
+        if site == DefaultSite::Alias {
+            // A use that omits the position writes no parameter scope, so a
+            // default naming one (`type Pair<T, U = T>`) would need the earlier
+            // argument substituted into it — a shape this build refuses by name
+            // rather than filling with a type it cannot spell at the use site.
+            if ty_src_names_param(src, params) {
+                refusal(
+                    diags,
+                    written.span,
+                    &format!("a default on the type parameter `{}` that names another parameter of the same item", written.name),
+                );
+                continue;
+            }
+            // `type R<T, E = Wrap<T>>` where `Wrap` is itself an alias with a
+            // default: expanding one alias inside another's default nests a
+            // substitution this build does not compose, so it is refused here.
+            if default_applies_generic_alias(store, res, module, src) {
+                refusal(
+                    diags,
+                    written.span,
+                    &format!("a default on the type parameter `{}` that applies a generic type alias", written.name),
+                );
+                continue;
+            }
         }
         let self_ty = params.first().filter(|param| param.name == "Self").map(|_| Ty::Param(0));
         let resolved = {
@@ -7878,6 +8282,56 @@ fn trait_param_defaults(
         if let Some(ty) = resolved {
             params[slot].default = Some(ty);
         }
+    }
+}
+
+/// Whether a written type mentions a parameter in `params`: the question a
+/// type-alias default has to answer, because it is substituted at a use site
+/// where those parameters are not in scope.
+fn ty_src_names_param(src: &busty_syntax::TySrc, params: &[GenericParam]) -> bool {
+    fn walk(src: &busty_syntax::TySrc, params: &[GenericParam]) -> bool {
+        use busty_syntax::TySrc as S;
+        let named = |name: &str| params.iter().any(|param| param.name == name);
+        match src {
+            S::Named(name) => named(name),
+            S::App { name, args } => named(name) || args.iter().any(|arg| walk(arg, params)),
+            S::Ref { of, .. } | S::Slice { of, .. } | S::Ptr { of, .. } => walk(of, params),
+            S::Array { elem, .. } => walk(elem, params),
+            S::Fn { params: args, ret } => args.iter().any(|arg| walk(arg, params)) || walk(ret, params),
+            S::Tuple(items) => items.iter().any(|item| walk(item, params)),
+            S::Qualified { self_ty, .. } => walk(self_ty, params),
+            _ => false,
+        }
+    }
+    walk(src, params)
+}
+
+/// Whether a written default is an application of a type alias that declares
+/// parameters of its own. A plain alias, a struct, an enum or a built-in is not.
+fn default_applies_generic_alias(
+    store: &Store,
+    res: &Resolution,
+    module: ModuleId,
+    src: &busty_syntax::TySrc,
+) -> bool {
+    use busty_syntax::TySrc as S;
+    let head: Vec<String> = match src {
+        S::Named(name) => vec![name.clone()],
+        S::Path(segments) => segments.clone(),
+        S::App { name, .. } => name.split("::").map(str::to_owned).collect(),
+        _ => return false,
+    };
+    let def = if head.len() == 1 {
+        res.lookup_type(store, module, &head[0])
+    } else {
+        res.item_path(store, module, &head, false, Namespace::Type, Span::DUMMY).ok()
+    };
+    match def {
+        Some(def) => {
+            store.defs.get(def as usize).map(|row| row.kind) == Some(def_kind::ALIAS)
+                && !res.params(def).is_empty()
+        }
+        None => false,
     }
 }
 
@@ -9458,6 +9912,40 @@ fn len_path_value(
     })
 }
 
+/// `Option<T>` written in a signature: the one type `Some`/`None` build, with
+/// the payload a rejection by name when it is a shape an option cannot hold.
+fn option_ty(
+    store: &mut Store,
+    res: &mut Resolution,
+    module: ModuleId,
+    args: &[TySrc],
+    scope: &Scope<'_>,
+    what: &str,
+    span: Span,
+    diags: &mut Diags,
+) -> Option<Ty> {
+    if args.len() != 1 {
+        diags.error(
+            Code::GENERIC_ARGS,
+            span,
+            format!("wrong number of type arguments for `Option`: expected 1, found {}", args.len()),
+        );
+        return None;
+    }
+    let inner = ty_of(store, res, module, &args[0], scope, what, span, diags)?;
+    match option_payload(store, inner) {
+        Some(ty) => Some(ty),
+        None => {
+            refusal(
+                diags,
+                span,
+                &format!("an `Option` of `{}` (an option's payload is a number, a bool, a struct or an enum)", res.ty_name(inner)),
+            );
+            None
+        }
+    }
+}
+
 fn ty_of(
     store: &mut Store,
     res: &mut Resolution,
@@ -9773,37 +10261,11 @@ fn ty_of(
                 return Some(Ty::Adt(res.instantiate(store, def, &concrete)?));
             }
             // `Option<T>` is built in: the tag-and-payload shape `Vec::pop`
-            // already returns, now nameable and constructible.
+            // already returns, now nameable and constructible. A name the crate
+            // bound with a `use` of the shipped enum is the same type (see the
+            // resolved-def branch below): there is one `Option` here.
             if name == "Option" && res.lookup_type(store, module, name).is_none() {
-                if args.len() != 1 {
-                    diags.error(
-                        Code::GENERIC_ARGS,
-                        span,
-                        format!("wrong number of type arguments for `Option`: expected 1, found {}", args.len()),
-                    );
-                    return None;
-                }
-                let inner = ty_of(store, res, module, &args[0], scope, what, span, diags)?;
-                // `Option<&T>` is the tag-beside-address shape (`Ty::OptRef`)
-                // a one-word reference already has — the mirror of the type
-                // checker's arm, so a field type and its signature agree.
-                if let Ty::Ref { def, mutable } = inner {
-                    return Some(Ty::OptRef { elem: ElemTy::Adt(def), mutable });
-                }
-                if let Ty::PrimRef { elem, mutable } = inner {
-                    return Some(Ty::OptRef { elem, mutable });
-                }
-                return match ElemTy::of(inner) {
-                    Some(elem) => Some(Ty::Option { elem }),
-                    None => {
-                        refusal(
-                            diags,
-                            span,
-                            &format!("an `Option` of `{}` (an option's payload is a number, a bool, a struct or an enum)", res.ty_name(inner)),
-                        );
-                        None
-                    }
-                };
+                return option_ty(store, res, module, args, scope, what, span, diags);
             }
             // `Vec<T>` is built in, beside the array and the slice, and a crate
             // declaring its own `Vec` shadows it the way it shadows a prelude name.
@@ -9856,6 +10318,13 @@ fn ty_of(
                     concrete.push(ty_of(store, res, module, arg, scope, what, span, diags)?);
                 }
                 return expand_alias(store, res, def, &concrete, name, span, diags);
+            }
+            // The name resolved to the shipped `Option` — an import of it, or a
+            // qualified path such as `std::option::Option<T>`. The type it names
+            // is the one `Some`/`None` build, not a second enum with the same
+            // name.
+            if res.is_option_def(def) {
+                return option_ty(store, res, module, args, scope, what, span, diags);
             }
             if !matches!(store.defs.get(def as usize).map(|row| row.kind), Some(def_kind::STRUCT | def_kind::ENUM)) {
                 refusal(diags, span, &format!("`{name}` applied to type arguments (it is not a struct or an enum)"));
@@ -10403,6 +10872,23 @@ fn resolve_fields(
             return None;
         }
         let ty = ty_of(store, res, module, &field.ty, scope, &format!("{what} `{}`", field.describe()), field.span, diags)?;
+        // A field whose *written* type holds the shipped unsized type by value has
+        // no place: rustc is `E0277` for `a: [CStr; 1]` and for `a: (CStr, u8)`,
+        // and the same rule reaches one level down through a generic argument. A
+        // field written as the unsized type itself is not this check's to answer:
+        // `zero_sized_uses_are_plain` refuses it with the build's own message.
+        if !matches!(field.ty, TySrc::Named(_) | TySrc::Path(_)) {
+            if let Some(name) = written_type_holds_unsized(store, res, module, &field.ty, field.span) {
+                diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    field.span,
+                    format!(
+                        "the size for values of type `[i8]` cannot be known at compilation time: `{name}` is an unsized slice of `c_char`, and a field holds its value in place"
+                    ),
+                );
+                return None;
+            }
+        }
         // A field whose type is an associated type has a layout only at an
         // instantiation, and this build reads a template's field types once:
         // `struct Holder<T: Sealed> { b: T::Buffer }` is a struct whose size depends
@@ -10573,6 +11059,82 @@ fn layout_of(
     Some(())
 }
 
+/// Whether a zero-sized `def` is a value this build can place.
+///
+/// A struct is: `layout_from_adt` gives every field a slot, `()` included, so a
+/// marker struct is carried the way the unit type is. An enum is not — its tag is
+/// a shape with no slot in this model — and neither is the shipped `CStr`, whose
+/// rustc body is an unsized slice: a value of either is refused where a marker,
+/// which rustc accepts, is not.
+fn zero_sized_is_placeable(store: &Store, res: &Resolution, def: DefId) -> bool {
+    res.adt(def).is_some_and(|adt| adt.kind == AdtKind::Struct && adt.variants.len() == 1)
+        && shipped_cstr(store, res) != Some(def)
+}
+
+/// The name of the shipped unsized type a written type places by value, if any.
+///
+/// rustc's rule is recursive: `core::ffi::CStr` is an unsized slice of `c_char`,
+/// so a type that puts one beside anything else — a tuple element, an array
+/// element, a generic argument — has no size either and no place can hold it.
+/// `Option<CStr>` is `E0277` in rustc for the same reason `(CStr, u8)` is. An
+/// indirection stops the walk: `&CStr`, `Box<CStr>` and `*const CStr` are words
+/// (wide ones), and the store sizes them by the `no_size` mark.
+///
+/// The head case — a field or a parameter written as the unsized type itself —
+/// is not this function's to answer: `zero_sized_uses_are_plain` refuses it with
+/// the build's own message, and a caller that wants both passes the written type
+/// rather than its head.
+pub fn written_type_holds_unsized(
+    store: &Store,
+    res: &Resolution,
+    module: ModuleId,
+    ty: &TySrc,
+    span: Span,
+) -> Option<String> {
+    match ty {
+        TySrc::Ref { .. } | TySrc::Ptr { .. } => None,
+        TySrc::Tuple(items) => items.iter().find_map(|item| written_type_holds_unsized(store, res, module, item, span)),
+        TySrc::Array { elem, .. } => written_type_holds_unsized(store, res, module, elem, span),
+        TySrc::App { name, args } => {
+            // `Box<T>` is one address whatever `T` is, and rustc declares its
+            // parameter `?Sized` for exactly that.
+            if name.rsplit("::").next().unwrap_or(name) == "Box" {
+                return None;
+            }
+            match written_type_def(store, res, module, ty, span) {
+                Some(def) if is_box_of_unsized(store, res, def) => {
+                    return Some(res.adt_name(def).unwrap_or("that type").to_owned())
+                }
+                _ => {}
+            }
+            args.iter().find_map(|arg| written_type_holds_unsized(store, res, module, arg, span))
+        }
+        _ => match written_type_def(store, res, module, ty, span) {
+            Some(def) if is_box_of_unsized(store, res, def) => {
+                Some(res.adt_name(def).unwrap_or("that type").to_owned())
+            }
+            _ => None,
+        },
+    }
+}
+
+/// The def a written type names, when it names one this crate can resolve.
+fn written_type_def(store: &Store, res: &Resolution, module: ModuleId, ty: &TySrc, span: Span) -> Option<DefId> {
+    match ty {
+        TySrc::Named(name) => res.lookup_type(store, module, name),
+        TySrc::Path(segments) => res.item_path(store, module, segments, false, Namespace::Type, span).ok(),
+        TySrc::App { name, .. } => match name.split("::").count() {
+            1 => res.lookup_type(store, module, name),
+            _ => {
+                let segments: Vec<String> = name.split("::").map(str::to_owned).collect();
+                res.item_path(store, module, &segments, false, Namespace::Type, span).ok()
+            }
+        },
+        _ => None,
+    }
+}
+
+
 /// The layout a `#[repr(transparent)]` struct promises: the one non-trivial field's
 /// size and alignment, whatever else the declaration spells.
 ///
@@ -10654,15 +11216,22 @@ fn transparent_layout(
     })
 }
 
-/// Refuse a zero-sized struct where it would need a slot: a parameter (the ABI
-/// gives it none) and a field (the struct type would carry a `void` member).
+/// Refuse a zero-sized struct where it would need a slot the model cannot give it.
+///
+/// A field or a parameter of a zero-sized *struct* is legal Rust and is laid out
+/// here the way `()` is: the layout gives every field a slot, `()` included, and a
+/// zero-sized one is the `{}` member with no bytes (`layout_from_adt`). What is
+/// refused is the rest — a zero-sized enum has a tag, so a caller writing one is
+/// holding a shape this build cannot place, not a marker.
 fn zero_sized_uses_are_plain(store: &Store, res: &Resolution, diags: &mut Diags) -> bool {
     let mut plain = true;
     for (_, adt) in &res.adts {
         for variant in &adt.variants {
             for field in &variant.fields {
                 if let Ty::Adt(def) = field.ty {
-                    if res.layout(def).is_some_and(|layout| layout.is_zst()) {
+                    if res.layout(def).is_some_and(|layout| layout.is_zst())
+                        && !zero_sized_is_placeable(store, res, def)
+                    {
                         refusal(
                             diags,
                             field.span,
@@ -10682,7 +11251,9 @@ fn zero_sized_uses_are_plain(store: &Store, res: &Resolution, diags: &mut Diags)
     for (def, sig) in &res.sigs {
         for param in &sig.params {
             if let Ty::Adt(inner) = param {
-                if res.layout(*inner).is_some_and(|layout| layout.is_zst()) {
+                if res.layout(*inner).is_some_and(|layout| layout.is_zst())
+                    && !zero_sized_is_placeable(store, res, *inner)
+                {
                     let span = store
                         .defs
                         .get(*def as usize)
@@ -10731,6 +11302,18 @@ fn signature_of(
             diags,
         )?;
         params.push(ty);
+        if !matches!(param.ty, TySrc::Named(_) | TySrc::Path(_)) {
+            if let Some(name) = written_type_holds_unsized(store, res, module, &param.ty, param.span) {
+                diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    param.span,
+                    format!(
+                        "the size for values of type `[i8]` cannot be known at compilation time: `{name}` is an unsized slice of `c_char`, and a parameter is passed by value"
+                    ),
+                );
+                return None;
+            }
+        }
     }
     // `-> impl Trait`: an opaque type the tail of this body's check settles.
     // The bounds are resolved here, in the item's own scope, exactly as a
@@ -10789,6 +11372,16 @@ fn signature_of(
         }
         _ => ty_of(store, res, module, &f.ret, scope, &format!("the return type of `{}`", f.name), f.name_span, diags)?,
     };
+    if let Some(name) = written_type_holds_unsized(store, res, module, &f.ret, f.name_span) {
+        diags.error(
+            Code::TRAIT_NOT_IMPLEMENTED,
+            f.name_span,
+            format!(
+                "the size for values of type `[i8]` cannot be known at compilation time: `{name}` is an unsized slice of `c_char`, and a function cannot return one by value"
+            ),
+        );
+        return None;
+    }
     let ref_return = matches!(ret, Ty::Ref { .. } | Ty::ParamRef { .. }) && !matches!(receiver, Some(Ty::Ref { .. }));
     if ref_return || matches!(ret, Ty::Slice { .. }) {
         // A function returning a reference is a lifetime-annotated program, and
@@ -10869,6 +11462,33 @@ const ASSIGN_TRAITS: &[(&str, &str)] = &[
 ];
 
 const UNARY_TRAITS: &[(&str, &str)] = &[("Neg", "neg"), ("Not", "not")];
+
+/// Whether a primitive type implements the operator `stem` intrinsically — the
+/// impls rustc ships for `u8`…`i128`, `usize`, `isize`, `f32`, `f64` and `bool`,
+/// which no crate writes and this build has no rows for.
+///
+/// The families differ and the difference is the point: the arithmetic traits are
+/// the numbers', the three bit operators are the integers' and `bool`'s, shifts
+/// are the integers', `Neg` is the signed numbers', and `Not` is the integers'
+/// and `bool`'s — a `bool` has no `+` and a float has no `|`.
+fn primitive_operator(stem: &str, ty: Ty) -> bool {
+    let signed = match ty {
+        Ty::Int(int) => int.signed(),
+        Ty::Float(_) => true,
+        _ => false,
+    };
+    let numeric = matches!(ty, Ty::Int(_) | Ty::Float(_));
+    let integral = matches!(ty, Ty::Int(_));
+    let flag = matches!(ty, Ty::Bool);
+    match stem {
+        "Add" | "Sub" | "Mul" | "Div" | "Rem" => numeric,
+        "BitAnd" | "BitOr" | "BitXor" => integral || flag,
+        "Shl" | "Shr" => integral,
+        "Neg" => signed,
+        "Not" => integral || flag,
+        _ => false,
+    }
+}
 
 /// Whether `name` is one of the operator traits a row is declared for: the one
 /// kind of synthesised row whose method list is exactly what an impl owes, so an

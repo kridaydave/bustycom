@@ -159,9 +159,13 @@ comparison. Neither is a discovery.
 | `p_alias_plain` | `type Name = T;` names an existing type, used in a binding and a signature |
 | `p_alias_generic` | `type Pair<T> = (T, T);` substitutes its argument in a signature and a local annotation |
 | `p_alias_nested` | an alias naming another alias declared below it resolves to the same type |
+| `zst_slot` | a zero-sized marker field: the layout gives it the slot `()` gets and no bytes, so a struct holding one keeps the size and alignment of its real field and reads it back |
 | `p_io_result_alias` | `std::io::Result<T>` is a public type alias for the prelude `Result` with the io `Error`, nameable in a signature |
 | `p_include_data` | `include_str!`/`include_bytes!` read files beside the source at compile time — text with and without a trailing newline, and a binary blob with a zero byte |
 | `p_include_stmt` | `include!` at statement position splices a single expression into the block |
+| `p_alias_import` | `use m::Pair;` binds a type alias and a use expands through it |
+| `p40_user_iterator` | the user-implementable iterator protocol: a struct with its own `impl Iterator` walked by `for`, by `while let` and by `?`, a struct item, an empty iterator whose body never runs, `break`/`continue` inside a walk of the user's `next`, and `impl DoubleEndedIterator`/`FusedIterator` walked backwards by `it.rev()` — by hand and behind an `I: DoubleEndedIterator<Item = u32>` bound |
+| `p_alias_default_param` | `type Res<T, E = Boom> = Result<T, E>;` takes its default in a one-argument use, the obvious two-argument use writes it, and a bare `Row` defaults every parameter |
 
 <!-- /corpus:programs -->
 
@@ -835,16 +839,23 @@ because they are runtime behaviour this layer deliberately does not implement:
   (`refusals/for_over_mut_slice.rs`). `[v; N]` needs `Copy` — rustc's `E0277` —
   and no struct in this build derives it, so a struct repeat is refused with
   rustc's code; a repeat of a scalar is the supported form.
-- **Indexing shapes this build does not carry.** A range used as a value
-  (`let r = 0..3;`), a `for` over a `RangeFrom` (`for i in n..`), an empty array
-  literal (`let e: [i32; 0] = [];`) and an index into a temporary
+- **Indexing shapes this build does not carry.** A `for` over a `RangeFrom` or a
+  `RangeTo` (`for i in n..`), a `for` over a range *value* (`let r = 0..3; for i in
+  r`), an empty array literal (`let e: [i32; 0] = [];`) and an index into a
+  temporary
   (`[1, 2, 3][0]`) are refused by name where rustc accepts them; an assignment to
   a field of an indexed value (`ps[0].x = 5`) is refused the same way
   (`refusals/indexed_field_assign.rs`), because a place here projects through
   fields and arrays, not through both at once, and a *borrow* of an element
   (`&ps[0]`, `&mut a[0]`) is refused the same way
   (`refusals/borrow_of_indexed_place.rs`) where rustc reads the element through
-  the borrow: borrow the array and index through the slice instead. A non-`Copy`
+  the borrow: borrow the array and index through the slice instead. A range
+  *value* is carried since `core::ops` declares the six range structs, `Bound<T>`
+  and the `RangeBounds<T>` trait with its `start_bound`/`end_bound` impls (a
+  generic function bounded by `RangeBounds<usize>` takes every form, and the
+  bound's argument settles an unsuffixed literal's element type the way rustc's
+  inference does); the reading that is still refused is iterating one, because a
+  `for` here is the lowering and not a call through `IntoIterator`. A non-`Copy`
   struct read out of an
   array (`let p = ps[0]`) is a *copy* here where rustc's `E0508` refuses to move
   one out, and an index or a range bound that is not `usize` (for one, `a[k]` or `&s[0..k]` with
@@ -1412,6 +1423,22 @@ because they are runtime behaviour this layer deliberately does not implement:
   crate that never mentions `std` emits no standard library objects at all.
   `Option`, `Result` and the two item `std::mem::drop` live here as well, each
   inside the module a program writes them through.
+  A name rustc declares at one path and re-exports at another is declared once
+  here and re-exported, never copied: `core::result::Result` is a `pub use` of
+  `std::result::Result`, `core::sync::atomic` re-exports the five atomics and
+  `Ordering` from `std::sync::atomic`, `std::num` re-exports `core::num`'s
+  `Wrapping` and `NonZero` types, `core::alloc::Layout` and `std::alloc::Layout`
+  are the `alloc::alloc` one, and `std::string::ToString` is the one under the
+  alloc crate. A re-export names the same `DefId`; that is what makes
+  `use core::result::Result;` bind the prelude's own `Result` rather than a second
+  type spelled the same, and `conformance/corpus/crate/core_result_same_type.rs`
+  crosses the spellings in one program to hold it.
+  `core::option::Option` was the last name to join them and joined by the same
+  `pub use`: until `Option` was one type (#336) the builtin tag-and-payload and the
+  declared enum sat side by side, so importing the name bound a type a `Some(..)`
+  value did not answer (TBE-414). `conformance/corpus/crate/option_same_type.rs`
+  now crosses that identity in both directions, and `crate/option_glob.rs` holds
+  the glob.
 - **`std::sync` excludes nothing and runs no destructors.** Every program in this
   corpus is single-threaded, so what the sync types buy here is ordering, not
   concurrency, and the build says so rather than pretending:
@@ -1643,18 +1670,37 @@ because they are runtime behaviour this layer deliberately does not implement:
   - **Only `&dyn Trait` and `Box<dyn Trait>` are nameable.** `dyn Trait` by value
     has no size and is refused with rustc's E0277 (`refusals/dyn_by_value.rs`).
 
-- **`core::arch::x86_64`'s vector types are their layout and nothing else.**
+- **`core::arch::x86_64`'s vector types are their layout, and its *integer*
+  operations are the lane arithmetic they are defined as.**
   `__m128i`, `__m256i`, `__m128` and `__m128d` exist so a crate's import of one
   resolves and a field, an element or an associated type may name one, and each is
   what rustc's `#[repr(simd)]` version is: the same fields, so `size_of` and
   `align_of` answer 16/32/16/16 here and there and a struct holding one is padded
   and aligned identically (`core_arch_vector_widths`, `core_arch_vector_alignment`).
-  No operation on one exists: no
-  intrinsic is declared, because a scalar emulation wearing the name of an
-  instruction is a silent miscompile and a clean refusal is not, and
-  `#[target_feature(enable = "sse2")]`, which every vector kernel in these crates
-  is gated on, is refused by name for the same reason. A crate whose SIMD path is
-  behind that attribute therefore stops where it asks for the feature.
+  Eighteen sse2 and pre-sse4.1 integer intrinsic names are lowered — the two
+  `set`/`setzero`/`cvtsi128_si64`/`load_si128` moves, `add_epi64`, `sub_epi16`,
+  `mullo_epi16`, `mulhi_epu16`, `mul_epu32`, `or_si128`, the four
+  `slli`/`srli` shifts, `shuffle_epi32`, `cmpgt_epi8` and `movemask_epi8` — each
+  as the per-lane arithmetic the instruction performs, over the value's two
+  64-bit halves (`core_arch_x86_64_integer_ops`). Integer lanes have no rounding
+  mode and no undefined lane, so that spelling is not an approximation: a lane
+  add here and a `paddq` there answer the same 16 bytes for every input, and the
+  case's BCD round trip is the self-checking form of the claim. Each is declared
+  `unsafe fn` as rustc's is, though this build checks `unsafe` at the operation
+  rather than at the call, so a call written outside an `unsafe` block is
+  accepted here where rustc answers `E0133`; the case wraps every call.
+  **Every other name stays absent and is refused at the import with its own name
+  in the message** — a float op (`_mm_add_ps`, `core_arch_float_intrinsic_absent`)
+  because its result at a rounding boundary is the instruction's decision and
+  this backend decides nothing there, and the sse4.1 integer ops
+  (`_mm_shuffle_epi8`, `core_arch_sse41_intrinsic_absent`) because the subset is
+  closed over what an sse2 kernel calls and nothing more.
+  `#[target_feature(enable = "sse2")]`, which many vector kernels are gated on,
+  is still refused by name: the attribute promises the *code generator* will use
+  the feature and this one does not. A crate behind that attribute therefore
+  stops where it asks for the feature; a crate gated on `cfg(target_feature =
+  "sse2")` — `zmij` is — takes its sse2 branch and is compiled by the lowered
+  operations.
 - **`core::ffi::CStr` has no size**, reached as `std::ffi::CStr` too, and the two
   are one type (`core_arch_ffi_std_paths`). The *widths* below are the model's —
   `&CStr` and `*const CStr` are 16 bytes in `size_of`/`align_of` as rustc's are —
@@ -1689,6 +1735,17 @@ because they are runtime behaviour this layer deliberately does not implement:
   and a dependent that names it meets `cannot find type` rather than a layout that
   quietly lost the alignment. Carrying the alignment in `busty_meta::MetaStruct` is
   the fix that would let these cross.
+- **`core::cell::Cell` is written through a shared reference, and that store is the
+  backend's.** `Cell::new`/`get`/`set`/`replace` work on any `Copy` type — a byte into
+  a byte, a word into a word — and in a struct field as well as a local
+  (`items/cell_read_write`), which no source body could express: a `&self` method
+  reads its fields and nothing else. Two things are walls rather than gaps:
+  **`Cell::take` is refused by name** ("the operation it names is not implemented in
+  this build", `errors/cell_take_refused`) because rustc's needs `T: Default`, and
+  **`RefCell` is not declared at all**, because a guard is `borrow(&self) -> &T` and a
+  function returning a reference to a *type parameter* is refused by this front end
+  ("a function that returns a reference (`&mut {type parameter}`) is not
+  implemented"). A crate that imports `RefCell` still meets the import wall, named.
 - **`#[repr(transparent)]` gives the type the layout of its one non-trivial field,
   and the rule is rustc's.** `size_of`, `align_of`, the field read at the field's
   offset and a container of the type all answer as that field does —

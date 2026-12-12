@@ -430,6 +430,11 @@ pub enum Intrinsic {
     WriteStrSpec,
     /// `busty_fmt_bool_spec`: a `bool` at a placeholder's flags.
     WriteBoolSpec,
+    /// `Cell::get(&self) -> T` — a load through a shared reference.
+    CellGet,
+    /// `Cell::set(&self, value)` — a store through a shared reference, which is the
+    /// one thing a source body cannot write and this backend can.
+    CellSet,
 }
 
 impl Intrinsic {
@@ -926,6 +931,13 @@ pub enum ElemTy {
     /// payload type to hold, and so that `["-c", "exit 3"]` is an array a
     /// `Command::args` can be handed.
     Str,
+    /// `&[u8]`: the pointer and length a byte slice is, the same two words a
+    /// `&str` is. It exists so that a byte-walking API can answer the bytes it
+    /// walked — `[u8]::strip_prefix` answers `Option<&[u8]>` in rustc, and with
+    /// no element for it the answer had to be held as `Option<&str>`, which no
+    /// caller can then read as bytes. Only the immutable view: a `&mut [u8]`
+    /// payload is a shape no crate in the reference tree asks for.
+    Bytes,
     /// A tuple, by its row in [`Store::tuples`]: `Vec<(u128, u64)>` and
     /// `[(u128, u64); 2]` are elements this build lays out, because the row holds
     /// the element types their own layout is walked from.
@@ -941,6 +953,11 @@ pub enum ElemTy {
     /// templates; instantiation substitutes the binding (or the `OptRef` it
     /// becomes when the binding is a reference), so nothing downstream sees one.
     Assoc(u32),
+    /// A generic parameter as an element: `Option<T>` in a template, which the
+    /// prelude's own `impl<T> Option<T>` writes. Like [`ElemTy::Assoc`] it
+    /// exists only in templates; instantiation substitutes the argument, so a
+    /// settled `Ty::Option` never carries one.
+    Param(u32),
 }
 
 impl ElemTy {
@@ -954,9 +971,11 @@ impl ElemTy {
             Ty::Adt(def) => Some(ElemTy::Adt(def)),
             Ty::Tuple(index) => Some(ElemTy::Tuple(index)),
             Ty::Str => Some(ElemTy::Str),
+            Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false } => Some(ElemTy::Bytes),
             Ty::IntVar(index) => Some(ElemTy::IntVar(index)),
             Ty::FloatVar(index) => Some(ElemTy::FloatVar(index)),
             Ty::Assoc(index) => Some(ElemTy::Assoc(index)),
+            Ty::Param(index) => Some(ElemTy::Param(index)),
             _ => None,
         }
     }
@@ -970,15 +989,17 @@ impl ElemTy {
             ElemTy::Adt(def) => Ty::Adt(def),
             ElemTy::Tuple(index) => Ty::Tuple(index),
             ElemTy::Str => Ty::Str,
+            ElemTy::Bytes => Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false },
             ElemTy::IntVar(index) => Ty::IntVar(index),
             ElemTy::FloatVar(index) => Ty::FloatVar(index),
             ElemTy::Assoc(index) => Ty::Assoc(index),
+            ElemTy::Param(index) => Ty::Param(index),
         }
     }
 
     /// Whether the checker still has to settle this element.
     pub fn is_open(self) -> bool {
-        matches!(self, ElemTy::IntVar(_) | ElemTy::FloatVar(_))
+        matches!(self, ElemTy::IntVar(_) | ElemTy::FloatVar(_) | ElemTy::Param(_))
     }
 
     /// How a diagnostic names the element. A struct's name is the caller's, as
@@ -2249,10 +2270,16 @@ mod tests {
     /// fails to compile: the compiler then reaches a *different* intrinsic than the
     /// id names. The round-trip above catches an insertion that skips an id; these
     /// two pins catch the kind that moves one, `ArgsOs`'s id and the id the next
-    /// appended variant takes standing where they stand today.
+    /// appended variant takes standing where they stand today, and the newest two
+    /// keep the top of the enum under the same guard.
     #[test]
     fn an_inserted_intrinsic_does_not_move_the_ids_after_it() {
         assert_eq!(Intrinsic::ArgsOs.code(), 94);
         assert_eq!(Intrinsic::WriteBoolSpec.code(), 100);
+        // The top of the enum too, so an append that lands anywhere else is caught:
+        // `Cell`'s two were inserted at the front once, renumbering every intrinsic
+        // above them, and this is the line that would have caught it.
+        assert_eq!(Intrinsic::CellGet.code(), 101);
+        assert_eq!(Intrinsic::CellSet.code(), 102);
     }
 }
