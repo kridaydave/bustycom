@@ -22,6 +22,7 @@
 
 pub mod accounting;
 pub mod cli;
+pub mod core_prelude;
 pub mod derive;
 pub mod macros;
 pub mod pipeline;
