@@ -228,8 +228,16 @@ impl Code {
     pub const MAIN_NOT_FOUND: Code = Code("E0601");
     /// A type name that no item declares. rustc reports it under `E0425` — the
     /// same code as an unresolved value — since the type and value namespaces
-    /// share one resolution error in the compiler's own JSON.
+    /// share one resolution error in the compiler's own JSON. A name that *is*
+    /// declared, but only as a value, is [`EXPECTED_TYPE_FOUND_VALUE`] instead:
+    /// rustc tells a name in the wrong namespace apart from a name that is not
+    /// there at all.
     pub const TYPE_NOT_FOUND: Code = Code("E0425");
+    /// A value — a constant, a static, a function — written where a type is
+    /// expected. rustc's "cannot find type `C` in this scope", with a note that
+    /// a constant named `C` exists in another namespace; this build carries one
+    /// message line, so the note is not a separate field.
+    pub const EXPECTED_TYPE_FOUND_VALUE: Code = Code("E0573");
     /// A struct or enum that contains itself with no indirection, so it has no
     /// finite size.
     pub const RECURSIVE_TYPE: Code = Code("E0072");
@@ -415,6 +423,11 @@ impl Code {
     /// or union type — a module or a function. rustc's "expected struct, variant
     /// or union type, found …".
     pub const STRUCT_LIT_NOT_STRUCT: Code = Code("E0574");
+    /// A struct literal whose path names a type that is not a struct, variant or
+    /// union type at all — an alias of a number, a tuple or an enum, a trait.
+    /// rustc's "expected struct, variant or union type, found `u8`", which names
+    /// the type rather than the kind of item it found.
+    pub const STRUCT_LIT_NOT_A_TYPE: Code = Code("E0071");
     /// A field the reading module may not see: rustc's "field `y` of struct `P`
     /// is private".
     pub const PRIVATE_FIELD: Code = Code("E0616");
