@@ -4052,11 +4052,14 @@ self.is_place(base)
         probe: impl FnOnce(&mut Self) -> Result<Option<T>, ()>,
     ) -> Result<Option<T>, ()> {
         let saved = self.move_flags();
-        let answer = probe(self)?;
-        if answer.is_none() {
+        let answer = probe(self);
+        // A probe that answers "not this call" or fails never took the value, so
+        // the marks go back before either leaves this function: a `?` here would
+        // return with them set and make the trap a rule.
+        if !matches!(answer, Ok(Some(_))) {
             self.restore_move_flags(&saved);
         }
-        Ok(answer)
+        answer
     }
 
     /// The same for a probe that answers a method taking `&self` (`as_ptr`,
