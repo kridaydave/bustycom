@@ -1,5 +1,5 @@
 // kind = "pass"
-// stdout = "224\n26\n2020\n10204\n10006\n12000\n"
+// stdout = "224\n26\n2020\n10204\n10006\n"
 // exit = 0
 //
 // `RangeBounds<usize>` read back through its own two methods, one call per range
@@ -14,7 +14,10 @@
 //   start..           Included(1) / Unbounded        2*10 + 2000     -> 2020
 //   ..end             Unbounded   / Excluded(4)      1000*10 + 204   -> 10204
 //   ..inclusive       Unbounded   / Included(4)      1000*10 + 6     -> 10006
-//   ..                Unbounded   / Unbounded        1000*10 + 2000  -> 12000
+//
+// The sixth form, `..`, is `RangeFull` — a zero-sized type — and passing one to a
+// function is refused by name on both backends (`range_full_value_refused`), so it
+// is not a program this case can pin.
 //
 // The elements are unsuffixed (`1..4`, not `1usize..4usize`): the bound is what
 // settles them at `usize`, which is the inference rustc performs and the one the
@@ -44,5 +47,4 @@ fn main() {
     println!("{}", show(1..));
     println!("{}", show(..4));
     println!("{}", show(..=4));
-    println!("{}", show(..));
 }

@@ -7373,6 +7373,29 @@ self.is_place(base)
         Ok(Some(TExpr { ty: Ty::Vec { elem }, span, kind: TExprKind::VecOnce { value: Box::new(value) } }))
     }
 
+    /// A zero-sized argument this build cannot pass. A parameter is passed by
+    /// value, and a zero-sized ADT has no register for one — the LLVM arm renders
+    /// the parameter as `void` and LLVM rejects the module. Resolve already refuses
+    /// a *declared* zero-sized parameter by name (`anstyle`'s `Reset`); this is the
+    /// same rule at the call an instantiation brings it in at, which the declared
+    /// signature cannot see: `fn show<R>(range: R)` is honest for every `R` except
+    /// the one a range literal `..` supplies.
+    fn refuse_zero_sized_argument(&mut self, shape: &FnSig, span: Span) -> bool {
+        // The *value* parameters, after substitution: a type argument is not a
+        // parameter, and `size_of::<Empty>()` names a zero-sized type it never
+        // passes — that call is implemented and must stay implemented.
+        for param in &shape.params {
+            let Ty::Adt(def) = self.representative(*param) else { continue };
+            if self.res.layout(def).is_none_or(|layout| !layout.is_zst()) {
+                continue;
+            }
+            let name = self.res.adt_name(def).unwrap_or("this type").to_owned();
+            refusal(self.diags, span, &format!("a call that passes the zero-sized type `{name}` by value"));
+            return true;
+        }
+        false
+    }
+
     /// Pin an argument a bound settles by its *type* argument: `pick(0..3)` builds
     /// `Range<?int>` and the callee's `R: RangeBounds<usize>` is the only thing in
     /// the call that names the element type. rustc infers it the same way, by the
@@ -7463,6 +7486,11 @@ self.is_place(base)
             let inst = settled.2.clone();
             self.pin_open_from_bound(def, &inst);
             self.settle_assoc_params(&params, &inst);
+            let settled_inst: Vec<Ty> = inst.iter().map(|ty| self.settled(*ty)).collect();
+            let shape = self.shape_of_sig(&settled.0, &settled_inst);
+            if self.refuse_zero_sized_argument(&shape, span) {
+                return Err(());
+            }
         }
         // A `where I: IntoIterator<Item = Comparator>` on the callee asks what the
         // instantiation's associated type is, and the call is where that is settled:
