@@ -4042,6 +4042,36 @@ self.is_place(base)
         }
     }
 
+    /// Run a probe that reads the receiver to find out whether the call is the
+    /// shape the probe answers, and put the move marks back when it is not: the
+    /// read is a question about the receiver's type, not a use of the value, so
+    /// it must not cost the caller its receiver. `s.chars(); s.len();` compiles
+    /// in rustc, and the probe for `chars` marked `s` moved.
+    fn probe_without_moving<T>(
+        &mut self,
+        probe: impl FnOnce(&mut Self) -> Result<Option<T>, ()>,
+    ) -> Result<Option<T>, ()> {
+        let saved = self.move_flags();
+        let answer = probe(self)?;
+        if answer.is_none() {
+            self.restore_move_flags(&saved);
+        }
+        Ok(answer)
+    }
+
+    /// The same for a probe that answers a method taking `&self` (`as_ptr`,
+    /// `cast`, `to_string`, `chars`): the read never takes the value, so the
+    /// marks go back whether or not the call is that shape.
+    fn probe_borrowing<T>(
+        &mut self,
+        probe: impl FnOnce(&mut Self) -> Result<Option<T>, ()>,
+    ) -> Result<Option<T>, ()> {
+        let saved = self.move_flags();
+        let answer = probe(self);
+        self.restore_move_flags(&saved);
+        answer
+    }
+
     /// The flags after one branch, merged into what the other branch left: a value
     /// moved on either path is moved after the join, and a value moved on neither
     /// is not.
@@ -8662,12 +8692,12 @@ self.is_place(base)
         // declares them, so they are read here like `len` — an array's address
         // is its place's, a slice's is its data word.
         if matches!(name, "as_ptr" | "as_mut_ptr") && args.is_empty() && type_args.is_empty() {
-            if let Some(call) = self.as_ptr_call(receiver, name == "as_mut_ptr", span, expected)? {
+            if let Some(call) = self.probe_borrowing(|c| c.as_ptr_call(receiver, name == "as_mut_ptr", span, expected))? {
                 return Ok(call);
             }
         }
         if name == "cast" && args.is_empty() && type_args.len() == 1 {
-            if let Some(call) = self.raw_ptr_cast_call(receiver, &type_args[0], span, expected)? {
+            if let Some(call) = self.probe_borrowing(|c| c.raw_ptr_cast_call(receiver, &type_args[0], span, expected))? {
                 return Ok(call);
             }
         }
@@ -8684,7 +8714,7 @@ self.is_place(base)
         // here declares — `Unsigned::fmt`'s `&mut Self::Buffer` parameter is
         // the shape that needs it.
         if name == "try_into" && args.is_empty() {
-            if let Some(call) = self.slice_try_into(receiver, span, expected)? {
+            if let Some(call) = self.probe_without_moving(|c| c.slice_try_into(receiver, span, expected))? {
                 return Ok(call);
             }
         }
@@ -8694,22 +8724,22 @@ self.is_place(base)
         // (`T: Into<U>`, `T: AsRef<str>`) settles to these at the instantiation
         // that chooses `T` and `U`.
         if name == "into" && args.is_empty() {
-            if let Some(call) = self.into_call(receiver, span, expected)? {
+            if let Some(call) = self.probe_without_moving(|c| c.into_call(receiver, span, expected))? {
                 return Ok(call);
             }
         }
         if name == "as_ref" && args.is_empty() {
-            if let Some(call) = self.as_ref_call(receiver, span, expected)? {
+            if let Some(call) = self.probe_borrowing(|c| c.as_ref_call(receiver, span, expected))? {
                 return Ok(call);
             }
         }
         if name == "to_string" && args.is_empty() {
-            if let Some(call) = self.to_string_call(receiver, span)? {
+            if let Some(call) = self.probe_borrowing(|c| c.to_string_call(receiver, span))? {
                 return Ok(call);
             }
         }
         if matches!(name, "char_indices" | "chars") && args.is_empty() {
-            if let Some(call) = self.str_iter_call(receiver, name, span)? {
+            if let Some(call) = self.probe_borrowing(|c| c.str_iter_call(receiver, name, span))? {
                 return Ok(call);
             }
         }
