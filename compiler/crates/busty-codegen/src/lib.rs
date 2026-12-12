@@ -2006,6 +2006,27 @@ impl LlvmBackend {
             ir.push_str("  store i32 %busty_argc_in, ptr @busty_argc\n");
             ir.push_str("  store ptr %busty_argv_in, ptr @busty_argv\n");
         }
+        // A drop flag says whether the binding it guards still holds a value, and
+        // a frame can be entered by a path that never runs the store which sets
+        // it: the constructor shims (`Rc::new`, `Arc::new`) move their parameter
+        // into the intrinsic and never own it again, so nothing stores the flag
+        // and the epilogue read it from whatever the frame held. Half the answers
+        // that gives are a second free of a buffer the block already owns, so
+        // every flag starts at `false` — "this frame owns nothing yet" — and the
+        // stores that make it `true` are the ones a binding's own lowering emits.
+        let mut flags = std::collections::BTreeSet::new();
+        for entry in &item.mir.unwind {
+            if let Some(flag) = entry.flag {
+                flags.insert(flag.0);
+            }
+        }
+        for index in &flags {
+            if let Some(ty) = item.mir.locals.get(*index as usize) {
+                if item.llvm(*ty) == "i1" {
+                    ir.push_str(&format!("  store i1 false, ptr %l{index}\n"));
+                }
+            }
+        }
         // A vector, a string or an option local starts empty: no buffer, no length,
         // no capacity, and `None`. That is what makes a free of one that a path
         // never wrote a no-op rather than a free of whatever the slot held, which
