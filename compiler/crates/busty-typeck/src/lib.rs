@@ -3338,7 +3338,7 @@ impl<'a> Checker<'a> {
                 // dispatch on, so the parameter's own type carries the view. A
                 // user function taking `&[u8]` is therefore wider here than in
                 // rustc, which says E0308 — the wall that removing this leaves
-                // until `AsRef` exists in the prelude (TBE-379).
+                // until `AsRef` exists in the prelude (TBE-380).
                 if matches!(self.representative(ty), Ty::Str)
                     && matches!(
                         self.representative(expected),
