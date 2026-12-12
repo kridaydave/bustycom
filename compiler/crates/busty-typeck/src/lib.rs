@@ -4947,21 +4947,12 @@ self.is_place(base)
         self.ty_of(arg, span)
     }
 
-    /// Expand a use of a type alias in a body's annotation: check the argument
-    /// count against the alias's parameters, then substitute the arguments into
+    /// Expand a use of a type alias in a body's annotation: fill the trailing
+    /// positions the use left out from the alias's declared defaults, check the
+    /// argument count against what remains, then substitute the arguments into
     /// the template registration built from the right-hand side.
     fn expand_alias(&mut self, def: DefId, args: &[Ty], name: &str, span: Span) -> Option<Ty> {
-        let arity = self.res.params(def).len();
-        if args.len() != arity {
-            self.diags.error(
-                Code::GENERIC_ARGS,
-                span,
-                format!("wrong number of type arguments for type alias `{name}`: expected {arity}, found {}", args.len()),
-            );
-            return None;
-        }
-        let row = *self.res.aliases.get(def)?;
-        self.res.subst_ty(self.store, row.rhs, args)
+        self.res.alias_ty(self.store, def, args, name, span, &mut self.diags)
     }
 
     /// The type an alias names with no arguments, following a chain of aliases to

@@ -3636,6 +3636,62 @@ impl Resolution {
         Some(out)
     }
 
+    /// Expand a use of the type alias `def` applied to `written` arguments. The
+    /// trailing positions the use left out take the parameters' declared defaults
+    /// — `type Result<T, E = Error> = core::result::Result<T, E>;` written as
+    /// `Result<T>` means `Result<T, Error>` — and the completed list is
+    /// substituted into the template the declaration built.
+    ///
+    /// A position with no default has to be written: too many arguments or too
+    /// few is rustc's E0107. A default the declaration wrote but this build
+    /// could not read into a type is refused by name too, rather than filled with
+    /// a type nobody wrote.
+    pub fn alias_ty(
+        &mut self,
+        store: &mut Store,
+        def: DefId,
+        written: &[Ty],
+        name: &str,
+        span: Span,
+        diags: &mut Diags,
+    ) -> Option<Ty> {
+        let params = self.params(def).to_vec();
+        let arity = params.len();
+        // The positions a use must write are the ones before the first default:
+        // the declaration refused a default that is not trailing, so every
+        // position from here on declares one.
+        let required = params.iter().position(|param| param.default.is_some()).unwrap_or(arity);
+        if written.len() > arity || written.len() < required {
+            let expected = if required == arity { arity.to_string() } else { format!("at least {required}") };
+            diags.error(
+                Code::GENERIC_ARGS,
+                span,
+                format!(
+                    "wrong number of type arguments for type alias `{name}`: expected {expected}, found {}",
+                    written.len()
+                ),
+            );
+            return None;
+        }
+        let mut filled = written.to_vec();
+        for slot in written.len()..arity {
+            let Some(default) = params[slot].default else {
+                diags.error(
+                    Code::GENERIC_ARGS,
+                    span,
+                    format!(
+                        "the default for the type alias parameter `{}` of `{name}` names no type this build can fill",
+                        params[slot].name
+                    ),
+                );
+                return None;
+            };
+            filled.push(self.subst_shape(store, default, &filled));
+        }
+        let row = *self.aliases.get(def)?;
+        self.subst_ty(store, row.rhs, &filled)
+    }
+
     /// Instantiate a template with concrete (or, for a template used inside
     /// another template, parameter-typed) arguments: one clone def, its signature
     /// or its fields substituted, and — for a function — a body waiting for the
@@ -4148,10 +4204,11 @@ impl Hoisted {
 }
 
 /// Expand a use of a type alias: check the argument count against the alias's
-/// parameters, then substitute the arguments into the template its declaration
-/// built. A wrong count is rustc's `E0107`; an alias whose right-hand side never
-/// settled has already been refused where it was written, so a use of it is a
-/// silent `None` rather than a second diagnostic.
+/// parameters — an omitted trailing argument takes the parameter's default — and
+/// substitute the resulting list into the template its declaration built. A wrong
+/// count is rustc's `E0107`; an alias whose right-hand side never settled has
+/// already been refused where it was written, so a use of it is a silent `None`
+/// rather than a second diagnostic.
 fn expand_alias(
     store: &mut Store,
     res: &mut Resolution,
@@ -4161,17 +4218,7 @@ fn expand_alias(
     span: Span,
     diags: &mut Diags,
 ) -> Option<Ty> {
-    let arity = res.params(def).len();
-    if args.len() != arity {
-        diags.error(
-            Code::GENERIC_ARGS,
-            span,
-            format!("wrong number of type arguments for type alias `{name}`: expected {arity}, found {}", args.len()),
-        );
-        return None;
-    }
-    let row = *res.aliases.get(def)?;
-    res.subst_ty(store, row.rhs, args)
+    res.alias_ty(store, def, args, name, span, diags)
 }
 
 /// The def kind lowering writes for an item of this shape.
@@ -6810,7 +6857,7 @@ pub fn register(
                     // own parameters name, so it is read here, in the scope with
                     // `Self` at position 0 — the same position the trait's own
                     // `Self` holds everywhere after this pass.
-                    trait_param_defaults(store, &mut res, *module, &t.generics, &mut params, diags);
+                    param_defaults(store, &mut res, *module, &t.generics, &mut params, DefaultSite::Trait, diags);
                     Some(params)
                 }
                 None => Some(vec![GenericParam {
@@ -6831,8 +6878,15 @@ pub fn register(
             PendingItem::Const(_) => None,
             // A type alias's parameters are plain, and positions are what a use
             // site substitutes by: `type Pair<A, B> = (B, A)` names them at 0 and
-            // 1 as written.
-            PendingItem::TypeAlias(a) => generic_params(store, &mut res, *module, &a.generics, None, false, diags),
+            // 1 as written. A default on a trailing parameter is folded here, so
+            // a use that omits it (`Result<T>`) takes it at the same pass.
+            PendingItem::TypeAlias(a) => match generic_params(store, &mut res, *module, &a.generics, None, false, diags) {
+                Some(mut params) => {
+                    param_defaults(store, &mut res, *module, &a.generics, &mut params, DefaultSite::Alias, diags);
+                    Some(params)
+                }
+                None => None,
+            },
         };
         if let Some(params) = params {
             if !params.is_empty() {
@@ -7810,10 +7864,13 @@ fn structure_is_plain(generics: &busty_syntax::GenericsTree, span: Span, diags: 
     true
 }
 
-/// The alias parameter list this build implements: plain type parameters and
-/// nothing else. A bound, a `where` clause or a parameter default would change
-/// what the alias means, so a shape that writes one is refused by name rather
-/// than accepted and then ignored.
+/// The alias parameter list this build implements: plain type parameters, and a
+/// default on the trailing ones (`type Result<T, E = Error> = …`). A bound or a
+/// `where` clause would change what the alias means, so a shape that writes one
+/// is refused by name rather than accepted and then ignored. A default that is
+/// not in the trailing run is refused in rustc's own words: an omitted argument
+/// fills positions from the end, so a position with no default after one with a
+/// default is a use this build would have to read out of order.
 fn alias_generics_plain(generics: &busty_syntax::GenericsTree, span: Span, diags: &mut Diags) -> bool {
     if let Some(text) = &generics.unsupported {
         refusal(diags, span, text);
@@ -7823,6 +7880,7 @@ fn alias_generics_plain(generics: &busty_syntax::GenericsTree, span: Span, diags
         refusal(diags, span, "a `where` clause on a type alias");
         return false;
     }
+    let mut defaulted = false;
     for param in &generics.params {
         if param.is_const {
             refusal(diags, span, &format!("the const parameter `{}` on a type alias", param.name));
@@ -7832,9 +7890,17 @@ fn alias_generics_plain(generics: &busty_syntax::GenericsTree, span: Span, diags
             refusal(diags, span, &format!("a bound on the type alias parameter `{}`", param.name));
             return false;
         }
-        if param.default.is_some() {
-            refusal(diags, span, &format!("a default on the type alias parameter `{}`", param.name));
-            return false;
+        match (param.default.is_some(), defaulted) {
+            (true, _) => defaulted = true,
+            (false, true) => {
+                diags.error(
+                    Code::UNSUPPORTED,
+                    param.span,
+                    "generic parameters with a default must be trailing".to_owned(),
+                );
+                return false;
+            }
+            (false, false) => {}
         }
     }
     true
@@ -7885,16 +7951,27 @@ fn declared_sized(tree: &TraitTree) -> bool {
     })
 }
 
+/// Where a parameter list's defaults are read: a trait's are types the trait's
+/// own parameters name (`trait Add<Rhs = Self>` fills `Rhs` with `Ty::Param(0)`),
+/// while an alias's are substituted at a use site that has no parameter scope at
+/// all, so a default that names a parameter is a shape this build refuses.
+#[derive(Clone, Copy, PartialEq)]
+enum DefaultSite {
+    Trait,
+    Alias,
+}
+
 /// Fold every default a parameter list writes into the row it was declared on:
 /// `trait Add<Rhs = Self>` gives `Rhs`'s row `Ty::Param(0)`, the `Self` the trait
 /// is implemented for. `params` is the finished list — a trait's holds `Self`
 /// first — so the written parameters are its tail, in declaration order.
-fn trait_param_defaults(
+fn param_defaults(
     store: &mut Store,
     res: &mut Resolution,
     module: ModuleId,
     generics: &busty_syntax::GenericsTree,
     params: &mut [GenericParam],
+    site: DefaultSite,
     diags: &mut Diags,
 ) {
     let offset = params.len().saturating_sub(generics.params.len());
@@ -7903,6 +7980,31 @@ fn trait_param_defaults(
         let slot = offset + index;
         if slot >= params.len() {
             continue;
+        }
+        if site == DefaultSite::Alias {
+            // A use that omits the position writes no parameter scope, so a
+            // default naming one (`type Pair<T, U = T>`) would need the earlier
+            // argument substituted into it — a shape this build refuses by name
+            // rather than filling with a type it cannot spell at the use site.
+            if ty_src_names_param(src, params) {
+                refusal(
+                    diags,
+                    written.span,
+                    &format!("a default on the type parameter `{}` that names another parameter of the same item", written.name),
+                );
+                continue;
+            }
+            // `type R<T, E = Wrap<T>>` where `Wrap` is itself an alias with a
+            // default: expanding one alias inside another's default nests a
+            // substitution this build does not compose, so it is refused here.
+            if default_applies_generic_alias(store, res, module, src) {
+                refusal(
+                    diags,
+                    written.span,
+                    &format!("a default on the type parameter `{}` that applies a generic type alias", written.name),
+                );
+                continue;
+            }
         }
         let self_ty = params.first().filter(|param| param.name == "Self").map(|_| Ty::Param(0));
         let resolved = {
@@ -7921,6 +8023,56 @@ fn trait_param_defaults(
         if let Some(ty) = resolved {
             params[slot].default = Some(ty);
         }
+    }
+}
+
+/// Whether a written type mentions a parameter in `params`: the question a
+/// type-alias default has to answer, because it is substituted at a use site
+/// where those parameters are not in scope.
+fn ty_src_names_param(src: &busty_syntax::TySrc, params: &[GenericParam]) -> bool {
+    fn walk(src: &busty_syntax::TySrc, params: &[GenericParam]) -> bool {
+        use busty_syntax::TySrc as S;
+        let named = |name: &str| params.iter().any(|param| param.name == name);
+        match src {
+            S::Named(name) => named(name),
+            S::App { name, args } => named(name) || args.iter().any(|arg| walk(arg, params)),
+            S::Ref { of, .. } | S::Slice { of, .. } | S::Ptr { of, .. } => walk(of, params),
+            S::Array { elem, .. } => walk(elem, params),
+            S::Fn { params: args, ret } => args.iter().any(|arg| walk(arg, params)) || walk(ret, params),
+            S::Tuple(items) => items.iter().any(|item| walk(item, params)),
+            S::Qualified { self_ty, .. } => walk(self_ty, params),
+            _ => false,
+        }
+    }
+    walk(src, params)
+}
+
+/// Whether a written default is an application of a type alias that declares
+/// parameters of its own. A plain alias, a struct, an enum or a built-in is not.
+fn default_applies_generic_alias(
+    store: &Store,
+    res: &Resolution,
+    module: ModuleId,
+    src: &busty_syntax::TySrc,
+) -> bool {
+    use busty_syntax::TySrc as S;
+    let head: Vec<String> = match src {
+        S::Named(name) => vec![name.clone()],
+        S::Path(segments) => segments.clone(),
+        S::App { name, .. } => name.split("::").map(str::to_owned).collect(),
+        _ => return false,
+    };
+    let def = if head.len() == 1 {
+        res.lookup_type(store, module, &head[0])
+    } else {
+        res.item_path(store, module, &head, false, Namespace::Type, Span::DUMMY).ok()
+    };
+    match def {
+        Some(def) => {
+            store.defs.get(def as usize).map(|row| row.kind) == Some(def_kind::ALIAS)
+                && !res.params(def).is_empty()
+        }
+        None => false,
     }
 }
 

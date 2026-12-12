@@ -224,3 +224,6 @@ alias_arity.rs	E0107	wrong number of type arguments for type alias
 include_str_missing.rs	BUSTY002	couldn't read
 type_alias_value_slot.rs	E0423	cannot find value `P` in this scope
 const_in_type_position.rs	E0573	cannot find type `C` in this scope
+alias_default_names_param.rs	BUSTY002	a default on the type parameter `U` that names another parameter of the same item
+alias_default_generic_alias.rs	BUSTY002	a default on the type parameter `E` that applies a generic type alias
+alias_default_not_trailing.rs	BUSTY002	generic parameters with a default must be trailing
