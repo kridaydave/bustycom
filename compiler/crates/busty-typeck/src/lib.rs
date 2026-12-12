@@ -2895,8 +2895,27 @@ impl<'a> Checker<'a> {
         (self.module, segments)
     }
 
+    /// The def a path's head names when that head is `Self`: the body's own type,
+    /// decomposed to the template its variants and fields live on.
+    ///
+    /// `None` when the head is not `Self`, so a caller falls through to the module
+    /// path it already walked. `Some(None)` is a `Self` written where there is no
+    /// impl or trait — outside one rustc refuses it, and in a *pattern* it refuses
+    /// with `E0433` ("cannot find `Self` in this scope") rather than the `E0411` a
+    /// type position gets, which is what the pattern site below reports when this
+    /// answers `Some(None)`.
+    fn self_head(&self, segments: &[String]) -> Option<Option<DefId>> {
+        if segments.len() != 1 || segments.first().map(String::as_str) != Some("Self") {
+            return None;
+        }
+        Some(self.self_ty.and_then(|ty| self.res.decompose(ty).map(|(def, _)| def)))
+    }
+
     /// Resolve a path that names a type, printing what failed when nothing does.
     fn type_path_of(&mut self, segments: &[String], span: Span) -> Option<DefId> {
+        if let Some(Some(def)) = self.self_head(segments) {
+            return Some(def);
+        }
         let (from, rest) = self.path_root(segments);
         if segments.len() == 1 {
             return self.bare_type(segments, span);
@@ -2969,6 +2988,9 @@ impl<'a> Checker<'a> {
     /// another — `m::P` is a module's type, `E::V` an enum's variant — and a
     /// reading that fails is not an error until both have.
     fn try_type_path(&self, segments: &[String], span: Span) -> Option<DefId> {
+        if let Some(found) = self.self_head(segments) {
+            return found;
+        }
         let (from, rest) = self.path_root(segments);
         if segments.len() == 1 {
             return self.lookup_type(segments.first().map(String::as_str).unwrap_or_default());
