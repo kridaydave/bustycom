@@ -10090,6 +10090,15 @@ self.is_place(base)
         // depends on the method's receiver (`&self` borrows, `self` moves), and
         // the method is not chosen yet. A receiver that is a bare local keeps its
         // identity so the move can be recorded once the receiver kind is known.
+        // `let v: Vec<i64> = [1, 2, 3].into_iter().collect()`: `collect`'s element
+        // comes from the position, and it has to reach the chain written at the
+        // receiver — rustc unifies the collection with the iterator's item. Without
+        // this the chain at the receiver settles its open literal on the fallback
+        // first, and a program rustc runs is refused with types it never had.
+        let receiver_expected = match (name, expected.map(|ty| self.representative(ty))) {
+            ("collect", Some(Ty::Vec { .. })) if matches!(receiver.kind, ExprKind::MethodCall(_)) => expected,
+            _ => None,
+        };
         let (mut receiver_expr, mut receiver_local) = match &receiver.kind {
             ExprKind::Path(payload) if payload.segments.len() == 1 => match self.lookup_local(&payload.segments[0]) {
                 Some(local) => (
@@ -10106,7 +10115,7 @@ self.is_place(base)
                     let (place, ty) = self.check_place(receiver)?;
                     (TExpr { ty, span: receiver.span, kind: TExprKind::Read { place } }, None)
                 }
-                false => (self.check_expr(receiver, None)?, None),
+                false => (self.check_expr(receiver, receiver_expected)?, None),
             },
         };
         // A receiver that is a reference to a container reads through it: `out.push(v)`
@@ -11295,7 +11304,14 @@ self.is_place(base)
                     });
                 }
                 // `o.into_iter()`: the payload as a one-item vector, or none.
+                // `o.into_iter()`: the payload as a one-item vector, or none. A
+                // position that asks for a wider collection settles the element
+                // through `expected`; anything left open falls back when the body is
+                // done, like every other element this build materialises.
                 if let ("into_iter", 0) = (name, args.len()) {
+                    if let Some(Ty::Vec { elem: want }) = expected.map(|ty| self.representative(ty)) {
+                        let _ = self.unify(elem.ty(), want.ty());
+                    }
                     return Ok(TExpr {
                         ty: Ty::Vec { elem },
                         span,
@@ -14001,6 +14017,70 @@ self.is_place(base)
         Ok(Some(self.check_expr(&desugared, Some(Ty::Unit))?))
     }
 
+    /// `for i in r` over a `Range<T>` held in a local: the walk `0..4` written in the
+    /// `in` position builds, read from the range's own two fields. `None` when the
+    /// value is not a range, so every other shape reaches the surface below.
+    fn for_over_range_value(
+        &mut self,
+        binding: &Option<(String, Span, bool)>,
+        value: &TExpr,
+        span: Span,
+    ) -> Result<Option<TExpr>, ()> {
+        let Ty::App(app) = self.representative(value.ty) else { return Ok(None) };
+        let Some((def, args)) = self.res.apps.get(app as usize).map(|(def, args)| (*def, args.to_vec())) else {
+            return Ok(None);
+        };
+        let floor_range = self.res.adt_name(def) == Some("Range") && self.res.is_floor(self.res.module_of(def));
+        if !floor_range || args.len() != 1 {
+            return Ok(None);
+        }
+        let read = match &value.kind {
+            TExprKind::Local(local) => crate::iter::place(*local),
+            TExprKind::Read { place } => place.clone(),
+            _ => return Ok(None),
+        };
+        // The two fields by name, because a layout's order is not the source's:
+        // `start` then `end` is what the walk reads.
+        let fields = self
+            .res
+            .adt(def)
+            .and_then(|adt| adt.variants.first())
+            .map(|variant| variant.fields.clone())
+            .unwrap_or_default();
+        let index = |name: &str| fields.iter().position(|field| field.name.as_deref() == Some(name)).map(|at| at as u32);
+        let (Some(start_field), Some(end_field)) = (index("start"), index("end")) else { return Ok(None) };
+        let element = args[0];
+        let Some(elem) = ElemTy::of(self.representative(element)) else {
+            refusal(self.diags, span, &format!("a `for` loop over a range of `{}`", self.shown(element)));
+            return Err(());
+        };
+        let elem = self.settle_elem(elem);
+        let _ = self.unify(element, elem.ty());
+        let field = |index: u32| TExpr {
+            ty: elem.ty(),
+            span,
+            kind: TExprKind::Read {
+                place: TPlace {
+                    local: read.local,
+                    projections: [read.projections.clone(), vec![TProjection::Field(index)]].concat(),
+                },
+            },
+        };
+        let var = self.open_loop_binding(binding, elem.ty(), span, true);
+        Ok(Some(TExpr {
+            ty: Ty::Unit,
+            span,
+            kind: TExprKind::ForRange {
+                var,
+                start: Box::new(field(start_field)),
+                end: Box::new(field(end_field)),
+                inclusive: false,
+                reversed: false,
+                body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false },
+            },
+        }))
+    }
+
     fn check_for(
         &mut self,
         binding: &Option<(String, Span, bool)>,
@@ -14219,7 +14299,14 @@ self.is_place(base)
                     return Ok(loop_expr);
                 }
                 let slice = self.check_expr(iter, None)?;
-                if let Some((result, ok, err)) = self.read_dir_result(self.representative(slice.ty)) {
+                // `for i in r` where `r` holds a range value: rustc's `Range<i32>` is
+                // an `Iterator`, so the loop walks the counter the range names — the
+                // same walk `0..4` in the `in` position builds, read out of the
+                // range's own two fields.
+                let range_value = self.for_over_range_value(binding, &slice, span)?;
+                if let Some(walk) = range_value {
+                    walk.kind
+                } else if let Some((result, ok, err)) = self.read_dir_result(self.representative(slice.ty)) {
                     // A directory is consumed by its loop, once: the iterator is
                     // moved before the first turn rather than borrowed, so what the
                     // back edge may not do is move something *after* that point.
@@ -21255,6 +21342,7 @@ impl Finalize<'_> {
                 None => ty,
             },
             Ty::Array { elem, len } => Ty::Array { elem: self.resolve_elem(elem), len },
+            Ty::Vec { elem } => Ty::Vec { elem: self.resolve_elem(elem) },
             Ty::Slice { elem, mutable } => Ty::Slice { elem: self.resolve_elem(elem), mutable },
             Ty::PrimRef { elem, mutable } => Ty::PrimRef { elem: self.resolve_elem(elem), mutable },
             Ty::RawPtr { elem, mutable } => Ty::RawPtr { elem: self.resolve_elem(elem), mutable },
