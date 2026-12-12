@@ -10672,8 +10672,15 @@ self.is_place(base)
                 }
             }
             // A `Path`/`PathBuf`/`OsStr`/`OsString` method this build does not have,
-            // named as such rather than as a missing method.
-            _ if UNIMPLEMENTED_TEXT_METHODS.contains(&name) && self.is_text_ty(base_ty) => {
+            // named as such rather than as a missing method — unless the crate
+            // declared that method itself. `clap_lex` writes its own `OsStrExt`
+            // with `starts_with`, `strip_prefix` and `split_once`, and a name this
+            // build lacks in a `std::ffi` surface is not the method such a crate is
+            // asking for; the lookup below answers it.
+            _ if UNIMPLEMENTED_TEXT_METHODS.contains(&name)
+                && self.is_text_ty(base_ty)
+                && !self.declared_method_named(base_ty, name) =>
+            {
                 refusal(self.diags, span, &format!("a `std::path`/`std::ffi` method this build does not implement (`{name}`)"));
                 return Err(());
             }
@@ -15659,6 +15666,23 @@ self.is_place(base)
 
     /// `Some(value)`: the payload's type is the expected option's, because
     /// nothing else names it — rustc's E0282 where no expectation exists.
+    /// Whether a method carrying this name is declared on the receiver's head — the
+    /// question the builtin text surfaces ask before they refuse a name they do not
+    /// implement. A crate's own `impl OsStrExt for OsStr` is a method the general
+    /// lookup below can answer, and the builtin surface must not shadow it.
+    fn declared_method_named(&self, base_ty: Ty, name: &str) -> bool {
+        let head = match self.representative(base_ty) {
+            Ty::Ref { def, .. } => Ty::Adt(def),
+            Ty::GenRef { var, .. } => match self.generic.get(var as usize).and_then(|cell| cell.0) {
+                Some(bound) => self.representative(bound),
+                None => return false,
+            },
+            Ty::PrimRef { elem, .. } => elem.ty(),
+            other => other,
+        };
+        self.res.methods.with_head(head).any(|method| method.name == name)
+    }
+
     /// The `Option` this build holds a payload in: `Option<&T>` for a reference —
     /// the [`Ty::OptRef`] shape, where the tag sits beside the address rather than
     /// inside a payload word — and `Option<T>` for an element. A payload this build
