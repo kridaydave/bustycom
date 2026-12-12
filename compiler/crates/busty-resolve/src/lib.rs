@@ -2201,6 +2201,22 @@ impl Resolution {
                     other => other,
                 };
             }
+            // An option's payload substitutes like any other type, and
+            // `Option<Self::Item>` is how every iterator's `next` is declared:
+            // a binding written `type Item = I::Item` normalises to the type the
+            // instantiation selects (`Option<Counter::Item>` is `Option<u32>`),
+            // which is what the empty-argument return below would have skipped.
+            Ty::Option { elem } => {
+                let inner = self.subst_shape(store, elem.ty(), args);
+                return match inner {
+                    Ty::Ref { def, mutable } => Ty::OptRef { elem: ElemTy::Adt(def), mutable },
+                    Ty::PrimRef { elem, mutable } => Ty::OptRef { elem, mutable },
+                    other => match ElemTy::of(other) {
+                        Some(elem) => Ty::Option { elem },
+                        None => ty,
+                    },
+                };
+            }
             _ => {}
         }
         if args.is_empty() {
