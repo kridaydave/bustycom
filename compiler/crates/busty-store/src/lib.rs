@@ -942,6 +942,14 @@ pub enum ElemTy {
     /// `[(u128, u64); 2]` are elements this build lays out, because the row holds
     /// the element types their own layout is walked from.
     Tuple(u32),
+    /// One instantiation of a generic struct or enum, by its row in the
+    /// application table — the element spelling of [`Ty::App`]. `Adt` cannot say
+    /// this: a template's def carries no arguments, so `Option<Wrap<T>>` lost its
+    /// `<T>` the moment the payload was built and the substitution that would have
+    /// settled it had nothing left to read. The row is the *same* row `Ty::App`
+    /// holds, minted by `Resolution::app`, so two applications of one template at
+    /// one argument list are one element rather than two that unify by spelling.
+    App(u32),
     /// An element the checker has not settled yet: `[0; 4]`'s element is whatever
     /// the first write into it makes it, exactly as rustc infers it. Only the type
     /// checker ever holds one; finalization resolves every one of them before a
@@ -969,6 +977,12 @@ impl ElemTy {
             Ty::Int(int) => Some(ElemTy::Int(int)),
             Ty::Float(float) => Some(ElemTy::Float(float)),
             Ty::Adt(def) => Some(ElemTy::Adt(def)),
+            // `Ty::App` is deliberately **not** an element here yet. Minting one is
+            // what makes the shape reachable, and a bare `of` arm turned two cases
+            // red on measurement (`expr/array_of_instantiation`,
+            // `items/generic_option_forward`): the consumers that would have to
+            // read the row's arguments are the next slice's work. Until then the
+            // variant below is a spelling nothing produces.
             Ty::Tuple(index) => Some(ElemTy::Tuple(index)),
             Ty::Str => Some(ElemTy::Str),
             Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false } => Some(ElemTy::Bytes),
@@ -987,6 +1001,7 @@ impl ElemTy {
             ElemTy::Int(int) => Ty::Int(int),
             ElemTy::Float(float) => Ty::Float(float),
             ElemTy::Adt(def) => Ty::Adt(def),
+            ElemTy::App(app) => Ty::App(app),
             ElemTy::Tuple(index) => Ty::Tuple(index),
             ElemTy::Str => Ty::Str,
             ElemTy::Bytes => Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false },
@@ -1007,6 +1022,9 @@ impl ElemTy {
     pub fn name(self) -> String {
         match self {
             ElemTy::Adt(_) => "{struct}".to_owned(),
+            // The template and its arguments are in the row, which the store is out
+            // of reach of here, so the name says what kind of thing it is.
+            ElemTy::App(_) => "{struct}".to_owned(),
             ElemTy::Tuple(_) => "{tuple}".to_owned(),
             other => other.ty().name(),
         }
