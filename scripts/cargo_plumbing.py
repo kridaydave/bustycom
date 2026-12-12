@@ -241,18 +241,55 @@ def scenario_transitive(work):
     return ["run", "--quiet", "--manifest-path", os.path.join("app", "Cargo.toml")]
 
 
+# One fence per word rustdoc 1.99 accepts or rejects, all self-contained so the
+# same file can be handed to the toolchain's rustdoc for the parity check. The
+# tags are the ones a crate really writes: `compile_fail,E0308`,
+# `should_panic(expected = "...")`, `playground`, an `ignore-<other target>`
+# that must still run here, `test_harness`, `standalone_crate`, a typo rustdoc
+# warns about and runs, and three fences rustdoc skips (`text`, `text,no_run`,
+# `Rust`). The stage's job is to report what rustdoc reports for this file.
 DOC_LIB = (
-    "//! ```\n//! assert_eq!(dep::add(2, 3), 5);\n//! ```\n\n"
-    "/// A snippet that must fail to compile, in rustdoc's `compile_fail,<code>`\n"
-    "/// form: a stage that does not know the code word must refuse the block, never\n"
-    "/// drop it.\n"
-    "/// ```compile_fail,E0308\n"
-    "/// let x: i64 = \"not an integer\";\n"
-    "/// ```\n\n"
+    "//! ```rust\n//! assert_eq!(2 + 2, 4);\n//! ```\n\n"
+    "/// Plain fence, no language word.\n"
+    "/// ```\n/// assert!(true);\n/// ```\n\n"
+    "/// Must fail to compile, in rustdoc's documented code form.\n"
+    "/// ```compile_fail,E0308\n/// let x: i64 = \"not an integer\";\n/// ```\n\n"
+    "/// `expected` is accepted and not checked: this panics with another message.\n"
+    "/// ```should_panic(expected = \"boom\")\n/// panic!(\"something else\");\n/// ```\n\n"
+    "/// Compiles only.\n"
+    "/// ```no_run\n/// let _url = \"https://example.invalid\";\n/// ```\n\n"
+    "/// Reported, not run.\n"
+    "/// ```ignore\n/// this is not rust at all\n/// ```\n\n"
+    "/// Not Rust at all.\n"
+    "/// ```text\n/// prose, not code\n/// ```\n\n"
+    "/// A foreign language word in front of a Rust attribute: still not Rust.\n"
+    "/// ```text,no_run\n/// assert!(true);\n/// ```\n\n"
+    "/// A word rustdoc does not know, on a fence explicitly marked Rust: it warns,\n"
+    "/// ignores the word, and runs the test.\n"
+    "/// ```rust,not_an_attribute\n/// assert_eq!(1 + 1, 2);\n/// ```\n\n"
+    "/// HTML-only words.\n"
+    "/// ```rust,playground,noplayground\n/// assert!(true);\n/// ```\n\n"
+    "/// Ignored on another target, so it runs on this one.\n"
+    "/// ```rust,ignore-aarch64-apple-darwin\n/// assert_eq!(3 + 3, 6);\n/// ```\n\n"
+    "/// Ignored here by rustdoc's containment rule.\n"
+    "/// ```rust,ignore-linux\n/// assert!(false);\n/// ```\n\n"
+    "/// A harness snippet: its own `#[test]` is what runs.\n"
+    "/// ```rust,test_harness\n/// #[test]\n/// fn harnessed() {\n"
+    "///     assert_eq!(6 * 7, 42);\n/// }\n/// ```\n\n"
+    "/// Standalone crate: what every snippet here already is.\n"
+    "/// ```rust,standalone_crate\n/// assert!(true);\n/// ```\n\n"
+    "/// Capital R is a foreign language word to rustdoc.\n"
+    "/// ```Rust\n/// assert!(true);\n/// ```\n"
     "pub fn add(a: i64, b: i64) -> i64 {\n    a + b\n}\n\n"
     "#[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() {\n"
     "        assert_eq!(super::add(1, 1), 2);\n    }\n}\n"
 )
+
+# The one fence the "unknown attribute" stages mutate: `rust,not_an_attribute`
+# must be counted and run, so its body is the switch between pass and fail.
+UNKNOWN_FENCE_BODY = '/// assert_eq!(1 + 1, 2);\n'
+DOC_SUMMARY = re.compile(r"test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored")
+DOC_ROW = re.compile(r"^test \S+ - .* \.\.\. ", re.M)
 
 
 def scenario_doctests(work):
@@ -295,22 +332,27 @@ def tests_ran(stdout):
     )
 
 
-def doctest_ran(stdout):
-    """Three stages, two unit tests and *both* of dep's doc tests, all passing.
+def doc_counts(text):
+    """`(passed, failed, ignored, rows)` for one doc-test run, or `None`."""
+    summary = DOC_SUMMARY.search(text)
+    if not summary:
+        return None
+    return (int(summary.group(1)), int(summary.group(2)), int(summary.group(3)), len(DOC_ROW.findall(text)))
 
-    `--quiet` hides cargo's own stage headers ("Doc-tests dep"), so the result
-    lines are the count: two stages of one test (dep's and app's unit test) and
-    one stage of two (dep's doc tests, one of them `compile_fail,E0308`). A stage
-    that drops the fence it cannot read reports a single doc test here, and the
-    rows say the same thing one verdict at a time.
+
+def doctest_ran(stdout, reference):
+    """Three stages, and the doc stage's counts are the toolchain rustdoc's own.
+
+    `--quiet` hides cargo's stage headers, so the result lines are the count: two
+    unit stages of one test each and the doc stage, whose `(passed, failed,
+    ignored)` must equal what rustdoc reports for the same file. A stage that
+    drops a fence, or refuses one rustdoc runs, moves those numbers and fails.
     """
-    stages = [line for line in stdout.splitlines() if line.startswith("test result:")]
-    rows = [line for line in stdout.splitlines() if line.startswith("test dep/src/lib.rs - ")]
+    stages = DOC_SUMMARY.findall(stdout)
     return (
         len(stages) == 3
-        and len([line for line in stages if "ok. 2 passed; 0 failed; 0 ignored" in line]) == 1
-        and len([line for line in stages if "ok. 1 passed; 0 failed; 0 ignored" in line]) == 2
-        and len(rows) == 2
+        and sum(1 for stage in stages if tuple(int(part) for part in stage) == reference[:3]) == 1
+        and sum(1 for stage in stages if stage[:3] == ("1", "0", "0")) == 2
     )
 
 
@@ -321,23 +363,47 @@ def doctest_stages(bustc, arguments, work, target):
     def cargo_test(env):
         return run(["cargo"] + arguments, env, work)
 
-    def refuses(stdout, stderr, marker):
-        return marker in stdout or marker in stderr
+    def without_bustc_runtime():
+        env = dict(os.environ)
+        for name in ("BUSTC", "RUSTC", "RUSTDOC"):
+            env.pop(name, None)
+        return env
+
+    # The reference: the toolchain's rustdoc on the same file, which is the
+    # verdict this stage has to reproduce. Nothing about it depends on bustc.
+    code, reference_stdout, reference_stderr = run(
+        ["rustdoc", "--test", "--edition", "2021", "dep/src/lib.rs"], without_bustc_runtime(), work
+    )
+    reference = doc_counts(reference_stdout)
+    if code != 0 or reference is None:
+        return False, "the reference rustdoc run failed: %s" % (reference_stderr.strip().splitlines()[-1:] or code)
+    if reference[1]:
+        return False, "the reference fixture has a failing doc test (%d failed)" % reference[1]
 
     code, stdout, _ = cargo_test(cargo_env(bustc, target, RUSTDOC_WRAPPER))
     if code != 0:
         return False, "the doc-test run failed (cargo exit %d)" % code
-    if not doctest_ran(stdout):
-        return False, "the doc-test stage did not run every snippet the crate has"
+    if not doctest_ran(stdout, reference):
+        return False, "the doc-test stage did not report what rustdoc reports for the same file"
 
-    # A Rust fence tagged with a word the stage does not know may be asking for
-    # something it cannot honour, so it is refused by name: a stage that skips it
-    # reports a verdict for a test that never ran.
-    write(dep_lib, DOC_LIB.replace("```compile_fail,E0308", "```rust,not_an_attribute")
-                           .replace('/// let x: i64 = "not an integer";', "/// assert_eq!(dep::add(2, 3), 5);"))
+    # The same parity, taken directly: the wrapper on the crate root against
+    # rustdoc on the crate root. One refusal or one skip moves a number here, so
+    # a word rustdoc accepts and this stage does not cannot slip through.
+    wrapper_env = dict(os.environ)
+    wrapper_env.pop("BUSTC", None)
+    wrapper_env["RUSTC"] = bustc
+    code, stdout, stderr = run(
+        [RUSTDOC_WRAPPER, "--test", "--edition", "2021", "dep/src/lib.rs"], wrapper_env, work
+    )
+    if code != 0 or doc_counts(stdout) != reference:
+        return False, "the wrapper reported %r where rustdoc reports %r" % (doc_counts(stdout), reference)
+
+    # A word rustdoc does not know must not make a fence disappear: the fence runs,
+    # so a false assertion inside it now fails the stage, as it does under rustdoc.
+    write(dep_lib, DOC_LIB.replace(UNKNOWN_FENCE_BODY, "/// assert_eq!(1 + 1, 3);\n"))
     code, stdout, stderr = cargo_test(cargo_env(bustc, target, RUSTDOC_WRAPPER))
-    if code == 0 or not refuses(stdout, stderr, "unknown fence attribute"):
-        return False, "a fence with an unknown attribute was skipped instead of refused"
+    if code == 0 or "FAILED" not in stdout:
+        return False, "a fence with an unknown attribute was skipped instead of run"
 
     # A snippet the compiler refuses is a failed test, never a passing one.
     write(dep_lib, DOC_LIB.replace("```compile_fail,E0308", "```"))
@@ -362,20 +428,23 @@ def doctest_stages(bustc, arguments, work, target):
     # path produces: rustc accepts what this compiler refuses, and the run says
     # "ok" about a program this compiler never saw.
     write(dep_lib, DOC_LIB)
-    code, stdout, stderr = cargo_test(
-        cargo_env(shutil.which("rustc") or "rustc", target, RUSTDOC_WRAPPER)
-    )
+    environment = cargo_env(shutil.which("rustc") or "rustc", target, RUSTDOC_WRAPPER)
+    environment.pop("BUSTC", None)
+    code, stdout, stderr = cargo_test(environment)
     if code == 0 or not refuses(stdout, stderr, "is not this compiler"):
         return False, "the stage ran under rustc and reported a verdict instead of refusing"
 
     # The same, hand-run: `RUSTC=rustc scripts/bustc-rustdoc --test src/lib.rs`.
-    hand = dict(os.environ)
-    hand.pop("BUSTC", None)
+    hand = without_bustc_runtime()
     hand["RUSTC"] = shutil.which("rustc") or "rustc"
     code, stdout, stderr = run([RUSTDOC_WRAPPER, "--test", "dep/src/lib.rs"], hand, work)
     if code == 0 or "is not this compiler" not in stderr or "test result: ok" in stdout:
         return False, "a hand run under rustc reported a verdict instead of refusing"
     return True, ""
+
+
+def refuses(stdout, stderr, marker):
+    return marker in stdout or marker in stderr
 
 
 SCENARIOS = [
@@ -415,7 +484,11 @@ def one(bustc, name, builder, portable, marker, keep_root):
             "detail": "",
         }
         if code != 0:
-            result["detail"] = "the cargo run failed; stderr's last line is above"
+            failed = [line for line in stdout.splitlines() if line.endswith(" ... FAILED")]
+            if name == "doctests" and failed:
+                result["detail"] = "the doc-test stage failed: %s" % "; ".join(failed[:3])
+            else:
+                result["detail"] = "the cargo run failed; stderr's last line is above"
             return result
         if name == "doctests":
             result["ok"], result["detail"] = doctest_stages(bustc, arguments, work, target_bustc)
