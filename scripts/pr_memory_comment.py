@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
 """Publish one head-to-head memory row under a pull request, updated in place.
 
-The job that runs this measures `bustc` against `rustc` on two rungs with
-`scripts/head_to_head.py` and nothing else: this file is the writer. It renders
+The job that runs this measures `bustc` against `rustc` on one rung, `hello` as
+`--crate-type bin`, with `scripts/head_to_head.py` and nothing else: this file is
+the writer. One rung because the lib rung already has an owner -- `memory` runs
+the same script at `--tiers 10k` on every pull request -- and a second sweep of it
+here would be one quantity measured twice, on another host. `hello` is the rung
+nothing else measures, and the only one whose peak carries a child: the linker
+both arms spawn. The comment says all of that in words, including where the lib
+rung lives. It renders
 the comment from the harness's artifact -- never from a second measurement, so
 the number under the pull request is the number on disk -- and it updates the
 comment it wrote before, found by a hidden marker, so a branch pushed ten times
@@ -13,8 +19,8 @@ What the comment has to carry, because a ratio without it is not publishable:
   * the binary's md5 (and sha256, and the profile it was built with), so a row
     names the compiler it measured rather than "the branch";
   * `rustc -vV`, read by the harness in the directory the arm ran in;
-  * each input's sha256 -- the generated tree's digest for a tier, the source
-    file's for `hello` -- plus `src/lib.rs`'s own digest where that is quoted;
+  * each input's sha256 -- the source file's for `hello` -- and, for a tier, the
+    generated tree's digest plus `src/lib.rs`'s own;
   * the 1-minute load as each arm started, per rung, per arm;
   * the rep count, the interleaving and the ratio's observed range.
 
@@ -49,8 +55,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # orphans every comment it wrote.
 MARKER = "<!-- busty-memory-comment: v1 -->"
 
-COMMAND = ("./scripts/head_to_head.py --bins hello --tiers 10k --portable '' "
-           "--reps 3 --warmup 1 --out memory/pr-head-to-head --text")
+COMMAND = ("./scripts/head_to_head.py --bins hello --tiers '' --portable '' "
+           "--reps 5 --warmup 1 --out memory/pr-head-to-head --text")
 
 
 def _sha256(path):
@@ -186,8 +192,8 @@ def render(payload, facts, sha=None, run_url=None):
 
     rows = payload.get("rows") or []
     measured = [r for r in rows if r.get("status") == "measured"]
-    lines.append("Two rungs, both compilers, one host, one job, interleaved. Informational: "
-                 "not a required check, and it never blocks a merge.")
+    lines.append("The link-path rung, both compilers, one host, one job, interleaved. "
+                 "Informational: not a required check, and it never blocks a merge.")
     lines.append("")
     lines.append("| rung | `--crate-type` | spawns children | rustc peak | bustc peak "
                  "| ratio | ratio range |")
@@ -223,6 +229,8 @@ def render(payload, facts, sha=None, run_url=None):
     lines.append("")
     lines.append("**Which rung carries children.** " + _children_paragraph(rows))
     lines.append("")
+    lines.append("**Where the lib rung is.** " + _lib_rung_paragraph(run_url))
+    lines.append("")
     lines.append("**The 10x bar.** " + _bar_paragraph(measured))
     lines.append("")
     return "\n".join(lines + _dependencies(facts, payload, sha, run_url)) + "\n"
@@ -252,6 +260,21 @@ def _children_paragraph(rows):
     return " ".join(parts) if parts else "No rung measured."
 
 
+def _lib_rung_paragraph(run_url):
+    """Say where the lib rung is measured, so its absence here is not silence.
+
+    `memory` runs the same script at `--tiers 10k` on every pull request. A second
+    sweep of that tier in this job would be the same number taken twice, on another
+    host, in another job -- and two numbers for one quantity is how a reader ends up
+    quoting whichever one they saw first.
+    """
+    where = ("[the `memory` job of this run](%s)" % run_url) if run_url else "the `memory` job"
+    return ("The `lib` rung (`--crate-type lib`), which links nothing and so carries no "
+            "child, is measured once per pull request by %s, with this same script at "
+            "`--tiers 10k`. This comment does not repeat it: that table is the other half "
+            "of this row." % where)
+
+
 def _bar_paragraph(measured):
     parts = []
     for row in measured:
@@ -263,6 +286,11 @@ def _bar_paragraph(measured):
             parts.append("%s %.2fx, above the 10x bar." % (_rung_name(row), ratio))
         else:
             parts.append("%s %.2fx, below the bar on this input." % (_rung_name(row), ratio))
+    if any(r.get("kind") == "bin" for r in measured):
+        parts.append("A `bin` rung is three lines: both arms are dominated by their own "
+                     "start-up and by the linker they both spawn, so its ratio is a link-path "
+                     "floor and not a statement about the 10x bar, which is judged on the "
+                     "tier rungs `memory` measures.")
     return " ".join(parts)
 
 

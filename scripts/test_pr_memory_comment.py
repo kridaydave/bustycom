@@ -113,6 +113,20 @@ class Rendering(unittest.TestCase):
         self.assertIn("both arms spawn the system linker `cc`", body)
         self.assertIn("links nothing", body)
 
+    def test_the_lib_rung_is_named_where_it_is_measured(self):
+        body = self.render(_payload([_row("bin:hello", kind="bin", label="hello",
+                                          crate_type="bin", children=True)]),
+                           run_url="https://example.invalid/run")
+        self.assertIn("`memory` job", body)
+        self.assertIn("does not repeat it", body)
+        self.assertIn("https://example.invalid/run", body)
+
+    def test_a_bin_only_row_does_not_claim_the_10x_bar(self):
+        body = self.render(_payload([_row("bin:hello", kind="bin", label="hello",
+                                          crate_type="bin", children=True, ratio=3.9)]))
+        self.assertIn("link-path", body)
+        self.assertIn("judged on the tier rungs", body)
+
     def test_a_refusal_is_could_not_measure_with_the_reason_not_a_zero(self):
         body = self.render(_payload([_row(status="refused")]))
         self.assertIn("could not measure", body)

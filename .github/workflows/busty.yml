@@ -1918,23 +1918,32 @@ jobs:
           retention-days: 90
 
   memory-comment:
-    # The head-to-head row, under the pull request it measured. Kriday asked for
+    # The link-path row, under the pull request it measured. Kriday asked for
     # `bustc` against `rustc` at every PR with the numbers in a comment, and the
-    # two constraints that shape this job are that it must not slow the pipeline
-    # and must never hold a merge.
+    # constraints that shape this job are that it must not slow the pipeline and
+    # must never hold a merge.
     #
-    # Not slowing it is three decisions. It is its own job, and no job lists it in
-    # `needs`, so the checks a merge waits on neither start later nor wait on it.
-    # It reads the build `build` already made rather than compiling one (a second
-    # `cargo build` would be the whole wall). And the measurement is two rungs
-    # chosen for speed: `hello` (a `--crate-type bin` link, so the link path is
-    # measured) and `--tier 10k` (a lib compile, so the front end is), at three
-    # reps each with one warmup -- ~25 s of compiling on a quiet 2-core box.
+    # ONE rung: `hello`, compiled as `--crate-type bin`. It is the measurement
+    # nothing else makes -- and the only rung here whose peak carries a child, the
+    # system linker `cc` both arms spawn -- so it is the one that shows the link
+    # path. The lib rung is NOT repeated here: `memory` already runs
+    # `scripts/head_to_head.py --tiers 10k` on every pull request (one rep), and a
+    # second sweep of the same tier would be the same number measured twice, on a
+    # different host, in a different job. The comment says so in words instead of
+    # quietly omitting it.
+    #
+    # Nothing to slow down: it is its own job with no `needs`, so it starts with
+    # the rest and nothing a merge waits on starts later because of it. It does not
+    # take `build`'s ~400 MB handoff either -- that download costs more than
+    # building the one binary this job needs -- it builds `bustc` itself from its
+    # own rust-cache scope (`pr-memory`, so it can never race `build` for the
+    # `compiler` cache entry), and the sweep is six compiles of a three-line
+    # program, a couple of seconds.
     #
     # Not holding a merge cannot be said in YAML on this repository: a private repo
     # on the free plan has no required-check list (see `memory`'s tier step), so no
     # job here can block one. What it can guarantee is that this job is never the
-    # reason a run reads red for its own subject matter -- a noisy host, a refusal
+    # reason a run reads red for its own subject matter -- a busy host, a refusal
     # from `bustc`, a harness that died. Both the measuring step and the posting
     # step carry `continue-on-error`, and the comment says "could not measure" with
     # the reason rather than showing a zero; a 403 on a fork PR's read-only token
@@ -1944,7 +1953,6 @@ jobs:
     # wrote by a hidden marker and PATCHes it, so ten pushes leave one comment.
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
-    needs: build
     timeout-minutes: 12
     permissions:
       contents: read
@@ -1955,37 +1963,28 @@ jobs:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/rust-env
         with:
-          # The same tree `build` built, so the cache is a registry rather than a
-          # second `target/`: `cache-targets: false` keeps a warm target tree from
-          # being restored over the build this job is about to unpack.
-          shared-key: compiler
+          # Its own scope, not `compiler`: a cache saved from this job's target
+          # tree (the driver and nothing else) must never be the entry `build`
+          # restores and finds no test binaries in.
+          shared-key: pr-memory
           workspaces: compiler -> target
-          cache-targets: "false"
+          cache-targets: "true"
           ir-assembler: true
 
-      - name: Take this run's build
-        uses: actions/download-artifact@v4
-        with:
-          name: busty-build-${{ github.run_id }}
-          path: ${{ runner.temp }}/busty-build
-
-      - name: Unpack this run's build
-        shell: bash
+      - name: Build the compiler this row measures
+        # The driver only: no test binaries, no workspace sweep. A cold tree pays
+        # the workspace build once per branch, a warm one restores it.
+        env:
+          CARGO_INCREMENTAL: '0'
         run: |
-          handoff="$(ls "$RUNNER_TEMP"/busty-build/*.tar)"
-          rm -rf "$RUNNER_TEMP"/mc && mkdir -p "$RUNNER_TEMP"/mc
-          tar -xf "$handoff" -C "$RUNNER_TEMP"/mc
-          # A self-hosted build names its member after that run's target tree, a
-          # hosted one calls it `target`; the `bustc` test below is what makes
-          # either land at `compiler/target`.
-          root="$(ls -d "$RUNNER_TEMP"/mc/*/ | head -1)"
-          rm -rf compiler/target
-          mv "$root" compiler/target
-          test -x compiler/target/debug/bustc || { echo '::error::the restored build carries no bustc'; exit 2; }
-          find compiler/target -exec touch {} +
-          echo "bustc md5: $(md5sum compiler/target/debug/bustc | cut -d' ' -f1)"
+          (cd compiler && cargo build -p busty-driver --bin bustc)
+          md5sum compiler/target/debug/bustc
 
-      - name: Measure bustc against rustc on the two rungs
+      - name: Measure the link path, bustc against rustc
+        # Five reps of a three-line program: the whole sweep is a few seconds, and
+        # a `hello` peak moves between reps, so the extra pair buys a tighter
+        # floor than the three a tier rung would take.
+        #
         # The exit code is kept, not felt: the comment renders from the artifact
         # when there is one and from this code when there is not, so a harness that
         # fell over arrives at the PR as "could not measure" with its reason.
@@ -1995,8 +1994,8 @@ jobs:
           set -o pipefail
           mkdir -p memory/pr-head-to-head
           set +e
-          ./scripts/head_to_head.py --bins hello --tiers 10k --portable '' \
-            --reps 3 --warmup 1 --budget-s 240 --input-timeout 120 \
+          ./scripts/head_to_head.py --bins hello --tiers '' --portable '' \
+            --reps 5 --warmup 1 --budget-s 240 --input-timeout 120 \
             --out memory/pr-head-to-head --text 2>&1 | tee memory/pr-head-to-head/measure.txt
           code=$?
           echo "$code" > memory/pr-head-to-head/exit-code
