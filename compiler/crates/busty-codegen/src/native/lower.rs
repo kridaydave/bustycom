@@ -2535,12 +2535,26 @@ fn emit_call(ctx: &mut FnCtx, dest: Option<&str>, ret: &Ty, callee: &Callee, arg
             ctx.asm.lea_r64_mem(reg, Mem::BaseDisp(RBP,o));
         } else if let Some(x)=cls.strip_prefix("xmm") {
             let xi: usize=x.parse().unwrap();
-            match aop { Operand::Var(v) => { let o=ctx.slot(v); if matches!(aty,Ty::Float){ctx.asm.movss_xmm_mem(xi as u32,Mem::BaseDisp(RBP,o));}else{ctx.asm.movsd_xmm_mem(xi as u32,Mem::BaseDisp(RBP,o));} }, _ => { ctx.load_val(aop,aty); if xi!=0 { ctx.asm.raw(&[0x66,0x0F,0x28,0xF8 + (xi as u8)*8]); /* placeholder: movapd xmmN,xmm0 encoding varies; use movsd via memory temp instead */ } } }
-            if !matches!(aop, Operand::Var(_)) && xi!=0 {
-                // fix: store xmm0 to temp slot then load to xmmN
-                let t=ctx.tmp(); ctx.materialize_to_slot(&t, aty, aop)?;
-                let o=ctx.slot(&t);
-                if matches!(aty,Ty::Float){ctx.asm.movss_xmm_mem(xi as u32,Mem::BaseDisp(RBP,o));}else{ctx.asm.movsd_xmm_mem(xi as u32,Mem::BaseDisp(RBP,o));}
+            // The value goes into `xmm<xi>`: a slot is loaded straight there, and
+            // anything else is materialised into a temp slot first, because the only
+            // register every operand kind can be read into is `xmm0`. Reading a
+            // constant into `xmm0` and then *renaming* it was a placeholder with an
+            // opcode arithmetic that overflows a byte at `xmm1`, which panicked the
+            // compiler in a debug build and wrote the wrong register in a release one.
+            match aop {
+                Operand::Var(v) => {
+                    let o=ctx.slot(v);
+                    if matches!(aty,Ty::Float){ctx.asm.movss_xmm_mem(xi as u32,Mem::BaseDisp(RBP,o));}
+                    else {ctx.asm.movsd_xmm_mem(xi as u32,Mem::BaseDisp(RBP,o));}
+                }
+                _ if xi == 0 => { ctx.load_val(aop,aty); }
+                _ => {
+                    let t=ctx.tmp();
+                    ctx.materialize_to_slot(&t, aty, aop)?;
+                    let o=ctx.slot(&t);
+                    if matches!(aty,Ty::Float){ctx.asm.movss_xmm_mem(xi as u32,Mem::BaseDisp(RBP,o));}
+                    else {ctx.asm.movsd_xmm_mem(xi as u32,Mem::BaseDisp(RBP,o));}
+                }
             }
         }
     }
