@@ -291,6 +291,34 @@ def _ladder():
             _rung(52735, 244200, 230300, 240000, 172000)]
 
 
+class TimeIsMeasuredLikeMemory(unittest.TestCase):
+    """The two time bases, priced the same way as the two memory bases.
+
+    `own` is the compiler process's own CPU (all its threads, none of its children) and
+    `whole tree` is spawn-to-exit, which carries a linker on a rung that links. Both are
+    paired ratios with the same noise floor, and a refusal has to say which quantity it
+    is about -- a wall time is not a number of kilobytes.
+    """
+
+    def test_a_time_refusal_names_milliseconds(self):
+        ratio = h2h.ratio_of([100.0, 100.2], [100.1, 100.0], unit="ms")
+        self.assertFalse(ratio["claimable"])
+        self.assertIn("ms", ratio["refused"])
+        self.assertNotIn("kB", ratio["refused"])
+        self.assertIn("noise_floor_ms", ratio)
+
+    def test_a_memory_refusal_still_names_kilobytes(self):
+        ratio = h2h.ratio_of([100000, 100040], [100010, 100000])
+        self.assertIn("kB", ratio["refused"])
+        self.assertIn("noise_floor_kb", ratio)
+
+    def test_a_resolved_loss_in_time_says_time_not_peak(self):
+        ratio = h2h.ratio_of([900.0, 910.0], [1100.0, 1120.0], unit="ms")
+        self.assertFalse(ratio["claimable"])
+        self.assertIn("bustc's time is", ratio["refused"])
+        self.assertIn("ms", ratio["refused"])
+
+
 class BinRungLabels(unittest.TestCase):
     """Two crates' entry points are both `main.rs`, so a bin rung is named for its
     directory. Two rows labelled `bin:main` are one rung measured twice as far as
