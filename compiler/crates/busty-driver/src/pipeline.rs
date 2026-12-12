@@ -319,6 +319,40 @@ pub mod core {
             c
         }
 
+        /// The case predicates `char::is_lowercase` / `is_uppercase` /
+        /// `is_alphanumeric` answer with here, over exactly the blocks the
+        /// case mappings above cover (ASCII, Latin-1 supplement, Greek,
+        /// Cyrillic, plus `ı`/`ſ`) and ASCII digits for alphanumeric: a
+        /// letter outside those blocks — CJK, Arabic, Hebrew — reads as
+        /// non-alphanumeric here where rustc counts it, which is the same
+        /// named divergence as the multi-scalar expansions above.
+        pub fn is_lowercase_char(c: char) -> bool {
+            let n = c as u32;
+            (n >= 97 && n <= 122)
+                || (n >= 0xE0 && n <= 0xFE && n != 0xF7)
+                || (n >= 0x3B1 && n <= 0x3C1)
+                || (n >= 0x3C2 && n <= 0x3CB)
+                || (n >= 0x430 && n <= 0x44F)
+                || (n >= 0x450 && n <= 0x45F)
+                || n == 0x131
+                || n == 0x17F
+        }
+
+        pub fn is_uppercase_char(c: char) -> bool {
+            let n = c as u32;
+            (n >= 65 && n <= 90)
+                || (n >= 0xC0 && n <= 0xDE && n != 0xD7)
+                || (n >= 0x391 && n <= 0x3A1)
+                || (n >= 0x3A3 && n <= 0x3A9)
+                || (n >= 0x410 && n <= 0x42F)
+                || (n >= 0x400 && n <= 0x40F)
+        }
+
+        pub fn is_alphanumeric_char(c: char) -> bool {
+            let n = c as u32;
+            is_lowercase_char(c) || is_uppercase_char(c) || (n >= 48 && n <= 57)
+        }
+
         pub trait Debug {
             fn fmt(&self, f: &mut Formatter) -> Result;
         }
@@ -899,6 +933,16 @@ pub mod core {
     // `&T`, which is not what this build's slice iteration binds, so that impl is
     // not claimed.
     pub mod iter {
+        /// `core::iter::Iterator`: the trait `next` walks by. Its return type
+        /// is `Option<Self::Item>` — the shape `ElemTy::Assoc` exists for, so
+        /// the declaration registers without a `<core>` diagnostic (the
+        /// BUST-166 lesson: check the type shapes a declaration mentions
+        /// before writing the trait).
+        pub trait Iterator {
+            type Item;
+            fn next(&mut self) -> Option<Self::Item>;
+        }
+
         pub trait IntoIterator {
             type Item;
             type IntoIter;
@@ -2016,7 +2060,15 @@ impl Session {
             // the build a build script was told about, or a crate gated on
             // `proc_macro` sees the item in one and not the other.
             frontend: Box::new(busty_syntax::SynFrontend::from_lines(&inv.cfg_lines())),
-            expansion: Box::new(busty_syntax::BuiltinExpansion::from_lines(&inv.cfg_lines())),
+            // The crate root is named so a relative `include!` written in it resolves
+            // beside it, exactly as one in a module file or an included file does:
+            // `[lib] path = "other/lib.rs"` is a root outside `src/`, and rustc reads
+            // its includes there.
+            expansion: {
+                let mut expansion = busty_syntax::BuiltinExpansion::from_lines(&inv.cfg_lines());
+                expansion.set_crate_root(inv.input.as_deref());
+                Box::new(expansion)
+            },
             cfgs: busty_syntax::CfgSet::new(&inv.cfg_lines()),
             error_format_hint: ErrorFormat::Human,
             stamps: PhaseStamps::from_env(),
@@ -2397,6 +2449,14 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         return finish(s, inv, input_path.as_deref());
     }
 
+    // Items declared inside function bodies (`enum WordMode { … }` in heck's
+    // `transform`) are hoisted to the enclosing module before anything below
+    // reads the item list: derives then expand on them, lowering writes their
+    // def rows, and a use of the name inside the body resolves to the module
+    // item — which is where every later phase looks. The statement the body
+    // carries computes nothing (the checker lowers it to no statement).
+    hoist_nested_items(s, &mut parsed.items);
+
     // 3. Expand: item-level macros, then every body's, then the derives — a proc
     //    macro produces items, and everything after this phase sees the items that
     //    exist rather than the invocations that made them.
@@ -2476,6 +2536,11 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // tree's copies (a module-path `Vec<String>` per item) go back here,
         // before registration builds the resolver beside the tree.
         busty_syntax::drop_scopes(&mut parsed.items);
+        // The tree is final: expansion, lowering and the scope drop are what change
+        // its shape, and registration only reads it. Its slack is resident through
+        // the whole of registration, and registration is the boundary a
+        // `--emit=metadata` build (`cargo check`) peaks at.
+        compact_tree(&mut parsed.items);
         accounted_ast(s, &parsed.items);
     }
     s.stamps.stamp(Phase::Lower, &s.store, &s.preludes());
@@ -2680,6 +2745,12 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // 27 objects for a `hello`, and an archive full of them for a library. So the
     // list starts with the crate's own bodies and grows as calls name the rest.
     let mut body_of: std::collections::HashMap<DefId, u32> = std::collections::HashMap::new();
+    // Owners of opaque `impl Trait` returns are checked before every other
+    // seeded body: their concrete type settles here, and a caller checked
+    // first would meet a type nobody has named yet (the retry below covers
+    // the chains this ordering alone cannot, but the common case settles
+    // in one pass this way).
+    let mut opaque_work: std::collections::VecDeque<Job> = std::collections::VecDeque::new();
     let preludes = s.preludes();
     for body in bodies {
         let owner = s.store.bodies.get(body as usize).map(|row| row.owner).unwrap_or(0);
@@ -2700,8 +2771,18 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         if from_prelude || resolution.builtins.methods.contains_key(&owner) {
             continue;
         }
-        work.push_back(Job { instance: owner, template: owner, body, args: Vec::new(), chain: Vec::new() });
+        let job = Job { instance: owner, template: owner, body, args: Vec::new(), chain: Vec::new() };
+        match resolution.opaque_of(owner) {
+            Some(_) => opaque_work.push_back(job),
+            None => work.push_back(job),
+        }
     }
+    opaque_work.append(&mut work);
+    let mut work = opaque_work;
+    // How many times a body was set aside for an opaque owner to settle
+    // first: bounded, so a cycle of opaque owners that call each other
+    // ends in the ordinary refusal at the unsettled type, not a loop here.
+    let mut opaque_attempts: std::collections::HashMap<DefId, u32> = std::collections::HashMap::new();
     let mut scheduled: std::collections::HashSet<DefId> = work.iter().map(|job| job.instance).collect();
     // The `std` primitives the backend emits itself, by def. The names come from
     // the prelude, and an instantiation clones the row it was built from — so the
@@ -2800,7 +2881,10 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     None => return finish(s, inv, input_path.as_deref()),
                 }
             }
-            None => match job.args.is_empty() {
+            // While an opaque type is unsettled a body may be rechecked (see
+            // the retry at its check below), so its eager tree is cloned
+            // rather than taken: a taken tree has no second attempt to read.
+            None => match job.args.is_empty() && !resolution.has_unsettled_opaque() {
                 true => match s.bodies.get_mut(job.body as usize).and_then(|slot| slot.take()) {
                     Some(lowered) => lowered.ast,
                     None => {
@@ -2837,6 +2921,16 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // the checker is meant to have said why, so a silent one is this build's own
         // defect and is reported as one here rather than discovered at run time.
         let diagnosed_before = s.diags.errors();
+        // While an opaque return is unsettled, this attempt's diagnostics go
+        // to a scratch bag: a body that met an unsettled opaque is set aside
+        // and rechecked once its owner settles, and the first attempt's
+        // errors (against a type that was not named yet) must not survive
+        // into the build that the retry decides.
+        let swapping = resolution.has_unsettled_opaque();
+        let mut saved_diags = Diags::new();
+        if swapping {
+            saved_diags = std::mem::replace(&mut s.diags, Diags::new());
+        }
         let checked = check_body(
             &mut s.store,
             &mut resolution,
@@ -2850,6 +2944,20 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             &refused_consts,
             &[s.prelude_file, s.core_file].into_iter().flatten().collect::<Vec<_>>(),
         );
+        if swapping {
+            let attempts = opaque_attempts.get(&job.instance).copied().unwrap_or(0);
+            if checked.as_ref().is_some_and(|checked| checked.opaque_needed) && attempts < 8 {
+                opaque_attempts.insert(job.instance, attempts + 1);
+                s.diags = saved_diags;
+                work.push_back(job);
+                continue;
+            }
+            let mut restored = saved_diags;
+            for diag in s.diags.items() {
+                restored.push(diag.clone());
+            }
+            s.diags = restored;
+        }
         let Some(mut checked) = checked else {
             // Only a crate that was clean: a checker that returned nothing after an
             // earlier error already failed the build, and its silence is that
@@ -3835,6 +3943,9 @@ fn ty_to_meta(ty: Ty, adt_name: &impl Fn(DefId) -> Option<String>) -> Option<bus
             // The image has no spelling for a tuple; a signature that names one is
             // kept out of the public surface rather than written down wrong.
             ElemTy::Tuple(_) => None,
+            // Nor for an associated type: a trait signature that names one in
+            // an option is a template, and templates are not spelled here.
+            ElemTy::Assoc(_) => None,
         }
     };
     match ty {
@@ -4548,6 +4659,330 @@ fn lower(s: &mut Session, items: &mut [ItemTree]) {
     }
 }
 
+/// Pack the parsed tree to its live length, and give back the two fields that only
+/// a macro expansion reads.
+///
+/// The tree this phase registers from is not a payload of that size: it is a
+/// `Vec` per module grown one item at a time, a `Vec` per `impl` grown one method
+/// at a time, and a `String` per name grown one byte at a time, each of which
+/// keeps up to twice what it holds. At `tier:100k` the tree is 31.5 MB of the 57 MB
+/// live at the resolve boundary — more than half of it, and the boundary a
+/// `--emit=metadata` build (`cargo check`) peaks at — and about 13 MB of that is
+/// slack. The tree is resident until registration is over, so packing it here
+/// costs one copy of each row and gives that slack back before the passes that
+/// read it. It changes no value: the same rows are read by the same passes below.
+///
+/// `derives` and `input` are the other half of the same argument: they are what
+/// expansion hands a derive macro — the list of derives, and the item's own source
+/// text with them removed — and expansion is finished by the time this runs. Both
+/// go back here for every struct and enum, whether or not the crate derived
+/// anything.
+///
+/// This is a capacity change and nothing else. Every field keeps its contents, and
+/// the walk visits exactly the nodes [`walk_items`] does.
+fn compact_tree(items: &mut Vec<ItemTree>) {
+    items.shrink_to_fit();
+    for item in items.iter_mut() {
+        compact_attrs(&mut item.attrs);
+        if let Some(origin) = &mut item.origin {
+            origin.shrink_to_fit();
+        }
+        if let Some(scope) = &mut item.scope {
+            scope.modules.shrink_to_fit();
+            for module in &mut scope.modules {
+                module.shrink_to_fit();
+            }
+        }
+        match &mut item.data {
+            ItemData::Fn(f) => compact_fn(f),
+            ItemData::Struct(structure) => {
+                structure.name.shrink_to_fit();
+                structure.fields.shrink_to_fit();
+                for field in &mut structure.fields {
+                    compact_field(field);
+                }
+                compact_generics(&mut structure.generics);
+                compact_attrs(&mut structure.attrs);
+                // What a derive macro was handed, and which derives asked for it:
+                // expansion has already produced their items.
+                structure.derives = Vec::new();
+                structure.input = String::new();
+            }
+            ItemData::Enum(enumeration) => {
+                enumeration.name.shrink_to_fit();
+                enumeration.variants.shrink_to_fit();
+                for variant in &mut enumeration.variants {
+                    variant.name.shrink_to_fit();
+                    variant.fields.shrink_to_fit();
+                    for field in &mut variant.fields {
+                        compact_field(field);
+                    }
+                }
+                compact_generics(&mut enumeration.generics);
+                compact_attrs(&mut enumeration.attrs);
+                enumeration.derives = Vec::new();
+            }
+            ItemData::Trait(tree) => {
+                tree.name.shrink_to_fit();
+                compact_generics(&mut tree.generics);
+                compact_bounds(&mut tree.supertraits);
+                tree.methods.shrink_to_fit();
+                for method in &mut tree.methods {
+                    compact_fn(&mut method.f);
+                }
+                tree.consts.shrink_to_fit();
+                for constant in &mut tree.consts {
+                    compact_const(constant);
+                }
+                tree.assoc_types.shrink_to_fit();
+                for assoc in &mut tree.assoc_types {
+                    assoc.name.shrink_to_fit();
+                    compact_bounds(&mut assoc.bounds);
+                    if let Some(reason) = &mut assoc.unsupported {
+                        reason.shrink_to_fit();
+                    }
+                }
+                compact_attrs(&mut tree.attrs);
+            }
+            ItemData::Impl(tree) => {
+                compact_ty(&mut tree.self_ty);
+                if let Some(path) = &mut tree.trait_path {
+                    path.shrink_to_fit();
+                }
+                tree.trait_args.shrink_to_fit();
+                for argument in &mut tree.trait_args {
+                    compact_ty(argument);
+                }
+                if let Some(reason) = &mut tree.trait_args_unsupported {
+                    reason.shrink_to_fit();
+                }
+                tree.methods.shrink_to_fit();
+                for method in &mut tree.methods {
+                    compact_fn(method);
+                }
+                tree.consts.shrink_to_fit();
+                for constant in &mut tree.consts {
+                    compact_const(constant);
+                }
+                tree.assoc_types.shrink_to_fit();
+                for assoc in &mut tree.assoc_types {
+                    assoc.name.shrink_to_fit();
+                    compact_ty(&mut assoc.ty);
+                }
+                compact_generics(&mut tree.generics);
+                compact_attrs(&mut tree.attrs);
+            }
+            ItemData::Mod(tree) => {
+                tree.name.shrink_to_fit();
+                if let Some(inner) = &mut tree.items {
+                    compact_tree(inner);
+                }
+            }
+            ItemData::Use(tree) => {
+                compact_attrs(&mut tree.attrs);
+                tree.leaves.shrink_to_fit();
+                for leaf in &mut tree.leaves {
+                    leaf.segments.shrink_to_fit();
+                    for segment in &mut leaf.segments {
+                        segment.shrink_to_fit();
+                    }
+                    if let Some(alias) = &mut leaf.alias {
+                        alias.shrink_to_fit();
+                    }
+                }
+            }
+            ItemData::Const(constant) => compact_const(constant),
+            ItemData::Macro(path) => path.shrink_to_fit(),
+            ItemData::ExternCrate { krate, bind } => {
+                krate.shrink_to_fit();
+                bind.shrink_to_fit();
+            }
+            ItemData::Other => {}
+        }
+    }
+}
+
+fn compact_fn(f: &mut busty_syntax::FnTree) {
+    f.name.shrink_to_fit();
+    f.params.shrink_to_fit();
+    for param in &mut f.params {
+        param.name.shrink_to_fit();
+        compact_ty(&mut param.ty);
+    }
+    compact_ty(&mut f.ret);
+    compact_generics(&mut f.generics);
+    compact_attrs(&mut f.attrs);
+}
+
+fn compact_field(field: &mut busty_syntax::FieldTree) {
+    if let Some(name) = &mut field.name {
+        name.shrink_to_fit();
+    }
+    compact_ty(&mut field.ty);
+}
+
+fn compact_const(constant: &mut busty_syntax::ConstTree) {
+    constant.name.shrink_to_fit();
+    compact_attrs(&mut constant.attrs);
+    compact_ty(&mut constant.ty);
+}
+
+fn compact_attrs(attrs: &mut busty_syntax::Attrs) {
+    attrs.list.shrink_to_fit();
+    for attr in &mut attrs.list {
+        attr.path.shrink_to_fit();
+        attr.args.shrink_to_fit();
+    }
+}
+
+fn compact_generics(generics: &mut busty_syntax::GenericsTree) {
+    generics.params.shrink_to_fit();
+    for param in &mut generics.params {
+        param.name.shrink_to_fit();
+        compact_bounds(&mut param.bounds);
+        if let Some(ty) = &mut param.const_ty {
+            compact_ty(ty);
+        }
+    }
+    if let Some(reason) = &mut generics.unsupported {
+        reason.shrink_to_fit();
+    }
+    generics.where_preds.shrink_to_fit();
+    for predicate in &mut generics.where_preds {
+        match &mut predicate.target {
+            busty_syntax::WhereTarget::Param(name) | busty_syntax::WhereTarget::Other(name) => {
+                name.shrink_to_fit();
+            }
+            busty_syntax::WhereTarget::SelfType => {}
+        }
+        compact_bounds(&mut predicate.bounds);
+    }
+}
+
+fn compact_bounds(bounds: &mut Vec<busty_syntax::BoundTree>) {
+    bounds.shrink_to_fit();
+    for bound in bounds.iter_mut() {
+        match bound {
+            busty_syntax::BoundTree::Trait(name) | busty_syntax::BoundTree::Lifetime(name) => {
+                name.shrink_to_fit();
+            }
+            busty_syntax::BoundTree::Call { name, params, ret } => {
+                name.shrink_to_fit();
+                params.shrink_to_fit();
+                for param in params.iter_mut() {
+                    compact_ty(param);
+                }
+                compact_ty(ret);
+            }
+            busty_syntax::BoundTree::Assoc { name, bindings } => {
+                name.shrink_to_fit();
+                bindings.shrink_to_fit();
+                for (bound_name, ty) in bindings.iter_mut() {
+                    bound_name.shrink_to_fit();
+                    compact_ty(ty);
+                }
+            }
+            busty_syntax::BoundTree::Applied { name, args } => {
+                name.shrink_to_fit();
+                args.shrink_to_fit();
+                for argument in args.iter_mut() {
+                    compact_ty(argument);
+                }
+            }
+            busty_syntax::BoundTree::Unsupported(text) => text.shrink_to_fit(),
+            busty_syntax::BoundTree::Static => {}
+        }
+    }
+}
+
+fn compact_ty(ty: &mut busty_syntax::TySrc) {
+    use busty_syntax::{TySrc, ArrayLen};
+    match ty {
+        TySrc::Named(name) | TySrc::ConstParam(name) | TySrc::Unsupported(name) => name.shrink_to_fit(),
+        TySrc::Path(segments) => {
+            segments.shrink_to_fit();
+            for segment in segments.iter_mut() {
+                segment.shrink_to_fit();
+            }
+        }
+        TySrc::App { name, args } => {
+            name.shrink_to_fit();
+            args.shrink_to_fit();
+            for argument in args.iter_mut() {
+                compact_ty(argument);
+            }
+        }
+        TySrc::Ref { of, .. } | TySrc::Slice { of, .. } | TySrc::Ptr { of, .. } => compact_ty(of),
+        TySrc::Array { elem, len } => {
+            compact_ty(elem);
+            match len {
+                ArrayLen::Param(name) => name.shrink_to_fit(),
+                ArrayLen::Assoc { self_ty, trait_path, name } => {
+                    compact_ty(self_ty);
+                    if let Some(path) = trait_path {
+                        path.shrink_to_fit();
+                        for segment in path.iter_mut() {
+                            segment.shrink_to_fit();
+                        }
+                    }
+                    name.shrink_to_fit();
+                }
+                ArrayLen::Lit(_) | ArrayLen::Expr(_) => {}
+            }
+        }
+        TySrc::Fn { params, ret } => {
+            params.shrink_to_fit();
+            for param in params.iter_mut() {
+                compact_ty(param);
+            }
+            compact_ty(ret);
+        }
+        TySrc::Qualified { self_ty, trait_path, name } => {
+            compact_ty(self_ty);
+            trait_path.shrink_to_fit();
+            for segment in trait_path.iter_mut() {
+                segment.shrink_to_fit();
+            }
+            name.shrink_to_fit();
+        }
+        TySrc::Dyn(path) => {
+            path.shrink_to_fit();
+            for segment in path.iter_mut() {
+                segment.shrink_to_fit();
+            }
+        }
+        TySrc::Tuple(elements) => {
+            elements.shrink_to_fit();
+            for element in elements.iter_mut() {
+                compact_ty(element);
+            }
+        }
+        TySrc::ConstExpr(expr) => compact_const_arg(expr),
+        _ => {}
+    }
+}
+
+fn compact_const_arg(expr: &mut busty_syntax::ConstArgExpr) {
+    match expr {
+        busty_syntax::ConstArgExpr::Path(segments) => {
+            segments.shrink_to_fit();
+            for segment in segments.iter_mut() {
+                segment.shrink_to_fit();
+            }
+        }
+        busty_syntax::ConstArgExpr::Unary(_, inner) => compact_const_arg(inner),
+        busty_syntax::ConstArgExpr::Binary(_, left, right) => {
+            compact_const_arg(left);
+            compact_const_arg(right);
+        }
+        busty_syntax::ConstArgExpr::Cast(value, ty) => {
+            compact_const_arg(value);
+            compact_ty(ty);
+        }
+        busty_syntax::ConstArgExpr::Int(_) => {}
+    }
+}
+
 /// Visit every item in a tree, a module's own items included, in the order
 /// lowering and registration share.
 fn walk_items<'a>(items: &'a [ItemTree], visit: &mut impl FnMut(&'a ItemTree)) {
@@ -5124,6 +5559,9 @@ fn lower_body(
             // block's scope is built, and the row records that the statement was
             // read rather than dropped.
             StmtForm::Use(_) => (hir_kind::STMT, statement.span, String::new()),
+            // A nested item's row records the statement was read; its
+            // definition was hoisted to the module and lowered there.
+            StmtForm::Item(_) => (hir_kind::STMT, statement.span, String::new()),
             StmtForm::Unsupported(what) => (hir_kind::UNSUPPORTED, statement.span, what.clone()),
         };
         let value = s.store.intern_str(&value);
@@ -5155,7 +5593,7 @@ fn parse_deferred_body(file: FileId, slice: &str, base: u32, cfgs: &busty_syntax
     static FORCE_SYN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let force_syn = *FORCE_SYN.get_or_init(|| std::env::var("BUSTY_BODY_PARSER").as_deref() == Ok("syn"));
     if !force_syn {
-        match busty_syntax::fast::parse_body(slice, file, base) {
+        match busty_syntax::fast::parse_body_cfg(slice, file, base, cfgs) {
             Ok(body) => return Some(body),
             Err(_) => {}
         }
@@ -5163,6 +5601,65 @@ fn parse_deferred_body(file: FileId, slice: &str, base: u32, cfgs: &busty_syntax
     let mut body = busty_syntax::parse_body_in(file, slice, cfgs, diags)?;
     busty_syntax::rebase_body(&mut body, base);
     Some(body)
+}
+
+/// Hoist the items declared inside function bodies to the enclosing module.
+///
+/// A deferred body is re-read from its span exactly as the item pass re-reads
+/// it — one body at a time, its tree dropped before the next — and the items
+/// it declares are appended to the module list that holds the function. The
+/// keyword scan keeps the common case free: a body naming no item keyword
+/// cannot declare one, so it is never re-read here (a keyword inside a string
+/// or a comment is a false positive that costs one parse, never a wrong item).
+/// Eager bodies (a macro's, a derive's) are walked in place. A body that does
+/// not re-read keeps its refusal for the item pass, which reports it there.
+fn hoist_nested_items(s: &mut Session, items: &mut Vec<ItemTree>) {
+    fn mentions_item(slice: &str) -> bool {
+        slice
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|word| matches!(word, "enum" | "struct" | "fn" | "static" | "impl" | "trait" | "mod" | "type" | "union" | "extern"))
+    }
+    fn from_fn(s: &mut Session, f: &mut busty_syntax::FnTree, extra: &mut Vec<ItemTree>) {
+        if let Some(span) = f.body_span {
+            let Some(src) = s.sources.get(span.file).map(|file| file.src.clone()) else { return };
+            let slice = &src[span.lo as usize..span.hi as usize];
+            if !mentions_item(slice) {
+                return;
+            }
+            let mut scratch = Diags::new();
+            if let Some(body) = parse_deferred_body(span.file, slice, span.lo, &s.cfgs, &mut scratch) {
+                extra.extend(busty_syntax::nested_items(&body));
+            }
+        } else {
+            extra.extend(busty_syntax::nested_items(&f.body));
+        }
+    }
+    fn walk(s: &mut Session, items: &mut Vec<ItemTree>) {
+        let mut extra = Vec::new();
+        for item in items.iter_mut() {
+            match &mut item.data {
+                ItemData::Fn(f) => from_fn(s, f, &mut extra),
+                ItemData::Impl(tree) => {
+                    for method in &mut tree.methods {
+                        from_fn(s, method, &mut extra);
+                    }
+                }
+                ItemData::Trait(tree) => {
+                    for method in &mut tree.methods {
+                        from_fn(s, &mut method.f, &mut extra);
+                    }
+                }
+                ItemData::Mod(tree) => {
+                    if let Some(nested) = &mut tree.items {
+                        walk(s, nested);
+                    }
+                }
+                _ => {}
+            }
+        }
+        items.extend(extra);
+    }
+    walk(s, items);
 }
 
 /// Re-read every stripped `const fn` body in the tree, in place, and expand it.
@@ -6736,6 +7233,70 @@ mod tests {
         busty_syntax::rebase_body(&mut body, span.lo);
         let tail_lo = body.tail.as_ref().map(|tail| tail.span.lo).expect("`x * 2` is the tail");
         assert!(tail_lo > span.lo && tail_lo < span.hi, "the tail lands inside the file span, not the slice's");
+    }
+
+    /// Compaction changes capacities and no value: every row the resolver reads is
+    /// the row the parser wrote, and the vectors that held slack now hold exactly
+    /// their length.
+    #[test]
+    fn compacting_the_parsed_tree_changes_no_row() {
+        let path = write_crate(
+            "struct P { x: i32 }\n\
+             impl P { fn get(&self) -> i32 { self.x } fn put(&mut self, v: i32) { self.x = v; } }\n\
+             fn twice(x: u64) -> u64 { x * 2 }\n\
+             fn main() { println!(\"x\"); }\n",
+        );
+        let inv = inv_for(&path, "--emit=metadata");
+        let mut s = session_with(&inv);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let file = s.sources.add(path.display().to_string(), text.clone()).unwrap();
+        let mut parsed = s.frontend.parse_file(file, &text, &mut s.diags).expect("the crate parses");
+        // What a derive macro is handed is the one thing compaction drops on
+        // purpose, and the test below is about it: the comparison here is on
+        // everything the resolver reads.
+        let mut expected = parsed.items.clone();
+        for item in &mut expected {
+            match &mut item.data {
+                ItemData::Struct(structure) => {
+                    structure.derives.clear();
+                    structure.input.clear();
+                }
+                ItemData::Enum(enumeration) => enumeration.derives.clear(),
+                _ => {}
+            }
+        }
+        compact_tree(&mut parsed.items);
+        assert_eq!(format!("{:?}", expected), format!("{:?}", parsed.items), "not one row moved or changed");
+        assert_eq!(parsed.items.capacity(), parsed.items.len(), "the item list holds its length");
+        for item in &parsed.items {
+            let ItemData::Impl(tree) = &item.data else { continue };
+            assert_eq!(tree.methods.capacity(), tree.methods.len(), "and so does every method list");
+            for method in &tree.methods {
+                assert_eq!(method.params.capacity(), method.params.len(), "and every parameter list");
+            }
+        }
+    }
+
+    /// A derive and the source text it was handed are what expansion reads, and
+    /// expansion is over by the time the tree is compacted: they go, and the fields
+    /// the resolver reads stay.
+    #[test]
+    fn compaction_gives_back_what_only_expansion_read() {
+        let path = write_crate("#[derive(Clone, Copy)]\nstruct P { x: i32 }\nfn main() { println!(\"x\"); }\n");
+        let inv = inv_for(&path, "--emit=metadata");
+        let mut s = session_with(&inv);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let file = s.sources.add(path.display().to_string(), text.clone()).unwrap();
+        let mut parsed = s.frontend.parse_file(file, &text, &mut s.diags).expect("the crate parses");
+        let ItemData::Struct(structure) = &parsed.items[0].data else { panic!("the first item is the struct") };
+        assert_eq!(structure.derives.len(), 2, "two derives are on the item the parser wrote");
+        assert!(structure.input.contains("struct P"), "and the text a derive macro would be handed");
+        let fields = format!("{:?}", structure.fields);
+        compact_tree(&mut parsed.items);
+        let ItemData::Struct(structure) = &parsed.items[0].data else { panic!("the first item is the struct") };
+        assert!(structure.derives.is_empty(), "the derive list is expansion's, and expansion is over");
+        assert!(structure.input.is_empty(), "and so is the source it was handed");
+        assert_eq!(fields, format!("{:?}", structure.fields), "the fields the resolver reads are untouched");
     }
 
     /// The budget rows the document publishes are rows this session can be asked

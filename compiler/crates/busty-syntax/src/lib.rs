@@ -895,6 +895,12 @@ pub enum TySrc {
     /// pointee of a `&`, a `&mut` or a `Box`. `path` is the trait's name as
     /// written, which resolution walks like any other path.
     Dyn(Vec<String>),
+    /// `impl Trait`: an opaque type — in return position, the concrete type
+    /// of the body's tail, settled when that body is checked; in parameter
+    /// position it never reaches here (it becomes an anonymous generic
+    /// parameter at signature lowering). Anywhere else resolution refuses it
+    /// by name, as rustc does.
+    ImplTrait { bounds: Vec<BoundTree> },
     /// `(A, B)`: a tuple type. `()` is [`TySrc::Unit`] and never a zero-element
     /// tuple; `(A,)` is a one-element tuple, as rustc reads the trailing comma.
     Tuple(Vec<TySrc>),
@@ -936,6 +942,7 @@ impl TySrc {
             TySrc::Ptr { mutable: false, of } => format!("the type `*const {}`", of.describe()),
             TySrc::Ptr { mutable: true, of } => format!("the type `*mut {}`", of.describe()),
             TySrc::Dyn(path) => format!("the type `dyn {}`", path.join("::")),
+            TySrc::ImplTrait { .. } => "the type `impl Trait`".to_owned(),
             TySrc::Tuple(elements) => {
                 let listed: Vec<String> = elements.iter().map(|element| element.describe()).collect();
                 format!("the type `({})`", listed.join(", "))
@@ -1053,6 +1060,7 @@ impl TySrc {
             TySrc::Char => "char".to_owned(),
             TySrc::Str => "str".to_owned(),
             TySrc::Named(name) => name.clone(),
+            TySrc::ImplTrait { .. } => "impl Trait".to_owned(),
             TySrc::Path(segments) => segments.join("::"),
             TySrc::Const(value) => value.to_string(),
             TySrc::ConstParam(name) => name.clone(),
@@ -1157,6 +1165,9 @@ pub struct FnTree {
 pub struct ClosureParamTree {
     pub name: String,
     pub mutable: bool,
+    /// A `&ident` pattern (`|&x| …`): the binding is the copied pointee,
+    /// not the parameter itself.
+    pub deref: bool,
     pub ty: Option<TySrc>,
     pub span: Span,
 }
@@ -1329,6 +1340,11 @@ pub enum StmtForm {
     Use(Vec<UseLeaf>),
     /// An expression in statement position.
     Expr(ExprTree),
+    /// An item declared inside a block (`enum WordMode { … }` in a function
+    /// body): the definition the driver hoists to the enclosing module, so the
+    /// name resolves there and this statement itself computes nothing. A hoist
+    /// that missed one leaves its uses unresolved rather than silently accepted.
+    Item(Box<ItemTree>),
     /// A statement this front end will not lower yet, named so the refusal says
     /// which one (`"a nested item"`, `"a `let`-`else` binding"`, …).
     Unsupported(String),
@@ -1969,6 +1985,13 @@ pub trait Expand {
     /// body is in the scope the item was written or produced in, and an item a
     /// macro wrote carries that scope from the walk that wrote it.
     fn set_scope(&mut self, scope: Option<MacroScope>);
+
+    /// Name the file `expand_file` is handed. A relative `include!` in it resolves
+    /// beside that file, which is rustc's rule, and the crate root is a file like
+    /// any other: `[lib] path = "other/lib.rs"` puts it outside `src/`. An engine
+    /// that is never told (a unit test's, `default()`) keeps the package-root
+    /// search `resolve_include` documents.
+    fn set_crate_root(&mut self, _file: Option<&std::path::Path>) {}
 }
 
 /// The v1 front end.
@@ -3387,11 +3410,113 @@ pub fn rebase_body(body: &mut BodyTree, base: u32) {
                     }
                 }
                 StmtForm::Expr(e) => expr(e, base),
+                StmtForm::Item(item) => item_tree(item, base),
                 _ => {}
             }
         }
         if let Some(tail) = &mut b.tail {
             expr(tail, base);
+        }
+    }
+    fn generics(g: &mut GenericsTree, base: u32) {
+        for param in g.params.iter_mut() {
+            shift(&mut param.span, base);
+        }
+        for pred in g.where_preds.iter_mut() {
+            shift(&mut pred.span, base);
+        }
+    }
+    fn const_tree(c: &mut ConstTree, base: u32) {
+        shift(&mut c.name_span, base);
+        shift(&mut c.span, base);
+        if let Some(value) = &mut c.value {
+            expr(value, base);
+        }
+    }
+    fn fn_tree(f: &mut FnTree, base: u32) {
+        shift(&mut f.name_span, base);
+        if let Some(receiver) = &mut f.receiver {
+            shift(&mut receiver.span, base);
+        }
+        for param in f.params.iter_mut() {
+            shift(&mut param.span, base);
+        }
+        generics(&mut f.generics, base);
+        rebase(&mut f.body, base);
+        if let Some(span) = &mut f.body_span {
+            span.lo = span.lo.saturating_add(base);
+            span.hi = span.hi.saturating_add(base);
+        }
+    }
+    fn item_tree(item: &mut ItemTree, base: u32) {
+        shift(&mut item.span, base);
+        match &mut item.data {
+            ItemData::Fn(f) => fn_tree(f, base),
+            ItemData::Struct(s) => {
+                shift(&mut s.name_span, base);
+                for field in s.fields.iter_mut() {
+                    shift(&mut field.span, base);
+                }
+                generics(&mut s.generics, base);
+                for derive in s.derives.iter_mut() {
+                    shift(&mut derive.span, base);
+                }
+            }
+            ItemData::Enum(e) => {
+                shift(&mut e.name_span, base);
+                for variant in e.variants.iter_mut() {
+                    shift(&mut variant.name_span, base);
+                    for field in variant.fields.iter_mut() {
+                        shift(&mut field.span, base);
+                    }
+                }
+                generics(&mut e.generics, base);
+                for derive in e.derives.iter_mut() {
+                    shift(&mut derive.span, base);
+                }
+            }
+            ItemData::Trait(t) => {
+                shift(&mut t.name_span, base);
+                generics(&mut t.generics, base);
+                for method in t.methods.iter_mut() {
+                    fn_tree(&mut method.f, base);
+                }
+                for konst in t.consts.iter_mut() {
+                    const_tree(konst, base);
+                }
+                for assoc in t.assoc_types.iter_mut() {
+                    shift(&mut assoc.name_span, base);
+                    shift(&mut assoc.span, base);
+                }
+            }
+            ItemData::Impl(t) => {
+                shift(&mut t.self_ty_span, base);
+                generics(&mut t.generics, base);
+                for method in t.methods.iter_mut() {
+                    fn_tree(method, base);
+                }
+                for konst in t.consts.iter_mut() {
+                    const_tree(konst, base);
+                }
+                for assoc in t.assoc_types.iter_mut() {
+                    shift(&mut assoc.span, base);
+                }
+            }
+            ItemData::Mod(m) => {
+                shift(&mut m.name_span, base);
+                if let Some(items) = &mut m.items {
+                    for nested in items.iter_mut() {
+                        item_tree(nested, base);
+                    }
+                }
+            }
+            ItemData::Use(u) => {
+                for leaf in u.leaves.iter_mut() {
+                    shift(&mut leaf.span, base);
+                }
+            }
+            ItemData::Const(c) => const_tree(c, base),
+            ItemData::Macro(_) | ItemData::ExternCrate { .. } | ItemData::Other => {}
         }
     }
     rebase(body, base);
@@ -3654,6 +3779,50 @@ fn fn_tree_of_sig<S: SpanSource>(
     // because nothing downstream then has to know the difference: registration,
     // the call-site instantiation and the body all see one more parameter.
     let mut anonymous: Vec<GenericParamTree> = Vec::new();
+    // An `impl Trait` nested inside a bound (`impl IntoIterator<Item = impl
+    // Into<OsString>>`) is a second anonymous parameter of its own, exactly
+    // as in the parameter position itself: the binding names the fresh
+    // parameter and the nested bounds move onto it. Applied-bound arguments
+    // nest the same way. The span is the outer `impl`'s: bounds carry no
+    // spans of their own here, and the parameter is only ever named by a
+    // diagnostic about the bound as a whole.
+    fn rewrite_bound(bound: BoundTree, anonymous: &mut Vec<GenericParamTree>, span: Span) -> BoundTree {
+        match bound {
+            BoundTree::Assoc { name, bindings } => {
+                let bindings = bindings
+                    .into_iter()
+                    .map(|(n, ty)| match ty {
+                        TySrc::ImplTrait { bounds: inner } => {
+                            let pname = anonymous_param_name(anonymous.len());
+                            let inner_bounds: Vec<BoundTree> =
+                                inner.into_iter().map(|b| rewrite_bound(b, anonymous, span)).collect();
+                            anonymous.push(GenericParamTree { name: pname.clone(), span, bounds: inner_bounds, is_const: false, const_ty: None });
+                            (n, TySrc::Named(pname))
+                        }
+                        other => (n, other),
+                    })
+                    .collect();
+                BoundTree::Assoc { name, bindings }
+            }
+            BoundTree::Applied { name, args } => {
+                let args = args
+                    .into_iter()
+                    .map(|ty| match ty {
+                        TySrc::ImplTrait { bounds: inner } => {
+                            let pname = anonymous_param_name(anonymous.len());
+                            let inner_bounds: Vec<BoundTree> =
+                                inner.into_iter().map(|b| rewrite_bound(b, anonymous, span)).collect();
+                            anonymous.push(GenericParamTree { name: pname.clone(), span, bounds: inner_bounds, is_const: false, const_ty: None });
+                            TySrc::Named(pname)
+                        }
+                        other => other,
+                    })
+                    .collect();
+                BoundTree::Applied { name, args }
+            }
+            other => other,
+        }
+    }
     for arg in &sig.inputs {
         match arg {
             syn::FnArg::Receiver(found) => {
@@ -3669,8 +3838,13 @@ fn fn_tree_of_sig<S: SpanSource>(
             syn::FnArg::Typed(typed) => {
                 let mut tree = param_tree(typed, lines, file);
                 if let syn::Type::ImplTrait(written) = typed.ty.as_ref() {
+                    let span = lines.span_of(written.span(), file);
+                    let bounds: Vec<BoundTree> = written.bounds.iter().map(bound_tree).map(|b| rewrite_bound(b, &mut anonymous, span)).collect();
+                    // Named after the nested parameters the bounds rewrite
+                    // minted: naming it first gave the outer parameter and
+                    // its first nested one the same name, and every later
+                    // reference by name resolved to the wrong slot.
                     let name = anonymous_param_name(anonymous.len());
-                    let bounds = written.bounds.iter().map(bound_tree).collect();
                     anonymous.push(GenericParamTree {
                         name: name.clone(),
                         span: lines.span_of(written.span(), file),
@@ -4092,6 +4266,14 @@ trait SpanSource {
     fn cfg_holds(&self, _cfg: &Cfg) -> bool {
         true
     }
+
+    /// The cfg set items lowered through this source are decided against: a
+    /// real file's set (features included), where a nested item's own
+    /// `#[cfg]` is judged by the same build that filtered the statement.
+    /// `None` is the host set.
+    fn cfg_set(&self) -> Option<&CfgSet> {
+        None
+    }
 }
 
 #[cfg(feature = "syn-frontend")]
@@ -4138,6 +4320,10 @@ impl SpanSource for LineIndex<'_> {
 
     fn cfg_holds(&self, cfg: &Cfg) -> bool {
         self.cfg.holds(cfg)
+    }
+
+    fn cfg_set(&self) -> Option<&CfgSet> {
+        Some(&self.cfg)
     }
 }
 
@@ -4209,6 +4395,227 @@ pub fn parse_items(tokens: &str, at: Span, cfg: &CfgSet) -> Result<Vec<ItemTree>
     // that writes a crate of functions is bounded by the expansion limits.
     let file: syn::File = syn::parse_str(tokens).map_err(|err| err.to_string())?;
     Ok(file.items.iter().filter_map(|item| item_tree_at(item, at, cfg)).collect())
+}
+
+/// One item written in real source text, at real spans: the text is an item's
+/// own bytes (a nested item a body declares), `at` is where those bytes sit in
+/// `at.file`, and the tree's spans are file-absolute. The fast body parser
+/// delegates a nested item here rather than growing a second item grammar: its
+/// span arithmetic is the `syn` line index's, rebased by the item's offset —
+/// the same walk [`parse_body_in`] + [`rebase_body`] apply to a whole body, so
+/// the two front ends build the same tree for the same bytes.
+#[cfg(feature = "syn-frontend")]
+pub fn parse_item_spanned(text: &str, at: Span, cfg: &CfgSet) -> Result<ItemTree, String> {
+    let lines = LineIndex::at(text, true).with_cfg(cfg.clone());
+    let file: syn::File = syn::parse_file(text).map_err(|err| err.to_string())?;
+    let item = file.items.into_iter().next().ok_or_else(|| "no item in the text".to_owned())?;
+    let tree = item_tree_spans(&item, &lines, at.file, cfg).ok_or_else(|| "the item's own `#[cfg]` does not hold".to_owned())?;
+    // One statement in a wrapper body, rebased by the same walk a re-read body
+    // takes, then unwrapped: the offset arithmetic lives in exactly one place.
+    let mut wrap = BodyTree {
+        stmts: vec![StmtTree { span: tree.span, form: StmtForm::Item(Box::new(tree)) }],
+        tail: None,
+    };
+    rebase_body(&mut wrap, at.lo);
+    match wrap.stmts.into_iter().next() {
+        Some(StmtTree { form: StmtForm::Item(tree), .. }) => Ok(*tree),
+        _ => Err("the item did not survive its rebase".to_owned()),
+    }
+}
+
+/// Every item declared inside `body` — in its statements, in the blocks its
+/// expressions carry, and inside those items' own bodies — in source order.
+/// The driver hoists them to the enclosing module (see [`StmtForm::Item`]);
+/// cloning keeps this a read, so the body a caller parsed only to look inside
+/// it can be dropped whole.
+pub fn nested_items(body: &BodyTree) -> Vec<ItemTree> {
+    fn from_item(item: &ItemTree, out: &mut Vec<ItemTree>) {
+        out.push(item.clone());
+        match &item.data {
+            ItemData::Fn(f) => from_body(&f.body, out),
+            ItemData::Struct(_) | ItemData::Enum(_) => {}
+            ItemData::Trait(t) => {
+                for method in &t.methods {
+                    from_body(&method.f.body, out);
+                }
+                for konst in &t.consts {
+                    if let Some(value) = &konst.value {
+                        from_expr(value, out);
+                    }
+                }
+            }
+            ItemData::Impl(t) => {
+                for method in &t.methods {
+                    from_body(&method.body, out);
+                }
+                for konst in &t.consts {
+                    if let Some(value) = &konst.value {
+                        from_expr(value, out);
+                    }
+                }
+            }
+            ItemData::Mod(m) => {
+                if let Some(items) = &m.items {
+                    for nested in items {
+                        from_item(nested, out);
+                    }
+                }
+            }
+            ItemData::Const(c) => {
+                if let Some(value) = &c.value {
+                    from_expr(value, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn from_body(b: &BodyTree, out: &mut Vec<ItemTree>) {
+        for stmt in &b.stmts {
+            match &stmt.form {
+                StmtForm::Item(item) => from_item(item, out),
+                StmtForm::Let(l) => {
+                    if let Some(init) = &l.init {
+                        from_expr(init, out);
+                    }
+                }
+                StmtForm::LetPat(l) => {
+                    from_expr(&l.init, out);
+                    if let Some(otherwise) = &l.otherwise {
+                        from_expr(otherwise, out);
+                    }
+                }
+                StmtForm::Expr(e) => from_expr(e, out),
+                _ => {}
+            }
+        }
+        if let Some(tail) = &b.tail {
+            from_expr(tail, out);
+        }
+    }
+    fn from_expr(e: &ExprTree, out: &mut Vec<ItemTree>) {
+        match &e.kind {
+            ExprKind::Call(c) => {
+                for a in &c.args {
+                    from_expr(a, out);
+                }
+            }
+            ExprKind::Field(f) => from_expr(&f.base, out),
+            ExprKind::StructLit(s) => {
+                for (_, value, _) in &s.fields {
+                    from_expr(value, out);
+                }
+            }
+            ExprKind::Unary(_, inner) => from_expr(inner, out),
+            ExprKind::Binary(_, l, r) => {
+                from_expr(l, out);
+                from_expr(r, out);
+            }
+            ExprKind::Ref { inner, .. } => from_expr(inner, out),
+            ExprKind::Array { elements } => {
+                for a in elements {
+                    from_expr(a, out);
+                }
+            }
+            ExprKind::Tuple(items) => {
+                for a in items {
+                    from_expr(a, out);
+                }
+            }
+            ExprKind::Repeat { value, len, .. } => {
+                from_expr(value, out);
+                from_expr(len, out);
+            }
+            ExprKind::VecLit { elements, repeat } => {
+                for a in elements {
+                    from_expr(a, out);
+                }
+                if let Some(repeat) = repeat {
+                    from_expr(repeat, out);
+                }
+            }
+            ExprKind::Index { base, index } => {
+                from_expr(base, out);
+                from_expr(index, out);
+            }
+            ExprKind::IndexAssign { base, index, value } => {
+                from_expr(base, out);
+                from_expr(index, out);
+                from_expr(value, out);
+            }
+            ExprKind::DerefAssign { place, value } => {
+                from_expr(place, out);
+                from_expr(value, out);
+            }
+            ExprKind::Unsafe(inner) => from_expr(inner, out),
+            ExprKind::Cast(c) => from_expr(&c.value, out),
+            ExprKind::Range { start, end, .. } => {
+                if let Some(x) = start {
+                    from_expr(x, out);
+                }
+                if let Some(x) = end {
+                    from_expr(x, out);
+                }
+            }
+            ExprKind::For(f) => {
+                from_expr(&f.iter, out);
+                from_body(&f.body, out);
+            }
+            ExprKind::MethodCall(m) => {
+                from_expr(&m.receiver, out);
+                for a in &m.args {
+                    from_expr(a, out);
+                }
+            }
+            ExprKind::Closure(c) => from_expr(&c.body, out),
+            ExprKind::Match(m) => {
+                from_expr(&m.scrutinee, out);
+                for arm in &m.arms {
+                    if let Some(guard) = &arm.guard {
+                        from_expr(guard, out);
+                    }
+                    from_expr(&arm.body, out);
+                }
+            }
+            ExprKind::If(i) => {
+                from_expr(&i.cond, out);
+                from_body(&i.then, out);
+                if let Some(otherwise) = &i.otherwise {
+                    from_expr(otherwise, out);
+                }
+            }
+            ExprKind::While(w) => {
+                from_expr(&w.cond, out);
+                from_body(&w.body, out);
+            }
+            ExprKind::Loop(l) => from_body(&l.body, out),
+            ExprKind::Block(b) => from_body(b, out),
+            ExprKind::Return(Some(inner)) => from_expr(inner, out),
+            ExprKind::Try(inner) => from_expr(inner, out),
+            ExprKind::Assign(a) => from_expr(&a.value, out),
+            ExprKind::Macro(m) => {
+                if let Some(first) = &m.first {
+                    from_expr(first, out);
+                }
+                for a in &m.args {
+                    from_expr(a, out);
+                }
+            }
+            ExprKind::Fmt(f) => {
+                if let FmtTarget::Writer(inner) = &f.target {
+                    from_expr(inner, out);
+                }
+                for piece in &f.pieces {
+                    if let FmtPiece::Arg { expr: inner, .. } = piece {
+                        from_expr(inner, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    from_body(body, &mut out);
+    out
 }
 
 #[cfg(feature = "syn-frontend")]
@@ -5200,6 +5607,9 @@ fn ty_src(ty: &syn::Type) -> TySrc {
         // (`dyn Trait + Send`) is a promise about thread safety this build has no
         // trait to check, so it is carried whole and refused by name rather than
         // accepted as a table for the first bound.
+        syn::Type::ImplTrait(written) => {
+            TySrc::ImplTrait { bounds: written.bounds.iter().map(bound_tree).collect() }
+        }
         syn::Type::TraitObject(object) => match object.bounds.first() {
             Some(syn::TypeParamBound::Trait(bound))
                 if object.bounds.len() == 1
@@ -5521,7 +5931,27 @@ fn stmt_tree_inner<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> Stm
                 init: Some(expr_tree(&c.expr, lines, file)),
             })),
         },
-        syn::Stmt::Item(_) => StmtTree { span, form: StmtForm::Unsupported("a nested item".to_owned()) },
+        // An attributed `use` and a `macro_rules!` definition keep the refusal
+        // they had: a block's `use` is block-scoped by construction and a
+        // definition's reach is textual, so hoisting either to the module
+        // would widen it past what the source wrote.
+        syn::Stmt::Item(syn::Item::Use(_)) | syn::Stmt::Item(syn::Item::Macro(_)) => {
+            StmtTree { span, form: StmtForm::Unsupported("a nested item".to_owned()) }
+        }
+        // Every other nested item is carried whole: the driver hoists it to the
+        // enclosing module before derives expand and lowering writes its def
+        // row, so a name it declares resolves exactly as a module item's does
+        // and this statement computes nothing. An item its own `#[cfg]` drops
+        // (`item_tree_spans` says `None`) was filtered by the statement walk
+        // already; anything left that cannot be built keeps the named refusal
+        // rather than a silently dropped definition.
+        syn::Stmt::Item(item) => {
+            let cfg = lines.cfg_set().cloned().unwrap_or_default();
+            match item_tree_spans(item, lines, file, &cfg) {
+                Some(tree) => StmtTree { span, form: StmtForm::Item(Box::new(tree)) },
+                None => StmtTree { span, form: StmtForm::Unsupported("a nested item".to_owned()) },
+            }
+        }
         syn::Stmt::Expr(expr, _) => StmtTree { span, form: StmtForm::Expr(expr_tree(expr, lines, file)) },
         syn::Stmt::Macro(m) => StmtTree {
             span,
@@ -5869,7 +6299,18 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                     syn::Pat::Type(annotated) => (annotated.pat.as_ref(), Some(ty_src(&annotated.ty))),
                     other => (other, None),
                 };
-                let syn::Pat::Ident(binding) = pat else {
+                // `|&x|` / `|&mut x|`: a reference pattern over one binding
+                // is the copied pointee under that name; any other pattern
+                // (a tuple, a struct, a reference to a pattern) is refused.
+                let (deref, ref_mutable) = match pat {
+                    syn::Pat::Reference(reference) => (true, reference.mutability.is_some()),
+                    _ => (false, false),
+                };
+                let inner = match pat {
+                    syn::Pat::Reference(reference) => reference.pat.as_ref(),
+                    other => other,
+                };
+                let syn::Pat::Ident(binding) = inner else {
                     return ExprTree {
                         span,
                         kind: ExprKind::Unsupported(format!("the closure parameter `{}`", quote::quote!(#pat))),
@@ -5883,7 +6324,8 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                 }
                 params.push(ClosureParamTree {
                     name: binding.ident.to_string(),
-                    mutable: binding.mutability.is_some(),
+                    mutable: binding.mutability.is_some() || ref_mutable,
+                    deref,
                     ty,
                     span: lines.span_of(binding.ident.span(), file),
                 });
@@ -6750,6 +7192,13 @@ pub struct BuiltinExpansion {
     /// report the same refusal once per branch — 4,097 diagnostics for one
     /// program — and the first one is the diagnostic.
     halted: bool,
+    /// How many files this crate has `include!`d, for the bound that keeps a file
+    /// which includes itself from splicing without end.
+    included: usize,
+    /// The directory of the crate root — the file `expand_file` is handed — so a
+    /// relative `include!` written in the root resolves beside it as it does in
+    /// any other file. `None` when the caller never named the file.
+    root: Option<std::path::PathBuf>,
 }
 
 /// The most invocations one *crate* may expand. One engine serves the whole item
@@ -6765,6 +7214,13 @@ const EXPANSION_LIMIT: usize = 4096;
 /// multiplies itself, not a budget ordinary code approaches.
 #[cfg(feature = "syn-frontend")]
 const EXPANDED_TOKENS_LIMIT: usize = 250_000;
+
+/// The most files one crate may `include!`. A file that includes itself, or two
+/// that include each other, would splice without end and each splice is a read and
+/// a parse of a file; this is a bound on that shape rather than a budget ordinary
+/// code approaches — `serde`'s generated code is a few dozen files.
+#[cfg(feature = "syn-frontend")]
+const INCLUDE_LIMIT: usize = 256;
 
 #[cfg(feature = "syn-frontend")]
 impl BuiltinExpansion {
@@ -6851,8 +7307,16 @@ impl BuiltinExpansion {
     }
 
     /// Expand one item-level invocation into the items it produced — expanding
-    /// those in turn, because a macro may write a macro call.
-    fn expand_item(&mut self, item: &ItemTree, diags: &mut Diags, depth: usize) -> Vec<ItemTree> {
+    /// those in turn, because a macro may write a macro call. `dir` is the
+    /// directory of the file the invocation was written in, for the same reason
+    /// `expand_items` takes one.
+    fn expand_item(
+        &mut self,
+        item: &ItemTree,
+        diags: &mut Diags,
+        depth: usize,
+        dir: Option<&std::path::Path>,
+    ) -> Vec<ItemTree> {
         let mut made = Vec::new();
         let ItemData::Macro(name) = &item.data else {
             diags.error(
@@ -6901,8 +7365,12 @@ impl BuiltinExpansion {
             }
         };
         let origin = format!("`{name}!`, written in this file");
-        let mut items = items;
-        for mut item in items.drain(..) {
+        // A spliced `include!` inside what the macro wrote pushes its items back
+        // here, so they are walked like the rest of the expansion's output — each
+        // with the directory of the file it was read from.
+        let mut queue: std::collections::VecDeque<(ItemTree, Option<std::path::PathBuf>)> =
+            items.into_iter().map(|item| (item, dir.map(std::path::Path::to_path_buf))).collect();
+        while let Some((mut item, item_dir)) = queue.pop_front() {
             item.origin = Some(origin.clone());
             // What a macro writes holds a place of its own in the walk, which is what
             // orders it against the file's definitions and the expansion's own.
@@ -6910,7 +7378,17 @@ impl BuiltinExpansion {
             self.context = item.scope.clone();
             match item.kind {
                 ItemKind::MacroDef => self.define(&item, diags),
-                ItemKind::MacroCall => made.extend(self.expand_item(&item, diags, depth + 1)),
+                ItemKind::MacroCall => match self.include_tokens(&item) {
+                    Some(tokens) => {
+                        if let Some((spliced, file)) = self.splice_include(&item, tokens, diags, item_dir.as_deref()) {
+                            let beside = file.parent().map(std::path::Path::to_path_buf);
+                            for entry in spliced.into_iter().rev() {
+                                queue.push_front((entry, beside.clone()));
+                            }
+                        }
+                    }
+                    None => made.extend(self.expand_item(&item, diags, depth + 1, item_dir.as_deref())),
+                },
                 ItemKind::Mod => {
                     // An inline module a macro wrote is expanded like a written
                     // one; a `mod name;` declaration is a *file* the parse phase
@@ -6920,7 +7398,7 @@ impl BuiltinExpansion {
                         ItemData::Mod(tree) => match &mut tree.items {
                             Some(nested) => {
                                 self.module.push(tree.name.clone());
-                                self.expand_items(nested, diags, depth + 1);
+                                self.expand_items(nested, diags, depth + 1, item_dir.as_deref());
                                 self.module.pop();
                             }
                             None => diags.error(
@@ -6940,6 +7418,124 @@ impl BuiltinExpansion {
             }
         }
         made
+    }
+
+    /// The tokens of an item-level `include!` this build splices, or `None` when
+    /// the item is not one.
+    ///
+    /// `include!` is a builtin macro rather than a `macro_rules!`, so it is
+    /// answered before the definition lookup — but only when no definition of that
+    /// name is in scope, because a crate's own `macro_rules! include` shadows it
+    /// exactly as it shadows any other builtin.
+    fn include_tokens(&self, item: &ItemTree) -> Option<TokenStream> {
+        let ItemData::Macro(name) = &item.data else { return None };
+        if name != "include" || self.definition("include", item.span).is_some() {
+            return None;
+        }
+        syn::parse2::<syn::ItemMacro>(item.tokens.clone()).ok().map(|parsed| parsed.mac.tokens)
+    }
+
+    /// Splice one `include!`'s file in the place the invocation was written.
+    ///
+    /// rustc's `include!` is a textual splice: the named file is read and parsed as
+    /// items where the invocation stands, so an item it writes is this module's item
+    /// and a `macro_rules!` it defines is in scope for the rest of the including
+    /// file. Splicing into the walk (rather than answering with a finished list)
+    /// keeps both readings: the engine registers what the file defines before it
+    /// reads the items after the invocation, and an `include!` inside an included
+    /// file is spliced in turn.
+    ///
+    /// This is how a build script's `OUT_DIR` code reaches a crate —
+    /// `include!(concat!(env!("OUT_DIR"), "/generated.rs"))` — which is the shape
+    /// `serde`, `serde_core` and `serde_json` are built from.
+    ///
+    /// Answers the items and the file they were read from: the walk descends into
+    /// them in that file's directory, because a relative `include!` inside the
+    /// included file names a file beside it and not beside the file that included
+    /// it. `None` is a refusal, already reported, and splices nothing.
+    fn splice_include(
+        &mut self,
+        item: &ItemTree,
+        tokens: TokenStream,
+        diags: &mut Diags,
+        dir: Option<&std::path::Path>,
+    ) -> Option<(Vec<ItemTree>, std::path::PathBuf)> {
+        // The argument is a compile-time string the same way `env!`'s is: a
+        // literal, or a `concat!` of literals and `env!`s. What this build cannot
+        // fold is refused by name rather than resolved at run time, because rustc
+        // reads the file at build time and there is nothing left to read later.
+        let path = match fold_value(&tokens) {
+            LiteralMacro::Value(path) => path,
+            LiteralMacro::Missing(variable) => {
+                diags.error(
+                    busty_diag::Code::UNSUPPORTED,
+                    item.span,
+                    format!("`include!` names the environment variable `{variable}`, and this build does not have it"),
+                );
+                return None;
+            }
+            LiteralMacro::NotLiteral => {
+                diags.error(
+                    busty_diag::Code::UNSUPPORTED,
+                    item.span,
+                    format!(
+                        "`include!({})`: this build splices a path that is a string literal or a `concat!` of literals and `env!`s, because the file is read at compile time",
+                        one_line(&tokens.to_string())
+                    ),
+                );
+                return None;
+            }
+        };
+        if self.included >= INCLUDE_LIMIT {
+            diags.error(
+                busty_diag::Code::UNSUPPORTED,
+                item.span,
+                format!(
+                    "this crate reached {INCLUDE_LIMIT} `include!`s and `include!(\"{path}\")` asked for one more: refusing rather than splicing without a bound, which is what a file that includes itself would do"
+                ),
+            );
+            return None;
+        }
+        self.included += 1;
+        let resolved = match resolve_include(&path, dir) {
+            Ok(resolved) => resolved,
+            Err(reason) => {
+                diags.error(busty_diag::Code::UNSUPPORTED, item.span, reason);
+                return None;
+            }
+        };
+        let text = match std::fs::read_to_string(&resolved) {
+            Ok(text) => text,
+            Err(error) => {
+                diags.error(
+                    busty_diag::Code::UNSUPPORTED,
+                    item.span,
+                    format!("`include!(\"{path}\")` could not read {}: {error}", resolved.display()),
+                );
+                return None;
+            }
+        };
+        // Parsed as a `syn::File`, which is what rustc parses an included file as,
+        // and under this crate's `cfg` set: an `#[cfg]` the file writes is decided
+        // here exactly as one the source wrote.
+        let items = match parse_items(&text, item.span, &self.cfg) {
+            Ok(items) => items,
+            Err(err) => {
+                diags.error(
+                    busty_diag::Code::UNSUPPORTED,
+                    item.span,
+                    format!("`include!(\"{path}\")` names {} which is not a list of items, because {err}", resolved.display()),
+                );
+                return None;
+            }
+        };
+        let origin = format!("`include!(\"{path}\")`");
+        let mut made = Vec::new();
+        for mut entry in items {
+            entry.origin = Some(origin.clone());
+            made.push(entry);
+        }
+        Some((made, resolved))
     }
 
     /// A call whose name no definition before it declares. The message tells the
@@ -7445,6 +8041,14 @@ impl BuiltinExpansion {
                 StmtForm::Use(leaves) => {
                     stmts.push(StmtTree { span: stmt.span, form: StmtForm::Use(leaves.clone()) })
                 }
+                // A nested item arrives whole for the same reason: the driver
+                // hoists its definition to the enclosing module and expands
+                // that copy's body there, so this statement's own copy is
+                // carried without expansion — nothing downstream of the
+                // checker reads it.
+                StmtForm::Item(item) => {
+                    stmts.push(StmtTree { span: stmt.span, form: StmtForm::Item(item.clone()) })
+                }
                 StmtForm::Unsupported(what) => {
                     stmts.push(StmtTree { span: stmt.span, form: StmtForm::Unsupported(what.clone()) })
                 }
@@ -7550,7 +8154,18 @@ fn one_line(tokens: &str) -> String {
 impl BuiltinExpansion {
     /// The item walk itself: one engine serves the file, so the place a call holds
     /// keeps rising across modules and across the items macros write.
-    fn expand_items(&mut self, items: &mut Vec<ItemTree>, diags: &mut Diags, depth: usize) {
+    /// `dir` is the directory of the file whose items these are: a relative
+    /// `include!` inside them names a file beside it, which is rustc's rule. The
+    /// crate root gets its directory from `set_crate_root`; an engine that was
+    /// never told one walks with `None` and falls back to the package-root search
+    /// `resolve_include` documents.
+    fn expand_items(
+        &mut self,
+        items: &mut Vec<ItemTree>,
+        diags: &mut Diags,
+        depth: usize,
+        dir: Option<&std::path::Path>,
+    ) {
         let mut at = 0usize;
         while at < items.len() {
             // Every item records the scope it is in, so a call in its body — expanded
@@ -7567,7 +8182,26 @@ impl BuiltinExpansion {
                 }
                 ItemKind::MacroCall => {
                     let item = items[at].clone();
-                    let made = self.expand_item(&item, diags, depth);
+                    if let Some(tokens) = self.include_tokens(&item) {
+                        // A splice's items are walked like the file's own — they get
+                        // scopes, definitions register and calls expand in source
+                        // order — so the walk descends into them where the invocation
+                        // stood, which is what a textual splice means. The directory
+                        // they are walked in is the included file's, because a
+                        // relative `include!` inside it names a file beside *it*.
+                        let made = match self.splice_include(&item, tokens, diags, dir) {
+                            Some((mut spliced, file)) => {
+                                self.expand_items(&mut spliced, diags, depth, file.parent());
+                                spliced
+                            }
+                            None => Vec::new(),
+                        };
+                        let count = made.len();
+                        items.splice(at..=at, made);
+                        at += count;
+                        continue;
+                    }
+                    let made = self.expand_item(&item, diags, depth, dir);
                     let count = made.len();
                     // The call is replaced by what it wrote, in the place it was
                     // written: an item-level macro inside a module produces items
@@ -7589,8 +8223,17 @@ impl BuiltinExpansion {
                                     MacroScope { modules: self.module.clone(), seq },
                                 ));
                             }
+                            // A `mod name;` the driver loaded records the file it
+                            // came from, and its items resolve a relative `include!`
+                            // beside that file. An inline module's items are its own
+                            // declaring file's, so they keep the directory the walk is
+                            // in.
+                            let child = match &tree.file {
+                                Some(file) => std::path::Path::new(file).parent().map(std::path::Path::to_path_buf),
+                                None => dir.map(std::path::Path::to_path_buf),
+                            };
                             self.module.push(tree.name.clone());
-                            self.expand_items(nested, diags, depth);
+                            self.expand_items(nested, diags, depth, child.as_deref());
                             self.module.pop();
                             self.macro_use = saved;
                         }
@@ -7606,11 +8249,19 @@ impl BuiltinExpansion {
 #[cfg(feature = "syn-frontend")]
 impl Expand for BuiltinExpansion {
     fn expand_file(&mut self, items: &mut Vec<ItemTree>, diags: &mut Diags) {
-        self.expand_items(items, diags, 0)
+        // Out of the engine for the walk, which takes `&mut self`, and back after:
+        // the root's directory is read once per crate, not per item.
+        let root = self.root.take();
+        self.expand_items(items, diags, 0, root.as_deref());
+        self.root = root;
     }
 
     fn set_scope(&mut self, scope: Option<MacroScope>) {
         self.context = scope;
+    }
+
+    fn set_crate_root(&mut self, file: Option<&std::path::Path>) {
+        self.root = file.and_then(std::path::Path::parent).map(std::path::Path::to_path_buf);
     }
 
     fn expand_body(&mut self, body: &BodyTree, diags: &mut Diags) -> Option<BodyTree> {
@@ -7909,6 +8560,89 @@ fn fold_value(tokens: &proc_macro2::TokenStream) -> LiteralMacro {
         }
         _ => LiteralMacro::NotLiteral,
     }
+}
+
+/// Which file an `include!` names.
+///
+/// An absolute path is used as written, and that is the shape a cargo build
+/// produces: `OUT_DIR` is absolute, so `include!(concat!(env!("OUT_DIR"),
+/// "/generated.rs"))` needs no search at all.
+///
+/// rustc resolves a *relative* path against the directory of the file that writes
+/// the invocation and nothing else — a file beside the including file is the only
+/// file a relative path names. `dir` is that directory, and the walk knows it for
+/// every file it did not itself read: a `mod name;` the driver loaded records the
+/// file it came from, and the file a splice read is the one the walk descends
+/// into. Resolution there is therefore exact, with no search and no fallback.
+///
+/// The crate root is named through `set_crate_root`, because the parse boundary
+/// hands the expander its text (`FileId` and `&str`) and not its path, so a
+/// relative `include!` written in `[lib] path = "other/lib.rs"` resolves beside
+/// that file exactly as one in `src/lib.rs` does. An engine that was never told
+/// the file — a unit test's, `BuiltinExpansion::default()` — falls back to
+/// looking beside the two places a cargo build keeps a crate's sources: the
+/// package root (`CARGO_MANIFEST_DIR`, which cargo sets for the crate being
+/// compiled) with its `src/` directory, then the working directory with its
+/// `src/`. Exactly one file has to match: more than one is a choice this build
+/// cannot make, so it is refused by name rather than resolved from a guess. The
+/// fallback never applies to a file whose directory the walk knows, and a driver
+/// always names the root, so it is the shape a caller without paths gets.
+#[cfg(feature = "syn-frontend")]
+fn resolve_include(path: &str, dir: Option<&std::path::Path>) -> Result<std::path::PathBuf, String> {
+    let written = std::path::Path::new(path);
+    if written.is_absolute() {
+        return match written.is_file() {
+            true => Ok(written.to_path_buf()),
+            false => Err(format!("`include!(\"{path}\")` names a file that does not exist at {}", written.display())),
+        };
+    }
+    if let Some(dir) = dir {
+        let beside = dir.join(written);
+        return match beside.is_file() {
+            true => Ok(beside),
+            false => Err(format!(
+                "`include!(\"{path}\")` names a relative path, and rustc reads one beside the file that writes the invocation: {} is not a file",
+                beside.display()
+            )),
+        };
+    }
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(manifest) = std::env::var_os("CARGO_MANIFEST_DIR") {
+        roots.push(std::path::PathBuf::from(manifest));
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(cwd);
+    }
+    let mut found = include_beside(&roots, written);
+    match found.len() {
+        0 => Err(format!(
+            "`include!(\"{path}\")` names a relative path, and this build looks for one beside `CARGO_MANIFEST_DIR`, its `src/` directory, the working directory and its `src/` directory, and no file is at any of them"
+        )),
+        1 => Ok(found.remove(0)),
+        _ => {
+            let places: Vec<String> = found.iter().map(|place| place.display().to_string()).collect();
+            Err(format!("`include!(\"{path}\")` matches {} files ({}), and a relative path has to name one", found.len(), places.join(", ")))
+        }
+    }
+}
+
+/// The files a relative `include!` path names under `roots`: each root itself and
+/// its `src/` directory, canonicalised so one file reached two ways is counted
+/// once.
+#[cfg(feature = "syn-frontend")]
+fn include_beside(roots: &[std::path::PathBuf], written: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut found: Vec<std::path::PathBuf> = Vec::new();
+    for root in roots {
+        for candidate in [root.join(written), root.join("src").join(written)] {
+            if candidate.is_file() {
+                let canonical = candidate.canonicalize().unwrap_or(candidate);
+                if !found.contains(&canonical) {
+                    found.push(canonical);
+                }
+            }
+        }
+    }
+    found
 }
 
 /// Split a format string into literal text and `{}`/`{:?}` arguments. A brace is
@@ -9432,6 +10166,197 @@ mod tests {
         }
         let tokens: proc_macro2::TokenStream = "\"BUSTY_SURELY_UNSET_VARIABLE\"".parse().expect("a literal");
         assert!(matches!(literal_macro("env", &tokens), LiteralMacro::Missing(name) if name == "BUSTY_SURELY_UNSET_VARIABLE"));
+    }
+
+    /// A directory of this build's own for a test that needs a real file on disk,
+    /// named after the test so two of them cannot share one. The caller removes it.
+    fn scratch_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("busty-include-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        dir
+    }
+
+    /// `include!` is a textual splice: the file's items are the crate's items, in
+    /// the module and the place the invocation was written.
+    #[test]
+    fn an_include_splices_the_files_items_where_it_stands() {
+        let dir = scratch_dir("splice");
+        let generated = dir.join("generated.rs");
+        std::fs::write(&generated, "pub fn seven() -> i64 { 7 }\n").expect("the generated file");
+        let src = format!("include!(\"{}\");\nfn main() -> i64 {{ seven() }}\n", generated.display());
+        let (items, diags) = expand_all(&src);
+        let message = diags.items().iter().map(|d| d.message.clone()).collect::<Vec<_>>().join("\n");
+        assert!(!diags.has_errors(), "{message}");
+        let names: Vec<&str> = items
+            .iter()
+            .filter_map(|item| match &item.data {
+                ItemData::Fn(f) => Some(f.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, ["seven", "main"], "the file's items are the crate's, in place");
+        assert_eq!(
+            items[0].origin.as_deref(),
+            Some(format!("`include!(\"{}\")`", generated.display()).as_str()),
+            "an item the file wrote names the include that wrote it"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `macro_rules!` an included file defines is in scope for the rest of the
+    /// including file, which is what a textual splice means: `serde_core` writes
+    /// its macro there and calls it from the file that included it.
+    #[test]
+    fn a_definition_an_included_file_writes_is_in_scope_after_it() {
+        let dir = scratch_dir("definition");
+        let generated = dir.join("macros.rs");
+        std::fs::write(&generated, "macro_rules! twice { ($x:expr) => { $x * 2 }; }\n").expect("the macros file");
+        let src = format!("include!(\"{}\");\nfn main() -> i64 {{ twice!(21) }}\n", generated.display());
+        let (_, diags) = expand_all(&src);
+        let message = diags.items().iter().map(|d| d.message.clone()).collect::<Vec<_>>().join("\n");
+        assert!(!diags.has_errors(), "the call after the include finds the definition: {message}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file the path does not name is refused by name rather than compiled with
+    /// an empty splice.
+    #[test]
+    fn an_include_of_a_missing_file_is_refused_by_name() {
+        let (_, diags) = expand_all("include!(\"/nonexistent/busty/generated.rs\");\nfn main() { }\n");
+        let message = diags.items().iter().map(|d| d.message.clone()).collect::<Vec<_>>().join("\n");
+        assert!(message.contains("/nonexistent/busty/generated.rs"), "{message}");
+        assert_eq!(diags.items()[0].code, Some(busty_diag::Code::UNSUPPORTED));
+    }
+
+    /// The path `serde` and `serde_json` write: a `concat!` of `env!("OUT_DIR")`
+    /// and a literal, folded at compile time exactly as the `include!` needs it.
+    #[test]
+    fn an_include_path_may_be_a_concat_of_env_and_a_literal() {
+        let tokens: proc_macro2::TokenStream = "concat!(env!(\"PATH\"), \"/generated.rs\")".parse().expect("tokens");
+        match fold_value(&tokens) {
+            LiteralMacro::Value(value) => assert_eq!(Some(value), std::env::var("PATH").ok().map(|path| path + "/generated.rs")),
+            other => panic!("the include path folded to {other:?}"),
+        }
+    }
+
+    /// A relative path is looked for beside the package root and its `src/`
+    /// directory, canonicalised so one file reached two ways is one file, and two
+    /// different files is a choice the source did not make.
+    #[test]
+    fn a_relative_include_is_found_beside_the_root_and_its_src_directory() {
+        let dir = scratch_dir("beside");
+        std::fs::create_dir_all(dir.join("src")).expect("src");
+        std::fs::write(dir.join("src/sibling.rs"), "pub fn one() -> i64 { 1 }\n").expect("the sibling");
+        let found = include_beside(&[dir.clone()], std::path::Path::new("sibling.rs"));
+        let canonical = dir.join("src/sibling.rs").canonicalize().expect("canonical");
+        assert_eq!(found, [canonical], "one file, found through the root's `src/`");
+        std::fs::write(dir.join("sibling.rs"), "pub fn two() -> i64 { 2 }\n").expect("a same-named file at the root");
+        assert_eq!(include_beside(&[dir.clone()], std::path::Path::new("sibling.rs")).len(), 2, "two files is not a path");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// rustc's rule, and not the package root's: a relative `include!` names the
+    /// file beside the file that writes the invocation, so one name that exists in
+    /// two directories is the one in the including file's directory.
+    #[test]
+    fn a_relative_include_is_relative_to_the_including_file() {
+        let dir = scratch_dir("relative");
+        std::fs::create_dir_all(dir.join("sub")).expect("sub");
+        std::fs::write(dir.join("b.rs"), "pub fn which() -> i64 { 1 }\n").expect("the root's file");
+        std::fs::write(dir.join("sub/b.rs"), "pub fn which() -> i64 { 99 }\n").expect("the sibling");
+        assert_eq!(
+            resolve_include("b.rs", Some(&dir)).expect("beside the including file"),
+            dir.join("b.rs")
+        );
+        assert_eq!(
+            resolve_include("b.rs", Some(&dir.join("sub"))).expect("beside the including file"),
+            dir.join("sub/b.rs")
+        );
+        assert_eq!(
+            resolve_include("../b.rs", Some(&dir.join("sub"))).expect("a path is used as written"),
+            dir.join("sub/../b.rs"),
+            "`..` is the path's own, exactly as rustc reads it"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The package-root search is the crate root's alone. A file whose own
+    /// directory is known never falls back to it, because rustc does not: the file
+    /// is not beside the including file, so the path names nothing.
+    #[test]
+    fn an_include_beside_a_known_file_has_no_fallback() {
+        let dir = scratch_dir("nofallback");
+        std::fs::create_dir_all(dir.join("sub")).expect("sub");
+        std::fs::write(dir.join("only_root.rs"), "pub fn two() -> i64 { 2 }\n").expect("the root's file");
+        match resolve_include("only_root.rs", Some(&dir.join("sub"))) {
+            Err(reason) => assert!(reason.contains("only_root.rs"), "{reason}"),
+            Ok(found) => panic!("a file beside the package root is not beside the including file: {}", found.display()),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The shape a review found silently wrong: `src/main.rs` includes `sub/a.rs`,
+    /// and `a.rs` includes `b.rs` while a `b.rs` also sits beside the crate root
+    /// (`src/b.rs`). rustc splices `src/sub/b.rs`; the package-root search spliced
+    /// the root's file — the same program text, a different item, both exit 0.
+    #[test]
+    fn an_include_inside_an_included_file_resolves_beside_that_file() {
+        let dir = scratch_dir("nested");
+        std::fs::create_dir_all(dir.join("sub")).expect("sub");
+        std::fs::write(dir.join("sub/a.rs"), "include!(\"b.rs\");\n").expect("the including file");
+        std::fs::write(dir.join("sub/b.rs"), "pub fn which() -> i64 { 99 }\npub fn from_sibling() { }\n")
+            .expect("the sibling");
+        std::fs::write(dir.join("b.rs"), "pub fn which() -> i64 { 1 }\npub fn from_root() { }\n")
+            .expect("a same-named file beside the package root");
+        let src = format!("include!(\"{}\");\nfn main() -> i64 {{ which() }}\n", dir.join("sub/a.rs").display());
+        let (items, diags) = expand_all(&src);
+        let message = diags.items().iter().map(|d| d.message.clone()).collect::<Vec<_>>().join("\n");
+        assert!(!diags.has_errors(), "{message}");
+        let names: Vec<&str> = items
+            .iter()
+            .filter_map(|item| match &item.data {
+                ItemData::Fn(f) => Some(f.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(names.contains(&"from_sibling"), "the file beside the included one was spliced: {names:?}");
+        assert!(!names.contains(&"from_root"), "the file beside the package root was spliced: {names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The crate root is a file with a path like any other, and its own `include!`
+    /// resolves beside it: `[lib] path = "other/lib.rs"` is a root outside `src/`,
+    /// so `other/b.rs` is the file it names and a `b.rs` beside the package root is
+    /// not. An engine never told the root's path keeps the search, which is why
+    /// this test names it.
+    #[test]
+    fn a_crate_roots_own_include_resolves_beside_the_root_file() {
+        let dir = scratch_dir("root");
+        std::fs::create_dir_all(dir.join("other")).expect("other");
+        std::fs::write(dir.join("b.rs"), "pub fn from_package_root() { }\n").expect("the decoy beside the package root");
+        std::fs::write(dir.join("other/b.rs"), "pub fn from_root_dir() { }\n").expect("the file beside the root");
+        let root = dir.join("other/lib.rs");
+        std::fs::write(&root, "include!(\"b.rs\");\n").expect("the crate root");
+        let mut diags = Diags::new();
+        let mut file = SynFrontend::default()
+            .parse_file(FileId(0), "include!(\"b.rs\");\n", &mut diags)
+            .expect("the root parses");
+        let mut engine = BuiltinExpansion::default();
+        engine.set_crate_root(Some(&root));
+        engine.expand_file(&mut file.items, &mut diags);
+        let message = diags.items().iter().map(|d| d.message.clone()).collect::<Vec<_>>().join("\n");
+        assert!(!diags.has_errors(), "{message}");
+        let names: Vec<&str> = file
+            .items
+            .iter()
+            .filter_map(|item| match &item.data {
+                ItemData::Fn(f) => Some(f.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, ["from_root_dir"], "the file beside the root was spliced, and only it");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A missing variable inside `concat!` is named, not reported as an argument

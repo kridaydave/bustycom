@@ -1270,6 +1270,9 @@ impl Builder<'_> {
                         self.emit(Statement::Drop(Place { local: temp, projections: Vec::new() }));
                     }
                 }
+                // A nested item: its definition was hoisted to the module and
+                // lowered as that item; the statement emits nothing.
+                TStmt::Item => {}
             }
         }
         let value = match &block.tail {
@@ -1646,6 +1649,26 @@ impl Builder<'_> {
                 self.assign(temp, Rvalue::StringFrom(value));
                 Ok(Operand::Copy(temp))
             }
+            // `OsStr::from_encoded_bytes_unchecked(bytes)`: the bytes as a
+            // text, copied into an owned `String`, boxed as an `OsStr` and
+            // handed back as the reference. The box is never freed — a
+            // reference owns no drop — so the storage outlives every use,
+            // which is what the unchecked signature promises.
+            TExprKind::OsStrFromBytes { bytes, pointee } => {
+                let prelude = self.store.prelude.ok_or(())?;
+                let operand = self.lower_expr(bytes)?;
+                let slice_local = self.materialise(operand, bytes.ty);
+                let place = Place { local: slice_local, projections: Vec::new() };
+                let text = self.temp(Ty::Str);
+                self.assign(text, Rvalue::MakeStr(place));
+                let owned = self.temp(Ty::String);
+                self.assign(owned, Rvalue::StringFrom(Operand::Copy(text)));
+                let os_str = self.temp(Ty::Adt(prelude.os_str));
+                self.assign(os_str, Rvalue::Aggregate { variant: None, fields: vec![Operand::Copy(owned)] });
+                let boxed = self.temp(Ty::Box(*pointee));
+                self.assign(boxed, Rvalue::Heap(Operand::Copy(os_str)));
+                Ok(Operand::Copy(boxed))
+            }
             TExprKind::StringPushStr { base, value } => {
                 let place = self.place(base);
                 let value = self.lower_expr(value)?;
@@ -1932,6 +1955,14 @@ impl Builder<'_> {
                 let lowered = self.lower_expr(value)?;
                 let slot = self.temp(inner_ty);
                 self.assign(slot, Rvalue::Use(lowered));
+                // A slot retyped as a slice (`b"…" ` where `&[u8]` is
+                // wanted): the slice is made from the slot, as a bare
+                // `&arr` makes one, rather than borrowed thin.
+                if let (Ty::Slice { elem, .. }, Ty::Array { len, .. }) = (expr.ty, inner_ty) {
+                    let temp = self.temp(expr.ty);
+                    self.assign(temp, Rvalue::MakeSlice { place: Place { local: slot, projections: Vec::new() }, elem, len });
+                    return Ok(Operand::Copy(temp));
+                }
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Borrow(Place { local: slot, projections: Vec::new() }));
                 Ok(Operand::Copy(temp))
@@ -2131,6 +2162,7 @@ impl Builder<'_> {
             TExprKind::OptionOkOr { option, err } => self.lower_option_ok_or(expr, option, err),
             TExprKind::ResultAndThen { value, f } => self.lower_result_and_then(expr, value, f),
             TExprKind::ResultUnwrapOrElse { value, f } => self.lower_result_unwrap_or_else(expr, value, f),
+            TExprKind::ResultUnwrapOr { value, default } => self.lower_result_unwrap_or(expr, value, default),
             TExprKind::VecExtend { base, other } => {
                 let lowered = self.lower_expr(other)?;
                 let held = self.materialise(lowered, other.ty);
@@ -2326,6 +2358,23 @@ impl Builder<'_> {
                 self.assign(
                     dest,
                     Rvalue::Aggregate { variant: None, fields: vec![Operand::Copy(text), at, Operand::Copy(separator)] },
+                );
+                Ok(Operand::Copy(dest))
+            }
+            TExprKind::StrSplitBy { value, pred } => {
+                // The predicate was checked as a non-capturing closure coerced
+                // to a function pointer, so the third word is its shim's
+                // address alone — the environment a capturing closure would
+                // need has nowhere to go in the iterator.
+                let text = self.lower_expr(value)?;
+                let pred_fn = self.lower_expr(pred)?;
+                let text = self.materialise(text, value.ty);
+                let pred_fn = self.materialise(pred_fn, pred.ty);
+                let dest = self.temp(expr.ty);
+                let at = Operand::Int(0, Ty::Int(IntTy::Usize));
+                self.assign(
+                    dest,
+                    Rvalue::Aggregate { variant: None, fields: vec![Operand::Copy(text), at, Operand::Copy(pred_fn)] },
                 );
                 Ok(Operand::Copy(dest))
             }
@@ -2989,7 +3038,10 @@ impl Builder<'_> {
         // A `None` ends the body with a `None` of its own: the payload this one
         // would have carried is never written.
         self.switch_to(none_bb);
-        let Ty::Option { elem } = self.mir.ret else { return Err(()) };
+        let elem = match self.mir.ret {
+            Ty::Option { elem } | Ty::OptRef { elem, .. } => elem,
+            _ => return Err(()),
+        };
         let stopped = self.temp(self.mir.ret);
         self.assign(stopped, Rvalue::OptionNone { elem });
         self.terminate(Terminator::Return(Some(Operand::Copy(stopped))));
@@ -3201,14 +3253,64 @@ impl Builder<'_> {
         Ok(Operand::Copy(dest))
     }
 
+    /// `r.unwrap_or(default)`: the `Ok` payload, or `default` when the `Result`
+    /// is `Err`. The default is lowered before the tag is read, so whatever it
+    /// calls has run by the time either arm is chosen — rustc evaluates the
+    /// argument at the call, not inside the arm that reads it.
+    fn lower_result_unwrap_or(&mut self, expr: &TExpr, value: &TExpr, default: &TExpr) -> Result<Operand, ()> {
+        let operand = self.lower_expr(value)?;
+        let local = self.materialise(operand, value.ty);
+        let place = Place { local, projections: Vec::new() };
+        let prelude = self.store.prelude.ok_or(())?;
+        let ok_slot = self.payload_slot(value.ty, prelude.ok)?;
+        let fallback = self.lower_expr(default)?;
+        let fallback = self.materialise(fallback, default.ty);
+        let (_, in_args) = self.res.decompose(value.ty).ok_or(())?;
+        let tag = self.temp(Ty::Int(IntTy::I32));
+        self.assign(tag, Rvalue::Discriminant(place));
+        let is_ok = self.temp(Ty::Bool);
+        self.assign(is_ok, Rvalue::Binary(BinOp::Eq, Operand::Copy(tag), Operand::Int(prelude.ok as i128, Ty::Int(IntTy::I32))));
+        let (ok_bb, err_bb, join) = (self.new_block(), self.new_block(), self.new_block());
+        let dest = self.temp(expr.ty);
+        self.terminate(Terminator::Switch { cond: Operand::Copy(is_ok), then_bb: ok_bb, else_bb: err_bb });
+        self.switch_to(ok_bb);
+        let payload = self.temp(in_args[0]);
+        self.assign(payload, Rvalue::Read(Place { local, projections: vec![Projection::Field(ok_slot)] }));
+        self.assign(dest, Rvalue::Use(Operand::Copy(payload)));
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(err_bb);
+        self.assign(dest, Rvalue::Use(Operand::Copy(fallback)));
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(join);
+        Ok(Operand::Copy(dest))
+    }
+
     fn lower_option_map(&mut self, expr: &TExpr, option: &TExpr, f: &TExpr) -> Result<Operand, ()> {
         let value = self.lower_expr(option)?;
         let held = self.temp(option.ty);
         self.assign(held, Rvalue::Use(value));
         let callee = self.lower_expr(f)?;
         let callee_ty = f.ty;
-        let Ty::Option { elem } = option.ty else { return Err(()) };
-        let Ty::Option { elem: out_elem } = expr.ty else { return Err(()) };
+        // An `OptRef` input hands the closure the address its payload holds
+        // (a reference), and an `OptRef` answer takes the mapped reference
+        // back as its payload: both are the `{ i1, ptr }` shape `Option<&T>`
+        // already is, so the payload and mapped temps carry the reference
+        // types rather than the pointees'.
+        let ref_ty = |elem: ElemTy, mutable: bool| match elem {
+            ElemTy::Adt(def) => Ty::Ref { def, mutable },
+            other => Ty::PrimRef { elem: other, mutable },
+        };
+        let (elem, payload_ty) = match option.ty {
+            Ty::Option { elem } => (elem, elem.ty()),
+            Ty::OptRef { elem, mutable } => (elem, ref_ty(elem, mutable)),
+            _ => return Err(()),
+        };
+        let _ = elem;
+        let (out_elem, mapped_ty) = match expr.ty {
+            Ty::Option { elem } => (elem, elem.ty()),
+            Ty::OptRef { elem, mutable } => (elem, ref_ty(elem, mutable)),
+            _ => return Err(()),
+        };
         let some_bb = self.new_block();
         let none_bb = self.new_block();
         let join = self.new_block();
@@ -3217,10 +3319,10 @@ impl Builder<'_> {
         self.assign(tag, Rvalue::OptionTag { value: Operand::Copy(held), negated: false });
         self.terminate(Terminator::Switch { cond: Operand::Copy(tag), then_bb: some_bb, else_bb: none_bb });
         self.switch_to(some_bb);
-        let payload = self.temp(elem.ty());
+        let payload = self.temp(payload_ty);
         self.assign(payload, Rvalue::OptionPayload(Operand::Copy(held)));
         let callee_kind = self.callable_callee(callee, callee_ty)?;
-        let mapped = self.temp(out_elem.ty());
+        let mapped = self.temp(mapped_ty);
         self.assign(mapped, Rvalue::Call { callee: callee_kind, args: vec![Operand::Copy(payload)] });
         self.assign(dest, Rvalue::OptionSome(Operand::Copy(mapped)));
         self.terminate(Terminator::Goto(join));
@@ -3855,9 +3957,16 @@ impl Builder<'_> {
         let borrowed = self.temp(borrowed_ty);
         self.assign(borrowed, Rvalue::Borrow(Place { local: iter_local, projections: Vec::new() }));
         let part = self.temp(part_ty);
+        // A predicate iterator answers through its own intrinsic: the walk
+        // decodes each char and calls the predicate, where `Split` compares
+        // one separator byte.
+        let intrinsic = match self.store.prelude {
+            Some(prelude) if prelude.split_by == split_def => Intrinsic::SplitPredNext,
+            _ => Intrinsic::SplitNext,
+        };
         self.assign(
             part,
-            Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::SplitNext), args: vec![Operand::Copy(borrowed)] },
+            Rvalue::Call { callee: Callee::Intrinsic(intrinsic), args: vec![Operand::Copy(borrowed)] },
         );
         let more = self.temp(Ty::Bool);
         self.assign(more, Rvalue::OptionTag { value: Operand::Copy(part), negated: false });
@@ -4564,6 +4673,7 @@ mod tests {
             closure: None,
             generic: Vec::new(),
             closures: Vec::new(),
+            opaque_needed: false,
         }
     }
 

@@ -21,7 +21,7 @@ use crate::{
     ArmTree, ArrayLen, AssignExpr, BinOp, BodyTree, CallExpr, CastExpr, ClosureExpr, ClosureParamTree, ExprKind,
     ExprTree, FieldExpr, ForExpr, IfExpr, LetPatStmt, LetStmt, LoopExpr, MacroExpr, MatchExpr, MethodCallExpr,
     ConstArgExpr, PatTree, PathExpr, PlaceTree, QualifiedPathExpr, StmtForm, StmtTree, StructLitExpr, TySrc, UnOp, UseLeaf,
-    WhileExpr,
+    WhileExpr, CfgSet,
 };
 use busty_span::{FileId, Span};
 use busty_store::{FieldName, FloatTy, IntTy};
@@ -44,6 +44,14 @@ pub struct Refusal {
 /// which begins at absolute file offset `base` in `file`. Every span in the result
 /// is an absolute byte range in `file`.
 pub fn parse_body(src: &str, file: FileId, base: u32) -> Result<BodyTree, Refusal> {
+    parse_body_cfg(src, file, base, &CfgSet::host())
+}
+
+/// [`parse_body`] against the crate's own cfg set: a nested item an attribute
+/// gates (`#[cfg(feature = …)] enum …`) is decided here exactly as the `syn`
+/// front end decides it in [`crate::parse_body_in`], so the two trees cannot
+/// disagree about whether the item exists.
+pub fn parse_body_cfg(src: &str, file: FileId, base: u32, cfg: &CfgSet) -> Result<BodyTree, Refusal> {
     let lexed = lex::lex(src, file, base).map_err(|e| Refusal { span: Span::new(file, e.lo, 1), message: e.message })?;
     let mut parser = Parser {
         src: lexed.src,
@@ -54,6 +62,7 @@ pub fn parse_body(src: &str, file: FileId, base: u32) -> Result<BodyTree, Refusa
         block_depth: 0,
         no_struct: false,
         base: lexed.base,
+        cfg: cfg.clone(),
     };
     parser.block_body()
 }
@@ -70,6 +79,9 @@ struct Parser<'a> {
     no_struct: bool,
     /// The absolute file offset of `src[0]`; token offsets are absolute.
     base: u32,
+    /// The crate's cfg set, for the nested items delegated to the `syn` item
+    /// mapper (their own `#[cfg]`/`#[derive]` attributes are decided there).
+    cfg: CfgSet,
 }
 
 /// A parsed condition, before it is lowered to the tree the checker reads. A
@@ -255,7 +267,7 @@ impl<'a> Parser<'a> {
             if self.at_close(Delim::Brace) || self.at_eof() {
                 break;
             }
-            if self.starts_item_stmt() {
+            if self.starts_item_stmt() || self.item_after_attrs() {
                 let start = self.pos;
                 stmts.push(self.item_stmt(start)?);
                 continue;
@@ -304,9 +316,90 @@ impl<'a> Parser<'a> {
         if self.at_kw("const") {
             return self.const_stmt(start);
         }
-        // `static`, and every other nested item, is refused by name.
-        self.skip_item();
-        Ok(StmtTree { span: self.span_from(start), form: StmtForm::Unsupported("a nested item".to_owned()) })
+        // A `macro_rules!` definition written in a block keeps the refusal it
+        // had: hoisting it to the module would widen a textual reach.
+        if self.at_kw("macro_rules") {
+            self.skip_item();
+            return Ok(StmtTree { span: self.span_from(start), form: StmtForm::Unsupported("a nested item".to_owned()) });
+        }
+        // Every other nested item is delegated whole to the `syn` item mapper
+        // over its own bytes: this parser has no item grammar (signatures,
+        // generics and derives are the file front end's), and the mapper over
+        // the same bytes at the same offset builds the same tree span for
+        // span — the differential test holds it. A delegation that cannot
+        // build the item refuses the body, so the caller falls back to the
+        // `syn` body parser rather than reading a refusal the `syn` tree
+        // would not have written.
+        #[cfg(feature = "syn-frontend")]
+        {
+            let lo = self.tokens[start].lo;
+            self.skip_item();
+            let hi = self.tokens[self.pos.saturating_sub(1).min(self.tokens.len() - 1)].hi;
+            let text = self.slice_between(lo, hi);
+            let at = Span::new(self.file, lo, (hi - lo).min(u16::MAX as u32) as u16);
+            return match crate::parse_item_spanned(text, at, &self.cfg) {
+                Ok(tree) => Ok(StmtTree { span: self.span_from(start), form: StmtForm::Item(Box::new(tree)) }),
+                Err(why) => Err(Refusal { span: self.tok_span(self.tokens[start]), message: why }),
+            };
+        }
+        #[cfg(not(feature = "syn-frontend"))]
+        {
+            self.skip_item();
+            Ok(StmtTree { span: self.span_from(start), form: StmtForm::Unsupported("a nested item".to_owned()) })
+        }
+    }
+
+    /// Whether attribute groups (`#[derive(…)]`) at the cursor are followed by
+    /// an item keyword: the attributed nested item (`#[derive(Clone)] enum …`)
+    /// is an item statement exactly as the bare one is.
+    fn item_after_attrs(&self) -> bool {
+        if self.text(self.tok(0)) != "#" {
+            return false;
+        }
+        let mut i = self.pos;
+        loop {
+            if i >= self.tokens.len() || self.text(self.tok(i - self.pos)) != "#" {
+                break;
+            }
+            i += 1;
+            if !matches!(self.tok(i - self.pos).kind, Kind::Open(Delim::Bracket)) {
+                return false;
+            }
+            let mut depth = 0usize;
+            loop {
+                if i >= self.tokens.len() {
+                    return false;
+                }
+                match self.tok(i - self.pos).kind {
+                    Kind::Open(_) => depth += 1,
+                    Kind::Close(_) => {
+                        depth = depth.saturating_sub(1);
+                        i += 1;
+                        if depth == 0 {
+                            break;
+                        }
+                        continue;
+                    }
+                    Kind::Eof => return false,
+                    _ => {}
+                }
+                i += 1;
+            }
+        }
+        if i >= self.tokens.len() {
+            return false;
+        }
+        let head = self.tok(i - self.pos);
+        if head.kind != Kind::Ident {
+            return false;
+        }
+        if self.text(head) == "const" {
+            return !matches!(self.tok(i - self.pos + 1).kind, Kind::Open(Delim::Brace));
+        }
+        matches!(
+            self.text(head),
+            "static" | "fn" | "struct" | "enum" | "union" | "impl" | "trait" | "mod" | "type" | "extern"
+        )
     }
 
     fn let_stmt(&mut self, start: usize) -> Result<StmtTree, Refusal> {
@@ -459,27 +552,33 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Skip a full nested item up to its closing `}` or `;`.
+    /// Skip a full nested item up to its closing `}` or `;`, tracking each
+    /// delimiter by kind: an attribute's `]` or a signature's `)` closes a
+    /// group the item opened, never the item itself, so counting every
+    /// bracket alike stopped the skip (and the delegated slice) at the first
+    /// `#[derive(…)]`'s close.
     fn skip_item(&mut self) {
-        let mut depth = 0usize;
+        let mut stack: Vec<Delim> = Vec::new();
         loop {
             match self.cur().kind {
                 Kind::Eof => return,
-                Kind::Open(_) => {
-                    depth += 1;
+                Kind::Open(d) => {
+                    stack.push(d);
                     self.bump();
                 }
                 Kind::Close(_) => {
-                    if depth <= 1 {
-                        self.bump();
+                    let was = stack.pop();
+                    self.bump();
+                    if was == Some(Delim::Brace) && stack.is_empty() {
                         // A trailing `;` after the closing brace, or the item ends.
                         self.eat_punct(";");
                         return;
                     }
-                    depth -= 1;
-                    self.bump();
+                    if stack.is_empty() && was.is_none() {
+                        return;
+                    }
                 }
-                Kind::Punct if depth == 0 && self.cur_text() == ";" => {
+                Kind::Punct if stack.is_empty() && self.cur_text() == ";" => {
                     self.bump();
                     return;
                 }
@@ -839,6 +938,11 @@ impl<'a> Parser<'a> {
         let (segments, callee_span) = match &callee.kind {
             ExprKind::Path(p) => (p.segments.clone(), p.span),
             _ => {
+                // The arguments are consumed even though the call is refused:
+                // returning with the `(` still ahead of the cursor sends the
+                // postfix loop back into this arm on the same token forever
+                // (`(self.call)(…)` in memchr's searcher was that loop).
+                let _ = self.call_args()?;
                 return Ok(ExprTree {
                     span: callee.span,
                     kind: ExprKind::Unsupported("a call whose callee is not a path".to_owned()),
@@ -1511,11 +1615,14 @@ impl<'a> Parser<'a> {
         } else {
             self.expect_punct("|")?;
             while !self.at_punct("|") && !self.at_eof() {
-                let mutable = self.eat_kw("mut");
+                // `|&x|` / `|&mut x|`: a reference pattern over one binding.
+                let deref = self.eat_punct("&");
+                let ref_mutable = deref && self.eat_kw("mut");
+                let mutable = ref_mutable || self.eat_kw("mut");
                 let name_tok = self.cur();
                 let name = self.expect_ident()?.to_owned();
                 let ty = if self.eat_punct(":") { Some(self.ty()?) } else { None };
-                params.push(ClosureParamTree { name, mutable, ty, span: self.tok_span(name_tok) });
+                params.push(ClosureParamTree { name, mutable, deref, ty, span: self.tok_span(name_tok) });
                 if !self.eat_punct(",") {
                     break;
                 }
@@ -1896,6 +2003,15 @@ impl<'a> Parser<'a> {
             self.bump();
             let (segments, _l, _s) = self.pattern_path()?;
             return Ok(TySrc::Dyn(segments));
+        }
+        if self.at_kw("impl") {
+            // One bare bound, as `dyn` reads one: a richer `impl Trait + …`
+            // leaves its `+` ahead of the cursor and the enclosing parse
+            // refuses into the `syn` fallback, which is where signatures
+            // (the only place `impl Trait` may stand) are read anyway.
+            self.bump();
+            let (segments, _l, _s) = self.pattern_path()?;
+            return Ok(TySrc::ImplTrait { bounds: vec![crate::BoundTree::Trait(segments.join("::"))] });
         }
         if self.at_punct("<") {
             return self.qualified_ty();
@@ -2329,6 +2445,7 @@ fn parse_expr_list(inner_src: &str, file: FileId, base: u32) -> Result<Vec<ExprT
         block_depth: 0,
         no_struct: false,
         base: lexed.base,
+        cfg: CfgSet::host(),
     };
     let mut exprs = Vec::new();
     while !parser.at_eof() {

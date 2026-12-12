@@ -96,12 +96,16 @@ END = "<!-- /conformance:scoreboard -->"
 KINDS = ("pass", "refuse", "error")
 # A case is one file, or a directory of files for a crate with modules. The
 # directory's root source — the one the header lives in — is this name, and every
-# other `.rs` file in it has to be reachable from the root through `mod name;`.
+# other `.rs` file in it has to be reachable from the root through `mod name;` or
+# an item-level `include!`.
 CASE_ROOT = "main.rs"
 # A `mod` declaration as the reachability scan reads it, with an optional visibility.
 MOD_DECL = re.compile(r"\bmod\s+([A-Za-z_][A-Za-z0-9_]*)\s*([;{])")
 # The same name after `mod`, for the scanner below.
 MOD_AHEAD = re.compile(r"\bmod\s+([A-Za-z_][A-Za-z0-9_]*)")
+# An item-level `include!` with the two arguments a case directory can satisfy: one
+# string literal, or a `concat!` of them.
+INCLUDE = re.compile(r'\binclude!\s*\(\s*(?:"((?:[^"\\]|\\.)*)"|concat!\(([^()]*)\))\s*\)')
 CASE_KEYS = ("kind", "stdout", "exit", "code", "rustc_code", "notes")
 VERDICTS = ("passed", "refused", "failed")
 # A diagnostic a build system can classify: rustc's `E0xxx`, or one of ours.
@@ -289,13 +293,54 @@ def module_files(text):
     return found
 
 
+def included_files(text):
+    """Every path an item-level `include!` in a source names, as written.
+
+    A case directory stages a file at its own path under `src/`, so a written path
+    is resolved against the directory of the file that writes it — the rule rustc
+    reads it by. Both arguments a case can satisfy are folded: one string literal,
+    or a `concat!` whose segments are all literals. An argument this reader cannot
+    fold is skipped — `env!("OUT_DIR")` is a path no staged crate has, since the
+    rig writes no build script — and the file it names is then unreachable, which is
+    the rig's existing error and the right one for a file nothing would compile.
+    """
+    out = []
+    text = strip_comments(text)
+    i = 0
+    while i < len(text):
+        if text[i] == "\"":
+            # A string literal is skipped whole: `"include!(\"gone.rs\")"` is text a
+            # program prints, not an invocation, and reading it as one would stage a
+            # file the crate never includes.
+            i += 1
+            while i < len(text) and text[i] != "\"":
+                i += 2 if text[i] == "\\" else 1
+            i += 1
+            continue
+        match = INCLUDE.match(text, i)
+        if match:
+            literal, concat = match.group(1), match.group(2)
+            i = match.end()
+            if literal:
+                out.append(literal.encode().decode("unicode_escape"))
+                continue
+            segments = re.findall(r'"((?:[^"\\]|\\.)*)"', concat)
+            if segments:
+                # Each segment unescaped the way the literal form is, so a `concat!`
+                # and the one literal it equals name the same file.
+                out.append("".join(segment.encode().decode("unicode_escape") for segment in segments))
+            continue
+        i += 1
+    return out
+
+
 def case_files(directory):
     """Every `.rs` file under a case directory except the root, and the check that
     the crate actually loads them.
 
-    Returns `[(path relative to the case directory, text)]`. A file no `mod`
-    declaration reaches is an error: neither compiler would see it, so a case that
-    held one would count a file it never compiled.
+    Returns `[(path relative to the case directory, text)]`. A file neither a `mod`
+    declaration nor an `include!` reaches is an error: neither compiler would see
+    it, so a case that held one would count a file it never compiled.
     """
     found = {}
     for root, dirs, names in os.walk(directory, onerror=_walk_error):
@@ -318,12 +363,15 @@ def case_files(directory):
     # What the crate loads: the root, then every `mod name;` in a file already
     # reached, resolved as `name.rs` or `name/mod.rs` beside the declaring place —
     # where the declaring place of an inline module is a directory named after it,
-    # because rustc follows the module's own path. One pass reaches a fixpoint
-    # because a file can only be declared once it is read.
+    # because rustc follows the module's own path — and every path an item-level
+    # `include!` in a reached file names, resolved from that file's own directory
+    # and not from a module's. One pass reaches a fixpoint because a file can only
+    # declare or include something once it is read.
     reached = {CASE_ROOT}
     frontier = [CASE_ROOT]
     while frontier:
         current = frontier.pop()
+        text = strip_comments(found[current])
         # The module's own directory: the crate root uses its own, `mod.rs` its own,
         # and any other module file a directory named after its stem — the rule the
         # compiler and rustc share, so `shapes.rs`'s `mod point;` is
@@ -335,22 +383,28 @@ def case_files(directory):
         # other, so the exclusion is the path, not the name.
         if current != CASE_ROOT and name != "mod.rs":
             base = os.path.join(base, os.path.splitext(name)[0])
-        for prefix, name in module_files(strip_comments(found[current])):
+        for prefix, name in module_files(text):
             where = os.path.join(base, *prefix) if prefix else base
             for candidate in (os.path.join(where, name + ".rs"), os.path.join(where, name, "mod.rs")):
                 if candidate in found and candidate not in reached:
                     reached.add(candidate)
                     frontier.append(candidate)
+        for rel in included_files(found[current]):
+            candidate = os.path.normpath(os.path.join(os.path.dirname(current), rel))
+            if candidate in found and candidate not in reached:
+                reached.add(candidate)
+                frontier.append(candidate)
     invisible = sorted(set(found) - reached)
     if invisible:
-        raise CaseError("%s: %s is not reachable from `%s` through a `mod` declaration, so neither compiler would "
-                        "compile it" % (os.path.relpath(directory, ROOT), ", ".join(invisible), CASE_ROOT))
+        raise CaseError("%s: %s is not reachable from `%s` through a `mod` declaration or an `include!`, so "
+                        "neither compiler would compile it"
+                        % (os.path.relpath(directory, ROOT), ", ".join(invisible), CASE_ROOT))
     return [(name, found[name]) for name in sorted(found) if name != CASE_ROOT]
 
 
 def parse_case(path):
     """One case: its header, the source below the `// ---` line, and for a case
-    directory the files the root's `mod` declarations reach.
+    directory the files the root's `mod` declarations and `include!`s reach.
 
     A case is one file (`corpus/<category>/<name>.rs`), or a directory whose root
     source is `main.rs`: the modules beside it are the crate's other files, and a

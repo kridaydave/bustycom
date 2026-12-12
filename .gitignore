@@ -35,3 +35,6 @@ busty_out
 /distance/work/
 /distance-run.json
 distance.txt
+
+# A build tree of this checkout, when it is a symlink to a shared target dir.
+/compiler/target

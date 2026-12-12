@@ -1413,8 +1413,10 @@ fn instr_dest_ty(ins: &Instr) -> Option<(&str, &Ty)> {
     }
 }
 fn emit_prologue_params(ctx: &mut FnCtx, def: &Define, ret_agg: bool) -> Result<(),String> {
-    if def.name == "main" {
-        // C main: ignore argc/argv (params empty in this emitter)
+    if def.name == "main" && def.params.iter().all(|(_, name)| name.is_empty()) {
+        // C main with no declared parameters: nothing to spill. A `main`
+        // that declares its argc/argv (the generated capture below) takes
+        // the ordinary path and its incoming registers are stored.
         return Ok(());
     }
     let mut gp = 0usize; let mut xp = 0usize;
@@ -2291,7 +2293,7 @@ const RUNTIME_LEAVES: &[&str] = &[
     "busty_btree_remove", "busty_btree_len", "busty_btree_key_at", "busty_btree_val_at",
     "busty_btree_free", "busty_str_replace", "busty_str_trim", "busty_str_test",
     "busty_catch_longjmp", "busty_fmt_f32", "busty_fmt_f64",
-    "busty_fmt_f32_debug", "busty_fmt_f64_debug",
+    "busty_fmt_f32_debug", "busty_fmt_f64_debug", "busty_fmt_str_spec",
 ];
 
 fn is_libc_name(name: &str) -> bool {
@@ -2550,7 +2552,15 @@ fn lower_overflow(ctx: &mut FnCtx, dest: Option<&str>, name: &str, args: &[(Ty,O
         if let Some(d)=dest {
             let doff=ctx.slot(d);
             ctx.asm.mov_mem_r64(Mem::BaseDisp(RBP,doff), RAX);
-            ctx.asm.mov_mem_r64(Mem::BaseDisp(RBP,doff+ctx.sz(&ty) as i32), R11);
+            // The flag is one byte, at the field after the value: a narrow pair is
+            // two to eight bytes in a slot that is eight at its floor, so an
+            // eight-byte store there runs as many bytes past the slot as the type
+            // is wide — into the variable the frame placed next to it, which is the
+            // operand temp a `saturating_*` reads straight afterwards. R11 is a
+            // safe byte store (`mov [m], r11b`): `op_rm` sets REX.R for register
+            // numbers 8..15, and a byte access to rsi/rdi/rsp/rbp is only spelled
+            // correctly when the REX prefix exists at all.
+            ctx.asm.mov_mem_r8(Mem::BaseDisp(RBP,doff+ctx.sz(&ty) as i32), R11);
         }
         return Ok(());
     }
@@ -2576,8 +2586,9 @@ fn lower_overflow(ctx: &mut FnCtx, dest: Option<&str>, name: &str, args: &[(Ty,O
         }
         "smul" => {
             // overflow iff the full 128-bit product is not the sign extension of
-            // its low word
-            ctx.mov_to_reg(R11, RAX);
+            // its low word. R11 is the flag through every arm and is cleared
+            // before this match, so nothing here may write it: a copy of the
+            // product left in it reads as "overflowed" on a product that fit.
             ctx.load_val(&args[1].1,&ty); ctx.mov_to_reg(RCX,RAX);
             ctx.load_val(&args[0].1,&ty);
             ctx.asm.raw(&[0x48,0xF7,0xE9]); // imul rcx : rdx:rax = rax*rcx
@@ -2604,7 +2615,11 @@ fn lower_overflow(ctx: &mut FnCtx, dest: Option<&str>, name: &str, args: &[(Ty,O
         let doff=ctx.slot(d);
         mask_int(ctx,&ty,RAX);
         ctx.asm.mov_mem_r64(Mem::BaseDisp(RBP,doff), RAX);
-        ctx.asm.mov_mem_r64(Mem::BaseDisp(RBP,doff+ctx.sz(&ty) as i32), R11);
+        // One byte, for the same reason as the narrow path above: what reads the
+        // flag reads a field, and a wider store than the field is a write the
+        // neighbouring slot never asked for. R11 again, so the encoding rule in
+        // the comment there applies to this store too.
+        ctx.asm.mov_mem_r8(Mem::BaseDisp(RBP,doff+ctx.sz(&ty) as i32), R11);
     }
     Ok(())
 }
@@ -2648,68 +2663,79 @@ fn lower_overflow128_full(ctx: &mut FnCtx, dest: Option<&str>, name: &str, args:
             ctx.asm.label(&lset); ctx.asm.mov_r64_imm32(RSI,1); ctx.asm.label(&ldone);
         }
         "umul"|"smul" => {
+            // The wrapped product, and both operands, are read again after a
+            // helper call, and a call may destroy every register but the frame:
+            // they are kept in slots. The flag lives in RSI, which these calls
+            // also destroy, so it is set on every path out of them.
+            let prod = ctx.tmp(); ctx.note_tmp_size(&prod, &Ty::I128);
+            let po = ctx.slot(&prod);
             ctx.mov_to_reg(RDI,R8); ctx.mov_to_reg(RSI,R9); ctx.mov_to_reg(RDX,R10); ctx.mov_to_reg(RCX,R11);
             ctx.asm.call_sym("__multi3");
-            ctx.asm.mov_r64_imm32(RSI,0);
-            if step=="umul" {
-                ctx.mov_to_reg(R10,RAX); ctx.mov_to_reg(R11,RDX);
-                // save b into temp slot before div clobbers regs: materialize b var/int into __ntmp slot via materialize (uses tmp pool; dest slot of __multi3 result not yet stored)
-                let btmp = ctx.tmp(); ctx.materialize_to_slot(&btmp, &Ty::I128, &args[1].1)?;
-                let atmp = ctx.tmp(); ctx.materialize_to_slot(&atmp, &Ty::I128, &args[0].1)?;
-                let lzero=ctx.fresh_label();
-                ctx.asm.test_r64_r64(R10,R10); ctx.asm.jcc_label(cc_ne(), &lzero);
-                ctx.asm.test_r64_r64(R11,R11); ctx.asm.jcc_label(cc_ne(), &lzero);
-                ctx.asm.jmp_label(&ldone);
-                ctx.asm.label(&lzero);
-                let bo=ctx.slot(&btmp); let ao=ctx.slot(&atmp);
-                ctx.asm.mov_r64_mem(R9, Mem::BaseDisp(RBP,bo));
+            ctx.asm.mov_mem_r64(Mem::BaseDisp(RBP,po), RAX);
+            ctx.asm.mov_mem_r64(Mem::BaseDisp(RBP,po+8), RDX);
+            let btmp = ctx.tmp(); ctx.materialize_to_slot(&btmp, &Ty::I128, &args[1].1)?;
+            let atmp = ctx.tmp(); ctx.materialize_to_slot(&atmp, &Ty::I128, &args[0].1)?;
+            let bo=ctx.slot(&btmp); let ao=ctx.slot(&atmp);
+            // A zero operand multiplies to zero, which always fits — and it is
+            // the only operand value the division below cannot be asked for.
+            let ldiv=ctx.fresh_label();
+            let lclear=ctx.fresh_label();
+            let lrestore=ctx.fresh_label();
+            ctx.asm.mov_r64_mem(R8, Mem::BaseDisp(RBP,ao));
+            ctx.asm.mov_r64_mem(R9, Mem::BaseDisp(RBP,ao+8));
+            ctx.asm.test_r64_r64(R8,R8); ctx.asm.jcc_label(cc_ne(), &ldiv);
+            ctx.asm.test_r64_r64(R9,R9); ctx.asm.jcc_label(cc_ne(), &ldiv);
+            ctx.asm.jmp_label(&lclear);
+            ctx.asm.label(&ldiv);
+            if step=="smul" {
+                // Dividing by `a == -1` would ask `__divti3` for `MIN / -1`,
+                // which faults, and the answer is already known: the product is
+                // `-b`, so it overflowed exactly when `b` is the minimum.
+                let ldivide=ctx.fresh_label();
+                ctx.asm.cmp_r64_imm32(R8, -1); ctx.asm.jcc_label(cc_ne(), &ldivide);
+                ctx.asm.cmp_r64_imm32(R9, -1); ctx.asm.jcc_label(cc_ne(), &ldivide);
+                ctx.asm.mov_r64_mem(R8, Mem::BaseDisp(RBP,bo));
+                ctx.asm.test_r64_r64(R8,R8); ctx.asm.jcc_label(cc_ne(), &lclear);
                 ctx.asm.mov_r64_mem(R8, Mem::BaseDisp(RBP,bo+8));
-                ctx.asm.mov_r64_mem(RDI, Mem::BaseDisp(RBP,ao));
-                ctx.asm.mov_r64_mem(RSI, Mem::BaseDisp(RBP,ao+8));
-                ctx.mov_to_reg(RDX,R10);
-                // __udivti3(prod, a): rdi=prod_lo(AO? wait AO now in RDI/RSI = a, wrong: need prod in rdi/rsi, a in rdx/rcx)
-                // redo: rdi/rsi must be prod (R10/R11), rdx/rcx = a (ao)
-                ctx.asm.mov_r64_mem(RDX, Mem::BaseDisp(RBP,ao));
-                ctx.asm.mov_r64_mem(RCX, Mem::BaseDisp(RBP,ao+8));
-                ctx.mov_to_reg(RDI,R10); ctx.mov_to_reg(RSI,R11);
-                ctx.asm.call_sym("__udivti3");
-                ctx.asm.cmp_r64_r64(RAX,R9);
-                ctx.asm.jcc_label(cc_ne(), &lset);
-                ctx.asm.cmp_r64_r64(RDX,R8);
-                ctx.asm.jcc_label(cc_ne(), &lset);
+                ctx.asm.mov_r64_imm64(RCX, 1u64<<63);
+                ctx.asm.cmp_r64_r64(R8,RCX); ctx.asm.jcc_label(cc_ne(), &lclear);
+                ctx.asm.mov_r64_imm32(RSI,1);
                 ctx.asm.jmp_label(&ldone);
-                ctx.asm.label(&lset); ctx.asm.mov_r64_imm32(RSI,1); ctx.asm.label(&ldone);
-                ctx.mov_to_reg(RAX,R10); ctx.mov_to_reg(RDX,R11);
-            } else {
-                ctx.mov_to_reg(R10,RAX); ctx.mov_to_reg(R11,RDX);
-                let btmp = ctx.tmp(); ctx.materialize_to_slot(&btmp, &Ty::I128, &args[1].1)?;
-                let atmp = ctx.tmp(); ctx.materialize_to_slot(&atmp, &Ty::I128, &args[0].1)?;
-                let bo=ctx.slot(&btmp); let ao=ctx.slot(&atmp);
-                ctx.asm.mov_r64_mem(R8, Mem::BaseDisp(RBP,ao));
-                ctx.asm.mov_r64_mem(R9, Mem::BaseDisp(RBP,ao+8));
-                ctx.asm.test_r64_r64(R8,R8); ctx.asm.jcc_label(cc_ne(), &ldone);
-                ctx.asm.test_r64_r64(R9,R9); ctx.asm.jcc_label(cc_ne(), &ldone);
-                ctx.asm.mov_r64_mem(R9, Mem::BaseDisp(RBP,bo));
-                ctx.asm.mov_r64_mem(R8, Mem::BaseDisp(RBP,bo+8));
-                ctx.asm.mov_r64_mem(RDI, Mem::BaseDisp(RBP,ao));
-                ctx.asm.mov_r64_mem(RSI, Mem::BaseDisp(RBP,ao+8));
-                // __divti3(prod, a): prod in rdi/rsi, a in rdx/rcx -> redo movs:
-                ctx.mov_to_reg(RDI,R10); ctx.mov_to_reg(RSI,R11);
-                ctx.asm.mov_r64_mem(RDX, Mem::BaseDisp(RBP,ao));
-                ctx.asm.mov_r64_mem(RCX, Mem::BaseDisp(RBP,ao+8));
-                ctx.asm.call_sym("__divti3");
-                ctx.asm.cmp_r64_r64(RAX,R9);
-                ctx.asm.jcc_label(cc_ne(), &lset);
-                ctx.asm.cmp_r64_r64(RDX,R8);
-                ctx.asm.jcc_label(cc_ne(), &lset);
-                ctx.asm.jmp_label(&ldone);
-                ctx.asm.label(&lset); ctx.asm.mov_r64_imm32(RSI,1); ctx.asm.label(&ldone);
-                ctx.mov_to_reg(RAX,R10); ctx.mov_to_reg(RDX,R11);
+                ctx.asm.label(&ldivide);
             }
+            // Otherwise the product overflowed iff the quotient is not `b`.
+            ctx.asm.mov_r64_mem(RDI, Mem::BaseDisp(RBP,po));
+            ctx.asm.mov_r64_mem(RSI, Mem::BaseDisp(RBP,po+8));
+            ctx.asm.mov_r64_mem(RDX, Mem::BaseDisp(RBP,ao));
+            ctx.asm.mov_r64_mem(RCX, Mem::BaseDisp(RBP,ao+8));
+            ctx.asm.call_sym(if step=="umul" { "__udivti3" } else { "__divti3" });
+            ctx.asm.mov_r64_imm32(RSI,0);
+            ctx.asm.mov_r64_mem(R8, Mem::BaseDisp(RBP,bo));
+            ctx.asm.cmp_r64_r64(RAX,R8);
+            ctx.asm.jcc_label(cc_ne(), &lset);
+            ctx.asm.mov_r64_mem(R8, Mem::BaseDisp(RBP,bo+8));
+            ctx.asm.cmp_r64_r64(RDX,R8);
+            ctx.asm.jcc_label(cc_ne(), &lset);
+            ctx.asm.jmp_label(&ldone);
+            ctx.asm.label(&lset); ctx.asm.mov_r64_imm32(RSI,1); ctx.asm.label(&ldone);
+            ctx.asm.jmp_label(&lrestore);
+            ctx.asm.label(&lclear); ctx.asm.mov_r64_imm32(RSI,0);
+            ctx.asm.label(&lrestore);
+            ctx.asm.mov_r64_mem(RAX, Mem::BaseDisp(RBP,po));
+            ctx.asm.mov_r64_mem(RDX, Mem::BaseDisp(RBP,po+8));
         }
         _ => return Err(format!("overflow128 {step}")),
     }
-    if let Some(d)=dest { store128_pair(ctx,d); let doff=ctx.slot(d); ctx.asm.mov_mem_r64(Mem::BaseDisp(RBP,doff+16), RSI); }
+    if let Some(d)=dest {
+        store128_pair(ctx,d);
+        let doff=ctx.slot(d);
+        // One byte, like the narrow path, and moved out of RSI first: a byte
+        // access to rsi is only `sil` with the REX prefix, which `op_rm` emits
+        // for register numbers 8..15 and not for this one — without it the same
+        // ModRM byte names `dh`, and the store wrote the value's high word.
+        ctx.mov_to_reg(R11, RSI);
+        ctx.asm.mov_mem_r8(Mem::BaseDisp(RBP,doff+16), R11);
+    }
     Ok(())
 }
 
