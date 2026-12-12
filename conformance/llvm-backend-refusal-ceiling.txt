@@ -1,0 +1,25 @@
+# Cases the LLVM backend refuses on purpose, and the code it refuses them with.
+#
+# `scripts/llvm_arm_verdicts.py` reads this list. Its bar is that no case the
+# corpus declares `pass` may come back `refused` from the LLVM arm: a refusal
+# lands in the *refused* tally, which no floor reads, so without this a backend
+# could quietly decline programs the corpus says it must compile and the lane
+# would still report green. That is the shape of a lane that only looks for
+# failures — it cannot see a backend declining to compile.
+#
+# A case belongs here when the *backend* has a ceiling the corpus has stepped past,
+# not when the compiler has a defect: a defect goes in
+# `conformance/llvm-backend-known-failures.txt`, which is a bug budget with a
+# signature per case, and this file is a ceiling with a code per case. An entry is
+# ratcheted the other way too — a listed case the arm stops refusing fails the
+# job until its line is removed.
+#
+# `conformance/floor.json`'s `refused_exempt` is the other half of the allowance
+# and stays the writer's: it names the pass-cases *any* build of this compiler may
+# refuse, and it is written on master. This file names the refusal only the LLVM
+# backend makes, so a branch that adds such a case can name it in the same commit.
+#
+#   <case> <code>
+#
+# Nothing is listed: the two pass-cases the arm refuses today are the ones master's
+# floor already allows (`crate/enum_variant_payload.rs`, `slice/empty_println.rs`).

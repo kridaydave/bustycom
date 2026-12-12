@@ -438,78 +438,21 @@ jobs:
             ./scripts/conformance.py --run --bustc "$PWD/compiler/target/debug/bustc" > "$record"
           fi
 
-      - name: Fail on any case outside the known LLVM-backend failures
+      - name: Hold the record to the LLVM arm's two bars
         # `--run` is a recording and not a verdict: it exits 0 on a failing case, so
-        # a step that only ran the corpus would go green on a broken one. The bar is
-        # `conformance/llvm-backend-known-failures.txt`, and it is a quarantine with
-        # a ratchet — a failure not in the list fails this job, a listed case failing
-        # with a different diagnostic fails it, and a listed case that stops failing
-        # fails it until its line is removed. Five LLVM-backend defects are on
-        # master; the point is that a sixth shows up as the sixth, not as more noise
-        # on top of five.
-        #
-        # The floor is read from master's copy through git for the vacuity case: a
-        # corpus that assembled nothing is not a verdict about anything.
+        # a step that only ran the corpus would go green on a broken one. The bars
+        # are `scripts/llvm_arm_verdicts.py`'s, and they are two clauses, both keyed
+        # by case: no `failed` row outside `conformance/llvm-backend-known-failures.txt`,
+        # and no `kind = "pass"` row that comes back `refused` unless the case is
+        # allowed to be refused. The second is the one this job was missing: a
+        # refusal lands in the *refused* tally, which no floor reads, so a backend
+        # could quietly decline programs the corpus says it must compile and the
+        # arm would report green. `--mutate` runs first, so the step proves both
+        # clauses can fire before it asks them about this record.
         shell: bash
         run: |
-          python3 - "llvm-${{ matrix.arm }}-run.json" conformance/llvm-backend-known-failures.txt <<'PY'
-          import json, subprocess, sys
-
-          record, list_path = sys.argv[1], sys.argv[2]
-          run = json.load(open(record))
-          totals = run["totals"]
-
-          known = {}
-          for line in open(list_path, encoding="utf-8"):
-              line = line.strip()
-              if not line or line.startswith("#"):
-                  continue
-              case, reason, signature = line.split()
-              known[case] = (reason, signature)
-
-          floor = json.loads(subprocess.run(["git", "show", "origin/master:conformance/floor.json"],
-                                            check=True, capture_output=True, text=True).stdout)
-          min_cases = floor["min_cases"]
-          print("%s: %d cases, %d passed, %d refused, %d failed (master's floor: %d cases)"
-                % (record, totals["cases"], totals["passed"], totals["refused"], totals["failed"], min_cases))
-          bad = 0
-          if totals["cases"] < min_cases:
-              bad += 1
-              print("::error::the corpus assembled %d cases, fewer than master's floor of %d: this run is not a verdict on the corpus"
-                    % (totals["cases"], min_cases))
-
-          def signature(row):
-              busty = row.get("busty") or {}
-              if busty.get("status") == "refused":
-                  return "code:%s" % busty.get("code")
-              return "exit:%s" % busty.get("exit")
-
-          failed = set()
-          for row in run["cases"]:
-              if row["verdict"] != "failed":
-                  continue
-              case = row["case"]
-              failed.add(case)
-              got = (row.get("reason") or "", signature(row))
-              want = known.get(case)
-              if want is None:
-                  bad += 1
-                  print("::error::%s fails (%s) and is not a known LLVM-backend failure: %s"
-                        % (case, got[0], row.get("detail") or row.get("refusal") or ""))
-              elif tuple(want) != got:
-                  bad += 1
-                  print("::error::%s fails as %s, but conformance/llvm-backend-known-failures.txt says %s"
-                        % (case, got, want))
-
-          for case in sorted(set(known) - failed):
-              bad += 1
-              print("::error::%s is listed as a known LLVM-backend failure and passed: remove its line from conformance/llvm-backend-known-failures.txt"
-                    % case)
-
-          print("%d known LLVM-backend failure(s), %d unexpected outcome(s)" % (len(failed & set(known)), bad))
-          if bad:
-              raise SystemExit("%d corpus case(s) outside the known LLVM-backend failures" % bad)
-          PY
+          python3 scripts/llvm_arm_verdicts.py --mutate
+          python3 scripts/llvm_arm_verdicts.py "llvm-${{ matrix.arm }}-run.json"
 
       - name: Record the verdicts case by case beside master's native record
         # A verdict that exists only as a line in a log that is gone in an hour is
