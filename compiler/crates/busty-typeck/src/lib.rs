@@ -1953,8 +1953,9 @@ fn spec_applies(kind: FmtKind, ty: &Ty) -> Option<bool> {
             Some(matches!(kind, FmtKind::Display | FmtKind::Debug | FmtKind::LowerExp | FmtKind::UpperExp))
         }
         Ty::Bool | Ty::Str | Ty::String | Ty::Char => Some(text),
-        // A `&str` is a `&[u8]` in this build, and neither has a radix.
-        Ty::Slice { elem: ElemTy::Int(IntTy::U8), .. } => Some(text),
+        // A byte slice is not text: `[u8]` implements `Debug` and nothing else, so
+        // `{}` of a `&[u8]` is `E0277` and no radix trait is implemented for it.
+        Ty::Slice { elem: ElemTy::Int(IntTy::U8), .. } => Some(kind == FmtKind::Debug),
         _ => None,
     }
 }
@@ -8960,18 +8961,25 @@ self.is_place(base)
             self.diags.error(
                 Code::TRAIT_NOT_IMPLEMENTED,
                 span,
-                format!(
-                    "the trait bound `{}: {}` is not satisfied",
-                    match self.fmt_subject(*ty) {
-                        // A formatting trait's subject is the unsized pointee, which
-                        // rustc spells without the reference: `str: LowerHex` and
-                        // `[u8]: LowerHex`, where this build's `shown` writes `&str`.
+                {
+                    // A formatting trait's subject is the unsized pointee, which rustc
+                    // spells without the reference: `str: LowerHex` and `[u8]:
+                    // LowerHex`, where this build's `shown` writes `&str`.
+                    let subject = match self.fmt_subject(*ty) {
                         Ty::Str => "str".to_owned(),
                         Ty::Slice { elem, .. } => format!("[{}]", elem.name()),
                         subject => self.shown(subject),
-                    },
-                    trait_name(required)
-                ),
+                    };
+                    // `{}` and `{:?}` are sugar, and rustc words their refusal as
+                    // "`[u8]` doesn't implement `std::fmt::Display`"; every other
+                    // type character is a trait bound, refused as "the trait bound
+                    // `f64: LowerHex` is not satisfied".
+                    match required {
+                        FmtKind::Display => format!("`{subject}` doesn't implement `std::fmt::Display`"),
+                        FmtKind::Debug => format!("`{subject}` doesn't implement `Debug`"),
+                        other => format!("the trait bound `{subject}: {}` is not satisfied", trait_name(other)),
+                    }
+                },
             );
             return Err(());
         }
