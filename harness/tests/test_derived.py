@@ -337,6 +337,18 @@ class MarkerTest(unittest.TestCase):
 class SimulationTest(unittest.TestCase):
     """Two concurrent pull requests, each adding a case, merged in both orders."""
 
+    def setUp(self):
+        # A shallow clone carries neither the trees this simulation merges nor the
+        # commits that name them, so it cannot answer — and four errors that look like
+        # a broken gate are worse than one loud skip (TBE-346). It is loud on purpose:
+        # a shallow run must never read as a green run.
+        if check_derived.is_shallow(ROOT):
+            reason = ("shallow checkout: `git rev-parse --is-shallow-repository` is true, so the simulation "
+                      "cannot read the trees it merges. This is an environment, not a verdict; run it in a full "
+                      "clone (CI is fetch-depth 0).")
+            print("\nSKIP (TBE-346): %s" % reason, file=sys.stderr)
+            self.skipTest(reason)
+
     def test_two_branches_that_each_add_a_case_merge_in_either_order(self):
         result = check_derived.simulate()
         self.assertTrue(result["ok"], json.dumps(result["orders"], indent=1))
@@ -467,8 +479,69 @@ class MasterPushRuleTest(unittest.TestCase):
                                 "a branch carried %s past the branch rule" % path)
 
     def test_the_five_must_be_re_derivable_from_this_tree(self):
-        problems = check_derived.published_problems(check_derived.ROOT)
+        """The whole-tree check, in the one context where all five are meant to agree.
+
+        A branch that grows the corpus legitimately lags: it may not carry the corpus
+        page or `floor.tsv` (both written on master), so on that branch the page and the
+        floor are *supposed* to disagree with the corpus until the publisher reconciles
+        them. Running this on such a branch punished the behaviour the gate wants
+        (TBE-367), so it skips there — loudly — and runs where the five are meant to be
+        consistent: a tree whose corpus is master's, including the publisher's landing.
+
+        The condition is the CASE files and only them. Its first version asked whether
+        anything under `compiler/corpus` differed, and that directory holds the floor and
+        the page this check exists to judge, so the skip swallowed the case it was written
+        to catch: a tree carrying `min_programs` 120 against 125 programs went from a
+        failure to a skip (TBE-367's review, finding B).
+        """
+        diverged = subprocess.run(["git", "-C", ROOT, "diff", "--quiet", "origin/master", "--",
+                                   "compiler/corpus/src/bin", "compiler/corpus/refusals",
+                                   "conformance/corpus"], capture_output=True)
+        if diverged.returncode != 0:
+            reason = ("this tree's corpus differs from master's, and a branch may not write the page or the "
+                      "floor that lag behind it: the whole-tree check belongs to the publisher's landing")
+            print("\nSKIP (TBE-367): %s" % reason, file=sys.stderr)
+            self.skipTest(reason)
+        problems = check_derived.published_problems(check_derived.ROOT, publisher=True)
         self.assertEqual(problems, [], "the five on this tree are not what their generators produce: %s" % problems)
+
+    def tree_with(self, programs, floor_programs):
+        """A tree holding `programs` program files and a floor that states `floor_programs`."""
+        root = tempfile.mkdtemp()
+        base = os.path.join(root, "compiler", "corpus")
+        os.makedirs(os.path.join(base, "src", "bin"))
+        os.makedirs(os.path.join(base, "refusals"))
+        for index in range(programs):
+            open(os.path.join(base, "src", "bin", "p%d.rs" % index), "w").close()
+        open(os.path.join(base, "refusals", "only.rs"), "w").close()
+        with open(os.path.join(base, "refusals.tsv"), "w", encoding="utf-8") as f:
+            f.write("case\tE0277\n")
+        with open(os.path.join(base, "floor.tsv"), "w", encoding="utf-8") as f:
+            f.write("min_programs\t%d\nmin_refusals\t1\nmin_rustc_rows\t1\n" % floor_programs)
+        self.addCleanup(shutil.rmtree, root, True)
+        return root
+
+    def test_a_branch_that_adds_corpus_programs_passes(self):
+        """The gate exists to stop shrink. A branch that grows the corpus cannot raise the
+        floor — `floor.tsv` is master's to write — so asking a branch for `floor >= count`
+        failed a correct pull request (TBE-367)."""
+        root = self.tree_with(programs=3, floor_programs=1)
+        problems = check_derived.published_problems(root)
+        self.assertFalse([p for p in problems if "min_programs" in p],
+                         "a branch that added programs was refused: %s" % problems)
+
+    def test_a_branch_that_deletes_corpus_programs_is_refused(self):
+        """The other direction must still bite, and it is the whole point of the floor."""
+        root = self.tree_with(programs=1, floor_programs=3)
+        problems = check_derived.published_problems(root)
+        self.assertTrue([p for p in problems if "min_programs" in p and "shrank below the floor" in p],
+                        "a branch that deleted programs passed: %s" % problems)
+
+    def test_the_publisher_must_raise_the_floor_to_what_it_measured(self):
+        root = self.tree_with(programs=3, floor_programs=1)
+        problems = check_derived.published_problems(root, publisher=True)
+        self.assertTrue([p for p in problems if "min_programs" in p],
+                        "a publisher landing left the floor under its corpus: %s" % problems)
 
     def test_a_floor_below_its_corpus_is_not_re_derivable(self):
         root = tempfile.mkdtemp()
@@ -483,12 +556,12 @@ class MasterPushRuleTest(unittest.TestCase):
                 f.write("case\tE0277\n")
             with open(os.path.join(base, "floor.tsv"), "w", encoding="utf-8") as f:
                 f.write("min_programs\t1\nmin_refusals\t1\nmin_rustc_rows\t1\n")
-            problems = check_derived.published_problems(root)
-            self.assertTrue(any("min_programs" in p and "corpus holds 2" in p for p in problems),
-                            "a floor under its corpus passed: %s" % problems)
+            problems = check_derived.published_problems(root, publisher=True)
+            self.assertTrue(any("min_programs" in p for p in problems),
+                            "a floor under its corpus passed in the publisher's context: %s" % problems)
             with open(os.path.join(base, "floor.tsv"), "w", encoding="utf-8") as f:
                 f.write("min_programs\t2\nmin_refusals\t1\nmin_rustc_rows\t1\n")
-            problems = check_derived.published_problems(root)
+            problems = check_derived.published_problems(root, publisher=True)
             self.assertFalse(any("min_programs" in p for p in problems),
                              "a floor that is what --raise-floors derives was refused: %s" % problems)
         finally:
@@ -526,6 +599,95 @@ class MasterPushRuleTest(unittest.TestCase):
         self.assertNotEqual(done.returncode, 0, "--write ran without --as-writer")
         self.assertFalse(json.loads(done.stdout or "{}")["ok"] if done.stdout.strip().startswith("{") else False,
                          "--write reported ok without --as-writer")
+
+
+class CorpusCallerTest(unittest.TestCase):
+    """The branch arm of the floor comparison has a caller a repository can reach.
+
+    The reviewer of #268 deleted a corpus program on a full clone and every gate on
+    that tree said ok, because the arm existed and nothing called it. This builds the
+    same tree and asks `check()`, which is the question the reviewer asked.
+    """
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="corpus-caller-")
+        subprocess.run(["git", "init", "-q"], cwd=self.dir, check=True)
+        for relative, body in (("compiler/corpus/src/bin/a.rs", ""),
+                               ("compiler/corpus/src/bin/b.rs", ""),
+                               ("compiler/corpus/refusals/only.rs", ""),
+                               ("compiler/corpus/refusals.tsv", "case\tE0277\n"),
+                               ("compiler/corpus/floor.tsv",
+                                "min_programs\t2\nmin_refusals\t1\nmin_rustc_rows\t1\n")):
+            self.write(relative, body)
+        self.commit("base")
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def write(self, relative, body):
+        path = os.path.join(self.dir, relative)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(body)
+
+    def commit(self, message):
+        env = dict(os.environ, **check_derived.IDENTITY)
+        subprocess.run(["git", "add", "-A"], cwd=self.dir, check=True)
+        subprocess.run(["git", "commit", "-qm", message], cwd=self.dir, check=True, env=env)
+
+    def gate(self):
+        return check_derived.check(base="HEAD~1", cwd=self.dir)
+
+    def test_a_branch_that_deletes_a_program_is_refused_by_the_gate(self):
+        os.remove(os.path.join(self.dir, "compiler", "corpus", "src", "bin", "b.rs"))
+        self.commit("delete a program")
+        problems = self.gate()
+        self.assertTrue(any("shrank below the floor" in problem for problem in problems),
+                        "the corpus held one program under its floor and the gate said ok: %s" % problems)
+
+    def test_a_branch_that_adds_a_program_is_not_refused(self):
+        self.write("compiler/corpus/src/bin/c.rs", "")
+        self.commit("add a program")
+        problems = self.gate()
+        self.assertEqual([problem for problem in problems if "min_programs" in problem], [],
+                         "a branch that grew the corpus was refused by its floor: %s" % problems)
+
+    def test_a_change_outside_the_corpus_asks_no_arm(self):
+        self.write("harness/notes.txt", "a note\n")
+        self.commit("a note")
+        problems = self.gate()
+        self.assertEqual([problem for problem in problems if "floor" in problem], [], problems)
+
+
+class FloorContextTest(unittest.TestCase):
+    """Which arm a change set asks for, and the two sets that decide it."""
+
+    def test_a_case_anywhere_in_the_corpus_asks_the_branch_arm(self):
+        for path in ("compiler/corpus/src/bin/new.rs",
+                     "compiler/corpus/refusals/new.rs",
+                     "conformance/corpus/slice/new.rs"):
+            with self.subTest(path=path):
+                self.assertEqual(check_derived.floor_context([path]), "branch")
+
+    def test_an_unrelated_change_asks_nothing(self):
+        self.assertIsNone(check_derived.floor_context(["harness/cli.py", "docs/x.md"]))
+
+    def test_the_publisher_landing_asks_the_publisher_arm(self):
+        self.assertEqual(check_derived.floor_context(sorted(check_derived.PUBLISHED), master_push=True),
+                         "publisher")
+
+    def test_the_publisher_arm_needs_a_push_to_master(self):
+        self.assertIsNone(check_derived.floor_context(sorted(check_derived.PUBLISHED)),
+                          "a branch carrying the five asked for the publisher's arm")
+
+    def test_the_ledgers_are_not_cases(self):
+        """The skip that hid a contradicting floor read this set, not the cases (finding B)."""
+        for path in ("compiler/corpus/floor.tsv", "compiler/corpus/README.md",
+                     "compiler/corpus/refusals.tsv"):
+            with self.subTest(path=path):
+                self.assertFalse(path.startswith(check_derived.CORPUS_CASES),
+                                 "%s is treated as a case, so a floor that contradicts the corpus is skipped"
+                                 % path)
 
 
 class DirectRunTest(unittest.TestCase):
