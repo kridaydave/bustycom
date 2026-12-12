@@ -1,11 +1,15 @@
-// kind = "refuse"
-// code = "BUSTY002"
-// stdout = "4\n"
+// kind = "pass"
+// stdout = "3\n8\n"
 // exit = 0
 //
-// A place use of `*w` through a user `Deref`: rustc calls the impl and yields a
-// place inside the target. Refused by name — the method-call path through the same
-// impl is lowered, the place path is not.
+// (The `_refused` in this file's name is historical: it was a `BUSTY002` refusal
+// until this build learned the shape, and it is now a `pass` program. Renames are
+// a master-side scoreboard decision, so the name stands.)
+//
+// A place through a user `Deref`/`DerefMut`: `&*w` is the reference the `deref`
+// call hands back, `(*w).v` reads a field of its target, and `&mut *w` is the
+// `deref_mut` call — the write lands in the wrapper's own field. rustc lowers each
+// by calling the impl; this build does the same.
 // ---
 struct M {
     v: i64,
@@ -23,8 +27,17 @@ impl std::ops::Deref for W {
     }
 }
 
+impl std::ops::DerefMut for W {
+    fn deref_mut(&mut self) -> &mut M {
+        &mut self.m
+    }
+}
+
 fn main() {
-    let w = W { m: M { v: 4 } };
+    let mut w = W { m: M { v: 3 } };
     let r = &*w;
-    println!("{}", (*r).v);
+    println!("{}", r.v);
+    let m = &mut *w;
+    m.v = 8;
+    println!("{}", w.m.v);
 }
