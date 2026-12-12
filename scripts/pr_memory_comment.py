@@ -36,6 +36,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -365,6 +366,27 @@ def upsert(run, repo, pr, body, marker=MARKER, sleep=time.sleep):
     return None, "could not %s the comment: %s" % ("update" if ids else "post", out.strip()[:400])
 
 
+def _event_pr():
+    """The pull request this run is for, read from the environment Actions gives it.
+
+    The event payload is the answer and `GITHUB_REF` (`refs/pull/296/merge`) is the
+    fallback, because a step that learned the number only from a flag posted
+    nothing at all: the first run of this job exited 2 with "--pr is empty" and
+    left the pull request without its comment while the check stayed green.
+    """
+    path = os.environ.get("GITHUB_EVENT_PATH")
+    if path:
+        try:
+            with open(path) as f:
+                number = ((json.load(f) or {}).get("pull_request") or {}).get("number")
+            if number:
+                return str(number)
+        except (OSError, ValueError):
+            pass
+    match = re.match(r"refs/pull/(\d+)/", os.environ.get("GITHUB_REF", ""))
+    return match.group(1) if match else None
+
+
 def shell_runner():
     def run(argv, stdin=None):
         done = subprocess.run(argv, cwd=ROOT, input=stdin, capture_output=True, text=True)
@@ -410,9 +432,11 @@ def main(argv=None):
         sys.stdout.write(body)
         return 0
 
-    repo, pr = args.repo, args.pr
-    if not repo or not pr:
-        print("::error::a pull request to comment on is required (--repo and --pr)")
+    repo, pr = args.repo, args.pr or _event_pr()
+    missing = [name for name, value in (("--repo", repo), ("--pr", pr)) if not value]
+    if missing:
+        print("::error::a pull request to comment on is required: %s is empty"
+              % " and ".join(missing))
         return 2
     what, detail = upsert(shell_runner(), repo, pr, body)
     if not what:

@@ -19,10 +19,14 @@ why it can.
   python3 scripts/test_pr_memory_comment.py -v
 """
 
+import contextlib
+import io
 import json
 import os
 import sys
+import tempfile
 import unittest
+import unittest.mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -121,6 +125,39 @@ class Rendering(unittest.TestCase):
         self.assertIn("could not measure", body)
         self.assertIn("head_to_head exited 4: no bustc", body)
         self.assertNotIn("x |", body)
+
+
+class PullRequestNumber(unittest.TestCase):
+    """Where the number comes from, because a run that lost it posted nothing."""
+
+    def env(self, **values):
+        keys = {"GITHUB_EVENT_PATH": "", "GITHUB_REF": ""}
+        keys.update(values)
+        patcher = unittest.mock.patch.dict(os.environ, keys, clear=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_the_event_payload_names_it(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump({"pull_request": {"number": 296}}, f)
+            path = f.name
+        self.addCleanup(os.unlink, path)
+        self.env(GITHUB_EVENT_PATH=path, GITHUB_REF="")
+        self.assertEqual(pmc._event_pr(), "296")
+
+    def test_a_ref_names_it_when_the_payload_does_not(self):
+        self.env(GITHUB_EVENT_PATH="/nonexistent/event.json", GITHUB_REF="refs/pull/291/merge")
+        self.assertEqual(pmc._event_pr(), "291")
+
+    def test_a_push_finds_no_pull_request(self):
+        self.env(GITHUB_EVENT_PATH="", GITHUB_REF="refs/heads/master")
+        self.assertIsNone(pmc._event_pr())
+
+    def test_the_run_refuses_to_post_anonymously(self):
+        self.env(GITHUB_EVENT_PATH="", GITHUB_REF="refs/heads/master")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(pmc.main(["--dry-run"]), 0)
+            self.assertEqual(pmc.main([]), 2)
 
 
 class Upsert(unittest.TestCase):
