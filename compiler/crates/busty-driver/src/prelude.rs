@@ -1089,6 +1089,15 @@ pub mod std {
         pub fn var_os(name: &str) -> Option<OsString> {
             loop {}
         }
+
+        /// The process's arguments, as rustc's `ArgsOs` hands them over one
+        /// by one. Here there is no iterator protocol to hand over: the
+        /// arguments are materialised where they are asked for, the same
+        /// shape a chain's source already is, and the strings point at the
+        /// process's own argument table, which outlives the program.
+        pub fn args_os() -> Vec<OsString> {
+            loop {}
+        }
     }
 
     pub mod ffi {
@@ -1128,6 +1137,10 @@ pub mod std {
                 self.s.is_empty()
             }
 
+            pub fn len(&self) -> usize {
+                self.s.len()
+            }
+
             /// rustc's answers `None` when the bytes are not UTF-8; every
             /// `OsString` here is UTF-8, so this is the view.
             pub fn to_str(&self) -> Option<&str> {
@@ -1146,6 +1159,10 @@ pub mod std {
         impl OsStr {
             pub fn is_empty(&self) -> bool {
                 self.s.is_empty()
+            }
+
+            pub fn len(&self) -> usize {
+                self.s.len()
             }
 
             pub fn to_str(&self) -> Option<&str> {
@@ -1719,6 +1736,23 @@ pub mod std {
             }
         }
 
+        /// The segments of a string between chars a predicate accepts, in
+        /// order, with the empty string where two separators are adjacent.
+        /// The predicate is a plain function pointer — a closure that
+        /// captured its environment cannot be one, and the checker refuses
+        /// that spelling rather than dropping the environment.
+        pub struct SplitBy {
+            text: &'static str,
+            at: usize,
+            pred: fn(char) -> bool,
+        }
+
+        impl SplitBy {
+            pub fn next(&mut self) -> Option<&'static str> {
+                loop {}
+            }
+        }
+
         /// What an integer `parse` answers when the digits are not one, or not one
         /// of that width. rustc names the reason in a private field; this build
         /// carries a kind byte and the corpus reads only `is_err`.
@@ -1989,6 +2023,7 @@ pub fn classify(store: &mut busty_store::Store, res: &busty_resolve::Resolution,
     let str_from_utf8 = item(str_mod, "from_utf8", false);
     let str_from_utf8_unchecked = item(str_mod, "from_utf8_unchecked", false);
     let env_var_os = item(env_mod, "var_os", false);
+    let env_args_os = item(env_mod, "args_os", false);
     let Some(process_mod) = module(std_mod, "process") else {
         diags.not_built(span, "the prelude module `std::process` did not register");
         return false;
@@ -1998,6 +2033,7 @@ pub fn classify(store: &mut busty_store::Store, res: &busty_resolve::Resolution,
         return false;
     };
     let split = item(str_mod, "Split", true);
+    let split_by = item(str_mod, "SplitBy", true);
     let parse_error = item(str_mod, "ParseIntError", true);
     let command = item(process_mod, "Command", true);
     let output = item(process_mod, "Output", true);
@@ -2058,6 +2094,7 @@ pub fn classify(store: &mut busty_store::Store, res: &busty_resolve::Resolution,
     let method = |self_def: busty_store::DefId, name: &str| res.method(self_def, name).map(|method| method.def);
     let routines = [
         (split, "next", Intrinsic::SplitNext),
+        (split_by, "next", Intrinsic::SplitPredNext),
         (command, "new", Intrinsic::CommandNew),
         (command, "arg", Intrinsic::CommandArg),
         (command, "args", Intrinsic::CommandArgs),
@@ -2095,6 +2132,7 @@ pub fn classify(store: &mut busty_store::Store, res: &busty_resolve::Resolution,
         (str_from_utf8_unchecked, Intrinsic::StrFromUtf8Unchecked.code()),
         (core_from_utf8_unchecked.unwrap_or(0), Intrinsic::StrFromUtf8Unchecked.code()),
         (env_var_os, Intrinsic::EnvVarOs.code()),
+        (env_args_os, Intrinsic::ArgsOs.code()),
         (str_eq, Intrinsic::StrEq.code()),
         (process_exit, Intrinsic::ProcessExit.code()),
         (path_exists, Intrinsic::PathExists.code()),
@@ -2130,6 +2168,7 @@ pub fn classify(store: &mut busty_store::Store, res: &busty_resolve::Resolution,
         seek_from,
         utf8_error,
         split,
+        split_by,
         iter_once,
         parse_error,
         command,

@@ -895,6 +895,12 @@ pub enum TySrc {
     /// pointee of a `&`, a `&mut` or a `Box`. `path` is the trait's name as
     /// written, which resolution walks like any other path.
     Dyn(Vec<String>),
+    /// `impl Trait`: an opaque type — in return position, the concrete type
+    /// of the body's tail, settled when that body is checked; in parameter
+    /// position it never reaches here (it becomes an anonymous generic
+    /// parameter at signature lowering). Anywhere else resolution refuses it
+    /// by name, as rustc does.
+    ImplTrait { bounds: Vec<BoundTree> },
     /// `(A, B)`: a tuple type. `()` is [`TySrc::Unit`] and never a zero-element
     /// tuple; `(A,)` is a one-element tuple, as rustc reads the trailing comma.
     Tuple(Vec<TySrc>),
@@ -936,6 +942,7 @@ impl TySrc {
             TySrc::Ptr { mutable: false, of } => format!("the type `*const {}`", of.describe()),
             TySrc::Ptr { mutable: true, of } => format!("the type `*mut {}`", of.describe()),
             TySrc::Dyn(path) => format!("the type `dyn {}`", path.join("::")),
+            TySrc::ImplTrait { .. } => "the type `impl Trait`".to_owned(),
             TySrc::Tuple(elements) => {
                 let listed: Vec<String> = elements.iter().map(|element| element.describe()).collect();
                 format!("the type `({})`", listed.join(", "))
@@ -1053,6 +1060,7 @@ impl TySrc {
             TySrc::Char => "char".to_owned(),
             TySrc::Str => "str".to_owned(),
             TySrc::Named(name) => name.clone(),
+            TySrc::ImplTrait { .. } => "impl Trait".to_owned(),
             TySrc::Path(segments) => segments.join("::"),
             TySrc::Const(value) => value.to_string(),
             TySrc::ConstParam(name) => name.clone(),
@@ -1157,6 +1165,9 @@ pub struct FnTree {
 pub struct ClosureParamTree {
     pub name: String,
     pub mutable: bool,
+    /// A `&ident` pattern (`|&x| …`): the binding is the copied pointee,
+    /// not the parameter itself.
+    pub deref: bool,
     pub ty: Option<TySrc>,
     pub span: Span,
 }
@@ -1329,6 +1340,11 @@ pub enum StmtForm {
     Use(Vec<UseLeaf>),
     /// An expression in statement position.
     Expr(ExprTree),
+    /// An item declared inside a block (`enum WordMode { … }` in a function
+    /// body): the definition the driver hoists to the enclosing module, so the
+    /// name resolves there and this statement itself computes nothing. A hoist
+    /// that missed one leaves its uses unresolved rather than silently accepted.
+    Item(Box<ItemTree>),
     /// A statement this front end will not lower yet, named so the refusal says
     /// which one (`"a nested item"`, `"a `let`-`else` binding"`, …).
     Unsupported(String),
@@ -3387,11 +3403,113 @@ pub fn rebase_body(body: &mut BodyTree, base: u32) {
                     }
                 }
                 StmtForm::Expr(e) => expr(e, base),
+                StmtForm::Item(item) => item_tree(item, base),
                 _ => {}
             }
         }
         if let Some(tail) = &mut b.tail {
             expr(tail, base);
+        }
+    }
+    fn generics(g: &mut GenericsTree, base: u32) {
+        for param in g.params.iter_mut() {
+            shift(&mut param.span, base);
+        }
+        for pred in g.where_preds.iter_mut() {
+            shift(&mut pred.span, base);
+        }
+    }
+    fn const_tree(c: &mut ConstTree, base: u32) {
+        shift(&mut c.name_span, base);
+        shift(&mut c.span, base);
+        if let Some(value) = &mut c.value {
+            expr(value, base);
+        }
+    }
+    fn fn_tree(f: &mut FnTree, base: u32) {
+        shift(&mut f.name_span, base);
+        if let Some(receiver) = &mut f.receiver {
+            shift(&mut receiver.span, base);
+        }
+        for param in f.params.iter_mut() {
+            shift(&mut param.span, base);
+        }
+        generics(&mut f.generics, base);
+        rebase(&mut f.body, base);
+        if let Some(span) = &mut f.body_span {
+            span.lo = span.lo.saturating_add(base);
+            span.hi = span.hi.saturating_add(base);
+        }
+    }
+    fn item_tree(item: &mut ItemTree, base: u32) {
+        shift(&mut item.span, base);
+        match &mut item.data {
+            ItemData::Fn(f) => fn_tree(f, base),
+            ItemData::Struct(s) => {
+                shift(&mut s.name_span, base);
+                for field in s.fields.iter_mut() {
+                    shift(&mut field.span, base);
+                }
+                generics(&mut s.generics, base);
+                for derive in s.derives.iter_mut() {
+                    shift(&mut derive.span, base);
+                }
+            }
+            ItemData::Enum(e) => {
+                shift(&mut e.name_span, base);
+                for variant in e.variants.iter_mut() {
+                    shift(&mut variant.name_span, base);
+                    for field in variant.fields.iter_mut() {
+                        shift(&mut field.span, base);
+                    }
+                }
+                generics(&mut e.generics, base);
+                for derive in e.derives.iter_mut() {
+                    shift(&mut derive.span, base);
+                }
+            }
+            ItemData::Trait(t) => {
+                shift(&mut t.name_span, base);
+                generics(&mut t.generics, base);
+                for method in t.methods.iter_mut() {
+                    fn_tree(&mut method.f, base);
+                }
+                for konst in t.consts.iter_mut() {
+                    const_tree(konst, base);
+                }
+                for assoc in t.assoc_types.iter_mut() {
+                    shift(&mut assoc.name_span, base);
+                    shift(&mut assoc.span, base);
+                }
+            }
+            ItemData::Impl(t) => {
+                shift(&mut t.self_ty_span, base);
+                generics(&mut t.generics, base);
+                for method in t.methods.iter_mut() {
+                    fn_tree(method, base);
+                }
+                for konst in t.consts.iter_mut() {
+                    const_tree(konst, base);
+                }
+                for assoc in t.assoc_types.iter_mut() {
+                    shift(&mut assoc.span, base);
+                }
+            }
+            ItemData::Mod(m) => {
+                shift(&mut m.name_span, base);
+                if let Some(items) = &mut m.items {
+                    for nested in items.iter_mut() {
+                        item_tree(nested, base);
+                    }
+                }
+            }
+            ItemData::Use(u) => {
+                for leaf in u.leaves.iter_mut() {
+                    shift(&mut leaf.span, base);
+                }
+            }
+            ItemData::Const(c) => const_tree(c, base),
+            ItemData::Macro(_) | ItemData::ExternCrate { .. } | ItemData::Other => {}
         }
     }
     rebase(body, base);
@@ -3654,6 +3772,50 @@ fn fn_tree_of_sig<S: SpanSource>(
     // because nothing downstream then has to know the difference: registration,
     // the call-site instantiation and the body all see one more parameter.
     let mut anonymous: Vec<GenericParamTree> = Vec::new();
+    // An `impl Trait` nested inside a bound (`impl IntoIterator<Item = impl
+    // Into<OsString>>`) is a second anonymous parameter of its own, exactly
+    // as in the parameter position itself: the binding names the fresh
+    // parameter and the nested bounds move onto it. Applied-bound arguments
+    // nest the same way. The span is the outer `impl`'s: bounds carry no
+    // spans of their own here, and the parameter is only ever named by a
+    // diagnostic about the bound as a whole.
+    fn rewrite_bound(bound: BoundTree, anonymous: &mut Vec<GenericParamTree>, span: Span) -> BoundTree {
+        match bound {
+            BoundTree::Assoc { name, bindings } => {
+                let bindings = bindings
+                    .into_iter()
+                    .map(|(n, ty)| match ty {
+                        TySrc::ImplTrait { bounds: inner } => {
+                            let pname = anonymous_param_name(anonymous.len());
+                            let inner_bounds: Vec<BoundTree> =
+                                inner.into_iter().map(|b| rewrite_bound(b, anonymous, span)).collect();
+                            anonymous.push(GenericParamTree { name: pname.clone(), span, bounds: inner_bounds, is_const: false, const_ty: None });
+                            (n, TySrc::Named(pname))
+                        }
+                        other => (n, other),
+                    })
+                    .collect();
+                BoundTree::Assoc { name, bindings }
+            }
+            BoundTree::Applied { name, args } => {
+                let args = args
+                    .into_iter()
+                    .map(|ty| match ty {
+                        TySrc::ImplTrait { bounds: inner } => {
+                            let pname = anonymous_param_name(anonymous.len());
+                            let inner_bounds: Vec<BoundTree> =
+                                inner.into_iter().map(|b| rewrite_bound(b, anonymous, span)).collect();
+                            anonymous.push(GenericParamTree { name: pname.clone(), span, bounds: inner_bounds, is_const: false, const_ty: None });
+                            TySrc::Named(pname)
+                        }
+                        other => other,
+                    })
+                    .collect();
+                BoundTree::Applied { name, args }
+            }
+            other => other,
+        }
+    }
     for arg in &sig.inputs {
         match arg {
             syn::FnArg::Receiver(found) => {
@@ -3669,8 +3831,13 @@ fn fn_tree_of_sig<S: SpanSource>(
             syn::FnArg::Typed(typed) => {
                 let mut tree = param_tree(typed, lines, file);
                 if let syn::Type::ImplTrait(written) = typed.ty.as_ref() {
+                    let span = lines.span_of(written.span(), file);
+                    let bounds: Vec<BoundTree> = written.bounds.iter().map(bound_tree).map(|b| rewrite_bound(b, &mut anonymous, span)).collect();
+                    // Named after the nested parameters the bounds rewrite
+                    // minted: naming it first gave the outer parameter and
+                    // its first nested one the same name, and every later
+                    // reference by name resolved to the wrong slot.
                     let name = anonymous_param_name(anonymous.len());
-                    let bounds = written.bounds.iter().map(bound_tree).collect();
                     anonymous.push(GenericParamTree {
                         name: name.clone(),
                         span: lines.span_of(written.span(), file),
@@ -4092,6 +4259,14 @@ trait SpanSource {
     fn cfg_holds(&self, _cfg: &Cfg) -> bool {
         true
     }
+
+    /// The cfg set items lowered through this source are decided against: a
+    /// real file's set (features included), where a nested item's own
+    /// `#[cfg]` is judged by the same build that filtered the statement.
+    /// `None` is the host set.
+    fn cfg_set(&self) -> Option<&CfgSet> {
+        None
+    }
 }
 
 #[cfg(feature = "syn-frontend")]
@@ -4138,6 +4313,10 @@ impl SpanSource for LineIndex<'_> {
 
     fn cfg_holds(&self, cfg: &Cfg) -> bool {
         self.cfg.holds(cfg)
+    }
+
+    fn cfg_set(&self) -> Option<&CfgSet> {
+        Some(&self.cfg)
     }
 }
 
@@ -4209,6 +4388,227 @@ pub fn parse_items(tokens: &str, at: Span, cfg: &CfgSet) -> Result<Vec<ItemTree>
     // that writes a crate of functions is bounded by the expansion limits.
     let file: syn::File = syn::parse_str(tokens).map_err(|err| err.to_string())?;
     Ok(file.items.iter().filter_map(|item| item_tree_at(item, at, cfg)).collect())
+}
+
+/// One item written in real source text, at real spans: the text is an item's
+/// own bytes (a nested item a body declares), `at` is where those bytes sit in
+/// `at.file`, and the tree's spans are file-absolute. The fast body parser
+/// delegates a nested item here rather than growing a second item grammar: its
+/// span arithmetic is the `syn` line index's, rebased by the item's offset —
+/// the same walk [`parse_body_in`] + [`rebase_body`] apply to a whole body, so
+/// the two front ends build the same tree for the same bytes.
+#[cfg(feature = "syn-frontend")]
+pub fn parse_item_spanned(text: &str, at: Span, cfg: &CfgSet) -> Result<ItemTree, String> {
+    let lines = LineIndex::at(text, true).with_cfg(cfg.clone());
+    let file: syn::File = syn::parse_file(text).map_err(|err| err.to_string())?;
+    let item = file.items.into_iter().next().ok_or_else(|| "no item in the text".to_owned())?;
+    let tree = item_tree_spans(&item, &lines, at.file, cfg).ok_or_else(|| "the item's own `#[cfg]` does not hold".to_owned())?;
+    // One statement in a wrapper body, rebased by the same walk a re-read body
+    // takes, then unwrapped: the offset arithmetic lives in exactly one place.
+    let mut wrap = BodyTree {
+        stmts: vec![StmtTree { span: tree.span, form: StmtForm::Item(Box::new(tree)) }],
+        tail: None,
+    };
+    rebase_body(&mut wrap, at.lo);
+    match wrap.stmts.into_iter().next() {
+        Some(StmtTree { form: StmtForm::Item(tree), .. }) => Ok(*tree),
+        _ => Err("the item did not survive its rebase".to_owned()),
+    }
+}
+
+/// Every item declared inside `body` — in its statements, in the blocks its
+/// expressions carry, and inside those items' own bodies — in source order.
+/// The driver hoists them to the enclosing module (see [`StmtForm::Item`]);
+/// cloning keeps this a read, so the body a caller parsed only to look inside
+/// it can be dropped whole.
+pub fn nested_items(body: &BodyTree) -> Vec<ItemTree> {
+    fn from_item(item: &ItemTree, out: &mut Vec<ItemTree>) {
+        out.push(item.clone());
+        match &item.data {
+            ItemData::Fn(f) => from_body(&f.body, out),
+            ItemData::Struct(_) | ItemData::Enum(_) => {}
+            ItemData::Trait(t) => {
+                for method in &t.methods {
+                    from_body(&method.f.body, out);
+                }
+                for konst in &t.consts {
+                    if let Some(value) = &konst.value {
+                        from_expr(value, out);
+                    }
+                }
+            }
+            ItemData::Impl(t) => {
+                for method in &t.methods {
+                    from_body(&method.body, out);
+                }
+                for konst in &t.consts {
+                    if let Some(value) = &konst.value {
+                        from_expr(value, out);
+                    }
+                }
+            }
+            ItemData::Mod(m) => {
+                if let Some(items) = &m.items {
+                    for nested in items {
+                        from_item(nested, out);
+                    }
+                }
+            }
+            ItemData::Const(c) => {
+                if let Some(value) = &c.value {
+                    from_expr(value, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn from_body(b: &BodyTree, out: &mut Vec<ItemTree>) {
+        for stmt in &b.stmts {
+            match &stmt.form {
+                StmtForm::Item(item) => from_item(item, out),
+                StmtForm::Let(l) => {
+                    if let Some(init) = &l.init {
+                        from_expr(init, out);
+                    }
+                }
+                StmtForm::LetPat(l) => {
+                    from_expr(&l.init, out);
+                    if let Some(otherwise) = &l.otherwise {
+                        from_expr(otherwise, out);
+                    }
+                }
+                StmtForm::Expr(e) => from_expr(e, out),
+                _ => {}
+            }
+        }
+        if let Some(tail) = &b.tail {
+            from_expr(tail, out);
+        }
+    }
+    fn from_expr(e: &ExprTree, out: &mut Vec<ItemTree>) {
+        match &e.kind {
+            ExprKind::Call(c) => {
+                for a in &c.args {
+                    from_expr(a, out);
+                }
+            }
+            ExprKind::Field(f) => from_expr(&f.base, out),
+            ExprKind::StructLit(s) => {
+                for (_, value, _) in &s.fields {
+                    from_expr(value, out);
+                }
+            }
+            ExprKind::Unary(_, inner) => from_expr(inner, out),
+            ExprKind::Binary(_, l, r) => {
+                from_expr(l, out);
+                from_expr(r, out);
+            }
+            ExprKind::Ref { inner, .. } => from_expr(inner, out),
+            ExprKind::Array { elements } => {
+                for a in elements {
+                    from_expr(a, out);
+                }
+            }
+            ExprKind::Tuple(items) => {
+                for a in items {
+                    from_expr(a, out);
+                }
+            }
+            ExprKind::Repeat { value, len, .. } => {
+                from_expr(value, out);
+                from_expr(len, out);
+            }
+            ExprKind::VecLit { elements, repeat } => {
+                for a in elements {
+                    from_expr(a, out);
+                }
+                if let Some(repeat) = repeat {
+                    from_expr(repeat, out);
+                }
+            }
+            ExprKind::Index { base, index } => {
+                from_expr(base, out);
+                from_expr(index, out);
+            }
+            ExprKind::IndexAssign { base, index, value } => {
+                from_expr(base, out);
+                from_expr(index, out);
+                from_expr(value, out);
+            }
+            ExprKind::DerefAssign { place, value } => {
+                from_expr(place, out);
+                from_expr(value, out);
+            }
+            ExprKind::Unsafe(inner) => from_expr(inner, out),
+            ExprKind::Cast(c) => from_expr(&c.value, out),
+            ExprKind::Range { start, end, .. } => {
+                if let Some(x) = start {
+                    from_expr(x, out);
+                }
+                if let Some(x) = end {
+                    from_expr(x, out);
+                }
+            }
+            ExprKind::For(f) => {
+                from_expr(&f.iter, out);
+                from_body(&f.body, out);
+            }
+            ExprKind::MethodCall(m) => {
+                from_expr(&m.receiver, out);
+                for a in &m.args {
+                    from_expr(a, out);
+                }
+            }
+            ExprKind::Closure(c) => from_expr(&c.body, out),
+            ExprKind::Match(m) => {
+                from_expr(&m.scrutinee, out);
+                for arm in &m.arms {
+                    if let Some(guard) = &arm.guard {
+                        from_expr(guard, out);
+                    }
+                    from_expr(&arm.body, out);
+                }
+            }
+            ExprKind::If(i) => {
+                from_expr(&i.cond, out);
+                from_body(&i.then, out);
+                if let Some(otherwise) = &i.otherwise {
+                    from_expr(otherwise, out);
+                }
+            }
+            ExprKind::While(w) => {
+                from_expr(&w.cond, out);
+                from_body(&w.body, out);
+            }
+            ExprKind::Loop(l) => from_body(&l.body, out),
+            ExprKind::Block(b) => from_body(b, out),
+            ExprKind::Return(Some(inner)) => from_expr(inner, out),
+            ExprKind::Try(inner) => from_expr(inner, out),
+            ExprKind::Assign(a) => from_expr(&a.value, out),
+            ExprKind::Macro(m) => {
+                if let Some(first) = &m.first {
+                    from_expr(first, out);
+                }
+                for a in &m.args {
+                    from_expr(a, out);
+                }
+            }
+            ExprKind::Fmt(f) => {
+                if let FmtTarget::Writer(inner) = &f.target {
+                    from_expr(inner, out);
+                }
+                for piece in &f.pieces {
+                    if let FmtPiece::Arg { expr: inner, .. } = piece {
+                        from_expr(inner, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    from_body(body, &mut out);
+    out
 }
 
 #[cfg(feature = "syn-frontend")]
@@ -5200,6 +5600,9 @@ fn ty_src(ty: &syn::Type) -> TySrc {
         // (`dyn Trait + Send`) is a promise about thread safety this build has no
         // trait to check, so it is carried whole and refused by name rather than
         // accepted as a table for the first bound.
+        syn::Type::ImplTrait(written) => {
+            TySrc::ImplTrait { bounds: written.bounds.iter().map(bound_tree).collect() }
+        }
         syn::Type::TraitObject(object) => match object.bounds.first() {
             Some(syn::TypeParamBound::Trait(bound))
                 if object.bounds.len() == 1
@@ -5521,7 +5924,27 @@ fn stmt_tree_inner<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> Stm
                 init: Some(expr_tree(&c.expr, lines, file)),
             })),
         },
-        syn::Stmt::Item(_) => StmtTree { span, form: StmtForm::Unsupported("a nested item".to_owned()) },
+        // An attributed `use` and a `macro_rules!` definition keep the refusal
+        // they had: a block's `use` is block-scoped by construction and a
+        // definition's reach is textual, so hoisting either to the module
+        // would widen it past what the source wrote.
+        syn::Stmt::Item(syn::Item::Use(_)) | syn::Stmt::Item(syn::Item::Macro(_)) => {
+            StmtTree { span, form: StmtForm::Unsupported("a nested item".to_owned()) }
+        }
+        // Every other nested item is carried whole: the driver hoists it to the
+        // enclosing module before derives expand and lowering writes its def
+        // row, so a name it declares resolves exactly as a module item's does
+        // and this statement computes nothing. An item its own `#[cfg]` drops
+        // (`item_tree_spans` says `None`) was filtered by the statement walk
+        // already; anything left that cannot be built keeps the named refusal
+        // rather than a silently dropped definition.
+        syn::Stmt::Item(item) => {
+            let cfg = lines.cfg_set().cloned().unwrap_or_default();
+            match item_tree_spans(item, lines, file, &cfg) {
+                Some(tree) => StmtTree { span, form: StmtForm::Item(Box::new(tree)) },
+                None => StmtTree { span, form: StmtForm::Unsupported("a nested item".to_owned()) },
+            }
+        }
         syn::Stmt::Expr(expr, _) => StmtTree { span, form: StmtForm::Expr(expr_tree(expr, lines, file)) },
         syn::Stmt::Macro(m) => StmtTree {
             span,
@@ -5869,7 +6292,18 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                     syn::Pat::Type(annotated) => (annotated.pat.as_ref(), Some(ty_src(&annotated.ty))),
                     other => (other, None),
                 };
-                let syn::Pat::Ident(binding) = pat else {
+                // `|&x|` / `|&mut x|`: a reference pattern over one binding
+                // is the copied pointee under that name; any other pattern
+                // (a tuple, a struct, a reference to a pattern) is refused.
+                let (deref, ref_mutable) = match pat {
+                    syn::Pat::Reference(reference) => (true, reference.mutability.is_some()),
+                    _ => (false, false),
+                };
+                let inner = match pat {
+                    syn::Pat::Reference(reference) => reference.pat.as_ref(),
+                    other => other,
+                };
+                let syn::Pat::Ident(binding) = inner else {
                     return ExprTree {
                         span,
                         kind: ExprKind::Unsupported(format!("the closure parameter `{}`", quote::quote!(#pat))),
@@ -5883,7 +6317,8 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                 }
                 params.push(ClosureParamTree {
                     name: binding.ident.to_string(),
-                    mutable: binding.mutability.is_some(),
+                    mutable: binding.mutability.is_some() || ref_mutable,
+                    deref,
                     ty,
                     span: lines.span_of(binding.ident.span(), file),
                 });
@@ -7570,6 +8005,14 @@ impl BuiltinExpansion {
                 // resolved where the block's scope is built.
                 StmtForm::Use(leaves) => {
                     stmts.push(StmtTree { span: stmt.span, form: StmtForm::Use(leaves.clone()) })
+                }
+                // A nested item arrives whole for the same reason: the driver
+                // hoists its definition to the enclosing module and expands
+                // that copy's body there, so this statement's own copy is
+                // carried without expansion — nothing downstream of the
+                // checker reads it.
+                StmtForm::Item(item) => {
+                    stmts.push(StmtTree { span: stmt.span, form: StmtForm::Item(item.clone()) })
                 }
                 StmtForm::Unsupported(what) => {
                     stmts.push(StmtTree { span: stmt.span, form: StmtForm::Unsupported(what.clone()) })

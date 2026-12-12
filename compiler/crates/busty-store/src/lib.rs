@@ -399,6 +399,14 @@ pub enum Intrinsic {
     /// address in lowercase hex, no leading zeros. Appended so no existing
     /// id moves.
     WritePtr,
+    /// `SplitBy::next(&mut self) -> Option<&str>`: the segment up to the next
+    /// char the predicate accepts, advancing the iterator past it. Appended at
+    /// the end so no existing variant's discriminant moves.
+    SplitPredNext,
+    /// `env::args_os()`: the process's arguments as a materialised
+    /// `Vec<OsString>` (this build's iterator shape, as a chain's source is).
+    /// Appended so no existing variant's discriminant moves.
+    ArgsOs,
 }
 
 impl Intrinsic {
@@ -545,6 +553,8 @@ impl Intrinsic {
             90 => Intrinsic::CowOwned,
             91 => Intrinsic::StrFromUtf8Unchecked,
             92 => Intrinsic::WritePtr,
+            93 => Intrinsic::SplitPredNext,
+            94 => Intrinsic::ArgsOs,
             _ => return None,
         })
     }
@@ -590,6 +600,9 @@ pub struct Prelude {
     /// `std::str::Split`: what `split(char)` answers, and the type `next` is
     /// found on.
     pub split: DefId,
+    /// `std::str::SplitBy`: what `split(predicate)` answers, carrying the
+    /// predicate as a function pointer beside the walked text.
+    pub split_by: DefId,
     /// `std::iter::once`: the one-item vector a build script chains with, and a
     /// call the checker rewrites rather than a body it checks.
     pub iter_once: DefId,
@@ -862,6 +875,11 @@ pub enum ElemTy {
     /// body reaches MIR.
     IntVar(u32),
     FloatVar(u32),
+    /// An associated type as an element: `Option<Self::Item>` in a trait
+    /// signature (`Iterator::next`), by its projection row. It exists only in
+    /// templates; instantiation substitutes the binding (or the `OptRef` it
+    /// becomes when the binding is a reference), so nothing downstream sees one.
+    Assoc(u32),
 }
 
 impl ElemTy {
@@ -877,6 +895,7 @@ impl ElemTy {
             Ty::Str => Some(ElemTy::Str),
             Ty::IntVar(index) => Some(ElemTy::IntVar(index)),
             Ty::FloatVar(index) => Some(ElemTy::FloatVar(index)),
+            Ty::Assoc(index) => Some(ElemTy::Assoc(index)),
             _ => None,
         }
     }
@@ -892,6 +911,7 @@ impl ElemTy {
             ElemTy::Str => Ty::Str,
             ElemTy::IntVar(index) => Ty::IntVar(index),
             ElemTy::FloatVar(index) => Ty::FloatVar(index),
+            ElemTy::Assoc(index) => Ty::Assoc(index),
         }
     }
 
@@ -1090,6 +1110,13 @@ pub enum Ty {
     /// what a source-level reference to a builtin container becomes, and it
     /// unifies with itself by pointee row, which is why a signature may carry one.
     RefTo { pointee: u32, mutable: bool },
+    /// An opaque `impl Trait` return type, by its row in the resolver's
+    /// opaque table: the concrete type the declaring body's tail answers,
+    /// settled when that body is checked. It exists in signatures between
+    /// registration and that settle; a checked body whose types still name
+    /// one (a caller checked before its callee settled, which the item pass
+    /// retries rather than compiles) never reaches MIR.
+    Opaque(u32),
 }
 
 impl Ty {
@@ -1156,6 +1183,7 @@ impl Ty {
             Ty::Dyn { mutable: false, owned: false, .. } => "&dyn {trait}".to_owned(),
             Ty::Dyn { mutable: true, owned: false, .. } => "&mut dyn {trait}".to_owned(),
             Ty::Dyn { owned: true, .. } => "Box<dyn {trait}>".to_owned(),
+            Ty::Opaque(_) => "impl Trait".to_owned(),
         }
     }
 
@@ -1264,6 +1292,10 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) -> 
         | Ty::ConstParam(_) => 8,
         Ty::ParamRef { .. } | Ty::GenRef { .. } | Ty::AppRef { .. } => 8,
         Ty::Assoc(_) | Ty::AssocRef { .. } => 8,
+        // An opaque type is settled to its concrete tail type before any
+        // layout is taken of it; an unsettled one reads a word here exactly
+        // as the other open types do, and no checked body may carry one on.
+        Ty::Opaque(_) => 8,
     }
 }
 
@@ -2062,7 +2094,7 @@ mod tests {
             assert_eq!(intrinsic.code(), code, "{intrinsic:?} reports a code from_code does not read back");
             code += 1;
         }
-        assert_eq!(code, 93, "the intrinsic table has {code} codes; a new one takes the next number at the end");
+        assert_eq!(code, 95, "the intrinsic table has {code} codes; a new one takes the next number at the end");
     }
 
     #[test]
