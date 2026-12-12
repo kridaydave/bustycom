@@ -1799,6 +1799,16 @@ pub mod __busty_alloc_crate {
 
     pub mod boxed {}
 
+    /// `alloc::rc`: the `Rc` and `Weak` the `std` splice declares, reached
+    /// through the `alloc` crate a crate binds with `extern crate alloc;`. The
+    /// two names are re-exports, not a second model: one `Rc` in this build, and
+    /// both spellings resolve to it. proc-macro2 writes `use alloc::rc::Rc;` at
+    /// `src/marker.rs:1`, which is the import this path exists for.
+    pub mod rc {
+        pub use crate::std::rc::Rc;
+        pub use crate::std::rc::Weak;
+    }
+
     /// `alloc::fmt`: the formatter surface re-exported from `core::fmt`, which
     /// is where this build declares it. heck's wrappers write through it.
     pub mod fmt {
