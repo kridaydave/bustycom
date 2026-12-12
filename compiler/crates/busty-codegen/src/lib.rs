@@ -300,7 +300,11 @@ impl<'a> CodegenItem<'a> {
             // arrived here means this compiler failed to.
             | Ty::ArrayParam { .. }
             | Ty::Const(_)
-            | Ty::ConstParam(_) => "i32".to_owned(),
+            | Ty::ConstParam(_)
+            // An opaque type reaching codegen unsettled is the same class of
+            // bug: the item pass retries a body that met one, and a body
+            // still carrying one after its retries is refused upstream.
+            | Ty::Opaque(_) => "i32".to_owned(),
         }
     }
 
@@ -1236,13 +1240,18 @@ impl LlvmBackend {
                 let Some(Ty::Int(int)) = operand_ty(item, value) else { continue };
                 let bits = int.bits();
                 let declaration = match op {
-                    IntMethod::CheckedAdd | IntMethod::CheckedSub | IntMethod::CheckedMul => {
+                    IntMethod::CheckedAdd
+                    | IntMethod::CheckedSub
+                    | IntMethod::CheckedMul
+                    | IntMethod::SaturatingAdd
+                    | IntMethod::SaturatingSub
+                    | IntMethod::SaturatingMul => {
                         let step = match (op, int.signed()) {
-                            (IntMethod::CheckedAdd, true) => "sadd",
-                            (IntMethod::CheckedAdd, false) => "uadd",
-                            (IntMethod::CheckedSub, true) => "ssub",
-                            (IntMethod::CheckedSub, false) => "usub",
-                            (IntMethod::CheckedMul, true) => "smul",
+                            (IntMethod::CheckedAdd, true) | (IntMethod::SaturatingAdd, true) => "sadd",
+                            (IntMethod::CheckedAdd, false) | (IntMethod::SaturatingAdd, false) => "uadd",
+                            (IntMethod::CheckedSub, true) | (IntMethod::SaturatingSub, true) => "ssub",
+                            (IntMethod::CheckedSub, false) | (IntMethod::SaturatingSub, false) => "usub",
+                            (IntMethod::CheckedMul, true) | (IntMethod::SaturatingMul, true) => "smul",
                             _ => "umul",
                         };
                         format!(
@@ -1624,12 +1633,24 @@ impl LlvmBackend {
         }
 
         let is_main = item.symbol == "main";
-        let params: Vec<String> = (0..item.mir.params)
+        // The generated `main` captures the process's argument table into
+        // module globals (`env::args_os` reads them; a library item in
+        // another module references the same names and resolves at link).
+        if is_main {
+            ir.push_str("@busty_argc = global i32 0\n@busty_argv = global ptr null\n");
+        }
+        let params: Vec<String> = match is_main {
+            true => vec![
+                "i32 noundef %busty_argc_in".to_owned(),
+                "ptr noundef %busty_argv_in".to_owned(),
+            ],
+            false => (0..item.mir.params)
             .map(|index| {
                 let ty = item.mir.locals.get(index as usize).copied().unwrap_or(Ty::Unit);
                 format!("{} noundef %p{index}", item.llvm(ty))
             })
-            .collect();
+            .collect()
+        };
         // `main` returns `int` to the C runtime whatever this compiler's `()` is:
         // a `void main` would leave the exit status to whatever the caller's
         // register held.
@@ -1652,6 +1673,13 @@ impl LlvmBackend {
                 continue;
             }
             ir.push_str(&format!("  store {ty} %p{index}, ptr %l{index}\n"));
+        }
+        // After the allocas and the parameter spills: the capture is the
+        // entry block's own work, and llc keeps the incoming values in
+        // their spill slots by the time it gets here.
+        if is_main {
+            ir.push_str("  store i32 %busty_argc_in, ptr @busty_argc\n");
+            ir.push_str("  store ptr %busty_argv_in, ptr @busty_argv\n");
         }
         // A vector, a string or an option local starts empty: no buffer, no length,
         // no capacity, and `None`. That is what makes a free of one that a path
@@ -2624,6 +2652,8 @@ impl LlvmBackend {
                         ir.push_str(&format!("  %{filled} = insertvalue {option} %{tagged}, {payload_ty} {payload}, 1\n",
                             payload_ty = match dest_ty {
                                 Ty::Option { elem } => item.llvm(elem.ty()),
+                                // An `OptRef` is `{ i1, ptr }`: its payload is the address.
+                                Ty::OptRef { .. } => "ptr".to_owned(),
                                 _ => return Err(format!("`Some` into a `{}`", dest_ty.name())),
                             }));
                         ir.push_str(&format!("  store {option} %{filled}, ptr %l{}\n", dest.0));
@@ -2810,7 +2840,9 @@ impl LlvmBackend {
                                 | Intrinsic::Utf8ValidUpTo
                                 | Intrinsic::EnvVar
                                 | Intrinsic::EnvVarOs
+                                | Intrinsic::ArgsOs
                                 | Intrinsic::SplitNext
+                                | Intrinsic::SplitPredNext
                                 | Intrinsic::StrEq
                                 | Intrinsic::StrCmp
                                 | Intrinsic::StrParseInt
@@ -5056,11 +5088,14 @@ fn emit_str_test(
     ir: &mut String,
 ) -> Result<(), String> {
     let (text_data, text_len, text_ty) = sequence_parts_of_value(item, base, temps, ir)?;
-    if !matches!(text_ty, Ty::Str) {
+    // A byte slice is the same two words a `&str` is, and the kernel reads
+    // bytes either way: `&[u8]`'s `starts_with` is the string test.
+    let is_bytes = |ty: Ty| matches!(ty, Ty::Str | Ty::Slice { elem: ElemTy::Int(IntTy::U8), .. });
+    if !is_bytes(text_ty) {
         return Err(format!("a text test on a `{}`", text_ty.name()));
     }
     let (pat_data, pat_len, pat_ty) = sequence_parts_of_value(item, pat, temps, ir)?;
-    if !matches!(pat_ty, Ty::Str) {
+    if !is_bytes(pat_ty) {
         return Err(format!("a text-test pattern `{}`", pat_ty.name()));
     }
     let hit = temps.next();
@@ -6062,6 +6097,72 @@ fn int_method(
             let ok = temps.next();
             ir.push_str(&format!("  %{ok} = xor i1 %{overflowed}, true\n"));
             wrap_option(temps, ir, &llvm_ty, &ok, &result)
+        }
+        IntMethod::SaturatingAdd | IntMethod::SaturatingSub | IntMethod::SaturatingMul => {
+            let arg = typed_arg.ok_or_else(|| "a saturating binary method with no argument".to_owned())?;
+            let step = match (op, int.signed()) {
+                (IntMethod::SaturatingAdd, true) => "sadd",
+                (IntMethod::SaturatingAdd, false) => "uadd",
+                (IntMethod::SaturatingSub, true) => "ssub",
+                (IntMethod::SaturatingSub, false) => "usub",
+                (IntMethod::SaturatingMul, true) => "smul",
+                _ => "umul",
+            };
+            let pair = temps.next();
+            ir.push_str(&format!(
+                "  %{pair} = call {{ {llvm_ty}, i1 }} @llvm.{step}.with.overflow.i{bits}({llvm_ty} {value}, {llvm_ty} {arg})\n"
+            ));
+            let result = temps.next();
+            ir.push_str(&format!("  %{result} = extractvalue {{ {llvm_ty}, i1 }} %{pair}, 0\n"));
+            let overflowed = temps.next();
+            ir.push_str(&format!("  %{overflowed} = extractvalue {{ {llvm_ty}, i1 }} %{pair}, 1\n"));
+            // The clamp: the extreme the unclamped result overshot toward.
+            // Unsigned addition and multiplication overshoot only upward,
+            // subtraction only downward; signed, the direction is the
+            // operands' sign pattern (multiplication takes both).
+            let (hi, lo) = if int.signed() {
+                let half = 1i128.checked_shl(bits - 1);
+                match half {
+                    Some(half) => ((half - 1).to_string(), (-half).to_string()),
+                    None => (i128::MAX.to_string(), i128::MIN.to_string()),
+                }
+            } else {
+                ("-1".to_owned(), "0".to_owned())
+            };
+            let clamped = if int.signed() {
+                let positive = temps.next();
+                match op {
+                    IntMethod::SaturatingAdd => {
+                        ir.push_str(&format!("  %{positive} = icmp sgt {llvm_ty} {value}, 0\n"));
+                    }
+                    IntMethod::SaturatingSub => {
+                        ir.push_str(&format!("  %{positive} = icmp sge {llvm_ty} {value}, 0\n"));
+                    }
+                    _ => {
+                        let neg_value = temps.next();
+                        ir.push_str(&format!("  %{neg_value} = icmp slt {llvm_ty} {value}, 0\n"));
+                        let neg_arg = temps.next();
+                        ir.push_str(&format!("  %{neg_arg} = icmp slt {llvm_ty} {arg}, 0\n"));
+                        ir.push_str(&format!("  %{positive} = xor i1 %{neg_value}, %{neg_arg}\n"));
+                        let picked = temps.next();
+                        ir.push_str(&format!("  %{picked} = select i1 %{positive}, {llvm_ty} {lo}, {llvm_ty} {hi}\n"));
+                        let temp = temps.next();
+                        ir.push_str(&format!("  %{temp} = select i1 %{overflowed}, {llvm_ty} %{picked}, {llvm_ty} %{result}\n"));
+                        return Ok(format!("%{temp}"));
+                    }
+                }
+                let picked = temps.next();
+                ir.push_str(&format!("  %{picked} = select i1 %{positive}, {llvm_ty} {hi}, {llvm_ty} {lo}\n"));
+                format!("%{picked}")
+            } else {
+                let extreme = if op == IntMethod::SaturatingSub { &lo } else { &hi };
+                let picked = temps.next();
+                ir.push_str(&format!("  %{picked} = add {llvm_ty} 0, {extreme}\n"));
+                format!("%{picked}")
+            };
+            let temp = temps.next();
+            ir.push_str(&format!("  %{temp} = select i1 %{overflowed}, {llvm_ty} {clamped}, {llvm_ty} %{result}\n"));
+            Ok(format!("%{temp}"))
         }
         IntMethod::CheckedDiv => {
             let arg = typed_arg.ok_or_else(|| "a checked division with no divisor".to_owned())?;
@@ -7697,7 +7798,7 @@ mod tests {
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("@.str.0 = private unnamed_addr constant [7 x i8] c\"hello\\0A\\00\""), "{text}");
         assert!(text.contains("declare i32 @printf(ptr noundef, ...)"), "{text}");
-        assert!(text.contains("define i32 @main()"), "{text}");
+        assert!(text.contains("define i32 @main(i32 noundef %busty_argc_in, ptr noundef %busty_argv_in)"), "{text}");
         assert!(text.contains("ret i32 0"), "{text}");
         assert!(!text.contains("@llvm.module.flags"), "nothing of the last item survives into the next module");
     }

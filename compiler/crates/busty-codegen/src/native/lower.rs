@@ -1413,8 +1413,10 @@ fn instr_dest_ty(ins: &Instr) -> Option<(&str, &Ty)> {
     }
 }
 fn emit_prologue_params(ctx: &mut FnCtx, def: &Define, ret_agg: bool) -> Result<(),String> {
-    if def.name == "main" {
-        // C main: ignore argc/argv (params empty in this emitter)
+    if def.name == "main" && def.params.iter().all(|(_, name)| name.is_empty()) {
+        // C main with no declared parameters: nothing to spill. A `main`
+        // that declares its argc/argv (the generated capture below) takes
+        // the ordinary path and its incoming registers are stored.
         return Ok(());
     }
     let mut gp = 0usize; let mut xp = 0usize;

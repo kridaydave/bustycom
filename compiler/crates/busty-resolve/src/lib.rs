@@ -255,6 +255,31 @@ pub struct AssocBound {
     pub ty: Ty,
 }
 
+/// One bound an opaque `impl Trait` return type was written with, resolved:
+/// the trait, any type arguments it was applied to (`Into<U>`), and any
+/// associated bindings it carried (`Iterator<Item = u8>`). The checker
+/// validates the concrete tail type against each when the opaque settles.
+#[derive(Clone, Debug)]
+pub struct OpaqueBound {
+    pub trait_def: DefId,
+    pub assoc: Vec<(String, Ty)>,
+    pub args: Vec<Ty>,
+    /// `impl Fn(i64) -> i64`: the call trait and signature the concrete
+    /// closure must answer. `trait_def` is unused (0) on such a bound.
+    pub call: Option<CallBound>,
+}
+
+/// One opaque `impl Trait` return type: the item that declares it, the
+/// bounds it was written with, where it was written (the settle check
+/// reports there), and the concrete type its body's tail settled it to.
+#[derive(Clone, Debug)]
+pub struct OpaqueInfo {
+    pub owner: DefId,
+    pub bounds: Vec<OpaqueBound>,
+    pub span: Span,
+    pub settled: Option<Ty>,
+}
+
 /// A call-trait bound as a signature: `Fn(u8) -> u8` is `Fn` with
 /// `fn(u8) -> u8`.
 #[derive(Clone, Debug, PartialEq)]
@@ -549,6 +574,12 @@ pub struct Builtins {
     /// multi-scalar expansions this answer cannot spell.
     pub char_lower: Option<DefId>,
     pub char_upper: Option<DefId>,
+    /// `core::fmt::{is_lowercase_char, is_uppercase_char, is_alphanumeric_char}`:
+    /// the floor's case predicates, called by the checker for
+    /// `char::is_lowercase` / `is_uppercase` / `is_alphanumeric`.
+    pub char_is_lower: Option<DefId>,
+    pub char_is_upper: Option<DefId>,
+    pub char_is_alphanumeric: Option<DefId>,
 }
 
 impl Builtins {
@@ -997,6 +1028,11 @@ pub struct Resolution {
     /// Applied types whose arguments are still open: `Pair<?0>` inside a body the
     /// checker has not finalised. Indices are [`Ty::App`] values.
     pub apps: Vec<(DefId, Box<[Ty]>)>,
+    /// Every opaque `impl Trait` return type in the crate, by the index
+    /// [`Ty::Opaque`] carries: the bounds it was written with, and the
+    /// concrete type its declaring body's tail settled it to, once that
+    /// body has been checked.
+    pub opaques: Vec<OpaqueInfo>,
     app_by_def: HashMap<DefId, HashMap<Box<[Ty]>, u32>>,
     /// The instantiation cache: a template and an argument tuple name one clone.
     clones: HashMap<DefId, HashMap<Box<[Ty]>, DefId>>,
@@ -1327,8 +1363,28 @@ impl Resolution {
                     false => format!("&{pointee}"),
                 }
             }
+            // A settled opaque is named by the type it settled to; an
+            // unsettled one keeps the spelling the source wrote.
+            Ty::Opaque(id) => match self.opaques.get(id as usize).and_then(|info| info.settled) {
+                Some(ty) => self.ty_name(ty),
+                None => "impl Trait".to_owned(),
+            },
             other => other.name(),
         }
+    }
+
+    /// The opaque row `def`'s return type carries, when `def` declares one:
+    /// the item pass checks such owners first so their concrete type is
+    /// settled before a caller's body reads it.
+    pub fn opaque_of(&self, def: DefId) -> Option<u32> {
+        self.opaques.iter().position(|info| info.owner == def).map(|id| id as u32)
+    }
+
+    /// Whether any opaque return type is still waiting for its declaring
+    /// body to be checked. The item pass retries a body that met one rather
+    /// than compiling it against a type nobody has named yet.
+    pub fn has_unsettled_opaque(&self) -> bool {
+        self.opaques.iter().any(|info| info.settled.is_none())
     }
 
     /// The method or associated function `name` on `self_def`, if the crate has
@@ -2430,8 +2486,12 @@ impl Resolution {
         // `I: IntoIterator<Item = T>` against the shapes this build iterates: the
         // item is the element, and no impl row exists to say so.
         if let Some(trait_def) = trait_def {
+            // The materialised iterator a chain builds is the vector it
+            // collected into, so `Iterator` on that vector carries the same
+            // item `IntoIterator` does: the element, by value.
             let is_into_iter = self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "IntoIterator");
-            if is_into_iter && name == "Item" {
+            let is_iter = self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "Iterator");
+            if (is_into_iter || is_iter) && name == "Item" {
                 if let Some(item) = self.builtin_iter_item(self_ty) {
                     return vec![item];
                 }
@@ -2538,6 +2598,26 @@ impl Resolution {
         // is the same list `builtin_iter_item` yields items for.
         if self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "IntoIterator") {
             return self.builtin_iter_item(ty).is_some();
+        }
+        // `Iterator` likewise: the vector a chain collects into is this
+        // build's materialised iterator, so it implements the trait its
+        // consumers (`next`, the adapters) are answered from.
+        if self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "Iterator") {
+            return self.builtin_iter_item(ty).is_some();
+        }
+        // `Cow<str>: Display`: the checker's `CowView` answers a format
+        // argument holding one, and no declared body can write that view,
+        // so the impl is answered here beside the iterator shapes — an
+        // opaque `impl Display` whose concrete type is a `Cow<str>` (the
+        // shape `to_string_lossy` hands back) settles against it.
+        if self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "Display") {
+            if let Some(cow) = self.builtins.cow {
+                if let Some((template, args)) = self.decompose(ty) {
+                    if template == cow && args.len() == 1 && args[0] == Ty::Str {
+                        return true;
+                    }
+                }
+            }
         }
         // The conversion traits' blanket impls, which no crate writes and the
         // floor does not spell: `Into` is `From` read backwards, `From` is
@@ -3103,12 +3183,16 @@ impl Resolution {
             }
             for binding in &param.assoc {
                 let found = self.assoc_unique(store, self.representative_arg(*arg), binding.trait_def, &binding.name);
-                let same = found.is_some_and(|found| self.representative_arg(found) == self.representative_arg(binding.ty));
+                // The binding's type is written in the template's own
+                // parameter space (`Item = T`): judged under the
+                // instantiation's arguments, not as spelled.
+                let want = self.subst_shape(store, binding.ty, args);
+                let same = found.is_some_and(|found| self.representative_arg(found) == self.representative_arg(want));
                 // One break, one diagnostic: the same instantiation is reached from
                 // the call and from the type it names.
                 let key = (*arg, binding.trait_def, binding.name.clone());
                 if !same && self.reported_assoc.as_ref() != Some(&key) {
-                    broken.push((*arg, binding.trait_def, binding.name.clone(), binding.ty, found));
+                    broken.push((*arg, binding.trait_def, binding.name.clone(), want, found));
                 }
             }
         }
@@ -3149,6 +3233,16 @@ impl Resolution {
                         // instantiation impossible rather than silently wrong.
                         _ => None,
                     },
+                };
+            }
+            // A settled opaque stands for its concrete type under every
+            // substitution; an unsettled one stays opaque (its owner is
+            // non-generic, so no argument could change it either way).
+            Ty::Opaque(id) => {
+                let settled = self.opaques.get(id as usize).and_then(|info| info.settled);
+                return match settled {
+                    Some(ty) => self.subst_ty(store, ty, args),
+                    None => Some(Ty::Opaque(id)),
                 };
             }
             _ => {}
@@ -3241,6 +3335,20 @@ impl Resolution {
                 }
                 mapped.ret = self.subst_ty(store, sig.ret, args)?;
                 Some(Ty::FnPtr(store.intern_fn_ptr(mapped)))
+            }
+            // An option substitutes its payload: `Option<Self::Item>` under
+            // an instantiation is the option of the binding, and a binding
+            // that is a reference makes it the `OptRef` shape (`&OsStr` has
+            // no element type). Other containers' elements are not
+            // substituted here; no signature names one yet.
+            Ty::Option { elem } => {
+                let inner = self.subst_ty(store, elem.ty(), args)?;
+                match inner {
+                    Ty::Ref { def, mutable } => Some(Ty::OptRef { elem: ElemTy::Adt(def), mutable }),
+                    Ty::PrimRef { elem, mutable } => Some(Ty::OptRef { elem, mutable }),
+                    Ty::Assoc(id) => Some(Ty::Option { elem: ElemTy::Assoc(id) }),
+                    other => ElemTy::of(other).map(|elem| Ty::Option { elem }),
+                }
             }
             // A tuple substitutes element by element and re-interns, so
             // `fn first<T>(p: (T, u8)) -> T` is one signature per `T`.
@@ -6054,6 +6162,7 @@ pub fn register(
         places: Vec::new(),
         unit_structs: Vec::new(),
         enum_variants: Vec::new(),
+        opaques: Vec::new(),
         statics: Vec::new(),
         generics: Table::new(),
         instances: Instances::new(),
@@ -6297,7 +6406,7 @@ pub fn register(
         let span = store.defs.get(*def as usize).map(|row| Span::new(row.file, row.span_lo, 0)).unwrap_or(Span::DUMMY);
         let params = res.params(*def).to_vec();
         let scope = Scope::plain(&params, None);
-        if let Some(sig) = signature_of(store, &mut res, *module, f, None, &scope, span, diags) {
+        if let Some(sig) = signature_of(store, &mut res, *module, *def, f, None, &scope, span, diags) {
             res.sigs.push(*def, sig);
         }
     }
@@ -6767,6 +6876,7 @@ enum FieldCopy {
 fn copyable_field(store: &Store, res: &Resolution, def: DefId, ty: Ty, args: &[Ty], params: &[GenericParam]) -> FieldCopy {
     match ty {
         Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Float(_) | Ty::Unit | Ty::Never | Ty::Str => FieldCopy::Copy,
+        Ty::Opaque(_) => FieldCopy::Unreadable("an opaque `impl Trait` type".to_owned()),
         Ty::Assoc(_) | Ty::AssocRef { .. } => FieldCopy::NotCopy,
         // A shared borrow is a value with no owner; a mutable one is not `Copy` in
         // rustc either, and two `&mut` to one place is the aliasing rule the marker
@@ -6889,6 +6999,9 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     let chars = lookup(res, &["core", "str", "Chars"]);
     let char_lower = lookup_value(res, &["core", "fmt", "lower_char"]);
     let char_upper = lookup_value(res, &["core", "fmt", "upper_char"]);
+    let char_is_lower = lookup_value(res, &["core", "fmt", "is_lowercase_char"]);
+    let char_is_upper = lookup_value(res, &["core", "fmt", "is_uppercase_char"]);
+    let char_is_alphanumeric = lookup_value(res, &["core", "fmt", "is_alphanumeric_char"]);
     res.builtins.ordering = ordering;
     res.builtins.arc = arc;
     res.builtins.mutex = mutex;
@@ -6905,6 +7018,9 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     res.builtins.chars = chars;
     res.builtins.char_lower = char_lower;
     res.builtins.char_upper = char_upper;
+    res.builtins.char_is_lower = char_is_lower;
+    res.builtins.char_is_upper = char_is_upper;
+    res.builtins.char_is_alphanumeric = char_is_alphanumeric;
 }
 
 /// One item's shape before its field types are resolved.
@@ -8072,6 +8188,10 @@ fn len_body_inner(
             StmtForm::Use(_) => {
                 return Err(LenMiss::Refused("a `use` in a constant block".to_owned()));
             }
+            // A nested item computes nothing here: its definition was hoisted
+            // to the module, and a name it declares is read through that
+            // module-level item like any other.
+            StmtForm::Item(_) => {}
             StmtForm::Unsupported(what) => {
                 return Err(LenMiss::Refused(format!("{what} in a constant block")));
             }
@@ -8955,6 +9075,17 @@ fn ty_of(
             );
             None
         }
+        // `impl Trait` reaches here from every position but a function's
+        // return type (registration reads that one itself, below): rustc
+        // refuses it in a field, a `let` and an alias alike, by name.
+        TySrc::ImplTrait { .. } => {
+            diags.error(
+                Code::UNSUPPORTED,
+                span,
+                format!("{what} is the type `impl Trait`, which only a function's return type may name in this build"),
+            );
+            None
+        }
     }
 }
 
@@ -9381,6 +9512,7 @@ fn signature_of(
     store: &mut Store,
     res: &mut Resolution,
     module: ModuleId,
+    owner: DefId,
     f: &FnTree,
     receiver: Option<Ty>,
     scope: &Scope<'_>,
@@ -9404,7 +9536,63 @@ fn signature_of(
         )?;
         params.push(ty);
     }
-    let ret = ty_of(store, res, module, &f.ret, scope, &format!("the return type of `{}`", f.name), f.name_span, diags)?;
+    // `-> impl Trait`: an opaque type the tail of this body's check settles.
+    // The bounds are resolved here, in the item's own scope, exactly as a
+    // generic parameter's are (the same `apply_bound` walk), and carried on
+    // the opaque row for the settle check. A generic item's tail type
+    // depends on its arguments, which one settled row cannot name, so it is
+    // refused by name rather than settled to whichever instantiation was
+    // checked first. Lifetimes are erased here as everywhere.
+    let ret = match &f.ret {
+        TySrc::ImplTrait { bounds } => {
+            if scope.params.iter().any(|param| !param.name.starts_with('\'')) {
+                refusal(diags, f.name_span, "an opaque `impl Trait` return type on a generic item");
+                return None;
+            }
+            let mut resolved: Vec<OpaqueBound> = Vec::new();
+            for bound in bounds {
+                match bound {
+                    BoundTree::Lifetime(_) | BoundTree::Static => {}
+                    BoundTree::Call { .. } => {
+                        let mut plain: Vec<DefId> = Vec::new();
+                        let mut markers: Vec<String> = Vec::new();
+                        let mut call: Option<CallBound> = None;
+                        let mut assoc: Vec<AssocBound> = Vec::new();
+                        let mut applied: Vec<(DefId, Vec<Ty>)> = Vec::new();
+                        apply_bound(store, res, module, scope.params, scope.self_ty, f.name_span, bound, &mut plain, &mut markers, &mut call, &mut assoc, &mut applied, diags);
+                        if let Some(call) = call {
+                            resolved.push(OpaqueBound { trait_def: 0, assoc: Vec::new(), args: Vec::new(), call: Some(call) });
+                        }
+                    }
+                    _ => {
+                        let mut plain: Vec<DefId> = Vec::new();
+                        let mut markers: Vec<String> = Vec::new();
+                        let mut call: Option<CallBound> = None;
+                        let mut assoc: Vec<AssocBound> = Vec::new();
+                        let mut applied: Vec<(DefId, Vec<Ty>)> = Vec::new();
+                        apply_bound(store, res, module, scope.params, scope.self_ty, f.name_span, bound, &mut plain, &mut markers, &mut call, &mut assoc, &mut applied, diags);
+                        for def in plain {
+                            resolved.push(OpaqueBound {
+                                trait_def: def,
+                                assoc: assoc.iter().filter(|entry| entry.trait_def == def).map(|entry| (entry.name.clone(), entry.ty)).collect(),
+                                args: applied.iter().find(|(applied_def, _)| *applied_def == def).map(|(_, args)| args.clone()).unwrap_or_default(),
+                                call: None,
+                            });
+                        }
+                        for marker in markers {
+                            if let Some(def) = res.builtin_trait_def(&marker) {
+                                resolved.push(OpaqueBound { trait_def: def, assoc: Vec::new(), args: Vec::new(), call: None });
+                            }
+                        }
+                    }
+                }
+            }
+            let id = res.opaques.len() as u32;
+            res.opaques.push(OpaqueInfo { owner, bounds: resolved, span: f.name_span, settled: None });
+            Ty::Opaque(id)
+        }
+        _ => ty_of(store, res, module, &f.ret, scope, &format!("the return type of `{}`", f.name), f.name_span, diags)?,
+    };
     let ref_return = matches!(ret, Ty::Ref { .. } | Ty::ParamRef { .. }) && !matches!(receiver, Some(Ty::Ref { .. }));
     if ref_return || matches!(ret, Ty::Slice { .. }) {
         // A function returning a reference is a lifetime-annotated program, and
@@ -10044,14 +10232,18 @@ fn register_impl(
                 ) else {
                     return;
                 };
-                // A binding that borrows would make a `: 'static` promise on the
+                // A binding that borrows makes a `: 'static` promise on the
                 // declaration untrue, and rustc asks for a lifetime parameter to
                 // write one. Refused by name so the promise this build checks
-                // stays one it can keep.
-                if matches!(
-                    ty,
-                    Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::Slice { .. } | Ty::Str | Ty::AssocRef { .. }
-                ) {
+                // stays one it can keep — but only where the declaration
+                // actually promises it: `Iterator`'s `Item = &'s OsStr` carries
+                // no such bound, and the borrow is an ordinary binding there.
+                if declared.static_bound
+                    && matches!(
+                        ty,
+                        Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::Slice { .. } | Ty::Str | Ty::AssocRef { .. }
+                    )
+                {
                     refusal(diags, assoc.span, &format!("a reference as an associated type binding (`type {} = …`)", assoc.name));
                     return;
                 }
@@ -10321,7 +10513,7 @@ fn register_impl(
             }
         }
         let method_scope = Scope { params: &method_params, self_ty: Some(self_ty), self_trait: trait_def, bindings: &bindings };
-        let Some(sig) = signature_of(store, res, module, f, receiver_ty, &method_scope, span, diags) else { continue };
+        let Some(sig) = signature_of(store, res, module, def, f, receiver_ty, &method_scope, span, diags) else { continue };
         res.generics.push(def, method_params.clone());
         res.sigs.push(def, sig.clone());
         res.push_method(Method {

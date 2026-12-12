@@ -319,6 +319,40 @@ pub mod core {
             c
         }
 
+        /// The case predicates `char::is_lowercase` / `is_uppercase` /
+        /// `is_alphanumeric` answer with here, over exactly the blocks the
+        /// case mappings above cover (ASCII, Latin-1 supplement, Greek,
+        /// Cyrillic, plus `ı`/`ſ`) and ASCII digits for alphanumeric: a
+        /// letter outside those blocks — CJK, Arabic, Hebrew — reads as
+        /// non-alphanumeric here where rustc counts it, which is the same
+        /// named divergence as the multi-scalar expansions above.
+        pub fn is_lowercase_char(c: char) -> bool {
+            let n = c as u32;
+            (n >= 97 && n <= 122)
+                || (n >= 0xE0 && n <= 0xFE && n != 0xF7)
+                || (n >= 0x3B1 && n <= 0x3C1)
+                || (n >= 0x3C2 && n <= 0x3CB)
+                || (n >= 0x430 && n <= 0x44F)
+                || (n >= 0x450 && n <= 0x45F)
+                || n == 0x131
+                || n == 0x17F
+        }
+
+        pub fn is_uppercase_char(c: char) -> bool {
+            let n = c as u32;
+            (n >= 65 && n <= 90)
+                || (n >= 0xC0 && n <= 0xDE && n != 0xD7)
+                || (n >= 0x391 && n <= 0x3A1)
+                || (n >= 0x3A3 && n <= 0x3A9)
+                || (n >= 0x410 && n <= 0x42F)
+                || (n >= 0x400 && n <= 0x40F)
+        }
+
+        pub fn is_alphanumeric_char(c: char) -> bool {
+            let n = c as u32;
+            is_lowercase_char(c) || is_uppercase_char(c) || (n >= 48 && n <= 57)
+        }
+
         pub trait Debug {
             fn fmt(&self, f: &mut Formatter) -> Result;
         }
@@ -899,6 +933,16 @@ pub mod core {
     // `&T`, which is not what this build's slice iteration binds, so that impl is
     // not claimed.
     pub mod iter {
+        /// `core::iter::Iterator`: the trait `next` walks by. Its return type
+        /// is `Option<Self::Item>` — the shape `ElemTy::Assoc` exists for, so
+        /// the declaration registers without a `<core>` diagnostic (the
+        /// BUST-166 lesson: check the type shapes a declaration mentions
+        /// before writing the trait).
+        pub trait Iterator {
+            type Item;
+            fn next(&mut self) -> Option<Self::Item>;
+        }
+
         pub trait IntoIterator {
             type Item;
             type IntoIter;
@@ -2392,6 +2436,14 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         return finish(s, inv, input_path.as_deref());
     }
 
+    // Items declared inside function bodies (`enum WordMode { … }` in heck's
+    // `transform`) are hoisted to the enclosing module before anything below
+    // reads the item list: derives then expand on them, lowering writes their
+    // def rows, and a use of the name inside the body resolves to the module
+    // item — which is where every later phase looks. The statement the body
+    // carries computes nothing (the checker lowers it to no statement).
+    hoist_nested_items(s, &mut parsed.items);
+
     // 3. Expand: item-level macros, then every body's, then the derives — a proc
     //    macro produces items, and everything after this phase sees the items that
     //    exist rather than the invocations that made them.
@@ -2675,6 +2727,12 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // 27 objects for a `hello`, and an archive full of them for a library. So the
     // list starts with the crate's own bodies and grows as calls name the rest.
     let mut body_of: std::collections::HashMap<DefId, u32> = std::collections::HashMap::new();
+    // Owners of opaque `impl Trait` returns are checked before every other
+    // seeded body: their concrete type settles here, and a caller checked
+    // first would meet a type nobody has named yet (the retry below covers
+    // the chains this ordering alone cannot, but the common case settles
+    // in one pass this way).
+    let mut opaque_work: std::collections::VecDeque<Job> = std::collections::VecDeque::new();
     let preludes = s.preludes();
     for body in bodies {
         let owner = s.store.bodies.get(body as usize).map(|row| row.owner).unwrap_or(0);
@@ -2695,8 +2753,18 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         if from_prelude || resolution.builtins.methods.contains_key(&owner) {
             continue;
         }
-        work.push_back(Job { instance: owner, template: owner, body, args: Vec::new(), chain: Vec::new() });
+        let job = Job { instance: owner, template: owner, body, args: Vec::new(), chain: Vec::new() };
+        match resolution.opaque_of(owner) {
+            Some(_) => opaque_work.push_back(job),
+            None => work.push_back(job),
+        }
     }
+    opaque_work.append(&mut work);
+    let mut work = opaque_work;
+    // How many times a body was set aside for an opaque owner to settle
+    // first: bounded, so a cycle of opaque owners that call each other
+    // ends in the ordinary refusal at the unsettled type, not a loop here.
+    let mut opaque_attempts: std::collections::HashMap<DefId, u32> = std::collections::HashMap::new();
     let mut scheduled: std::collections::HashSet<DefId> = work.iter().map(|job| job.instance).collect();
     // The `std` primitives the backend emits itself, by def. The names come from
     // the prelude, and an instantiation clones the row it was built from — so the
@@ -2795,7 +2863,10 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     None => return finish(s, inv, input_path.as_deref()),
                 }
             }
-            None => match job.args.is_empty() {
+            // While an opaque type is unsettled a body may be rechecked (see
+            // the retry at its check below), so its eager tree is cloned
+            // rather than taken: a taken tree has no second attempt to read.
+            None => match job.args.is_empty() && !resolution.has_unsettled_opaque() {
                 true => match s.bodies.get_mut(job.body as usize).and_then(|slot| slot.take()) {
                     Some(lowered) => lowered.ast,
                     None => {
@@ -2832,6 +2903,16 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // the checker is meant to have said why, so a silent one is this build's own
         // defect and is reported as one here rather than discovered at run time.
         let diagnosed_before = s.diags.errors();
+        // While an opaque return is unsettled, this attempt's diagnostics go
+        // to a scratch bag: a body that met an unsettled opaque is set aside
+        // and rechecked once its owner settles, and the first attempt's
+        // errors (against a type that was not named yet) must not survive
+        // into the build that the retry decides.
+        let swapping = resolution.has_unsettled_opaque();
+        let mut saved_diags = Diags::new();
+        if swapping {
+            saved_diags = std::mem::replace(&mut s.diags, Diags::new());
+        }
         let checked = check_body(
             &mut s.store,
             &mut resolution,
@@ -2845,6 +2926,20 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             &refused_consts,
             &[s.prelude_file, s.core_file].into_iter().flatten().collect::<Vec<_>>(),
         );
+        if swapping {
+            let attempts = opaque_attempts.get(&job.instance).copied().unwrap_or(0);
+            if checked.as_ref().is_some_and(|checked| checked.opaque_needed) && attempts < 8 {
+                opaque_attempts.insert(job.instance, attempts + 1);
+                s.diags = saved_diags;
+                work.push_back(job);
+                continue;
+            }
+            let mut restored = saved_diags;
+            for diag in s.diags.items() {
+                restored.push(diag.clone());
+            }
+            s.diags = restored;
+        }
         let Some(mut checked) = checked else {
             // Only a crate that was clean: a checker that returned nothing after an
             // earlier error already failed the build, and its silence is that
@@ -3830,6 +3925,9 @@ fn ty_to_meta(ty: Ty, adt_name: &impl Fn(DefId) -> Option<String>) -> Option<bus
             // The image has no spelling for a tuple; a signature that names one is
             // kept out of the public surface rather than written down wrong.
             ElemTy::Tuple(_) => None,
+            // Nor for an associated type: a trait signature that names one in
+            // an option is a template, and templates are not spelled here.
+            ElemTy::Assoc(_) => None,
         }
     };
     match ty {
@@ -5119,6 +5217,9 @@ fn lower_body(
             // block's scope is built, and the row records that the statement was
             // read rather than dropped.
             StmtForm::Use(_) => (hir_kind::STMT, statement.span, String::new()),
+            // A nested item's row records the statement was read; its
+            // definition was hoisted to the module and lowered there.
+            StmtForm::Item(_) => (hir_kind::STMT, statement.span, String::new()),
             StmtForm::Unsupported(what) => (hir_kind::UNSUPPORTED, statement.span, what.clone()),
         };
         let value = s.store.intern_str(&value);
@@ -5150,7 +5251,7 @@ fn parse_deferred_body(file: FileId, slice: &str, base: u32, cfgs: &busty_syntax
     static FORCE_SYN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let force_syn = *FORCE_SYN.get_or_init(|| std::env::var("BUSTY_BODY_PARSER").as_deref() == Ok("syn"));
     if !force_syn {
-        match busty_syntax::fast::parse_body(slice, file, base) {
+        match busty_syntax::fast::parse_body_cfg(slice, file, base, cfgs) {
             Ok(body) => return Some(body),
             Err(_) => {}
         }
@@ -5158,6 +5259,65 @@ fn parse_deferred_body(file: FileId, slice: &str, base: u32, cfgs: &busty_syntax
     let mut body = busty_syntax::parse_body_in(file, slice, cfgs, diags)?;
     busty_syntax::rebase_body(&mut body, base);
     Some(body)
+}
+
+/// Hoist the items declared inside function bodies to the enclosing module.
+///
+/// A deferred body is re-read from its span exactly as the item pass re-reads
+/// it — one body at a time, its tree dropped before the next — and the items
+/// it declares are appended to the module list that holds the function. The
+/// keyword scan keeps the common case free: a body naming no item keyword
+/// cannot declare one, so it is never re-read here (a keyword inside a string
+/// or a comment is a false positive that costs one parse, never a wrong item).
+/// Eager bodies (a macro's, a derive's) are walked in place. A body that does
+/// not re-read keeps its refusal for the item pass, which reports it there.
+fn hoist_nested_items(s: &mut Session, items: &mut Vec<ItemTree>) {
+    fn mentions_item(slice: &str) -> bool {
+        slice
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|word| matches!(word, "enum" | "struct" | "fn" | "static" | "impl" | "trait" | "mod" | "type" | "union" | "extern"))
+    }
+    fn from_fn(s: &mut Session, f: &mut busty_syntax::FnTree, extra: &mut Vec<ItemTree>) {
+        if let Some(span) = f.body_span {
+            let Some(src) = s.sources.get(span.file).map(|file| file.src.clone()) else { return };
+            let slice = &src[span.lo as usize..span.hi as usize];
+            if !mentions_item(slice) {
+                return;
+            }
+            let mut scratch = Diags::new();
+            if let Some(body) = parse_deferred_body(span.file, slice, span.lo, &s.cfgs, &mut scratch) {
+                extra.extend(busty_syntax::nested_items(&body));
+            }
+        } else {
+            extra.extend(busty_syntax::nested_items(&f.body));
+        }
+    }
+    fn walk(s: &mut Session, items: &mut Vec<ItemTree>) {
+        let mut extra = Vec::new();
+        for item in items.iter_mut() {
+            match &mut item.data {
+                ItemData::Fn(f) => from_fn(s, f, &mut extra),
+                ItemData::Impl(tree) => {
+                    for method in &mut tree.methods {
+                        from_fn(s, method, &mut extra);
+                    }
+                }
+                ItemData::Trait(tree) => {
+                    for method in &mut tree.methods {
+                        from_fn(s, &mut method.f, &mut extra);
+                    }
+                }
+                ItemData::Mod(tree) => {
+                    if let Some(nested) = &mut tree.items {
+                        walk(s, nested);
+                    }
+                }
+                _ => {}
+            }
+        }
+        items.extend(extra);
+    }
+    walk(s, items);
 }
 
 /// Re-read every stripped `const fn` body in the tree, in place, and expand it.
