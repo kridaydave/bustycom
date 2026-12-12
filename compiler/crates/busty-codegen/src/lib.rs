@@ -4152,7 +4152,7 @@ fn size_answer_has_no_size(item: &CodegenItem<'_>, ty: Ty) -> bool {
         Ty::Str => true,
         Ty::Adt(def) => item.layouts.get(def).is_some_and(|layout| layout.no_size),
         Ty::Array { elem: ElemTy::Adt(def), .. } => item.layouts.get(def).is_some_and(|layout| layout.no_size),
-        Ty::Array { elem: ElemTy::Str, .. } => true,
+        Ty::Array { elem: ElemTy::Str | ElemTy::Bytes, .. } => true,
         _ => false,
     }
 }

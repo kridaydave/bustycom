@@ -269,12 +269,11 @@ def _rung(lines, rustc_tree, bustc_tree, rustc_process, bustc_process):
     `VmHWM` stays below. Both are honest measurements of different things.
     """
     ratio = h2h.ratio_of([rustc_tree, rustc_tree - 40], [bustc_tree, bustc_tree - 40])
-    resolved = ratio.get("resolved", ratio["claimable"])
+    own = h2h.ratio_of([rustc_process, rustc_process - 40], [bustc_process, bustc_process - 40])
     return {
         "input": "portable:%x" % lines, "lines": lines, "status": "measured",
-        "basis": "tree", "ratio": ratio,
-        "ten_x": ("met" if ratio["claimable"] and ratio["value"] >= h2h.BAR
-                  else "missed" if resolved else "unmeasured"),
+        "basis": "tree", "ratio": ratio, "own_ratio": own,
+        "ten_x": h2h._bar(own), "tree_ten_x": h2h._bar(ratio),
         "arms": {
             "rustc": {"median_kb": rustc_tree, "process_peak_kb": [rustc_process] * 2,
                       "tree_peak_kb": [rustc_tree] * 2},
