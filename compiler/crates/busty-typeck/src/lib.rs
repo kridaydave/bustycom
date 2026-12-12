@@ -4014,6 +4014,78 @@ impl<'a> Checker<'a> {
         let params = self.res.params(template).to_vec();
         call_bound_failure(self.store, self.res, &params, args)
     }
+    /// A `core::arch` name this build does not carry, refused where the spelling
+    /// reached it. An explicit `core::arch::x86_64::_mm_add_ps` path and the glob
+    /// spelling `use core::arch::x86_64::*;` then `_mm_add_ps(…)` are one refusal:
+    /// `E0425` at either would call a name rustc resolves a typo in the crate.
+    fn arch_missing(&self, segments: &[String]) -> bool {
+        busty_resolve::arch_missing(self.res, self.module, segments)
+    }
+
+    /// The five `core::arch::x86_64` ops whose immediate rustc takes as a const
+    /// generic: `_mm_srli_epi64`, `_mm_slli_epi16`, `_mm_slli_epi32`,
+    /// `_mm_srli_epi16` and `_mm_shuffle_epi32`. Keyed on the def, so a crate's own
+    /// function of one of these names is not held to an immediate it never wrote.
+    fn arch_immediate(&self, def: DefId) -> bool {
+        let Some(name) = self.store.get_str(self.store.defs[def as usize].name) else {
+            return false;
+        };
+        if !matches!(
+            name,
+            "_mm_srli_epi64" | "_mm_slli_epi16" | "_mm_slli_epi32" | "_mm_srli_epi16" | "_mm_shuffle_epi32"
+        ) {
+            return false;
+        }
+        self.res.module_name(self.res.module_of(def)) == "core::arch::x86_64"
+    }
+
+    /// `core::arch::x86_64`'s `imm8` ops take the count as a const generic in
+    /// rustc, which demands a literal that fits in 8 bits: `-1` and `300` are
+    /// `E0080` there and a runtime value is `E0435`. This build reads the same
+    /// position, so it refuses the same three rather than folding an out-of-range
+    /// count to zero and answering a number rustc never would.
+    fn check_arch_immediate(&mut self, def: DefId, args: &[ExprTree]) -> Result<(), ()> {
+        if !self.arch_immediate(def) {
+            return Ok(());
+        }
+        let Some(second) = args.get(1) else {
+            return Ok(());
+        };
+        let value = match &second.kind {
+            ExprKind::Int { value, .. } => Some(value.get()),
+            ExprKind::Unary(UnOp::Neg, inner) => match &inner.kind {
+                ExprKind::Int { value, .. } => Some(-value.get()),
+                _ => None,
+            },
+            _ => None,
+        };
+        match value {
+            Some(n) if (0..=255).contains(&n) => Ok(()),
+            Some(n) => {
+                self.diags.error(
+                    Code::CONST_EVAL_FAILED,
+                    second.span,
+                    format!("evaluation panicked: IMM8 doesn't fit in 8 bits (unsigned): `{n}` is outside `0..=255`, the range rustc requires of this immediate"),
+                );
+                Err(())
+            }
+            None => {
+                self.diags.error(
+                    Code::NOT_A_CONSTANT,
+                    second.span,
+                    "attempt to use a non-constant value in a constant: the immediate of this intrinsic is a const generic rustc reads at compile time, so it must be a literal".to_owned(),
+                );
+                Err(())
+            }
+        }
+    }
+
+    fn refuse_arch_missing(&mut self, segments: &[String], span: Span) -> Result<(), ()> {
+        let name = segments.last().map(String::as_str).unwrap_or_default();
+        self.diags.error(Code::UNSUPPORTED, span, busty_resolve::arch_intrinsic_message(name));
+        Err(())
+    }
+
     /// The type a name in type position stands for: `Self` in a method body, a
     /// parameter of the body's own item, or a type this crate declares.
     fn type_path(&mut self, name: &str, span: Span) -> Result<Ty, ()> {
@@ -4028,6 +4100,10 @@ impl<'a> Checker<'a> {
         }
         if let Some(ty) = self.param_ty(name) {
             return Ok(ty);
+        }
+        if self.lookup_type(name).is_none() && self.arch_missing(&[name.to_owned()]) {
+            self.refuse_arch_missing(&[name.to_owned()], span)?;
+            unreachable!("a refusal returns")
         }
         match self.lookup_type(name) {
             Some(def) => Ok(Ty::Adt(def)),
@@ -5068,6 +5144,12 @@ self.is_place(base)
                 // check as the concrete program it becomes.
                 if let Some(ty) = self.param_ty(name) {
                     return Some(ty);
+                }
+                // A vector type this build does not declare, reached through a glob
+                // over `core::arch`: refused by name like the ops, not `E0425`.
+                if self.lookup_type(name).is_none() && self.arch_missing(&[name.to_owned()]) {
+                    let _ = self.refuse_arch_missing(&[name.to_owned()], span);
+                    return None;
                 }
                 match self.lookup_type(name) {
                     Some(def) => {
@@ -17572,6 +17654,26 @@ self.is_place(base)
         }
         if let ExprKind::Call(payload) = &expr.kind {
             let CallExpr { callee, callee_span, type_args, args } = &**payload;
+            // A `core::arch` call this build's module does not carry: refused by
+            // name before any path lookup, so the explicit spelling and the glob
+            // one answer the same thing instead of `E0425`.
+            let found = if callee.len() == 1 {
+                self.lookup_value(&callee[0]).is_some()
+            } else {
+                self.try_value_path(callee, *callee_span).is_some()
+            };
+            if !found && self.arch_missing(callee) {
+                self.refuse_arch_missing(callee, *callee_span)?;
+                unreachable!("a refusal returns")
+            }
+            let callee_def = if callee.len() == 1 {
+                self.lookup_value(&callee[0])
+            } else {
+                self.try_value_path(callee, *callee_span)
+            };
+            if let Some(def) = callee_def {
+                self.check_arch_immediate(def, args)?;
+            }
             // A built-in constructor has no item whose instantiation the written
             // arguments could settle, so they are refused by name rather than
             // dropped: `Some::<u64>(3u8)` and `Vec::new::<u64>()` compiled here and

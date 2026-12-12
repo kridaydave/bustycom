@@ -5789,11 +5789,42 @@ fn arch_intrinsic(written: &[String]) -> Option<&str> {
     written.last().map(String::as_str)
 }
 
+/// Whether `segments` names a `core::arch` item this build does not carry: an
+/// explicit `core::arch::<arch>::…` path, or a bare name a glob over that module
+/// was supposed to bring in. The last segment has to look like one of the
+/// module's (`_mm_…`, `__m…`) before a glob is consulted, so a crate that simply
+/// forgot to import its own `_helper` is not told about a vector op it never
+/// wrote.
+pub fn arch_missing(res: &Resolution, from: ModuleId, segments: &[String]) -> bool {
+    let Some(last) = segments.last() else {
+        return false;
+    };
+    if segments.len() >= 3 && (segments[0] == "core" || segments[0] == "std") && segments[1] == "arch" {
+        return true;
+    }
+    if !(last.starts_with("_mm_") || last.starts_with("__m")) {
+        return false;
+    }
+    let mut cursor = Some(from);
+    while let Some(module) = cursor {
+        let scope = res.module(module);
+        let arch = scope.globs.iter().any(|glob| match glob.source {
+            GlobSource::Module(source) => res.module_name(source) == "core::arch::x86_64",
+            GlobSource::Enum(_) => false,
+        });
+        if arch {
+            return true;
+        }
+        cursor = scope.parent;
+    }
+    false
+}
+
 /// Why `core::arch`'s `name` is absent. A float op is absent on principle — its
 /// result at a rounding boundary is the instruction's decision — and an integer
 /// op outside the lowered set is absent because the set is closed over what an
 /// sse2 kernel calls.
-fn arch_intrinsic_message(name: &str) -> String {
+pub fn arch_intrinsic_message(name: &str) -> String {
     if name == "asm" || name == "global_asm" {
         return format!(
             "`{name}!` is not implemented in this build: an `asm!` block is machine code that this backend does not emit, so the name is refused rather than treated as a no-op"

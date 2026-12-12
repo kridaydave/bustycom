@@ -201,6 +201,12 @@ impl Code {
     pub const CANNOT_DEREF: Code = Code("E0614");
     /// A name that resolves to nothing.
     pub const NAME_NOT_FOUND: Code = Code("E0425");
+    /// A constant the compiler had to evaluate and could not: rustc's `E0080`,
+    /// which is what an immediate outside its range is.
+    pub const CONST_EVAL_FAILED: Code = Code("E0080");
+    /// A constant that is not one: rustc's `E0435`, which is what a runtime value
+    /// in a const position is.
+    pub const NOT_A_CONSTANT: Code = Code("E0435");
     /// A parameter list that binds one name twice.
     pub const DUPLICATE_PARAMETER: Code = Code("E0415");
     /// A call of something that is not a function: a local shadowing a function
