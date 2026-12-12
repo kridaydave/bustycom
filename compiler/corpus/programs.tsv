@@ -144,3 +144,6 @@ p_io_result_alias	`std::io::Result<T>` is a public type alias for the prelude `R
 p_include_data	`include_str!`/`include_bytes!` read files beside the source at compile time — text with and without a trailing newline, and a binary blob with a zero byte
 p_include_stmt	`include!` at statement position splices a single expression into the block
 p_alias_import	`use m::Pair;` binds a type alias and a use expands through it
+p_ref_return_generic	a function returning `&T`/`&mut T` for a type parameter, sourced from a reference parameter, with the writes going through the returned reference
+p_zst_enum_payload	a zero-sized payload in an enum variant (`Result<T, Unit>`, `Option<Unit>`), whose tag is the whole value
+p_ref_return_plain	`fn f(p: &P) -> &P { p }` — the concrete reference return a parameter supplies, which replaces the retired `ref_return` refusal

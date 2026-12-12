@@ -584,12 +584,26 @@ pub mod std {
     /// emission, so calling it is a diagnostic that names `__busty_cell_take` rather
     /// than a body that silently succeeds.
     ///
-    /// **`RefCell` is not here at all**, and that is a different wall: a guard is
-    /// `borrow(&self) -> &T`, and a function that returns a reference to a *type
-    /// parameter* is refused by this build's own front end ("a function that returns
-    /// a reference (`&mut {type parameter}`) is not implemented"). Declaring it in
-    /// the splice would fail every build, so the module ships `Cell` and the crate
-    /// that wants `RefCell` meets the import wall instead.
+    /// `RefCell<T>` is the same value with a borrow *guard* over it. This build
+    /// checks no lifetimes, so what it can prove about the guard is the one thing
+    /// that is true of this type here: **no second borrow can exist**, because
+    /// `borrow_mut` — the only way to get a `&mut` out of a `&RefCell` — is
+    /// declared and not built. `borrow` is therefore always sound, which is why it
+    /// needs no run-time flag, and `try_borrow` is the same borrow with the error a
+    /// caller can match on.
+    ///
+    /// `borrow_mut` and `try_borrow_mut` are **refused by name**: their bodies call
+    /// `__busty_refcell_borrow_mut` and `__busty_refcell_try_borrow_mut`, which have
+    /// no emission in the backend, so a program that wants a mutable borrow meets
+    /// *"the intrinsic `__busty_refcell_borrow_mut` has no emission in this
+    /// backend"* rather than a type that quietly lets two borrows alias. What is
+    /// **not** declared at all — `get_mut`, `replace`, `into_inner`, `swap`, `take`,
+    /// `as_ptr` — lands on the ordinary `E0599` no-method-such-name, so nothing a
+    /// crate can spell is silently modelled as something it is not.
+    ///
+    /// `BorrowError`/`BorrowMutError` are one byte where rustc's are zero-sized: a
+    /// zero-sized payload in a `Result` is a shape this build refuses, and nothing
+    /// in a program can observe the difference (both are matched as `Err(_)`).
     pub mod cell {
         pub struct Cell<T> {
             value: T,
@@ -628,6 +642,70 @@ pub mod std {
         }
 
         fn __busty_cell_take<T>(this: &Cell<T>) -> T {
+            loop {}
+        }
+
+        pub struct RefCell<T> {
+            value: T,
+        }
+
+        impl<T> RefCell<T> {
+            pub fn new(value: T) -> Self {
+                RefCell { value }
+            }
+
+            pub fn borrow(&self) -> Ref<T> {
+                Ref { value: &self.value }
+            }
+
+            pub fn try_borrow(&self) -> Result<Ref<T>, BorrowError> {
+                Ok(Ref { value: &self.value })
+            }
+
+            pub fn borrow_mut(&self) -> RefMut<T> {
+                __busty_refcell_borrow_mut(self)
+            }
+
+            pub fn try_borrow_mut(&self) -> Result<RefMut<T>, BorrowMutError> {
+                __busty_refcell_try_borrow_mut(self)
+            }
+        }
+
+        /// The shared borrow of a `RefCell`, as long as its binding lives. A guard
+        /// holds the reference it read out of the cell, and nothing else: the
+        /// run-time borrow count rustc's guard keeps has no second borrower to
+        /// count here.
+        ///
+        /// It does **not** implement `Deref`, and that is deliberate: `*guard` is a
+        /// place use through a user `Deref`, which this build refuses by name, so an
+        /// impl here would claim a capability (`*g -> &T`) the compiler declines to
+        /// lower — and it would materialise the `Deref` trait row in every crate that
+        /// reads the prelude, which is a cost with nothing bought. The impl lands
+        /// with the place-through-`Deref` wall, in the unit that lowers it.
+        pub struct Ref<'a, T> {
+            value: &'a T,
+        }
+
+        /// The mutable borrow of a `RefCell`. No value of this type can be built in
+        /// this build: `borrow_mut` and `try_borrow_mut` are the only constructors
+        /// and both refuse by name.
+        pub struct RefMut<'a, T> {
+            value: &'a mut T,
+        }
+
+        pub struct BorrowError {
+            _why: u8,
+        }
+
+        pub struct BorrowMutError {
+            _why: u8,
+        }
+
+        fn __busty_refcell_borrow_mut<T>(this: &RefCell<T>) -> RefMut<T> {
+            loop {}
+        }
+
+        fn __busty_refcell_try_borrow_mut<T>(this: &RefCell<T>) -> Result<RefMut<T>, BorrowMutError> {
             loop {}
         }
 
