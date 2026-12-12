@@ -13,30 +13,26 @@
 # signal a program the build produced died with. A space separates the three
 # fields, and none of them contains a space.
 #
-# Nothing is listed: all five cases it carried are fixed. Four were the LLVM
-# backend's IR emitter (`ptr_arith` emitted `sext i64 2 to i64`, `str_replace` and
+# One case is listed below: `core_arch_ffi_std_paths`, `wrong-code`, `code:BUSTY001`.
+# The five cases this file once carried are all fixed — four were the LLVM backend's
+# IR emitter (`ptr_arith` emitted `sext i64 2 to i64`, `str_replace` and
 # `str_replace_tostring` called `@busty_str_replace` without declaring it, and
-# `float_bits` produced a binary that segfaulted because `f32::to_bits` wrote
-# Nothing is listed below. All five cases this file once carried were fixed, and
-# four of them were the LLVM backend's IR emitter (`ptr_arith` emitted
-# `sext i64 2 to i64`, `str_replace` and `str_replace_tostring` called
-# `@busty_str_replace` without declaring it, and `float_bits` produced a binary
-# that segfaulted because `f32::to_bits` wrote eight bytes into a four-byte slot).
-# The fifth was not the emitter and not LLVM-only: `Result::unwrap_or_else` was
-# typed from the closure's return instead of being unified with the payload, so an
-# i64 payload was stored into an i32 slot and the native arm read back its low
-# half.
+# `float_bits` produced a binary that segfaulted because `f32::to_bits` wrote eight
+# bytes into a four-byte slot) — and the fifth was never LLVM-only:
+# `Result::unwrap_or_else` was typed from the closure's return instead of being
+# unified with the payload, so an i64 payload was stored into an i32 slot and the
+# native arm read back its low half.
 #
-# The list stays, and the gate still reads it: a failure that is not here fails
-# the job, which is the bar it existed to keep honest while the five were open.
+# The list stays, and the gate still reads it: a failure that is not here fails the
+# job, which is the bar it existed to keep honest while the five were open.
 #
-# `core_arch_ffi_std_paths` is the one case this branch puts back. It is not a
-# store width: it is a `fn` pointer whose signature names `core::ffi::CStr` and
-# `core::arch::x86_64::__m128i`, and the LLVM emitter refuses the function it
-# lowers. The native encoder compiles the case and prints rustc's own `2`.
-# Measured, not assumed: CI at `0535812` (in-process direct and helper) fails it
-# with `BUSTY001` after this line had been withdrawn, so the defect is live and not
-# stale. Which of the two types trips the emitter is not known — the in-process
-# backend needs LLVM 23 headers and cannot be built off CI. Split the case or fix
-# the emitter, then remove this line.
+# The listed case is a function argument, not a store width: the emitter's IR names
+# a struct standing for `core::arch::x86_64::__m128i` — `%adt409 = type { i64, i64 }`
+# — in a signature, and LLVM rejects the module with "invalid type for function
+# argument". The native encoder compiles the case and prints rustc's own `2`. Measured
+# on a host with LLVM 23.1.3 and its headers: the direct arm, the helper arm and `llc`
+# as a subprocess all fail it, and the whole corpus under that arm is 572 cases, 529
+# passed, 42 refused, 1 failed — that one being this case, with this signature, so
+# nothing outside the list fails and nothing here is stale. Passing an aggregate by
+# value needs a by-pointer convention or a vector type; until then, keep the line.
 conformance/corpus/items/core_arch_ffi_std_paths.rs wrong-code code:BUSTY001

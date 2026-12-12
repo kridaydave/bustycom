@@ -9192,7 +9192,7 @@ fn ty_of(
             // name rather than laid out at 8 where rustc says 16; the message says
             // which half is missing.
             if let Ty::Adt(def) = pointee {
-                if res.layouts.get(def).is_some_and(|layout| layout.no_size) {
+                if res.layouts.get(def).is_some_and(|layout| layout.no_size) || shipped_cstr(store, res).is_some_and(|cstr| cstr == def) {
                     refusal(
                         diags,
                         span,
@@ -9887,6 +9887,25 @@ fn resolve_fields(
         resolved.push(FieldDef { name: field.name.clone(), ty, span: field.span, vis: field_vis(&field.visibility) });
     }
     Some(resolved)
+}
+
+/// The `core::ffi::CStr` this compiler ships, by def: the one type whose body rustc
+/// declares unsized.
+///
+/// It is looked up rather than read from `AdtLayout::no_size`, because the driver
+/// writes that mark in `prelude::classify`, which runs at the end of `register` —
+/// after the types of this crate's own declarations have been lowered, so a
+/// `Box<CStr>` field would be laid out before the mark could be read. The def
+/// comparison is what keeps the refusal exact: a crate's own sized `CStr` is a
+/// different def and a `Box` of it is the one word it really is. Both shipped roots
+/// are searched because `core::ffi::CStr` and `std::ffi::CStr` are one type reached
+/// by two paths.
+fn shipped_cstr(store: &Store, res: &Resolution) -> Option<DefId> {
+    ["core", "std"].iter().find_map(|root| {
+        let (_, root) = res.floor_roots.iter().find(|(name, _)| name == root)?;
+        let ffi = res.child_module(store, *root, "ffi")?;
+        res.lookup_type(store, ffi, "CStr")
+    })
 }
 
 /// An ADT's layout from its resolved fields: the tag first for an enum, then every
