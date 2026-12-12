@@ -891,41 +891,7 @@ impl Builder<'_> {
                     let operand = self.lower_expr(value)?;
                     let held = self.materialise(operand, value.ty);
                     let place = Place { local: held, projections: Vec::new() };
-                    self.append_lit(formatter, "[");
-                    let len = self.temp(Ty::Int(IntTy::Usize));
-                    self.assign(len, Rvalue::Len(place.clone()));
-                    let idx = self.temp(Ty::Int(IntTy::Usize));
-                    self.assign(idx, Rvalue::Use(Operand::Int(0, Ty::Int(IntTy::Usize))));
-                    let join_bb = self.new_block();
-                    let head_bb = self.new_block();
-                    let elem_bb = self.new_block();
-                    let done_bb = self.new_block();
-                    self.terminate(Terminator::Goto(head_bb));
-                    self.switch_to(head_bb);
-                    let has = self.temp(Ty::Bool);
-                    self.assign(has, Rvalue::Binary(BinOp::Lt, Operand::Copy(idx), Operand::Copy(len)));
-                    self.terminate(Terminator::Switch { cond: Operand::Copy(has), then_bb: elem_bb, else_bb: done_bb });
-                    self.switch_to(elem_bb);
-                    let sep_bb = self.new_block();
-                    let write_bb = self.new_block();
-                    let nonfirst = self.temp(Ty::Bool);
-                    self.assign(nonfirst, Rvalue::Binary(BinOp::Gt, Operand::Copy(idx), Operand::Int(0, Ty::Int(IntTy::Usize))));
-                    self.terminate(Terminator::Switch { cond: Operand::Copy(nonfirst), then_bb: sep_bb, else_bb: write_bb });
-                    self.switch_to(sep_bb);
-                    self.append_lit(formatter, ", ");
-                    self.terminate(Terminator::Goto(write_bb));
-                    self.switch_to(write_bb);
-                    let element = self.temp(elem.ty());
-                    self.assign(element, Rvalue::Index { base: place.clone(), index: Operand::Copy(idx) });
-                    self.write_debug_payload(formatter, Operand::Copy(element), elem.ty())?;
-                    let next = self.temp(Ty::Int(IntTy::Usize));
-                    self.assign(next, Rvalue::Binary(BinOp::Add, Operand::Copy(idx), Operand::Int(1, Ty::Int(IntTy::Usize))));
-                    self.assign(idx, Rvalue::Use(Operand::Copy(next)));
-                    self.terminate(Terminator::Goto(head_bb));
-                    self.switch_to(done_bb);
-                    self.append_lit(formatter, "]");
-                    self.terminate(Terminator::Goto(join_bb));
-                    self.switch_to(join_bb);
+                    self.write_slice_debug(formatter, place, *elem)?;
                 }
                 TFmtPart::OptionDbg { expr: value, elem } => {
                     let operand = self.lower_expr(value)?;
@@ -1122,6 +1088,54 @@ impl Builder<'_> {
     /// payload can take here are the primitives a format writes directly. A
     /// payload that needs its own `Debug` impl — a struct — reaches its impl
     /// through the checker-side `Call` part instead, so it never arrives here.
+    /// `[a, b, c]` for a slice or a `Vec`, and for a `&[u8]` payload read out of an
+    /// `Option`. MIR has no phi nodes, so the loop is built the way
+    /// `lower_option_map` builds its arms — a head block, a body block that leaves
+    /// its tail in locals the head re-reads, and a done block. The index and the
+    /// first-flag are locals assigned before the head and after each element; the
+    /// head joins them by reading the locals (a back-edge in this IR is a Goto to
+    /// the head, and locals carry the state across it, as a `for` loop's counter
+    /// does).
+    fn write_slice_debug(&mut self, formatter: Operand, place: Place, elem: busty_store::ElemTy) -> Result<(), ()> {
+        self.append_lit(formatter, "[");
+
+                    let len = self.temp(Ty::Int(IntTy::Usize));
+                    self.assign(len, Rvalue::Len(place.clone()));
+                    let idx = self.temp(Ty::Int(IntTy::Usize));
+                    self.assign(idx, Rvalue::Use(Operand::Int(0, Ty::Int(IntTy::Usize))));
+                    let join_bb = self.new_block();
+                    let head_bb = self.new_block();
+                    let elem_bb = self.new_block();
+                    let done_bb = self.new_block();
+                    self.terminate(Terminator::Goto(head_bb));
+                    self.switch_to(head_bb);
+                    let has = self.temp(Ty::Bool);
+                    self.assign(has, Rvalue::Binary(BinOp::Lt, Operand::Copy(idx), Operand::Copy(len)));
+                    self.terminate(Terminator::Switch { cond: Operand::Copy(has), then_bb: elem_bb, else_bb: done_bb });
+                    self.switch_to(elem_bb);
+                    let sep_bb = self.new_block();
+                    let write_bb = self.new_block();
+                    let nonfirst = self.temp(Ty::Bool);
+                    self.assign(nonfirst, Rvalue::Binary(BinOp::Gt, Operand::Copy(idx), Operand::Int(0, Ty::Int(IntTy::Usize))));
+                    self.terminate(Terminator::Switch { cond: Operand::Copy(nonfirst), then_bb: sep_bb, else_bb: write_bb });
+                    self.switch_to(sep_bb);
+                    self.append_lit(formatter, ", ");
+                    self.terminate(Terminator::Goto(write_bb));
+                    self.switch_to(write_bb);
+                    let element = self.temp(elem.ty());
+                    self.assign(element, Rvalue::Index { base: place.clone(), index: Operand::Copy(idx) });
+                    self.write_debug_payload(formatter, Operand::Copy(element), elem.ty())?;
+                    let next = self.temp(Ty::Int(IntTy::Usize));
+                    self.assign(next, Rvalue::Binary(BinOp::Add, Operand::Copy(idx), Operand::Int(1, Ty::Int(IntTy::Usize))));
+                    self.assign(idx, Rvalue::Use(Operand::Copy(next)));
+                    self.terminate(Terminator::Goto(head_bb));
+                    self.switch_to(done_bb);
+                    self.append_lit(formatter, "]");
+                    self.terminate(Terminator::Goto(join_bb));
+                    self.switch_to(join_bb);
+        Ok(())
+    }
+
     fn write_debug_payload(&mut self, formatter: Operand, operand: Operand, ty: Ty) -> Result<(), ()> {
         match ty {
             Ty::Bool => self.intrinsic(Intrinsic::WriteBool, vec![formatter, operand]),
@@ -1131,6 +1145,14 @@ impl Builder<'_> {
             }
             Ty::Float(_) => self.intrinsic(Intrinsic::WriteFloatDebug, vec![formatter, operand]),
             Ty::Str => self.intrinsic(Intrinsic::WriteStrDebug, vec![formatter, operand]),
+            // A `&[u8]` payload prints as the list rustc prints, through the same
+            // loop a slice's own Debug uses.
+            Ty::Slice { elem: busty_store::ElemTy::Int(busty_store::IntTy::U8), .. } => {
+                let temp = self.temp(ty);
+                self.assign(temp, Rvalue::Use(operand));
+                let place = Place { local: temp, projections: Vec::new() };
+                self.write_slice_debug(formatter, place, busty_store::ElemTy::Int(busty_store::IntTy::U8))?;
+            }
             Ty::String => {
                 // `operand` is a value: put it in a temp and view it.
                 let temp = self.temp(Ty::String);
@@ -3278,7 +3300,7 @@ impl Builder<'_> {
         match elem {
             // A `&str` compares byte for byte, which is one kernel-free loop in
             // the backend and not an instruction this MIR has.
-            ElemTy::Str => self.assign(
+            ElemTy::Str | ElemTy::Bytes => self.assign(
                 equal,
                 Rvalue::Call {
                     callee: Callee::Intrinsic(Intrinsic::StrEq),

@@ -1898,7 +1898,7 @@ pub fn build_coherence(store: &Store, res: &Resolution, _diags: &mut Diags) -> C
 /// `bool`, a `char` and a `&str` do; a struct or an `Option` of one does not,
 /// and is refused by name rather than compared wrongly.
 fn comparable_elem(elem: ElemTy) -> bool {
-    matches!(elem, ElemTy::Bool | ElemTy::Char | ElemTy::Int(_) | ElemTy::Float(_) | ElemTy::Str)
+    matches!(elem, ElemTy::Bool | ElemTy::Char | ElemTy::Int(_) | ElemTy::Float(_) | ElemTy::Str | ElemTy::Bytes)
 }
 
 fn refusal(diags: &mut Diags, span: Span, what: &str) {
@@ -4944,7 +4944,7 @@ self.is_place(base)
 
     fn elem_is_unsized(&self, elem: ElemTy) -> bool {
         match elem {
-            ElemTy::Str => true,
+            ElemTy::Str | ElemTy::Bytes => true,
             ElemTy::Adt(def) => busty_resolve::is_box_of_unsized(self.store, self.res, def),
             _ => false,
         }
@@ -11792,9 +11792,10 @@ self.is_place(base)
     /// `strip_prefix`/`strip_suffix` composed from the tests and subslices
     /// this build already lowers: the byte test that guards it, the
     /// subslice past (or before) the pattern, and `None` past the guard.
-    /// The payload is held as `ElemTy::Str` — the same two words — because
-    /// `Option<&[T]>` has no element type here; a byte slice's answer
-    /// coerces back to `&[u8]` where the bytes are wanted.
+    /// The payload is a slice view — `ElemTy::Str` for a `&str` receiver and
+    /// `ElemTy::Bytes` for a byte slice, the two words either way — so
+    /// `bytes.strip_prefix(pat)` answers `Option<&[u8]>`, which is what rustc
+    /// answers and what a caller can read as bytes.
     fn strip_slice(&mut self, receiver_expr: TExpr, pat: TExpr, suffix: bool, span: Span) -> Result<TExpr, ()> {
         let Some((place, start, end, inclusive, elem)) = self.slice_parts_of(&receiver_expr) else {
             refusal(
@@ -11805,7 +11806,14 @@ self.is_place(base)
             return Err(());
         };
         let result_ty = self.representative(receiver_expr.ty);
-        let option_ty = Ty::Option { elem: ElemTy::Str };
+        // A byte slice's answer holds bytes; only a `&str` receiver's holds a text
+        // view. Getting this wrong is not a layout error — both are two words — but
+        // it is the difference between a payload a caller can read and one it cannot.
+        let payload = match result_ty {
+            Ty::Slice { .. } => ElemTy::Bytes,
+            _ => ElemTy::Str,
+        };
+        let option_ty = Ty::Option { elem: payload };
         let usize_ty = Ty::Int(IntTy::Usize);
         let pat_len = TExpr { ty: usize_ty, span, kind: TExprKind::Len(Box::new(pat.clone())) };
         let end_or_len = || match end.clone() {
@@ -11838,7 +11846,7 @@ self.is_place(base)
         };
         let otherwise = TBlock {
             stmts: Vec::new(),
-            tail: Some(Box::new(TExpr { ty: option_ty, span, kind: TExprKind::None { elem: ElemTy::Str } })),
+            tail: Some(Box::new(TExpr { ty: option_ty, span, kind: TExprKind::None { elem: payload } })),
             ty: option_ty,
             diverges: false,
         };
