@@ -1,8 +1,7 @@
-// `try_borrow_mut` is declared and not built, exactly as `borrow_mut` is: the
-// `&mut` it promises is the promise this build cannot keep, and the diagnosis names
-// `__busty_refcell_try_borrow_mut` rather than answering with an `Err` that would
-// make a mutable borrow look impossible at run time while it is impossible only
-// because nothing implements it.
+// `try_borrow_mut` is declared and not built, exactly as `borrow_mut` is, and the
+// refusal names the method at the call: an `Err` would say the borrow is impossible
+// right now, which is a run-time fact this build has no flag to know; what is true is
+// that a `&mut` out of a shared reference is not something it hands out at all.
 use std::cell::RefCell;
 
 fn main() {

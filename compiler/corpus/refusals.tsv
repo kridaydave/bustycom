@@ -225,8 +225,12 @@ const_in_type_position.rs	E0573	cannot find type `C` in this scope
 returned_borrow_of_local.rs	BUSTY002	a returned borrow of a place this function owns
 ref_return_without_source.rs	BUSTY002	a function that returns a reference
 mutable_ref_from_shared.rs	BUSTY002	a function that returns a reference
-refcell_try_borrow_mut_refused.rs	BUSTY002	__busty_refcell_try_borrow_mut
 alias_default_names_param.rs	BUSTY002	a default on the type parameter `U` that names another parameter of the same item
 alias_default_generic_alias.rs	BUSTY002	a default on the type parameter `E` that applies a generic type alias
 alias_default_not_trailing.rs	BUSTY002	generic parameters with a default must be trailing
+refcell_try_borrow_mut_refused.rs	BUSTY002	a call to `RefCell::try_borrow_mut`
+refcell_borrow_mut_refused.rs	BUSTY002	a call to `RefCell::borrow_mut`
+refcell_replace_refused.rs	BUSTY002	a call to `RefCell::replace`
+refcell_into_inner_refused.rs	BUSTY002	a call to `RefCell::into_inner`
+guard_deref_refused.rs	BUSTY002	a dereference of a `RefCell` guard
 asm_options_refused.rs	BUSTY002	an `asm!` with `options(…)`
