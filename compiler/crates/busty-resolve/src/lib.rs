@@ -1078,6 +1078,14 @@ pub struct Resolution {
     /// The `static`s among the module-level values: a `const` and a `static` share
     /// one def kind, and a privacy refusal names the one the crate wrote.
     statics: Vec<DefId>,
+    /// The reasons an accepted-and-not-applied attribute has already reported in
+    /// this crate. A namespace attribute is written once per item that carries it —
+    /// `serde_core` writes `#[diagnostic::on_unimplemented]` on 21 traits — so a
+    /// warning per attribute turns one decision into 21 lines of stderr for code
+    /// rustc compiles in silence. One line per reason per crate keeps the promise
+    /// that an accepted attribute is never dropped without a word, and stops the
+    /// promise from being the reason nobody reads the output.
+    reported_attr_reasons: std::collections::BTreeSet<&'static str>,
     /// Every def's generic parameters: a function's own, an ADT's, a trait's
     /// (`Self` first), or an impl's followed by a method's.
     pub generics: Table<Vec<GenericParam>>,
@@ -4154,7 +4162,7 @@ fn register_items<'a>(
                 // An attribute on the function is decided here, once: what remains is
                 // either honoured or reported, so a body's check never refuses a
                 // class of attributes again.
-                if judge_attrs(&f.attrs, Shape::Fn, item.span, &f.name, diags) {
+                if judge_attrs(&f.attrs, Shape::Fn, item.span, &f.name, res, diags) {
                 register_name(store, res, module, def, &f.name, &f.visibility, Span::new(row.file, row.span_lo, 0), diags);
                 // A body's `fn main` is that body's, not the program's: only an
                 // item of the crate root is the entry point.
@@ -4181,7 +4189,7 @@ fn register_items<'a>(
             // name is rustc's E0428 rather than a silent acceptance.
             (ItemData::Struct(s), def_kind::STRUCT) => {
                 let shape = Shape::Struct { fields: s.fields.len() };
-                if judge_attrs(&s.attrs, shape, item.span, &s.name, diags)
+                if judge_attrs(&s.attrs, shape, item.span, &s.name, res, diags)
                     && structure_is_plain(&s.generics, item.span, diags)
                 {
                     register_type_name(store, res, module, def, &s.name, &s.visibility, item.span, diags);
@@ -4197,7 +4205,7 @@ fn register_items<'a>(
                 // compiler declares was written into an `impl` from the enum's own
                 // variants, and a name it does not went to the proc-macro path and
                 // was refused there if it could not be answered.
-                if judge_attrs(&e.attrs, Shape::Enum, item.span, &e.name, diags)
+                if judge_attrs(&e.attrs, Shape::Enum, item.span, &e.name, res, diags)
                     && structure_is_plain(&e.generics, item.span, diags)
                 {
                     register_type_name(store, res, module, def, &e.name, &e.visibility, item.span, diags);
@@ -4210,7 +4218,8 @@ fn register_items<'a>(
             // declaration is walked even when it has parameters: what a parameter
             // constrains is decided there and in `register_trait`, not here.
             (ItemData::Trait(t), _) => {
-                if !judge_attrs(&t.attrs, Shape::Trait, item.span, &t.name, diags) {
+                let params: Vec<String> = t.generics.params.iter().map(|p| p.name.clone()).collect();
+                if !judge_attrs(&t.attrs, Shape::Trait { params: &params }, item.span, &t.name, res, diags) {
                 } else if let Some(text) = &t.generics.unsupported {
                     refusal(diags, item.span, text);
                 } else if t.generics.where_clause {
@@ -4269,7 +4278,7 @@ fn register_items<'a>(
                 // how the program is built (`#[global_allocator]`) is named here
                 // rather than dropped because the item's own shape lost the list.
                 // An attribute that refuses the item means it does not exist.
-                if judge_attrs(&c.attrs, Shape::Item, item.span, &c.name, diags) {
+                if judge_attrs(&c.attrs, Shape::Item, item.span, &c.name, res, diags) {
                     if c.mutable {
                         refusal(diags, item.span, "a `static mut` (only an immutable `static` is a value here)");
                     } else if c.value.is_none() {
@@ -4316,14 +4325,14 @@ fn register_items<'a>(
                         .imports
                         .push(Import { vis: tree.visibility.clone(), leaf: leaf.clone() });
                 }
-                judge_attrs(&tree.attrs, Shape::Use, item.span, "use", diags);
+                judge_attrs(&tree.attrs, Shape::Use, item.span, "use", res, diags);
             }
             _ => {
                 // An item of a shape this build does not register is refused
                 // elsewhere by name; its *attributes* are judged here, so an
                 // attribute that decides something (`#[global_allocator]` on a
                 // `static`) is named rather than lost in the item's own refusal.
-                if judge_attrs(&item.attrs, Shape::Item, item.span, "", diags) {
+                if judge_attrs(&item.attrs, Shape::Item, item.span, "", res, diags) {
                     register_name(store, res, module, def, "", &Vis::Private, Span::DUMMY, diags);
                 }
             }
@@ -4345,7 +4354,7 @@ fn register_module(
     span: Span,
     diags: &mut Diags,
 ) -> Option<ModuleId> {
-    if !judge_attrs(&tree.attrs, Shape::Mod, span, &tree.name, diags) {
+    if !judge_attrs(&tree.attrs, Shape::Mod, span, &tree.name, res, diags) {
         return None;
     }
     if !visibility_is_plain(res, &tree.visibility, parent, span, diags) {
@@ -5715,9 +5724,10 @@ pub fn resolve_leaf(
         return Err(PathError {
             code: Code::UNSUPPORTED,
             message: format!(
-                "an import of `{}` is not implemented in this build: `{}` ships as a module and nothing in it is built yet",
+                "an import of `{}` is not implemented in this build: `{}` ships as a module and `{}` is not built in it yet",
                 written.join("::"),
-                res.module_name(module)
+                res.module_name(module),
+                last
             ),
         });
     }
@@ -6010,6 +6020,15 @@ fn bind_item(
             match kind_of(store, def) {
                 def_kind::STRUCT | def_kind::ENUM | def_kind::TRAIT => namespaces.push(Namespace::Type),
                 def_kind::FN | def_kind::METHOD | def_kind::CONST => namespaces.push(Namespace::Value),
+                // A type alias is a type-namespace name, but the import path does
+                // not carry it yet. That is a surface this build has not built, so
+                // it is said with `BUSTY002` by name rather than leaving the
+                // internal-invariant code to reach a user program; a qualified path
+                // still names the alias.
+                def_kind::ALIAS => {
+                    refusal(diags, span, &format!("an import of the type alias `{name}`"));
+                    return;
+                }
                 _ => {}
             }
             // A `trait` is a type-namespace name like a struct: `use core::fmt::Display;`
@@ -6098,11 +6117,14 @@ fn refusal(diags: &mut Diags, span: Span, what: &str) {
 /// depends on it: a struct's layout is the backend's field order, which is C's,
 /// while an enum here is a tag and a payload, which is not any `repr` rustc writes.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Shape {
+enum Shape<'a> {
     Fn,
     Struct { fields: usize },
     Enum,
-    Trait,
+    /// A trait declaration, with the type and const parameters it wrote: the
+    /// payload of `#[diagnostic::on_unimplemented]` interpolates them by name, so
+    /// judging that attribute is judging it against this list.
+    Trait { params: &'a [String] },
     Impl,
     Mod,
     Use,
@@ -6112,13 +6134,13 @@ enum Shape {
     Item,
 }
 
-impl Shape {
+impl Shape<'_> {
     fn describe(self) -> &'static str {
         match self {
             Shape::Fn => "a function",
             Shape::Struct { .. } => "a struct",
             Shape::Enum => "an enum",
-            Shape::Trait => "a trait",
+            Shape::Trait { .. } => "a trait",
             Shape::Impl => "an `impl` block",
             Shape::Mod => "a `mod` item",
             Shape::Use => "a `use` declaration",
@@ -6147,7 +6169,7 @@ enum Verdict {
     Refused(&'static str),
 }
 
-fn classify(attr: &busty_syntax::Attr, shape: Shape) -> Verdict {
+fn classify(attr: &busty_syntax::Attr, shape: Shape<'_>) -> Verdict {
     let path = attr.path.as_str();
     // A lint tool's own attribute (`#[clippy::has_significant_drop]`) and a
     // formatter's (`#[rustfmt::skip]`) are instructions to that tool.
@@ -6156,6 +6178,31 @@ fn classify(attr: &busty_syntax::Attr, shape: Shape) -> Verdict {
     }
     if path.starts_with("clippy::") {
         return Verdict::Ignored("it is a lint tool's own annotation");
+    }
+    // The `diagnostic` namespace is rustc's: its members change what a *failed
+    // bound* prints and nothing about the program, which is why the one this
+    // build reads is accepted rather than refused. A member it has never heard of
+    // is refused by name like any other attribute nobody classified — rustc only
+    // warns about one, and a warning is exactly the silent acceptance this build
+    // does not do.
+    if let Some(member) = path.strip_prefix("diagnostic::") {
+        return match (member, shape) {
+            ("on_unimplemented", Shape::Trait { params }) => match attr.on_unimplemented() {
+                Some(payload) if payload.placeholders_are_known(params) => Verdict::Ignored(
+                    "this build prints its own text for a failed trait bound, so the message it carries is read and not applied",
+                ),
+                Some(_) => Verdict::Refused(
+                    "a payload whose `{…}` is not `Self` or one of this trait's own parameters",
+                ),
+                None => Verdict::Refused(
+                    "a payload that is not a list of `message`, `label` and `note` string items",
+                ),
+            },
+            ("on_unimplemented", _) => Verdict::Refused(
+                "`#[diagnostic::on_unimplemented]` on an item that is not a trait declaration",
+            ),
+            (_, _) => Verdict::Refused("this attribute of the `diagnostic` namespace"),
+        };
     }
     match path {
         // The crate's own lints: this build has none, so a level changes no
@@ -6170,7 +6217,10 @@ fn classify(attr: &busty_syntax::Attr, shape: Shape) -> Verdict {
         "cold" => Verdict::Ignored("this build does not profile or lay out code sections"),
         "track_caller" => Verdict::Ignored("this build's panics carry no caller location"),
         // Diagnostic-only annotations.
-        "deprecated" | "must_use" | "diagnostic" => Verdict::Ignored("this build emits no lint or use-site warning"),
+        "deprecated" | "must_use" => Verdict::Ignored("this build emits no lint or use-site warning"),
+        // `diagnostic` is a namespace of attributes (`diagnostic::on_unimplemented`),
+        // not an attribute of its own: rustc cannot find one by that name either.
+        "diagnostic" => Verdict::Refused("a namespace rather than an attribute, so the name alone decides nothing"),
         // Test metadata. `#[test]` and `#[ignore]` are honoured: the `--test`
         // build finds the functions they mark and runs the ones not ignored, and
         // an ordinary build keeps the function as rustc does. `#[should_panic]`
@@ -6312,7 +6362,14 @@ fn classify(attr: &busty_syntax::Attr, shape: Shape) -> Verdict {
 /// blanket refusal of its own and no accepted attribute can be dropped in silence:
 /// an ignored one is reported as a warning naming what it decided that this build
 /// does not.
-fn judge_attrs(attrs: &busty_syntax::Attrs, shape: Shape, span: Span, name: &str, diags: &mut Diags) -> bool {
+fn judge_attrs(
+    attrs: &busty_syntax::Attrs,
+    shape: Shape<'_>,
+    span: Span,
+    name: &str,
+    res: &mut Resolution,
+    diags: &mut Diags,
+) -> bool {
     let mut accepted = true;
     // An item with no name to quote (a `static`, a `macro_rules!`) is named by its
     // shape alone, so the message reads `on this item` rather than `on this item ``.
@@ -6323,11 +6380,17 @@ fn judge_attrs(attrs: &busty_syntax::Attrs, shape: Shape, span: Span, name: &str
     for attr in &attrs.list {
         match classify(attr, shape) {
             Verdict::Honoured => {}
-            Verdict::Ignored(reason) => diags.push(busty_diag::Diagnostic::warning(
-                None,
-                span,
-                format!("{} on {subject} is accepted and not applied: {}", attr.describe(), reason),
-            )),
+            // Said once per reason per crate: the message names the first item
+            // that carried the attribute, and every later item that decided the
+            // same thing decides it without a second line.
+            Verdict::Ignored(reason) if res.reported_attr_reasons.insert(reason) => diags.push(
+                busty_diag::Diagnostic::warning(
+                    None,
+                    span,
+                    format!("{} on {subject} is accepted and not applied: {}", attr.describe(), reason),
+                ),
+            ),
+            Verdict::Ignored(_) => {}
             Verdict::Refused(reason) => {
                 diags.error(
                     Code::UNSUPPORTED,
@@ -6521,6 +6584,7 @@ pub fn register(
         enum_variants: Vec::new(),
         opaques: Vec::new(),
         statics: Vec::new(),
+        reported_attr_reasons: std::collections::BTreeSet::new(),
         generics: Table::new(),
         aliases: Table::new(),
         instances: Instances::new(),
@@ -10591,6 +10655,150 @@ fn auto_trait(res: &Resolution, store: &Store, def: DefId) -> bool {
     res.item_path(store, CRATE_ROOT, &path, false, Namespace::Type, Span::DUMMY).ok() == Some(def)
 }
 
+/// The operator traits this build can name, and the method an impl of each writes.
+///
+/// The rows carry what an `impl` header has to match: the binary operators take
+/// a `Rhs` parameter defaulting to `Self` and promise an `Output` associated
+/// type; the assignment forms take `Rhs` and promise nothing; the unary ones
+/// (`Neg`, `Not`) take neither parameter and promise `Output`. Naming the trait
+/// is a declaration, not a lowering: an operator *expression* over a user type
+/// still refuses by name (see `E0369`), which is the only honest answer until
+/// the operators are lowered.
+const OPERATOR_TRAITS: &[(&str, &str)] = &[
+    ("Add", "add"),
+    ("Sub", "sub"),
+    ("Mul", "mul"),
+    ("Div", "div"),
+    ("Rem", "rem"),
+    ("BitAnd", "bitand"),
+    ("BitOr", "bitor"),
+    ("BitXor", "bitxor"),
+    ("Shl", "shl"),
+    ("Shr", "shr"),
+];
+
+const ASSIGN_TRAITS: &[(&str, &str)] = &[
+    ("AddAssign", "add_assign"),
+    ("SubAssign", "sub_assign"),
+    ("MulAssign", "mul_assign"),
+    ("DivAssign", "div_assign"),
+    ("RemAssign", "rem_assign"),
+    ("BitAndAssign", "bitand_assign"),
+    ("BitOrAssign", "bitor_assign"),
+    ("BitXorAssign", "bitxor_assign"),
+    ("ShlAssign", "shl_assign"),
+    ("ShrAssign", "shr_assign"),
+];
+
+const UNARY_TRAITS: &[(&str, &str)] = &[("Neg", "neg"), ("Not", "not")];
+
+/// Whether `name` is one of the operator traits a row is declared for: the one
+/// kind of synthesised row whose method list is exactly what an impl owes, so an
+/// `impl Add for S { type Output = S; }` that forgets `add` is `E0046`.
+fn is_operator_trait(name: &str) -> bool {
+    OPERATOR_TRAITS.iter().any(|(trait_name, _)| *trait_name == name)
+        || ASSIGN_TRAITS.iter().any(|(trait_name, _)| *trait_name == name)
+        || UNARY_TRAITS.iter().any(|(trait_name, _)| *trait_name == name)
+}
+
+/// The row for one operator trait, materialised on first use like `Deref`.
+///
+/// `Output` is a declaration the impl owes a binding for, and the method's return
+/// is the subject itself: an `impl BitOr for A { type Output = A; fn bitor(self,
+/// rhs: A) -> A }` type-checks, while the projection `Self::Output` is not
+/// selected here — nothing in this build lowers an operator yet, so nothing reads
+/// it. The alternative — declaring the return as a projection the impl's own
+/// binding has to satisfy — would make every impl fail on a selection the
+/// compiler cannot perform.
+fn operator_trait(store: &mut Store, res: &mut Resolution, name: &str) -> Option<DefId> {
+    let binary = OPERATOR_TRAITS.iter().find(|(trait_name, _)| *trait_name == name);
+    let assign = ASSIGN_TRAITS.iter().find(|(trait_name, _)| *trait_name == name);
+    let unary = UNARY_TRAITS.iter().find(|(trait_name, _)| *trait_name == name);
+    let (method, kind) = match (binary, assign, unary) {
+        (Some((_, method)), _, _) => ((*method).to_owned(), 0),
+        (_, Some((_, method)), _) => ((*method).to_owned(), 1),
+        (_, _, Some((_, method))) => ((*method).to_owned(), 2),
+        _ => return None,
+    };
+    if let Some(trait_def) = res.traits.iter().find(|trait_def| trait_def.builtin && trait_def.name == name) {
+        return Some(trait_def.def);
+    }
+    let self_ty = Ty::Param(0);
+    let receiver = match kind {
+        1 => ReceiverKind::MutRef,
+        _ => ReceiverKind::Value,
+    };
+    let params = match kind {
+        0 | 1 => vec![Ty::Param(1)],
+        _ => Vec::new(),
+    };
+    let ret = match kind {
+        1 => Ty::Unit,
+        _ => self_ty,
+    };
+    let name_id = store.intern_str(name);
+    let def = store.add_def(DefRow {
+        span_lo: 0,
+        file: FileId::DUMMY,
+        name: name_id,
+        kind: def_kind::OTHER,
+        sig: 0,
+        parent: 0,
+    });
+    let outputs = match kind {
+        // `BitOrAssign` promises no associated type; the other two promise `Output`.
+        1 => Vec::new(),
+        _ => vec![AssocTyDecl {
+            name: "Output".to_owned(),
+            bounds: Vec::new(),
+            static_bound: false,
+            span: Span::DUMMY,
+        }],
+    };
+    res.traits.push(TraitDef {
+        def,
+        name: name.to_owned(),
+        methods: vec![TraitMethod {
+            name: method,
+            receiver: Some(receiver),
+            params,
+            ret,
+            own_params: Vec::new(),
+            span: Span::DUMMY,
+        }],
+        consts: Vec::new(),
+        assoc_types: outputs,
+        supertraits: Vec::new(),
+        // Not `prelude`: that flag means the language's own glue traits (`Drop`,
+        // `Deref`), whose bindings are read into the glue rather than checked
+        // against the declaration. An operator trait's `Output` *is* checked.
+        prelude: false,
+        builtin: true,
+        auto: false,
+    });
+    let param = |pname: &str, default: Option<Ty>| GenericParam {
+        name: pname.to_owned(),
+        bounds: Vec::new(),
+        markers: Vec::new(),
+        call: None,
+        assoc: Vec::new(),
+        applied: Vec::new(),
+        is_const: false,
+        const_ty: None,
+        default,
+        span: Span::DUMMY,
+    };
+    // `trait Add<Rhs = Self>`: an impl that writes `impl Add for A` means
+    // `Add<A>`, which is what makes `fn add(self, rhs: A) -> A` the signature the
+    // impl header and the method body are checked against.
+    let mut params = vec![param("Self", None)];
+    if kind != 2 {
+        params.push(param("Rhs", Some(self_ty)));
+    }
+    res.generics.push(def, params);
+    Some(def)
+}
+
 fn prelude_trait(store: &mut Store, res: &mut Resolution, path: &str) -> Option<DefId> {
     let (prefix, name) = match path.rsplit_once("::") {
         Some((prefix, name)) => (Some(prefix), name),
@@ -10603,8 +10811,14 @@ fn prelude_trait(store: &mut Store, res: &mut Resolution, path: &str) -> Option<
         None => name == "Drop",
         Some(prefix) => matches!(prefix, "std::ops" | "core::ops"),
     };
-    if !qualifies || !matches!(name, "Drop" | "Deref" | "DerefMut") {
+    if !qualifies {
         return None;
+    }
+    if !matches!(name, "Drop" | "Deref" | "DerefMut") {
+        // The operator traits: a program names them through `core::ops`/`std::ops`
+        // and nowhere else, and an `impl Add for T` is the shape a crate writes
+        // before it ever writes `a + b`.
+        return operator_trait(store, res, name);
     }
     if let Some(trait_def) = res.traits.iter().find(|trait_def| trait_def.prelude && trait_def.name == name) {
         return Some(trait_def.def);
@@ -10887,7 +11101,7 @@ fn register_impl(
     derived: bool,
     diags: &mut Diags,
 ) {
-    if !judge_attrs(&tree.attrs, Shape::Impl, span, "impl", diags) {
+    if !judge_attrs(&tree.attrs, Shape::Impl, span, "impl", res, diags) {
         return;
     }
     if let Some(text) = &tree.generics.unsupported {
@@ -10945,6 +11159,29 @@ fn register_impl(
                     None => match prelude_trait(store, res, path) {
                         Some(def) => Some(def),
                         None => {
+                            // `impl core::ops::RangeBounds for T`: the qualifier is
+                            // a module this build ships and the trait is one it has
+                            // not built. Refused by name for the same reason an
+                            // import is — the wall should name the item the compiler
+                            // is missing rather than claim no such trait exists,
+                            // which is not true of a program rustc accepts.
+                            let qualifier = &segments[..segments.len() - 1];
+                            let floor = !qualifier.is_empty()
+                                && leaf_modules(res, store, module, qualifier, false)
+                                    .is_ok_and(|at| res.is_floor(at));
+                            if floor {
+                                diags.error(
+                                    Code::UNSUPPORTED,
+                                    tree.self_ty_span,
+                                    format!(
+                                        "an impl of `{}` is not implemented in this build: `{}` ships as a module and `{}` is not built in it yet",
+                                        segments.join("::"),
+                                        qualifier.join("::"),
+                                        segments[segments.len() - 1]
+                                    ),
+                                );
+                                return;
+                            }
                             diags.error(
                                 Code::TRAIT_NOT_FOUND,
                                 tree.self_ty_span,
@@ -11554,7 +11791,7 @@ fn register_impl(
         // A synthesised row's completeness was judged above against the
         // required/alternative sets; reading its declared methods here would
         // refuse the alternative shapes (`partial_cmp` for `PartialOrd`).
-        if let Some(trait_decl) = res.trait_of(trait_def).cloned().filter(|decl| !decl.builtin) {
+        if let Some(trait_decl) = res.trait_of(trait_def).cloned().filter(|decl| !decl.builtin || is_operator_trait(&decl.name)) {
             for required in &trait_decl.methods {
                 // The block's own names, not the type's: one type may implement
                 // one trait at two argument lists, and the other impl's method is
