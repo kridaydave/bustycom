@@ -50,6 +50,24 @@ KINDS = ("pass", "refuse", "error")
 SURFACE_CODE = "BUSTY002"
 
 
+def floor_revision(explicit=None, master="origin/master", root=ROOT):
+    """The revision whose floor this head is held to.
+
+    A branch is held to the tree it **forked from**, not to a master that may have moved
+    under it. A branch holding fewer cases than its own base is a shrink; a branch holding
+    fewer than a newer master is simply behind, and calling that "not a verdict on the
+    corpus" asks its author to rebase and re-run for a change that touches neither.
+
+    The protection is unchanged where it matters: the landing is judged on the merge ref,
+    where the assembled corpus is the merged tree's, and the writer still owns the numbers.
+    """
+    if explicit:
+        return explicit
+    result = subprocess.run(["git", "merge-base", master, "HEAD"], cwd=root, capture_output=True, text=True)
+    base = (result.stdout or "").strip()
+    return base or master
+
+
 def master_text(path, ref):
     """One file as <ref> holds it, read out of git rather than the tree."""
     result = subprocess.run(["git", "show", "%s:%s" % (ref, path)], cwd=ROOT,
@@ -97,8 +115,8 @@ def check(record, known, exempt, ceiling, min_cases):
     problems = []
     totals = record.get("totals") or {}
     if totals.get("cases", 0) < min_cases:
-        problems.append("the corpus assembled %d cases, fewer than master's floor of %d: this run is "
-                        "not a verdict on the corpus" % (totals.get("cases", 0), min_cases))
+        problems.append("the corpus assembled %d cases, fewer than the floor of the tree it forked from (%d): "
+                        "this run is not a verdict on the corpus" % (totals.get("cases", 0), min_cases))
 
     for case, (code,) in ceiling.items():
         # A ceiling is the backend declining a surface, so its code is the surface
@@ -199,7 +217,7 @@ def mutate():
     trial("an allowed case refused under another code", wrong_code, "c/exempt.rs may be refused under")
     short = json.loads(json.dumps(base))
     short["totals"]["cases"] = 3
-    trial("a corpus smaller than the floor", short, "fewer than master's floor")
+    trial("a corpus smaller than the floor", short, "fewer than the floor of the tree it forked from")
     healed_ceiling = json.loads(json.dumps(base))
     healed_ceiling["cases"][2] = row("c/ceiling.rs", "passed")
     trial("a ceiling the arm stopped refusing", healed_ceiling, "c/ceiling.rs is listed as a refusal")
@@ -231,7 +249,10 @@ def main(argv=None):
     parser.add_argument("records", nargs="*", help="the LLVM arm's `--run` records")
     parser.add_argument("--known-list", default=KNOWN)
     parser.add_argument("--ceiling-list", default=CEILING)
-    parser.add_argument("--floor-ref", default="origin/master", help="the revision whose floor this head is held to")
+    parser.add_argument("--floor-ref", default=None,
+                        help="the revision whose floor this head is held to (default: this branch's merge base "
+                             "with origin/master, so a master that moved under the branch is not mistaken for a "
+                             "shrink; the landing is judged on the merge ref regardless)")
     parser.add_argument("--mutate", action="store_true", help="prove every clause can fire, then exit")
     args = parser.parse_args(argv)
 
@@ -239,7 +260,7 @@ def main(argv=None):
         known = load_known(f.read())
     with open(os.path.join(ROOT, args.ceiling_list), encoding="utf-8") as f:
         ceiling = load_ceiling(f.read())
-    floor = json.loads(master_text(FLOOR, args.floor_ref))
+    floor = json.loads(master_text(FLOOR, floor_revision(args.floor_ref)))
     exempt = {entry["case"]: entry.get("code") for entry in floor.get("refused_exempt") or []}
     min_cases = floor.get("min_cases", 0)
 
