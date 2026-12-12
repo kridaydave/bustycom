@@ -29,11 +29,6 @@ on:
         type: boolean
         default: false
         required: false
-      in_process:
-        description: "run the `in-process` job, which builds the compiler with the `llvm` feature and needs LLVM 23 headers on the runner"
-        type: boolean
-        default: false
-        required: false
 
 # One comparison per branch: two runs of the same commit must never share a box.
 concurrency:
@@ -253,35 +248,95 @@ jobs:
     # The `llvm` feature assembles IR inside the compiler by linking LLVM, which
     # needs LLVM 23's development headers. The two self-hosted workers have them
     # (LLVM 23.1.3); the hosted `ubuntu-24.04` runner ships LLVM 18, which
-    # `llvm-sys 231` does not build against, so this job runs on a pull request on
-    # the workers only. A worker without the right LLVM fails here by its version,
-    # not silently.
+    # `llvm-sys 231` does not build against. This job therefore installs LLVM 23
+    # from LLVM's own apt repository on the hosted runner, and the version check
+    # below still refuses a build against any other LLVM: the install is what makes
+    # the check pass, not a relaxation of it.
     #
-    # The check is what keeps the in-process path real: it builds the compiler with
-    # the feature and holds the whole conformance corpus to rustc with that binary.
-    # The default (subprocess) build is unchanged and its own bar stays `selftest`.
+    # What it answers is the second backend's: the whole conformance corpus,
+    # assembled by LLVM, held to rustc case by case — once with the assembler inside
+    # this process, once through one persistent `busty-asm` helper. The default
+    # (subprocess) build is unchanged and its own bar stays `selftest`.
     #
-    # Off a pull request while `poopmachine` is offline: it needs LLVM 23 headers, and
-    # hosted `ubuntu-24.04` ships LLVM 18. `if: false` parked it, which is a check
-    # nobody can run and nobody can see: it reads as coverage in the file and as
-    # `skipped` in the check list, and that is how "no pull request runs the
-    # conformance corpus" came to be believed while `selftest` was running it. A
-    # dispatch input is the honest form of parked — reachable on a box that has the
-    # headers, absent from every pull request, and visibly its own job when it runs.
-    # Restoring PR-time gating is two lines, once the workers are back:
-    # `if: github.event_name == 'pull_request'` and
-    # `runs-on: ${{ github.event_name == 'pull_request' && fromJSON('["self-hosted","poopmachine"]') || 'ubuntu-24.04' }}`
-    if: github.event_name == 'workflow_dispatch' && inputs.in_process
+    # Two arms, one matrix: they are independent runs of the same corpus, so as two
+    # jobs the wall is one run rather than two, and this is the longest check a pull
+    # request has.
+    #
+    # Not on `labeled`/`unlabeled`: those types exist for `memory`'s `heavy` ladder,
+    # and `memory` is the only job that reads a label. With `cancel-in-progress` a
+    # label toggle would cancel this run and start it again — a reviewer labelling a
+    # pull request mid-review would destroy its verdict and pay for it twice.
+    #
+    # Restore the worker lane — and its warm disk — with `runs-on: ${{ github.event_name == 'pull_request' && fromJSON('["self-hosted","poopmachine"]') || 'ubuntu-24.04' }}`
+    # once `poopmachine` is back.
+    if: github.event_name == 'pull_request' && github.event.action != 'labeled' && github.event.action != 'unlabeled'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # The cold `--features llvm` build links `libLLVM-23`, then one corpus run.
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # `direct` is the in-process assembler, no helper involved; `helper` is the
+        # same backend with LLVM in one long-lived child process.
+        arm: [direct, helper]
+    name: in-process (${{ matrix.arm }})
     steps:
+      # Full history, for the same reason `selftest` asks for it: the verdict step
+      # reads master's floor and scoreboard out of git (`git show origin/master:…`)
+      # because a branch's copies of them are its base's, and a depth-1 checkout of
+      # a pull request's merge ref carries neither.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: ./.github/actions/rust-env
         with:
           shared-key: compiler
           workspaces: compiler -> target
           ir-assembler: false
           cache-targets: false
+      - name: Install LLVM 23 development headers
+        # `llvm-sys 231` builds only against LLVM 23 and the hosted image ships
+        # LLVM 18, so this installs the release from LLVM's own apt repository.
+        # `llvm-toolchain-noble-23` is the 23.x release branch for `noble` and
+        # nothing else, and the packages carry a fixed major version, so the suite
+        # is what pins the compiler.
+        #
+        # The key is pinned too: it is fetched, its fingerprint checked against
+        # LLVM's packaging key, and only then named in a `signed-by` sources line,
+        # so this key can vouch for this suite and no other.
+        #
+        # The file is stored dearmored under a `.gpg` name on purpose. A keyring
+        # named `.asc` goes down apt's `apt-key` path, which dearmors the file
+        # again, imports nothing, and then reads every package in the suite as
+        # unsigned — measured here, not guessed.
+        #
+        # `libpolly-23-dev`, `libzstd-dev` and `zlib1g-dev` are what `llvm-sys`
+        # links: without them the build fails at `-lPolly`, then `-lzstd`.
+        shell: bash
+        run: |
+          set -euo pipefail
+          key=/usr/share/keyrings/apt.llvm.org.gpg
+          expected=6084F3CF814B57C1CF12EFD515CF4D18AF4F7421
+          curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor --yes --output "$key"
+          got=$(gpg --show-keys --with-colons "$key" | awk -F: '/^fpr:/{print $10; exit}')
+          echo "apt.llvm.org key fingerprint: $got"
+          if [ "$got" != "$expected" ]; then
+            echo "::error::the key at apt.llvm.org is $got, not LLVM's packaging key $expected"
+            exit 1
+          fi
+          echo "deb [signed-by=$key] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-23.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            llvm-23-dev libpolly-23-dev libzstd-dev zlib1g-dev
+          # `llvm-sys 231` looks for `llvm-config` on `PATH`, and the package
+          # installs `llvm-config-23`, so the 23 binary is what the name resolves to.
+          sudo ln -sfn /usr/lib/llvm-23/bin/llvm-config /usr/local/bin/llvm-config
+          dpkg-query -W -f='${Package} ${Version}\n' llvm-23-dev libpolly-23-dev
+          command -v llvm-config
+          llvm-config --version
+
       - name: Require LLVM 23 development headers
         shell: bash
         run: |
@@ -304,53 +359,224 @@ jobs:
           cd compiler
           cargo build -p busty-driver --bin bustc --features llvm
           cargo build -p busty-codegen --bin busty-asm --features llvm
-      - name: Assemble the conformance corpus in-process and hold it to rustc
-        shell: bash
-        env:
-          TMPDIR: ${{ runner.temp }}
-        # The build above is the debug profile (no `--release`), and the conformance
-        # rig assembles every case with exactly this binary, so both name the same path.
-        # Absolute: the rig hands this path straight to cargo as `RUSTC` and runs cargo
-        # with the staged crate as its working directory, so a relative one resolves
-        # inside a temp dir and every case comes back `nocode` — "the compiler emitted
-        # no error message" — which measures this line rather than the assembler.
-        run: ./scripts/conformance.py --run --bustc "$PWD/compiler/target/debug/bustc" > in-process-run.json
-      - name: Assemble the same corpus through one persistent helper
-        # The helper keeps LLVM in its own process so the peak is a max, not a sum;
-        # BUSTY_ASM_HELPER turns it on and BUSTY_ASM names the binary. One helper
-        # serves the whole run — a per-module respawn would show as a second `busty-asm`
-        # in `pgrep`, which the wrapper the corpus does not use cannot hide, so this
-        # is the same behavioural bar the in-process pass just met.
-        shell: bash
-        env:
-          TMPDIR: ${{ runner.temp }}
-          BUSTY_ASM_HELPER: '1'
-          BUSTY_ASM: ${{ github.workspace }}/compiler/target/debug/busty-asm
-        run: ./scripts/conformance.py --run --bustc "$PWD/compiler/target/debug/bustc" > helper-run.json
-      - name: Fail on any corpus case that failed
-        # `--run` is a recording and not a verdict: it exits 0 on a failing case, so a
-        # step that only ran the corpus would go green on a broken one — the shape a
-        # disabled check leaves behind. Both records above are read here, because the
-        # question this job answers is whether the in-process assembler reproduces
-        # rustc's behaviour, and a run that assembled nothing answers nothing.
+
+      - name: Ask the compiler which backend it selected
+        # The arm's own claim, read back from the compiler rather than inferred from
+        # a case that happens to fail. `select_backend` maps anything but `llvm` to
+        # the native encoder, so a `BUSTY_BACKEND` that stopped reaching the compiler
+        # would otherwise be invisible the moment the known failures were fixed —
+        # and it would look like a green second backend.
         shell: bash
         run: |
-          python3 - in-process-run.json helper-run.json <<'PY'
-          import json, sys
+          got="$(BUSTY_BACKEND=llvm ./compiler/target/debug/bustc --print busty-backend)"
+          echo "BUSTY_BACKEND=llvm selects: $got"
+          if [ "$got" != "llvm-text assembler=in-process" ]; then
+            echo "::error::this feature build does not select the in-process LLVM backend (got '$got')"
+            exit 1
+          fi
+          got="$(./compiler/target/debug/bustc --print busty-backend)"
+          echo "with no BUSTY_BACKEND: $got"
+          if [ "$got" != "native" ]; then
+            echo "::error::the default selection is not the native backend (got '$got')"
+            exit 1
+          fi
+
+      - name: Assemble the conformance corpus with the LLVM backend
+        # The `llvm` feature belongs to `LlvmBackend`, which the default build does
+        # not select, so `BUSTY_BACKEND=llvm` is what makes this record a verdict on
+        # the second backend instead of a second copy of the native backend's.
+        #
+        # Absolute `--bustc`: the rig hands this path straight to cargo as `RUSTC`
+        # and runs cargo with the staged crate as its working directory, so a
+        # relative one resolves inside a temp dir and every case comes back `nocode`
+        # — which measures this line rather than the assembler.
+        #
+        # The helper arm goes through a wrapper that records each spawn and hands
+        # over: a build where `BUSTY_ASM` went unread would run the in-process path
+        # again and produce the same numbers, and nothing in the two files would say
+        # so. One spawn per compiled crate is the shape — the helper is per build,
+        # not per module — so the count must be positive.
+        shell: bash
+        env:
+          TMPDIR: ${{ runner.temp }}
+          BUSTY_BACKEND: llvm
+          ARM: ${{ matrix.arm }}
+          BUSTY_ASM: ${{ github.workspace }}/compiler/target/debug/busty-asm
+        run: |
+          set -euo pipefail
+          record="llvm-$ARM-run.json"
+          if [ "$ARM" = "helper" ]; then
+            spawns="$RUNNER_TEMP/busty-asm-spawns"
+            : > "$spawns"
+            wrapper="$RUNNER_TEMP/busty-asm-recording"
+            printf '#!/bin/sh\necho spawn >> "%s"\nexec "%s" "$@"\n' "$spawns" "$BUSTY_ASM" > "$wrapper"
+            chmod +x "$wrapper"
+            BUSTY_ASM_HELPER=1 BUSTY_ASM="$wrapper" \
+              ./scripts/conformance.py --run --bustc "$PWD/compiler/target/debug/bustc" > "$record"
+            n=$(wc -l < "$spawns")
+            echo "the helper was started $n time(s); one per compiled crate"
+            if [ "$n" -lt 1 ]; then
+              echo "::error::the helper was never started: this record is the in-process path, not the helper's"
+              exit 1
+            fi
+          else
+            ./scripts/conformance.py --run --bustc "$PWD/compiler/target/debug/bustc" > "$record"
+          fi
+
+      - name: Fail on any case outside the known LLVM-backend failures
+        # `--run` is a recording and not a verdict: it exits 0 on a failing case, so
+        # a step that only ran the corpus would go green on a broken one. The bar is
+        # `conformance/llvm-backend-known-failures.txt`, and it is a quarantine with
+        # a ratchet — a failure not in the list fails this job, a listed case failing
+        # with a different diagnostic fails it, and a listed case that stops failing
+        # fails it until its line is removed. Five LLVM-backend defects are on
+        # master; the point is that a sixth shows up as the sixth, not as more noise
+        # on top of five.
+        #
+        # The floor is read from master's copy through git for the vacuity case: a
+        # corpus that assembled nothing is not a verdict about anything.
+        shell: bash
+        run: |
+          python3 - "llvm-${{ matrix.arm }}-run.json" conformance/llvm-backend-known-failures.txt <<'PY'
+          import json, subprocess, sys
+
+          record, list_path = sys.argv[1], sys.argv[2]
+          run = json.load(open(record))
+          totals = run["totals"]
+
+          known = {}
+          for line in open(list_path, encoding="utf-8"):
+              line = line.strip()
+              if not line or line.startswith("#"):
+                  continue
+              case, reason, signature = line.split()
+              known[case] = (reason, signature)
+
+          floor = json.loads(subprocess.run(["git", "show", "origin/master:conformance/floor.json"],
+                                            check=True, capture_output=True, text=True).stdout)
+          min_cases = floor["min_cases"]
+          print("%s: %d cases, %d passed, %d refused, %d failed (master's floor: %d cases)"
+                % (record, totals["cases"], totals["passed"], totals["refused"], totals["failed"], min_cases))
           bad = 0
-          for path in sys.argv[1:]:
-              run = json.load(open(path))
-              totals = run["totals"]
-              print("%s: %d cases, %d passed, %d refused, %d failed"
-                    % (path, totals["cases"], totals["passed"], totals["refused"], totals["failed"]))
-              for row in run["cases"]:
-                  if row["verdict"] == "failed":
-                      bad += 1
-                      print("::error::%s fails (%s): %s"
-                            % (row["case"], row.get("reason"), row.get("detail") or row.get("refusal") or ""))
+          if totals["cases"] < min_cases:
+              bad += 1
+              print("::error::the corpus assembled %d cases, fewer than master's floor of %d: this run is not a verdict on the corpus"
+                    % (totals["cases"], min_cases))
+
+          def signature(row):
+              busty = row.get("busty") or {}
+              if busty.get("status") == "refused":
+                  return "code:%s" % busty.get("code")
+              return "exit:%s" % busty.get("exit")
+
+          failed = set()
+          for row in run["cases"]:
+              if row["verdict"] != "failed":
+                  continue
+              case = row["case"]
+              failed.add(case)
+              got = (row.get("reason") or "", signature(row))
+              want = known.get(case)
+              if want is None:
+                  bad += 1
+                  print("::error::%s fails (%s) and is not a known LLVM-backend failure: %s"
+                        % (case, got[0], row.get("detail") or row.get("refusal") or ""))
+              elif tuple(want) != got:
+                  bad += 1
+                  print("::error::%s fails as %s, but conformance/llvm-backend-known-failures.txt says %s"
+                        % (case, got, want))
+
+          for case in sorted(set(known) - failed):
+              bad += 1
+              print("::error::%s is listed as a known LLVM-backend failure and passed: remove its line from conformance/llvm-backend-known-failures.txt"
+                    % case)
+
+          print("%d known LLVM-backend failure(s), %d unexpected outcome(s)" % (len(failed & set(known)), bad))
           if bad:
-              raise SystemExit("%d corpus case(s) failed: this build does not reproduce rustc" % bad)
+              raise SystemExit("%d corpus case(s) outside the known LLVM-backend failures" % bad)
           PY
+
+      - name: Record the verdicts case by case beside master's native record
+        # A verdict that exists only as a line in a log that is gone in an hour is
+        # not a verdict anyone can check: the totals go in the log, the rows go in
+        # this report, and both records go up as the job's artifacts. The reference
+        # is `conformance/scoreboard.json`, which is master's own measurement of the
+        # same corpus with the default build — the derive writer's, not a run of this
+        # head, so a case this branch adds has no native row to sit beside yet.
+        shell: bash
+        run: |
+          python3 - "llvm-${{ matrix.arm }}-run.json" conformance/scoreboard.json \
+            "verdicts-${{ matrix.arm }}.md" "${{ matrix.arm }}" <<'PY'
+          import json, sys
+
+          record, reference_path, out_path, arm = sys.argv[1:5]
+          run = json.load(open(record))
+          reference = json.load(open(reference_path))
+          native = {row["case"]: row for row in reference["cases"]}
+          totals = run["totals"]
+
+          rows_only_here, differing, agreeing = [], [], 0
+          for row in run["cases"]:
+              case = row["case"]
+              other = native.get(case)
+              if other is None:
+                  rows_only_here.append(row)
+              elif other["verdict"] != row["verdict"]:
+                  differing.append((row, other))
+              else:
+                  agreeing += 1
+
+          lines = []
+          lines.append("# The LLVM backend's verdicts, case by case (%s arm)" % arm)
+          lines.append("")
+          lines.append("`BUSTY_BACKEND=llvm`, built with `--features llvm`: **%d cases, %d passed, %d refused, %d failed**."
+                       % (totals["cases"], totals["passed"], totals["refused"], totals["failed"]))
+          lines.append("")
+          lines.append("The reference beside it is `conformance/scoreboard.json` — master's measurement of the same")
+          lines.append("corpus with the default (native) build, %d cases, measured %s."
+                       % (reference["totals"]["cases"], reference.get("measured_at") or "unknown"))
+          lines.append("")
+          lines.append("- rows with a native counterpart: **%d**, agreeing on the verdict: **%d**, differing: **%d**"
+                       % (agreeing + len(differing), agreeing, len(differing)))
+          lines.append("- cases this head has and master's record does not: **%d** (the derive writer measures them)" % len(rows_only_here))
+          lines.append("")
+          lines.append("## Where the two backends disagree")
+          lines.append("")
+          if differing:
+              lines.append("| case | native | llvm | llvm's detail |")
+              lines.append("|---|---|---|---|")
+              for row, other in differing:
+                  detail = (row.get("detail") or row.get("refusal") or row.get("reason") or "").replace("|", "\\|")
+                  lines.append("| `%s` | %s | **%s** | %s |" % (row["case"], other["verdict"], row["verdict"], detail))
+          else:
+              lines.append("None: every case the two records share has the same verdict in both backends.")
+          lines.append("")
+          if rows_only_here:
+              lines.append("## Cases with no native row in master's record yet")
+              lines.append("")
+              lines.append("| case | llvm |")
+              lines.append("|---|---|")
+              for row in rows_only_here:
+                  lines.append("| `%s` | %s |" % (row["case"], row["verdict"]))
+              lines.append("")
+          text = "\n".join(lines) + "\n"
+          open(out_path, "w", encoding="utf-8").write(text)
+          print(text)
+          PY
+
+      - name: Keep both records and the report
+        # The rows, not only the totals: a reviewer checks a verdict against the
+        # cases it was made on, and the artifact is the only copy that outlives this
+        # runner. Master's native scoreboard rides along so the comparison can be
+        # re-derived from the artifact alone.
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: busty-llvm-${{ matrix.arm }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            llvm-${{ matrix.arm }}-run.json
+            verdicts-${{ matrix.arm }}.md
+          if-no-files-found: warn
 
   selftest:
     # The merge bar, in one job and three lanes: the harness's own tests and the
@@ -361,6 +587,11 @@ jobs:
     # Hosted for pull requests too while `poopmachine` is offline; restore
     # `runs-on: ${{ github.event_name == 'pull_request' && fromJSON('["self-hosted","poopmachine"]') || 'ubuntu-24.04' }}`
     # once the workers are back.
+    # Not on `labeled`/`unlabeled`: those types exist for `memory`'s `heavy` ladder
+    # and nothing here reads a label. With `cancel-in-progress`, a label toggle
+    # cancels this run and starts it again, so a pull request labelled mid-review
+    # loses the verdict it had and pays for a second one.
+    if: github.event.action != 'labeled' && github.event.action != 'unlabeled'
     runs-on: ubuntu-24.04
     needs: build
     timeout-minutes: 30

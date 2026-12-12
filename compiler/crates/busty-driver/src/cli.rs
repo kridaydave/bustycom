@@ -202,6 +202,13 @@ pub enum Print {
     /// This compiler's own: what the parsed tree costs, counted where it is built
     /// — nodes by class, inline bytes per node, spans and boxes. Not a rustc flag.
     AstCensus,
+    /// This compiler's own: which backend `BUSTY_BACKEND` selects, and for the
+    /// LLVM backend whether this build assembles in-process or through a child.
+    /// A gate that turns the LLVM backend on has to be able to read back which
+    /// backend it turned on: `select_backend` maps anything unrecognised to the
+    /// native one, so a misspelling is otherwise silent until some case fails
+    /// for a reason nobody attributes to the setting. Not a rustc flag.
+    Backend,
 }
 
 #[derive(Clone, Debug)]
@@ -567,6 +574,7 @@ pub fn parse_args<I: IntoIterator<Item = OsString>>(args: I) -> Result<Invocatio
                     "crate-name" => Print::CrateName,
                     "busty-memory" => Print::Memory,
                     "busty-ast-census" => Print::AstCensus,
+                    "busty-backend" => Print::Backend,
                     other => {
                         return Err(usage(format!(
                             "`--print={other}` is not implemented (cargo's probe passes file-names, sysroot, \
