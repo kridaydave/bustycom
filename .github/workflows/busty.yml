@@ -508,6 +508,14 @@ jobs:
             push) base="$(git rev-parse HEAD~1)" ;;
             *) base="$(git merge-base HEAD origin/master 2>/dev/null || git rev-parse HEAD~1)" ;;
           esac
+          # An empty base is not a change set of nothing: `--check` would fall back to
+          # whatever it can resolve itself, or refuse with exit 4, and either way the
+          # gate's own words would not say why. A clone that lost `origin/master` must
+          # fail here, loudly, rather than judge a branch against nothing.
+          if [ -z "$base" ]; then
+            echo "::error::cannot resolve the base of this change set: no merge base with origin/master and no HEAD~1. Refusing to judge this branch against nothing."
+            exit 4
+          fi
           # The publisher, which is the one caller that may move these files and only
           # these files. Two callers are it: the push job on master, named by its actor;
           # and the `capy/derive` pull request the push job opens when master refuses
