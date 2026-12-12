@@ -164,12 +164,13 @@ class Snippet:
 class Flags:
     """What a `rustdoc --test` command line tells a doc-test run."""
 
-    def __init__(self, source, edition, run_dir, externs, libraries):
+    def __init__(self, source, edition, run_dir, externs, libraries, target=None):
         self.source = source
         self.edition = edition
         self.run_dir = run_dir
         self.externs = externs
         self.libraries = libraries
+        self.target = target
 
 
 def configured_rustc():
@@ -293,7 +294,7 @@ def host_triple(compiler):
 
 def split_flags(argv):
     """The rustdoc flags this stage reads. One value per flag; the last one wins."""
-    source, edition, run_dir = None, "2015", None
+    source, edition, run_dir, target = None, "2015", None, None
     externs, libraries = [], []
     index = 0
     while index < len(argv):
@@ -305,16 +306,20 @@ def split_flags(argv):
                 edition = value
             elif name == "--test-run-directory":
                 run_dir = value
+            elif name == "--target":
+                target = value
             elif name == "--extern":
                 externs.append(value)
             continue
-        if name in ("--edition", "--test-run-directory", "--extern") and index < len(argv):
+        if name in ("--edition", "--test-run-directory", "--target", "--extern") and index < len(argv):
             value = argv[index]
             index += 1
             if name == "--edition":
                 edition = value
             elif name == "--test-run-directory":
                 run_dir = value
+            elif name == "--target":
+                target = value
             else:
                 externs.append(value)
         elif name == "-L" and index < len(argv):
@@ -328,7 +333,7 @@ def split_flags(argv):
             continue
         elif not arg.startswith("-") and source is None and arg.endswith(".rs"):
             source = arg
-    return Flags(source, edition, run_dir, externs, libraries)
+    return Flags(source, edition, run_dir, externs, libraries, target)
 
 
 def module_file(current, name, attribute_path):
@@ -395,11 +400,13 @@ def item_name(lines, start):
 
 
 def split_words(tag):
-    """The tag's words, split on the commas that separate them.
+    """The tag's words: commas and whitespace separate them, outside quotes and brackets.
 
-    `should_panic(expected = "a, b")` arrives from a doc comment with its comma
-    inside the parentheses and quotes, where it is part of one word rather than a
-    separator, so the split tracks both.
+    rustdoc accepts either separator — ` ```rust no_run ` and ` ```rust,no_run `
+    are the same fence to it — and `should_panic(expected = "a, b")` carries both
+    inside one argument, so the split tracks quotes and bracket depth on the way.
+    Missing the space form would drop a Rust fence, which is the one thing this
+    stage may not do.
     """
     words, current, depth, quote = [], [], 0, None
     for character in tag:
@@ -410,18 +417,20 @@ def split_words(tag):
         elif character in "\"'":
             quote = character
             current.append(character)
-        elif character == "(":
+        elif character in "([{":
             depth += 1
             current.append(character)
-        elif character == ")":
+        elif character in ")]}":
             depth = max(0, depth - 1)
             current.append(character)
-        elif character == "," and depth == 0:
-            words.append("".join(current))
-            current = []
+        elif depth == 0 and (character == "," or character.isspace()):
+            if current:
+                words.append("".join(current))
+                current = []
         else:
             current.append(character)
-    words.append("".join(current))
+    if current:
+        words.append("".join(current))
     return [word.strip() for word in words if word.strip()]
 
 
@@ -592,7 +601,7 @@ def compile_one(bustc, snippet, flags, work, index):
     )
     if completed.returncode != 0:
         return None, completed.stdout + completed.stderr
-    if not os.path.isfile(binary):
+    if not os.path.isfile(binary) or not os.access(binary, os.X_OK):
         return None, "the compiler reported success but wrote no executable at %s\n" % binary
     return binary, None
 
@@ -621,7 +630,9 @@ def run(argv):
         )
         return 2
 
-    host = host_triple(bustc)
+    # `ignore-<target>` is decided for the target the snippets are built for: the
+    # `--target` cargo named, else the compiler's own host.
+    host = flags.target or host_triple(bustc)
     work = tempfile.mkdtemp(prefix="bustc-rustdoc-", dir=os.environ.get("TMPDIR") or None)
     started = time.monotonic()
     rows, failures, ignored = [], [], 0
