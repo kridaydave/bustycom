@@ -230,6 +230,113 @@ impl Attr {
             false => format!("#[{}({})]", self.path, self.args),
         }
     }
+
+    /// The payload `#[diagnostic::on_unimplemented(...)]` carries, read from the
+    /// token text the attribute was written with. `None` when that text is not the
+    /// grammar the attribute has: a list of `key = "string"` items whose keys are
+    /// `message`, `label` and `note`, `message` and `label` at most once each and
+    /// `note` as often as it likes, and at least one of the three.
+    ///
+    /// The payload decides nothing on its own — it is the text a *failed bound*
+    /// prints — so what matters here is the difference between a payload this build
+    /// read and one it could not: a caller that accepted the second would be
+    /// accepting a message it would later have to guess at. rustc's own reader is
+    /// the grammar this one follows, and its `message = "…"` is decoded by the same
+    /// string-literal rules every other literal in the crate gets.
+    pub fn on_unimplemented(&self) -> Option<OnUnimplemented> {
+        let fields = syn::parse::Parser::parse_str(
+            syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            &self.args,
+        )
+        .ok()?;
+        let mut payload = OnUnimplemented::default();
+        for field in &fields {
+            let syn::Meta::NameValue(pair) = field else {
+                return None;
+            };
+            let key = pair.path.get_ident()?.to_string();
+            let syn::Expr::Lit(lit) = &pair.value else {
+                return None;
+            };
+            let syn::Lit::Str(text) = &lit.lit else {
+                return None;
+            };
+            let text = text.value();
+            match key.as_str() {
+                "message" if payload.message.is_none() => payload.message = Some(text),
+                "label" if payload.label.is_none() => payload.label = Some(text),
+                "note" => payload.notes.push(text),
+                _ => return None,
+            }
+        }
+        match payload.message.is_none() && payload.label.is_none() && payload.notes.is_empty() {
+            true => None,
+            false => Some(payload),
+        }
+    }
+}
+
+/// What `#[diagnostic::on_unimplemented(...)]` told a failed bound to say.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OnUnimplemented {
+    /// The message `T: Trait` is not satisfied prints.
+    pub message: Option<String>,
+    /// The label under the span it cannot be satisfied at.
+    pub label: Option<String>,
+    /// The notes below that message, in the order they were written.
+    pub notes: Vec<String>,
+}
+
+impl OnUnimplemented {
+    /// Whether every `{…}` this payload interpolates is one the declaration can
+    /// name: `Self`, or one of `params`.
+    ///
+    /// rustc's format-string grammar for these strings has no positional arguments
+    /// and no format specifiers, `{{` and `}}` stand for one literal brace each, and
+    /// a `{name}` has to be a parameter the declaration wrote. This answers `false`
+    /// for a string outside that grammar, so the caller refuses it instead of
+    /// carrying a message that would print an argument the trait does not have.
+    pub fn placeholders_are_known(&self, params: &[String]) -> bool {
+        self.strings().all(|text| text_is_known(text, params))
+    }
+
+    /// Every string the payload carries, in the order a reader meets it.
+    pub fn strings(&self) -> impl Iterator<Item = &str> {
+        self.message
+            .iter()
+            .chain(self.label.iter())
+            .chain(self.notes.iter())
+            .map(String::as_str)
+    }
+}
+
+/// Whether one payload string interpolates only `Self` and `params`, and its braces
+/// pair up the way the grammar says.
+fn text_is_known(text: &str, params: &[String]) -> bool {
+    let mut rest = text;
+    while let Some(at) = rest.find(['{', '}']) {
+        let bytes = &rest[at..];
+        let mut chars = bytes.chars();
+        match chars.next() {
+            Some('{') if chars.as_str().starts_with('{') => rest = &chars.as_str()[1..],
+            Some('}') if chars.as_str().starts_with('}') => rest = &chars.as_str()[1..],
+            Some('{') => {
+                let Some(close) = bytes.find('}') else {
+                    return false;
+                };
+                let name = &bytes[1..close];
+                let named = !name.is_empty()
+                    && name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                    && !name.starts_with(|ch: char| ch.is_ascii_digit());
+                if !named || !(name == "Self" || params.iter().any(|param| param == name)) {
+                    return false;
+                }
+                rest = &bytes[close + 1..];
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// The attributes on one item, in source order.
@@ -10517,6 +10624,53 @@ mod tests {
             .parse_file(FileId(0), "#[cfg(all(unix, target_pointer_width = \"64\"))]\nstruct A;", &mut diags)
             .expect("parses");
         assert_eq!(kept.items.len(), 1, "a predicate the target holds keeps the item");
+    }
+
+    /// `#[diagnostic::on_unimplemented(...)]` is read out of its token text: the
+    /// options it wrote, each string decoded, and the `{…}` names it interpolates
+    /// checked against the parameters the declaration can give them. A reader that
+    /// returned the text unread would accept `bogus = "x"` as a message it had
+    /// understood; one that refused every payload would stop serde_core, whose
+    /// traits each carry one.
+    #[test]
+    fn the_on_unimplemented_payload_is_read_and_its_placeholders_are_checked() {
+        let src = concat!(
+            "#[diagnostic::on_unimplemented(\n",
+            "    message = \"the trait bound `{Self}: Greet` is not satisfied\",\n",
+            "    label = \"a `{{literal}}` brace\",\n",
+            "    note = \"a `{K}` is carried\",\n",
+            "    note = r#\"raw `{Self}`\"#,\n",
+            ")]\n",
+            "pub trait Greet<K> { }\n",
+        );
+        let mut diags = Diags::new();
+        let parsed = SynFrontend::default().parse_file(FileId(0), src, &mut diags).expect("parses");
+        let ItemData::Trait(t) = &parsed.items[0].data else { panic!("not a trait") };
+        let attr = t.attrs.get("diagnostic::on_unimplemented").expect("the attribute is carried");
+        let payload = attr.on_unimplemented().expect("the payload is the grammar the attribute has");
+        assert_eq!(payload.message.as_deref(), Some("the trait bound `{Self}: Greet` is not satisfied"));
+        // `{{` is the format grammar's literal brace and stays as written; decoding it
+        // here would make the scanner below read one brace where the attribute wrote two.
+        assert_eq!(payload.label.as_deref(), Some("a `{{literal}}` brace"), "an escaped brace is kept");
+        assert_eq!(payload.notes, vec!["a `{K}` is carried".to_owned(), "raw `{Self}`".to_owned()]);
+        let params = vec!["K".to_owned()];
+        assert!(payload.placeholders_are_known(&params), "`Self` and `K` are the names it may use");
+        assert!(!payload.placeholders_are_known(&[]), "`{{K}}` is not a parameter of a declaration that has none");
+
+        for text in [
+            "bogus = \"x\"",
+            "message = 3",
+            "message = \"a\", message = \"b\"",
+            "message",
+            "",
+        ] {
+            let src = format!("#[diagnostic::on_unimplemented({text})]\npub trait T {{ }}\n");
+            let mut diags = Diags::new();
+            let parsed = SynFrontend::default().parse_file(FileId(0), &src, &mut diags).expect("parses");
+            let ItemData::Trait(t) = &parsed.items[0].data else { panic!("not a trait") };
+            let attr = t.attrs.get("diagnostic::on_unimplemented").expect("the attribute is carried");
+            assert!(attr.on_unimplemented().is_none(), "{src} is not the grammar this attribute has");
+        }
     }
 
     /// `#[cfg_attr]` writes attributes on the item when its predicate holds and
