@@ -786,6 +786,18 @@ pub enum IntMethod {
 }
 
 impl IntMethod {
+    /// The associated function this name is, when this build has it. rustc writes
+    /// the byte-order reads on the width — `u32::from_le_bytes(b)` — and has no
+    /// method of that name at all: `5i32.from_le_bytes(b)` is E0599 there. Keeping
+    /// them out of `of` is what makes this build refuse the method spelling.
+    pub fn associated(name: &str) -> Option<IntMethod> {
+        Some(match name {
+            "from_le_bytes" => IntMethod::FromLeBytes,
+            "from_be_bytes" => IntMethod::FromBeBytes,
+            _ => return None,
+        })
+    }
+
     /// The method this name is, when this build has it.
     pub fn of(name: &str) -> Option<IntMethod> {
         Some(match name {
@@ -822,8 +834,6 @@ impl IntMethod {
             "swap_bytes" => IntMethod::SwapBytes,
             "to_le_bytes" => IntMethod::ToLeBytes,
             "to_be_bytes" => IntMethod::ToBeBytes,
-            "from_le_bytes" => IntMethod::FromLeBytes,
-            "from_be_bytes" => IntMethod::FromBeBytes,
             "wrapping_div" => IntMethod::WrappingDiv,
             "wrapping_rem" => IntMethod::WrappingRem,
             "wrapping_div_euclid" => IntMethod::WrappingDivEuclid,
@@ -6370,8 +6380,7 @@ self.is_place(base)
                     // the `::` spelling reaches the same lowering the value
                     // spellings do.
                     if let Ty::Int(int) = ty {
-                        let conversion = IntMethod::of(item)
-                            .filter(|op| matches!(op, IntMethod::FromLeBytes | IntMethod::FromBeBytes));
+                        let conversion = IntMethod::associated(item);
                         if let Some(op) = conversion {
                             if args.len() != 1 {
                                 self.diags.error(

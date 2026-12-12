@@ -1588,6 +1588,7 @@ impl LlvmBackend {
         }
         if !panics.is_empty() {
             ir.push_str("declare i32 @fprintf(ptr, ...)\n");
+            ir.push_str("declare i32 @fputs(ptr noundef, ptr noundef)\n");
             for name in &panics {
                 ir.push_str(&panic_helper(name));
             }
@@ -6101,7 +6102,12 @@ fn division_panics(op: IntMethod) -> bool {
 fn int_method_panics(panics: &mut Vec<&'static str>, item: &CodegenItem<'_>, op: IntMethod, value: &Operand) {
     let signed = matches!(operand_ty(item, value), Some(Ty::Int(int)) if int.signed());
     if matches!(op, IntMethod::Clamp) {
-        panics.push(if signed { "clamp" } else { "clamp_unsigned" });
+        let wide = matches!(operand_ty(item, value), Some(Ty::Int(int)) if int.bits() > 64);
+        panics.push(match (signed, wide) {
+            (true, false) => "clamp",
+            (false, false) => "clamp_unsigned",
+            _ => "clamp_wide",
+        });
     }
     let Some(remainder) = divides(op) else { return };
     panics.push(if remainder { "rem" } else { "div" });
@@ -6749,10 +6755,19 @@ fn int_method(
             // rustc asserts the bounds before it reads them, and prints both when
             // they are inverted.
             let inverted = ir_test(ir, temps, int.signed(), "gt", &llvm_ty, &low, &high);
-            let shown_low = as_i64(ir, temps, bits, int.signed(), &low);
-            let shown_high = as_i64(ir, temps, bits, int.signed(), &high);
-            let kind = if int.signed() { "clamp" } else { "clamp_unsigned" };
-            ir_guard(ir, temps, &inverted, kind, &format!("i64 {shown_low}, i64 {shown_high}"));
+            // `printf` has no 128-bit integer to pass through its varargs, so a
+            // bound wider than 64 bits is printed by the panic's own decimal
+            // routine rather than cut down to `i64` — which would print a bound
+            // that is not the one written.
+            if bits > 64 {
+                let signed = if int.signed() { 1 } else { 0 };
+                ir_guard(ir, temps, &inverted, "clamp_wide", &format!("i1 {signed}, i128 {low}, i128 {high}"));
+            } else {
+                let shown_low = as_i64(ir, temps, bits, int.signed(), &low);
+                let shown_high = as_i64(ir, temps, bits, int.signed(), &high);
+                let kind = if int.signed() { "clamp" } else { "clamp_unsigned" };
+                ir_guard(ir, temps, &inverted, kind, &format!("i64 {shown_low}, i64 {shown_high}"));
+            }
             let below = ir_test(ir, temps, int.signed(), "lt", &llvm_ty, value, &low);
             let floor = ir_pick(ir, temps, &llvm_ty, &below, &low, value);
             let above = ir_test(ir, temps, int.signed(), "gt", &llvm_ty, value, &high);
@@ -6971,7 +6986,9 @@ fn int_method(
             ir.push_str(&format!("  %{slot} = alloca {array_ty}\n"));
             ir.push_str(&format!("  store {array_ty} {bytes}, ptr %{slot}\n"));
             let read = temps.next();
-            ir.push_str(&format!("  %{read} = load {llvm_ty}, ptr %{slot}\n"));
+            // The slot is a byte array, so the integer is read at alignment 1
+            // rather than at the alignment the integer type would claim.
+            ir.push_str(&format!("  %{read} = load {llvm_ty}, ptr %{slot}, align 1\n"));
             match op {
                 IntMethod::FromLeBytes => Ok(format!("%{read}")),
                 _ => Ok(swap_bytes_of(&llvm_ty, bits, &format!("%{read}"), temps, ir)),
@@ -8224,6 +8241,103 @@ fn panic_helper(kind: &str) -> String {
              unreachable\n\
              }}\n"
         );
+    }
+    // A `clamp` bound wider than 64 bits cannot go through `printf`'s varargs, so
+    // the message is written in pieces and the bounds are printed by the decimal
+    // routine below. `signed` is an argument rather than a second function: a module
+    // can hold a signed and an unsigned wide clamp at once, and one definition is
+    // what keeps that a single helper.
+    if kind == "clamp_wide" {
+        let piece = |name: &str, text: &str| {
+            format!(
+                "@{name} = private unnamed_addr constant [{} x i8] c\"{}\"\n",
+                text.len() + 1,
+                escape_c_string(text)
+            )
+        };
+        let mut out = String::new();
+        out.push_str(&piece(".busty.clamp_wide.head", "thread 'main' panicked at 'min > max. min = "));
+        out.push_str(&piece(".busty.clamp_wide.mid", ", max = "));
+        out.push_str(&piece(".busty.clamp_wide.minus", "-"));
+        out.push_str(&piece(
+            ".busty.clamp_wide.tail",
+            "'\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+        ));
+        out.push_str(
+            r#"define internal void @busty_panic_put_bytes(ptr %text) {
+entry:
+  %err = load ptr, ptr @stderr
+  %written = call i32 @fputs(ptr noundef %text, ptr noundef %err)
+  ret void
+}
+
+define internal void @busty_panic_put_uint128(i128 %v) {
+entry:
+  %buf = alloca [41 x i8]
+  %end = getelementptr inbounds [41 x i8], ptr %buf, i64 0, i64 40
+  store i8 0, ptr %end
+  %p = alloca ptr
+  store ptr %end, ptr %p
+  br label %head
+head:
+  %v1 = phi i128 [ %v, %entry ], [ %q, %head ]
+  %pv = load ptr, ptr %p
+  %ten = urem i128 %v1, 10
+  %digit = trunc i128 %ten to i8
+  %digitc = add i8 %digit, 48
+  %next = getelementptr inbounds i8, ptr %pv, i64 -1
+  store i8 %digitc, ptr %next
+  store ptr %next, ptr %p
+  %q = udiv i128 %v1, 10
+  %zero = icmp eq i128 %q, 0
+  br i1 %zero, label %emit, label %head
+emit:
+  %start = load ptr, ptr %p
+  call void @busty_panic_put_bytes(ptr %start)
+  ret void
+}
+
+define internal void @busty_panic_put_int128(i128 %v) {
+entry:
+  %neg = icmp slt i128 %v, 0
+  br i1 %neg, label %minus, label %plain
+minus:
+  call void @busty_panic_put_bytes(ptr @.busty.clamp_wide.minus)
+  %mag = sub i128 0, %v
+  call void @busty_panic_put_uint128(i128 %mag)
+  ret void
+plain:
+  call void @busty_panic_put_uint128(i128 %v)
+  ret void
+}
+
+define internal void @busty_panic_clamp_wide(i1 %signed, i128 %min, i128 %max) {
+entry:
+  call void @busty_panic_put_bytes(ptr @.busty.clamp_wide.head)
+  br i1 %signed, label %smin, label %umin
+smin:
+  call void @busty_panic_put_int128(i128 %min)
+  br label %mid
+umin:
+  call void @busty_panic_put_uint128(i128 %min)
+  br label %mid
+mid:
+  call void @busty_panic_put_bytes(ptr @.busty.clamp_wide.mid)
+  br i1 %signed, label %smax, label %umax
+smax:
+  call void @busty_panic_put_int128(i128 %max)
+  br label %tail
+umax:
+  call void @busty_panic_put_uint128(i128 %max)
+  br label %tail
+tail:
+  call void @busty_panic_put_bytes(ptr @.busty.clamp_wide.tail)
+  call void @busty_unwind()
+  unreachable
+}
+"#,
+        );
+        return out;
     }
     let (symbol, message) = match kind {
         "index" => ("busty_panic_index", "index out of bounds: the len is %lu but the index is %lu"),
