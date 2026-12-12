@@ -134,3 +134,6 @@ nested_items	items declared inside function bodies: a nested `fn`, a nested deri
 impl_trait_return	an opaque `impl FnOnce` return type settled from the tail closure's signature, then called by the caller
 macro_dollar_crate	`$crate` in a transcriber is the defining crate's root, so `$crate::helper` reaches a helper written beside the macro
 macro_item_fragment	`$item:item` takes a whole item — a braced `struct` and a `macro_rules!` definition — and hands it back
+macro_ambiguous_shorthand	`$ty:ident { field }` reads as a struct literal's field list (an ident cannot take a block), so the shorthand is written out
+macro_decoy_mod	a macro-produced `mod inner;` inside `outer.rs` resolves in `outer/`, not beside `outer.rs` where a decoy `inner.rs` sits
+macro_produced_mod	`mod name;` a macro writes after the parse phase is read during expansion, in the invoking module's directory (the crate root's for a `mod` at the root, `outer/` for one inside `outer.rs`)
