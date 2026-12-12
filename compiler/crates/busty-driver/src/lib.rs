@@ -150,6 +150,10 @@ pub fn run<I: IntoIterator<Item = std::ffi::OsString>>(args: I) -> Status {
                     out.push_str(&inv.crate_name);
                     out.push('\n');
                 }
+                Print::Backend => {
+                    out.push_str(pipeline::selected_backend().describe());
+                    out.push('\n');
+                }
                 Print::Memory => {}
                 Print::AstCensus => {}
             }
@@ -219,7 +223,7 @@ busty compiler — a drop-in RUSTC
   --cfg SPEC  --check-cfg SPEC  --cap-lints LEVEL  -A/-W/-D/-F LINT
   -C opt-level=N  -C debuginfo=N  -C codegen-units=N  -C metadata=HASH
   -C extra-filename=SUFFIX  -C linker=CC  -C link-arg=ARG  -C incremental=DIR (accepted, ignored)
-  --print file-names|cfg|sysroot|split-debuginfo|crate-name|busty-memory
+  --print file-names|cfg|sysroot|split-debuginfo|crate-name|busty-memory|busty-backend
   -vV  --version  --help
 
 Exit status: 0 finished, 1 compilation error, 101 internal error.

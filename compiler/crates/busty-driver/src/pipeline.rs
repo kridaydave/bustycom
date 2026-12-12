@@ -1994,10 +1994,41 @@ impl LoweredBody {
 }
 
 
-pub fn select_backend(inv: &Invocation) -> Box<dyn Backend> {
+/// Which backend `BUSTY_BACKEND` selects. One reader for the variable, so
+/// `--print=busty-backend` cannot name a backend a build would not use.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SelectedBackend {
+    Native,
+    Llvm,
+}
+
+/// The backend this process will use. Anything but `llvm` is the native encoder,
+/// which is why the answer is a thing to print rather than to infer.
+pub fn selected_backend() -> SelectedBackend {
     match std::env::var("BUSTY_BACKEND").as_deref() {
-        Ok("llvm") => Box::new(LlvmBackend::new(inv.target.clone(), inv.codegen.opt_level, symbol_prefix(inv))),
-        _ => Box::new(NativeBackend::new(inv.target.clone(), inv.codegen.opt_level, symbol_prefix(inv))),
+        Ok("llvm") => SelectedBackend::Llvm,
+        _ => SelectedBackend::Native,
+    }
+}
+
+impl SelectedBackend {
+    /// What `Backend::name` answers for the backend this selects, and — for the
+    /// LLVM one — which assembler this build carries, in-process or a child. The
+    /// second word is the difference a feature build makes, so a job that installs
+    /// LLVM can tell "it was selected" from "it was built".
+    pub fn describe(self) -> &'static str {
+        match self {
+            SelectedBackend::Native => "native",
+            SelectedBackend::Llvm if cfg!(feature = "llvm") => "llvm-text assembler=in-process",
+            SelectedBackend::Llvm => "llvm-text assembler=child",
+        }
+    }
+}
+
+pub fn select_backend(inv: &Invocation) -> Box<dyn Backend> {
+    match selected_backend() {
+        SelectedBackend::Llvm => Box::new(LlvmBackend::new(inv.target.clone(), inv.codegen.opt_level, symbol_prefix(inv))),
+        SelectedBackend::Native => Box::new(NativeBackend::new(inv.target.clone(), inv.codegen.opt_level, symbol_prefix(inv))),
     }
 }
 pub fn select_linker() -> Box<dyn Linker> {
@@ -2812,9 +2843,16 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     let mut drops_seen = resolution.layouts.len();
     let mut builtin_index: busty_codegen::ByDef<busty_store::BuiltinAdt> =
         resolution.builtin_adts().into_iter().map(|row| (row.def, row)).collect();
+    // Only the instantiations codegen can ask about: an ADT's (the `BTreeEntry`
+    // emitters read a key and a value type) and an intrinsic instance's
+    // (`size_of`/`align_of` read the type they were instantiated at). A function
+    // instantiation nothing reads the arguments of was ~3.7 MB of a
+    // `ByDef<Vec<Ty>>` at `tier:100k`: one allocation and one row per instance for
+    // a lookup no emitter makes.
     let mut instance_args_index: busty_codegen::ByDef<Vec<Ty>> = resolution
         .instances
         .iter()
+        .filter(|row| instance_args_are_read(stored_def_kind(&s.store, row.def), intrinsics_index.get(row.template).is_some()))
         .map(|row| (row.def, row.args.to_vec()))
         .collect();
     let mut drops_index: busty_codegen::ByDef<busty_store::DefId> = resolution
@@ -3112,7 +3150,9 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // layouts registered since the last item. The tables themselves are
         // read-only inputs to codegen, so hoisting them changes no answer.
         for row in resolution.instances.rows_since(codegen_instances_seen) {
-            instance_args_index.push(row.def, row.args.to_vec());
+            if instance_args_are_read(stored_def_kind(&s.store, row.def), intrinsics_index.get(row.template).is_some()) {
+                instance_args_index.push(row.def, row.args.to_vec());
+            }
             if let Some(kind) = builtin_kind_of_template(&resolution, row.template) {
                 let row_builtin = busty_store::BuiltinAdt { def: row.def, kind, args: row.args.to_vec() };
                 builtin_index.push(row.def, row_builtin);
@@ -3988,6 +4028,23 @@ fn symbol_prefix(inv: &Invocation) -> String {
         });
     }
     prefix
+}
+
+/// The kind the def row carries, and `OTHER` for a def the store does not hold.
+fn stored_def_kind(store: &Store, def: DefId) -> u8 {
+    store.defs.get(def as usize).map(|row| row.kind).unwrap_or(def_kind::OTHER)
+}
+
+/// Whether codegen can ever ask for one instantiation's type arguments.
+///
+/// Two emitters read them and no others: `core::mem`'s `size_of`/`align_of`, which
+/// answer from the type the call was instantiated at, and the `BTreeEntry`
+/// emitters, which read a key and a value type from an ADT instantiation. A
+/// function or method instantiation that is not one of those intrinsics has no
+/// reader, so its arguments are not kept: at `tier:100k` they were all but a few
+/// hundred of ~38,000 instance rows.
+fn instance_args_are_read(kind: u8, template_is_intrinsic: bool) -> bool {
+    template_is_intrinsic || !matches!(kind, def_kind::FN | def_kind::METHOD)
 }
 
 fn bodies_without_objects(
@@ -4882,11 +4939,16 @@ fn compact_bounds(bounds: &mut Vec<busty_syntax::BoundTree>) {
                     compact_ty(ty);
                 }
             }
-            busty_syntax::BoundTree::Applied { name, args } => {
+            busty_syntax::BoundTree::Applied { name, args, bindings } => {
                 name.shrink_to_fit();
                 args.shrink_to_fit();
                 for argument in args.iter_mut() {
                     compact_ty(argument);
+                }
+                bindings.shrink_to_fit();
+                for (bound_name, ty) in bindings.iter_mut() {
+                    bound_name.shrink_to_fit();
+                    compact_ty(ty);
                 }
             }
             busty_syntax::BoundTree::Unsupported(text) => text.shrink_to_fit(),
@@ -6047,6 +6109,22 @@ mod tests {
     use crate::Status;
     use busty_codegen::{Backend, CodegenItem, Object};
     use std::ffi::OsString;
+
+    /// `--print=busty-backend` answers with `SelectedBackend::describe`; the phase
+    /// itself names its backend with `Backend::name`. The two strings are the same
+    /// fact, so a test holds them together: the first word of the print is the
+    /// backend's own name, and that is what makes the print evidence rather than a
+    /// second opinion.
+    #[test]
+    fn the_printed_backend_is_the_one_selected() {
+        let target = "x86_64-unknown-linux-gnu".to_owned();
+        let native = NativeBackend::new(target.clone(), 0, String::new());
+        let llvm = LlvmBackend::new(target, 0, String::new());
+        assert_eq!(SelectedBackend::Native.describe(), native.name());
+        let (word, assembler) = SelectedBackend::Llvm.describe().split_once(' ').expect("the llvm print names its assembler");
+        assert_eq!(word, llvm.name());
+        assert_eq!(assembler, if cfg!(feature = "llvm") { "assembler=in-process" } else { "assembler=child" });
+    }
 
     struct DryLinker {
         called: usize,

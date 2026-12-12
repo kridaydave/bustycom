@@ -965,6 +965,17 @@ impl IntMethod {
     }
 }
 
+/// One of the text types a comparison can name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextKind {
+    Str,
+    String,
+    OsStr,
+    OsString,
+    Path,
+    PathBuf,
+}
+
 /// A float's own methods this build lowers. `to_bits`/`from_bits` are a
 /// reinterpretation, `abs` the magnitude; the arithmetic a float method
 /// would name (`fract`, `sqrt`, …) is refused by name where it is written.
@@ -2897,6 +2908,40 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// The opaque row a function's `-> impl Trait` return type was registered
+    /// as, if it declares one. The registered signature carries the concrete
+    /// type its body settled to, because that is what MIR and codegen lay out;
+    /// a call's answer is the opaque, because that is all a caller may name.
+    fn opaque_of(&self, owner: DefId) -> Option<u32> {
+        self.res.opaques.iter().position(|info| info.owner == owner).map(|id| id as u32)
+    }
+
+    /// What a call to `def` answers as a type: the opaque the declaration wrote
+    /// when it wrote `impl Trait`, and the signature's own type otherwise. The
+    /// opaque's settled type is still what everything downstream reads
+    /// ([`Self::representative`]), so a caller may call its bounds' methods and
+    /// pass it on — it just may not look inside it.
+    fn call_answer(&self, def: DefId, ret: Ty) -> Ty {
+        match self.opaque_of(def) {
+            Some(id) => Ty::Opaque(id),
+            None => ret,
+        }
+    }
+
+    /// How an opaque return type reads in a diagnostic: `impl Trait`, by the
+    /// first bound it was written with — the spelling rustc prints
+    /// (`impl PartialEq`). `shown` resolves the row to the concrete type, which
+    /// is exactly what this one must not print.
+    fn opaque_text(&self, id: u32) -> String {
+        match self.res.opaques.get(id as usize).and_then(|info| info.bounds.first()) {
+            Some(bound) if bound.call.is_some() => "impl Fn".to_owned(),
+            Some(bound) if bound.trait_def != 0 => {
+                format!("impl {}", self.res.trait_name(self.store, bound.trait_def))
+            }
+            _ => "impl Trait".to_owned(),
+        }
+    }
+
     /// Settle an opaque return type to the concrete type its owner's tail
     /// answered, checking the bounds it was written with as rustc checks
     /// them at the `impl Trait` site. Called once per opaque, from the
@@ -3131,16 +3176,20 @@ impl<'a> Checker<'a> {
             _ => (None, b),
         };
         if let Some(id) = opaque {
+            let ours = self.res.opaques.get(id as usize).map(|info| info.owner) == Some(self.owner);
+            if !ours {
+                // A caller meets an opaque it does not own. The answer is the
+                // opaque — never the type behind it, which is what made
+                // `-> impl Trait` transparent to the caller — and the body is
+                // retried once the owner has settled it.
+                self.opaque_needed = true;
+                return Some(Ty::Opaque(id));
+            }
             if matches!(other, Ty::Opaque(_)) {
                 self.opaque_needed = true;
                 return Some(other);
             }
-            let owner = self.res.opaques.get(id as usize).map(|info| info.owner);
-            if owner == Some(self.owner) {
-                self.settle_opaque(id, other);
-            } else {
-                self.opaque_needed = true;
-            }
+            self.settle_opaque(id, other);
             return Some(other);
         }
         // A projection over an argument that is not settled yet, meeting a
@@ -3433,7 +3482,15 @@ impl<'a> Checker<'a> {
 
     fn expect(&mut self, span: Span, ty: Ty, expected: Option<Ty>) -> Result<Ty, ()> {
         match expected {
-            None => Ok(self.representative(ty)),
+            // An opaque return type stays the caller's view of it. Resolving it
+            // here is what made `impl Trait` transparent to every expression in a
+            // position with no expectation of its own (`let p = make_point();`):
+            // the binding holds `impl Trait`, and only a field access has to say
+            // so (E0609).
+            None => match ty {
+                Ty::Opaque(_) => Ok(ty),
+                _ => Ok(self.representative(ty)),
+            },
             Some(expected) => {
                 // A diverging expression keeps `!` where the position has no type of
                 // its own yet — an open slot, which is what a closure that declared
@@ -3968,9 +4025,27 @@ impl<'a> Checker<'a> {
         self.subst.get(index).copied()
     }
 
+    /// An opaque `impl Trait` return type is the caller's to hold and to use
+    /// through its bounds, never to look inside: the concrete type behind it
+    /// belongs to the declaring body, and reading a field of it is rustc's
+    /// E0609. `representative` resolves the opaque for everything else — a
+    /// method call, a layout, a coercion — so a field access is the one place
+    /// opacity has to be honoured, and it has to be honoured before that
+    /// resolution erases the type.
+    fn refuse_opaque_field(&mut self, ty: Ty, field: &FieldName, span: Span) -> Result<(), ()> {
+        let Ty::Opaque(id) = ty else { return Ok(()) };
+        self.diags.error(
+            Code::NO_FIELD,
+            span,
+            format!("no field `{}` on type `{}`", field.describe(), self.opaque_text(id)),
+        );
+        Err(())
+    }
+
     /// One field of a type this crate declares: its LLVM slot and its type, with
     /// the type's own instantiation substituted in.
     fn field_of(&mut self, ty: Ty, field: &FieldName, span: Span) -> Result<(u32, Ty), ()> {
+        self.refuse_opaque_field(ty, field, span)?;
         // A tuple's fields are its positions: `.0` is the first element, and a
         // name (`t.x`) is rustc's E0609 on a tuple. A reference to a tuple
         // reads the same fields: `t.0` on `t: &(u64, u64)` (ryu's `mul`
@@ -4375,7 +4450,12 @@ self.is_place(base)
                             );
                             return Err(());
                         }
-                        other => other,
+                        // An inferred binding keeps the initializer's own type, so
+                        // an opaque `impl Trait` stays opaque in it: rustc's
+                        // `let p = make_point(); p.x` is E0609, and resolving the
+                        // binding to the concrete type here is what made the
+                        // opaque transparent.
+                        _ => init.ty,
                     },
                 };
                 self.locals.push(LocalDecl {
@@ -5324,6 +5404,22 @@ self.is_place(base)
                 return None;
             }
         };
+        // Two text places are a comparison rustc may have no impl for at all
+        // (`&OsString == OsString`): the table decides, exactly as it does on the
+        // value path, before the pair reaches an impl.
+        if op.is_comparison()
+            && self.text_kind_of(left_ty).is_some()
+            && self.text_kind_of(right_ty).is_some()
+            && !self.text_pair_comparable(left_ty, right_ty)
+        {
+            let message = format!(
+                "can't compare `{}` with `{}`: the standard library has no `PartialEq` impl for that pair",
+                self.shown(left_ty),
+                self.shown(right_ty)
+            );
+            self.diags.error(Code::BAD_OPERATOR_OPERAND, span, message);
+            return Some(Err(()));
+        }
         self.comparison_call(
             op,
             ComparisonOperand::Place(left_place, left_ty),
@@ -5895,6 +5991,23 @@ self.is_place(base)
                 ));
             }
         }
+        // A comparison of two text types is decided by rustc's `PartialEq` table,
+        // not by `comparable_by_impl`, which pairs `&OsString` with `OsString` as
+        // one shape because both name the same def. rustc has no impl for that
+        // pair (`E0277`), so the table is asked first and answers for it.
+        if op.is_comparison()
+            && self.text_kind_of(left_ty).is_some()
+            && self.text_kind_of(right_ty).is_some()
+            && !self.text_pair_comparable(left_ty, right_ty)
+        {
+            let message = format!(
+                "can't compare `{}` with `{}`: the standard library has no `PartialEq` impl for that pair",
+                self.shown(left_ty),
+                self.shown(right_ty)
+            );
+            self.diags.error(Code::BAD_OPERATOR_OPERAND, span, message);
+            return Err(());
+        }
         if op.is_comparison() && self.comparable_by_impl(left_ty, right_ty) {
             self.restore_read_operands([&left, &right], saved_moves.as_deref());
             return self
@@ -5915,17 +6028,14 @@ self.is_place(base)
         if op.is_comparison() && (self.is_text_ty(left_ty) || self.is_text_ty(right_ty)) {
             self.restore_read_operands([&left, &right], saved_moves.as_deref());
             let shown_left = self.shown(left_ty);
+            let shown_right = self.shown(right_ty);
             match (self.text_view(span, left), self.text_view(span, right)) {
                 (Some(left), Some(right)) => return Ok((Ty::Bool, TExprKind::Binary(op, Box::new(left), Box::new(right)))),
                 _ => {
                     refusal(
                         self.diags,
                         span,
-                        &format!(
-                            "a comparison between `{}` and `{}` (one of them is not text)",
-                            shown_left,
-                            self.shown(right_ty)
-                        ),
+                        &format!("a comparison between `{shown_left}` and `{shown_right}` (one of them is not text)"),
                     );
                     return Err(());
                 }
@@ -6500,7 +6610,8 @@ self.is_place(base)
                 }
                 self.require_unsafe_callee(def, span)?;
                 let (shape, checked, inst) = self.bind_generics(&sig, def, type_args, args, span)?;
-                return Ok(TExpr { ty: shape.ret, span, kind: TExprKind::Call { callee: def, inst, args: checked } });
+                let ty = self.call_answer(def, shape.ret);
+                return Ok(TExpr { ty, span, kind: TExprKind::Call { callee: def, inst, args: checked } });
             }
             // A path that names a private type is that type's privacy error, not
             // "cannot find value": rustc reports the constructor of a private tuple
@@ -6634,7 +6745,8 @@ self.is_place(base)
             self.diags.error(Code::ASSOC_TYPE_MISMATCH, span, message);
             return Err(());
         }
-        Ok(TExpr { ty: sig.ret, span, kind: TExprKind::Call { callee: def, inst, args: checked } })
+        let ty = self.call_answer(def, sig.ret);
+        Ok(TExpr { ty, span, kind: TExprKind::Call { callee: def, inst, args: checked } })
     }
 
     /// `iter::once(value)`: a one-item vector, which is this build's model of
@@ -7331,6 +7443,61 @@ self.is_place(base)
         })
     }
 
+    /// The text type a comparison can name, and whether the type as written is a
+    /// borrow of one — the pair of facts rustc's `PartialEq` impls are chosen by.
+    fn text_kind_of(&self, ty: Ty) -> Option<(TextKind, bool)> {
+        let prelude = self.store.prelude?;
+        let kind = |def| {
+            if def == prelude.os_str {
+                Some(TextKind::OsStr)
+            } else if def == prelude.os_string {
+                Some(TextKind::OsString)
+            } else if def == prelude.path {
+                Some(TextKind::Path)
+            } else if def == prelude.path_buf {
+                Some(TextKind::PathBuf)
+            } else {
+                None
+            }
+        };
+        match self.representative(ty) {
+            // `&str` is the one text type this build spells as itself.
+            Ty::Str => Some((TextKind::Str, true)),
+            Ty::String => Some((TextKind::String, false)),
+            Ty::Ref { def, .. } => kind(def).map(|kind| (kind, true)),
+            Ty::Adt(def) => kind(def).map(|kind| (kind, false)),
+            _ => None,
+        }
+    }
+
+    /// Whether rustc has a `PartialEq` impl for this pair of text types. The table
+    /// is rustc 1.99's, probed pair by pair against the real compiler; a pair that
+    /// is not in it answers `E0277` there and is refused here rather than compared.
+    fn text_pair_comparable(&self, left: Ty, right: Ty) -> bool {
+        use TextKind::*;
+        let (Some((left_kind, left_ref)), Some((right_kind, right_ref))) =
+            (self.text_kind_of(left), self.text_kind_of(right))
+        else {
+            return false;
+        };
+        // A borrow of an owned text value compares with a borrow only:
+        // `&OsString == OsString` has no impl, because the library writes
+        // `PartialEq<OsString> for OsString` and not one for the reference.
+        let borrows_owned = |kind: TextKind, is_ref: bool| is_ref && matches!(kind, String | OsString | PathBuf);
+        if (borrows_owned(left_kind, left_ref) && !right_ref) || (borrows_owned(right_kind, right_ref) && !left_ref) {
+            return false;
+        }
+        matches!(
+            (left_kind, right_kind),
+            (Str, Str | String | OsStr | OsString | Path)
+                | (String, Str | String | PathBuf)
+                | (OsStr, Str | OsStr | OsString | Path | PathBuf)
+                | (OsString, Str | OsStr | OsString | Path | PathBuf)
+                | (Path, Str | OsStr | OsString | Path | PathBuf)
+                | (PathBuf, String | OsStr | OsString | Path | PathBuf)
+        )
+    }
+
     fn is_text_ty(&self, ty: Ty) -> bool {
         match self.representative(ty) {
             Ty::Adt(def) => self.is_text_def(def),
@@ -7379,6 +7546,17 @@ self.is_place(base)
                 let mut place = match found.kind {
                     TExprKind::Borrow { place, .. } => place,
                     TExprKind::Local(local) => TPlace { local, projections: vec![TProjection::Deref] },
+                    // `self.inner == "-"` on a field whose type is a borrow of a text
+                    // type: the read already names the place the borrow lives in, so
+                    // the view steps through it like a local's.
+                    TExprKind::Read { place } => TPlace {
+                        local: place.local,
+                        projections: {
+                            let mut projections = place.projections.clone();
+                            projections.push(TProjection::Deref);
+                            projections
+                        },
+                    },
                     _ => return None,
                 };
                 place.projections.push(TProjection::Field(0));
@@ -8004,7 +8182,8 @@ self.is_place(base)
         if let Some(id) = self.res.builtins.methods.get(&method.def).copied() {
             return Ok(TExpr { ty: sig.ret, span, kind: TExprKind::Intrinsic { id, receiver: None, args: checked } });
         }
-        Ok(TExpr { ty: sig.ret, span, kind: TExprKind::Call { callee: method.def, inst, args: checked } })
+        let ty = self.call_answer(method.def, sig.ret);
+        Ok(TExpr { ty, span, kind: TExprKind::Call { callee: method.def, inst, args: checked } })
     }
 
     /// The method `name` on `ty` that applies, with the instantiation it is called
@@ -9433,7 +9612,23 @@ self.is_place(base)
                     // `unwrap_or_else` answers the payload itself, not a new
                     // `Result`: its type is the closure's return, so the
                     // instantiation above only named the payload's row.
-                    let ty = if name == "unwrap_or_else" { out_ty } else { Ty::Adt(out_def) };
+                    let ty = if name == "unwrap_or_else" {
+                        // `unwrap_or_else<F: FnOnce(E) -> T>(self, op: F) -> T`: the
+                        // closure's return is the payload's type. Taking it from the
+                        // closure instead decided the expression's type from a
+                        // literal body — `|_e| 7` on a `Result<i64, _>` answered
+                        // i32 — and MIR then stored the i64 payload into an i32
+                        // temporary: the value a reader got back was the low half
+                        // (measured: 1432778632 for an Ok of 0x1122334455667788).
+                        // The unification is the rule itself, so it is checked and
+                        // not discarded: a closure answering `&str` where the payload
+                        // is `i64` is E0308, and answering anyway would accept a
+                        // program whose payload cannot be read as the closure's type.
+                        if self.unify(out_ty, ok_ty).is_none() {
+                            return self.mismatch(args[0].span, ok_ty, out_ty);
+                        }
+                        self.representative(ok_ty)
+                    } else { Ty::Adt(out_def) };
                     return Ok(TExpr { ty, span, kind });
                 }
             }
@@ -10686,9 +10881,10 @@ self.is_place(base)
         }
     }
 
-    /// A length against its bound. Every shape takes `busty_store::MAX_ARRAY_LEN`
-    /// — the longest array the backend lays out — so `limit` is passed rather than
-    /// read here, and `why` is the reason a user is given.
+    /// A length against its bound. A written length takes `busty_store::MAX_ARRAY_LEN`
+    /// — the longest array the backend lays out as elements — and a repeat's count
+    /// takes `busty_store::MAX_REPEAT_LEN`, so `limit` is passed rather than read
+    /// here, and `why` is the reason a user is given.
     fn array_len_ok(&mut self, len: u64, limit: u64, span: Span, what: &str, why: &str) -> bool {
         if len <= limit {
             return true;
@@ -13879,6 +14075,7 @@ self.is_place(base)
                 let FieldExpr { base, field, field_span } = &**payload;
 {
                 let (mut place, base_ty) = self.check_place(base)?;
+                self.refuse_opaque_field(base_ty, field, *field_span)?;
                 let mut base_ty = self.representative(base_ty);
                 base_ty = match base_ty {
                     Ty::Ref { def, .. } => {
@@ -17566,6 +17763,7 @@ self.function_item_of(segments)
                     // base's value is read once and the field out of that.
                     let read_text = field_text(base, field);
                     let base = self.check_expr(base, None)?;
+                    self.refuse_opaque_field(base.ty, field, *field_span)?;
                     let base_ty = self.representative(base.ty);
                     let (base_ty, deref) = match self.pattern_pointee(base_ty) {
                         Some(pointee) => (pointee, true),
@@ -18026,12 +18224,22 @@ self.function_item_of(segments)
                     refusal(self.diags, *len_span, "a repeat length that is negative");
                     return Err(());
                 }
+                // A length folds as an `i128`, and a `usize` is narrower: `as` would
+                // truncate `18446744073709551617` to 1 and build a one-element array
+                // where rustc says the literal is out of range.
+                let Ok(count) = u64::try_from(count) else {
+                    refusal(self.diags, *len_span, "a repeat length that does not fit a `usize`");
+                    return Err(());
+                };
+                // A repeat's count is a length the backend fills in a loop, not a
+                // list it lays out an element at a time, so it is held to its own
+                // bound rather than to the one a written length is.
                 if !self.array_len_ok(
-                    count as u64,
-                    busty_store::MAX_ARRAY_LEN,
+                    count,
+                    busty_store::MAX_REPEAT_LEN,
                     *len_span,
                     "a repeat",
-                    "the most this backend lays out",
+                    "the most this backend fills, one value per element",
                 ) {
                     return Err(());
                 }
@@ -18052,6 +18260,24 @@ self.function_item_of(segments)
                     refusal(self.diags, span, what);
                     return Err(());
                 };
+                // What the repeat costs is its bytes, not its count: the backend
+                // frames an array value at a multiple of its own size in one `i32`
+                // frame, so the ceiling that keeps that arithmetic sound is
+                // `count * size_of(elem)` — checked here, where the element type is
+                // finally known, and refused by name rather than framed and wrapped.
+                let element_bytes = busty_store::size_of(elem.ty(), &self.res.layouts, &self.store.tuples);
+                let bytes = count.saturating_mul(element_bytes);
+                if bytes > busty_store::MAX_REPEAT_BYTES {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!(
+                            "a repeat of {bytes} bytes ({count} elements of {element_bytes} bytes, more than the {} this backend frames)",
+                            busty_store::MAX_REPEAT_BYTES
+                        ),
+                    );
+                    return Err(());
+                }
                 // `[v; N]` needs `Copy`, and a struct's copy is a whole store per
                 // element, which the backend emits: only a type that is not `Copy`
                 // is refused, and that is rustc's own `E0277`.
@@ -18066,7 +18292,7 @@ self.function_item_of(segments)
                         return Err(());
                     }
                 }
-                (Ty::Array { elem, len: count as u64 }, TExprKind::Repeat { value: Box::new(value), len: count as u64 })
+                (Ty::Array { elem, len: count }, TExprKind::Repeat { value: Box::new(value), len: count })
             }
             ExprKind::Index { base, index } => {
                 if matches!(index.kind, ExprKind::Range { .. }) {
@@ -18614,7 +18840,7 @@ self.function_item_of(segments)
                 (Ty::Never, TExprKind::Continue)
             }
             ExprKind::Fmt(payload) => {
-                let FmtExpr { target, pieces } = &**payload;
+                let FmtExpr { target, pieces, .. } = &**payload;
 {
                 let fallback = &self.res.builtins;
                 let Some(formatter) = fallback.formatter else {
@@ -18952,6 +19178,15 @@ impl Finalize<'_> {
     /// it names: this is the step where `Pair<?0>` turns into the clone codegen has
     /// a layout for.
     fn resolve(&mut self, ty: Ty) -> Ty {
+        // An opaque `impl Trait` return type is laid out as the concrete type its
+        // declaration settled to: opacity was enforced where it matters, at the
+        // field access that would have looked inside it, and MIR and codegen read
+        // the type this body actually holds.
+        if let Ty::Opaque(id) = ty {
+            if let Some(settled) = self.res.opaques.get(id as usize).and_then(|info| info.settled) {
+                return self.resolve(settled);
+            }
+        }
         match self.representative(ty) {
             // An array or a slice whose element the checker left open settles on
             // rustc's fallback once the body is done: `i32` for an integer, `f64`
@@ -19485,7 +19720,15 @@ impl Finalize<'_> {
     fn expr(&mut self, expr: &mut TExpr, negated_literal: bool) {
         self.span = expr.span;
         expr.ty = self.resolve(expr.ty);
-        if !self.reported_size && self.span != Span::DUMMY {
+        // An array is a length, not a list: a repeat's count is held to
+        // `MAX_REPEAT_LEN` where it is read and a written length to `MAX_ARRAY_LEN`
+        // where it is written, so an array *value* — any array value, not only a
+        // repeat's, since the type carries no provenance — is not measured again here
+        // as a laid-out list of elements. That re-measure is what refused a
+        // `[0u8; 524288]` local at its first read; what an array value costs is the
+        // frame, and `native::lower` refuses an over-large one by name.
+        let measured = !matches!(expr.ty, Ty::Array { .. });
+        if measured && !self.reported_size && self.span != Span::DUMMY {
             // A value the body builds or passes is refused here, with its own
             // count at its own line, when no binding already carried it.
             let elements = laid_out_shape(self.res, &mut *self.store, expr.ty);

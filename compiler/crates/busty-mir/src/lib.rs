@@ -654,6 +654,27 @@ fn owns_something(store: &Store, ty: Ty) -> bool {
     }
 }
 
+/// Whether a type owns a buffer the runtime frees rather than one its own glue
+/// releases. A `String` and a `Vec` are freed by `Statement::DropVec`, and a
+/// `Statement::Drop` of one frees nothing, which is why the two questions are
+/// asked apart: `owns_something` answers "does its glue have work to do" and
+/// this answers "does a buffer have to go back to the allocator".
+fn owns_buffer(ty: Ty) -> bool {
+    matches!(ty, Ty::String | Ty::Vec { .. })
+}
+
+/// Whether an `Option` owns its payload's value: `Some(x)` releases `x`, `None`
+/// releases nothing, which is the tag's business at the drop site.
+fn option_owns(store: &Store, ty: Ty) -> bool {
+    match ty {
+        Ty::Option { elem } => {
+            let payload = elem.ty();
+            owns_something(store, payload) || owns_buffer(payload)
+        }
+        _ => false,
+    }
+}
+
 /// One lexical scope's locals.
 struct Scope {
     locals: Vec<Local>,
@@ -1176,11 +1197,16 @@ impl Builder<'_> {
                     match init {
                         Some(init) => {
                             if let Some(from) = self.owner_place(init) {
+                                self.set_flag(from.local, false);
                                 self.emit(Statement::MoveVec { from, to: Local(*local) });
+                                // The buffer moved: the new binding owns it, and
+                                // the old one was emptied so its own drop frees
+                                // nothing.
+                                self.set_flag(Local(*local), true);
                             } else {
                                 let value = self.lower_expr(init)?;
                                 self.assign(Local(*local), Rvalue::Use(value));
-                                if owns_something(self.store, init.ty) {
+                                if owns_something(self.store, init.ty) || owns_buffer(init.ty) || option_owns(self.store, init.ty) {
                                     self.set_flag(Local(*local), true);
                                 }
                             }
@@ -1191,7 +1217,7 @@ impl Builder<'_> {
                         // destructor runs only on the paths that assigned it.
                         None => {
                             let ty = self.mir.locals.get(*local as usize).copied();
-                            if ty.is_some_and(|ty| owns_something(self.store, ty)) {
+                            if ty.is_some_and(|ty| owns_something(self.store, ty) || owns_buffer(ty)) {
                                 self.set_flag(Local(*local), false);
                             }
                         }
@@ -1366,7 +1392,14 @@ impl Builder<'_> {
         // panic inside that glue unwinds past a flag that already says so instead
         // of releasing the same value a second time.
         self.assign(flag, Rvalue::Use(Operand::Bool(false)));
-        self.emit(Statement::Drop(place));
+        // A buffer goes back to the allocator through the runtime's own free; a
+        // value with glue goes through the glue.
+        match self.mir.locals.get(place.local.0 as usize).copied() {
+            Some(ty) if owns_buffer(ty) && place.projections.is_empty() => {
+                self.emit(Statement::DropVec { base: place })
+            }
+            _ => self.emit(Statement::Drop(place)),
+        }
         self.terminate(Terminator::Goto(join_bb));
         self.switch_to(join_bb);
     }
@@ -1376,11 +1409,48 @@ impl Builder<'_> {
     /// nothing, so the statement only needs the coarse test.
     fn drop_local(&mut self, local: Local) {
         let Some(ty) = self.mir.locals.get(local.0 as usize).copied() else { return };
-        if !owns_something(self.store, ty) {
+        // An `Option` owns whatever its payload owns, and its payload is only
+        // there for the tag that says so: the drop is the payload's, taken out
+        // from behind the tag rather than the option's own (it has no glue).
+        if let Ty::Option { elem } = ty {
+            let payload = elem.ty();
+            if !owns_something(self.store, payload) && !owns_buffer(payload) {
+                return;
+            }
+            let flag = self.flag_of(local);
+            self.drop_option_if_held(local, elem, flag);
+            return;
+        }
+        if !owns_something(self.store, ty) && !owns_buffer(ty) {
             return;
         }
         let flag = self.flag_of(local);
         self.drop_if_held(Place { local, projections: Vec::new() }, flag);
+    }
+
+    /// Drop an `Option` binding's payload when its tag says there is one, and
+    /// only when the binding's flag says it still holds the option: the payload
+    /// is the value that owns something, and an option's own layout has no glue
+    /// to release it.
+    fn drop_option_if_held(&mut self, local: Local, elem: ElemTy, flag: Local) {
+        if !self.open {
+            return;
+        }
+        let payload_ty = elem.ty();
+        let some_bb = self.new_block();
+        let join_bb = self.new_block();
+        self.terminate(Terminator::Switch { cond: Operand::Copy(flag), then_bb: some_bb, else_bb: join_bb });
+        self.switch_to(some_bb);
+        let held = self.temp(Ty::Bool);
+        self.assign(held, Rvalue::OptionTag { value: Operand::Copy(local), negated: false });
+        let drop_bb = self.new_block();
+        self.terminate(Terminator::Switch { cond: Operand::Copy(held), then_bb: drop_bb, else_bb: join_bb });
+        self.switch_to(drop_bb);
+        let payload = self.temp(payload_ty);
+        self.assign(payload, Rvalue::OptionPayload(Operand::Copy(local)));
+        self.drop_value(payload, payload_ty);
+        self.terminate(Terminator::Goto(join_bb));
+        self.switch_to(join_bb);
     }
 
     /// What an early exit leaves behind: every scope opened inside the loop (for
@@ -1482,8 +1552,17 @@ impl Builder<'_> {
                 // A whole-value use is a move: the checker has already refused a
                 // second use, and the value's new owner is the one that drops it.
                 // A type that owns nothing has no flag and nothing to clear.
-                if owns_something(self.store, expr.ty) {
+                if owns_something(self.store, expr.ty) || option_owns(self.store, expr.ty) {
                     self.set_flag(Local(*local), false);
+                }
+                // A buffer leaves through `MoveVec`, which empties the binding it
+                // came from: the scope's own free would otherwise release what the
+                // new owner holds.
+                if owns_buffer(expr.ty) {
+                    let moved = self.temp(expr.ty);
+                    self.emit(Statement::MoveVec { from: Place { local: Local(*local), projections: Vec::new() }, to: moved });
+                    self.set_flag(Local(*local), false);
+                    return Ok(Operand::Copy(moved));
                 }
                 Ok(Operand::Copy(Local(*local)))
             }
@@ -1580,18 +1659,20 @@ impl Builder<'_> {
                 // the value's owner until the store, unless it was moved out.
                 let target = place.local;
                 let whole_binding = place.projections.is_empty();
-                let target_owns = self
-                    .mir
-                    .locals
-                    .get(target.0 as usize)
-                    .copied()
-                    .is_some_and(|ty| owns_something(self.store, ty));
+                let target_ty = self.mir.locals.get(target.0 as usize).copied();
+                let target_owns = target_ty
+                    .is_some_and(|ty| owns_something(self.store, ty) || owns_buffer(ty) || option_owns(self.store, ty));
                 if whole_binding && target_owns {
                     // A binding that was moved out of holds nothing: its new owner
                     // drops it, and freeing it here as well is a double free
-                    // (`let q = *b; b = Box::new(..);`).
+                    // (`let q = *b; b = Box::new(..);`). An `Option` binding
+                    // releases the payload behind its tag, not the option itself,
+                    // which has no glue (`o = None` drops what `o` held).
                     let flag = self.flag_of(target);
-                    self.drop_if_held(place.clone(), flag);
+                    match target_ty {
+                        Some(Ty::Option { elem }) => self.drop_option_if_held(target, elem, flag),
+                        _ => self.drop_if_held(place.clone(), flag),
+                    }
                     self.assign(target, Rvalue::Use(value));
                     // A store puts a value back into a binding that was moved out
                     // of.
@@ -3258,6 +3339,17 @@ impl Builder<'_> {
         Ok(Operand::Copy(dest))
     }
 
+    /// Release a value this expression threw away. A `String` and a `Vec` own a
+    /// buffer the runtime frees by its own statement, and everything else owns
+    /// what its glue releases.
+    fn drop_value(&mut self, local: Local, ty: Ty) {
+        let place = Place { local, projections: Vec::new() };
+        match ty {
+            Ty::String | Ty::Vec { .. } => self.emit(Statement::DropVec { base: place }),
+            _ => self.emit(Statement::Drop(place)),
+        }
+    }
+
     /// `r.unwrap_or(default)`: the `Ok` payload, or `default` when the `Result`
     /// is `Err`. The default is lowered before the tag is read, so whatever it
     /// calls has run by the time either arm is chosen — rustc evaluates the
@@ -3268,6 +3360,7 @@ impl Builder<'_> {
         let place = Place { local, projections: Vec::new() };
         let prelude = self.store.prelude.ok_or(())?;
         let ok_slot = self.payload_slot(value.ty, prelude.ok)?;
+        let err_slot = self.payload_slot(value.ty, prelude.err)?;
         let fallback = self.lower_expr(default)?;
         let fallback = self.materialise(fallback, default.ty);
         let (_, in_args) = self.res.decompose(value.ty).ok_or(())?;
@@ -3282,9 +3375,20 @@ impl Builder<'_> {
         let payload = self.temp(in_args[0]);
         self.assign(payload, Rvalue::Read(Place { local, projections: vec![Projection::Field(ok_slot)] }));
         self.assign(dest, Rvalue::Use(Operand::Copy(payload)));
+        // The default is this arm's cast-off: rustc evaluates the argument at the
+        // call and drops it unused when the payload is the answer. `dest` holds the
+        // payload, and the `Result` has nothing left to release — its `Ok` payload
+        // moved out and an enum only drops the variant its tag names.
+        self.drop_value(fallback, default.ty);
         self.terminate(Terminator::Goto(join));
         self.switch_to(err_bb);
         self.assign(dest, Rvalue::Use(Operand::Copy(fallback)));
+        // The `Err` payload is the value this call throws away, and its has to be
+        // released: read the payload out of the tag it is behind and drop that
+        // place, which is the payload's own glue rather than the enum's.
+        let stale = self.temp(in_args[1]);
+        self.assign(stale, Rvalue::Read(Place { local, projections: vec![Projection::Field(err_slot)] }));
+        self.drop_value(stale, in_args[1]);
         self.terminate(Terminator::Goto(join));
         self.switch_to(join);
         Ok(Operand::Copy(dest))

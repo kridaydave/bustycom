@@ -16,11 +16,19 @@ those files from a measurement of its own and so cannot have generated them by h
   a generated file may change in a branch only when the thing that generates it
   changes in the same branch.
 
-The exemption is not a skip. `--writer` names the publisher (`scripts/derive_publish.py`
-on master, and the `capy/derive` pull request it falls back to when master refuses the
-push), and it buys exactly the five files that script owns — `PUBLISHED` below. A
-change set holding anything else is refused, because a publisher that can carry code
-is a branch exempting itself by name; every other rule, markers included, still runs.
+The exemption is not a skip, and it is not a privilege of an identity. `--master-push`
+judges a push to master by its *content*: none of the five files `scripts/derive_publish.py`
+owns — `PUBLISHED` below — is an ordinary landing; a change set inside them must be a
+measurement's shape (the record and the block it renders, `MEASURED`, at least), must
+hold nothing else, and each of the five on the landing tree must be re-derivable from
+its generator — except the scoreboard's own rows, which only a compiler run can
+re-derive and which this gate therefore trusts (`published_problems` says the boundary).
+Who pushed it is not part of the rule, because a bot's own commit and a
+squash merge of the publisher's pull request are the same change and the merge is pushed
+by the app that performs it. `--writer` is the publisher's other door, the `capy/derive`
+pull request, named by its branch; it buys exactly those five files and refuses anything
+else, so a publisher that can carry code is a branch exempting itself by name. Every
+other rule, markers included, still runs on both.
 
 So a branch that adds a case changes no generated file at all — the floor is a
 minimum, the scoreboard and its block are written by one writer on master, and the
@@ -88,6 +96,12 @@ MASTER_ONLY = {
 CORPUS_FLOOR = "compiler/corpus/floor.tsv"
 CORPUS = "compiler/corpus"
 
+# The corpus's cases: the files whose appearance or disappearance a floor is a promise
+# about. The ledgers and the floor itself are outside this set on purpose — a tree may
+# carry a stale page or floor and still be judged, so the check that reads them keeps a
+# condition as narrow as the claim it makes (TBE-367's reviewer found it was not).
+CORPUS_CASES = ("compiler/corpus/src/bin/", "compiler/corpus/refusals/", "conformance/corpus/")
+
 # What `--writer` may publish: exactly what `scripts/derive_publish.py` commits, named
 # the same way and for the same reason. The exemption is the publisher's output and
 # nothing else — a change set that holds one line of code beside these five is a
@@ -100,6 +114,15 @@ PUBLISHED = {
     "compiler/corpus/floor.tsv",
     "compiler/corpus/README.md",
 }
+
+# The two of those five that a measurement always rewrites together: the record and the
+# block rendered from it. `scripts/conformance.py --write` writes both or neither, so a
+# landing that carries one of the other three without them is a hand edit, while a
+# landing that carries only the scoreboard and its block is a measurement that found the
+# floors and the corpus counts where they already were. Measured on the publisher's own
+# pull request #246, whose landing moves three of the five — the record, the block and
+# the floor — and leaves `compiler/corpus/floor.tsv` and its page untouched.
+MEASURED = {"conformance/scoreboard.json", "README.md"}
 
 # The regions that have a writer on master: one job re-renders them, so a branch
 # never carries one and the gate allows them to move only with their renderer. Every
@@ -215,7 +238,7 @@ def produced_here(changes, allowed):
     return False
 
 
-def judged(changes, publisher=False):
+def judged(changes, publisher=False, master_push=False):
     """The violations in one change set. Pure, so `--mutate` can feed it fictions.
 
     `changes` maps a path to `{"base_text": str|None, "head_text": str|None}`. A
@@ -225,9 +248,36 @@ def judged(changes, publisher=False):
     `publisher` relaxes the rule for `PUBLISHED` alone: those five files are the
     publisher's own output, so nothing generated them by hand. Every other path in
     the set is a violation, generated or not — the writer publishes its five files
-    and may not touch anything else.
+    and may not touch anything else. It is granted to the `capy/derive` pull request
+    by its branch name, and to nothing else: a branch writes its own commit titles.
+
+    `master_push` is a push to master, and it is judged by its *content*, never by who
+    pushed it. A push touching none of the five is an ordinary landing and meets every
+    rule below unchanged. A push touching any of them must touch **exactly all five** —
+    a bot's own commit and a squash merge of the publisher's pull request are the same
+    change, and neither carries an identity the rule needs — and then `published_problems`
+    asks whether each of the five is what its generator produces. One of the five, or
+    five plus a line of code, is the hand-written artifact this gate exists to refuse.
     """
     problems = []
+    if master_push:
+        touched = sorted(path for path in changes if path in PUBLISHED)
+        if touched:
+            extra = sorted(path for path in changes if path not in PUBLISHED)
+            missing = sorted(MEASURED - set(touched))
+            if extra:
+                problems.append(
+                    "this push touches %d of the publisher's five files and also %d other path(s) (%s). The five "
+                    "are written by scripts/derive_publish.py from its own measurement; a landing that carries a "
+                    "line of code beside them is the hand-edited artifact this gate exists to refuse"
+                    % (len(touched), len(extra), ", ".join(extra[:6])))
+            elif missing:
+                problems.append(
+                    "this push touches %d of the publisher's five files (%s) and not %s. A measurement rewrites "
+                    "the record and the block it renders every time it moves, so a landing that carries one of "
+                    "these files by hand — the floor alone, the page alone — is not a measurement"
+                    % (len(touched), ", ".join(touched), " or ".join(missing)))
+            return problems
     for path in sorted(changes):
         if publisher:
             if path in PUBLISHED:
@@ -293,6 +343,192 @@ def judged(changes, publisher=False):
     return problems
 
 
+def _script(name):
+    """One of this directory's scripts, loaded by path, so `--check` pays for it only
+    when a publisher landing actually has to be re-derived.
+
+    Nothing is written for it: a bytecode cache in `scripts/__pycache__` is a file this
+    gate would have put in the tree it is judging. Reading the tree and rendering in
+    memory is the whole of what a re-derivation is allowed to do.
+    """
+    import importlib.util
+    import sys
+    path = os.path.join(HERE, name + ".py")
+    spec = importlib.util.spec_from_file_location("_derived_" + name, path)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    was = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        return None
+    finally:
+        sys.dont_write_bytecode = was
+    return module
+
+
+def _json_at(root, path, problems):
+    try:
+        with open(os.path.join(root, path), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError) as e:
+        problems.append("%s cannot be read as JSON, so nothing can re-derive it: %s" % (path, e))
+        return None
+
+
+def _region_problem(root, path, expected, block_of, label):
+    """A rendered page against the artifact it renders, character for character."""
+    try:
+        with open(os.path.join(root, path), encoding="utf-8") as f:
+            page = f.read()
+    except OSError as e:
+        return "%s cannot be read, so its `%s` region cannot be checked: %s" % (path, label, e)
+    try:
+        start, end = block_of(page)
+    except Exception as e:
+        return "%s has no readable `%s` region: %s" % (path, label, e)
+    if page[start:end].strip() != expected.strip():
+        return ("%s's `%s` region is not what its renderer produces from the artifact beside it: the page was "
+                "edited by hand or the artifact moved without it" % (path, label))
+    return None
+
+
+def floor_context(changes, master_push=False):
+    """Which arm of the floor comparison a change set needs, if any.
+
+    A landing that carries the publisher's five is the one context where the floor must
+    cover the corpus it measured; a change set that touches a corpus case anywhere else
+    is a tree that has to be asked whether the corpus still holds what the floor
+    promised. Anything else needs no arm: no case moved, so no count can have.
+
+    Written as its own function because the arm this returns is the whole point of
+    TBE-367, and a rule whose only caller is a test is a rule with no caller at all —
+    the reviewer of #268 measured a corpus one program under its floor and every gate
+    on that tree said ok.
+    """
+    if master_push and changes and set(changes) <= PUBLISHED:
+        return "publisher"
+    if any(str(path).startswith(CORPUS_CASES) for path in changes):
+        return "branch"
+    return None
+
+
+def published_problems(root=ROOT, publisher=False, floor_only=False):
+    """Whether each of the publisher's five files is what its generator produces.
+
+    `judged` answers shape: which of the five a push carries. This answers content, and
+    every check here is a pure function of the tree, so none of them needs a compiler:
+    the corpus floors are counted from the corpus directory, the scoreboard's totals are
+    the sum of its own rows, the conformance floor's rungs sit inside the record it ships
+    beside, and both rendered pages are re-rendered from the artifacts they render.
+
+    **Two contexts, and the floor is compared in the one that is asking** (`publisher`):
+    on a branch the guarantee is anti-shrink — the corpus still holds at least what
+    master's floor promised, so a branch that *adds* programs passes and one that
+    removes them fails; in the publisher's context, which is a landing on master, the
+    floor must have caught up to the measurement it ships with.
+
+    **The boundary, stated rather than implied:** the scoreboard's rows themselves are
+    trusted. Re-deriving a row means compiling its case twice, with `rustc` and with
+    `bustc`, and running both — a compiler run this gate does not make and must not make,
+    because a gate that measures is a gate that can only run where the toolchain is. So a
+    landing that flips one row's verdict and keeps the totals, the block and the rungs
+    consistent is not caught here. What the rows answer is the reviewer's question, and
+    what remains is exactly what an identity check never gave: the other four files must
+    be what their generators produce, and nothing may ride along with them.
+    """
+    problems = []
+    counts = corpus_counts(root)
+    values, floor_rows = {}, []
+    try:
+        with open(os.path.join(root, CORPUS_FLOOR), encoding="utf-8") as f:
+            floor_rows = f.read().splitlines()
+    except OSError as e:
+        problems.append("%s cannot be read, so nothing says the floors match the corpus: %s" % (CORPUS_FLOOR, e))
+    for line in floor_rows:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "\t" not in stripped:
+            continue
+        key, _, value = stripped.partition("\t")
+        try:
+            values[key.strip()] = int(value.strip())
+        except ValueError:
+            problems.append("%s states `%s` as %r, which is not a count" % (CORPUS_FLOOR, key.strip(), value.strip()))
+    # Which way the floor and the corpus are compared depends on who is asking, and
+    # getting that wrong once made the gate refuse the behaviour it exists to reward:
+    # a branch that ADDS corpus programs cannot raise `floor.tsv`, because that file is
+    # master's to write, so asking it for `floor >= count` failed a branch for growing
+    # the corpus (TBE-367). The anti-shrink guarantee on a branch is the other
+    # direction — the corpus still holds at least what master's floor promised — and
+    # the publisher is the one context where the floor must catch up to what it measured.
+    for key, count in sorted(counts.items()):
+        if key not in values:
+            problems.append("%s does not state `%s`, so a corpus holding %d can shrink past it"
+                            % (CORPUS_FLOOR, key, count))
+        elif publisher and values[key] < count:
+            problems.append("%s states `%s` %d and the corpus holds %d: that is not what --raise-floors derives "
+                            "from the tree this landing measured" % (CORPUS_FLOOR, key, values[key], count))
+        elif not publisher and count < values[key]:
+            problems.append("%s states `%s` %d and this tree holds %d: the corpus shrank below the floor, and a "
+                            "floor only rises — a branch that adds programs cannot raise it, and one that removes "
+                            "them cannot pass it" % (CORPUS_FLOOR, key, values[key], count))
+    if floor_only:
+        return problems
+
+    scoreboard = _json_at(root, "conformance/scoreboard.json", problems)
+    floor = _json_at(root, "conformance/floor.json", problems)
+    if scoreboard is not None:
+        rows = scoreboard.get("cases") or []
+        totals = scoreboard.get("totals") or {}
+        counted = {"cases": len(rows),
+                   "passed": sum(1 for row in rows if row.get("verdict") == "passed"),
+                   "refused": sum(1 for row in rows if row.get("verdict") == "refused"),
+                   "failed": sum(1 for row in rows if row.get("verdict") == "failed")}
+        for key, count in sorted(counted.items()):
+            if totals.get(key) != count:
+                problems.append("conformance/scoreboard.json's totals say %s is %r and its own rows hold %d: the "
+                                "record is not the sum of its rows" % (key, totals.get(key), count))
+        conformance = _script("conformance")
+        if conformance is None:
+            problems.append("scripts/conformance.py cannot be loaded, so README.md's block cannot be re-derived")
+        else:
+            try:
+                expected = conformance.render(scoreboard)
+            except Exception as e:
+                expected = None
+                problems.append("scripts/conformance.py cannot render README.md's block from "
+                                "conformance/scoreboard.json as it stands (%s: %s), so the page is not "
+                                "re-derivable from the record beside it" % (type(e).__name__, e))
+            if expected is not None:
+                problem = _region_problem(root, "README.md", expected, conformance.block_of,
+                                          "conformance:scoreboard")
+                if problem:
+                    problems.append(problem)
+    if floor is not None and scoreboard is not None:
+        totals = scoreboard.get("totals") or {}
+        for key, other in (("min_cases", "cases"), ("min_passed", "passed")):
+            if isinstance(floor.get(key), int) and isinstance(totals.get(other), int) and floor[key] > totals[other]:
+                problems.append("conformance/floor.json's `%s` is %d and the record it ships with holds %s %d: a "
+                                "floor above its own record fails every branch"
+                                % (key, floor[key], other, totals[other]))
+    corpus = _script("compiler_corpus")
+    if corpus is None:
+        problems.append("scripts/compiler_corpus.py cannot be loaded, so the corpus page cannot be re-derived")
+    else:
+        try:
+            expected = corpus.render()
+        except Exception as e:
+            expected = None
+            problems.append("scripts/compiler_corpus.py cannot render its table from this tree: %s" % e)
+        if expected is not None:
+            problem = _region_problem(root, "compiler/corpus/README.md", expected, corpus.block_of, "corpus:programs")
+            if problem:
+                problems.append(problem)
+    return problems
+
+
 def read(cwd, path):
     try:
         with open(os.path.join(cwd or ROOT, path), encoding="utf-8") as f:
@@ -322,15 +558,20 @@ def change_set(base, cwd=None):
     return out
 
 
-def check(base=None, cwd=None, writer=False):
+def check(base=None, cwd=None, writer=False, master_push=False):
     """The gate: what this branch changed that it may not.
 
-    `writer` is the publisher itself — the `derive` job of `.github/workflows/busty.yml`
-    on master, and the `capy/derive` pull request it opens when master refuses that
-    push. It may move the five files `scripts/derive_publish.py` owns and nothing else;
-    the markers and the stale-list check below still run. It is not inferred from a
-    commit title: a branch writes its own titles, so a title is a branch exempting
-    itself, which is the shape this gate exists to refuse.
+    `writer` is the `capy/derive` pull request the `derive` job opens when master
+    refuses its push. It may move the five files `scripts/derive_publish.py` owns and
+    nothing else; the markers and the stale-list check below still run. It is granted by
+    that branch's name and by nothing else — a branch writes its own commit titles, so a
+    title would be a branch exempting itself.
+
+    `master_push` is a push to master, judged by its content and not by who pushed it:
+    none of the five is an ordinary landing, exactly all five is the publisher's change
+    (a bot's commit and a squash merge of the publisher's pull request are the same
+    change), and one of them is refused. When the five land together, each is re-derived
+    by `published_problems` before the landing is allowed.
     """
     root = cwd or ROOT
     resolved = base_of(base, cwd=root)
@@ -339,7 +580,21 @@ def check(base=None, cwd=None, writer=False):
     # two-dot diff from master's tip would read every one of them as this branch
     # deleting them — including the ones a generated file gained.
     resolved = git("merge-base", resolved, "HEAD", cwd=root, check=False).stdout.strip() or resolved
-    problems = judged(change_set(resolved, cwd=root), publisher=writer)
+    changes = change_set(resolved, cwd=root)
+    problems = judged(changes, publisher=writer, master_push=master_push)
+    # A push carrying the publisher's files, and nothing else, is the publisher's own
+    # change; this asks whether each of the five on the tree is what its generator
+    # produces, which is the difference between publishing and editing. It runs for a
+    # measurement's three as well as for all five, because that is the shape a real
+    # landing has.
+    context = floor_context(changes, master_push=master_push)
+    if context == "publisher" and not problems:
+        problems.extend(published_problems(root, publisher=True))
+    elif context == "branch":
+        # The floors and the cases they count, and nothing else: this tree may not carry
+        # the page or the floor that lag behind a corpus it grew, so the branch arm reads
+        # the counts and leaves the derived files to the landing.
+        problems.extend(published_problems(root, publisher=False, floor_only=True))
     # A marker a merge left behind is the same class arriving by hand: it is not
     # code, it is a resolution nobody finished, and it reads as prose in a table.
     problems.extend("%s:%d carries a merge marker: %s" % (row["path"], row["line"], row["text"])
@@ -477,6 +732,19 @@ IDENTITY = {"GIT_AUTHOR_NAME": "derived-merge-simulation", "GIT_AUTHOR_EMAIL": "
             "GIT_COMMITTER_NAME": "derived-merge-simulation", "GIT_COMMITTER_EMAIL": "simulation@invalid"}
 
 
+def is_shallow(root=ROOT):
+    """Whether this clone has no history below its tips.
+
+    `simulate` merges the trees two branches would carry, and a shallow clone has
+    neither those trees nor the commits that name them: it answers `fatal: unable to
+    read tree`. The check is named so the caller can say *which* problem it met — a
+    shallow box is an environment, and a red harness lane on one is not a verdict
+    (TBE-346).
+    """
+    done = git("rev-parse", "--is-shallow-repository", cwd=root, check=False)
+    return done.stdout.strip() == "true"
+
+
 def simulate(legacy=False, root=ROOT):
     """Two branches, each adding one corpus case and one refusal, merged both ways.
 
@@ -488,6 +756,12 @@ def simulate(legacy=False, root=ROOT):
     The commits are synthetic and never pushed, and CI has no git identity at all,
     so one is named for this clone rather than taken from whoever runs the check.
     """
+    if is_shallow(root):
+        return {"ok": False, "shallow": True,
+                "error": "this checkout is shallow (`git rev-parse --is-shallow-repository` says so): the "
+                         "simulation merges the trees of two branches and a shallow clone carries neither them "
+                         "nor the commits that name them, so it can prove nothing here. That is an environment, "
+                         "not a verdict — run it in a full clone, which CI is (`fetch-depth: 0`)."}
     work = tempfile.mkdtemp(prefix="derived-sim-")
     clone = os.path.join(work, "repo")
     env = dict(os.environ, **IDENTITY)
@@ -756,10 +1030,33 @@ def mutate():
         ("a publisher's five files plus one code file", True,
          dict(published, **{"compiler/driver/src/main.rs": {"base_text": "fn old() {}\n",
                                                             "head_text": "fn new() {}\n"}}), True),
+        # A push to master, by content: none of the five is an ordinary landing, all
+        # five is the publisher's change whoever pushed it, and anything in between is
+        # the hand-edited artifact. The re-derivability of the five is a separate
+        # question — it needs the tree, so `published_problems` asks it.
+        ("an ordinary landing, touching none of the publisher's five", False,
+         {"compiler/driver/src/main.rs": {"base_text": "fn old() {}\n", "head_text": "fn new() {}\n"}},
+         False, True),
+        ("a push touching one of the publisher's five", True,
+         {"conformance/floor.json": {"base_text": floor,
+                                     "head_text": json.dumps({"min_cases": 11, "min_passed": 9})}},
+         False, True),
+        ("a push touching all five, whoever pushed it", False, published, False, True),
+        ("a measurement's own three: the record, its block and the floor", False,
+         {key: published[key] for key in ("conformance/scoreboard.json", "README.md", "conformance/floor.json")},
+         False, True),
+        ("a push touching the rendered block alone", True,
+         {"README.md": published["README.md"]}, False, True),
+        ("a push touching the corpus floor alone", True,
+         {"compiler/corpus/floor.tsv": published["compiler/corpus/floor.tsv"]}, False, True),
+        ("a push touching all five plus one code file", True,
+         dict(published, **{"compiler/driver/src/main.rs": {"base_text": "fn old() {}\n",
+                                                            "head_text": "fn new() {}\n"}}), False, True),
     ]
     results = []
     for name, expected, change, *rest in cases:
-        problems = judged(change, publisher=bool(rest and rest[0]))
+        problems = judged(change, publisher=bool(rest and rest[0]),
+                          master_push=bool(len(rest) > 1 and rest[1]))
         results.append({"rule": name, "expected": expected, "failed": bool(problems),
                         "ok": bool(problems) == expected, "problems": problems})
     return results
@@ -789,10 +1086,13 @@ def main(argv=None):
                       help="the writer: raise compiler/corpus/floor.tsv to what the corpus holds")
     ap.add_argument("--legacy", action="store_true", help="with --simulate: add what a branch had to write before")
     ap.add_argument("--writer", action="store_true",
-                    help="this caller publishes the derived files: the `derive` job of .github/workflows/busty.yml on "
-                         "master, and the `capy/derive` pull request it opens when master refuses the push. It may move "
-                         "only scripts/derive_publish.py's five files, never inferred from a commit title, which a "
-                         "branch writes for itself")
+                    help="this caller is the `capy/derive` pull request the derive job opens when master refuses its "
+                         "push: the publisher's own five files and nothing else, granted by that branch's name and "
+                         "never inferred from a commit title, which a branch writes for itself")
+    ap.add_argument("--master-push", action="store_true",
+                    help="this change set is a push to master: judged by its content — none of the publisher's five "
+                         "files is an ordinary landing, exactly all five is the publisher's own change and each is "
+                         "re-derived, anything in between is refused. Who pushed it is not part of the rule")
     ap.add_argument("--base", help="the revision to judge against (default: origin/master)")
     ap.add_argument("--repo", default=ROOT, help="the repository to simulate in")
     ap.add_argument("--text", action="store_true", help="human output; JSON is the default")
@@ -807,7 +1107,9 @@ def main(argv=None):
         if args.simulate:
             result = simulate(legacy=args.legacy, root=args.repo)
             if "error" in result:
-                return report(False, [result["error"]], args.text, {"simulation": result})
+                report(False, [result["error"]], args.text, {"simulation": result})
+                # 4 is this script's "the clone cannot answer", not "the branch is wrong".
+                return 4 if result.get("shallow") else 2
             problems = []
             for order in result["orders"]:
                 where = "merging %s into %s" % (order["from_branch"], order["into"])
@@ -836,7 +1138,7 @@ def main(argv=None):
                         for row in findings]
             return report(not problems, problems, args.text, {"markers": findings})
         base = base_of(args.base)
-        problems = check(args.base, writer=args.writer)
+        problems = check(args.base, writer=args.writer, master_push=args.master_push)
         return report(not problems, problems, args.text, {"base": base})
     except NoBase as e:
         if args.text:

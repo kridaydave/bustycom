@@ -438,31 +438,25 @@ fn parse_instr(s: &str) -> Result<Instr, String> {
         let def = segs[1].trim().strip_prefix("label ").map(label_name).ok_or("switch def")?;
         let rb = rest.rfind(']').unwrap_or(rest.len());
         let cases_s = &rest[lb+1..rb];
+        // A case is `<ty> <key>, label %<label>`, and LLVM puts the comma
+        // between a case's key and its label rather than between cases:
+        // `[ i32 0, label %a i32 1, label %b ]`. Reading the key and then
+        // looking for `label` without allowing that comma found no case at all,
+        // which lowered a disjoint enum's tag switch as "always default" — the
+        // drop-glue arms were emitted and never branched to, so an enum's
+        // payload was never dropped.
         let mut cases = Vec::new();
-        for part in split_top(cases_s, ',') {
-            // part may contain multiple "i32 K label %l" chunks separated by space (emitter puts no comma between cases? LLVM: "i32 0, label %d2 i32 1, label %d3" inside brackets comma-separated pairs)
-            let toks: Vec<&str> = part.trim().split_whitespace().collect();
-            // handled below by regex-free scan
-            let _ = toks;
-            let p = part.trim();
-            // p like "i32 0" then label in next comma-part; easier: scan whole cases_s with manual parser
-            let _ = p;
-        }
-        // manual scan
-        let mut i = 0usize; let b = cases_s.as_bytes();
-        while i < b.len() {
-            while i < b.len() && (b[i] as char).is_whitespace() { i+=1; }
-            if i>=b.len() { break; }
-            // skip type token
-            while i<b.len() && !(b[i] as char).is_whitespace() { i+=1; }
-            while i<b.len() && (b[i] as char).is_whitespace() { i+=1; }
-            let st=i;
-            while i<b.len() && ((b[i] as char).is_ascii_digit() || b[i]==b'-') { i+=1; }
-            let num: i128 = cases_s[st..i].parse().unwrap_or(0);
-            while i<b.len() && (b[i] as char).is_whitespace() { i+=1; }
-            if cases_s[i..].starts_with("label") { i+=5; while i<b.len() && (b[i] as char).is_whitespace() {i+=1;} let ls=i; while i<b.len() && !(b[i] as char).is_whitespace() && b[i]!=b',' {i+=1;} let lab = label_name(&cases_s[ls..i]); cases.push((num, lab)); }
-            while i<b.len() && b[i]!=b',' && !(b[i] as char).is_ascii_alphabetic() { i+=1; }
-            if i<b.len() && b[i]==b',' { i+=1; }
+        let mut at = cases_s.trim_start();
+        while !at.is_empty() {
+            let after_type = at.find(char::is_whitespace).ok_or_else(|| format!("switch case {at:?} has no key"))?;
+            at = at[after_type..].trim_start();
+            let key_end = at.find(|c: char| c == ',' || c.is_whitespace()).unwrap_or(at.len());
+            let key: i128 = at[..key_end].parse().map_err(|_| format!("switch key {:?}", &at[..key_end]))?;
+            let after_key = at[key_end..].trim_start().strip_prefix(',').ok_or_else(|| format!("switch case {at:?} has no label"))?;
+            let after_label = after_key.trim_start().strip_prefix("label").ok_or_else(|| format!("switch case {at:?} has no label"))?.trim_start();
+            let name_end = after_label.find(|c: char| c == ',' || c.is_whitespace()).unwrap_or(after_label.len());
+            cases.push((key, label_name(&after_label[..name_end])));
+            at = after_label[name_end..].trim_start();
         }
         return Ok(Instr::Switch{ ty, val: op, def, cases });
     }
@@ -1266,6 +1260,29 @@ pub fn lower_define(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str, 
     Ok(fnout)
 }
 
+/// The largest frame this backend lays out, in bytes.
+///
+/// A frame is the local slots plus the temp pool, and a program asks for it at run
+/// time: past the stack the process was given, the prologue's page-by-page probe
+/// reaches the guard page and the process dies with a SIGSEGV. rustc accepts frames
+/// past this and dies the same way on a small stack; this build refuses the function
+/// by name, at lowering, so a program that cannot run is never a binary that
+/// segfaults.
+///
+/// Five MiB of a default 8 MiB stack leaves three for the frames below — the caller
+/// chain, the process's own start-up frames and libc — which is what a chain of
+/// frames needs to return into. The size is also what the slot addressing can reach:
+/// every slot is an `i32` `%rbp` displacement. The accumulator itself is an `i64`;
+/// it used to be an `i32`, which wrapped past 2 GiB and emitted a prologue with no
+/// `sub rsp` at all.
+///
+/// Measured, an array value is framed at 4.00x its own bytes: one 1 MiB array of
+/// bytes frames 4,195,696 and is admitted with a MiB to spare, two of them frame
+/// 6,293,064 and are refused with a MiB to spare. So the ceiling sits between the
+/// two — a program that asked for eight MiB of stack array would die on the guard
+/// page, and `rustc` runs it only because its arrays cost a quarter of ours.
+pub const MAX_FRAME_BYTES: i64 = 5 * 1024 * 1024;
+
 const TEMP_POOL_MIN: usize = 64;
 
 fn lower_define_pass(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str, &Declare>, defines_sig: &FxHashMap<&str,(&Ty,Vec<&Ty>,bool)>, globals_set: &FxHashSet<String>, pool: usize, tmp_sizes: &FxHashMap<u32,u64>) -> Result<(LoweredFn, u32, FxHashMap<u32,u64>), String> {
@@ -1280,18 +1297,31 @@ fn lower_define_pass(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str,
     let mut slots: FxHashMap<String,i32> = FxHashMap::with_capacity_and_hasher(est, BuildHasherDefault::default());
     let mut slot_ty: FxHashMap<String,Ty> = FxHashMap::with_capacity_and_hasher(est, BuildHasherDefault::default());
     // params slots (values)
-    let mut frame: i32 = 0;
-    let mut alloc_slot = |slots: &mut FxHashMap<String,i32>, slot_ty: &mut FxHashMap<String,Ty>, frame: &mut i32, name: &str, ty: &Ty| {
+    // Counted in `i64`: the frame is refused past `MAX_FRAME_BYTES` below, and an
+    // `i32` accumulator would wrap before that check could see how far past it the
+    // body went (it wrapped past 2 GiB and emitted a frame with no `sub rsp`).
+    let mut frame: i64 = 0;
+    let mut alloc_slot = |slots: &mut FxHashMap<String,i32>, slot_ty: &mut FxHashMap<String,Ty>, frame: &mut i64, name: &str, ty: &Ty| {
         if slots.contains_key(name) { return; }
         let mut seen=Vec::new(); let (sz, al) = layouts.size_align(ty, &mut seen);
         // A slot holds one value and is never packed beside another, while every
         // scalar is moved as a full register: a four-byte struct is stored and
         // loaded as eight bytes, so the slot it lives in is at least eight wide
         // and the store cannot reach into its neighbour's.
+        //
+        // That width is load-bearing twice over, and it hides defects as well as
+        // it prevents them. It is why the native arm of `f32::to_bits` was right
+        // while emitting `store i64` into an `alloca i32`: the four extra bytes
+        // landed in this slot's own padding, so nothing observed the overrun. And
+        // it is why an over-wide store from an overflow-flag path overran into a
+        // *neighbouring* slot rather than past the frame. A slot-size floor is not
+        // a store-width check: the emitter must store at the destination's own
+        // type, and a check of that belongs where the store is emitted, compared
+        // against the pointee's size rather than this floored one.
         let al = al.max(1);
-        *frame = ((*frame + al as i32 - 1) / al as i32) * al as i32 + sz.max(8) as i32;
+        *frame = ((*frame + al as i64 - 1) / al as i64) * al as i64 + sz.max(8) as i64;
         // slot offset = -(*frame) gives [rbp - frame] as base of variable (size bytes)
-        slots.insert(name.to_string(), -*frame);
+        slots.insert(name.to_string(), -(*frame) as i32);
         slot_ty.insert(name.to_string(), ty.clone());
     };
     // params first (their incoming reg values stored in prologue)
@@ -1345,22 +1375,31 @@ fn lower_define_pass(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str,
     // register and per xmm register, each at a fixed offset the prologue
     // reads arithmetically. No temp can alias these.
     frame += 16;
-    let sret_reserved = -frame;
+    let sret_reserved = -frame as i32;
     let mut snap_gp = [0i32; 6];
-    for s in &mut snap_gp { frame += 8; *s = -frame; }
+    for s in &mut snap_gp { frame += 8; *s = -frame as i32; }
     let mut snap_xmm = [0i32; 8];
-    for s in &mut snap_xmm { frame += 8; *s = -frame; }
+    for s in &mut snap_xmm { frame += 8; *s = -frame as i32; }
     for i in 0..pool {
         let need = tmp_sizes.get(&(i as u32)).copied().unwrap_or(16).max(16);
         let sz = need.next_multiple_of(16).max(16) as i32;
-        frame += sz;
-        slots.insert(format!("__ntmp{i}"), -frame);
+        frame += sz as i64;
+        slots.insert(format!("__ntmp{i}"), -frame as i32);
         // No slot_ty entry for pool slots: the only readers look up MIR
         // variable names, and a temp is never one. (The entry used to be
         // a boxed Array type per slot per pass for no reader.)
     }
     // hidden sret / incoming aggregate param slots handled via param classification in prologue (params that are agg ptrs stored)
-    frame = align_up(frame as u64, 16) as i32;
+    // Refused here, before the prologue emits a byte: an over-large frame is a
+    // wall a reader can see, not a wrap and not a SIGSEGV on the guard page.
+    if frame > MAX_FRAME_BYTES {
+        return Err(format!(
+            "{}a function frame of {frame} bytes in `{}` (more than the {MAX_FRAME_BYTES} this backend lays out on a stack)",
+            crate::CODEGEN_REFUSAL,
+            def.name
+        ));
+    }
+    let frame = align_up(frame as u64, 16) as i32;
     let frame_size = frame;
     let is_main = def.name == "main";
     let ret_agg = is_main == false && is_agg_ty(&def.ret, layouts);
@@ -2073,12 +2112,23 @@ fn lower_br(ctx: &mut FnCtx, cond: Option<&Operand>, t: &str, f: Option<&str>) -
 }
 fn lower_switch(ctx: &mut FnCtx, ty: &Ty, val: &Operand, def: &str, cases: &[(i128,String)]) -> Result<(),String> {
     let from = ctx.cur_block.clone();
-    ctx.load_val(val, &Ty::I64);
+    // The value is read at its own width, and each key is masked to that width
+    // before the compare. A slot holds one word whatever the type, so an
+    // eight-byte read of an `i32` tag carries the payload's first bytes with it
+    // and no case matches: `enum Pair { M(B), N(B) }` holding `N(B(4))` read
+    // `4294967297` and fell to the default, which is how a dropped enum's drop
+    // glue reached no arm at all. Keys are compared as the bits the IR means,
+    // so a negative key at a narrow width is its two's complement there, and a
+    // key wider than 32 bits is not truncated.
+    let bits = match ty.bits() { 0 => 64, bits => bits };
+    let mask: u64 = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+    ctx.load_val(val, ty);
     ctx.asm.mov_r64_r64(R11, RAX);
     let mut targets: Vec<String> = Vec::new();
     for (v,lab) in cases {
         ctx.asm.mov_r64_r64(RAX, R11);
-        ctx.asm.cmp_r64_imm32(RAX, *v as i32);
+        ctx.asm.mov_r64_imm64(RCX, (*v as u64) & mask);
+        ctx.asm.cmp_r64_r64(RAX, RCX);
         let tl = format!("{}.phi_to_{}", from, sanitize_label(lab));
         ctx.asm.jcc_label(cc_e(), &tl);
         targets.push(lab.clone());
