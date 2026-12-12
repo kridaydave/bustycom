@@ -59,7 +59,6 @@ move_out_of_ref.rs	E0507	cannot move out of a reference
 assign_behind_shared.rs	E0594	which is behind a `&` reference
 receiver_not_mut.rs	E0596	as it is not declared as mutable
 duplicate_variant.rs	E0428	the name `A` is defined multiple times
-zst_slot.rs	BUSTY002	a field of the zero-sized type
 move_before_break.rs	E0382	borrow of moved value: `a`
 pattern_shadows_variant.rs	E0170	is named the same as one of the variants
 pattern_field_count.rs	E0023	but the corresponding tuple variant has
@@ -140,6 +139,7 @@ attribute_repr_packed.rs	BUSTY002	#[repr(packed)]
 try_outside_result.rs	E0277	the `?` operator can only be used in a function that returns `Result`
 try_on_integer.rs	E0277	the `?` operator can only be applied to a value of a type that implements `Try`
 static_mut.rs	BUSTY002	a `static mut`
+cstr_field.rs	BUSTY002	a field of the zero-sized type
 const_cycle.rs	BUSTY002	a constant whose value depends on itself
 const_type_mismatch.rs	E0308	mismatched types
 deref_of_int.rs	E0614	cannot be dereferenced
