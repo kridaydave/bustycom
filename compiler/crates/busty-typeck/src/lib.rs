@@ -3332,9 +3332,21 @@ impl<'a> Checker<'a> {
                 // ask for a type, that type is the expression's answer: an annotated
                 // `let` stores what it declared, not `!`. (A struct field's operand is
                 // a separate, pre-existing defect: KRI-156.)
-                // A `&str` is not a `&[u8]`: rustc refuses `h(s)` with
-                // `h(_: &[u8])` as E0308, because neither is a coercion of the
-                // other, and accepting it compiled a program rustc rejects.
+                // A `&str` where a `&[u8]` is expected is accepted rather than
+                // refused: rustc reaches this position through `AsRef<[u8]>`
+                // (what `fs::write` declares), and this build has no `AsRef` to
+                // dispatch on, so the parameter's own type carries the view. A
+                // user function taking `&[u8]` is therefore wider here than in
+                // rustc, which says E0308 — the wall that removing this leaves
+                // until `AsRef` exists in the prelude (TBE-379).
+                if matches!(self.representative(ty), Ty::Str)
+                    && matches!(
+                        self.representative(expected),
+                        Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false }
+                    )
+                {
+                    return Ok(self.representative(expected));
+                }
                 // `&[T; N]` where `&[T]` is wanted (a byte literal at a slice
                 // parameter): the value keeps its array-reference type here
                 // so `coerce` can make the slice from its place, as it does
@@ -5314,11 +5326,12 @@ self.is_place(base)
         // a value rustc refuses.
         Ty::Slice { elem, .. } => {
             if !debug {
+                // rustc names the unsized slice itself (`[u8]`), not the reference.
+                let name = format!("[{}]", self.ty_text(elem.ty()));
                 self.diags.error(
                     Code::TRAIT_NOT_IMPLEMENTED,
                     arg.span,
-                    "`[u8]` doesn't implement `std::fmt::Display`: a slice is formatted with `{:?}`"
-                        .to_owned(),
+                    format!("`{name}` doesn't implement `std::fmt::Display`: a slice is formatted with `{{:?}}`"),
                 );
                 return Err(());
             }
