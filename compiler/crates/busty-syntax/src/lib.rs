@@ -157,6 +157,9 @@ pub enum ItemData {
     Macro(String),
     /// A module-level `const` or `static`: its declared type and initialiser.
     Const(ConstTree),
+    /// A `type Name<T> = RHS;` alias, nameable as a public path and expanded at
+    /// each use.
+    TypeAlias(TypeAliasTree),
     /// `extern crate name;`, with the name it binds in this crate: `krate` is the
     /// crate named, `bind` the name a `use` reaches it through (the same, unless
     /// the item writes `extern crate name as alias;`).
@@ -227,6 +230,113 @@ impl Attr {
             false => format!("#[{}({})]", self.path, self.args),
         }
     }
+
+    /// The payload `#[diagnostic::on_unimplemented(...)]` carries, read from the
+    /// token text the attribute was written with. `None` when that text is not the
+    /// grammar the attribute has: a list of `key = "string"` items whose keys are
+    /// `message`, `label` and `note`, `message` and `label` at most once each and
+    /// `note` as often as it likes, and at least one of the three.
+    ///
+    /// The payload decides nothing on its own — it is the text a *failed bound*
+    /// prints — so what matters here is the difference between a payload this build
+    /// read and one it could not: a caller that accepted the second would be
+    /// accepting a message it would later have to guess at. rustc's own reader is
+    /// the grammar this one follows, and its `message = "…"` is decoded by the same
+    /// string-literal rules every other literal in the crate gets.
+    pub fn on_unimplemented(&self) -> Option<OnUnimplemented> {
+        let fields = syn::parse::Parser::parse_str(
+            syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            &self.args,
+        )
+        .ok()?;
+        let mut payload = OnUnimplemented::default();
+        for field in &fields {
+            let syn::Meta::NameValue(pair) = field else {
+                return None;
+            };
+            let key = pair.path.get_ident()?.to_string();
+            let syn::Expr::Lit(lit) = &pair.value else {
+                return None;
+            };
+            let syn::Lit::Str(text) = &lit.lit else {
+                return None;
+            };
+            let text = text.value();
+            match key.as_str() {
+                "message" if payload.message.is_none() => payload.message = Some(text),
+                "label" if payload.label.is_none() => payload.label = Some(text),
+                "note" => payload.notes.push(text),
+                _ => return None,
+            }
+        }
+        match payload.message.is_none() && payload.label.is_none() && payload.notes.is_empty() {
+            true => None,
+            false => Some(payload),
+        }
+    }
+}
+
+/// What `#[diagnostic::on_unimplemented(...)]` told a failed bound to say.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OnUnimplemented {
+    /// The message `T: Trait` is not satisfied prints.
+    pub message: Option<String>,
+    /// The label under the span it cannot be satisfied at.
+    pub label: Option<String>,
+    /// The notes below that message, in the order they were written.
+    pub notes: Vec<String>,
+}
+
+impl OnUnimplemented {
+    /// Whether every `{…}` this payload interpolates is one the declaration can
+    /// name: `Self`, or one of `params`.
+    ///
+    /// rustc's format-string grammar for these strings has no positional arguments
+    /// and no format specifiers, `{{` and `}}` stand for one literal brace each, and
+    /// a `{name}` has to be a parameter the declaration wrote. This answers `false`
+    /// for a string outside that grammar, so the caller refuses it instead of
+    /// carrying a message that would print an argument the trait does not have.
+    pub fn placeholders_are_known(&self, params: &[String]) -> bool {
+        self.strings().all(|text| text_is_known(text, params))
+    }
+
+    /// Every string the payload carries, in the order a reader meets it.
+    pub fn strings(&self) -> impl Iterator<Item = &str> {
+        self.message
+            .iter()
+            .chain(self.label.iter())
+            .chain(self.notes.iter())
+            .map(String::as_str)
+    }
+}
+
+/// Whether one payload string interpolates only `Self` and `params`, and its braces
+/// pair up the way the grammar says.
+fn text_is_known(text: &str, params: &[String]) -> bool {
+    let mut rest = text;
+    while let Some(at) = rest.find(['{', '}']) {
+        let bytes = &rest[at..];
+        let mut chars = bytes.chars();
+        match chars.next() {
+            Some('{') if chars.as_str().starts_with('{') => rest = &chars.as_str()[1..],
+            Some('}') if chars.as_str().starts_with('}') => rest = &chars.as_str()[1..],
+            Some('{') => {
+                let Some(close) = bytes.find('}') else {
+                    return false;
+                };
+                let name = &bytes[1..close];
+                let named = !name.is_empty()
+                    && name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                    && !name.starts_with(|ch: char| ch.is_ascii_digit());
+                if !named || !(name == "Self" || params.iter().any(|param| param == name)) {
+                    return false;
+                }
+                rest = &bytes[close + 1..];
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// The attributes on one item, in source order.
@@ -633,6 +743,21 @@ impl GenericsTree {
     pub fn is_empty(&self) -> bool {
         self.params.is_empty() && self.unsupported.is_none() && !self.where_clause
     }
+}
+
+/// A `type Name<T, …> = RHS;` alias: its name, its generic parameters, and the
+/// type it stands for as written. The minimal form carries plain generic
+/// parameters only — a bound, a `where` clause or a default on one is a shape
+/// resolution refuses by name, not a construct this tree models.
+#[derive(Clone, Debug)]
+pub struct TypeAliasTree {
+    pub name: String,
+    pub name_span: Span,
+    pub generics: GenericsTree,
+    /// The right-hand side, as the type grammar wrote it; resolution substitutes
+    /// the alias's arguments into it and resolves the result.
+    pub rhs: TySrc,
+    pub visibility: Vis,
 }
 
 #[derive(Clone, Debug)]
@@ -3741,6 +3866,10 @@ pub fn rebase_body(body: &mut BodyTree, base: u32) {
                 }
             }
             ItemData::Const(c) => const_tree(c, base),
+            ItemData::TypeAlias(a) => {
+                shift(&mut a.name_span, base);
+                generics(&mut a.generics, base);
+            }
             ItemData::Macro(_) | ItemData::ExternCrate { .. } | ItemData::Other => {}
         }
     }
@@ -4846,6 +4975,7 @@ fn item_tree_spans<S: SpanSource>(item: &syn::Item, spans: &S, file: FileId, cfg
             syn::Item::Use(u) => ItemData::Use(use_tree(u, attrs, spans, file)),
             syn::Item::Const(c) => ItemData::Const(item_const(c, attrs.clone(), spans, file)),
             syn::Item::Static(st) => ItemData::Const(item_static(st, attrs.clone(), spans, file)),
+            syn::Item::Type(t) => ItemData::TypeAlias(type_alias_tree(t, spans, file)),
             syn::Item::Macro(m) => ItemData::Macro(match &m.ident {
                 // A definition carries its name where an invocation carries its
                 // path: `macro_rules! name { … }` names `name`.
@@ -5093,6 +5223,18 @@ fn generics_tree<S: SpanSource>(generics: &syn::Generics, lines: &S, file: FileI
     }
     let where_preds = generics.where_clause.as_ref().map(|clause| where_preds_tree(clause, lines, file)).unwrap_or_default();
     GenericsTree { params, unsupported, where_clause: generics.where_clause.is_some(), where_preds }
+}
+
+#[cfg(feature = "syn-frontend")]
+fn type_alias_tree<S: SpanSource>(item: &syn::ItemType, lines: &S, file: FileId) -> TypeAliasTree {
+    use syn::spanned::Spanned;
+    TypeAliasTree {
+        name: item.ident.to_string(),
+        name_span: lines.span_of(item.ident.span(), file),
+        generics: generics_tree(&item.generics, lines, file),
+        rhs: ty_src(&item.ty),
+        visibility: vis_of(&item.vis),
+    }
 }
 
 /// A `where` clause's predicates, each against the parameter list it belongs to: a
@@ -5659,7 +5801,7 @@ fn ty_src(ty: &syn::Type) -> TySrc {
             }
         }
         syn::Type::Path(path) if path.qself.is_none() => {
-            let Some(segment) = path.path.segments.first() else {
+            let Some(last_segment) = path.path.segments.last() else {
                 return TySrc::Unsupported("a type of an unnamed path".to_owned());
             };
             // An argument list belongs on the *last* segment — `a::B<i32>` is a
@@ -5667,11 +5809,11 @@ fn ty_src(ty: &syn::Type) -> TySrc {
             // on a segment before it (`a<i32>::B`) it names a type argument of a
             // module path, which no shape here applies.
             let last = path.path.segments.len().saturating_sub(1);
-            if path.path.segments.iter().take(last).skip(1).any(|segment| !matches!(segment.arguments, syn::PathArguments::None)) {
+            if path.path.segments.iter().take(last).any(|segment| !matches!(segment.arguments, syn::PathArguments::None)) {
                 return TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty)));
             }
-            let name = segment.ident.to_string();
-            let args = match &segment.arguments {
+            let name = last_segment.ident.to_string();
+            let args = match &last_segment.arguments {
                 syn::PathArguments::None => None,
                 syn::PathArguments::AngleBracketed(arguments) => {
                     let mut args = Vec::with_capacity(arguments.args.len());
@@ -5705,11 +5847,20 @@ fn ty_src(ty: &syn::Type) -> TySrc {
                 _ => return TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
             };
             if let Some(args) = args {
-                // A constructor is one name applied to arguments: a qualified
-                // constructor (`a::B<i32>`) is not a shape this build applies.
-                if path.path.segments.len() != 1 || path.path.leading_colon.is_some() {
+                // One name applied to arguments is `App`. A qualified name applied
+                // to arguments (`a::B<i32>`, `std::io::Result<()>`) is the same
+                // shape with the whole path as the name, resolved from the module
+                // the item is declared in. A leading `::` names an external root
+                // this build does not walk from an argument list, so it stays a
+                // refusal.
+                if path.path.leading_colon.is_some() && path.path.segments.len() != 1 {
                     return TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty)));
                 }
+                let name = if path.path.segments.len() == 1 {
+                    name
+                } else {
+                    path.path.segments.iter().map(|segment| segment.ident.to_string()).collect::<Vec<_>>().join("::")
+                };
                 return TySrc::App { name, args };
             }
             // `a::b::c` is a qualified type; resolution walks it from the module
@@ -10475,6 +10626,53 @@ mod tests {
         assert_eq!(kept.items.len(), 1, "a predicate the target holds keeps the item");
     }
 
+    /// `#[diagnostic::on_unimplemented(...)]` is read out of its token text: the
+    /// options it wrote, each string decoded, and the `{…}` names it interpolates
+    /// checked against the parameters the declaration can give them. A reader that
+    /// returned the text unread would accept `bogus = "x"` as a message it had
+    /// understood; one that refused every payload would stop serde_core, whose
+    /// traits each carry one.
+    #[test]
+    fn the_on_unimplemented_payload_is_read_and_its_placeholders_are_checked() {
+        let src = concat!(
+            "#[diagnostic::on_unimplemented(\n",
+            "    message = \"the trait bound `{Self}: Greet` is not satisfied\",\n",
+            "    label = \"a `{{literal}}` brace\",\n",
+            "    note = \"a `{K}` is carried\",\n",
+            "    note = r#\"raw `{Self}`\"#,\n",
+            ")]\n",
+            "pub trait Greet<K> { }\n",
+        );
+        let mut diags = Diags::new();
+        let parsed = SynFrontend::default().parse_file(FileId(0), src, &mut diags).expect("parses");
+        let ItemData::Trait(t) = &parsed.items[0].data else { panic!("not a trait") };
+        let attr = t.attrs.get("diagnostic::on_unimplemented").expect("the attribute is carried");
+        let payload = attr.on_unimplemented().expect("the payload is the grammar the attribute has");
+        assert_eq!(payload.message.as_deref(), Some("the trait bound `{Self}: Greet` is not satisfied"));
+        // `{{` is the format grammar's literal brace and stays as written; decoding it
+        // here would make the scanner below read one brace where the attribute wrote two.
+        assert_eq!(payload.label.as_deref(), Some("a `{{literal}}` brace"), "an escaped brace is kept");
+        assert_eq!(payload.notes, vec!["a `{K}` is carried".to_owned(), "raw `{Self}`".to_owned()]);
+        let params = vec!["K".to_owned()];
+        assert!(payload.placeholders_are_known(&params), "`Self` and `K` are the names it may use");
+        assert!(!payload.placeholders_are_known(&[]), "`{{K}}` is not a parameter of a declaration that has none");
+
+        for text in [
+            "bogus = \"x\"",
+            "message = 3",
+            "message = \"a\", message = \"b\"",
+            "message",
+            "",
+        ] {
+            let src = format!("#[diagnostic::on_unimplemented({text})]\npub trait T {{ }}\n");
+            let mut diags = Diags::new();
+            let parsed = SynFrontend::default().parse_file(FileId(0), &src, &mut diags).expect("parses");
+            let ItemData::Trait(t) = &parsed.items[0].data else { panic!("not a trait") };
+            let attr = t.attrs.get("diagnostic::on_unimplemented").expect("the attribute is carried");
+            assert!(attr.on_unimplemented().is_none(), "{src} is not the grammar this attribute has");
+        }
+    }
+
     /// `#[cfg_attr]` writes attributes on the item when its predicate holds and
     /// nothing when it does not, which is how `itoa` writes `no_panic`.
     #[test]
@@ -10572,6 +10770,21 @@ mod tests {
         assert_eq!(b.fields[1].index, 1);
         assert_eq!(c.style, FieldsStyle::Unit);
         assert!(c.fields.is_empty());
+    }
+
+    #[test]
+    fn a_type_alias_parses_into_its_name_parameters_and_rhs() {
+        let parsed = parsed("type Pair<T> = (T, T);\ntype Unit = i64;\n");
+        let (a, b) = match (&parsed.items[0].data, &parsed.items[1].data) {
+            (ItemData::TypeAlias(a), ItemData::TypeAlias(b)) => (a, b),
+            other => panic!("two type aliases, got {other:?}"),
+        };
+        assert_eq!(a.name, "Pair");
+        assert_eq!(a.generics.params.iter().map(|p| p.name.clone()).collect::<Vec<_>>(), vec!["T".to_owned()]);
+        assert_eq!(a.rhs, TySrc::Tuple(vec![TySrc::Named("T".to_owned()), TySrc::Named("T".to_owned())]));
+        assert_eq!(b.name, "Unit");
+        assert!(b.generics.params.is_empty());
+        assert_eq!(b.rhs, TySrc::Int(IntTy::I64));
     }
 
     #[test]

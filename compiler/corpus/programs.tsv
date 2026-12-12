@@ -137,3 +137,7 @@ macro_item_fragment	`$item:item` takes a whole item — a braced `struct` and a 
 macro_ambiguous_shorthand	`$ty:ident { field }` reads as a struct literal's field list (an ident cannot take a block), so the shorthand is written out
 macro_decoy_mod	a macro-produced `mod inner;` inside `outer.rs` resolves in `outer/`, not beside `outer.rs` where a decoy `inner.rs` sits
 macro_produced_mod	`mod name;` a macro writes after the parse phase is read during expansion, in the invoking module's directory (the crate root's for a `mod` at the root, `outer/` for one inside `outer.rs`)
+p_alias_plain	`type Name = T;` names an existing type, used in a binding and a signature
+p_alias_generic	`type Pair<T> = (T, T);` substitutes its argument in a signature and a local annotation
+p_alias_nested	an alias naming another alias declared below it resolves to the same type
+p_io_result_alias	`std::io::Result<T>` is a public type alias for the prelude `Result` with the io `Error`, nameable in a signature

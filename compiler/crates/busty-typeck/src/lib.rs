@@ -4846,6 +4846,69 @@ self.is_place(base)
         self.ty_of(arg, span)
     }
 
+    /// Expand a use of a type alias in a body's annotation: check the argument
+    /// count against the alias's parameters, then substitute the arguments into
+    /// the template registration built from the right-hand side.
+    fn expand_alias(&mut self, def: DefId, args: &[Ty], name: &str, span: Span) -> Option<Ty> {
+        let arity = self.res.params(def).len();
+        if args.len() != arity {
+            self.diags.error(
+                Code::GENERIC_ARGS,
+                span,
+                format!("wrong number of type arguments for type alias `{name}`: expected {arity}, found {}", args.len()),
+            );
+            return None;
+        }
+        let row = *self.res.aliases.get(def)?;
+        self.res.subst_ty(self.store, row.rhs, args)
+    }
+
+    /// Whether a written call type-argument names an unsized type by its *def* —
+    /// through an alias or a `use` as well as a written path. The written-path
+    /// test ([`names_unsized_cstr`]) misses `type C = core::ffi::CStr;` and a bare
+    /// `use core::ffi::CStr;`, both of which reach the same shipped def; a refusal
+    /// keyed on the def cannot be escaped by renaming.
+    fn type_arg_is_unsized(&self, arg: &TySrc, span: Span) -> bool {
+        if names_unsized_cstr(arg) {
+            return true;
+        }
+        let def = match arg {
+            TySrc::Named(name) => self.lookup_type(name),
+            TySrc::Path(segments) => {
+                self.res.item_path(self.store, self.module, segments, false, Namespace::Type, span).ok()
+            }
+            _ => None,
+        };
+        let Some(def) = def else { return false };
+        if busty_resolve::is_box_of_unsized(self.store, self.res, def) {
+            return true;
+        }
+        // An alias expands to the type it names; a chain of aliases ends at the
+        // same def the head predicate reads.
+        match self.res.aliases.get(def).copied() {
+            Some(alias) => self.ty_head_is_unsized(alias.rhs),
+            None => false,
+        }
+    }
+
+    fn ty_head_is_unsized(&self, ty: Ty) -> bool {
+        match ty {
+            Ty::Str => true,
+            Ty::Adt(def) => busty_resolve::is_box_of_unsized(self.store, self.res, def),
+            Ty::Slice { .. } => true,
+            Ty::Array { elem, .. } => self.elem_is_unsized(elem),
+            _ => false,
+        }
+    }
+
+    fn elem_is_unsized(&self, elem: ElemTy) -> bool {
+        match elem {
+            ElemTy::Str => true,
+            ElemTy::Adt(def) => busty_resolve::is_box_of_unsized(self.store, self.res, def),
+            _ => false,
+        }
+    }
+
     fn ty_of(&mut self, ty: &TySrc, span: Span) -> Option<Ty> {
         match ty {
             // An opaque type named in a body (a `let` annotation, a cast):
@@ -4933,7 +4996,13 @@ self.is_place(base)
                 self.assoc_binding_in(base, trait_def, name, span)
             }
             TySrc::Path(segments) => match self.type_path_of(segments, span) {
-                Some(def) => Some(Ty::Adt(def)),
+                Some(def) => {
+                    if self.store.defs.get(def as usize).map(|row| row.kind) == Some(busty_store::def_kind::ALIAS) {
+                        let name = segments.join("::");
+                        return self.expand_alias(def, &[], &name, span);
+                    }
+                    Some(Ty::Adt(def))
+                }
                 None => None,
             },
             TySrc::Named(name) => {
@@ -4945,6 +5014,9 @@ self.is_place(base)
                 }
                 match self.lookup_type(name) {
                     Some(def) => {
+                        if self.store.defs.get(def as usize).map(|row| row.kind) == Some(busty_store::def_kind::ALIAS) {
+                            return self.expand_alias(def, &[], name, span);
+                        }
                         let expected = self.res.params(def).len();
                         if expected > 0 {
                             self.diags.error(
@@ -5162,6 +5234,13 @@ self.is_place(base)
                     }
                     return None;
                 };
+                if self.store.defs.get(def as usize).map(|row| row.kind) == Some(busty_store::def_kind::ALIAS) {
+                    let mut concrete = Vec::with_capacity(args.len());
+                    for arg in args {
+                        concrete.push(self.ty_of(arg, span)?);
+                    }
+                    return self.expand_alias(def, &concrete, name, span);
+                }
                 let expected = self.res.params(def).len();
                 if expected != args.len() {
                     self.diags.error(
@@ -5314,6 +5393,75 @@ self.is_place(base)
         }
     }
 
+
+    /// The trait and method rustc dispatches a binary operator to, when the
+    /// operator is one of `core::ops`'.
+    fn operator_trait_of(op: BinOp) -> Option<(&'static str, &'static str)> {
+        Some(match op {
+            BinOp::Add => ("Add", "add"),
+            BinOp::Sub => ("Sub", "sub"),
+            BinOp::Mul => ("Mul", "mul"),
+            BinOp::Div => ("Div", "div"),
+            BinOp::Rem => ("Rem", "rem"),
+            BinOp::BitAnd => ("BitAnd", "bitand"),
+            BinOp::BitOr => ("BitOr", "bitor"),
+            BinOp::BitXor => ("BitXor", "bitxor"),
+            BinOp::Shl => ("Shl", "shl"),
+            BinOp::Shr => ("Shr", "shr"),
+            _ => return None,
+        })
+    }
+
+    /// Whether the operand has an `impl` of the operator's trait, which rustc would
+    /// dispatch the operator to and this build lowers nothing into.
+    ///
+    /// The distinction decides which answer is true. An operand with no impl
+    /// genuinely has no operator, and rustc's `E0369`/`E0277` is the right code. An
+    /// operand that *has* one is not wrong — the compiler is unfinished — and
+    /// telling a crate its code is invalid because this build has not lowered a
+    /// dispatch is the kind of false statement the surface code exists to prevent.
+    fn unlowered_operator(&self, op: BinOp, subject: Ty) -> Option<String> {
+        let (trait_name, method) = Self::operator_trait_of(op)?;
+        let subject = self.representative(subject);
+        let name = self.shown(subject);
+        if let Some(trait_def) = self.res.builtin_trait_def(trait_name) {
+            if self.res.impl_method(subject, trait_def, method).is_some() {
+                return Some(format!(
+                    "the `{}` operator on `{name}` is not implemented in this build: `{name}` implements `{trait_name}` and nothing lowers the operator to it yet",
+                    op.symbol()
+                ));
+            }
+        }
+        // `a op= b` is lowered by the syntax layer to `a = a op b`, so the
+        // operator this sees is the plain one whether the source wrote `|=` or
+        // `= … | …`. A subject that implements only the compound trait is
+        // therefore asked of that trait, which is the one the crate's
+        // assignment would dispatch to.
+        let assign_trait = format!("{trait_name}Assign");
+        let assign_method = format!("{method}_assign");
+        let assign_def = self.res.builtin_trait_def(&assign_trait)?;
+        self.res.impl_method(subject, assign_def, &assign_method)?;
+        Some(format!(
+            "the compound-assignment operator on `{name}` is not implemented in this build: `{name}` implements `{assign_trait}` and nothing lowers the compound assignment to it yet"
+        ))
+    }
+
+    /// The same question for `-` and `!`, whose traits are `Neg` and `Not`.
+    fn unlowered_unary(&self, op: UnOp, subject: Ty) -> Option<String> {
+        let (trait_name, method) = match op {
+            UnOp::Neg => ("Neg", "neg"),
+            UnOp::Not => ("Not", "not"),
+            UnOp::Deref => return None,
+        };
+        let trait_def = self.res.builtin_trait_def(trait_name)?;
+        let subject = self.representative(subject);
+        self.res.impl_method(subject, trait_def, method)?;
+        let name = self.shown(subject);
+        Some(format!(
+            "the `{}` operator on `{name}` is not implemented in this build: `{name}` implements `{trait_name}` and nothing lowers the operator to it yet",
+            op.symbol()
+        ))
+    }
 
     /// rustc's phrasing for an arithmetic operand error, which differs per
     /// operator: `add X to Y`, `subtract X from Y`, `multiply X by Y`,
@@ -6288,6 +6436,10 @@ self.is_place(base)
             // side settles on the fallback, because codegen needs a width.
             (BinOp::Shl | BinOp::Shr, _, _) => {
                 if !left_ty.is_integral() || !right_ty.is_integral() {
+                    if let Some(message) = self.unlowered_operator(op, left_ty) {
+                        self.diags.error(Code::UNSUPPORTED, span, message);
+                        return Err(());
+                    }
                     self.diags.error(
                         Code::BAD_OPERATOR_OPERAND,
                         span,
@@ -6354,6 +6506,10 @@ self.is_place(base)
                 // (`true + 1`): rustc's E0369 for arithmetic, E0277 for a
                 // comparison.
                 Some(ty) => {
+                    if let Some(message) = self.unlowered_operator(op, ty) {
+                        self.diags.error(Code::UNSUPPORTED, span, message);
+                        return Err(());
+                    }
                     let message = match op.is_arithmetic() {
                         true => self.arithmetic_message(op, left.ty, right.ty),
                         false => format!(
@@ -6395,6 +6551,12 @@ self.is_place(base)
                     let unsized_number = |ty: Ty| matches!(ty, Ty::IntVar(_) | Ty::FloatVar(_));
                     let both_concrete = !unsized_number(left_ty) && !unsized_number(right_ty);
                     if !numeric(left_ty) || !numeric(right_ty) || !both_concrete {
+                        for subject in [left_ty, right_ty] {
+                            if let Some(message) = self.unlowered_operator(op, subject) {
+                                self.diags.error(Code::UNSUPPORTED, span, message);
+                                return Err(());
+                            }
+                        }
                         let message = self.arithmetic_message(op, left.ty, right.ty);
                         let code = match (numeric(left_ty), numeric(right_ty)) {
                             (false, _) => Code::ARITHMETIC_ON_TYPE,
@@ -17204,7 +17366,7 @@ self.is_place(base)
             // `size_of::<CStr>()` and `f::<CStr>()` are refused where rustc refuses
             // them instead of being answered with the 0 that this build's sized
             // stand-in would otherwise report.
-            if !type_args.is_empty() && type_args.iter().any(|arg| names_unsized_cstr(arg)) {
+            if !type_args.is_empty() && type_args.iter().any(|arg| self.type_arg_is_unsized(arg, span)) {
                 self.diags.error(
                     Code::TRAIT_NOT_IMPLEMENTED,
                     span,
@@ -18844,6 +19006,10 @@ self.function_item_of(segments)
                     (UnOp::Not, Ty::Bool) => Ty::Bool,
                     (UnOp::Not, ty) if ty.is_integral() => ty,
                     (op, ty) => {
+                        if let Some(message) = self.unlowered_unary(*op, ty) {
+                            self.diags.error(Code::UNSUPPORTED, span, message);
+                            return Err(());
+                        }
                         self.diags.error(
                             Code::BAD_UNARY_OPERAND,
                             span,

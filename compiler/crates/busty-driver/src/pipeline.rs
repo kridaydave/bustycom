@@ -4712,6 +4712,7 @@ fn refuse_item(item: &ItemTree) -> Option<(Span, String)> {
         | busty_syntax::ItemKind::MacroCall
         | busty_syntax::ItemKind::Const
         | busty_syntax::ItemKind::Static
+        | busty_syntax::ItemKind::Type
         | busty_syntax::ItemKind::ExternCrate => return None,
         _ => {}
     }
@@ -4894,6 +4895,21 @@ fn lower(s: &mut Session, items: &mut [ItemTree]) {
                 });
                 s.store.push_hir(HirNode { kind: hir_kind::OTHER_ITEM, span: item.span, def });
             }
+            // A type alias has no body: it is a name in the store whose right-hand
+            // side the resolver expands at every use. The def row is `ALIAS` so the
+            // resolver's def index finds it by its span and reads it as one.
+            ItemData::TypeAlias(a) => {
+                let name = s.store.intern_str(&a.name);
+                let def = s.store.add_def(DefRow {
+                    span_lo: item.span.lo,
+                    file: item.span.file,
+                    name,
+                    kind: def_kind::ALIAS,
+                    sig: 0,
+                    parent: 0,
+                });
+                s.store.push_hir(HirNode { kind: hir_kind::OTHER_ITEM, span: item.span, def });
+            }
             ItemData::Use(_) | ItemData::Other | ItemData::Macro(_) | ItemData::ExternCrate { .. } => {
                 let def = s.store.add_def(DefRow {
                     span_lo: item.span.lo,
@@ -5044,6 +5060,10 @@ fn compact_tree(items: &mut Vec<ItemTree>) {
                         alias.shrink_to_fit();
                     }
                 }
+            }
+            ItemData::TypeAlias(alias) => {
+                alias.name.shrink_to_fit();
+                compact_generics(&mut alias.generics);
             }
             ItemData::Const(constant) => compact_const(constant),
             ItemData::Macro(path) => path.shrink_to_fit(),
@@ -7069,6 +7089,81 @@ mod tests {
             let first = first_error(&s);
             assert_eq!(first.code, Some(Code::UNSUPPORTED), "{source}: {}", first.message);
             assert!(first.message.contains(named), "{source}: {}", first.message);
+        }
+    }
+
+    /// `#[diagnostic::on_unimplemented(...)]` is the attribute serde_core writes on
+    /// every trait it declares, and it is read here rather than refused: the text a
+    /// failed bound prints decides nothing about the program, and this build checks
+    /// trait-bound failure with its own text rather than the payload's, so the
+    /// message is carried and not applied — said out loud, since an accepted
+    /// attribute that is silently dropped is a weaker diagnostic and this build
+    /// does not do that in silence.
+    ///
+    /// What must NOT be accepted is an attribute this build cannot read: a member of
+    /// the `diagnostic` namespace it has never heard of, a payload outside the
+    /// grammar (`bogus = "…"`, a number, a second `message`, no option at all, a
+    /// `{…}` naming no parameter of the trait), the attribute on an item that is not
+    /// a trait, and the namespace's own name with nothing after it. rustc warns
+    /// about each of those and compiles; this build refuses by name, which is the
+    /// direction the correctness rule points.
+    #[test]
+    fn diagnostic_on_unimplemented_is_read_and_anything_else_in_the_namespace_is_refused() {
+        let read = concat!(
+            "#[diagnostic::on_unimplemented(\n",
+            "    message = \"the trait bound `{Self}: Greet` is not satisfied\",\n",
+            "    label = \"`{Self}` is not a greeter\",\n",
+            "    note = \"a `{Self}` could derive it\",\n",
+            "    note = \"a `{K}` is carried by it\",\n",
+            ")]\n",
+            "pub trait Greet<K> { fn greet(&self) -> u8; }\n",
+            // The escaped braces and a raw string are the grammar's other spellings.
+            "#[diagnostic::on_unimplemented(message = r#\"a {{literal}} `{Self}`\"#)]\n",
+            "pub trait Plain { fn plain(&self) -> u8; }\n",
+        );
+        let path = write_crate(read);
+        let inv = inv_for(&path, "--crate-type lib --emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
+        // One line per reason per crate, naming the first item that carried the
+        // attribute: two traits here are 21 in serde_core, and a warning per
+        // attribute would be 21 lines of stderr for code rustc compiles in silence.
+        // Not zero — an accepted attribute is never dropped without a word.
+        let accepted: Vec<&busty_diag::Diagnostic> = s
+            .diags
+            .items()
+            .iter()
+            .filter(|d| d.message.contains("diagnostic::on_unimplemented"))
+            .collect();
+        assert_eq!(accepted.len(), 1, "{:?}", s.diags.items());
+        assert_eq!(accepted[0].level, busty_diag::Level::Warning, "{}", accepted[0].message);
+        assert!(accepted[0].message.contains("`Greet`"), "the first carrier is named: {}", accepted[0].message);
+        assert!(accepted[0].message.contains("read and not applied"), "{}", accepted[0].message);
+
+        for (source, phrase) in [
+            ("#[diagnostic::frobnicate]\npub trait T { }\n", "the `diagnostic` namespace"),
+            ("#[diagnostic::on_unimplemented(bogus = \"x\")]\npub trait T { }\n", "not a list of `message`, `label` and `note`"),
+            ("#[diagnostic::on_unimplemented(message = 3)]\npub trait T { }\n", "not a list of `message`, `label` and `note`"),
+            ("#[diagnostic::on_unimplemented(message = \"a\", message = \"b\")]\npub trait T { }\n", "not a list of `message`, `label` and `note`"),
+            ("#[diagnostic::on_unimplemented]\npub trait T { }\n", "not a list of `message`, `label` and `note`"),
+            ("#[diagnostic::on_unimplemented(message = \"{Self} {Foo}\")]\npub trait T { }\n", "not `Self` or one of this trait's own parameters"),
+            ("#[diagnostic::on_unimplemented(message = \"{Self:?}\")]\npub trait T { }\n", "not `Self` or one of this trait's own parameters"),
+            ("#[diagnostic::on_unimplemented(message = \"a {Self\")]\npub trait T { }\n", "not `Self` or one of this trait's own parameters"),
+            ("#[diagnostic::on_unimplemented(message = \"x\")]\npub struct S;\n", "an item that is not a trait declaration"),
+            ("#[diagnostic]\npub trait T { }\n", "a namespace rather than an attribute"),
+        ] {
+            let path = write_crate(source);
+            let inv = inv_for(&path, "--crate-type lib --emit=metadata");
+            let mut s = session_with(&inv);
+            assert_eq!(compile(&inv, &mut s), Status::Failure, "{source}");
+            let first = first_error(&s);
+            assert_eq!(first.code, Some(Code::UNSUPPORTED), "{source}: {}", first.message);
+            assert!(first.message.contains(phrase), "{source}: {}", first.message);
+            assert!(
+                first.message.contains("diagnostic"),
+                "the refusal names the attribute it refused: {}",
+                first.message
+            );
         }
     }
 

@@ -156,6 +156,10 @@ comparison. Neither is a discovery.
 | `macro_ambiguous_shorthand` | `$ty:ident { field }` reads as a struct literal's field list (an ident cannot take a block), so the shorthand is written out |
 | `macro_decoy_mod` | a macro-produced `mod inner;` inside `outer.rs` resolves in `outer/`, not beside `outer.rs` where a decoy `inner.rs` sits |
 | `macro_produced_mod` | `mod name;` a macro writes after the parse phase is read during expansion, in the invoking module's directory (the crate root's for a `mod` at the root, `outer/` for one inside `outer.rs`) |
+| `p_alias_plain` | `type Name = T;` names an existing type, used in a binding and a signature |
+| `p_alias_generic` | `type Pair<T> = (T, T);` substitutes its argument in a signature and a local annotation |
+| `p_alias_nested` | an alias naming another alias declared below it resolves to the same type |
+| `p_io_result_alias` | `std::io::Result<T>` is a public type alias for the prelude `Result` with the io `Error`, nameable in a signature |
 
 <!-- /corpus:programs -->
 
@@ -1034,12 +1038,22 @@ because they are runtime behaviour this layer deliberately does not implement:
   fields are laid out in declaration order with their natural alignment, which is
   C's layout), a lint level, `#[inline]`, `#[doc]`, `#[rustfmt::skip]`,
   `#[must_use]`, `#[deprecated]` and the test metadata are accepted and reported as
-  warnings naming what they decided that this build does not, and `#[cfg]`/
+  warnings naming what they decided that this build does not — once per reason per
+  crate, since one namespace attribute on twenty traits is one decision and not
+  twenty lines of stderr — and `#[cfg]`/
   `#[cfg_attr]` are *evaluated* against the target's cfgs (`unix`,
   `target_pointer_width = "64"`, …) plus every `--cfg` the invocation passes (so
   cargo's `feature = "…"` gates select the same items rustc selects). An attribute
   on a `mod` or on a `use` is judged the same way and says out loud that it decided
-  nothing here. `use core::…` and `use std::…` resolve against the modules the
+  nothing here. The one namespace attribute is `#[diagnostic::on_unimplemented(
+  message = …, label = …, note = …)]`: on a trait declaration its payload is read,
+  decoded and validated against that trait's own parameters — every `{…}` is `Self`
+  or one of them, `{{`/`}}` are literal braces, no positional argument or format
+  specifier — and it is **not applied**, because this build prints its own text for
+  a failed trait bound. A member of the `diagnostic` namespace that is not that
+  attribute, a payload outside the grammar, the attribute on an item that is not a
+  trait, and the bare `#[diagnostic]` are each refused by name under `BUSTY002`
+  where rustc only warns and compiles. `use core::…` and `use std::…` resolve against the modules the
   compiler ships (`core::fmt`, `core::mem`, `std::io`, … — the floor is a table in
   `busty-resolve`, composed with the `core`/`std` sources the driver splices beside
   the crate root): a module in that table resolves, and an item inside it is refused
@@ -1648,9 +1662,13 @@ because they are runtime behaviour this layer deliberately does not implement:
   `std::ffi::CStr` — bare or inside an array or an applied type — is rustc's
   `E0277` ("the size for values of type `CStr` cannot be known at compilation
   time") rather than the 0 this build's sized stand-in would report
-  (`errors/cstr_has_no_size`). A bare `CStr` name is not matched, because a crate
-  may declare its own; the qualified path is what identifies the prelude's, so
-  `use core::ffi::CStr; size_of::<CStr>()` still answers 0. A *reference* to it is
+  (`errors/cstr_has_no_size`). The refusal is keyed on the *def* and not on the
+  written path, so every route to the type reaches it: a `use`-imported bare `CStr`
+  (`errors/cstr_size_through_a_use`) and an alias of it
+  (`errors/cstr_size_through_a_type_alias`) answer `E0277` as the qualified path does
+  — before the def keying, both reached `size_of` as an ordinary zero-layout ADT and
+  **answered 0**, a wrong number from a route nothing pinned. A crate's own `CStr` is
+  a different def and is a sized struct, so it answers its own width. A *reference* to it is
   the wide pointer rustc's is — `&CStr` is 16 bytes at alignment 8, `Option<&CStr>`
   16, `*const CStr` and `*mut CStr` 16, and a struct holding one is 16
   (`core_ffi_cstr_reference_width`) — a bare slice `[CStr]` and `&[CStr]` are
@@ -1686,8 +1704,10 @@ because they are runtime behaviour this layer deliberately does not implement:
   it chooses), and an ADT from a metadata image, which is dropped from the image
   rather than written down without its alignment.
   The scalar aliases rustc's `core::ffi` carries (`c_int`, `c_long`, `c_char`, …)
-  are absent because each is a `pub type` and a type alias is refused by name here;
-  they are the C ABI's sizes on this target and cannot be spelled another way.
+  are absent because the shipped `core::ffi` does not declare them yet — a `pub type`
+  alias now parses and expands (`type Name<T> = …;`), so a `pub type c_int = i32;`
+  would be accepted; the shim simply does not carry them. They are the C ABI's sizes
+  on this target and cannot be spelled another way.
 
 ## The builtin derives, and what they do not say
 
