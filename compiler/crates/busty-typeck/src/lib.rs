@@ -2069,6 +2069,12 @@ struct Checker<'a> {
     /// reference cannot outlive it (`unwrap_or(&0)`). Everywhere else the borrow of
     /// a temporary is refused by name, as it always was.
     temp_ref_ok: bool,
+    /// Whether the argument being checked fills a parameter whose rustc signature
+    /// is `C: AsRef<[u8]>` — [`busty_store::Prelude::bytes_view`], which is
+    /// `fs::write`'s `contents` and nothing else in this prelude. This build
+    /// spells that parameter `&[u8]`, so the text argument it accepts needs the
+    /// view here; a `&str` at any other `&[u8]` parameter is rustc's E0308.
+    bytes_view_param: bool,
     /// How many `unsafe` blocks this body is nested in. Inside one, a raw-pointer
     /// read or write and a call to an `unsafe` method are admitted; outside, they
     /// are rustc's E0133. The block is a scope and nothing else: it changes what
@@ -2633,6 +2639,7 @@ impl<'a> Checker<'a> {
             unsafe_depth: 0,
             opaque_needed: false,
             temp_ref_ok: false,
+            bytes_view_param: false,
             const_cycle: false,
             failed_consts: Vec::new(),
             in_const: false,
@@ -3629,14 +3636,12 @@ impl<'a> Checker<'a> {
                 // ask for a type, that type is the expression's answer: an annotated
                 // `let` stores what it declared, not `!`. (A struct field's operand is
                 // a separate, pre-existing defect: KRI-156.)
-                // A `&str` where a `&[u8]` is expected is accepted rather than
-                // refused: rustc reaches this position through `AsRef<[u8]>`
-                // (what `fs::write` declares), and this build has no `AsRef` to
-                // dispatch on, so the parameter's own type carries the view. A
-                // user function taking `&[u8]` is therefore wider here than in
-                // rustc, which says E0308 — the wall that removing this leaves
-                // until `AsRef` exists in the prelude (TBE-380).
-                if matches!(self.representative(ty), Ty::Str)
+                // A `&str` where a `&[u8]` is expected is the same two words, so a
+                // parameter whose rustc signature is `C: AsRef<[u8]>` takes the view
+                // without copying. Anywhere else rustc refuses it — `h(_: &[u8])`
+                // called with a `&str` is E0308 — and so does this build.
+                if self.bytes_view_param
+                    && matches!(self.representative(ty), Ty::Str)
                     && matches!(
                         self.representative(expected),
                         Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false }
@@ -3661,8 +3666,10 @@ impl<'a> Checker<'a> {
                 // The same position filled by an owned `String` (serde's build
                 // script writes one): the value keeps its own type here so
                 // `coerce` can build the byte view while it is still the text
-                // type it started as.
-                if (self.representative(ty) == Ty::String || self.is_text_ty(ty))
+                // type it started as. `String: AsRef<[u8]>` too, and only that
+                // bound puts the view in reach.
+                if self.bytes_view_param
+                    && (self.representative(ty) == Ty::String || self.is_text_ty(ty))
                     && matches!(
                         self.representative(expected),
                         Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false }
@@ -7196,11 +7203,11 @@ self.is_place(base)
                 shape.params.push(self.res.subst_shape(&mut *self.store, *param, &inst));
             }
             shape.ret = self.res.subst_shape(&mut *self.store, sig.ret, &inst);
-            let checked = self.check_args(&shape, args, span, &[])?;
+            let checked = self.check_args(&shape, args, span, &[], Some(def))?;
             return Ok((shape, checked, inst));
         }
         if params.is_empty() {
-            let checked = self.check_args(sig, args, span, &[])?;
+            let checked = self.check_args(sig, args, span, &[], Some(def))?;
             return Ok((sig.clone(), checked, Vec::new()));
         }
         let inst: Vec<Ty> = params.iter().map(|_| self.fresh_generic(span)).collect();
@@ -7232,7 +7239,7 @@ self.is_place(base)
             };
             hints.push(hint);
         }
-        let checked = self.check_args(&shape, args, span, &hints)?;
+        let checked = self.check_args(&shape, args, span, &hints, Some(def))?;
         shape.ret = self.projection(shape.ret);
         Ok((shape, checked, inst))
     }
@@ -7245,6 +7252,7 @@ self.is_place(base)
         args: &[ExprTree],
         span: Span,
         hints: &[Option<FnSig>],
+        callee: Option<DefId>,
     ) -> Result<Vec<TExpr>, ()> {
         if args.len() != sig.params.len() {
             self.diags.error(
@@ -7269,6 +7277,12 @@ self.is_place(base)
             // A closure written as the argument to a `Fn(..)`-bounded parameter is
             // checked against that bound, which is where its parameter types and
             // its return type come from.
+            // A parameter whose rustc signature is `C: AsRef<[u8]>` takes a text
+            // argument's bytes where this build's signature spells `&[u8]`; every
+            // other `&[u8]` parameter refuses one (rustc's E0308).
+            let marked = callee.is_some_and(|def| self.store.bytes_view.contains(&(def, index as u32)));
+            let saved_view = self.bytes_view_param;
+            self.bytes_view_param = marked;
             let saved = self.temp_ref_ok;
             self.temp_ref_ok = true;
             let found = match (&arg.kind, hints.get(index).and_then(|hint| hint.as_ref())) {
@@ -7288,6 +7302,7 @@ self.is_place(base)
             self.temp_ref_ok = saved;
             let found = found?;
             let found = self.coerce(span, param, found)?;
+            self.bytes_view_param = saved_view;
             // A `Fn(..)` bound's signature is the expected signature of the value
             // passed to it, so a closure *named* as the argument — `let h = || 7;
             // once(h)` — has its own unified with it here. A closure written in
@@ -7376,7 +7391,7 @@ self.is_place(base)
             }
         }
         let declared = FnSig { params: method.params.clone(), ret: method.ret };
-        let checked = self.check_args(&declared, args, span, &[])?;
+        let checked = self.check_args(&declared, args, span, &[], None)?;
         // The signature the call is made at is interned here, while the trait's
         // declaration is in hand: a table slot is an address, and the type it is
         // called through is a fact about the trait and not about the object.
@@ -7422,7 +7437,7 @@ self.is_place(base)
         // wanted: rustc's `fs::write` takes `AsRef<[u8]>`, and serde's build
         // script writes a `String` that way. A text view is the same two
         // words a byte slice is, so the view is retyped, never copied.
-        if matches!(self.representative(expected), Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false }) {
+        if self.bytes_view_param && matches!(self.representative(expected), Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false }) {
             if self.representative(found.ty) == Ty::String || self.is_text_ty(found.ty) {
                 if let Some(view) = self.text_view(span, found.clone()) {
                     return Ok(TExpr { ty: expected, ..view });
@@ -8204,7 +8219,7 @@ self.is_place(base)
             params: shape.params.iter().skip(1).copied().collect(),
             ret: shape.ret,
         };
-        let checked = self.check_args(&args_sig, rest, span, &[])?;
+        let checked = self.check_args(&args_sig, rest, span, &[], None)?;
         self.check_own_bounds(&found, &inst, span)?;
         if let Some(id) = self.res.builtins.methods.get(&callee).copied() {
             let ty = self.expect(span, shape.ret, hint)?;
@@ -8385,7 +8400,7 @@ self.is_place(base)
         }
         let inst = self.instance_of(&method, self_ty, span);
         let sig = self.shape_of_sig(&method.sig, &inst);
-        let checked = self.check_args(&sig, args, span, &[])?;
+        let checked = self.check_args(&sig, args, span, &[], None)?;
         self.check_own_bounds(&method, &inst, span)?;
         if let Some(id) = self.res.builtins.methods.get(&method.def).copied() {
             return Ok(TExpr { ty: sig.ret, span, kind: TExprKind::Intrinsic { id, receiver: None, args: checked } });
@@ -10935,7 +10950,7 @@ self.is_place(base)
                 }
             },
         };
-        let checked = self.check_args(&args_sig, args, span, &[])?;
+        let checked = self.check_args(&args_sig, args, span, &[], None)?;
         // A method that declares its own parameters carries its own bounds, and
         // they are answerable only now that the arguments have settled the types:
         // `format::<I: Integer>(7u8)` asks `u8: Integer`, which is what makes the
@@ -13293,7 +13308,7 @@ self.is_place(base)
             );
             return Err(());
         }
-        let checked_args = self.check_args(&sig, args, span, &[])?;
+        let checked_args = self.check_args(&sig, args, span, &[], None)?;
         Ok(TExpr { ty: sig.ret, span, kind: TExprKind::CallValue { callee: Box::new(checked), args: checked_args } })
     }
 
@@ -13534,6 +13549,7 @@ self.is_place(base)
             unsafe_depth: 0,
             opaque_needed: false,
             temp_ref_ok: false,
+            bytes_view_param: false,
         };
         // The environment, then the closure's own parameters.
         sub.locals.push(LocalDecl {
