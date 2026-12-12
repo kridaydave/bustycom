@@ -2901,8 +2901,27 @@ impl<'a> Checker<'a> {
         (self.module, segments)
     }
 
+    /// The def a path's head names when that head is `Self`: the body's own type,
+    /// decomposed to the template its variants and fields live on.
+    ///
+    /// `None` when the head is not `Self`, so a caller falls through to the module
+    /// path it already walked. `Some(None)` is a `Self` written where there is no
+    /// impl or trait — outside one rustc refuses it, and in a *pattern* it refuses
+    /// with `E0433` ("cannot find `Self` in this scope") rather than the `E0411` a
+    /// type position gets, which is what the pattern site below reports when this
+    /// answers `Some(None)`.
+    fn self_head(&self, segments: &[String]) -> Option<Option<DefId>> {
+        if segments.len() != 1 || segments.first().map(String::as_str) != Some("Self") {
+            return None;
+        }
+        Some(self.self_ty.and_then(|ty| self.res.decompose(ty).map(|(def, _)| def)))
+    }
+
     /// Resolve a path that names a type, printing what failed when nothing does.
     fn type_path_of(&mut self, segments: &[String], span: Span) -> Option<DefId> {
+        if let Some(Some(def)) = self.self_head(segments) {
+            return Some(def);
+        }
         let (from, rest) = self.path_root(segments);
         if segments.len() == 1 {
             return self.bare_type(segments, span);
@@ -2975,6 +2994,9 @@ impl<'a> Checker<'a> {
     /// another — `m::P` is a module's type, `E::V` an enum's variant — and a
     /// reading that fails is not an error until both have.
     fn try_type_path(&self, segments: &[String], span: Span) -> Option<DefId> {
+        if let Some(found) = self.self_head(segments) {
+            return found;
+        }
         let (from, rest) = self.path_root(segments);
         if segments.len() == 1 {
             return self.lookup_type(segments.first().map(String::as_str).unwrap_or_default());
@@ -4643,6 +4665,24 @@ self.is_place(base)
             StmtForm::Let(payload) => {
                 let LetStmt { name, mutable, ty, init, .. } = &**payload;
 {
+                // A binding is a place with a size, so an annotation that holds the
+                // unsized type by value is `E0277` in rustc — `let x: Option<CStr> =
+                // None;` and `let c: CStr = make();` both — and there is no place
+                // here to put one either.
+                if let Some(ty) = ty {
+                    if let Some(name) =
+                        busty_resolve::written_type_holds_unsized(self.store, self.res, self.module, ty, stmt.span)
+                    {
+                        self.diags.error(
+                            Code::TRAIT_NOT_IMPLEMENTED,
+                            stmt.span,
+                            format!(
+                                "the size for values of type `[i8]` cannot be known at compilation time: `{name}` is an unsized slice of `c_char`, and a binding is a place with a size"
+                            ),
+                        );
+                        return Err(());
+                    }
+                }
                 let declared = match ty {
                     None => None,
                     Some(ty) => match self.ty_of(ty, stmt.span) {
@@ -4907,21 +4947,12 @@ self.is_place(base)
         self.ty_of(arg, span)
     }
 
-    /// Expand a use of a type alias in a body's annotation: check the argument
-    /// count against the alias's parameters, then substitute the arguments into
+    /// Expand a use of a type alias in a body's annotation: fill the trailing
+    /// positions the use left out from the alias's declared defaults, check the
+    /// argument count against what remains, then substitute the arguments into
     /// the template registration built from the right-hand side.
     fn expand_alias(&mut self, def: DefId, args: &[Ty], name: &str, span: Span) -> Option<Ty> {
-        let arity = self.res.params(def).len();
-        if args.len() != arity {
-            self.diags.error(
-                Code::GENERIC_ARGS,
-                span,
-                format!("wrong number of type arguments for type alias `{name}`: expected {arity}, found {}", args.len()),
-            );
-            return None;
-        }
-        let row = *self.res.aliases.get(def)?;
-        self.res.subst_ty(self.store, row.rhs, args)
+        self.res.alias_ty(self.store, def, args, name, span, &mut self.diags)
     }
 
     /// The type an alias names with no arguments, following a chain of aliases to
@@ -4946,6 +4977,12 @@ self.is_place(base)
     /// keyed on the def cannot be escaped by renaming.
     fn type_arg_is_unsized(&self, arg: &TySrc, span: Span) -> bool {
         if names_unsized_cstr(arg) {
+            return true;
+        }
+        // The recursive half: a tuple, an array or a generic argument that holds
+        // the unsized type by value is unsized too, so `size_of::<(CStr, u8)>()`
+        // is `E0277` rather than the `1` this build's layout would answer.
+        if busty_resolve::written_type_holds_unsized(self.store, self.res, self.module, arg, span).is_some() {
             return true;
         }
         let def = match arg {
@@ -18297,8 +18334,15 @@ self.function_item_of(segments)
                                         .first()
                                         .is_some_and(|variant| variant.fields.is_empty() && !variant.tuple && !variant.named);
                                 if unit {
-                                    let ty = Ty::Adt(value);
-                                    let kind = TExprKind::Struct { def: value, variant: Some(0), inst: Vec::new(), fields: Vec::new() };
+                                    let inst: Vec<Ty> = (0..self.res.params(value).len())
+                                        .map(|_| self.fresh_generic(span))
+                                        .collect();
+                                    let ty = if inst.is_empty() {
+                                        Ty::Adt(value)
+                                    } else {
+                                        self.res.app(value, inst.clone())
+                                    };
+                                    let kind = TExprKind::Struct { def: value, variant: Some(0), inst, fields: Vec::new() };
                                     return Ok(TExpr { ty, span, kind });
                                 }
                             }
@@ -18502,7 +18546,22 @@ self.function_item_of(segments)
                             );
                             return Err(());
                         }
-                        (Ty::Adt(adt_def), TExprKind::Struct { def: adt_def, inst: Vec::new(), variant: None, fields: Vec::new() })
+                        // A generic unit struct's value is an instantiation whose
+                        // arguments the context supplies: `let m: PhantomData<&[u8]>
+                        // = PhantomData` infers the one written on the field, and
+                        // one open variable per parameter is what lets the expected
+                        // type fill them in. A bare `PhantomData` where the context
+                        // asks for something else still fails to unify, as rustc's
+                        // missing-generic-arguments case does.
+                        let inst: Vec<Ty> = (0..self.res.params(adt_def).len())
+                            .map(|_| self.fresh_generic(span))
+                            .collect();
+                        let ty = if inst.is_empty() {
+                            Ty::Adt(adt_def)
+                        } else {
+                            self.res.app(adt_def, inst.clone())
+                        };
+                        (ty, TExprKind::Struct { def: adt_def, inst, variant: None, fields: Vec::new() })
                     } else if let Some(def) = self
                         .lookup_value(&name)
                         .filter(|def| self.res.sig(*def).is_some())

@@ -3636,6 +3636,62 @@ impl Resolution {
         Some(out)
     }
 
+    /// Expand a use of the type alias `def` applied to `written` arguments. The
+    /// trailing positions the use left out take the parameters' declared defaults
+    /// — `type Result<T, E = Error> = core::result::Result<T, E>;` written as
+    /// `Result<T>` means `Result<T, Error>` — and the completed list is
+    /// substituted into the template the declaration built.
+    ///
+    /// A position with no default has to be written: too many arguments or too
+    /// few is rustc's E0107. A default the declaration wrote but this build
+    /// could not read into a type is refused by name too, rather than filled with
+    /// a type nobody wrote.
+    pub fn alias_ty(
+        &mut self,
+        store: &mut Store,
+        def: DefId,
+        written: &[Ty],
+        name: &str,
+        span: Span,
+        diags: &mut Diags,
+    ) -> Option<Ty> {
+        let params = self.params(def).to_vec();
+        let arity = params.len();
+        // The positions a use must write are the ones before the first default:
+        // the declaration refused a default that is not trailing, so every
+        // position from here on declares one.
+        let required = params.iter().position(|param| param.default.is_some()).unwrap_or(arity);
+        if written.len() > arity || written.len() < required {
+            let expected = if required == arity { arity.to_string() } else { format!("at least {required}") };
+            diags.error(
+                Code::GENERIC_ARGS,
+                span,
+                format!(
+                    "wrong number of type arguments for type alias `{name}`: expected {expected}, found {}",
+                    written.len()
+                ),
+            );
+            return None;
+        }
+        let mut filled = written.to_vec();
+        for slot in written.len()..arity {
+            let Some(default) = params[slot].default else {
+                diags.error(
+                    Code::GENERIC_ARGS,
+                    span,
+                    format!(
+                        "the default for the type alias parameter `{}` of `{name}` names no type this build can fill",
+                        params[slot].name
+                    ),
+                );
+                return None;
+            };
+            filled.push(self.subst_shape(store, default, &filled));
+        }
+        let row = *self.aliases.get(def)?;
+        self.subst_ty(store, row.rhs, &filled)
+    }
+
     /// Instantiate a template with concrete (or, for a template used inside
     /// another template, parameter-typed) arguments: one clone def, its signature
     /// or its fields substituted, and — for a function — a body waiting for the
@@ -4148,10 +4204,11 @@ impl Hoisted {
 }
 
 /// Expand a use of a type alias: check the argument count against the alias's
-/// parameters, then substitute the arguments into the template its declaration
-/// built. A wrong count is rustc's `E0107`; an alias whose right-hand side never
-/// settled has already been refused where it was written, so a use of it is a
-/// silent `None` rather than a second diagnostic.
+/// parameters — an omitted trailing argument takes the parameter's default — and
+/// substitute the resulting list into the template its declaration built. A wrong
+/// count is rustc's `E0107`; an alias whose right-hand side never settled has
+/// already been refused where it was written, so a use of it is a silent `None`
+/// rather than a second diagnostic.
 fn expand_alias(
     store: &mut Store,
     res: &mut Resolution,
@@ -4161,17 +4218,7 @@ fn expand_alias(
     span: Span,
     diags: &mut Diags,
 ) -> Option<Ty> {
-    let arity = res.params(def).len();
-    if args.len() != arity {
-        diags.error(
-            Code::GENERIC_ARGS,
-            span,
-            format!("wrong number of type arguments for type alias `{name}`: expected {arity}, found {}", args.len()),
-        );
-        return None;
-    }
-    let row = *res.aliases.get(def)?;
-    res.subst_ty(store, row.rhs, args)
+    res.alias_ty(store, def, args, name, span, diags)
 }
 
 /// The def kind lowering writes for an item of this shape.
@@ -4473,7 +4520,7 @@ fn register_module(
 const CORE_FLOOR: &[&str] = &[
     "any", "alloc", "array", "ascii", "borrow", "boxed", "cell", "char", "clone", "cmp", "convert", "ffi", "fmt",
     "hash", "hint", "iter", "marker", "mem", "num", "ops", "option", "panic", "ptr", "result", "slice", "str",
-    "string", "sync", "task", "time", "vec",
+    "string", "sync", "task", "time", "vec", "f32", "f64", "net",
 ];
 
 /// The modules of `std` this build ships. `std` re-exports every `core` module
@@ -4485,7 +4532,7 @@ const STD_FLOOR: &[&str] = &[
     "convert", "env", "error", "ffi", "fmt", "fs", "hash", "hint", "io", "iter", "marker", "mem", "net", "num", "ops",
     "os",
     "option", "panic", "path", "prelude", "process", "ptr", "result", "slice", "str", "string", "sync", "task",
-    "thread", "time", "vec",
+    "thread", "time", "vec", "f32", "f64",
 ];
 
 /// Register the shipped `core` and `std` modules.
@@ -6810,7 +6857,7 @@ pub fn register(
                     // own parameters name, so it is read here, in the scope with
                     // `Self` at position 0 — the same position the trait's own
                     // `Self` holds everywhere after this pass.
-                    trait_param_defaults(store, &mut res, *module, &t.generics, &mut params, diags);
+                    param_defaults(store, &mut res, *module, &t.generics, &mut params, DefaultSite::Trait, diags);
                     Some(params)
                 }
                 None => Some(vec![GenericParam {
@@ -6831,8 +6878,15 @@ pub fn register(
             PendingItem::Const(_) => None,
             // A type alias's parameters are plain, and positions are what a use
             // site substitutes by: `type Pair<A, B> = (B, A)` names them at 0 and
-            // 1 as written.
-            PendingItem::TypeAlias(a) => generic_params(store, &mut res, *module, &a.generics, None, false, diags),
+            // 1 as written. A default on a trailing parameter is folded here, so
+            // a use that omits it (`Result<T>`) takes it at the same pass.
+            PendingItem::TypeAlias(a) => match generic_params(store, &mut res, *module, &a.generics, None, false, diags) {
+                Some(mut params) => {
+                    param_defaults(store, &mut res, *module, &a.generics, &mut params, DefaultSite::Alias, diags);
+                    Some(params)
+                }
+                None => None,
+            },
         };
         if let Some(params) = params {
             if !params.is_empty() {
@@ -7810,10 +7864,13 @@ fn structure_is_plain(generics: &busty_syntax::GenericsTree, span: Span, diags: 
     true
 }
 
-/// The alias parameter list this build implements: plain type parameters and
-/// nothing else. A bound, a `where` clause or a parameter default would change
-/// what the alias means, so a shape that writes one is refused by name rather
-/// than accepted and then ignored.
+/// The alias parameter list this build implements: plain type parameters, and a
+/// default on the trailing ones (`type Result<T, E = Error> = …`). A bound or a
+/// `where` clause would change what the alias means, so a shape that writes one
+/// is refused by name rather than accepted and then ignored. A default that is
+/// not in the trailing run is refused in rustc's own words: an omitted argument
+/// fills positions from the end, so a position with no default after one with a
+/// default is a use this build would have to read out of order.
 fn alias_generics_plain(generics: &busty_syntax::GenericsTree, span: Span, diags: &mut Diags) -> bool {
     if let Some(text) = &generics.unsupported {
         refusal(diags, span, text);
@@ -7823,6 +7880,7 @@ fn alias_generics_plain(generics: &busty_syntax::GenericsTree, span: Span, diags
         refusal(diags, span, "a `where` clause on a type alias");
         return false;
     }
+    let mut defaulted = false;
     for param in &generics.params {
         if param.is_const {
             refusal(diags, span, &format!("the const parameter `{}` on a type alias", param.name));
@@ -7832,9 +7890,17 @@ fn alias_generics_plain(generics: &busty_syntax::GenericsTree, span: Span, diags
             refusal(diags, span, &format!("a bound on the type alias parameter `{}`", param.name));
             return false;
         }
-        if param.default.is_some() {
-            refusal(diags, span, &format!("a default on the type alias parameter `{}`", param.name));
-            return false;
+        match (param.default.is_some(), defaulted) {
+            (true, _) => defaulted = true,
+            (false, true) => {
+                diags.error(
+                    Code::UNSUPPORTED,
+                    param.span,
+                    "generic parameters with a default must be trailing".to_owned(),
+                );
+                return false;
+            }
+            (false, false) => {}
         }
     }
     true
@@ -7885,16 +7951,27 @@ fn declared_sized(tree: &TraitTree) -> bool {
     })
 }
 
+/// Where a parameter list's defaults are read: a trait's are types the trait's
+/// own parameters name (`trait Add<Rhs = Self>` fills `Rhs` with `Ty::Param(0)`),
+/// while an alias's are substituted at a use site that has no parameter scope at
+/// all, so a default that names a parameter is a shape this build refuses.
+#[derive(Clone, Copy, PartialEq)]
+enum DefaultSite {
+    Trait,
+    Alias,
+}
+
 /// Fold every default a parameter list writes into the row it was declared on:
 /// `trait Add<Rhs = Self>` gives `Rhs`'s row `Ty::Param(0)`, the `Self` the trait
 /// is implemented for. `params` is the finished list — a trait's holds `Self`
 /// first — so the written parameters are its tail, in declaration order.
-fn trait_param_defaults(
+fn param_defaults(
     store: &mut Store,
     res: &mut Resolution,
     module: ModuleId,
     generics: &busty_syntax::GenericsTree,
     params: &mut [GenericParam],
+    site: DefaultSite,
     diags: &mut Diags,
 ) {
     let offset = params.len().saturating_sub(generics.params.len());
@@ -7903,6 +7980,31 @@ fn trait_param_defaults(
         let slot = offset + index;
         if slot >= params.len() {
             continue;
+        }
+        if site == DefaultSite::Alias {
+            // A use that omits the position writes no parameter scope, so a
+            // default naming one (`type Pair<T, U = T>`) would need the earlier
+            // argument substituted into it — a shape this build refuses by name
+            // rather than filling with a type it cannot spell at the use site.
+            if ty_src_names_param(src, params) {
+                refusal(
+                    diags,
+                    written.span,
+                    &format!("a default on the type parameter `{}` that names another parameter of the same item", written.name),
+                );
+                continue;
+            }
+            // `type R<T, E = Wrap<T>>` where `Wrap` is itself an alias with a
+            // default: expanding one alias inside another's default nests a
+            // substitution this build does not compose, so it is refused here.
+            if default_applies_generic_alias(store, res, module, src) {
+                refusal(
+                    diags,
+                    written.span,
+                    &format!("a default on the type parameter `{}` that applies a generic type alias", written.name),
+                );
+                continue;
+            }
         }
         let self_ty = params.first().filter(|param| param.name == "Self").map(|_| Ty::Param(0));
         let resolved = {
@@ -7921,6 +8023,56 @@ fn trait_param_defaults(
         if let Some(ty) = resolved {
             params[slot].default = Some(ty);
         }
+    }
+}
+
+/// Whether a written type mentions a parameter in `params`: the question a
+/// type-alias default has to answer, because it is substituted at a use site
+/// where those parameters are not in scope.
+fn ty_src_names_param(src: &busty_syntax::TySrc, params: &[GenericParam]) -> bool {
+    fn walk(src: &busty_syntax::TySrc, params: &[GenericParam]) -> bool {
+        use busty_syntax::TySrc as S;
+        let named = |name: &str| params.iter().any(|param| param.name == name);
+        match src {
+            S::Named(name) => named(name),
+            S::App { name, args } => named(name) || args.iter().any(|arg| walk(arg, params)),
+            S::Ref { of, .. } | S::Slice { of, .. } | S::Ptr { of, .. } => walk(of, params),
+            S::Array { elem, .. } => walk(elem, params),
+            S::Fn { params: args, ret } => args.iter().any(|arg| walk(arg, params)) || walk(ret, params),
+            S::Tuple(items) => items.iter().any(|item| walk(item, params)),
+            S::Qualified { self_ty, .. } => walk(self_ty, params),
+            _ => false,
+        }
+    }
+    walk(src, params)
+}
+
+/// Whether a written default is an application of a type alias that declares
+/// parameters of its own. A plain alias, a struct, an enum or a built-in is not.
+fn default_applies_generic_alias(
+    store: &Store,
+    res: &Resolution,
+    module: ModuleId,
+    src: &busty_syntax::TySrc,
+) -> bool {
+    use busty_syntax::TySrc as S;
+    let head: Vec<String> = match src {
+        S::Named(name) => vec![name.clone()],
+        S::Path(segments) => segments.clone(),
+        S::App { name, .. } => name.split("::").map(str::to_owned).collect(),
+        _ => return false,
+    };
+    let def = if head.len() == 1 {
+        res.lookup_type(store, module, &head[0])
+    } else {
+        res.item_path(store, module, &head, false, Namespace::Type, Span::DUMMY).ok()
+    };
+    match def {
+        Some(def) => {
+            store.defs.get(def as usize).map(|row| row.kind) == Some(def_kind::ALIAS)
+                && !res.params(def).is_empty()
+        }
+        None => false,
     }
 }
 
@@ -10446,6 +10598,23 @@ fn resolve_fields(
             return None;
         }
         let ty = ty_of(store, res, module, &field.ty, scope, &format!("{what} `{}`", field.describe()), field.span, diags)?;
+        // A field whose *written* type holds the shipped unsized type by value has
+        // no place: rustc is `E0277` for `a: [CStr; 1]` and for `a: (CStr, u8)`,
+        // and the same rule reaches one level down through a generic argument. A
+        // field written as the unsized type itself is not this check's to answer:
+        // `zero_sized_uses_are_plain` refuses it with the build's own message.
+        if !matches!(field.ty, TySrc::Named(_) | TySrc::Path(_)) {
+            if let Some(name) = written_type_holds_unsized(store, res, module, &field.ty, field.span) {
+                diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    field.span,
+                    format!(
+                        "the size for values of type `[i8]` cannot be known at compilation time: `{name}` is an unsized slice of `c_char`, and a field holds its value in place"
+                    ),
+                );
+                return None;
+            }
+        }
         // A field whose type is an associated type has a layout only at an
         // instantiation, and this build reads a template's field types once:
         // `struct Holder<T: Sealed> { b: T::Buffer }` is a struct whose size depends
@@ -10616,6 +10785,82 @@ fn layout_of(
     Some(())
 }
 
+/// Whether a zero-sized `def` is a value this build can place.
+///
+/// A struct is: `layout_from_adt` gives every field a slot, `()` included, so a
+/// marker struct is carried the way the unit type is. An enum is not — its tag is
+/// a shape with no slot in this model — and neither is the shipped `CStr`, whose
+/// rustc body is an unsized slice: a value of either is refused where a marker,
+/// which rustc accepts, is not.
+fn zero_sized_is_placeable(store: &Store, res: &Resolution, def: DefId) -> bool {
+    res.adt(def).is_some_and(|adt| adt.kind == AdtKind::Struct && adt.variants.len() == 1)
+        && shipped_cstr(store, res) != Some(def)
+}
+
+/// The name of the shipped unsized type a written type places by value, if any.
+///
+/// rustc's rule is recursive: `core::ffi::CStr` is an unsized slice of `c_char`,
+/// so a type that puts one beside anything else — a tuple element, an array
+/// element, a generic argument — has no size either and no place can hold it.
+/// `Option<CStr>` is `E0277` in rustc for the same reason `(CStr, u8)` is. An
+/// indirection stops the walk: `&CStr`, `Box<CStr>` and `*const CStr` are words
+/// (wide ones), and the store sizes them by the `no_size` mark.
+///
+/// The head case — a field or a parameter written as the unsized type itself —
+/// is not this function's to answer: `zero_sized_uses_are_plain` refuses it with
+/// the build's own message, and a caller that wants both passes the written type
+/// rather than its head.
+pub fn written_type_holds_unsized(
+    store: &Store,
+    res: &Resolution,
+    module: ModuleId,
+    ty: &TySrc,
+    span: Span,
+) -> Option<String> {
+    match ty {
+        TySrc::Ref { .. } | TySrc::Ptr { .. } => None,
+        TySrc::Tuple(items) => items.iter().find_map(|item| written_type_holds_unsized(store, res, module, item, span)),
+        TySrc::Array { elem, .. } => written_type_holds_unsized(store, res, module, elem, span),
+        TySrc::App { name, args } => {
+            // `Box<T>` is one address whatever `T` is, and rustc declares its
+            // parameter `?Sized` for exactly that.
+            if name.rsplit("::").next().unwrap_or(name) == "Box" {
+                return None;
+            }
+            match written_type_def(store, res, module, ty, span) {
+                Some(def) if is_box_of_unsized(store, res, def) => {
+                    return Some(res.adt_name(def).unwrap_or("that type").to_owned())
+                }
+                _ => {}
+            }
+            args.iter().find_map(|arg| written_type_holds_unsized(store, res, module, arg, span))
+        }
+        _ => match written_type_def(store, res, module, ty, span) {
+            Some(def) if is_box_of_unsized(store, res, def) => {
+                Some(res.adt_name(def).unwrap_or("that type").to_owned())
+            }
+            _ => None,
+        },
+    }
+}
+
+/// The def a written type names, when it names one this crate can resolve.
+fn written_type_def(store: &Store, res: &Resolution, module: ModuleId, ty: &TySrc, span: Span) -> Option<DefId> {
+    match ty {
+        TySrc::Named(name) => res.lookup_type(store, module, name),
+        TySrc::Path(segments) => res.item_path(store, module, segments, false, Namespace::Type, span).ok(),
+        TySrc::App { name, .. } => match name.split("::").count() {
+            1 => res.lookup_type(store, module, name),
+            _ => {
+                let segments: Vec<String> = name.split("::").map(str::to_owned).collect();
+                res.item_path(store, module, &segments, false, Namespace::Type, span).ok()
+            }
+        },
+        _ => None,
+    }
+}
+
+
 /// The layout a `#[repr(transparent)]` struct promises: the one non-trivial field's
 /// size and alignment, whatever else the declaration spells.
 ///
@@ -10697,15 +10942,22 @@ fn transparent_layout(
     })
 }
 
-/// Refuse a zero-sized struct where it would need a slot: a parameter (the ABI
-/// gives it none) and a field (the struct type would carry a `void` member).
+/// Refuse a zero-sized struct where it would need a slot the model cannot give it.
+///
+/// A field or a parameter of a zero-sized *struct* is legal Rust and is laid out
+/// here the way `()` is: the layout gives every field a slot, `()` included, and a
+/// zero-sized one is the `{}` member with no bytes (`layout_from_adt`). What is
+/// refused is the rest — a zero-sized enum has a tag, so a caller writing one is
+/// holding a shape this build cannot place, not a marker.
 fn zero_sized_uses_are_plain(store: &Store, res: &Resolution, diags: &mut Diags) -> bool {
     let mut plain = true;
     for (_, adt) in &res.adts {
         for variant in &adt.variants {
             for field in &variant.fields {
                 if let Ty::Adt(def) = field.ty {
-                    if res.layout(def).is_some_and(|layout| layout.is_zst()) {
+                    if res.layout(def).is_some_and(|layout| layout.is_zst())
+                        && !zero_sized_is_placeable(store, res, def)
+                    {
                         refusal(
                             diags,
                             field.span,
@@ -10725,7 +10977,9 @@ fn zero_sized_uses_are_plain(store: &Store, res: &Resolution, diags: &mut Diags)
     for (def, sig) in &res.sigs {
         for param in &sig.params {
             if let Ty::Adt(inner) = param {
-                if res.layout(*inner).is_some_and(|layout| layout.is_zst()) {
+                if res.layout(*inner).is_some_and(|layout| layout.is_zst())
+                    && !zero_sized_is_placeable(store, res, *inner)
+                {
                     let span = store
                         .defs
                         .get(*def as usize)
@@ -10774,6 +11028,18 @@ fn signature_of(
             diags,
         )?;
         params.push(ty);
+        if !matches!(param.ty, TySrc::Named(_) | TySrc::Path(_)) {
+            if let Some(name) = written_type_holds_unsized(store, res, module, &param.ty, param.span) {
+                diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    param.span,
+                    format!(
+                        "the size for values of type `[i8]` cannot be known at compilation time: `{name}` is an unsized slice of `c_char`, and a parameter is passed by value"
+                    ),
+                );
+                return None;
+            }
+        }
     }
     // `-> impl Trait`: an opaque type the tail of this body's check settles.
     // The bounds are resolved here, in the item's own scope, exactly as a
@@ -10832,6 +11098,16 @@ fn signature_of(
         }
         _ => ty_of(store, res, module, &f.ret, scope, &format!("the return type of `{}`", f.name), f.name_span, diags)?,
     };
+    if let Some(name) = written_type_holds_unsized(store, res, module, &f.ret, f.name_span) {
+        diags.error(
+            Code::TRAIT_NOT_IMPLEMENTED,
+            f.name_span,
+            format!(
+                "the size for values of type `[i8]` cannot be known at compilation time: `{name}` is an unsized slice of `c_char`, and a function cannot return one by value"
+            ),
+        );
+        return None;
+    }
     let ref_return = matches!(ret, Ty::Ref { .. } | Ty::ParamRef { .. }) && !matches!(receiver, Some(Ty::Ref { .. }));
     if ref_return || matches!(ret, Ty::Slice { .. }) {
         // A function returning a reference is a lifetime-annotated program, and
