@@ -36,20 +36,31 @@ import pr_memory_comment as pmc  # noqa: E402
 
 
 def _row(name="tier:10k", kind="tier", label="10k", crate_type="lib", children=False,
-         rustc_kb=220_000, bustc_kb=20_000, ratio=11.0, claimable=True, status="measured"):
+         rustc_kb=220_000, bustc_kb=20_000, ratio=11.0, claimable=True, status="measured",
+         rustc_own_kb=None, bustc_own_kb=None, own_ratio=None):
+    """A row as `head_to_head.py` writes one: a whole-tree median per arm and an own
+    `VmHWM` series per arm. The two differ on a rung that links, which is the rung the
+    comment has to keep straight."""
+    rustc_own_kb = rustc_kb if rustc_own_kb is None else rustc_own_kb
+    bustc_own_kb = bustc_kb if bustc_own_kb is None else bustc_own_kb
     row = {
         "input": name, "kind": kind, "label": label, "crate_type": crate_type,
         "children": children, "lines": 10000, "status": status,
         "arms": {
-            "rustc": {"median_kb": rustc_kb, "process_peak_kb": [rustc_kb],
+            "rustc": {"median_kb": rustc_kb, "process_peak_kb": [rustc_own_kb],
                       "load1_before": {"min": 0.4, "max": 0.7, "values": [0.4, 0.7]}},
-            "bustc": {"median_kb": bustc_kb, "process_peak_kb": [bustc_kb],
+            "bustc": {"median_kb": bustc_kb, "process_peak_kb": [bustc_own_kb],
                       "load1_before": {"min": 0.4, "max": 0.4, "values": [0.4]}},
         },
     }
     if status == "measured":
         row["ratio"] = {"value": ratio, "range": [ratio - 0.1, ratio + 0.1],
                         "claimable": claimable, "refused": None if claimable else "inside the floor"}
+        row["own_ratio"] = {
+            "value": ratio if own_ratio is None else own_ratio,
+            "range": [(ratio if own_ratio is None else own_ratio) - 0.1,
+                      (ratio if own_ratio is None else own_ratio) + 0.1],
+            "claimable": claimable, "refused": None if claimable else "inside the floor"}
     else:
         row["ratio"] = None
         row["refused"] = {"first_error": "error[BUSTY002]: the wall", "errors": 1,
@@ -131,11 +142,34 @@ class Rendering(unittest.TestCase):
         self.assertIn("does not repeat it", body)
         self.assertIn("https://example.invalid/run", body)
 
-    def test_a_bin_only_row_does_not_claim_the_10x_bar(self):
+    def test_a_bin_rung_leads_with_its_own_peak_and_reports_the_tree_as_a_floor(self):
+        """The policy Kriday set: the bar is a compiler bar, so a linking rung claims it
+        on the compiler's own `VmHWM` and states the whole-tree number -- with the child
+        that makes it bigger -- beside that number, never instead of it."""
         body = self.render(_payload([_row("bin:hello", kind="bin", label="hello",
-                                          crate_type="bin", children=True, ratio=3.9)]))
-        self.assertIn("link-path", body)
-        self.assertIn("judged on the tier rungs", body)
+                                          crate_type="bin", children=True,
+                                          rustc_kb=119_700, bustc_kb=18_300,
+                                          rustc_own_kb=84_400, bustc_own_kb=7_900,
+                                          ratio=6.59, own_ratio=10.68)]))
+        # the headline ratio is the own one, and it is claimed
+        self.assertIn("**10.68x**", body)
+        self.assertIn("above the bar", body)
+        # the tree figure is present, labelled, and smaller
+        self.assertIn("6.59x", body)
+        self.assertIn("link-path floor", body)
+        # and the basis is named in one line
+        self.assertIn("Which number is which", body)
+        self.assertIn("high-water mark", body)
+
+    def test_a_bin_row_below_10x_on_own_says_so(self):
+        """No instrument adjustment: a run that lands under the bar is reported as it is."""
+        body = self.render(_payload([_row("bin:hello", kind="bin", label="hello",
+                                          crate_type="bin", children=True,
+                                          rustc_kb=119_700, bustc_kb=18_300,
+                                          rustc_own_kb=84_400, bustc_own_kb=8_900,
+                                          ratio=6.54, own_ratio=9.48)]))
+        self.assertIn("**9.48x**", body)
+        self.assertIn("below the bar on this input", body)
 
     def test_a_peak_that_was_not_read_is_an_em_dash_not_none(self):
         row = _row()

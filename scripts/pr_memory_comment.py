@@ -102,9 +102,19 @@ def _load(arm):
     return "%.2f–%.2f" % (rng["min"], rng["max"])
 
 
+def _own_ratio(row):
+    """The ratio the row leads with: the compiler process against the compiler process.
+
+    An artifact written before `own_ratio` existed carries one ratio over the whole
+    tree and nothing else. Falling back to it keeps those rows renderable and never
+    invents a number: an old comment keeps the number it was posted with.
+    """
+    return row.get("own_ratio") or row.get("ratio") or {}
+
+
 def _ratio_cell(row):
     """The ratio, only when this run's own floor allows it to be claimed."""
-    ratio = row.get("ratio") or {}
+    ratio = _own_ratio(row)
     if ratio.get("value") is None:
         return "—"
     if not ratio.get("claimable"):
@@ -113,11 +123,28 @@ def _ratio_cell(row):
 
 
 def _range_cell(row):
-    ratio = row.get("ratio") or {}
+    ratio = _own_ratio(row)
     rng = ratio.get("range")
     if not rng or not ratio.get("claimable"):
         return "—"
     return "%.2f–%.2f" % (rng[0], rng[1])
+
+
+def _tree_ratio_cell(row):
+    """The whole-tree ratio, beside the own one. Never a headline, never hidden."""
+    ratio = row.get("ratio") or {}
+    if ratio.get("value") is None:
+        return "—"
+    if not ratio.get("claimable"):
+        return "— (inside the floor)"
+    return "%.2fx" % ratio["value"] if abs(ratio["value"] - _own_ratio(row).get("value", -1)) > 1e-9 \
+        else "same as own"
+
+
+def _own_median(arm):
+    """The arm's own `VmHWM` median: the highest of the rep peaks the harness read."""
+    peaks = [p for p in (arm.get("process_peak_kb") or []) if p]
+    return sorted(peaks)[len(peaks) // 2] if peaks else None
 
 
 def _children(row):
@@ -202,15 +229,26 @@ def render(payload, facts, sha=None, run_url=None):
     lines.append("The link-path rung, both compilers, one host, one job, interleaved. "
                  "Informational: not a required check, and it never blocks a merge.")
     lines.append("")
-    lines.append("| rung | `--crate-type` | spawns children | rustc peak | bustc peak "
-                 "| ratio | ratio range |")
-    lines.append("| --- | --- | --- | ---: | ---: | ---: | ---: |")
+    lines.append("| rung | `--crate-type` | rustc own | bustc own | **ratio (own)** "
+                 "| ratio range | whole tree (rustc / bustc) | tree ratio | spawns children |")
+    lines.append("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |")
     for row in rows:
-        lines.append("| %s | %s | %s | %s | %s | %s | %s |"
-                     % (_rung_name(row), _crate(row), _spawns(row),
-                        _mb(((row.get("arms") or {}).get("rustc") or {}).get("median_kb")),
-                        _mb(((row.get("arms") or {}).get("bustc") or {}).get("median_kb")),
-                        _ratio_cell(row), _range_cell(row)))
+        arms = row.get("arms") or {}
+        rustc_arm, bustc_arm = arms.get("rustc") or {}, arms.get("bustc") or {}
+        tree = ("%s / %s" % (_mb(rustc_arm.get("median_kb")), _mb(bustc_arm.get("median_kb")))
+                if bustc_arm.get("median_kb") else "—")
+        lines.append("| %s | %s | %s | %s | %s | %s | %s | %s | %s |"
+                     % (_rung_name(row), _crate(row),
+                        _mb(_own_median(rustc_arm)), _mb(_own_median(bustc_arm)),
+                        _ratio_cell(row), _range_cell(row), tree, _tree_ratio_cell(row),
+                        _spawns(row)))
+    lines.append("")
+    lines.append("**Which number is which.** *own* is the compiler process's high-water mark "
+                 "(`VmHWM`) — the peak of the process doing the compiling, and the number a "
+                 "claim about a compiler is about. *whole tree* is that process plus every "
+                 "child it spawns, which on a rung that links is the system linker and its "
+                 "own children. Both are recorded for every row and neither is derived from "
+                 "the other.")
     lines.append("")
     if not measured:
         lines.append("**could not measure**: no rung produced a peak from both arms.")
@@ -224,15 +262,9 @@ def render(payload, facts, sha=None, run_url=None):
     if any(r.get("status") != "measured" for r in rows):
         lines.append("")
 
-    # Both peaks, said in words: the table's column is the whole tree, and the
-    # compiler's own high-water mark is the number a memory claim is about.
-    own = []
-    for row in measured:
-        children = _children(row)
-        own.append("%s rustc %s / bustc %s" % (_rung_name(row), _mb(children["rustc"][1]),
-                                              _mb(children["bustc"][1])))
-    lines.append("Peaks are the 10 ms whole-tree RSS sum of each compiler's process tree. "
-                 "The compilers' own `VmHWM` on the same runs: " + "; ".join(own) + ".")
+    lines.append("The whole-tree column is the 10 ms sum of `VmRSS` over each compiler's "
+                 "process tree, so it overstates the footprint of a link by the pages the "
+                 "parent and the child share.")
     lines.append("")
     lines.append("**Which rung carries children.** " + _children_paragraph(rows))
     lines.append("")
@@ -285,19 +317,24 @@ def _lib_rung_paragraph(run_url):
 def _bar_paragraph(measured):
     parts = []
     for row in measured:
-        ratio = (row.get("ratio") or {}).get("value")
-        if ratio is None or not (row.get("ratio") or {}).get("claimable"):
+        own = _own_ratio(row)
+        ratio = own.get("value")
+        if ratio is None or not own.get("claimable"):
             parts.append("%s: no ratio claimed (the difference is inside this run's floor)."
                          % _rung_name(row))
         elif ratio >= 10.0:
-            parts.append("%s %.2fx, above the 10x bar." % (_rung_name(row), ratio))
+            parts.append("%s **%.2fx** on the compiler's own peak, above the bar."
+                         % (_rung_name(row), ratio))
         else:
-            parts.append("%s %.2fx, below the bar on this input." % (_rung_name(row), ratio))
-    if any(r.get("kind") == "bin" for r in measured):
-        parts.append("A `bin` rung is three lines: both arms are dominated by their own "
-                     "start-up and by the linker they both spawn, so its ratio is a link-path "
-                     "floor and not a statement about the 10x bar, which is judged on the "
-                     "tier rungs `memory` measures.")
+            parts.append("%s **%.2fx** on the compiler's own peak, below the bar on this input."
+                         % (_rung_name(row), ratio))
+        tree = (row.get("ratio") or {}).get("value")
+        kids = _children(row)["bustc"][0] if row.get("children") else None
+        if row.get("children") and tree and own.get("value"):
+            parts.append("The same rung's whole tree is %.2fx: the other %s of its peak is "
+                         "`cc`, `collect2` and `ld`, which a one-object link pays whoever "
+                         "drives it, so that figure is a link-path floor and not a compiler "
+                         "number." % (tree, _mb(kids)))
     return " ".join(parts)
 
 
