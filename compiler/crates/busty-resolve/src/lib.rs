@@ -4429,8 +4429,8 @@ fn register_module(
 /// crate's own `Vec` shadows the builtin.
 const CORE_FLOOR: &[&str] = &[
     "any", "alloc", "array", "ascii", "borrow", "boxed", "cell", "char", "clone", "cmp", "convert", "ffi", "fmt",
-    "hash", "hint", "iter", "marker", "mem", "num", "ops", "option", "ptr", "result", "slice", "str", "string",
-    "sync", "task", "time", "vec",
+    "hash", "hint", "iter", "marker", "mem", "num", "ops", "option", "panic", "ptr", "result", "slice", "str",
+    "string", "sync", "task", "time", "vec",
 ];
 
 /// The modules of `std` this build ships. `std` re-exports every `core` module
@@ -4438,8 +4438,9 @@ const CORE_FLOOR: &[&str] = &[
 /// name is still a module of its own here, because this build has no re-export of
 /// a whole module to give it.
 const STD_FLOOR: &[&str] = &[
-    "any", "alloc", "array", "ascii", "borrow", "boxed", "cell", "char", "clone", "cmp", "collections", "convert",
-    "env", "error", "ffi", "fmt", "fs", "hash", "hint", "io", "iter", "marker", "mem", "net", "num", "ops", "os",
+    "any", "alloc", "array", "ascii", "backtrace", "borrow", "boxed", "cell", "char", "clone", "cmp", "collections",
+    "convert", "env", "error", "ffi", "fmt", "fs", "hash", "hint", "io", "iter", "marker", "mem", "net", "num", "ops",
+    "os",
     "option", "panic", "path", "prelude", "process", "ptr", "result", "slice", "str", "string", "sync", "task",
     "thread", "time", "vec",
 ];
