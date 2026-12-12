@@ -1622,7 +1622,12 @@ impl LlvmBackend {
         }
         if !panics.is_empty() {
             ir.push_str("declare i32 @fprintf(ptr, ...)\n");
-            ir.push_str("declare i32 @fputs(ptr noundef, ptr noundef)\n");
+            // The wide clamp panic writes its pieces with `fputs`, which the panic
+            // message above already declares: a second declaration of it in one
+            // module is what `clang` refuses as a redefinition.
+            if !needs_panic_message && panics.iter().any(|name| *name == "clamp_wide") {
+                ir.push_str("declare i32 @fputs(ptr noundef, ptr noundef)\n");
+            }
             for name in &panics {
                 ir.push_str(&panic_helper(name));
             }
