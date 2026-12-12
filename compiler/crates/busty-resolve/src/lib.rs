@@ -10627,7 +10627,7 @@ fn register_impl(
             // is an obligation on the impl header, exactly as a bound on the self
             // type's wrapper is: `impl<K> Carrier<K> for u64` owes `K: Kernel`, and
             // answers it only by writing the bound itself.
-            if !trait_arg_bounds(res, def, &trait_args, &params, tree.self_ty_span, diags) {
+            if !trait_arg_bounds(store, res, def, &trait_args, self_ty, &params, tree.self_ty_span, diags) {
                 return;
             }
         }
@@ -11184,13 +11184,24 @@ fn obligation_holds_args(res: &Resolution, subject: Ty, bound: DefId, args: &[Ty
             }
         }
         return res.impls.iter().any(|row| {
-            row.trait_def == Some(bound)
-                && row.trait_args.len() == args.len()
-                && row
-                    .trait_args
-                    .iter()
-                    .zip(args)
-                    .all(|(wrote, asked)| matches!(wrote, Ty::Param(_) | Ty::ParamRef { .. }) || wrote == asked)
+            if row.trait_def != Some(bound) || row.trait_args.len() != args.len() {
+                return false;
+            }
+            // The row has to cover the *subject* as well as the trait: a blanket
+            // `impl<R> Add2<R> for Other` promises nothing about `S`, and taking it
+            // answered every open-argument obligation in the crate.
+            let mut binds: Vec<Option<Ty>> = vec![None; row.params.len()];
+            if !res.match_template(row.self_ty, subject, &mut binds) && !res.match_template(subject, row.self_ty, &mut binds) {
+                return false;
+            }
+            let filled: Vec<Ty> = binds.iter().map(|slot| slot.unwrap_or(Ty::Unit)).collect();
+            if !res.bounds_hold(&row.params, &filled) {
+                return false;
+            }
+            row.trait_args
+                .iter()
+                .zip(args)
+                .all(|(wrote, asked)| matches!(wrote, Ty::Param(_) | Ty::ParamRef { .. }) || wrote == asked)
         });
     }
     if let Ty::Param(index) = subject {
@@ -11299,7 +11310,16 @@ fn obligation_name(res: &Resolution, subject: Ty, own: &[GenericParam]) -> Strin
             .get(index as usize)
             .map(|param| param.name.clone())
             .unwrap_or_else(|| res.ty_name(subject)),
-        _ => res.ty_name(subject),
+        // A generic template is spelled with the parameters it takes, the way rustc
+        // writes `<W<T> as Add2<i64>>`: the head alone names every instantiation at
+        // once and drops the one fact the message is about.
+        _ => match res.shape_of(subject) {
+            Some((def, _)) if !res.params(def).is_empty() => {
+                let listed: Vec<&str> = res.params(def).iter().map(|param| param.name.as_str()).collect();
+                format!("{}<{}>", res.ty_name(subject), listed.join(", "))
+            }
+            _ => res.ty_name(subject),
+        },
     }
 }
 
@@ -11420,15 +11440,82 @@ fn impl_header_bounds(
 /// and the reason a missing bound here is `E0277` at the header rather than a
 /// surprise at a call.
 fn trait_arg_bounds(
-    res: &Resolution,
+    store: &mut Store,
+    res: &mut Resolution,
     trait_def: DefId,
     args: &[Ty],
+    subject: Ty,
     own: &[GenericParam],
     span: Span,
     diags: &mut Diags,
 ) -> bool {
     let declared = res.params(trait_def).to_vec();
     for (param, arg) in declared.iter().skip(1).zip(args.iter()) {
+        // `trait C<K: Add2<K, Output = K>>`: the binding is part of what the
+        // parameter promises, and the impl that answers has to keep it. Reading
+        // the bound without it accepted a type whose operator answers another type.
+        // Between `Self` and the traits drawn from `params` the first is parameter 0 —
+        // and `store` is needed to re-read one argument at a time.
+        let mut subst: Vec<Ty> = Vec::with_capacity(args.len() + 1);
+        subst.push(subject);
+        subst.extend(args.iter().copied());
+        for assoc in &param.assoc {
+            let wrote: Vec<Ty> = param
+                .applied
+                .iter()
+                .find(|(def, _)| *def == assoc.trait_def)
+                .map(|(_, at)| at.iter().map(|arg| res.subst_shape(store, *arg, &subst)).collect())
+                .unwrap_or_default();
+            let wanted = res.subst_shape(store, assoc.ty, &subst);
+            let answered = match arg {
+                // An open argument is answered by the asking impl's own header
+                // bound, when it writes the same binding.
+                Ty::Param(open) => own.get(*open as usize).and_then(|mine| {
+                    mine.assoc
+                        .iter()
+                        .find(|mine_bound| mine_bound.trait_def == assoc.trait_def && mine_bound.name == assoc.name)
+                        .map(|mine_bound| mine_bound.ty)
+                }),
+                concrete => res.assoc_binding_for(*concrete, assoc.trait_def, &wrote, &assoc.name),
+            };
+            let arg_name = match arg {
+                Ty::Param(open) => own
+                    .get(*open as usize)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| res.ty_name(*arg)),
+                other => res.ty_name(*other),
+            };
+            match answered {
+                Some(found) if found == wanted => {}
+                Some(_) => {
+                    diags.error(
+                        Code::ASSOC_TYPE_MISMATCH,
+                        span,
+                        format!(
+                            "type mismatch resolving `<{arg_name} as {}>::{} == {}`",
+                            res.bound_name(assoc.trait_def, &wrote, &declared),
+                            assoc.name,
+                            res.ty_name(wanted)
+                        ),
+                    );
+                    return false;
+                }
+                // No impl of the trait exists in this crate: the build answers it
+                // itself, and there is no row to disagree with.
+                None if !res.impls.iter().any(|row| row.trait_def == Some(assoc.trait_def)) => {}
+                None => {
+                    refusal(
+                        diags,
+                        span,
+                        &format!(
+                            "the bound on `{arg_name}` pins `{}`, and this build cannot tell which impl answers it",
+                            assoc.name
+                        ),
+                    );
+                    return false;
+                }
+            }
+        }
         for (bound, bound_args) in res.param_bounds(param) {
             let satisfied = match arg {
                 Ty::Param(open) => own.get(*open as usize).is_some_and(|mine| mine.bounds.contains(&bound)),
