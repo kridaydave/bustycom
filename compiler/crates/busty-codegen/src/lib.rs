@@ -4661,6 +4661,10 @@ fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
         Ty::Dyn { owned: true, .. } => true,
         // An array releases every element that owns something.
         Ty::Array { elem, len } => len > 0 && needs_glue(item, elem.ty()),
+        // An `Option` releases the payload its tag says it holds, so it owns what
+        // the payload owns — inside a struct, a tuple or a variant, where the
+        // payload has no binding of its own to be dropped at the end of.
+        Ty::Option { elem } => needs_glue(item, elem.ty()),
         // A tuple releases the elements that own something, in order.
         Ty::Tuple(index) => item
             .tuples
@@ -4806,6 +4810,26 @@ fn emit_drop(
             ir.push_str(&format!("  call void %{dropper}(ptr noundef %{data})\n"));
         }
         Ty::Dyn { owned: false, .. } => {}
+        // An `Option` releases its payload only where the tag says it holds one:
+        // `None`'s payload slot holds nothing, and dropping it would release
+        // whatever the slot happens to contain.
+        Ty::Option { elem } => {
+            let element = elem.ty();
+            if needs_glue(item, element) {
+                let shape = item.llvm(ty);
+                let tag_at = temps.next();
+                ir.push_str(&format!("  %{tag_at} = getelementptr inbounds {shape}, ptr {pointer}, i64 0, i32 0\n"));
+                let tag = temps.next();
+                ir.push_str(&format!("  %{tag} = load i1, ptr %{tag_at}\n"));
+                let some = temps.next();
+                let done = temps.next();
+                ir.push_str(&format!("  br i1 %{tag}, label %{some}, label %{done}\n{some}:\n"));
+                let payload = temps.next();
+                ir.push_str(&format!("  %{payload} = getelementptr inbounds {shape}, ptr {pointer}, i64 0, i32 1\n"));
+                emit_drop(item, element, format!("%{payload}"), temps, ir)?;
+                ir.push_str(&format!("  br label %{done}\n{done}:\n"));
+            }
+        }
         // A struct or an enum: its glue is a function of its own, so a type that
         // contains a box of itself is a call and not a loop.
         Ty::Adt(def) => {
