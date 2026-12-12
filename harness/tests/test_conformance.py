@@ -926,17 +926,32 @@ class GateTest(unittest.TestCase):
         self.assertIn("a different rustc", printed)
 
     def test_gate_text_names_the_reference_through_main(self):
-        """`report()` printing it is not the same as `main()` passing it."""
+        """`report()` printing it is not the same as `main()` passing it.
+
+        Both of `main()`'s inputs are stubbed, not just the measurement: `--gate`
+        also reads master's scoreboard and floor out of git, so without this the
+        test's verdict depends on which refs the checkout carries — and it failed on
+        a pull request where the same file is trivially present on master. The claim
+        is about the path from `main` to the report, and that path does not need a
+        git ref to be exercised.
+        """
         with open(ARTIFACT) as f:
             recorded = json.load(f)
-        real_measure = conformance.measure
+        real_measure, real_master = conformance.measure, conformance.master_text
         conformance.measure = lambda *a, **k: json.loads(json.dumps(recorded))
+
+        def from_tree(path, ref="origin/master"):
+            with open(os.path.join(ROOT, path), encoding="utf-8") as f:
+                return f.read()
+
+        conformance.master_text = from_tree
         out = io.StringIO()
         try:
             with contextlib.redirect_stdout(out):
                 code = conformance.main(["--gate", "--text"])
         finally:
             conformance.measure = real_measure
+            conformance.master_text = real_master
         self.assertEqual(code, 0, out.getvalue())
         self.assertIn("reference: recorded", out.getvalue())
 
