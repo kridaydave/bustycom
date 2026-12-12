@@ -12092,14 +12092,12 @@ self.is_place(base)
         // `p` moved on the way to discovering it is not a pointer at all — which the
         // ordinary lookup then reported as E0382 on a program rustc compiles. The
         // move marks are put back when this is not a pointer call.
-        let saved: Vec<bool> = self.locals.iter().map(|local| local.moved).collect();
+        let saved = self.move_flags();
         let value = self.check_expr(receiver, None)?;
         let (mutable, elem) = match self.representative(value.ty) {
             Ty::RawPtr { mutable, elem } => (mutable, elem),
             _ => {
-                for (local, moved) in self.locals.iter_mut().zip(saved) {
-                    local.moved = moved;
-                }
+                self.restore_move_flags(&saved);
                 return Ok(None);
             }
         };
