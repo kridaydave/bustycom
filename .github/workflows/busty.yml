@@ -270,7 +270,14 @@ jobs:
     # (in-process, then through one persistent helper) on one runner.
     timeout-minutes: 45
     steps:
+      # Full history, for the same reason `selftest` asks for it: the corpus rig
+      # reads master's floor and scoreboard out of git (`git show origin/master:…`)
+      # because a branch's copies of them are its base's, and a depth-1 checkout of
+      # a pull request's merge ref carries neither. Without it the run exits 2
+      # before measuring anything, with the reason in the record it wrote.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: ./.github/actions/rust-env
         with:
           shared-key: compiler
