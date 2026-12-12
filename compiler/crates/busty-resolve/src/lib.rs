@@ -2665,30 +2665,19 @@ impl Resolution {
         name: &str,
         args: Option<&[Ty]>,
     ) -> Vec<Ty> {
-        // An associated type a trait does not declare itself is its supertrait's:
+        // An associated type a trait does not declare itself is a supertrait's:
         // `DoubleEndedIterator<Item = u32>` asks `Iterator` for `Item`, because
         // that is where rustc declares it and an `impl DoubleEndedIterator for C`
-        // binds nothing of the sort. Following the chain is the rule, not a special
-        // case for the shipped iterator pair — any `trait A: B` whose subtrait-bound
-        // names one of `B`'s associated types answers the same way.
+        // binds nothing of the sort. The search follows the whole supertrait closure,
+        // not one hop, and it is not a special case for the shipped iterator pair:
+        // `trait Top: Mid` + `trait Mid: Base` + `type Item` on `Base` answers a
+        // `Top<Item = u32>` bound the same way rustc does.
         let mut trait_def = trait_def;
-        let mut depth = 0;
-        while let Some(def) = trait_def {
-            let Some(declared) = self.trait_of(def) else { break };
-            if declared.assoc_types.iter().any(|assoc| assoc.name == name) {
-                break;
-            }
-            // A bound cycle is the crate's to be refused elsewhere; the count here
-            // only keeps this walk from following one.
-            depth += 1;
-            if depth > 8 {
-                break;
-            }
-            match declared.supertraits.iter().find(|sup| {
-                self.trait_of(sup.def).is_some_and(|sup_decl| sup_decl.assoc_types.iter().any(|assoc| assoc.name == name))
-            }) {
-                Some(sup) => trait_def = Some(sup.def),
-                None => break,
+        if let Some(def) = trait_def {
+            if !self.trait_declares_assoc(def, name) {
+                if let Some(found) = self.supertrait_declaring_assoc(def, name) {
+                    trait_def = Some(found);
+                }
             }
         }
         // `I: IntoIterator<Item = T>` against the shapes this build iterates: the
@@ -2734,6 +2723,38 @@ impl Resolution {
             }
         }
         out
+    }
+
+    /// Whether this trait declares the associated type `name` itself.
+    fn trait_declares_assoc(&self, def: DefId, name: &str) -> bool {
+        self.trait_of(def).is_some_and(|declared| declared.assoc_types.iter().any(|assoc| assoc.name == name))
+    }
+
+    /// The nearest trait in `def`'s supertrait closure that declares `name`, breadth
+    /// first so a trait written closer to the one asked answers first. `None` when
+    /// nothing in the closure declares it, and a cycle is bounded by the visited set
+    /// rather than by a count.
+    fn supertrait_declaring_assoc(&self, def: DefId, name: &str) -> Option<DefId> {
+        let mut seen: Vec<DefId> = vec![def];
+        let mut frontier: Vec<DefId> = vec![def];
+        while !frontier.is_empty() {
+            let mut next: Vec<DefId> = Vec::new();
+            for at in frontier {
+                let Some(declared) = self.trait_of(at) else { continue };
+                for sup in &declared.supertraits {
+                    if seen.contains(&sup.def) {
+                        continue;
+                    }
+                    seen.push(sup.def);
+                    if self.trait_declares_assoc(sup.def, name) {
+                        return Some(sup.def);
+                    }
+                    next.push(sup.def);
+                }
+            }
+            frontier = next;
+        }
+        None
     }
 
     /// The binding the impl that answers `self_ty: trait_def<args>` gave `name`,

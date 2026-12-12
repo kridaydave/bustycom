@@ -13127,6 +13127,23 @@ self.is_place(base)
     fn rev_call(&mut self, receiver: TExpr, span: Span) -> Result<Option<TExpr>, ()> {
         let Some(dei) = self.double_ended_trait() else { return Ok(None) };
         let inner = self.representative(receiver.ty);
+        // An inherent `rev` that takes the receiver **by value** wins over the
+        // trait's, exactly as an inherent method wins over a trait method found at
+        // the same step — and building a `Rev` here instead would answer a legal
+        // program with a call it never wrote.
+        //
+        // An inherent `&self rev` does *not* win: rustc's probe tries the by-value
+        // receiver first, so `DoubleEndedIterator::rev(self)` is the method a call
+        // on a value resolves to, and `Rev<C>` is what the expression is. That is
+        // the shape this hook builds, so the narrower test is the correct one.
+        let inherent_by_value = self
+            .res
+            .candidates(inner, "rev")
+            .iter()
+            .any(|method| method.trait_def.is_none() && matches!(method.receiver, Some(busty_syntax::ReceiverKind::Value)));
+        if inherent_by_value {
+            return Ok(None);
+        }
         if !matches!(inner, Ty::Adt(_) | Ty::App(_)) || self.res.impl_method(inner, dei, "next_back").is_none() {
             return Ok(None);
         }

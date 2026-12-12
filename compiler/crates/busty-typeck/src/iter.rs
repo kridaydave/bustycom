@@ -422,10 +422,16 @@ match name.as_str() {
             let local = match &value.kind {
                 TExprKind::Local(local) => *local,
                 TExprKind::Read { place } if place.projections.is_empty() => place.local,
-                // A vector that is a field has no binding to empty, and the loop
-                // would free a buffer the field still names.
+                // A vector that is a field, or the temporary a materialising step
+                // built (`(0..3).rev().into_iter()`), has no binding to empty — the
+                // loop would free a buffer the field (or the expression that made it)
+                // still names.
                 _ => {
-                    refusal(self.diags, span, "iterating a vector held in a field of a place, by value");
+                    refusal(
+                        self.diags,
+                        span,
+                        "an `into_iter()` by value on a vector that is not a name (a field of a place, or the temporary a chain materialised), which has no binding to empty",
+                    );
                     return Err(());
                 }
             };
