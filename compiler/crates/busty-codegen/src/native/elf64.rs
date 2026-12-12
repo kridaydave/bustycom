@@ -1,5 +1,5 @@
 //! Minimal Linux x86-64 ET_REL ELF64 emitter.
-use std::collections::HashMap;
+use super::lower::FxHashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum RelocKind { Plt32, Pc32, Abs64 }
@@ -53,14 +53,14 @@ impl ElfBuilder {
         // once per object rather than re-scanned per relocation. A module with
         // one define and hundreds of relocations pays one table build, not
         // hundreds of walks over its symbols.
-        let mut newidx: HashMap<usize, usize> = HashMap::new();
-        for (n, &o) in order.iter().enumerate() { newidx.insert(o, n + 1); }
-        let mut by_name: HashMap<&str, u32> = HashMap::new();
+        let mut newidx: Vec<usize> = vec![0; self.symbols.len()];
+        for (n, &o) in order.iter().enumerate() { newidx[o] = n + 1; }
+        let mut by_name: FxHashMap<&str, u32> = FxHashMap::default();
         for (o, sym) in self.symbols.iter().enumerate() {
-            by_name.entry(sym.name.as_str()).or_insert_with(|| newidx[&o] as u32);
+            by_name.entry(sym.name.as_str()).or_insert_with(|| newidx[o] as u32);
         }
         let sym_index_of = |name: &str| -> u32 { by_name.get(name).copied().unwrap_or(0) };
-        let mk_rela = |relocs: &[Reloc], this: &ElfBuilder| -> Vec<u8> {
+        let mk_rela = |relocs: &[Reloc]| -> Vec<u8> {
             let mut v = Vec::new();
             for r in relocs {
                 v.extend_from_slice(&(r.offset as u64).to_le_bytes());
@@ -73,21 +73,21 @@ impl ElfBuilder {
         };
         // append rela sections
         let mut rela_secs: Vec<(usize, Vec<u8>)> = Vec::new(); // (target section idx, payload)
-        if !self.text_relocs.is_empty() { if let Some(t) = text_idx { rela_secs.push((t, mk_rela(&self.text_relocs.clone(), &self))); } }
-        if !self.rodata_relocs.is_empty() { if let Some(t) = rodata_idx { rela_secs.push((t, mk_rela(&self.rodata_relocs.clone(), &self))); } }
-        if !self.data_relocs.is_empty() { if let Some(t) = data_idx { rela_secs.push((t, mk_rela(&self.data_relocs.clone(), &self))); } }
-        let rela_payloads: Vec<Vec<u8>> = rela_secs.iter().map(|(_, p)| p.clone()).collect();
-        let rela_targets: Vec<usize> = rela_secs.iter().map(|(t, _)| *t).collect();
-        // Build strtab
+        if !self.text_relocs.is_empty() { if let Some(t) = text_idx { rela_secs.push((t, mk_rela(&self.text_relocs))); } }
+        if !self.rodata_relocs.is_empty() { if let Some(t) = rodata_idx { rela_secs.push((t, mk_rela(&self.rodata_relocs))); } }
+        if !self.data_relocs.is_empty() { if let Some(t) = data_idx { rela_secs.push((t, mk_rela(&self.data_relocs))); } }
+        // Build strtab. Symbols stay in `self.symbols`; the ordered view
+        // and the offset table borrow their names instead of cloning
+        // every symbol (name string included) per object.
         let mut strtab: Vec<u8> = vec![0];
-        let mut str_off: HashMap<String, u32> = HashMap::new();
-        let mut ordered_syms: Vec<Symbol> = Vec::new();
-        ordered_syms.push(Symbol { name: String::new(), bind: 0, ty: 0, section: None, value: 0, size: 0, weak: false });
-        for &o in &order { let s = self.symbols[o].clone(); if !s.name.is_empty() && !str_off.contains_key(&s.name) { str_off.insert(s.name.clone(), strtab.len() as u32); strtab.extend_from_slice(s.name.as_bytes()); strtab.push(0); } ordered_syms.push(s); }
+        let mut str_off: FxHashMap<&str, u32> = FxHashMap::default();
+        let null_sym = Symbol { name: String::new(), bind: 0, ty: 0, section: None, value: 0, size: 0, weak: false };
+        let mut ordered_syms: Vec<&Symbol> = vec![&null_sym];
+        for &o in &order { let s = &self.symbols[o]; if !s.name.is_empty() && !str_off.contains_key(s.name.as_str()) { str_off.insert(s.name.as_str(), strtab.len() as u32); strtab.extend_from_slice(s.name.as_bytes()); strtab.push(0); } ordered_syms.push(s); }
         // symtab
         let mut symtab: Vec<u8> = Vec::new();
         for (i, s) in ordered_syms.iter().enumerate() {
-            let name_off = if s.name.is_empty() { 0 } else { *str_off.get(&s.name).unwrap_or(&0) };
+            let name_off = if s.name.is_empty() { 0 } else { *str_off.get(s.name.as_str()).unwrap_or(&0) };
             symtab.extend_from_slice(&(name_off as u32).to_le_bytes());
             symtab.push((s.bind << 4) | s.ty); symtab.push(0);
             let shndx: u16 = match s.section { Some(sec) => (sec + 1) as u16, None => 0 }; // +1 for null section at 0
@@ -100,14 +100,15 @@ impl ElfBuilder {
         // note.GNU-stack is added by caller as user section if desired; append here if missing? caller adds.
         let mut secs: Vec<Section> = Vec::new();
         secs.push(Section { name: String::new(), ty: 0, flags: 0, data: Vec::new(), entsize: 0, link: 0, info: 0, align: 0 });
-        for s in self.sections.iter() { secs.push(s.clone()); }
-        let symtab_idx = secs.len() + rela_payloads.len();
+        // Move the user sections (their data buffers included) instead
+        // of cloning every section payload into the output list.
+        for s in std::mem::take(&mut self.sections) { secs.push(s); }
+        let symtab_idx = secs.len() + rela_secs.len();
         let strtab_idx = symtab_idx + 1;
         let shstrtab_idx = strtab_idx + 1;
-        for (i, payload) in rela_payloads.iter().enumerate() {
-            let target = rela_targets[i];
+        for (target, payload) in rela_secs {
             let tname = match target { t if Some(t) == text_idx => ".rela.text", t if Some(t) == rodata_idx => ".rela.rodata", t if Some(t) == data_idx => ".rela.data", _ => ".rela.text" };
-            secs.push(Section { name: tname.to_string(), ty: SHT_RELA, flags: 0, data: payload.clone(), entsize: 24, link: symtab_idx as u32, info: (target + 1) as u32, align: 8 });
+            secs.push(Section { name: tname.to_string(), ty: SHT_RELA, flags: 0, data: payload, entsize: 24, link: symtab_idx as u32, info: (target + 1) as u32, align: 8 });
         }
         secs.push(Section { name: ".symtab".into(), ty: SHT_SYMTAB, flags: 0, data: symtab, entsize: 24, link: strtab_idx as u32, info: n_local as u32 + 1, align: 8 });
         secs.push(Section { name: ".strtab".into(), ty: SHT_STRTAB, flags: 0, data: strtab, entsize: 0, link: 0, info: 0, align: 1 });

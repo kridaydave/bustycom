@@ -830,7 +830,13 @@ impl LlvmBackend {
     /// context: it exists between the call and the assembler, and nothing of it
     /// survives the object.
     pub(crate) fn module_text_for_native(&self, item: &CodegenItem<'_>) -> Result<String, String> { self.module_text(item) }
+    pub(crate) fn module_text_for_native_into(&self, item: &CodegenItem<'_>, ir: &mut String) -> Result<(), String> { self.module_text_into(item, ir) }
     pub(crate) fn module_text(&self, item: &CodegenItem<'_>) -> Result<String, String> {
+        let mut ir = String::new();
+        self.module_text_into(item, &mut ir)?;
+        Ok(ir)
+    }
+    pub(crate) fn module_text_into(&self, item: &CodegenItem<'_>, mut ir: &mut String) -> Result<(), String> {
         // Monomorphisation replaces every parameter and every open application
         // with the instantiation it names, so a body the checker finished holds no
         // open type. One that does is this compiler's own bug, and it is refused
@@ -841,7 +847,7 @@ impl LlvmBackend {
                 return Err(format!("a body reached codegen with the open type `{}`, which no instantiation replaced", ty.name()));
             }
         }
-        let mut ir = String::new();
+        ir.clear();
         ir.push_str(&format!("; item {}\n", item.symbol));
         ir.push_str(&format!("source_filename = \"busty/{}\"\n", item.symbol));
         ir.push_str(&format!("target triple = \"{}\"\n\n", self.triple));
@@ -3177,7 +3183,7 @@ impl LlvmBackend {
                 escape_c_bytes(bytes)
             ));
         }
-        Ok(ir)
+        Ok(())
     }
 }
 
