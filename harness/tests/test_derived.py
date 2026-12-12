@@ -386,10 +386,6 @@ class SimulationTest(unittest.TestCase):
                 self.assertIn("conformance/floor.json", order["conflicts"])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class MasterPushRuleTest(unittest.TestCase):
     """A push to master is judged by its content, never by the identity that pushed it.
 
@@ -530,3 +526,27 @@ class MasterPushRuleTest(unittest.TestCase):
         self.assertNotEqual(done.returncode, 0, "--write ran without --as-writer")
         self.assertFalse(json.loads(done.stdout or "{}")["ok"] if done.stdout.strip().startswith("{") else False,
                          "--write reported ok without --as-writer")
+
+
+class DirectRunTest(unittest.TestCase):
+    """The file run directly, the way a reviewer runs it, must execute every rule in it.
+
+    `MasterPushRuleTest` was appended after this file's `unittest.main()`, so
+    `python3 harness/tests/test_derived.py` ran 25 tests and reported OK while the class
+    under review was never loaded — a green result that executed nothing of the change
+    being reviewed. The loader CI uses (`defaultTestLoader.discover`) found it either way,
+    which is exactly why the hole could sit there: only one of the two entry points was
+    ever exercised.
+    """
+
+    def test_the_push_rule_class_is_reachable_from_a_direct_run(self):
+        done = subprocess.run([sys.executable, os.path.abspath(__file__), "-v", "MasterPushRuleTest"],
+                              capture_output=True, text=True, timeout=600)
+        self.assertEqual(done.returncode, 0,
+                         "a direct run of this file did not reach MasterPushRuleTest:\n"
+                         + (done.stderr or done.stdout)[-1200:])
+        self.assertIn("MasterPushRuleTest", (done.stderr or "") + (done.stdout or ""))
+
+
+if __name__ == "__main__":
+    unittest.main()

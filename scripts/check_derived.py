@@ -21,7 +21,9 @@ judges a push to master by its *content*: none of the five files `scripts/derive
 owns — `PUBLISHED` below — is an ordinary landing; a change set inside them must be a
 measurement's shape (the record and the block it renders, `MEASURED`, at least), must
 hold nothing else, and each of the five on the landing tree must be re-derivable from
-its generator. Who pushed it is not part of the rule, because a bot's own commit and a
+its generator — except the scoreboard's own rows, which only a compiler run can
+re-derive and which this gate therefore trusts (`published_problems` says the boundary).
+Who pushed it is not part of the rule, because a bot's own commit and a
 squash merge of the publisher's pull request are the same change and the merge is pushed
 by the app that performs it. `--writer` is the publisher's other door, the `capy/derive`
 pull request, named by its branch; it buys exactly those five files and refuses anything
@@ -390,12 +392,20 @@ def _region_problem(root, path, expected, block_of, label):
 def published_problems(root=ROOT):
     """Whether each of the publisher's five files is what its generator produces.
 
-    `judged` answers shape: a push that moves these five moves all five. This answers
-    content, and every check here is a pure function of the tree, so none of them needs
-    a compiler: the corpus floors are counted from the corpus directory, the scoreboard's
-    totals are the sum of its own rows, the conformance floor's rungs sit inside the
-    record it ships beside, and both rendered pages are re-rendered from the artifacts
-    they render. A hand-edited number in any of the five is caught here.
+    `judged` answers shape: which of the five a push carries. This answers content, and
+    every check here is a pure function of the tree, so none of them needs a compiler:
+    the corpus floors are counted from the corpus directory, the scoreboard's totals are
+    the sum of its own rows, the conformance floor's rungs sit inside the record it ships
+    beside, and both rendered pages are re-rendered from the artifacts they render.
+
+    **The boundary, stated rather than implied:** the scoreboard's rows themselves are
+    trusted. Re-deriving a row means compiling its case twice, with `rustc` and with
+    `bustc`, and running both — a compiler run this gate does not make and must not make,
+    because a gate that measures is a gate that can only run where the toolchain is. So a
+    landing that flips one row's verdict and keeps the totals, the block and the rungs
+    consistent is not caught here. What the rows answer is the reviewer's question, and
+    what remains is exactly what an identity check never gave: the other four files must
+    be what their generators produce, and nothing may ride along with them.
     """
     problems = []
     counts = corpus_counts(root)
