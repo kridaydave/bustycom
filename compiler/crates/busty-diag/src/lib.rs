@@ -233,6 +233,9 @@ impl Code {
     /// A struct or enum that contains itself with no indirection, so it has no
     /// finite size.
     pub const RECURSIVE_TYPE: Code = Code("E0072");
+    /// A type alias whose definition names itself (directly or through another
+    /// alias), so expanding it never reaches a concrete type.
+    pub const RECURSIVE_ALIAS: Code = Code("E0391");
     /// A struct literal that omits a field.
     pub const MISSING_FIELD: Code = Code("E0063");
     /// A struct literal that names a field the type does not have.

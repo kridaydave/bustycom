@@ -1686,8 +1686,10 @@ because they are runtime behaviour this layer deliberately does not implement:
   it chooses), and an ADT from a metadata image, which is dropped from the image
   rather than written down without its alignment.
   The scalar aliases rustc's `core::ffi` carries (`c_int`, `c_long`, `c_char`, …)
-  are absent because each is a `pub type` and a type alias is refused by name here;
-  they are the C ABI's sizes on this target and cannot be spelled another way.
+  are absent because the shipped `core::ffi` does not declare them yet — a `pub type`
+  alias now parses and expands (`type Name<T> = …;`), so a `pub type c_int = i32;`
+  would be accepted; the shim simply does not carry them. They are the C ABI's sizes
+  on this target and cannot be spelled another way.
 
 ## The builtin derives, and what they do not say
 

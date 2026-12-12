@@ -4846,6 +4846,69 @@ self.is_place(base)
         self.ty_of(arg, span)
     }
 
+    /// Expand a use of a type alias in a body's annotation: check the argument
+    /// count against the alias's parameters, then substitute the arguments into
+    /// the template registration built from the right-hand side.
+    fn expand_alias(&mut self, def: DefId, args: &[Ty], name: &str, span: Span) -> Option<Ty> {
+        let arity = self.res.params(def).len();
+        if args.len() != arity {
+            self.diags.error(
+                Code::GENERIC_ARGS,
+                span,
+                format!("wrong number of type arguments for type alias `{name}`: expected {arity}, found {}", args.len()),
+            );
+            return None;
+        }
+        let row = *self.res.aliases.get(def)?;
+        self.res.subst_ty(self.store, row.rhs, args)
+    }
+
+    /// Whether a written call type-argument names an unsized type by its *def* —
+    /// through an alias or a `use` as well as a written path. The written-path
+    /// test ([`names_unsized_cstr`]) misses `type C = core::ffi::CStr;` and a bare
+    /// `use core::ffi::CStr;`, both of which reach the same shipped def; a refusal
+    /// keyed on the def cannot be escaped by renaming.
+    fn type_arg_is_unsized(&self, arg: &TySrc, span: Span) -> bool {
+        if names_unsized_cstr(arg) {
+            return true;
+        }
+        let def = match arg {
+            TySrc::Named(name) => self.lookup_type(name),
+            TySrc::Path(segments) => {
+                self.res.item_path(self.store, self.module, segments, false, Namespace::Type, span).ok()
+            }
+            _ => None,
+        };
+        let Some(def) = def else { return false };
+        if busty_resolve::is_box_of_unsized(self.store, self.res, def) {
+            return true;
+        }
+        // An alias expands to the type it names; a chain of aliases ends at the
+        // same def the head predicate reads.
+        match self.res.aliases.get(def).copied() {
+            Some(alias) => self.ty_head_is_unsized(alias.rhs),
+            None => false,
+        }
+    }
+
+    fn ty_head_is_unsized(&self, ty: Ty) -> bool {
+        match ty {
+            Ty::Str => true,
+            Ty::Adt(def) => busty_resolve::is_box_of_unsized(self.store, self.res, def),
+            Ty::Slice { .. } => true,
+            Ty::Array { elem, .. } => self.elem_is_unsized(elem),
+            _ => false,
+        }
+    }
+
+    fn elem_is_unsized(&self, elem: ElemTy) -> bool {
+        match elem {
+            ElemTy::Str => true,
+            ElemTy::Adt(def) => busty_resolve::is_box_of_unsized(self.store, self.res, def),
+            _ => false,
+        }
+    }
+
     fn ty_of(&mut self, ty: &TySrc, span: Span) -> Option<Ty> {
         match ty {
             // An opaque type named in a body (a `let` annotation, a cast):
@@ -4933,7 +4996,13 @@ self.is_place(base)
                 self.assoc_binding_in(base, trait_def, name, span)
             }
             TySrc::Path(segments) => match self.type_path_of(segments, span) {
-                Some(def) => Some(Ty::Adt(def)),
+                Some(def) => {
+                    if self.store.defs.get(def as usize).map(|row| row.kind) == Some(busty_store::def_kind::ALIAS) {
+                        let name = segments.join("::");
+                        return self.expand_alias(def, &[], &name, span);
+                    }
+                    Some(Ty::Adt(def))
+                }
                 None => None,
             },
             TySrc::Named(name) => {
@@ -4945,6 +5014,9 @@ self.is_place(base)
                 }
                 match self.lookup_type(name) {
                     Some(def) => {
+                        if self.store.defs.get(def as usize).map(|row| row.kind) == Some(busty_store::def_kind::ALIAS) {
+                            return self.expand_alias(def, &[], name, span);
+                        }
                         let expected = self.res.params(def).len();
                         if expected > 0 {
                             self.diags.error(
@@ -5162,6 +5234,13 @@ self.is_place(base)
                     }
                     return None;
                 };
+                if self.store.defs.get(def as usize).map(|row| row.kind) == Some(busty_store::def_kind::ALIAS) {
+                    let mut concrete = Vec::with_capacity(args.len());
+                    for arg in args {
+                        concrete.push(self.ty_of(arg, span)?);
+                    }
+                    return self.expand_alias(def, &concrete, name, span);
+                }
                 let expected = self.res.params(def).len();
                 if expected != args.len() {
                     self.diags.error(
@@ -17204,7 +17283,7 @@ self.is_place(base)
             // `size_of::<CStr>()` and `f::<CStr>()` are refused where rustc refuses
             // them instead of being answered with the 0 that this build's sized
             // stand-in would otherwise report.
-            if !type_args.is_empty() && type_args.iter().any(|arg| names_unsized_cstr(arg)) {
+            if !type_args.is_empty() && type_args.iter().any(|arg| self.type_arg_is_unsized(arg, span)) {
                 self.diags.error(
                     Code::TRAIT_NOT_IMPLEMENTED,
                     span,

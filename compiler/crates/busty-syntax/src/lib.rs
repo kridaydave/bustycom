@@ -157,6 +157,9 @@ pub enum ItemData {
     Macro(String),
     /// A module-level `const` or `static`: its declared type and initialiser.
     Const(ConstTree),
+    /// A `type Name<T> = RHS;` alias, nameable as a public path and expanded at
+    /// each use.
+    TypeAlias(TypeAliasTree),
     /// `extern crate name;`, with the name it binds in this crate: `krate` is the
     /// crate named, `bind` the name a `use` reaches it through (the same, unless
     /// the item writes `extern crate name as alias;`).
@@ -633,6 +636,21 @@ impl GenericsTree {
     pub fn is_empty(&self) -> bool {
         self.params.is_empty() && self.unsupported.is_none() && !self.where_clause
     }
+}
+
+/// A `type Name<T, …> = RHS;` alias: its name, its generic parameters, and the
+/// type it stands for as written. The minimal form carries plain generic
+/// parameters only — a bound, a `where` clause or a default on one is a shape
+/// resolution refuses by name, not a construct this tree models.
+#[derive(Clone, Debug)]
+pub struct TypeAliasTree {
+    pub name: String,
+    pub name_span: Span,
+    pub generics: GenericsTree,
+    /// The right-hand side, as the type grammar wrote it; resolution substitutes
+    /// the alias's arguments into it and resolves the result.
+    pub rhs: TySrc,
+    pub visibility: Vis,
 }
 
 #[derive(Clone, Debug)]
@@ -3741,6 +3759,10 @@ pub fn rebase_body(body: &mut BodyTree, base: u32) {
                 }
             }
             ItemData::Const(c) => const_tree(c, base),
+            ItemData::TypeAlias(a) => {
+                shift(&mut a.name_span, base);
+                generics(&mut a.generics, base);
+            }
             ItemData::Macro(_) | ItemData::ExternCrate { .. } | ItemData::Other => {}
         }
     }
@@ -4846,6 +4868,7 @@ fn item_tree_spans<S: SpanSource>(item: &syn::Item, spans: &S, file: FileId, cfg
             syn::Item::Use(u) => ItemData::Use(use_tree(u, attrs, spans, file)),
             syn::Item::Const(c) => ItemData::Const(item_const(c, attrs.clone(), spans, file)),
             syn::Item::Static(st) => ItemData::Const(item_static(st, attrs.clone(), spans, file)),
+            syn::Item::Type(t) => ItemData::TypeAlias(type_alias_tree(t, spans, file)),
             syn::Item::Macro(m) => ItemData::Macro(match &m.ident {
                 // A definition carries its name where an invocation carries its
                 // path: `macro_rules! name { … }` names `name`.
@@ -5093,6 +5116,18 @@ fn generics_tree<S: SpanSource>(generics: &syn::Generics, lines: &S, file: FileI
     }
     let where_preds = generics.where_clause.as_ref().map(|clause| where_preds_tree(clause, lines, file)).unwrap_or_default();
     GenericsTree { params, unsupported, where_clause: generics.where_clause.is_some(), where_preds }
+}
+
+#[cfg(feature = "syn-frontend")]
+fn type_alias_tree<S: SpanSource>(item: &syn::ItemType, lines: &S, file: FileId) -> TypeAliasTree {
+    use syn::spanned::Spanned;
+    TypeAliasTree {
+        name: item.ident.to_string(),
+        name_span: lines.span_of(item.ident.span(), file),
+        generics: generics_tree(&item.generics, lines, file),
+        rhs: ty_src(&item.ty),
+        visibility: vis_of(&item.vis),
+    }
 }
 
 /// A `where` clause's predicates, each against the parameter list it belongs to: a
@@ -5659,7 +5694,7 @@ fn ty_src(ty: &syn::Type) -> TySrc {
             }
         }
         syn::Type::Path(path) if path.qself.is_none() => {
-            let Some(segment) = path.path.segments.first() else {
+            let Some(last_segment) = path.path.segments.last() else {
                 return TySrc::Unsupported("a type of an unnamed path".to_owned());
             };
             // An argument list belongs on the *last* segment — `a::B<i32>` is a
@@ -5667,11 +5702,11 @@ fn ty_src(ty: &syn::Type) -> TySrc {
             // on a segment before it (`a<i32>::B`) it names a type argument of a
             // module path, which no shape here applies.
             let last = path.path.segments.len().saturating_sub(1);
-            if path.path.segments.iter().take(last).skip(1).any(|segment| !matches!(segment.arguments, syn::PathArguments::None)) {
+            if path.path.segments.iter().take(last).any(|segment| !matches!(segment.arguments, syn::PathArguments::None)) {
                 return TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty)));
             }
-            let name = segment.ident.to_string();
-            let args = match &segment.arguments {
+            let name = last_segment.ident.to_string();
+            let args = match &last_segment.arguments {
                 syn::PathArguments::None => None,
                 syn::PathArguments::AngleBracketed(arguments) => {
                     let mut args = Vec::with_capacity(arguments.args.len());
@@ -5705,11 +5740,20 @@ fn ty_src(ty: &syn::Type) -> TySrc {
                 _ => return TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
             };
             if let Some(args) = args {
-                // A constructor is one name applied to arguments: a qualified
-                // constructor (`a::B<i32>`) is not a shape this build applies.
-                if path.path.segments.len() != 1 || path.path.leading_colon.is_some() {
+                // One name applied to arguments is `App`. A qualified name applied
+                // to arguments (`a::B<i32>`, `std::io::Result<()>`) is the same
+                // shape with the whole path as the name, resolved from the module
+                // the item is declared in. A leading `::` names an external root
+                // this build does not walk from an argument list, so it stays a
+                // refusal.
+                if path.path.leading_colon.is_some() && path.path.segments.len() != 1 {
                     return TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty)));
                 }
+                let name = if path.path.segments.len() == 1 {
+                    name
+                } else {
+                    path.path.segments.iter().map(|segment| segment.ident.to_string()).collect::<Vec<_>>().join("::")
+                };
                 return TySrc::App { name, args };
             }
             // `a::b::c` is a qualified type; resolution walks it from the module
@@ -10572,6 +10616,21 @@ mod tests {
         assert_eq!(b.fields[1].index, 1);
         assert_eq!(c.style, FieldsStyle::Unit);
         assert!(c.fields.is_empty());
+    }
+
+    #[test]
+    fn a_type_alias_parses_into_its_name_parameters_and_rhs() {
+        let parsed = parsed("type Pair<T> = (T, T);\ntype Unit = i64;\n");
+        let (a, b) = match (&parsed.items[0].data, &parsed.items[1].data) {
+            (ItemData::TypeAlias(a), ItemData::TypeAlias(b)) => (a, b),
+            other => panic!("two type aliases, got {other:?}"),
+        };
+        assert_eq!(a.name, "Pair");
+        assert_eq!(a.generics.params.iter().map(|p| p.name.clone()).collect::<Vec<_>>(), vec!["T".to_owned()]);
+        assert_eq!(a.rhs, TySrc::Tuple(vec![TySrc::Named("T".to_owned()), TySrc::Named("T".to_owned())]));
+        assert_eq!(b.name, "Unit");
+        assert!(b.generics.params.is_empty());
+        assert_eq!(b.rhs, TySrc::Int(IntTy::I64));
     }
 
     #[test]

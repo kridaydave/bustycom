@@ -53,7 +53,7 @@ use busty_store::{
 };
 use busty_syntax::{
     BoundTree, ConstTree, EnumTree, ExprKind, ExprTree, FieldsStyle, FnTree, ImplTree, ItemData, ItemTree, ModTree,
-    ParsedFile, ReceiverKind, StructTree, TraitTree, TySrc, UseLeaf, Vis,
+    ParsedFile, ReceiverKind, StructTree, TraitTree, TySrc, TypeAliasTree, UseLeaf, Vis,
 };
 
 /// The dependencies this compilation can name, in `--extern` order: the name
@@ -976,6 +976,14 @@ impl<'a> IntoIterator for &'a Methods {
 
 pub use busty_store::Intrinsic;
 
+/// One type alias: the type its right-hand side names, with the alias's own
+/// parameters standing in place as [`Ty::Param`] slots. A use site substitutes
+/// its arguments into this template with [`Resolution::subst_ty`].
+#[derive(Clone, Copy, Debug)]
+pub struct AliasDef {
+    pub rhs: Ty,
+}
+
 pub struct Resolution {
     pub modules: ModuleTree,
     /// The `core`/`std` modules this compiler ships, by id: the roots the driver
@@ -1073,6 +1081,10 @@ pub struct Resolution {
     /// Every def's generic parameters: a function's own, an ADT's, a trait's
     /// (`Self` first), or an impl's followed by a method's.
     pub generics: Table<Vec<GenericParam>>,
+    /// Every type alias's right-hand side, keyed by def: the type it names with
+    /// its parameters held as `Ty::Param` slots. A use site substitutes its
+    /// arguments into this template and interns the result.
+    pub aliases: Table<AliasDef>,
     /// One row per instantiation, the template it came from and its arguments.
     pub instances: Instances,
     /// The parameter list an instantiated body is checked against: its template's
@@ -3974,6 +3986,7 @@ fn noun_of(res: &Resolution, store: &Store, def: DefId) -> &'static str {
         Some(def_kind::STRUCT) => "struct",
         Some(def_kind::ENUM) => "enum",
         Some(def_kind::METHOD) => "method",
+        Some(def_kind::ALIAS) => "type alias",
         // A `const` and a `static` share one def kind, and rustc's `E0603` names
         // the one that was written.
         Some(def_kind::CONST) if res.statics.contains(&def) => "static",
@@ -4069,6 +4082,33 @@ impl Hoisted {
     }
 }
 
+/// Expand a use of a type alias: check the argument count against the alias's
+/// parameters, then substitute the arguments into the template its declaration
+/// built. A wrong count is rustc's `E0107`; an alias whose right-hand side never
+/// settled has already been refused where it was written, so a use of it is a
+/// silent `None` rather than a second diagnostic.
+fn expand_alias(
+    store: &mut Store,
+    res: &mut Resolution,
+    def: DefId,
+    args: &[Ty],
+    name: &str,
+    span: Span,
+    diags: &mut Diags,
+) -> Option<Ty> {
+    let arity = res.params(def).len();
+    if args.len() != arity {
+        diags.error(
+            Code::GENERIC_ARGS,
+            span,
+            format!("wrong number of type arguments for type alias `{name}`: expected {arity}, found {}", args.len()),
+        );
+        return None;
+    }
+    let row = *res.aliases.get(def)?;
+    res.subst_ty(store, row.rhs, args)
+}
+
 /// The def kind lowering writes for an item of this shape.
 fn def_kind_of(item: &ItemTree) -> u8 {
     match &item.data {
@@ -4079,6 +4119,7 @@ fn def_kind_of(item: &ItemTree) -> u8 {
         ItemData::Enum(_) => def_kind::ENUM,
         ItemData::Mod(_) => def_kind::MOD,
         ItemData::Const(_) => def_kind::CONST,
+        ItemData::TypeAlias(_) => def_kind::ALIAS,
         _ => def_kind::OTHER,
     }
 }
@@ -4211,6 +4252,17 @@ fn register_items<'a>(
             }
             // A module-level `const`/`static` is a name in the value namespace,
             // and its declared type is read once every type exists.
+            // A `type` alias names another type in the type namespace, so a
+            // `use` imports it and a path this crate writes reaches it. Its
+            // parameters, if plain, are registered at pass 2 like a struct's; the
+            // right-hand side is resolved there too (pass 4b), once every type it
+            // may name exists.
+            (ItemData::TypeAlias(a), def_kind::ALIAS) => {
+                if alias_generics_plain(&a.generics, item.span, diags) {
+                    register_type_name(store, res, module, def, &a.name, &a.visibility, item.span, diags);
+                    pending.push((def, PendingItem::TypeAlias(a), module));
+                }
+            }
             (ItemData::Const(c), def_kind::CONST) => {
                 // A constant's attributes are judged like any other item's: now
                 // that a `const`/`static` is registered, an attribute that decides
@@ -6470,6 +6522,7 @@ pub fn register(
         opaques: Vec::new(),
         statics: Vec::new(),
         generics: Table::new(),
+        aliases: Table::new(),
         instances: Instances::new(),
         instance_params: HashMap::new(),
         instantiated_from: HashMap::new(),
@@ -6618,6 +6671,10 @@ pub fn register(
             // A constant has no parameters of its own: a generic constant is a
             // construct this build refuses by name rather than guesses.
             PendingItem::Const(_) => None,
+            // A type alias's parameters are plain, and positions are what a use
+            // site substitutes by: `type Pair<A, B> = (B, A)` names them at 0 and
+            // 1 as written.
+            PendingItem::TypeAlias(a) => generic_params(store, &mut res, *module, &a.generics, None, false, diags),
         };
         if let Some(params) = params {
             if !params.is_empty() {
@@ -6808,6 +6865,67 @@ pub fn register(
             break;
         }
         remaining = next;
+    }
+
+    // 4b. Type aliases: the type each right-hand side names, with the alias's
+    //     parameters held as slots. It runs after the fields above because
+    //     `type R<T> = Result<T, Error>` instantiates an enum whose layout this
+    //     pass has just built, and to a fixpoint for the same reason a field is:
+    //     an alias may name another declared below it. An alias that names only
+    //     itself never resolves, and is refused rather than looping.
+    let mut alias_pending: Vec<(DefId, &TypeAliasTree, ModuleId)> = pending
+        .iter()
+        .filter_map(|(def, item, module)| match item {
+            PendingItem::TypeAlias(a) => Some((*def, *a, *module)),
+            _ => None,
+        })
+        .collect();
+    while !alias_pending.is_empty() {
+        let mut next: Vec<(DefId, &TypeAliasTree, ModuleId)> = Vec::new();
+        let mut resolved_any = false;
+        for (def, tree, module) in alias_pending {
+            let params = res.params(def).to_vec();
+            let scope = Scope::plain(&params, None).owned(res.nested.get(&def).copied());
+            let span = store
+                .defs
+                .get(def as usize)
+                .map(|row| Span::new(row.file, row.span_lo, 0))
+                .unwrap_or(Span::DUMMY);
+            let mut scratch = Diags::new();
+            match ty_of(store, &mut res, module, &tree.rhs, &scope, "a type alias", span, &mut scratch) {
+                Some(rhs) => {
+                    res.aliases.push(def, AliasDef { rhs });
+                    resolved_any = true;
+                }
+                None if scratch.has_errors() => {
+                    for diagnostic in scratch.items() {
+                        diags.push(diagnostic.clone());
+                    }
+                }
+                None => next.push((def, tree, module)),
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        if !resolved_any {
+            // Nothing in this batch could be built and none failed on its own
+            // terms: each names an alias that never settles, which is a cycle.
+            for (def, tree, _) in next {
+                let span = store
+                    .defs
+                    .get(def as usize)
+                    .map(|row| Span::new(row.file, row.span_lo, 0))
+                    .unwrap_or(Span::DUMMY);
+                diags.error(
+                    Code::RECURSIVE_ALIAS,
+                    span,
+                    format!("cycle detected when expanding type alias `{}`: its definition names itself", tree.name),
+                );
+            }
+            break;
+        }
+        alias_pending = next;
     }
 
     // 5. Signatures, now that `Ty` can name a struct or an enum.
@@ -7488,6 +7606,7 @@ enum PendingItem<'a> {
     Struct(&'a StructTree),
     Enum(&'a EnumTree),
     Trait(&'a TraitTree),
+    TypeAlias(&'a TypeAliasTree),
 }
 
 /// Whether a reference may point at this type: any type this build names and lays
@@ -7529,6 +7648,36 @@ fn structure_is_plain(generics: &busty_syntax::GenericsTree, span: Span, diags: 
     if let Some(text) = &generics.unsupported {
         refusal(diags, span, text);
         return false;
+    }
+    true
+}
+
+/// The alias parameter list this build implements: plain type parameters and
+/// nothing else. A bound, a `where` clause or a parameter default would change
+/// what the alias means, so a shape that writes one is refused by name rather
+/// than accepted and then ignored.
+fn alias_generics_plain(generics: &busty_syntax::GenericsTree, span: Span, diags: &mut Diags) -> bool {
+    if let Some(text) = &generics.unsupported {
+        refusal(diags, span, text);
+        return false;
+    }
+    if generics.where_clause {
+        refusal(diags, span, "a `where` clause on a type alias");
+        return false;
+    }
+    for param in &generics.params {
+        if param.is_const {
+            refusal(diags, span, &format!("the const parameter `{}` on a type alias", param.name));
+            return false;
+        }
+        if !param.bounds.is_empty() {
+            refusal(diags, span, &format!("a bound on the type alias parameter `{}`", param.name));
+            return false;
+        }
+        if param.default.is_some() {
+            refusal(diags, span, &format!("a default on the type alias parameter `{}`", param.name));
+            return false;
+        }
     }
     true
 }
@@ -9262,6 +9411,12 @@ fn ty_of(
                 .and_then(|owner| res.nested_name(store, module, name, Namespace::Type, owner));
             match declared.or_else(|| res.lookup_type(store, module, name)) {
                 Some(def) => {
+                    // An alias names a type like a struct does, but a bare use
+                    // supplies no arguments: a plain alias expands here, a generic
+                    // one is a missing-generics refusal (`expand_alias` reports it).
+                    if store.defs.get(def as usize).map(|row| row.kind) == Some(def_kind::ALIAS) {
+                        return expand_alias(store, res, def, &[], name, span, diags);
+                    }
                     let expected = res.params(def).len();
                     if expected > 0 {
                         diags.error(
@@ -9362,6 +9517,9 @@ fn ty_of(
             };
             match found {
                 Ok(def) => {
+                    if store.defs.get(def as usize).map(|row| row.kind) == Some(def_kind::ALIAS) {
+                        return expand_alias(store, res, def, &[], &segments.join("::"), span, diags);
+                    }
                     let expected = res.params(def).len();
                     if expected > 0 {
                         diags.error(
@@ -9541,10 +9699,34 @@ fn ty_of(
                     }
                 };
             }
-            let Some(def) = res.lookup_type(store, module, name) else {
+            // A qualified name applied to arguments (`std::io::Result<()>`) is
+            // resolved by its path from the module the item is declared in; a bare
+            // name from the module's own type namespace.
+            let resolved = if name.contains("::") {
+                let segments: Vec<String> = name.split("::").map(str::to_owned).collect();
+                match res.item_path(store, module, &segments, false, Namespace::Type, span) {
+                    Ok(def) => Some(def),
+                    Err(error) => {
+                        diags.error(error.code, span, format!("{}: {what}", error.message));
+                        return None;
+                    }
+                }
+            } else {
+                res.lookup_type(store, module, name)
+            };
+            let Some(def) = resolved else {
                 diags.error(Code::TYPE_NOT_FOUND, span, format!("cannot find type `{name}` in this scope: {what}"));
                 return None;
             };
+            if store.defs.get(def as usize).map(|row| row.kind) == Some(def_kind::ALIAS) {
+                // `Alias<A, B>`: resolve the arguments in the caller's scope, then
+                // substitute them into the alias's template.
+                let mut concrete = Vec::with_capacity(args.len());
+                for arg in args {
+                    concrete.push(ty_of(store, res, module, arg, scope, what, span, diags)?);
+                }
+                return expand_alias(store, res, def, &concrete, name, span, diags);
+            }
             if !matches!(store.defs.get(def as usize).map(|row| row.kind), Some(def_kind::STRUCT | def_kind::ENUM)) {
                 refusal(diags, span, &format!("`{name}` applied to type arguments (it is not a struct or an enum)"));
                 return None;
@@ -9943,7 +10125,7 @@ fn resolve_adt(
     diags: &mut Diags,
 ) -> Option<AdtDef> {
     match item {
-        PendingItem::Fn(_) | PendingItem::Trait(_) | PendingItem::Const(_) => None,
+        PendingItem::Fn(_) | PendingItem::Trait(_) | PendingItem::Const(_) | PendingItem::TypeAlias(_) => None,
         PendingItem::Struct(s) => {
             let fields = resolve_fields(store, res, module, &s.fields, scope, &format!("a field of `{}`", s.name), diags)?;
             let elements: u64 = fields.iter().map(|field| aggregate_elements(res, field.ty)).sum();
