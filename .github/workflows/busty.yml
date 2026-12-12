@@ -803,9 +803,23 @@ jobs:
           set +e
           ./scripts/gate_lanes.sh > lane-all.log 2>&1
           rc=$?
+          # Which lanes get a section at all is decided by the lane's own exit
+          # code, not by the pattern below: a green log can match it by accident
+          # (`Intrinsic::OsErrorKind` inside a compiler warning excerpt matched the
+          # `Error` alternative on a green run, 4 lines, and said nothing about
+          # anything), and a lane that died before it could print anything is the
+          # case this section most needs to name (TBE-381). A missing code reads
+          # as `?`, never as success.
           for log in lane-harness.log lane-compiler.log lane-conformance.log; do
             if [ -f "$log" ]; then
-              echo "===== $log: failures"
+              lane=${log#lane-}; lane=${lane%.log}
+              code=$(awk -F'\t' -v l="$lane" '$1 == l { print $2; found = 1 } END { if (!found) print "?" }' lane-exit.tsv 2>/dev/null)
+              [ -n "$code" ] || code="?"
+              if [ "$code" = "0" ]; then
+                echo "===== $log: ok (exit 0)"
+                continue
+              fi
+              echo "===== $log: failures (exit ${code})"
               # A lane that fails through a JSON aggregate prints no `FAIL:` line:
               # `./busty selftest --json` reports {"ran": N, "failures": M, "ok":
               # false, "detail": [...]} and the test names live in `detail`, so the
@@ -831,6 +845,18 @@ jobs:
               tail -n 60 "$log"
             fi
           done
+          # How each lane ended, and the gate's own status: the only evidence a
+          # lane that died before it could print anything leaves (TBE-381). A
+          # missing file is a fact too — it means the gate stopped before it
+          # reaped a lane, which is what a `set -u` abort at its own top level
+          # looks like. Always printed; the failure sections above stay silent on
+          # a green run.
+          echo "===== lane exit codes (gate_lanes.sh exited ${rc})"
+          if [ -f lane-exit.tsv ]; then
+            cat lane-exit.tsv
+          else
+            echo "(none recorded: the gate stopped before it reaped its lanes)"
+          fi
           [ -f lane-all.log ] && tail -n 20 lane-all.log
           # The conformance lane sends the rig's record to `conformance-run.json` and
           # only its stderr to the lane log, so a `--gate` that exits 2 leaves an empty
