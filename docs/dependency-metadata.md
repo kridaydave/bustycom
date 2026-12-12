@@ -163,6 +163,16 @@ carries a flag rustc does not have (`--test-run-directory`, `--persist-doctests`
 enough: that is rustc's own harness build, and `bustc --test src/lib.rs` still
 builds and runs the crate's unit tests.
 
+Both spellings of a document are read — `///` and `//!` line comments, and `/** */`
+and `/*! */` block comments with rustdoc's `*` gutter stripped — because a fence the
+stage cannot see is one it would report `ok` about over an empty set. Rows carry
+rustdoc's own line numbers (a block comment numbers its lines one lower than their
+physical line, measured on three shapes) and its `- compile` / `- compile fail`
+suffixes. A snippet is wrapped in `fn main` unless it declares one, and the search
+skips comments and string literals, so prose that mentions `fn main` does not lose
+the wrapper. A flag on the line that the stage does not understand — `--cfg`, a lint
+level — is refused with exit 2 and no verdict rather than silently dropped.
+
 Its fence words are rustdoc 1.99's own, measured word by word rather than assumed:
 
 - The language word is `rust`, case-sensitive; a bare fence is Rust. The *first*

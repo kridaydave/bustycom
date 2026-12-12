@@ -59,10 +59,22 @@
 //! `rust,not_an_attribute` runs. `# ` lines are compiled and not reported, and
 //! `##` is a literal `#`.
 //!
-//! What it does not collect, stated because a doc test that silently does not run
-//! is worse than one that fails: doc tests reached through `include!`,
-//! `#[doc = include_str!(..)]`, or a macro's expansion. Module files declared with
-//! `mod x;` (and `#[path = ".."] mod x;`) are followed from the root.
+//! Both of rustdoc's spellings are read — `///` / `//!` line comments and `/** */` /
+//! `/*! */` block comments, whose `*` gutter rustdoc strips — because a document
+//! this stage cannot see is one it would answer `ok` about over an empty set.
+//! Module files declared with `mod x;` (and `#[path = ".."] mod x;`) are followed
+//! from the root. A snippet is wrapped in `fn main` unless it declares one, and the
+//! search for that declaration skips comments and string literals, so prose that
+//! mentions `fn main` does not put the snippet's statements at item level.
+//!
+//! What it does not collect, stated because a doc test that silently does not run is
+//! worse than one that fails: doc tests reached through `include!`, `#[doc =
+//! include_str!(..)]`, or a macro's expansion.
+//!
+//! A flag on the line that this stage does not understand is refused (exit 2, no
+//! verdict) rather than dropped: `--cfg` and a lint level can change what a snippet
+//! compiles to, and a verdict about a differently-built program is not a weaker
+//! check.`
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -212,7 +224,7 @@ fn run_snippet(binary: &Path, flags: &Flags, snippet: &Snippet) -> Verdict {
         .clone()
         .or_else(|| binary.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."));
-    let output = match Command::new(binary).current_dir(directory).output() {
+    let output = match Command::new(binary).args(&flags.harness_args).current_dir(directory).output() {
         Ok(output) => output,
         Err(error) => return Verdict::Failed(format!("the snippet could not be run: {error}\n")),
     };
@@ -286,12 +298,17 @@ struct Flags {
     externs: Vec<String>,
     libraries: Vec<String>,
     target: Option<String>,
+    /// `--test-args`: what cargo forwards from `cargo test --quiet` and friends.
+    /// rustdoc hands these to each snippet it runs, so they are handed on too —
+    /// dropping them would change what a `test_harness` snippet prints.
+    harness_args: Vec<String>,
 }
 
 impl Flags {
-    /// The flags this stage reads. Everything else on a doc-test line is ignored,
-    /// never refused: a snippet is compiled by this compiler with the flags below,
-    /// not with the line's own.
+    /// The flags this stage reads. A flag it understands and does not need is
+    /// dropped; a flag it does not understand is refused, because a flag that can
+    /// change what a snippet means (`--cfg`, a lint level) silently ignored is a
+    /// verdict about a program the user asked to be built differently.
     fn parse(argv: &[OsString]) -> Result<Flags, String> {
         let mut source: Option<PathBuf> = None;
         let mut edition = "2015".to_owned();
@@ -299,7 +316,9 @@ impl Flags {
         let mut target = None;
         let mut externs = Vec::new();
         let mut libraries = Vec::new();
+        let mut harness_args = Vec::new();
 
+        let mut unrecognised: Vec<String> = Vec::new();
         let mut index = 0;
         while index < argv.len() {
             let arg = argv[index].to_string_lossy().into_owned();
@@ -314,6 +333,7 @@ impl Flags {
                     "--test-run-directory" => run_dir = Some(PathBuf::from(inline)),
                     "--target" => target = Some(inline),
                     "--extern" => externs.push(inline),
+                    "--test-args" => harness_args.extend(inline.split(',').map(str::to_owned)),
                     _ => {}
                 }
                 continue;
@@ -333,6 +353,9 @@ impl Flags {
                 continue;
             }
             if is_value_flag(&name) {
+                if !understood(&name) {
+                    unrecognised.push(name.clone());
+                }
                 let Some(value) = argv.get(index).map(|value| value.to_string_lossy().into_owned()) else {
                     continue;
                 };
@@ -342,13 +365,25 @@ impl Flags {
                     "--test-run-directory" => run_dir = Some(PathBuf::from(value)),
                     "--target" => target = Some(value),
                     "--extern" => externs.push(value),
+                    "--test-args" => harness_args.extend(value.split(',').map(str::to_owned)),
                     _ => {}
                 }
                 continue;
             }
             if !arg.starts_with('-') && source.is_none() && arg.ends_with(".rs") {
                 source = Some(PathBuf::from(&arg));
+            } else if arg.starts_with('-') && !understood(&name) {
+                unrecognised.push(name.clone());
             }
+        }
+        if let Some(flag) = unrecognised.first() {
+            return Err(format!(
+                "`{flag}` is not a flag this doc-test stage understands. It is refused rather than \
+                 ignored: a flag that can change what a snippet means has to take effect or be \
+                 named. The stage reads --edition, --test-run-directory, --extern, -L and --target, \
+                 and passes over rustdoc's own rendering flags and cargo's -C/--check-cfg/--color/\
+                 --error-format/--json."
+            ));
         }
 
         let source = source.ok_or_else(|| {
@@ -360,8 +395,49 @@ impl Flags {
         if !source.is_file() {
             return Err(format!("the crate root `{}` is not a file", source.display()));
         }
-        Ok(Flags { source, edition, run_dir, externs, libraries, target })
+        Ok(Flags { source, edition, run_dir, externs, libraries, target, harness_args })
     }
+}
+
+/// The flags a doc-test line may carry. Those the stage reads are in [`Flags::parse`];
+/// the rest are the ones that cannot change a snippet's meaning — rustdoc's rendering
+/// flags (a snippet is compiled, not rendered) and cargo's codegen bookkeeping.
+fn understood(name: &str) -> bool {
+    const UNDERSTOOD: [&str; 25] = [
+        "--test",
+        "--edition",
+        "--test-run-directory",
+        "--extern",
+        "-L",
+        "--target",
+        "--crate-name",
+        "--crate-type",
+        "--color",
+        "--error-format",
+        "--json",
+        "--check-cfg",
+        "--cap-lints",
+        "--test-args",
+        "--out-dir",
+        "-o",
+        "--crate-version",
+        "--document-private-items",
+        "--document-hidden-items",
+        "--output-format",
+        "--persist-doctests",
+        "--enable-index-page",
+        "--index-page",
+        "--resource-suffix",
+        "--show-type-layout",
+    ];
+    UNDERSTOOD.contains(&name)
+        || name.starts_with("-C")
+        || name.starts_with("-L")
+        // Nightly cargo adds this to lines that use a nightly rustdoc; it says
+        // nothing about a snippet.
+        || name == "-Zunstable-options"
+        || name.starts_with("--markdown-")
+        || name.starts_with("--html-")
 }
 
 /// Flags whose value is the next argument. Without this the value of `-C` or
@@ -381,6 +457,7 @@ fn is_value_flag(name: &str) -> bool {
             | "--error-format"
             | "--edition"
             | "--test-run-directory"
+            | "--test-args"
             | "--extern"
             | "--persist-doctests"
             | "--markdown-css"
@@ -419,10 +496,24 @@ fn snippets(path: &Path, display: &str, host: &str) -> Vec<Snippet> {
             let Some((attributes, warnings)) = parse_tag(&tag, host) else {
                 continue;
             };
-            let name = if inner { "-".to_owned() } else { item_name(&lines, entries[entries.len() - 1].0) };
+            let name = if inner { String::new() } else { item_name(&lines, entries[entries.len() - 1].physical) };
             let edition = split_words(&tag).iter().find_map(|word| edition_word(word)).map(str::to_owned);
             let code = body.iter().map(|line| hidden(line)).collect::<Vec<_>>().join("\n");
-            found.push(Snippet { label: format!("{display} - {name} (line {opening})"), code, attributes, edition, warnings });
+            // rustdoc marks the two tags that do not run the snippet they compiled.
+            let suffix = if attributes.compile_fail {
+                " - compile fail"
+            } else if attributes.no_run {
+                " - compile"
+            } else {
+                ""
+            };
+            // rustdoc names an inner (`//!`) fence without an item: `lib.rs - (line 1)`.
+            let label = if name.is_empty() {
+                format!("{display} - (line {opening}){suffix}")
+            } else {
+                format!("{display} - {name} (line {opening}){suffix}")
+            };
+            found.push(Snippet { label, code, attributes, edition, warnings });
         }
     }
     found
@@ -438,24 +529,76 @@ fn edition_word(word: &str) -> Option<&'static str> {
     }
 }
 
-/// Contiguous doc-comment blocks: `(inner, [(line, text)])`, where `inner` is
-/// `//!` (a module's document) rather than `///` (its next item's). An ordinary
-/// comment between two doc comments ends the block, because rustdoc reads them as
-/// two documents.
-fn doc_blocks<'a>(lines: &[&'a str]) -> Vec<(bool, Vec<(usize, &'a str)>)> {
-    let mut blocks: Vec<(bool, Vec<(usize, &'a str)>)> = Vec::new();
+/// One doc-comment line: the line a row names, the line the item is found below,
+/// and the text the fence sits in.
+struct DocLine {
+    /// rustdoc's own number for this line. A line comment is numbered by its
+    /// physical line; a `/** */` block excludes its opening delimiter, so its
+    /// lines are one lower — measured, not assumed: a fence on physical line 4 of a
+    /// block is reported at 3, and one on 10 at 9.
+    reported: usize,
+    physical: usize,
+    text: String,
+}
+
+/// Contiguous doc-comment blocks: `(inner, lines)`, where `inner` is `//!`/`/*!`
+/// (a module's document) rather than `///`/`/** */` (its next item's).
+///
+/// Both of rustdoc's spellings are read: a line comment (`///`, `//!`) and a block
+/// comment (`/** */`, `/*! */`), whose lines lose the leading `*` the way rustdoc
+/// strips it. A fence rustdoc runs must never be invisible here — a stage that
+/// collects nothing and reports `ok` is the wrong answer this whole module exists
+/// to avoid.
+fn doc_blocks(lines: &[&str]) -> Vec<(bool, Vec<DocLine>)> {
+    let mut blocks: Vec<(bool, Vec<DocLine>)> = Vec::new();
     let mut open: Option<usize> = None;
-    for (number, line) in lines.iter().enumerate() {
-        let text = line.trim_start();
+    let mut block: Option<(bool, usize)> = None;
+    for (index, raw) in lines.iter().enumerate() {
+        let physical = index + 1;
+        let text = raw.trim_start();
+        if let Some((inner, opened)) = block {
+            let closed_at = text.find("*/");
+            let content = match closed_at {
+                Some(at) => &text[..at],
+                None => text,
+            };
+            let content = strip_block_star(content);
+            // rustdoc numbers a block comment's lines one lower than their physical
+            // line, so `/**` on line 4 puts a fence on line 7 at 6. Measured on
+            // three shapes (fence on the first content line, mid-block, deep).
+            let number = physical.saturating_sub(1);
+            let _ = opened;
+            push_line(&mut blocks, &mut open, inner, DocLine { reported: number, physical, text: content });
+            if closed_at.is_some() {
+                block = None;
+            }
+            continue;
+        }
+        if let Some(rest) = text.strip_prefix("/**") {
+            // `/***/` is an empty document, and `/*** text */` is rustdoc's too.
+            if let Some(at) = rest.find("*/") {
+                let content = strip_block_star(&rest[..at]);
+                push_line(&mut blocks, &mut open, false, DocLine { reported: physical.saturating_sub(1), physical, text: content });
+            } else {
+                push_line(&mut blocks, &mut open, false, DocLine { reported: physical.saturating_sub(1), physical, text: strip_block_star(rest) });
+                block = Some((false, physical));
+            }
+            continue;
+        }
+        if let Some(rest) = text.strip_prefix("/*!") {
+            if let Some(at) = rest.find("*/") {
+                let content = strip_block_star(&rest[..at]);
+                push_line(&mut blocks, &mut open, true, DocLine { reported: physical.saturating_sub(1), physical, text: content });
+            } else {
+                push_line(&mut blocks, &mut open, true, DocLine { reported: physical.saturating_sub(1), physical, text: strip_block_star(rest) });
+                block = Some((true, physical));
+            }
+            continue;
+        }
         if text.starts_with("///") || text.starts_with("//!") {
             let inner = text.starts_with("//!");
-            match open {
-                Some(at) if blocks[at].0 == inner => blocks[at].1.push((number + 1, &text[3..])),
-                _ => {
-                    blocks.push((inner, vec![(number + 1, &text[3..])]));
-                    open = Some(blocks.len() - 1);
-                }
-            }
+            let content = text[3..].to_owned();
+            push_line(&mut blocks, &mut open, inner, DocLine { reported: physical, physical, text: content });
             continue;
         }
         if text.starts_with("//") {
@@ -466,22 +609,43 @@ fn doc_blocks<'a>(lines: &[&'a str]) -> Vec<(bool, Vec<(usize, &'a str)>)> {
     blocks
 }
 
+/// Append one doc line to the open block, or open a new one.
+fn push_line(blocks: &mut Vec<(bool, Vec<DocLine>)>, open: &mut Option<usize>, inner: bool, line: DocLine) {
+    match *open {
+        Some(at) if blocks[at].0 == inner => blocks[at].1.push(line),
+        _ => {
+            blocks.push((inner, vec![line]));
+            *open = Some(blocks.len() - 1);
+        }
+    }
+}
+
+/// A block doc comment's `*` gutter: rustdoc strips it, so `/** * assert!(x) */`
+/// holds the snippet `assert!(x)` and not `* assert!(x)`.
+fn strip_block_star(text: &str) -> String {
+    let trimmed = text.trim_start();
+    match trimmed.strip_prefix('*') {
+        Some(rest) => rest.to_owned(),
+        None => trimmed.to_owned(),
+    }
+}
+
 /// The fenced blocks a doc block holds: `(opening line, tag, body lines)`.
-fn fences<'a>(entries: &[(usize, &'a str)]) -> Vec<(usize, String, Vec<&'a str>)> {
-    let mut open: Option<(usize, String, Vec<&'a str>)> = None;
+fn fences(entries: &[DocLine]) -> Vec<(usize, String, Vec<String>)> {
+    let mut open: Option<(usize, String, Vec<String>)> = None;
     let mut found = Vec::new();
-    for (number, text) in entries {
-        let stripped = text.trim();
+    for line in entries {
+        let stripped = line.text.trim();
         match open.as_mut() {
             None => {
                 if fence_marker(stripped).is_some() {
-                    open = Some((*number, stripped[3..].trim().to_owned(), Vec::new()));
+                    open = Some((line.reported, stripped[3..].trim().to_owned(), Vec::new()));
                 }
             }
             Some((_, _, body)) => match fence_marker(stripped) {
                 // A closing fence carries nothing after its marker.
                 Some(_) if stripped[3..].trim().is_empty() => found.push(open.take().expect("open")),
-                _ => body.push(text),
+                _ => body.push(line.text.clone()),
             },
         }
     }
@@ -780,14 +944,15 @@ fn wrap(code: &str) -> String {
 }
 
 fn has_main(code: &str) -> bool {
-    let mut rest = code;
+    let blanked = code_only(code);
+    let haystack = String::from_utf8_lossy(&blanked);
+    let mut rest = haystack.as_ref();
     while let Some(at) = rest.find("fn") {
         let after_open = rest[at + 2..].trim_start();
-        if after_open.starts_with("main") {
-            let tail = &after_open[4..];
-            let boundary = tail.chars().next().is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+        if let Some(tail) = after_open.strip_prefix("main") {
+            let boundary = tail.chars().next().is_none_or(|character| !(character.is_alphanumeric() || character == '_'));
             let before = rest[..at].chars().next_back();
-            let opens_item = before.is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+            let opens_item = before.is_none_or(|character| !(character.is_alphanumeric() || character == '_'));
             if boundary && opens_item {
                 return true;
             }
@@ -795,6 +960,113 @@ fn has_main(code: &str) -> bool {
         rest = &rest[at + 2..];
     }
     false
+}
+
+/// `code` with comments and string literals blanked to spaces, newlines kept.
+///
+/// `fn main` written in a snippet's prose — `// the fn main below is yours`, or
+/// `let s = "fn main() {}";` — is not an entry point, and treating it as one skips
+/// the `fn main` wrapper and leaves the snippet's statements at item level. Rustdoc
+/// passes that snippet; a stage that reports it failed is a verdict about a program
+/// rustdoc accepted.
+fn code_only(code: &str) -> Vec<u8> {
+    let bytes = code.as_bytes();
+    let mut out = bytes.to_vec();
+    let mut index = 0;
+    let mut depth = 0usize;
+    while index < bytes.len() {
+        if depth > 0 {
+            if bytes[index] == b'*' && bytes.get(index + 1) == Some(&b'/') {
+                depth -= 1;
+                out[index] = b' ';
+                out[index + 1] = b' ';
+                index += 2;
+            } else if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'*') {
+                depth += 1;
+                out[index] = b' ';
+                out[index + 1] = b' ';
+                index += 2;
+            } else {
+                if bytes[index] != b'\n' {
+                    out[index] = b' ';
+                }
+                index += 1;
+            }
+            continue;
+        }
+        match bytes[index] {
+            b'/' if bytes.get(index + 1) == Some(&b'/') => {
+                while index < bytes.len() && bytes[index] != b'\n' {
+                    out[index] = b' ';
+                    index += 1;
+                }
+            }
+            b'/' if bytes.get(index + 1) == Some(&b'*') => {
+                depth = 1;
+                out[index] = b' ';
+                out[index + 1] = b' ';
+                index += 2;
+            }
+            b'r' | b'b' if raw_string_hashes(bytes, index).is_some() => {
+                let (start, hashes) = raw_string_hashes(bytes, index).expect("checked");
+                let mut cursor = start;
+                while cursor < bytes.len() {
+                    out[cursor] = b' ';
+                    if bytes[cursor] == b'"' && closes_raw_string(bytes, cursor + 1, hashes) {
+                        out[cursor] = b' ';
+                        cursor += 1 + hashes;
+                        break;
+                    }
+                    cursor += 1;
+                }
+                index = cursor;
+            }
+            b'"' => {
+                out[index] = b' ';
+                index += 1;
+                while index < bytes.len() {
+                    if bytes[index] == b'\\' {
+                        out[index] = b' ';
+                        if index + 1 < bytes.len() {
+                            out[index + 1] = b' ';
+                        }
+                        index += 2;
+                        continue;
+                    }
+                    let closed = bytes[index] == b'"';
+                    out[index] = b' ';
+                    index += 1;
+                    if closed {
+                        break;
+                    }
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    out
+}
+
+/// `Some((index of the opening quote, hashes))` when a raw string starts here.
+fn raw_string_hashes(bytes: &[u8], index: usize) -> Option<(usize, usize)> {
+    let mut cursor = index;
+    if bytes[cursor] == b'b' {
+        cursor += 1;
+    }
+    if bytes.get(cursor) != Some(&b'r') {
+        return None;
+    }
+    cursor += 1;
+    let mut hashes = 0;
+    while bytes.get(cursor) == Some(&b'#') {
+        hashes += 1;
+        cursor += 1;
+    }
+    (bytes.get(cursor) == Some(&b'"')).then_some((cursor, hashes))
+}
+
+fn closes_raw_string(bytes: &[u8], index: usize, hashes: usize) -> bool {
+    (0..hashes).all(|offset| bytes.get(index + offset) == Some(&b'#'))
 }
 
 /// Compile one snippet: the executable, or `None` with the diagnostics kept in the

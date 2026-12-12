@@ -282,6 +282,25 @@ DOC_LIB = (
     # Whitespace separates words as a comma does. A fixture with only
     # comma-separated tags cannot see a stage that drops the space form, and a
     # dropped Rust fence is the defect this stage exists to remove.
+    # A block doc comment is a document too. A stage that reads only `///` collects
+    # nothing here and answers `ok` over an empty set, which is the failure this
+    # stage exists to remove rather than a pass.
+    "/**\n"
+    " * A block document, whose `*` gutter rustdoc strips.\n"
+    " *\n"
+    " * ```\n"
+    " * assert_eq!(4 + 4, 8);\n"
+    " * ```\n"
+    " */\n"
+    # `fn main` in a snippet's prose is not the snippet's entry point: rustdoc wraps
+    # the statements in `main`, and a stage that skips the wrap puts them at item
+    # level and reports rustdoc's passing snippet as a failure.
+    "/// Prose that mentions `fn main` does not make the snippet its owner.\n"
+    "/// ```\n"
+    "/// // fn main would go here, but this snippet has none\n"
+    "/// let s = \"fn main() {}\";\n"
+    "/// assert!(!s.is_empty());\n"
+    "/// ```\n\n"
     "/// Space-separated words are words to rustdoc.\n"
     "/// ```rust no_run\n/// let _path = \"https://example.invalid/space\";\n/// ```\n\n"
     "/// In the other order.\n"

@@ -645,9 +645,9 @@ fn a_rustdoc_doc_test_line_runs_every_fence() {
     assert!(stdout.contains("running 3 tests"), "one row per fence:\n{stdout}");
     // rustdoc names a row by the crate root as the line gave it, so the path here
     // is the absolute one this test passed.
-    assert!(stdout.contains(" - - (line 1) ... ok"), "the inner `//!` fence runs:\n{stdout}");
+    assert!(stdout.contains(" - (line 1) ... ok"), "the inner `//!` fence runs, named as rustdoc names it:\n{stdout}");
     assert!(stdout.contains(" - add (line 7) ... ok"), "an item's fence runs:\n{stdout}");
-    assert!(stdout.contains(" - add (line 11) ... ok"), "a `no_run` fence compiles and does not run:\n{stdout}");
+    assert!(stdout.contains(" - add (line 11) - compile ... ok"), "a `no_run` fence compiles and carries rustdoc's suffix:\n{stdout}");
     assert!(stdout.contains("test result: ok. 3 passed; 0 failed"), "rustdoc's summary line:\n{stdout}");
 
     // And a fence that asserts something false fails the stage, with cargo's own
@@ -752,5 +752,118 @@ fn a_doc_test_line_without_a_source_root_reports_no_verdict() {
     assert_eq!(code, Some(2), "the stage cannot run:\n{stderr}");
     assert!(stdout.is_empty(), "and reports no verdict:\n{stdout}");
     assert!(stderr.contains("no source root"), "the refusal names what is missing:\n{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A block doc comment (`/** */`) is a document rustdoc reads, so the stage must
+/// read it too. Both directions are pinned: the fence runs, and a wrong one fails.
+/// A stage that collects nothing here answers `ok` over an empty set, which is the
+/// one answer worse than a failure.
+#[test]
+fn a_block_doc_comment_fence_runs_and_can_fail() {
+    let dir = scratch("doctest-block-comment");
+    std::fs::create_dir_all(dir.join("out")).expect("an output directory");
+    std::fs::write(
+        dir.join("b.rs"),
+        "/**\n\
+         * Adds, in a block doc comment.\n\
+         *\n\
+         * ```\n\
+         * assert_eq!(2 + 2, 4);\n\
+         * ```\n\
+         */\n\
+         pub fn add(a: i64, b: i64) -> i64 { a + b }\n",
+    )
+    .expect("the crate");
+    let (code, stdout, stderr) = run(&[
+        "--edition=2024".as_ref(),
+        "--test".as_ref(),
+        dir.join("b.rs").as_os_str(),
+        "--test-run-directory".as_ref(),
+        dir.as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "a `/** */` fence runs:\n{stderr}{stdout}");
+    assert!(stdout.contains("running 1 tests"), "it is collected, not skipped:\n{stdout}");
+    // A block comment numbers its lines one lower than their physical line, which
+    // is rustdoc's own numbering: this fence is on physical line 4 and is reported at 3.
+    assert!(stdout.contains(" - add (line 3) ... ok"), "one row, named as rustdoc names it:\n{stdout}");
+
+    // The same fence, wrong: a stage that never saw it would report zero tests ok.
+    std::fs::write(
+        dir.join("b.rs"),
+        "/**\n\
+         * ```\n\
+         * assert_eq!(2 + 2, 5);\n\
+         * ```\n\
+         */\n\
+         pub fn add(a: i64, b: i64) -> i64 { a + b }\n",
+    )
+    .expect("the crate");
+    let (code, stdout, _) = run(&[
+        "--edition=2024".as_ref(),
+        "--test".as_ref(),
+        dir.join("b.rs").as_os_str(),
+        "--test-run-directory".as_ref(),
+        dir.as_os_str(),
+    ]);
+    assert_eq!(code, Some(1), "a wrong block fence fails the stage:\n{stdout}");
+    assert!(
+        stdout.contains("test result: FAILED. 0 passed; 1 failed"),
+        "and is counted, not answered `ok. 0 passed`:\n{stdout}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `fn main` in a snippet's prose or in a string is not the snippet's entry point.
+/// Skipping the wrapper there leaves ordinary statements at item level, so the
+/// stage reports a failure for a snippet rustdoc runs.
+#[test]
+fn a_fence_whose_prose_mentions_main_is_still_wrapped() {
+    let dir = scratch("doctest-main-in-prose");
+    std::fs::create_dir_all(dir.join("out")).expect("an output directory");
+    std::fs::write(
+        dir.join("m.rs"),
+        "/// The prose names an entry point this snippet does not have.\n\
+         /// ```\n\
+         /// // the fn main below is yours, not this snippet's\n\
+         /// let s = \"fn main() {}\";\n\
+         /// assert_eq!(s.len(), 12);\n\
+         /// ```\n\
+         pub fn prose() -> i64 { 1 }\n",
+    )
+    .expect("the crate");
+    let (code, stdout, stderr) = run(&[
+        "--edition=2024".as_ref(),
+        "--test".as_ref(),
+        dir.join("m.rs").as_os_str(),
+        "--test-run-directory".as_ref(),
+        dir.as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "statements are wrapped in `main`:\n{stderr}{stdout}");
+    assert!(stdout.contains("test result: ok. 1 passed"), "and the row passes:\n{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A flag the stage does not understand is refused, never dropped: `--cfg` can
+/// change what a snippet compiles to, so ignoring it would report a verdict about a
+/// program built differently from what the line asked for.
+#[test]
+fn an_ununderstood_doc_test_flag_is_refused() {
+    let dir = scratch("doctest-unknown-flag");
+    std::fs::create_dir_all(dir.join("out")).expect("an output directory");
+    std::fs::write(dir.join("f.rs"), "/// ```\n/// assert!(true);\n/// ```\npub fn f() -> i64 { 1 }\n")
+        .expect("the crate");
+    let (code, stdout, stderr) = run(&[
+        "--edition=2024".as_ref(),
+        "--test".as_ref(),
+        dir.join("f.rs").as_os_str(),
+        "--test-run-directory".as_ref(),
+        dir.as_os_str(),
+        "--cfg".as_ref(),
+        "docsrs".as_ref(),
+    ]);
+    assert_eq!(code, Some(2), "nothing was measured:\n{stderr}");
+    assert!(stderr.contains("`--cfg` is not a flag this doc-test stage understands"), "the flag is named:\n{stderr}");
+    assert!(stdout.is_empty(), "and no verdict is reported:\n{stdout}");
     let _ = std::fs::remove_dir_all(&dir);
 }
