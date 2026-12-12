@@ -29,6 +29,11 @@ on:
         type: boolean
         default: false
         required: false
+      in_process:
+        description: "run the `in-process` job, which builds the compiler with the `llvm` feature and needs LLVM 23 headers on the runner"
+        type: boolean
+        default: false
+        required: false
 
 # One comparison per branch: two runs of the same commit must never share a box.
 concurrency:
@@ -255,11 +260,18 @@ jobs:
     # The check is what keeps the in-process path real: it builds the compiler with
     # the feature and holds the whole conformance corpus to rustc with that binary.
     # The default (subprocess) build is unchanged and its own bar stays `selftest`.
-    # Disabled while `poopmachine` is offline: it needs LLVM 23 headers, and hosted
-    # `ubuntu-24.04` ships LLVM 18. Restoring the check is these two lines:
+    #
+    # Off a pull request while `poopmachine` is offline: it needs LLVM 23 headers, and
+    # hosted `ubuntu-24.04` ships LLVM 18. `if: false` parked it, which is a check
+    # nobody can run and nobody can see: it reads as coverage in the file and as
+    # `skipped` in the check list, and that is how "no pull request runs the
+    # conformance corpus" came to be believed while `selftest` was running it. A
+    # dispatch input is the honest form of parked — reachable on a box that has the
+    # headers, absent from every pull request, and visibly its own job when it runs.
+    # Restoring PR-time gating is two lines, once the workers are back:
     # `if: github.event_name == 'pull_request'` and
     # `runs-on: ${{ github.event_name == 'pull_request' && fromJSON('["self-hosted","poopmachine"]') || 'ubuntu-24.04' }}`
-    if: false
+    if: github.event_name == 'workflow_dispatch' && inputs.in_process
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
