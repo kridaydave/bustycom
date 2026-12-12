@@ -50,8 +50,45 @@ directory of the file that writes the invocation. An unreachable file is an erro
 because neither compiler would compile it and the case would count a file it never
 read. The `include!(concat!(env!("OUT_DIR"), …))` shape cannot be a case: the rig
 writes no build script, so no `OUT_DIR` exists to fold. A case directory holds
-`.rs` files and the directories its modules live in, and nothing else. One directory
-is one case, whatever it holds.
+`.rs` files and the directories its modules live in, and nothing else — except, when
+it stages a layout the rig cannot write for it, one `Cargo.toml`. One directory is
+one case, whatever it holds.
+
+### A case that stages its own layout
+
+The staging above is the rig's, and it fixes two things: the crate root is
+`src/main.rs`, and every file lands under `src/`. A case that ships a `Cargo.toml`
+at its own root takes the layout over: cargo reads that manifest instead of the one
+the rig generates, the crate root is the file its `[[bin]] path` names — and that is
+the file the header is read from and the `mod` and `include!` paths are resolved
+from — and every file the case ships lands at the path it holds, so `other/entry.rs`
+stays `other/entry.rs`:
+
+```
+corpus/crate/bin_root_outside_src/
+├── Cargo.toml         `[[bin]] path = "other/entry.rs"`
+├── b.rs               a decoy beside the package root, which neither compiler may read
+└── other/
+    ├── entry.rs       the header, then `mod b; fn main() { … }`
+    └── b.rs           the module `mod b;` is
+```
+
+A file no declaration reaches is allowed here, and it is the point: a decoy at a path
+a wrong resolution rule would pick is what tells the case that the compiler read the
+right file. The manifest must name exactly one `[[bin]] path` and the case must ship
+that file. A case that ships no manifest keeps the layout above exactly — the
+generated `Cargo.toml` and the `src/` staging included.
+
+The manifest is trusted as written, and nothing outside the case is checked: a
+`[dependencies]` entry with a `path`, a `[patch]` section, a `[lib] path` and a
+`[package] build` script are followed wherever they point, so a case can build against
+a crate that lives outside its own directory and can cause a script of its own to run.
+The script runs before the crate is compiled and its effects — the environment it sets,
+the files it writes — are the case's, which is not a wider trust boundary but a wider
+statement than "a case's binary is run": a case is code this rig executes, earlier than
+its binary does. A `.rs` file the case holds is staged at the path it holds even when
+it is a symbolic link, and the bytes it points at are what the crate compiles, which
+is the reading module files have always had.
 
 Nothing under `corpus/` is invisible. A `.rs` file anywhere but
 `corpus/<category>/<name>.rs` or inside `corpus/<category>/<name>/` — at the root, or
@@ -59,7 +96,8 @@ one directory too deep — is an error, and so is any other file in the tree exc
 `README.md` at `corpus/` or at a category directory: a case saved as `case.rs.bak` or
 a stray note is a corpus whose contents are only partly counted. A case directory is
 stricter still — it holds the `.rs` files of one crate and the directories its
-modules live in, and nothing else, not even a `README.md`. An unknown key, a key declared twice, a key the
+modules live in, and nothing else, not even a `README.md`, except the optional
+`Cargo.toml` above. An unknown key, a key declared twice, a key the
 `kind` cannot use, and a quoted value that is not a JSON string are errors too.
 
 | key | required | what it is |

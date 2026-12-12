@@ -438,31 +438,25 @@ fn parse_instr(s: &str) -> Result<Instr, String> {
         let def = segs[1].trim().strip_prefix("label ").map(label_name).ok_or("switch def")?;
         let rb = rest.rfind(']').unwrap_or(rest.len());
         let cases_s = &rest[lb+1..rb];
+        // A case is `<ty> <key>, label %<label>`, and LLVM puts the comma
+        // between a case's key and its label rather than between cases:
+        // `[ i32 0, label %a i32 1, label %b ]`. Reading the key and then
+        // looking for `label` without allowing that comma found no case at all,
+        // which lowered a disjoint enum's tag switch as "always default" — the
+        // drop-glue arms were emitted and never branched to, so an enum's
+        // payload was never dropped.
         let mut cases = Vec::new();
-        for part in split_top(cases_s, ',') {
-            // part may contain multiple "i32 K label %l" chunks separated by space (emitter puts no comma between cases? LLVM: "i32 0, label %d2 i32 1, label %d3" inside brackets comma-separated pairs)
-            let toks: Vec<&str> = part.trim().split_whitespace().collect();
-            // handled below by regex-free scan
-            let _ = toks;
-            let p = part.trim();
-            // p like "i32 0" then label in next comma-part; easier: scan whole cases_s with manual parser
-            let _ = p;
-        }
-        // manual scan
-        let mut i = 0usize; let b = cases_s.as_bytes();
-        while i < b.len() {
-            while i < b.len() && (b[i] as char).is_whitespace() { i+=1; }
-            if i>=b.len() { break; }
-            // skip type token
-            while i<b.len() && !(b[i] as char).is_whitespace() { i+=1; }
-            while i<b.len() && (b[i] as char).is_whitespace() { i+=1; }
-            let st=i;
-            while i<b.len() && ((b[i] as char).is_ascii_digit() || b[i]==b'-') { i+=1; }
-            let num: i128 = cases_s[st..i].parse().unwrap_or(0);
-            while i<b.len() && (b[i] as char).is_whitespace() { i+=1; }
-            if cases_s[i..].starts_with("label") { i+=5; while i<b.len() && (b[i] as char).is_whitespace() {i+=1;} let ls=i; while i<b.len() && !(b[i] as char).is_whitespace() && b[i]!=b',' {i+=1;} let lab = label_name(&cases_s[ls..i]); cases.push((num, lab)); }
-            while i<b.len() && b[i]!=b',' && !(b[i] as char).is_ascii_alphabetic() { i+=1; }
-            if i<b.len() && b[i]==b',' { i+=1; }
+        let mut at = cases_s.trim_start();
+        while !at.is_empty() {
+            let after_type = at.find(char::is_whitespace).ok_or_else(|| format!("switch case {at:?} has no key"))?;
+            at = at[after_type..].trim_start();
+            let key_end = at.find(|c: char| c == ',' || c.is_whitespace()).unwrap_or(at.len());
+            let key: i128 = at[..key_end].parse().map_err(|_| format!("switch key {:?}", &at[..key_end]))?;
+            let after_key = at[key_end..].trim_start().strip_prefix(',').ok_or_else(|| format!("switch case {at:?} has no label"))?;
+            let after_label = after_key.trim_start().strip_prefix("label").ok_or_else(|| format!("switch case {at:?} has no label"))?.trim_start();
+            let name_end = after_label.find(|c: char| c == ',' || c.is_whitespace()).unwrap_or(after_label.len());
+            cases.push((key, label_name(&after_label[..name_end])));
+            at = after_label[name_end..].trim_start();
         }
         return Ok(Instr::Switch{ ty, val: op, def, cases });
     }
@@ -2108,12 +2102,23 @@ fn lower_br(ctx: &mut FnCtx, cond: Option<&Operand>, t: &str, f: Option<&str>) -
 }
 fn lower_switch(ctx: &mut FnCtx, ty: &Ty, val: &Operand, def: &str, cases: &[(i128,String)]) -> Result<(),String> {
     let from = ctx.cur_block.clone();
-    ctx.load_val(val, &Ty::I64);
+    // The value is read at its own width, and each key is masked to that width
+    // before the compare. A slot holds one word whatever the type, so an
+    // eight-byte read of an `i32` tag carries the payload's first bytes with it
+    // and no case matches: `enum Pair { M(B), N(B) }` holding `N(B(4))` read
+    // `4294967297` and fell to the default, which is how a dropped enum's drop
+    // glue reached no arm at all. Keys are compared as the bits the IR means,
+    // so a negative key at a narrow width is its two's complement there, and a
+    // key wider than 32 bits is not truncated.
+    let bits = match ty.bits() { 0 => 64, bits => bits };
+    let mask: u64 = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+    ctx.load_val(val, ty);
     ctx.asm.mov_r64_r64(R11, RAX);
     let mut targets: Vec<String> = Vec::new();
     for (v,lab) in cases {
         ctx.asm.mov_r64_r64(RAX, R11);
-        ctx.asm.cmp_r64_imm32(RAX, *v as i32);
+        ctx.asm.mov_r64_imm64(RCX, (*v as u64) & mask);
+        ctx.asm.cmp_r64_r64(RAX, RCX);
         let tl = format!("{}.phi_to_{}", from, sanitize_label(lab));
         ctx.asm.jcc_label(cc_e(), &tl);
         targets.push(lab.clone());

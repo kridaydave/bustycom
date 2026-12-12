@@ -358,6 +358,14 @@ class CorpusTest(unittest.TestCase):
         self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
         self.assertIn("no such file", json.loads(result.stdout)["problems"][0].lower())
 
+    def test_a_relative_bustc_is_refused_rather_than_read_as_nocode(self):
+        """`cargo` runs in the staged crate's directory, so a relative `RUSTC=` names
+        nothing there: every case reads `nocode`, which is a broken invocation wearing
+        the shape of a broken compiler. The rig refuses it by name instead."""
+        result = run("--run", "--bustc", os.path.join("compiler", "target", "debug", "bustc"))
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("relative path", json.loads(result.stdout)["problems"][0])
+
     def test_a_bare_exit_token_is_told_to_be_an_integer(self):
         with self.assertRaises(conformance.CaseError) as caught:
             conformance.parse_value("exit", "zero")
@@ -490,7 +498,7 @@ class CorpusTest(unittest.TestCase):
                         "fn main() {}\n")
             with open(os.path.join(case, "leaf.rs"), "w") as f:
                 f.write('pub fn label() -> &\'static str {\n    "leaf"\n}\n')
-            staged = dict(conformance.case_files(case))
+            staged = dict(conformance.case_files(case)[2])
         self.assertEqual(sorted(staged), ["leaf.rs"])
 
     def test_an_orphan_beside_a_declared_module_names_the_case(self):
@@ -527,7 +535,7 @@ class CorpusTest(unittest.TestCase):
                 f.write("mod leaf;\n")
             with open(os.path.join(case, "a", "main", "leaf.rs"), "w") as f:
                 f.write("pub fn leaf() {}\n")
-            staged = dict(conformance.case_files(case))
+            staged = dict(conformance.case_files(case)[2])
         self.assertEqual(
             sorted(staged), ["a.rs", "a/main.rs", "a/main/leaf.rs"]
         )
@@ -565,6 +573,54 @@ class CorpusTest(unittest.TestCase):
                     for name in names
                 )
         self.assertEqual(written, ["main.rs", os.path.join("shapes", "mod.rs"), os.path.join("shapes", "point.rs")])
+
+    def test_a_case_that_ships_a_manifest_is_staged_at_its_own_paths(self):
+        """A case that ships a `Cargo.toml` owns its layout: the crate root is the
+        file its `[[bin]] path` names, every file lands at the path the case holds it
+        at, and a file no declaration reaches is the decoy the case exists to tell
+        apart from the module a wrong rule would pick."""
+        with tempfile.TemporaryDirectory() as corpus:
+            case = os.path.join(corpus, "crate", "outside")
+            os.makedirs(os.path.join(case, "other"))
+            with open(os.path.join(case, "Cargo.toml"), "w") as f:
+                f.write('[package]\nname = "outside"\nversion = "0.0.0"\nedition = "2024"\n\n'
+                        '[[bin]]\nname = "outside"\npath = "other/entry.rs"\n\n[workspace]\n')
+            with open(os.path.join(case, "other", "entry.rs"), "w") as f:
+                f.write('// kind = "pass"\n// stdout = "beside\\n"\n// exit = 0\n// ---\n'
+                        "mod b;\n\nfn main() { println!(\"{}\", b::VALUE); }\n")
+            with open(os.path.join(case, "other", "b.rs"), "w") as f:
+                f.write('pub const VALUE: &str = "beside";\n')
+            with open(os.path.join(case, "b.rs"), "w") as f:
+                f.write('pub const VALUE: &str = "by the package root";\n')
+            cases, _ = conformance.load_corpus(corpus)
+            with tempfile.TemporaryDirectory() as work:
+                staged = conformance.stage(cases[0], work)
+                written = sorted(
+                    os.path.relpath(os.path.join(root, name), staged)
+                    for root, _, names in os.walk(staged)
+                    for name in names
+                    if "target" not in root
+                )
+        self.assertEqual(cases[0]["root"], os.path.join("other", "entry.rs"))
+        self.assertEqual(written, sorted(["Cargo.toml", os.path.join("other", "entry.rs"),
+                                          os.path.join("other", "b.rs"), "b.rs"]))
+
+    def test_a_manifest_naming_a_root_the_case_does_not_ship_is_an_error(self):
+        """The root is read from the manifest, so a manifest naming a file nothing
+        wrote is a case no compiler would build — and saying that is the difference
+        between a broken case and a case with no source."""
+        with tempfile.TemporaryDirectory() as corpus:
+            case = os.path.join(corpus, "crate", "outside")
+            os.makedirs(case)
+            with open(os.path.join(case, "Cargo.toml"), "w") as f:
+                f.write('[package]\nname = "outside"\nversion = "0.0.0"\nedition = "2024"\n\n'
+                        '[[bin]]\nname = "outside"\npath = "other/entry.rs"\n\n[workspace]\n')
+            with open(os.path.join(case, "main.rs"), "w") as f:
+                f.write('// kind = "pass"\n// stdout = ""\n// exit = 0\n// ---\nfn main() {}\n')
+            with self.assertRaises(conformance.CaseError) as caught:
+                conformance.load_corpus(corpus)
+        self.assertIn("other/entry.rs", str(caught.exception))
+        self.assertIn("does not ship", str(caught.exception))
 
     def test_a_directory_named_like_a_case_is_an_error(self):
         with tempfile.TemporaryDirectory() as corpus:
