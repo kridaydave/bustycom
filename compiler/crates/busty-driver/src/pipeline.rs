@@ -2843,9 +2843,16 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     let mut drops_seen = resolution.layouts.len();
     let mut builtin_index: busty_codegen::ByDef<busty_store::BuiltinAdt> =
         resolution.builtin_adts().into_iter().map(|row| (row.def, row)).collect();
+    // Only the instantiations codegen can ask about: an ADT's (the `BTreeEntry`
+    // emitters read a key and a value type) and an intrinsic instance's
+    // (`size_of`/`align_of` read the type they were instantiated at). A function
+    // instantiation nothing reads the arguments of was ~3.7 MB of a
+    // `ByDef<Vec<Ty>>` at `tier:100k`: one allocation and one row per instance for
+    // a lookup no emitter makes.
     let mut instance_args_index: busty_codegen::ByDef<Vec<Ty>> = resolution
         .instances
         .iter()
+        .filter(|row| instance_args_are_read(stored_def_kind(&s.store, row.def), intrinsics_index.get(row.template).is_some()))
         .map(|row| (row.def, row.args.to_vec()))
         .collect();
     let mut drops_index: busty_codegen::ByDef<busty_store::DefId> = resolution
@@ -3143,7 +3150,9 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // layouts registered since the last item. The tables themselves are
         // read-only inputs to codegen, so hoisting them changes no answer.
         for row in resolution.instances.rows_since(codegen_instances_seen) {
-            instance_args_index.push(row.def, row.args.to_vec());
+            if instance_args_are_read(stored_def_kind(&s.store, row.def), intrinsics_index.get(row.template).is_some()) {
+                instance_args_index.push(row.def, row.args.to_vec());
+            }
             if let Some(kind) = builtin_kind_of_template(&resolution, row.template) {
                 let row_builtin = busty_store::BuiltinAdt { def: row.def, kind, args: row.args.to_vec() };
                 builtin_index.push(row.def, row_builtin);
@@ -4019,6 +4028,23 @@ fn symbol_prefix(inv: &Invocation) -> String {
         });
     }
     prefix
+}
+
+/// The kind the def row carries, and `OTHER` for a def the store does not hold.
+fn stored_def_kind(store: &Store, def: DefId) -> u8 {
+    store.defs.get(def as usize).map(|row| row.kind).unwrap_or(def_kind::OTHER)
+}
+
+/// Whether codegen can ever ask for one instantiation's type arguments.
+///
+/// Two emitters read them and no others: `core::mem`'s `size_of`/`align_of`, which
+/// answer from the type the call was instantiated at, and the `BTreeEntry`
+/// emitters, which read a key and a value type from an ADT instantiation. A
+/// function or method instantiation that is not one of those intrinsics has no
+/// reader, so its arguments are not kept: at `tier:100k` they were all but a few
+/// hundred of ~38,000 instance rows.
+fn instance_args_are_read(kind: u8, template_is_intrinsic: bool) -> bool {
+    template_is_intrinsic || !matches!(kind, def_kind::FN | def_kind::METHOD)
 }
 
 fn bodies_without_objects(
