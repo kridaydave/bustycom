@@ -835,16 +835,23 @@ because they are runtime behaviour this layer deliberately does not implement:
   (`refusals/for_over_mut_slice.rs`). `[v; N]` needs `Copy` — rustc's `E0277` —
   and no struct in this build derives it, so a struct repeat is refused with
   rustc's code; a repeat of a scalar is the supported form.
-- **Indexing shapes this build does not carry.** A range used as a value
-  (`let r = 0..3;`), a `for` over a `RangeFrom` (`for i in n..`), an empty array
-  literal (`let e: [i32; 0] = [];`) and an index into a temporary
+- **Indexing shapes this build does not carry.** A `for` over a `RangeFrom` or a
+  `RangeTo` (`for i in n..`), a `for` over a range *value* (`let r = 0..3; for i in
+  r`), an empty array literal (`let e: [i32; 0] = [];`) and an index into a
+  temporary
   (`[1, 2, 3][0]`) are refused by name where rustc accepts them; an assignment to
   a field of an indexed value (`ps[0].x = 5`) is refused the same way
   (`refusals/indexed_field_assign.rs`), because a place here projects through
   fields and arrays, not through both at once, and a *borrow* of an element
   (`&ps[0]`, `&mut a[0]`) is refused the same way
   (`refusals/borrow_of_indexed_place.rs`) where rustc reads the element through
-  the borrow: borrow the array and index through the slice instead. A non-`Copy`
+  the borrow: borrow the array and index through the slice instead. A range
+  *value* is carried since `core::ops` declares the six range structs, `Bound<T>`
+  and the `RangeBounds<T>` trait with its `start_bound`/`end_bound` impls (a
+  generic function bounded by `RangeBounds<usize>` takes every form, and the
+  bound's argument settles an unsuffixed literal's element type the way rustc's
+  inference does); the reading that is still refused is iterating one, because a
+  `for` here is the lowering and not a call through `IntoIterator`. A non-`Copy`
   struct read out of an
   array (`let p = ps[0]`) is a *copy* here where rustc's `E0508` refuses to move
   one out, and an index or a range bound that is not `usize` (for one, `a[k]` or `&s[0..k]` with

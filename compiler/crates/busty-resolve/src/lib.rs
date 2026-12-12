@@ -2247,7 +2247,12 @@ impl Resolution {
                 Some(Ty::App(id)) => Ty::AppRef { app: id, mutable },
                 Some(Ty::Param(index)) => Ty::ParamRef { index, mutable },
                 Some(Ty::GenVar(var)) => Ty::GenRef { var, mutable },
-                _ => ty,
+                // A number and a `bool` are referenceable here, as `Ty::PrimRef`:
+                // the same rule `subst_ty` already applies to a body's types, so a
+                // method that answers `&T` answers `&usize` at `T = usize` instead
+                // of leaving the caller holding an open parameter.
+                Some(other) => ElemTy::of(other).map_or(ty, |elem| Ty::PrimRef { elem, mutable }),
+                None => ty,
             },
             Ty::AppRef { app, mutable } => match self.apps.get(app as usize).map(|(d, a)| (*d, a.to_vec())) {
                 Some((def, app_args)) => {
@@ -4632,7 +4637,21 @@ fn register_floor(store: &mut Store, res: &mut Resolution) {
             }
         };
         for name in children {
-            if res.child(store, root, name).is_some() || res.imports_name(root, name) {
+            // `core::ops` is a module the spliced floor source declares and this
+            // build fills one item at a time: the ten arithmetic traits are *rows*
+            // materialised on demand rather than items, and the range surface is
+            // declared beside them. So a name inside it that is not built is a
+            // surface this build still owes the crate — `impl core::ops::Index for
+            // S` is refused by name, not reported as a trait rustc does not have.
+            // The other declared modules (`core::mem`, `core::fmt`) ship their
+            // items, and a name missing there stays the ordinary unresolved import.
+            if let Some(child) = res.child(store, root, name).map(|child| child.module) {
+                if *name == "ops" {
+                    res.floor.push(child);
+                }
+                continue;
+            }
+            if res.imports_name(root, name) {
                 continue;
             }
             let child = push_floor_module(res, root, name);

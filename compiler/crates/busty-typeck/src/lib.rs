@@ -7561,6 +7561,70 @@ self.is_place(base)
         Ok(Some(TExpr { ty: Ty::Vec { elem }, span, kind: TExprKind::VecOnce { value: Box::new(value) } }))
     }
 
+    /// A zero-sized argument this build cannot pass. A parameter is passed by
+    /// value, and a zero-sized ADT has no register for one — the LLVM arm renders
+    /// the parameter as `void` and LLVM rejects the module. Resolve already refuses
+    /// a *declared* zero-sized parameter by name (`anstyle`'s `Reset`); this is the
+    /// same rule at the call an instantiation brings it in at, which the declared
+    /// signature cannot see: `fn show<R>(range: R)` is honest for every `R` except
+    /// the one a range literal `..` supplies.
+    fn refuse_zero_sized_argument(&mut self, shape: &FnSig, span: Span) -> bool {
+        // The *value* parameters, after substitution: a type argument is not a
+        // parameter, and `size_of::<Empty>()` names a zero-sized type it never
+        // passes — that call is implemented and must stay implemented.
+        for param in &shape.params {
+            let Ty::Adt(def) = self.representative(*param) else { continue };
+            if self.res.layout(def).is_none_or(|layout| !layout.is_zst()) {
+                continue;
+            }
+            let name = self.res.adt_name(def).unwrap_or("this type").to_owned();
+            refusal(self.diags, span, &format!("a call that passes the zero-sized type `{name}` by value"));
+            return true;
+        }
+        false
+    }
+
+    /// Pin an argument a bound settles by its *type* argument: `pick(0..3)` builds
+    /// `Range<?int>` and the callee's `R: RangeBounds<usize>` is the only thing in
+    /// the call that names the element type. rustc infers it the same way, by the
+    /// bound selecting the impl; here the selection is the narrow case where it is
+    /// forced rather than chosen — the argument's template has exactly one impl of
+    /// the bounded trait, and that impl's trait arguments are its own parameters in
+    /// order, so `Range<?int>: RangeBounds<usize>` can only read `?int` as `usize`.
+    /// Every other shape is left to the checker's existing rule, which reports the
+    /// bound rather than guessing an instantiation.
+    fn pin_open_from_bound(&mut self, def: DefId, inst: &[Ty]) {
+        let params = self.res.params(def).to_vec();
+        for (param, arg) in params.iter().zip(inst.iter()) {
+            for (bound, bound_args) in param.applied.clone() {
+                if bound_args.iter().any(|ty| !self.res.is_closed(*ty)) {
+                    continue;
+                }
+                let Some((template, open)) = self.decompose(self.representative(*arg)) else { continue };
+                if open.is_empty() || open.iter().all(|ty| self.res.is_closed(*ty)) {
+                    continue;
+                }
+                let identity: Vec<Ty> = (0..open.len() as u32).map(Ty::Param).collect();
+                let mut forced: Vec<Vec<Ty>> = Vec::new();
+                for header in self.res.impls.iter().filter(|header| header.trait_def == Some(bound)) {
+                    if header.trait_args != identity {
+                        continue;
+                    }
+                    let Some((head, self_args)) = self.decompose(header.self_ty) else { continue };
+                    if head == template && self_args == identity {
+                        forced.push(header.trait_args.clone());
+                    }
+                }
+                if forced.len() != 1 {
+                    continue;
+                }
+                for (slot, wanted) in open.iter().zip(bound_args.iter()) {
+                    let _ = self.unify(*slot, *wanted);
+                }
+            }
+        }
+    }
+
     /// Settle parameters a bound pins by associated type (`Item = T`): the
     /// impl's binding for the settled argument is what the pinned parameter
     /// stands for. Shared by free-function binding and method own-bounds,
@@ -7608,7 +7672,13 @@ self.is_place(base)
         {
             let params = self.res.params(def).to_vec();
             let inst = settled.2.clone();
+            self.pin_open_from_bound(def, &inst);
             self.settle_assoc_params(&params, &inst);
+            let settled_inst: Vec<Ty> = inst.iter().map(|ty| self.settled(*ty)).collect();
+            let shape = self.shape_of_sig(&settled.0, &settled_inst);
+            if self.refuse_zero_sized_argument(&shape, span) {
+                return Err(());
+            }
         }
         // A `where I: IntoIterator<Item = Comparator>` on the callee asks what the
         // instantiation's associated type is, and the call is where that is settled:
@@ -9230,11 +9300,62 @@ self.is_place(base)
         }
     }
 
+    /// The type arguments a bound on `ty` wrote for `trait_def`: `R: RangeBounds<usize>`
+    /// answers `[usize]` for `RangeBounds`, and a receiver that is the parameter
+    /// itself or its settled instantiation is the same question.
+    ///
+    /// A trait method reached through a bound is written in the trait's own
+    /// parameters (`start_bound` answers `Bound<&T>`), so the call has to substitute
+    /// the arguments the bound supplied, not fresh open variables: without them the
+    /// caller holds `Bound<&{generic}>` and cannot read the value it asked for.
+    fn bound_trait_args(&self, ty: Ty, trait_def: DefId) -> Option<Vec<Ty>> {
+        let ty = self.representative(ty);
+        let index = match ty {
+            Ty::Param(index) => Some(index),
+            Ty::ParamRef { index, .. } => Some(index),
+            _ => None,
+        };
+        let params = self.res.params(self.param_owner);
+        let of = |param: &busty_resolve::GenericParam| {
+            param.applied.iter().find(|(bound, _)| *bound == trait_def).map(|(_, args)| args.clone())
+        };
+        if let Some(index) = index {
+            return params.get(index as usize).and_then(of);
+        }
+        params.iter().enumerate().find_map(|(index, param)| {
+            self.subst.get(index).is_some_and(|settled| self.representative(*settled) == ty).then(|| of(param)).flatten()
+        })
+    }
+
     /// The instantiation arguments a call uses: one open generic per impl parameter,
     /// settled by unifying the impl's self type against the receiver. A body that
     /// names a bare template (`Outer::wrap(7)`) has nothing to settle them with, so
     /// they stay open and the written arguments settle them.
     fn instance_of(&mut self, method: &busty_resolve::Method, self_ty: Ty, span: Span) -> Vec<Ty> {
+        // A trait method reached through a bound takes the arguments the bound
+        // supplied: `R: RangeBounds<usize>` settles the trait's `T` at `usize`, so
+        // `start_bound` answers `Bound<&usize>` rather than `Bound<&{generic}>`.
+        if let Some(trait_def) = method.trait_def {
+            // Only arguments the caller settled are the trait's own: a bound like
+            // `C: Carrier<K>` names a parameter of the *enclosing* item, and
+            // substituting it here would read `&K` as a fixed type instead of the
+            // open reference the fresh-variable path gives.
+            if let Some(args) =
+                self.bound_trait_args(self_ty, trait_def).filter(|args| args.iter().all(|arg| self.res.is_closed(*arg)))
+            {
+                // The row's parameters are the trait's (`Self` first) for a
+                // declaration and the impl's for an answer; the bound's arguments
+                // are the trait's own either way, so which list they fill is the
+                // one that has a slot for `Self`.
+                let mut inst = Vec::with_capacity(args.len() + 1);
+                if args.len() + 1 == method.impl_params.len() {
+                    inst.push(self.representative(self_ty));
+                }
+                inst.extend(args);
+                inst.extend((0..method.own_params.len()).map(|_| self.fresh_generic(span)));
+                return inst;
+            }
+        }
         // A method's own parameters come after the impl's, and nothing settles them
         // until the written arguments are checked against the shape built from
         // them: `self.format(7u8)` settles `I` from the argument, the way a free
@@ -9473,6 +9594,65 @@ self.is_place(base)
             span,
             kind: TExprKind::Struct { def, inst, variant: Some(variant), fields },
         })
+    }
+
+    /// A range literal read as a value: `a..b`, `a..=b`, `a..`, `..b`, `..=b`,
+    /// `..` is the `core::ops` struct rustc's own literal is, holding its
+    /// endpoints. The types are the floor's declarations, so the `RangeBounds`
+    /// impls beside them are the ones a bound selects.
+    ///
+    /// A `for` loop and an index read a range as syntax and never reach here;
+    /// this is the reading a call, a `let` and a return take.
+    fn check_range_value(
+        &mut self,
+        start: Option<&ExprTree>,
+        end: Option<&ExprTree>,
+        inclusive: bool,
+        expected: Option<Ty>,
+        span: Span,
+    ) -> Result<TExpr, ()> {
+        let name = match (start.is_some(), end.is_some(), inclusive) {
+            (true, true, false) => "Range",
+            (true, true, true) => "RangeInclusive",
+            (true, false, _) => "RangeFrom",
+            (false, true, false) => "RangeTo",
+            (false, true, true) => "RangeToInclusive",
+            (false, false, _) => "RangeFull",
+        };
+        let path = ["core".to_owned(), "ops".to_owned(), name.to_owned()];
+        let Ok(def) = self.res.item_path(self.store, busty_resolve::CRATE_ROOT, &path, false, Namespace::Type, span) else {
+            refusal(self.diags, span, &format!("a range used as a value (`{name}` is not a type this build has)"));
+            return Err(());
+        };
+        let Some(variant) = self.res.adt(def).and_then(|adt| adt.variants.first()).cloned() else {
+            return Err(());
+        };
+        let param_count = self.res.params(def).len();
+        let inst: Vec<Ty> = match expected.map(|ty| self.decompose(self.representative(ty))) {
+            Some(Some((want, args))) if want == def && args.len() == param_count => args,
+            _ => (0..param_count).map(|_| self.fresh_generic(span)).collect(),
+        };
+        let mut fields = Vec::with_capacity(variant.fields.len());
+        for field in &variant.fields {
+            let ty = self.res.subst_shape(&mut *self.store, field.ty, &inst);
+            let value = match field.name.as_deref() {
+                Some("start") => start.map(|start| self.check_expr(start, Some(ty))),
+                Some("end") => end.map(|end| self.check_expr(end, Some(ty))),
+                // `RangeInclusive`'s third field: a range literal is never
+                // exhausted when it is built; a `for` loop is what consumes one,
+                // and this build never iterates a range value.
+                Some("exhausted") => Some(Ok(TExpr { ty, span, kind: TExprKind::Bool(false) })),
+                _ => None,
+            };
+            match value {
+                Some(value) => fields.push(value?),
+                None => {
+                    refusal(self.diags, span, &format!("a range used as a value (`{}` has a field this build cannot fill)", self.shown(Ty::Adt(def))));
+                    return Err(());
+                }
+            }
+        }
+        Ok(TExpr { ty: self.res.app(def, inst.clone()), span, kind: TExprKind::Struct { def, inst, variant: None, fields } })
     }
 
     /// `String::new()` and `String::from(&str)`.
@@ -19556,13 +19736,10 @@ self.function_item_of(segments)
                 }
                 (borrowed, TExprKind::Borrow { place, mutable: *mutable })
             }
-            ExprKind::Range { .. } => {
-                refusal(
-                    self.diags,
-                    span,
-                    "a range used as a value (a range is read by a `for` loop and by an index, and this build has no range type)",
-                );
-                return Err(());
+            ExprKind::Range { start, end, inclusive } => {
+                let value = self.check_range_value(start.as_deref(), end.as_deref(), *inclusive, expected, span)?;
+                let ty = self.expect(span, value.ty, expected)?;
+                (ty, value.kind)
             }
             ExprKind::Array { elements } => self.check_array_literal(elements, expected, span)?,
             ExprKind::VecLit { elements, repeat } => self.check_vec_lit(elements, repeat.as_deref(), expected, span)?,
