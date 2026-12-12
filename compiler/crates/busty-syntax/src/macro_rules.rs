@@ -9,8 +9,8 @@
 //!
 //! What it implements, and what it does not:
 //!
-//! - **Fragments**: `expr`, `ty`, `ident`, `pat`, `literal`, `tt`, `path` and
-//!   `lifetime`. Every other specifier (`item`, `stmt`, `block`, `meta`, `vis`)
+//! - **Fragments**: `expr`, `ty`, `ident`, `pat`, `literal`, `tt`, `path`,
+//!   `lifetime`, `item` and `meta`. Every other specifier (`stmt`, `block`, `vis`)
 //!   is refused by name when the definition is first used, never silently
 //!   matched as something it is not.
 //! - **Repetition**: `$( … )*`, `$( … )+` and `$( … )?`, with an optional
@@ -74,6 +74,9 @@ pub enum Fragment {
     /// back unchanged, which is how a macro definition carries its own
     /// attributes (`#[macro_export]`, `#[cfg]`) through another macro.
     Item,
+    /// One attribute's contents: `cfg(…)`, `doc = "…"`, `inline`. `serde`'s
+    /// `forwarded_impl!` takes `$(#[$attr:meta])*` and writes the attributes back.
+    Meta,
 }
 
 impl Fragment {
@@ -88,6 +91,7 @@ impl Fragment {
             "path" => Fragment::Path,
             "lifetime" => Fragment::Lifetime,
             "item" => Fragment::Item,
+            "meta" => Fragment::Meta,
             _ => return None,
         })
     }
@@ -99,7 +103,10 @@ impl Fragment {
             return false;
         }
         match self {
-            Fragment::Tt => tokens.len() == 1,
+            // One token tree. A lifetime is lexed as `'` and its name, two tokens,
+            // but rustc matches it as a single `:tt` — `impl_copy_clone!($ty:ident
+            // $(<$lifetime:tt>)*)` takes `<'de>` this way.
+            Fragment::Tt => tokens.len() == 1 || is_one_lifetime(tokens),
             Fragment::Ident => matches!(tokens, [TokenTree::Ident(_)]),
             Fragment::Literal => match tokens {
                 [TokenTree::Literal(_)] => true,
@@ -110,7 +117,7 @@ impl Fragment {
             Fragment::Lifetime => {
                 matches!(tokens, [TokenTree::Punct(p), TokenTree::Ident(_)] if p.as_char() == '\'')
             }
-            Fragment::Expr | Fragment::Ty | Fragment::Pat | Fragment::Path | Fragment::Item => {
+            Fragment::Expr | Fragment::Ty | Fragment::Pat | Fragment::Path | Fragment::Item | Fragment::Meta => {
                 let stream: TokenStream = tokens.iter().cloned().collect();
                 match self {
                     Fragment::Expr => syn::parse2::<syn::Expr>(stream).is_ok(),
@@ -124,11 +131,18 @@ impl Fragment {
                     // `use` or `macro_rules!`. `syn::Item` is that parser, and it
                     // consumes outer attributes along with the item they decorate.
                     Fragment::Item => syn::parse2::<syn::Item>(stream).is_ok(),
+                    Fragment::Meta => syn::parse2::<syn::Meta>(stream).is_ok(),
                     _ => unreachable!(),
                 }
             }
         }
     }
+}
+
+/// Whether these tokens are one lifetime — `'` and its name, which rustc's `:tt`
+/// matches as a single token tree even though the lexer writes two.
+fn is_one_lifetime(tokens: &[TokenTree]) -> bool {
+    matches!(tokens, [TokenTree::Punct(tick), TokenTree::Ident(_)] if tick.as_char() == '\'')
 }
 
 /// `*`, `+` or `?`.
@@ -160,7 +174,7 @@ enum Matcher {
     /// contents, which are a matcher in their own right (`$m:ident($x:expr)`).
     Group { delim: Delimiter, items: Vec<Matcher> },
     Fragment { name: String, kind: Fragment },
-    Repeat { items: Vec<Matcher>, sep: Option<TokenTree>, op: RepeatOp },
+    Repeat { items: Vec<Matcher>, sep: Option<Vec<TokenTree>>, op: RepeatOp },
 }
 
 #[derive(Clone, Debug)]
@@ -168,7 +182,7 @@ enum Transcriber {
     Token(TokenTree),
     Group { delim: Delimiter, items: Vec<Transcriber> },
     Var(String),
-    Repeat { items: Vec<Transcriber>, sep: Option<TokenTree>, op: RepeatOp },
+    Repeat { items: Vec<Transcriber>, sep: Option<Vec<TokenTree>>, op: RepeatOp },
 }
 
 #[derive(Clone, Debug)]
@@ -340,7 +354,7 @@ fn matcher_sequence(stream: TokenStream) -> Result<Vec<Matcher>, String> {
                         };
                         let kind = Fragment::named(&kind.to_string()).ok_or_else(|| {
                             format!(
-                                "the fragment specifier `{}` of `${name}:{}` is not implemented in this build; it reads `expr`, `ty`, `ident`, `pat`, `literal`, `tt`, `path`, `lifetime` and `item`",
+                                "the fragment specifier `{}` of `${name}:{}` is not implemented in this build; it reads `expr`, `ty`, `ident`, `pat`, `literal`, `tt`, `path`, `lifetime`, `item` and `meta`",
                                 kind, kind
                             )
                         })?;
@@ -472,19 +486,37 @@ fn nested_macro_definition(tokens: &[TokenTree], at: usize) -> Result<Option<(Ve
 
 /// The `sep?` and the `*`/`+`/`?` after a repetition's group. Returns the
 /// operator, the separator, and how many tokens were consumed.
-fn repetition_suffix(tokens: &[TokenTree]) -> Result<(RepeatOp, Option<TokenTree>, usize), String> {
+fn repetition_suffix(tokens: &[TokenTree]) -> Result<(RepeatOp, Option<Vec<TokenTree>>, usize), String> {
     // No separator: the operator comes first.
     if let Some((op, _rest)) = RepeatOp::read(tokens) {
         return Ok((op, None, 1));
     }
-    let Some(sep) = tokens.first() else {
+    let Some(first) = tokens.first() else {
         return Err(format!("a repetition `$( … )` is not followed by `*`, `+` or `?` (tokens: {})", tokens.len()));
     };
-    match RepeatOp::read(&tokens[1..]) {
-        // A separator written joined to the operator (`,*`) is emitted alone: a
-        // joint punctuation followed by no punctuation is not a token any parser
-        // reads back the same way.
-        Some((op, _rest)) => Ok((op, Some(alone(sep)), 2)),
+    // A separator is one logical token: `,` is one, and `::` / `=>` are written as
+    // two joined punctuation marks with the operator after them. A comma joined to
+    // the operator (`,*`) is still one separator, because the next mark is the
+    // operator itself.
+    let width = if matches!(first, TokenTree::Punct(p) if p.spacing() == Spacing::Joint)
+        && matches!(tokens.get(1), Some(TokenTree::Punct(_)))
+        && RepeatOp::read(&tokens[1..]).is_none()
+    {
+        2
+    } else {
+        1
+    };
+    match RepeatOp::read(&tokens[width..]) {
+        Some((op, _rest)) => {
+            let mut sep: Vec<TokenTree> = tokens[..width].to_vec();
+            // The separator's last mark is emitted alone: a joint punctuation
+            // followed by no punctuation is not a token a parser reads back the same
+            // way, so `,*` and `::+` both end their separator on an Alone mark.
+            if let Some(last) = sep.last_mut() {
+                *last = alone(last);
+            }
+            Ok((op, Some(sep), width + 1))
+        }
         None => Err("a repetition `$( … )` is followed by a separator and not by `*`, `+` or `?`".to_owned()),
     }
 }
@@ -591,6 +623,9 @@ fn match_from(
             // matcher can pick up is worth asking `syn` about: without that filter
             // a repetition of `expr` fragments is cubic in its element count.
             let ends: Vec<usize> = match kind {
+                // A `tt` is one token tree, and a lifetime `'a` is one even though it
+                // is written two, so both lengths are tried when one starts here.
+                Fragment::Tt if is_one_lifetime(&tokens[pos..(pos + 2).min(tokens.len())]) => vec![pos + 2, pos + 1],
                 Fragment::Tt | Fragment::Ident => vec![pos + 1],
                 Fragment::Lifetime => vec![pos + 2],
                 Fragment::Literal => vec![pos + 2, pos + 1],
@@ -643,10 +678,23 @@ fn match_from(
                 at = end;
                 ends.push(at);
                 match sep {
-                    Some(written) => match tokens.get(at) {
-                        Some(found) if token_matches(written, found) => at += 1,
-                        _ => break,
-                    },
+                    Some(written) => {
+                        let mut matched = true;
+                        for (offset, pattern) in written.iter().enumerate() {
+                            match tokens.get(at + offset) {
+                                Some(found) if token_matches(pattern, found) => {}
+                                _ => {
+                                    matched = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if matched {
+                            at += written.len();
+                        } else {
+                            break;
+                        }
+                    }
                     None => {}
                 }
             }
@@ -994,7 +1042,7 @@ fn transcribe(
                     transcribe(items, &one, kinds, out)?;
                     if let Some(separator) = sep {
                         if index + 1 < count {
-                            out.push(separator.clone());
+                            out.extend(separator.iter().cloned());
                         }
                     }
                 }
@@ -1030,9 +1078,11 @@ fn repetition_count(items: &[Transcriber], bindings: &Bindings) -> Option<usize>
 /// What may follow one element of a repetition: its separator, the first token of
 /// the rest of the matcher, and whatever follows the sequence — `Any` once any of
 /// those is not a literal token, because then only trying every boundary is sound.
-fn element_followers<'a>(sep: &'a Option<TokenTree>, rest: &'a [Matcher], follow: &'a Follow<'a>) -> Follow<'a> {
+fn element_followers<'a>(sep: &'a Option<Vec<TokenTree>>, rest: &'a [Matcher], follow: &'a Follow<'a>) -> Follow<'a> {
     let mut written: Vec<&TokenTree> = Vec::new();
-    if let Some(separator) = sep {
+    // The separator's first mark is the one an element ends before; the rest of a
+    // multi-mark separator (`::`) sits inside the boundary, not at it.
+    if let Some(separator) = sep.as_ref().and_then(|marks| marks.first()) {
         written.push(separator);
     }
     match rest.first() {
@@ -1202,8 +1252,13 @@ fn opens_a_struct_literal(
                     _ => false,
                 };
                 if !operand {
+                    // An `ident` directly in front of the brace is a name, and a name
+                    // cannot take a block — `$name { … }` is a struct literal's field
+                    // list (or a struct pattern), never a block. A `path` or an `expr`
+                    // is the same kind of value. `serde`'s `primitive_deserializer!`
+                    // writes `$name { value, marker: PhantomData }` this way.
                     let value = matches!(items.get(back), Some(Transcriber::Var(name))
-                        if matches!(kinds.get(name), Some(Fragment::Expr | Fragment::Path)));
+                        if matches!(kinds.get(name), Some(Fragment::Expr | Fragment::Path | Fragment::Ident)));
                     return value.then_some(true);
                 }
             }
@@ -1291,7 +1346,12 @@ fn binding_in_repetition(items: &[Transcriber], in_repeat: bool) -> Option<Strin
                     }
                 }
             }
-            Transcriber::Group { items: inside, .. } => {
+            // A `let` inside a group is inside that group's own block scope, and each
+            // iteration writes its own copy of the group, so the binding is fresh per
+            // iteration already — only a `let` at the repetition's *direct* level would
+            // want one name across iterations. `serde`'s `array_impls!` binds
+            // `fail_idx` inside a nested `impl { fn … { … } }` this way.
+            Transcriber::Group { items: inside, .. } if !in_repeat => {
                 if let Some(name) = binding_in_repetition(inside, in_repeat) {
                     return Some(name);
                 }
@@ -1951,20 +2011,28 @@ mod tests {
 
     #[test]
     fn a_brace_the_head_cannot_decide_is_refused_not_picked() {
-        // The path in front of the brace is a metavariable, so nothing says whether
-        // this is a field list or a block, and the two readings rename differently.
-        let binds = definition("macro_rules! m { ($t:ident) => {{ let n = 1; $t { n } }} }");
+        // A `:tt` head stands for one token whose shape this cannot see, so nothing
+        // says whether the brace is a field list or a block, and the two readings
+        // rename differently.
+        let binds = definition("macro_rules! m { ($t:tt) => {{ let n = 1; $t { n } }} }");
         let path: TokenStream = "P".parse().expect("a path");
         match binds.expand(path.clone(), 0, &mut Vec::new()) {
             Err(Failure::Unsupported(message)) => assert!(message.contains("`n`"), "{message}"),
             other => panic!("{other:?}"),
         }
         // Writing the field out answers the question, and so does a path in front.
-        assert!(definition("macro_rules! m { ($t:ident) => {{ let n = 1; $t { n: n } }} }")
+        assert!(definition("macro_rules! m { ($t:tt) => {{ let n = 1; $t { n: n } }} }")
             .expand(path, 0, &mut Vec::new())
             .is_ok());
         assert_eq!(
             expand("macro_rules! m { () => {{ let n = 2; P { n } }} }", "").unwrap(),
+            "{ let n__macro0_1 = 2 ; P { n : n__macro0_1 } }"
+        );
+        // An `:ident` head DOES decide the brace — a name cannot take a block — so
+        // `$name { n }` reads as a field list and the shorthand is written out, the
+        // same as the explicit `P { n }` above.
+        assert_eq!(
+            expand("macro_rules! m { ($name:ident) => {{ let n = 2; $name { n } }} }", "P").unwrap(),
             "{ let n__macro0_1 = 2 ; P { n : n__macro0_1 } }"
         );
     }
@@ -2145,9 +2213,9 @@ mod tests {
 
     #[test]
     fn a_fragment_specifier_this_build_lacks_is_named_rather_than_matched_wrongly() {
-        let definition = definition("macro_rules! m { ($m:meta) => { $m } }");
+        let definition = definition("macro_rules! m { ($m:stmt) => { $m } }");
         match definition.expand(TokenStream::new(), 0, &mut Vec::new()) {
-            Err(Failure::Unsupported(message)) => assert!(message.contains("`meta`"), "{message}"),
+            Err(Failure::Unsupported(message)) => assert!(message.contains("`stmt`"), "{message}"),
             other => panic!("{other:?}"),
         }
     }
@@ -2196,6 +2264,80 @@ mod tests {
         );
         // Something that is not an item does not match `:item`.
         assert!(expand("macro_rules! m { ($i:item) => { $i } }", "1 + 2").is_err());
+    }
+
+    #[test]
+    fn a_two_mark_separator_joins_the_iterations() {
+        // `$($s:ident)::+` separates path segments with `::` — two marks that form one
+        // separator token. `serde`'s `declare_error_trait!` writes this.
+        assert_eq!(
+            expand("macro_rules! m { ($($s:ident)::+) => { $($s)::+ } }", "a::b::c").unwrap(),
+            "a :: b :: c"
+        );
+        assert!(expand("macro_rules! m { ($($s:ident)::+) => { $($s)::+ } }", "a::b,").is_err());
+    }
+
+    #[test]
+    fn a_let_inside_a_group_in_a_repetition_is_each_iterations_own() {
+        // Each iteration writes its own copy of the group, so a `let` inside a brace is
+        // that iteration's binding — `serde`'s `array_impls!` binds `fail_idx` inside a
+        // nested `impl { fn … { … } }` this way.
+        let out = expand("macro_rules! m { ($($n:tt)+) => { $( fn f() { let x = 1; $n; } )+ } }", "a b")
+            .expect("a let inside a group is per-iteration");
+        assert!(out.contains("let x__"), "{out}");
+        // A `let` at the repetition's direct level would need one name across
+        // iterations, so it is still refused.
+        assert!(matches!(
+            expand("macro_rules! m { ($($n:tt)+) => { $( let x = 1; )+ } }", "a b"),
+            Err(Failure::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn a_meta_fragment_takes_an_attribute_body() {
+        // `serde`'s `forwarded_impl!` takes `$(#[$attr:meta])*` and writes the
+        // attributes back: `:meta` is the contents inside `#[ … ]`.
+        assert_eq!(
+            expand(
+                "macro_rules! m { ($(#[$a:meta])* fn f() {}) => { $(#[$a])* fn g() {} } }",
+                "#[cfg(unix)] #[inline] fn f() {}",
+            )
+            .unwrap(),
+            "# [cfg (unix)] # [inline] fn g () { }"
+        );
+    }
+
+    #[test]
+    fn a_tt_matches_a_lifetime_as_one_token_tree() {
+        // `implement_copy_clone!($ty:ident $(<$lifetime:tt>)*)` takes `<'de>`: the
+        // lifetime is one `:tt` even though it is written `'` and `de`.
+        let out = expand(
+            "macro_rules! m { ($ty:ident $(<$lt:tt>)*) => { impl<$($lt,)* E> Copy for $ty<$($lt,)* E> {} } }",
+            "StrDeserializer<'de>",
+        )
+        .expect("a lifetime is one tt");
+        assert_eq!(out, "impl <'de , E > Copy for StrDeserializer <'de , E > { }");
+        // No generic argument still matches the zero-iteration repetition.
+        assert_eq!(
+            expand("macro_rules! m { ($ty:ident $(<$lt:tt>)*) => { $ty $(<$lt>)* } }", "Unit").unwrap(),
+            "Unit"
+        );
+    }
+
+    #[test]
+    fn an_ident_before_a_brace_is_a_field_list_not_an_ambiguous_block() {
+        // `$name { value, marker }` is a struct literal's field list: an ident cannot
+        // take a block, so `value` is the shorthand `value: value` and only its value
+        // renames. `serde`'s `primitive_deserializer!` writes this shape.
+        let out = expand(
+            "macro_rules! m { ($name:ident) => { fn new(value: i64) -> Self { $name { value, marker: 1 } } } }",
+            "S",
+        )
+        .expect("an ident before a brace decides the field list");
+        assert!(out.contains("S {"), "{out}");
+        assert!(out.contains("marker"), "{out}");
+        // The bound `value` is renamed, so the shorthand is written out as a field.
+        assert!(out.contains("value :") || out.contains("value:"), "{out}");
     }
 
     #[test]

@@ -189,6 +189,83 @@ pub mod core {
         }
     }
 
+    /// `core::arch`: the target's intrinsics, one module per architecture.
+    ///
+    /// The module and the vector types are here so an import of one resolves: a
+    /// crate that writes `use core::arch::x86_64::__m128i;` at the top of a
+    /// vector kernel can name the type in a signature, a field or an associated
+    /// type, and stops where it asks to *use* one instead of at its first line.
+    ///
+    /// What is not here is any operation, and that is deliberate. This backend
+    /// emits no SIMD, so `_mm_add_epi64` written here could only be a scalar
+    /// emulation wearing the name of an instruction; a caller would have no way
+    /// to tell a correct answer from a wrong one, which is a silent miscompile,
+    /// while a clean refusal is a wall the campaign can remove when the backend
+    /// grows the instruction. The same rule refuses
+    /// `#[target_feature(enable = "sse2")]` — the attribute every vector kernel
+    /// in these crates is gated on — by name, so a crate that owns an SSE2 kernel
+    /// stops where it asks for the feature rather than where it calls through it.
+    ///
+    /// Each type is what rustc's `#[repr(simd)]` version is: the same width and
+    /// the same alignment, from the same fields, so `size_of` and `align_of` answer
+    /// 16, 32, 16 and 16 in both compilers and a struct that holds one is padded
+    /// and aligned identically. The fields are private and no constructor exists,
+    /// so no value of one can be built, loaded or stored here except by
+    /// `mem::transmute`, which is byte order for byte order.
+    pub mod arch {
+        pub mod x86_64 {
+            #[repr(C, align(16))]
+            pub struct __m128i {
+                lo: i64,
+                hi: i64,
+            }
+
+            #[repr(C, align(32))]
+            pub struct __m256i {
+                a: i64,
+                b: i64,
+                c: i64,
+                d: i64,
+            }
+
+            #[repr(C, align(16))]
+            pub struct __m128 {
+                a: f32,
+                b: f32,
+                c: f32,
+                d: f32,
+            }
+
+            #[repr(C, align(16))]
+            pub struct __m128d {
+                a: f64,
+                b: f64,
+            }
+        }
+    }
+
+    /// `core::ffi`: the C ABI's types.
+    ///
+    /// `CStr` is a nominal type and resolves, so a signature that names `&CStr`
+    /// reads exactly as rustc's does. It is a name and not a value: rustc's is an
+    /// unsized slice of bytes behind a reference, and a slice field is refused by
+    /// name here ("a slice field needs a lifetime and a length this build does not
+    /// store"), so nothing in this build can hold a `CStr`'s body. Its operations
+    /// — `to_bytes`, `from_bytes_with_nul`, `from_ptr` — are absent, and the one
+    /// surface that could produce a value, the `c"…"` literal and the pointer
+    /// constructor, is absent too, so nothing can reach an operation on one.
+    ///
+    /// The scalar aliases rustc's `core::ffi` carries (`c_char`, `c_int`,
+    /// `c_long`, …) are **not** here: each one is a `pub type`, and this build
+    /// refuses a type alias by name ("a type alias is not implemented in this
+    /// build"). They are the C ABI's sizes on this target and cannot be spelled
+    /// any other way, so `core::ffi::c_int` stays refused until aliases exist.
+    pub mod ffi {
+        pub struct CStr {
+            _opaque: (),
+        }
+    }
+
     pub mod fmt {
         // `fmt::Result`: `Ok(())` or `Err(Error)`. A nominal type of its own, not
         // the generic `Result`, so a `std::io::Result` — a differently-declared
@@ -239,7 +316,7 @@ pub mod core {
 
         impl<'a> Display for Arguments<'a> {
             fn fmt(&self, f: &mut Formatter) -> Result {
-                f.write_str(self.text.as_bytes());
+                f.write_str(self.text.as_str());
                 Result::Ok(())
             }
         }
@@ -393,7 +470,7 @@ pub mod core {
             pub fn flush(&mut self) {
                 loop {}
             }
-            pub fn write_str(&mut self, s: &[u8]) {
+            pub fn write_str(&mut self, s: &str) {
                 loop {}
             }
             pub fn write_int(&mut self, v: i64) {
@@ -1933,6 +2010,13 @@ pub struct Session {
     /// measured per-body cost is a statement about; `None` is a body already
     /// emitted.
     pub bodies: Vec<Option<LoweredBody>>,
+    /// Every item a function body declared — its span, and the span the def of the
+    /// item that declared it was written with. rustc gives a block's items the
+    /// block's scope, and resolution keeps that scope from this list: two functions
+    /// may each write `fn helper`, and neither name is the crate's. The declared
+    /// item's whole span is carried, not just its start, because a derive writes
+    /// the impl it generates inside the span of the item it derives for.
+    pub hoisted: Vec<(Span, (FileId, u32))>,
     /// The boundary `BUSTY_STOP_AFTER` asked this run to stop at, as written.
     /// Resolved against [`StopBoundary`] before any phase runs, so an unknown
     /// name is refused rather than silently ignored.
@@ -2112,6 +2196,7 @@ impl Session {
             pack: None,
             stream_archive: matches!(Artifact::of(inv), Artifact::Archive | Artifact::StaticArchive) && !inv.emit.obj,
             bodies: Vec::new(),
+            hoisted: Vec::new(),
             stop_request: std::env::var("BUSTY_STOP_AFTER").ok(),
             stop_after: None,
             stopped: false,
@@ -2559,6 +2644,12 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // copy of the crate held as token trees goes back here rather than at the
         // end of the compile. It is the largest thing the parsed list holds.
         busty_syntax::drop_tokens(&mut parsed.items);
+        // Every span this parse produced is one of this crate's own by now, and the
+        // token streams that could still hold a proc-macro2 span are what
+        // `drop_tokens` just released: the source text `proc_macro2` copied into its
+        // thread-local map to answer `start()` for each of those files goes back
+        // here, rather than staying resident for the rest of the compile.
+        busty_syntax::release_parsed_spans();
         // 4. Lower into the flat store. One item, one row; the store's arenas are
         //    the budget, and nothing here is kept per file.
         s.trace.push(Phase::Lower);
@@ -2582,7 +2673,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // 5. Register every signature and impl header before a single body is checked.
     s.trace.push(Phase::Resolve);
     let mut resolution =
-        busty_resolve::register(&mut s.store, std::slice::from_ref(&parsed), const_fns, &externs, &mut s.diags);
+        busty_resolve::register(&mut s.store, std::slice::from_ref(&parsed), const_fns, &externs, &s.hoisted, &mut s.diags);
     // A `--test` build's entry point is the generated harness, not the crate's
     // `main`: the crate's function stays callable, and the harness gets the `main`
     // symbol. Registration found the crate's `main` first, so it is replaced here.
@@ -2605,7 +2696,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // `Store::prelude`, which is `None`.
     if !s.diags.has_errors()
         && !s.preludes().is_empty()
-        && !crate::prelude::classify(&mut s.store, &resolution, &mut s.diags)
+        && !crate::prelude::classify(&mut s.store, &mut resolution, &mut s.diags)
     {
         return stop_at(s, inv, Phase::Resolve, input_path.as_deref());
     }
@@ -3128,6 +3219,12 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // check+codegen.
         if position % 4096 == 0 {
             crate::trim_heap();
+            // A body parsed through the `syn` fallback leaves its text in
+            // `proc_macro2`'s thread-local map, 262 B that never comes back. The
+            // parse rebased every span it produced onto this crate's own `Span`
+            // before it returned, so the last window's entries are readable by
+            // nobody and the map is bounded by the window rather than by the crate.
+            busty_syntax::release_parsed_spans();
         }
         if !wants_objects {
             drop(mir);
@@ -3738,7 +3835,22 @@ fn metadata_image(
         })
         .cloned()
         .collect();
-    let mut kept = candidates.clone();
+    // An ADT whose declared alignment is greater than its members' cannot cross
+    // this boundary: the image carries the field types and not the alignment, so a
+    // dependent would lay the type out with its natural alignment and `align_of`
+    // would answer a number that is not the layout's. Dropped here, so the
+    // dependent meets a `cannot find type` rather than a wrong number.
+    let aligned_beyond_natural = |def: DefId| -> bool {
+        let Some(layout) = res.layouts.get(def) else { return false };
+        let natural = layout
+            .members()
+            .iter()
+            .map(|member| busty_store::align_of(*member, &res.layouts, &store.tuples))
+            .max()
+            .unwrap_or(1);
+        layout.align > natural
+    };
+    let mut kept: Vec<(DefId, String)> = candidates.iter().filter(|(def, _)| !aligned_beyond_natural(*def)).cloned().collect();
     loop {
         let snapshot = kept.clone();
         let name = |def: DefId| snapshot.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone());
@@ -3786,12 +3898,14 @@ fn metadata_image(
     // becomes a puzzle.
     for (def, path) in &candidates {
         if !kept.iter().any(|(kept_def, _)| kept_def == def) {
+            let why = match aligned_beyond_natural(*def) {
+                true => "it carries a `#[repr(align(N))]` larger than its members' and this build's metadata image has no field to carry an alignment, so a dependent would lay it out with its natural alignment",
+                false => "a field's type is not a type this image can spell (only local, carried types are)",
+            };
             diags.push(busty_diag::Diagnostic::warning(
-                None,
+                Some(Code::UNSUPPORTED),
                 Span::DUMMY,
-                format!(
-                    "the public type `{path}` is not in this crate's metadata image: a field's type is not a type this image can spell (only local, carried types are), so a dependent cannot name it"
-                ),
+                format!("the public type `{path}` is not in this crate's metadata image: {why}, so a dependent cannot name it"),
             ));
         }
     }
@@ -4438,9 +4552,9 @@ fn stamp_scope(item: &mut ItemTree, scope: &busty_syntax::MacroScope) {
         ItemData::Mod(tree) => {
             if let Some(nested) = &mut tree.items {
                 let inner = busty_syntax::MacroScope { modules: {
-                    let mut modules = outer.modules.clone();
+                    let mut modules = (*outer.modules).clone();
                     modules.push(tree.name.clone());
-                    modules
+                    std::sync::Arc::new(modules)
                 }, seq: outer.seq };
                 for item in nested.iter_mut() {
                     stamp_scope(item, &inner);
@@ -4745,9 +4859,13 @@ fn compact_tree(items: &mut Vec<ItemTree>) {
             origin.shrink_to_fit();
         }
         if let Some(scope) = &mut item.scope {
-            scope.modules.shrink_to_fit();
-            for module in &mut scope.modules {
-                module.shrink_to_fit();
+            // The path is shared with every item in its module, so it is only this
+            // walk's to trim where nothing else still points at it.
+            if let Some(modules) = std::sync::Arc::get_mut(&mut scope.modules) {
+                modules.shrink_to_fit();
+                for module in modules.iter_mut() {
+                    module.shrink_to_fit();
+                }
             }
         }
         match &mut item.data {
@@ -5665,59 +5783,99 @@ fn parse_deferred_body(file: FileId, slice: &str, base: u32, cfgs: &busty_syntax
     Some(body)
 }
 
-/// Hoist the items declared inside function bodies to the enclosing module.
+/// Hoist the items declared inside function bodies to the enclosing module,
+/// and record which body declared each of them.
+///
+/// rustc gives a block's items the block's scope: two functions may each write
+/// `fn helper`, and neither name is reachable outside its own body. The item has
+/// to live in the module either way — that is what every later phase reads — so
+/// the scope is not a place here but a fact: each hoisted item's span is paired
+/// with its declaring item's, and resolution keeps the name out of the module's
+/// table and reachable only through that pair.
 ///
 /// A deferred body is re-read from its span exactly as the item pass re-reads
-/// it — one body at a time, its tree dropped before the next — and the items
-/// it declares are appended to the module list that holds the function. The
-/// keyword scan keeps the common case free: a body naming no item keyword
-/// cannot declare one, so it is never re-read here (a keyword inside a string
-/// or a comment is a false positive that costs one parse, never a wrong item).
-/// Eager bodies (a macro's, a derive's) are walked in place. A body that does
-/// not re-read keeps its refusal for the item pass, which reports it there.
+/// it — one body at a time, its tree dropped before the next. The keyword scan
+/// keeps the common case free: a body naming no item keyword cannot declare one,
+/// so it is never re-read here (a keyword inside a string or a comment is a false
+/// positive that costs one parse, never a wrong item). Eager bodies (a macro's, a
+/// derive's, a `const fn`'s) are walked in place. A body that does not re-read
+/// keeps its refusal for the item pass, which reports it there.
 fn hoist_nested_items(s: &mut Session, items: &mut Vec<ItemTree>) {
     fn mentions_item(slice: &str) -> bool {
         slice
             .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
             .any(|word| matches!(word, "enum" | "struct" | "fn" | "static" | "impl" | "trait" | "mod" | "type" | "union" | "extern"))
     }
-    fn from_fn(s: &mut Session, f: &mut busty_syntax::FnTree, extra: &mut Vec<ItemTree>) {
-        if let Some(span) = f.body_span {
-            let Some(src) = s.sources.get(span.file).map(|file| file.src.clone()) else { return };
-            let slice = &src[span.lo as usize..span.hi as usize];
-            if !mentions_item(slice) {
-                return;
-            }
-            let mut scratch = Diags::new();
-            if let Some(body) = parse_deferred_body(span.file, slice, span.lo, &s.cfgs, &mut scratch) {
-                extra.extend(busty_syntax::nested_items(&body));
-            }
-        } else {
-            extra.extend(busty_syntax::nested_items(&f.body));
+    /// One body's own items, re-read from its span when the front end stripped
+    /// it. `None` when the body does not re-read here: the item pass reports it.
+    fn nested_of(s: &mut Session, f: &mut busty_syntax::FnTree) -> Option<Vec<ItemTree>> {
+        let Some(span) = f.body_span else {
+            return Some(busty_syntax::nested_items_here(&f.body));
+        };
+        let src = s.sources.get(span.file).map(|file| file.src.clone())?;
+        let slice = &src[span.lo as usize..span.hi as usize];
+        if !mentions_item(slice) {
+            return Some(Vec::new());
         }
+        let mut scratch = Diags::new();
+        let body = parse_deferred_body(span.file, slice, span.lo, &s.cfgs, &mut scratch)?;
+        Some(busty_syntax::nested_items_here(&body))
+    }
+    /// The def key lowering will write for an item: its own span, and for a method
+    /// its name's, because a method shares the `impl` block's span.
+    fn key(span: Span) -> (FileId, u32) {
+        (span.file, span.lo)
+    }
+
+    /// One body's items, appended to the list that holds the item they were
+    /// written in, and paired with that item.
+    fn body_of(s: &mut Session, f: &mut busty_syntax::FnTree, owner: (FileId, u32), out: &mut Vec<ItemTree>) {
+        let Some(nested) = nested_of(s, f) else { return };
+        for item in &nested {
+            s.hoisted.push((item.span, owner));
+        }
+        out.extend(nested);
+    }
+    /// The items one item's bodies declare, and the ones those declare in turn: a
+    /// nested item's own body is a body like any other, one owner deeper.
+    fn hoist_item(s: &mut Session, item: &mut ItemTree) -> Vec<ItemTree> {
+        let mut found = Vec::new();
+        match &mut item.data {
+            ItemData::Fn(f) => body_of(s, f, key(item.span), &mut found),
+            ItemData::Impl(tree) => {
+                for method in &mut tree.methods {
+                    body_of(s, method, key(method.name_span), &mut found);
+                }
+            }
+            ItemData::Trait(tree) => {
+                for method in &mut tree.methods {
+                    let at = key(method.f.name_span);
+                    body_of(s, &mut method.f, at, &mut found);
+                }
+            }
+            _ => return Vec::new(),
+        }
+        let mut out = Vec::new();
+        for mut nested in found {
+            let deeper = hoist_item(s, &mut nested);
+            out.push(nested);
+            out.extend(deeper);
+        }
+        out
     }
     fn walk(s: &mut Session, items: &mut Vec<ItemTree>) {
+        // A module the source wrote owns its own list: a body inside `mod m` adds
+        // to `m`, never beside the crate root's items.
+        for item in items.iter_mut() {
+            if let ItemData::Mod(tree) = &mut item.data {
+                if let Some(nested) = &mut tree.items {
+                    walk(s, nested);
+                }
+            }
+        }
         let mut extra = Vec::new();
         for item in items.iter_mut() {
-            match &mut item.data {
-                ItemData::Fn(f) => from_fn(s, f, &mut extra),
-                ItemData::Impl(tree) => {
-                    for method in &mut tree.methods {
-                        from_fn(s, method, &mut extra);
-                    }
-                }
-                ItemData::Trait(tree) => {
-                    for method in &mut tree.methods {
-                        from_fn(s, &mut method.f, &mut extra);
-                    }
-                }
-                ItemData::Mod(tree) => {
-                    if let Some(nested) = &mut tree.items {
-                        walk(s, nested);
-                    }
-                }
-                _ => {}
-            }
+            extra.extend(hoist_item(s, item));
         }
         items.extend(extra);
     }
@@ -6619,12 +6777,18 @@ mod tests {
             origin: Some("`#[derive(Helpers)]`".to_owned()),
             scope: None,
         };
-        let outer = busty_syntax::MacroScope { modules: vec!["outer".to_owned()], seq: 7 };
+        let outer = busty_syntax::MacroScope { modules: std::sync::Arc::new(vec!["outer".to_owned()]), seq: 7 };
         stamp_scope(&mut written, &outer);
         assert_eq!(written.scope, Some(outer.clone()));
         let ItemData::Mod(tree) = &written.data else { panic!("a module") };
         let inner = tree.items.as_ref().expect("items").first().expect("a fn").scope.clone().expect("a stamp");
-        assert_eq!(inner, busty_syntax::MacroScope { modules: vec!["outer".to_owned(), "inner".to_owned()], seq: 7 });
+        assert_eq!(
+            inner,
+            busty_syntax::MacroScope {
+                modules: std::sync::Arc::new(vec!["outer".to_owned(), "inner".to_owned()]),
+                seq: 7
+            }
+        );
     }
 
     #[test]
@@ -6761,8 +6925,9 @@ mod tests {
             "pub fn one() -> u8 { 1 }\n",
             "#[repr(C)]\n",
             "pub struct Pair { a: u8, b: u32 }\n",
-            // An explicit alignment is a promise about an address, and nothing in
-            // this language observes one: accepted and said out loud.
+            // An explicit alignment is honoured: `align_of` and `size_of` answer a
+            // type's layout here, so the promise is carried onto the ADT (and
+            // through it to every container of one) rather than dropped as a hint.
             "#[repr(C, align(8))]\n",
             "pub struct Aligned { a: u8, b: u32 }\n",
             // An integer repr on an enum asks for a narrower tag than the
@@ -6780,7 +6945,28 @@ mod tests {
         let inv = inv_for(&path, "--crate-type lib --emit=metadata");
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
-        for named in ["#[inline]", "#[allow(unused)]", "#[rustfmt::skip]", "#[repr(C , align (8))]", "#[repr(u8)]"] {
+        // `align(8)` is honoured in the layout this build writes — `align_of`,
+        // `size_of` and every container of the type answer it — but the metadata
+        // image has no field to carry an alignment, so `Aligned` is dropped from the
+        // image and named with the code that means a surface is not implemented.
+        // Said out loud for the old reason (that this build does not read an
+        // alignment) would be false; said out loud for this one is the point, so the
+        // test reads the drop and the neighbour that still crosses.
+        let dropped = s
+            .diags
+            .items()
+            .iter()
+            .find(|d| d.message.contains("`Aligned`"))
+            .unwrap_or_else(|| panic!("the aligned type is dropped from the image by name: {:?}", s.diags.items()));
+        assert_eq!(dropped.level, busty_diag::Level::Warning, "{}", dropped.message);
+        assert_eq!(dropped.code, Some(Code::UNSUPPORTED), "{}", dropped.message);
+        assert!(dropped.message.contains("no field to carry an alignment"), "{}", dropped.message);
+        assert!(
+            !s.diags.items().iter().any(|d| d.message.contains("`Pair`")),
+            "a type at its members' alignment still crosses: {:?}",
+            s.diags.items()
+        );
+        for named in ["#[inline]", "#[allow(unused)]", "#[rustfmt::skip]", "#[repr(u8)]"] {
             assert!(
                 s.diags.items().iter().any(|d| d.level == busty_diag::Level::Warning && d.message.contains(named)),
                 "{named} is accepted and said out loud: {:?}",

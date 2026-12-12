@@ -1,0 +1,13 @@
+[package]
+name = "path_dependency"
+version = "0.0.0"
+edition = "2024"
+
+[[bin]]
+name = "path_dependency"
+path = "main.rs"
+
+[dependencies]
+helper = { path = "helper" }
+
+[workspace]
