@@ -5315,6 +5315,75 @@ self.is_place(base)
     }
 
 
+    /// The trait and method rustc dispatches a binary operator to, when the
+    /// operator is one of `core::ops`'.
+    fn operator_trait_of(op: BinOp) -> Option<(&'static str, &'static str)> {
+        Some(match op {
+            BinOp::Add => ("Add", "add"),
+            BinOp::Sub => ("Sub", "sub"),
+            BinOp::Mul => ("Mul", "mul"),
+            BinOp::Div => ("Div", "div"),
+            BinOp::Rem => ("Rem", "rem"),
+            BinOp::BitAnd => ("BitAnd", "bitand"),
+            BinOp::BitOr => ("BitOr", "bitor"),
+            BinOp::BitXor => ("BitXor", "bitxor"),
+            BinOp::Shl => ("Shl", "shl"),
+            BinOp::Shr => ("Shr", "shr"),
+            _ => return None,
+        })
+    }
+
+    /// Whether the operand has an `impl` of the operator's trait, which rustc would
+    /// dispatch the operator to and this build lowers nothing into.
+    ///
+    /// The distinction decides which answer is true. An operand with no impl
+    /// genuinely has no operator, and rustc's `E0369`/`E0277` is the right code. An
+    /// operand that *has* one is not wrong — the compiler is unfinished — and
+    /// telling a crate its code is invalid because this build has not lowered a
+    /// dispatch is the kind of false statement the surface code exists to prevent.
+    fn unlowered_operator(&self, op: BinOp, subject: Ty) -> Option<String> {
+        let (trait_name, method) = Self::operator_trait_of(op)?;
+        let subject = self.representative(subject);
+        let name = self.shown(subject);
+        if let Some(trait_def) = self.res.builtin_trait_def(trait_name) {
+            if self.res.impl_method(subject, trait_def, method).is_some() {
+                return Some(format!(
+                    "the `{}` operator on `{name}` is not implemented in this build: `{name}` implements `{trait_name}` and nothing lowers the operator to it yet",
+                    op.symbol()
+                ));
+            }
+        }
+        // `a op= b` is lowered by the syntax layer to `a = a op b`, so the
+        // operator this sees is the plain one whether the source wrote `|=` or
+        // `= … | …`. A subject that implements only the compound trait is
+        // therefore asked of that trait, which is the one the crate's
+        // assignment would dispatch to.
+        let assign_trait = format!("{trait_name}Assign");
+        let assign_method = format!("{method}_assign");
+        let assign_def = self.res.builtin_trait_def(&assign_trait)?;
+        self.res.impl_method(subject, assign_def, &assign_method)?;
+        Some(format!(
+            "the compound-assignment operator on `{name}` is not implemented in this build: `{name}` implements `{assign_trait}` and nothing lowers the compound assignment to it yet"
+        ))
+    }
+
+    /// The same question for `-` and `!`, whose traits are `Neg` and `Not`.
+    fn unlowered_unary(&self, op: UnOp, subject: Ty) -> Option<String> {
+        let (trait_name, method) = match op {
+            UnOp::Neg => ("Neg", "neg"),
+            UnOp::Not => ("Not", "not"),
+            UnOp::Deref => return None,
+        };
+        let trait_def = self.res.builtin_trait_def(trait_name)?;
+        let subject = self.representative(subject);
+        self.res.impl_method(subject, trait_def, method)?;
+        let name = self.shown(subject);
+        Some(format!(
+            "the `{}` operator on `{name}` is not implemented in this build: `{name}` implements `{trait_name}` and nothing lowers the operator to it yet",
+            op.symbol()
+        ))
+    }
+
     /// rustc's phrasing for an arithmetic operand error, which differs per
     /// operator: `add X to Y`, `subtract X from Y`, `multiply X by Y`,
     /// `divide X by Y`, `calculate the remainder of X divided by Y`.
@@ -6288,6 +6357,10 @@ self.is_place(base)
             // side settles on the fallback, because codegen needs a width.
             (BinOp::Shl | BinOp::Shr, _, _) => {
                 if !left_ty.is_integral() || !right_ty.is_integral() {
+                    if let Some(message) = self.unlowered_operator(op, left_ty) {
+                        self.diags.error(Code::UNSUPPORTED, span, message);
+                        return Err(());
+                    }
                     self.diags.error(
                         Code::BAD_OPERATOR_OPERAND,
                         span,
@@ -6354,6 +6427,10 @@ self.is_place(base)
                 // (`true + 1`): rustc's E0369 for arithmetic, E0277 for a
                 // comparison.
                 Some(ty) => {
+                    if let Some(message) = self.unlowered_operator(op, ty) {
+                        self.diags.error(Code::UNSUPPORTED, span, message);
+                        return Err(());
+                    }
                     let message = match op.is_arithmetic() {
                         true => self.arithmetic_message(op, left.ty, right.ty),
                         false => format!(
@@ -6395,6 +6472,12 @@ self.is_place(base)
                     let unsized_number = |ty: Ty| matches!(ty, Ty::IntVar(_) | Ty::FloatVar(_));
                     let both_concrete = !unsized_number(left_ty) && !unsized_number(right_ty);
                     if !numeric(left_ty) || !numeric(right_ty) || !both_concrete {
+                        for subject in [left_ty, right_ty] {
+                            if let Some(message) = self.unlowered_operator(op, subject) {
+                                self.diags.error(Code::UNSUPPORTED, span, message);
+                                return Err(());
+                            }
+                        }
                         let message = self.arithmetic_message(op, left.ty, right.ty);
                         let code = match (numeric(left_ty), numeric(right_ty)) {
                             (false, _) => Code::ARITHMETIC_ON_TYPE,
@@ -18844,6 +18927,10 @@ self.function_item_of(segments)
                     (UnOp::Not, Ty::Bool) => Ty::Bool,
                     (UnOp::Not, ty) if ty.is_integral() => ty,
                     (op, ty) => {
+                        if let Some(message) = self.unlowered_unary(*op, ty) {
+                            self.diags.error(Code::UNSUPPORTED, span, message);
+                            return Err(());
+                        }
                         self.diags.error(
                             Code::BAD_UNARY_OPERAND,
                             span,
