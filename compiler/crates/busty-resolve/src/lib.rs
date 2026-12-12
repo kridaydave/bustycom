@@ -6053,6 +6053,17 @@ pub fn resolve_leaf(
     }
     let mut written: Vec<String> = path.to_vec();
     written.push(last.clone());
+    // `use core::arch::asm;` imports a builtin *macro*, not an item: expansion
+    // owns the invocation, so the import binds nothing — the same shape
+    // [`builtin_type_import`] gives `Vec` — and the name must not be refused as an
+    // absent `core::arch` intrinsic the way a vector op is.
+    if written.len() == 3
+        && (written[0] == "core" || written[0] == "std")
+        && written[1] == "arch"
+        && written[2] == "asm"
+    {
+        return Ok((Target { module: None, defs: Vec::new() }, name));
+    }
     if res.is_floor(module) {
         // The module is one this compiler ships and the item is one it has not
         // built: refused by name, so the next crate's first blocker says which
