@@ -44,16 +44,16 @@ pub struct MirBody {
     pub literals: Vec<String>,
     /// What a panic unwinding through this frame releases, in the order it
     /// releases them: every *binding* whose value owns something, newest first,
-    /// which is rustc's drop order. `flag` is the drop flag that says whether the
-    /// value is still there — a value moved out on the path that panicked is not —
-    /// and a vector carries none because it has no flag: not every way a vector's
+    /// which is rustc's drop order, and every temporary a statement registered —
+    /// one that carries a drop flag, so a path that never built it or already
+    /// released it is skipped. `flag` is the drop flag that says whether the value
+    /// is still there — a value moved out on the path that panicked is not — and a
+    /// vector binding carries none because it has no flag: not every way a vector's
     /// buffer changes owner empties the words it came from, which is why the
     /// paragraph below is the vector's liveness test.
     ///
-    /// A temporary is never here, and that is what the range this is built over
-    /// decides: the checker's locals are bindings and parameters, and a lowering
-    /// temporary is appended after them. A temporary's value is released where it
-    /// is consumed, so a panic between its creation and its consumption leaks it —
+    /// A temporary with no flag is not here: its value is released where it is
+    /// consumed, so a panic between its creation and its consumption leaks it —
     /// which `compiler/corpus/README.md` names, because the alternative is a
     /// release through a slot nothing has written.
     ///
@@ -554,6 +554,7 @@ pub fn build(store: &Store, res: &Resolution, checked: &CheckedBody, body: BodyI
             .filter(|(_, local)| !local.moved && matches!(local.ty, Ty::Vec { .. } | Ty::String))
             .map(|(index, _)| VecRelease { local: Local(index as u32), from: None })
             .collect(),
+        temps: Vec::new(),
     };
     for index in 0..checked.params.len() {
         let local = Local(checked.params[index]);
@@ -584,8 +585,9 @@ pub fn build(store: &Store, res: &Resolution, checked: &CheckedBody, body: BodyI
         }
     };
     if builder.open {
-        // The end of the body: its locals and then its parameters go, in one
-        // reverse-declaration walk.
+        // The end of the body: the temporaries its tail expression built, then
+        // its locals and then its parameters, in one reverse-declaration walk.
+        builder.exit_temps();
         builder.drop_down_to(0);
         // A body whose type is `!` never returns: `fn f() -> i32 { loop {} }`
         // ends in an unreachable terminator rather than returning a value it does
@@ -601,9 +603,10 @@ pub fn build(store: &Store, res: &Resolution, checked: &CheckedBody, body: BodyI
     let mut mir = builder.mir;
     // What a panic unwinding through this frame releases: every binding that owns
     // something, newest first, with the flag that says it still holds it. A
-    // temporary is not here — it carries no flag, because its value is released
-    // where it is consumed rather than at the end of the statement.
-    mir.unwind = (0..checked.locals.len())
+    // temporary that a statement registered is here too — it has a flag, so a
+    // panic raised while it is still live releases it exactly once, and one that
+    // was never built or already released is skipped.
+    mir.unwind = (0..mir.locals.len())
         .rev()
         .filter_map(|index| {
             let local = Local(index as u32);
@@ -611,8 +614,11 @@ pub fn build(store: &Store, res: &Resolution, checked: &CheckedBody, body: BodyI
                 Some(flag) => Some(UnwindEntry { local, flag: Some(flag), from: None }),
                 // A vector's release needs no flag, but it does need the move
                 // record: a binding that gave its buffer away holds a copy of words
-                // that are somebody else's, and freeing them is a double free.
-                None if matches!(mir.locals[index], Ty::Vec { .. }) && !checked.locals[index].moved => {
+                // that are somebody else's, and freeing them is a double free. A
+                // temporary has no move record, so only a flagged one is here.
+                None if matches!(mir.locals[index], Ty::Vec { .. })
+                    && checked.locals.get(index).is_some_and(|binding| !binding.moved) =>
+                {
                     Some(UnwindEntry { local, flag: None, from: None })
                 }
                 None => None,
@@ -759,6 +765,15 @@ struct Builder<'a> {
     /// list, which is read after the whole body is lowered and so cannot use that
     /// stack. A released temporary is still an entry: its words are zero.
     temp_releases: Vec<VecRelease>,
+    /// The temporaries the statement being lowered built, in creation order. A
+    /// temporary dies at the end of the enclosing *statement*, not at the
+    /// expression that read the value out of it: `match D(7).0 { … }` keeps the
+    /// `D(7)` alive through the arm bodies. They are released innermost-last —
+    /// reverse creation order — once the statement's own value is complete, and
+    /// before any early exit that leaves the statement (`return`, `break`,
+    /// `continue`) runs the scopes outside it. Each one carries a drop flag, so a
+    /// path that never built it, or that moved it out, does not release it twice.
+    temps: Vec<Local>,
 }
 
 /// What a `return`, or the end of a by-value `for`, does with one live vector: its
@@ -1232,6 +1247,37 @@ impl Builder<'_> {
         Local((self.mir.locals.len() - 1) as u32)
     }
 
+    /// A temporary whose value nothing else names. It is released at the end of
+    /// the statement that built it, not where its value was read: the read copies
+    /// a field out of it, and the rest of it — the siblings the read did not take,
+    /// the allocation a box points at — is still the statement's to release, after
+    /// whatever the statement does with the copy.
+    fn defer_temp_drop(&mut self, local: Local) {
+        self.set_flag(local, true);
+        self.temps.push(local);
+    }
+
+    /// The end of a statement: every temporary it built and still owns goes,
+    /// newest first, and the ones an enclosing statement built stay pending.
+    fn flush_temps_since(&mut self, mark: usize) {
+        while self.temps.len() > mark {
+            let Some(local) = self.temps.pop() else { return };
+            self.drop_local(local);
+        }
+    }
+
+    /// Every pending temporary, newest first: what an exit that leaves the whole
+    /// statement releases before the scopes outside it. The list stays — the
+    /// paths that do not take the exit reach the statement's end and release
+    /// theirs there — and each release is guarded by its own flag, so exactly one
+    /// of the two runs it.
+    fn exit_temps(&mut self) {
+        for index in (0..self.temps.len()).rev() {
+            let local = self.temps[index];
+            self.drop_local(local);
+        }
+    }
+
     fn assign(&mut self, local: Local, value: Rvalue) {
         self.emit(Statement::Assign(local, value));
     }
@@ -1257,6 +1303,9 @@ impl Builder<'_> {
                 let reachable = self.new_block();
                 self.switch_to(reachable);
             }
+            // A statement's temporaries die where it ends, and the ones an
+            // enclosing statement built stay pending across it.
+            let temps = self.temps.len();
             match stmt {
                 TStmt::Let { local, init } => {
                     match init {
@@ -1313,6 +1362,7 @@ impl Builder<'_> {
                                 self.emit(Statement::Drop(Place { local: temp, projections: Vec::new() }));
                             }
                         }
+                        self.flush_temps_since(temps);
                         continue;
                     }
                     // The value is read once and every binding comes out of that
@@ -1366,6 +1416,7 @@ impl Builder<'_> {
                 // lowered as that item; the statement emits nothing.
                 TStmt::Item => {}
             }
+            self.flush_temps_since(temps);
         }
         let value = match &block.tail {
             None => None,
@@ -1402,6 +1453,12 @@ impl Builder<'_> {
             return flag;
         }
         let flag = self.temp(Ty::Bool);
+        // A temporary is declared after every binding the checker made, so the
+        // table has to grow to hold its flag: a flag nobody recorded is a flag
+        // every read of it makes afresh, and a fresh one always says empty.
+        if self.flags.len() <= local.0 as usize {
+            self.flags.resize(local.0 as usize + 1, None);
+        }
         if let Some(slot) = self.flags.get_mut(local.0 as usize) {
             *slot = Some(flag);
         }
@@ -2203,14 +2260,12 @@ impl Builder<'_> {
                 let dest = self.temp(expr.ty);
                 self.assign(dest, Rvalue::Read(Place { local: temp, projections }));
                 // The base was a temporary: whatever it still owns (its other
-                // fields, or the allocation a box points at) is released here,
-                // where the base's value is consumed. rustc keeps the base alive
-                // to the end of the enclosing statement, which needs a drop flag
-                // per temporary on every path through it — liveness this MIR does
-                // not have — so the release is sited at the read and the order is
-                // named in the README's divergence list.
+                // fields, or the allocation a box points at) is released at the
+                // end of the enclosing statement, which is where rustc releases
+                // it — after the arms of a `match` on the copied field have run,
+                // not before them. The read only copied the field out.
                 if owns_something(self.store, base.ty) {
-                    self.emit(Statement::Drop(Place { local: temp, projections: Vec::new() }));
+                    self.defer_temp_drop(temp);
                 }
                 Ok(Operand::Copy(dest))
             }
@@ -2656,10 +2711,11 @@ impl Builder<'_> {
                 }
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Call { callee: Callee::Vtable { slot: *slot, sig: *sig }, args: operands });
-                // The receiver was a `Box<dyn Trait>` nothing else names: the
-                // dispatch is its last use, so the table it carries releases it here.
+                // The receiver was a `Box<dyn Trait>` nothing else names: its
+                // allocation is this statement's to release, at the statement's
+                // end, once the dispatch has returned.
                 if let Some(local) = owned_temp {
-                    self.emit(Statement::Drop(Place { local, projections: Vec::new() }));
+                    self.defer_temp_drop(local);
                 }
                 Ok(Operand::Copy(temp))
             }
@@ -2749,10 +2805,11 @@ impl Builder<'_> {
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Call { callee: Callee::Func(*callee), args: operands });
                 // The callee borrowed a receiver it does not own: the value and the
-                // allocation behind it are this statement's to release.
+                // allocation behind it are this statement's to release, once the
+                // call has returned and not before.
                 if let Some(local) = borrowed_temp {
                     if owns_something(self.store, borrowed_ty) {
-                        self.emit(Statement::Drop(Place { local, projections: Vec::new() }));
+                        self.defer_temp_drop(local);
                     }
                 }
                 Ok(Operand::Copy(temp))
@@ -2827,15 +2884,20 @@ impl Builder<'_> {
                 let head = self.new_block();
                 let body_bb = self.new_block();
                 let exit = self.new_block();
+                // Temporaries the loop itself builds — the condition's — are this
+                // turn's, and go before this turn's body reads anything.
+                let temps = self.temps.len();
                 self.terminate(Terminator::Goto(head));
                 self.switch_to(head);
                 let cond = self.lower_expr(cond)?;
+                self.flush_temps_since(temps);
                 self.terminate(Terminator::Switch { cond, then_bb: body_bb, else_bb: exit });
                 self.switch_to(body_bb);
                 self.loops.push(LoopTarget { head, exit, depth: self.scopes.len() });
                 self.lower_block(body, None)?;
                 self.loops.pop();
                 if self.open {
+                    self.flush_temps_since(temps);
                     self.terminate(Terminator::Goto(head));
                 }
                 self.switch_to(exit);
@@ -2844,12 +2906,16 @@ impl Builder<'_> {
             TExprKind::Loop { body } => {
                 let head = self.new_block();
                 let exit = self.new_block();
+                let temps = self.temps.len();
                 self.terminate(Terminator::Goto(head));
                 self.switch_to(head);
                 self.loops.push(LoopTarget { head, exit, depth: self.scopes.len() });
                 self.lower_block(body, None)?;
                 self.loops.pop();
                 if self.open {
+                    // A loop body runs more than once: the temporaries its tail
+                    // expression built are this turn's.
+                    self.flush_temps_since(temps);
                     self.terminate(Terminator::Goto(head));
                 }
                 self.switch_to(exit);
@@ -2874,7 +2940,9 @@ impl Builder<'_> {
                     },
                 };
                 // A returned value is moved out, not dropped: it belongs to the
-                // caller now. Everything else in the function is dropped here.
+                // caller now. Everything else in the function is dropped here,
+                // the statement's temporaries before the scopes that hold them.
+                self.exit_temps();
                 self.drop_down_to(0);
                 self.terminate(Terminator::Return(value));
                 Ok(Operand::Unit)
@@ -2882,6 +2950,7 @@ impl Builder<'_> {
             TExprKind::Break => {
                 match self.loops.last().map(|target| (target.depth, target.exit)) {
                     Some((depth, exit)) => {
+                        self.exit_temps();
                         self.drop_down_to(depth);
                         self.terminate(Terminator::Goto(exit));
                     }
@@ -2892,6 +2961,7 @@ impl Builder<'_> {
             TExprKind::Continue => {
                 match self.loops.last().map(|target| (target.depth, target.head)) {
                     Some((depth, head)) => {
+                        self.exit_temps();
                         self.drop_down_to(depth);
                         self.terminate(Terminator::Goto(head));
                     }
@@ -2972,10 +3042,14 @@ impl Builder<'_> {
         // The binding is this turn's value, not the counter: `i = 100` in the body
         // writes the binding, as rustc's does.
         self.assign(Local(var), Rvalue::Use(Operand::Copy(counter)));
+        // A loop body runs more than once: the temporaries its tail expression
+        // built are this turn's, and go before the next turn begins.
+        let temps = self.temps.len();
         self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() });
         self.lower_block(body, None)?;
         self.loops.pop();
         if self.open {
+            self.flush_temps_since(temps);
             self.terminate(Terminator::Goto(step));
         }
         self.switch_to(step);
@@ -3195,6 +3269,9 @@ impl Builder<'_> {
         };
         let stopped = self.temp(self.mir.ret);
         self.assign(stopped, Rvalue::OptionNone { elem });
+        // A `None` returns from here: the statement's temporaries go before the
+        // frame does, exactly as they would on the path that reaches its end.
+        self.exit_temps();
         self.terminate(Terminator::Return(Some(Operand::Copy(stopped))));
 
         self.switch_to(join);
@@ -3654,6 +3731,9 @@ impl Builder<'_> {
         let ret_ty = self.mir.ret;
         let stopped = self.temp(ret_ty);
         self.assign(stopped, Rvalue::Aggregate { variant: Some(err), fields: vec![Operand::Copy(error)] });
+        // The `?` returns from here: the statement's temporaries go before the
+        // frame does.
+        self.exit_temps();
         self.terminate(Terminator::Return(Some(Operand::Copy(stopped))));
 
         self.switch_to(join);
@@ -3702,6 +3782,7 @@ impl Builder<'_> {
         self.assign(finished, Rvalue::Binary(BinOp::Eq, Operand::Copy(status), Operand::Int(0, Ty::Int(IntTy::I32))));
         self.terminate(Terminator::Switch { cond: Operand::Copy(finished), then_bb: exit, else_bb: failed_bb });
 
+        let temps = self.temps.len();
         self.loops.push(LoopTarget { head, exit, depth: self.scopes.len() });
 
         // One entry: `Ok(entry)`, then the body, then the next turn.
@@ -3712,6 +3793,9 @@ impl Builder<'_> {
         );
         self.lower_block(body, None)?;
         if self.open {
+            // A loop body runs more than once: its tail expression's temporaries
+            // are this turn's.
+            self.flush_temps_since(temps);
             self.terminate(Terminator::Goto(head));
         }
 
@@ -3737,6 +3821,7 @@ impl Builder<'_> {
         );
         self.lower_block(body, None)?;
         if self.open {
+            self.flush_temps_since(temps);
             self.terminate(Terminator::Goto(exit));
         }
 
@@ -4004,10 +4089,14 @@ impl Builder<'_> {
         };
         self.assign(element, value);
         self.assign(Local(var), Rvalue::Use(Operand::Copy(element)));
+        // A loop body runs more than once: the temporaries its tail expression
+        // built are this turn's, and go before the next turn begins.
+        let temps = self.temps.len();
         self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() });
         self.lower_block(body, None)?;
         self.loops.pop();
         if self.open {
+            self.flush_temps_since(temps);
             self.terminate(Terminator::Goto(step));
         }
         self.switch_to(step);
@@ -4047,10 +4136,14 @@ impl Builder<'_> {
             Rvalue::StrCharStep { base: string_place, at: Operand::Copy(at), next: at },
         );
         self.assign(Local(var), Rvalue::Use(Operand::Copy(scalar)));
+        // A loop body runs more than once: the temporaries its tail expression
+        // built are this turn's, and go before the next turn begins.
+        let temps = self.temps.len();
         self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() });
         self.lower_block(body, None)?;
         self.loops.pop();
         if self.open {
+            self.flush_temps_since(temps);
             self.terminate(Terminator::Goto(step));
         }
         self.switch_to(step);
@@ -4151,10 +4244,14 @@ impl Builder<'_> {
         let piece = self.temp(Ty::Str);
         self.assign(piece, Rvalue::OptionPayload(Operand::Copy(part)));
         self.assign(Local(var), Rvalue::Use(Operand::Copy(piece)));
+        // A loop body runs more than once: the temporaries its tail expression
+        // built are this turn's, and go before the next turn begins.
+        let temps = self.temps.len();
         self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() });
         self.lower_block(body, None)?;
         self.loops.pop();
         if self.open {
+            self.flush_temps_since(temps);
             self.terminate(Terminator::Goto(step));
         }
         self.switch_to(step);
@@ -4233,10 +4330,14 @@ impl Builder<'_> {
             Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::MapValAt), args: vec![block, Operand::Copy(slot)] },
         );
         self.assign(Local(value_var), Rvalue::Use(Operand::Copy(stored)));
+        // A loop body runs more than once: the temporaries its tail expression
+        // built are this turn's, and go before the next turn begins.
+        let temps = self.temps.len();
         self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() });
         self.lower_block(body, None)?;
         self.loops.pop();
         if self.open {
+            self.flush_temps_since(temps);
             self.terminate(Terminator::Goto(step));
         }
         self.switch_to(step);
@@ -4284,10 +4385,14 @@ impl Builder<'_> {
             Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::BTreeValAt), args: vec![block, Operand::Copy(index)] },
         );
         self.assign(Local(value_var), Rvalue::Use(Operand::Copy(stored)));
+        // A loop body runs more than once: the temporaries its tail expression
+        // built are this turn's, and go before the next turn begins.
+        let temps = self.temps.len();
         self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() });
         self.lower_block(body, None)?;
         self.loops.pop();
         if self.open {
+            self.flush_temps_since(temps);
             self.terminate(Terminator::Goto(step));
         }
         self.switch_to(step);
@@ -4347,10 +4452,14 @@ impl Builder<'_> {
         if owns {
             self.set_flag(Local(var), true);
         }
+        let temps = self.temps.len();
         self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() - 1 });
         self.lower_block(body, None)?;
         self.loops.pop();
         if self.open {
+            // A loop body runs more than once: its tail expression's temporaries
+            // are this turn's.
+            self.flush_temps_since(temps);
             self.terminate(Terminator::Goto(step));
         }
         self.switch_to(step);
