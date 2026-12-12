@@ -1800,6 +1800,10 @@ struct Checker<'a> {
     self_ty: Option<Ty>,
     /// The clone def whose body this is, which is what names its parameters.
     owner: DefId,
+    /// The item whose *block* this code is written in: this body's own item, or
+    /// for a closure body the item that wrote the closure. rustc gives a block's
+    /// items the block's scope, and a closure written in that block is in it.
+    scope_owner: DefId,
     /// The synthesised prelude files: `core`'s floor and the `std` surface. A name
     /// in one of them is the standard library's, which is what tells a rule about
     /// `core::mem::take` apart from a crate's own function of that name.
@@ -2368,6 +2372,7 @@ impl<'a> Checker<'a> {
             subst,
             self_ty,
             owner,
+            scope_owner: owner,
             owner_trait,
             param_owner: owner,
             prelude,
@@ -2406,7 +2411,13 @@ impl<'a> Checker<'a> {
     fn lookup_value(&self, name: &str) -> Option<DefId> {
         match self.block_value(name) {
             Some(def) => def,
-            None => self.res.lookup_value(self.store, self.module, name),
+            // Then the names this body declares: rustc gives a block's items the
+            // block's scope, so `fn helper` beside the code that calls it answers
+            // here and nowhere else in the crate.
+            None => match self.res.nested_name(self.store, self.module, name, Namespace::Value, self.scope_owner) {
+                Some(def) => Some(def),
+                None => self.res.lookup_value(self.store, self.module, name),
+            },
         }
     }
 
@@ -2415,7 +2426,10 @@ impl<'a> Checker<'a> {
     fn lookup_type(&self, name: &str) -> Option<DefId> {
         match self.block_type(name) {
             Some(def) => def,
-            None => self.res.lookup_type(self.store, self.module, name),
+            None => match self.res.nested_name(self.store, self.module, name, Namespace::Type, self.scope_owner) {
+                Some(def) => Some(def),
+                None => self.res.lookup_type(self.store, self.module, name),
+            },
         }
     }
 
@@ -8080,7 +8094,7 @@ self.is_place(base)
                     // impl (`(self as i64).write(buf)` in `impl Sealed for
                     // isize`), as is a supertrait a bound on the receiver
                     // reaches.
-                    self.res.trait_in_scope(self.store, trait_def, self.module)
+                    self.res.trait_in_scope_owned(self.store, trait_def, self.module, Some(self.scope_owner))
                         || self.owner_trait == Some(trait_def)
                         || self.bound_reaches_trait(ty, trait_def)
                 }
@@ -13057,6 +13071,7 @@ self.is_place(base)
             subst: self.subst.clone(),
             self_ty: self.self_ty,
             owner: shim,
+            scope_owner: self.scope_owner,
             prelude: self.prelude.clone(),
             owner_trait: self.owner_trait,
             param_owner: self.param_owner,
