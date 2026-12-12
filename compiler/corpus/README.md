@@ -1626,6 +1626,69 @@ because they are runtime behaviour this layer deliberately does not implement:
   - **Only `&dyn Trait` and `Box<dyn Trait>` are nameable.** `dyn Trait` by value
     has no size and is refused with rustc's E0277 (`refusals/dyn_by_value.rs`).
 
+- **`core::arch::x86_64`'s vector types are their layout and nothing else.**
+  `__m128i`, `__m256i`, `__m128` and `__m128d` exist so a crate's import of one
+  resolves and a field, an element or an associated type may name one, and each is
+  what rustc's `#[repr(simd)]` version is: the same fields, so `size_of` and
+  `align_of` answer 16/32/16/16 here and there and a struct holding one is padded
+  and aligned identically (`core_arch_vector_widths`, `core_arch_vector_alignment`).
+  No operation on one exists: no
+  intrinsic is declared, because a scalar emulation wearing the name of an
+  instruction is a silent miscompile and a clean refusal is not, and
+  `#[target_feature(enable = "sse2")]`, which every vector kernel in these crates
+  is gated on, is refused by name for the same reason. A crate whose SIMD path is
+  behind that attribute therefore stops where it asks for the feature.
+- **`core::ffi::CStr` has no size**, reached as `std::ffi::CStr` too, and the two
+  are one type (`core_arch_ffi_std_paths`). The *widths* below are the model's —
+  `&CStr` and `*const CStr` are 16 bytes in `size_of`/`align_of` as rustc's are —
+  and no such value exists here to measure. rustc's is an unsized slice of bytes
+  behind a reference and this build has no unsized type beyond `str`, so a `CStr`
+  is a name and not a value: a `CStr` field is refused by name, no operation on one
+  is declared, and a call whose *written* type argument is `core::ffi::CStr` or
+  `std::ffi::CStr` — bare or inside an array or an applied type — is rustc's
+  `E0277` ("the size for values of type `CStr` cannot be known at compilation
+  time") rather than the 0 this build's sized stand-in would report
+  (`errors/cstr_has_no_size`). A bare `CStr` name is not matched, because a crate
+  may declare its own; the qualified path is what identifies the prelude's, so
+  `use core::ffi::CStr; size_of::<CStr>()` still answers 0. A *reference* to it is
+  the wide pointer rustc's is — `&CStr` is 16 bytes at alignment 8, `Option<&CStr>`
+  16, `*const CStr` and `*mut CStr` 16, and a struct holding one is 16
+  (`core_ffi_cstr_reference_width`) — a bare slice `[CStr]` and `&[CStr]` are
+  `E0277` as rustc has them, `Box<CStr>` is refused by name as "a `Box` of a type
+  with no size (`Box<core::ffi::CStr>`): rustc's is a two-word pointer and this
+  build's `Box<T>` is one word" — the same sentence for a field, a parameter, a
+  local annotation and a call's type argument, so the 8 this build would otherwise
+  answer for it never appears (`errors/box_of_unsized_cstr`). The rule reads the
+  type's identity rather than its spelling: a crate's own **sized** `CStr` in a
+  `Box` prints rustc's `7 8` (`own_cstr_in_a_box`) — and a `CStr` by value is
+  refused as "a parameter of the zero-sized type `CStr`" where rustc is `E0277`.
+  **An ADT with an alignment larger than its members' cannot cross a crate
+  boundary**: the metadata image carries the field types and not the alignment, so
+  the writer drops such a public type from the image with a coded `BUSTY002` warning
+  and a dependent that names it meets `cannot find type` rather than a layout that
+  quietly lost the alignment. Carrying the alignment in `busty_meta::MetaStruct` is
+  the fix that would let these cross.
+- **`#[repr(align(N))]` is honoured in the layout model, and the emitted code does
+  not honour it yet — which a program *can* see.** The value travels onto the ADT
+  and both `align_of` and `size_of` read it, so it reaches containers, and every
+  `repr` attribute on the item is read, so `#[repr(C)]` beside `#[repr(align(N))]`
+  on separate lines (libc's spelling) keeps both (`align_in_a_second_repr`); a
+  repeated `align` takes the last, as rustc does. What it does **not** do is place
+  the value on an N-byte boundary: an object of a 16-aligned type sits at an address
+  8 (mod 16) on the native encoder and on the LLVM path, and
+  `(&arr[0..2]).as_ptr() as usize % 16` prints **8** where rustc prints **0**. A
+  pointer-to-integer cast does exist in this build (through a slice's `as_ptr`), so
+  the divergence is observable and is stated rather than denied: `align_of` and
+  `size_of` are facts about the model, and the machine does not follow them yet.
+  Whoever teaches the encoders to pad and align has to remove this paragraph. Two
+  walls remain, both by name:
+  `align` on an *enum* is refused (this build's enum layout is a tag and a payload
+  it chooses), and an ADT from a metadata image, which is dropped from the image
+  rather than written down without its alignment.
+  The scalar aliases rustc's `core::ffi` carries (`c_int`, `c_long`, `c_char`, …)
+  are absent because each is a `pub type` and a type alias is refused by name here;
+  they are the C ABI's sizes on this target and cannot be spelled another way.
+
 ## The builtin derives, and what they do not say
 
 `#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default, Hash)]` is

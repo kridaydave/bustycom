@@ -42,6 +42,12 @@ pub mod std {
     pub use crate::core::marker;
     pub use crate::core::iter;
     pub use crate::core::ptr;
+    // `std::arch` is the path a crate spells the vector modules by, and rustc's
+    // `std` carries it as a re-export of `core::arch` — one declaration reached by
+    // two names, not two copies of it. (`std::ffi` already exists below, beside the
+    // `OsString` this build ships there, so `CStr` joins that module rather than a
+    // second `std::ffi` being declared.)
+    pub use crate::core::arch;
 
     /// `std::panic::Location`: where a caller stood. rustc fills the fields from
     /// the call site; this build carries the same three parts and never fills them,
@@ -1106,6 +1112,11 @@ pub mod std {
         use crate::core::fmt::Display;
         use crate::core::hash::Hash;
 
+        // The one `CStr` in the crate: `std::ffi::CStr` is `core::ffi::CStr`
+        // re-exported, as rustc's is, so a signature written against either path
+        // names the same type.
+        pub use crate::core::ffi::CStr;
+
         /// An owned OS string — `std::ffi::OsString`.
         ///
         /// **Where this diverges from rustc, and why.** rustc's `OsString` is a
@@ -1963,7 +1974,7 @@ pub fn splice(
 /// A name that does not resolve is this compiler's own defect, not the program's,
 /// so it is reported with the internal code and the build stops: a prelude that
 /// half-resolved would compile a call to a stub.
-pub fn classify(store: &mut busty_store::Store, res: &busty_resolve::Resolution, diags: &mut Diags) -> bool {
+pub fn classify(store: &mut busty_store::Store, res: &mut busty_resolve::Resolution, diags: &mut Diags) -> bool {
     use busty_store::Intrinsic;
     let span = busty_span::Span::DUMMY;
     let mut ok = true;
@@ -2041,6 +2052,11 @@ pub fn classify(store: &mut busty_store::Store, res: &busty_resolve::Resolution,
     let stdio = item(process_mod, "Stdio", true);
     let os_string = item(ffi_mod, "OsString", true);
     let os_str = item(ffi_mod, "OsStr", true);
+    // `core::ffi::CStr` is the one type here whose body has no size. rustc spells
+    // it as a slice of `c_char` behind a reference, and a slice field is `E0106` in
+    // this build, so the declaration cannot say it and the driver says it instead:
+    // a reference to it is then the wide pointer rustc's is.
+    let cstr = item(ffi_mod, "CStr", true);
     let path = item(path_mod, "Path", true);
     let path_buf = item(path_mod, "PathBuf", true);
     let maybe_uninit = module(0, "core")
@@ -2185,5 +2201,13 @@ pub fn classify(store: &mut busty_store::Store, res: &busty_resolve::Resolution,
         some: some_variant as u32,
     });
     store.intrinsics = intrinsics;
+    // `core::ffi::CStr` is the one type in this build whose body has no size.
+    // rustc spells it as a slice of `c_char` behind a reference and a slice field
+    // is `E0106` here, so the declaration cannot say it and the driver says it:
+    // a reference to it is then the wide pointer rustc's is, and its own size
+    // queries are refused rather than answered.
+    if let Some(layout) = res.layouts.get_mut(cstr) {
+        layout.no_size = true;
+    }
     true
 }

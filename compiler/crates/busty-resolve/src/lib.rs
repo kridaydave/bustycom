@@ -4580,6 +4580,11 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                         busty_meta::MetaKind::Enum => AdtKind::Enum,
                     },
                     variants: Vec::new(),
+                    // A metadata image carries no attributes: an alignment this
+                    // build has to promise is one the dependent's own `align_of`
+                    // would then read differently from the library's, so the
+                    // image's structs keep their natural alignment.
+                    align: 0,
                 },
             );
         }
@@ -4635,7 +4640,12 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 busty_meta::MetaKind::Struct => AdtKind::Struct,
                 busty_meta::MetaKind::Enum => AdtKind::Enum,
             };
-            let adt = AdtDef { name: store.get_str(store.defs[def as usize].name).unwrap_or_default().to_owned(), kind, variants };
+            let adt = AdtDef {
+                name: store.get_str(store.defs[def as usize].name).unwrap_or_default().to_owned(),
+                kind,
+                variants,
+                align: 0,
+            };
             if kind == AdtKind::Struct && adt.variants.first().is_some_and(|variant| variant.fields.is_empty()) {
                 res.unit_structs.push(def);
             }
@@ -6131,12 +6141,12 @@ fn classify(attr: &busty_syntax::Attr, shape: Shape) -> Verdict {
             match shape {
                 Shape::Struct { fields } => {
                     // `align(N)` is a promise about the address a value is placed
-                    // at, and nothing in this language observes an address's
-                    // alignment (there is no `align_of`, no FFI and no `transmute`),
-                    // so it is accepted and said out loud like any other hint.
+                    // at, and a promise is readable: `align_of` and `size_of` both
+                    // answer a type's layout here, so `align(N)` is carried onto the
+                    // ADT (`repr_align` reads the same text) and honoured, exactly
+                    // as `repr(C)`'s field order already is.
                     // `packed` is not: it promises field *offsets*, which is the
                     // layout the backend writes.
-                    let mut aligned = false;
                     for term in &terms {
                         match *term {
                             "C" => {}
@@ -6147,7 +6157,27 @@ fn classify(attr: &busty_syntax::Attr, shape: Shape) -> Verdict {
                             // The argument tokens are spaced (`align (8)`), so the
                             // term is matched on its name and its parentheses, not
                             // on a spelling nobody writes.
-                            _ if term.starts_with("align") && term.ends_with(')') => aligned = true,
+                            _ if term.starts_with("align") && term.ends_with(')') => {
+                                let inner = term
+                                    .trim_start_matches("align")
+                                    .trim()
+                                    .trim_start_matches('(')
+                                    .trim_end_matches(')')
+                                    .trim();
+                                match inner.parse::<u64>() {
+                                    // rustc's E0589, "invalid alignment value:
+                                    // not a power of two": a value with no
+                                    // alignment at all is not a layout a program
+                                    // can own. Refused on the same rule, from the
+                                    // same pass, with this build's own text.
+                                    Ok(n) if n.is_power_of_two() => {}
+                                    _ => {
+                                        return Verdict::Refused(
+                                            "a `#[repr(align(N))]` whose N is not a power of two",
+                                        )
+                                    }
+                                }
+                            }
                             _ => {
                                 return Verdict::Refused(
                                     "this layout: a struct's fields are laid out in declaration order with their natural alignment, so a packed field would be a different type",
@@ -6155,12 +6185,7 @@ fn classify(attr: &busty_syntax::Attr, shape: Shape) -> Verdict {
                             }
                         }
                     }
-                    match aligned {
-                        true => Verdict::Ignored(
-                            "this build lays fields out with their natural alignment and nothing here observes an address's alignment",
-                        ),
-                        false => Verdict::Honoured,
-                    }
+                    Verdict::Honoured
                 }
                 // `#[repr(usize)]` on a fieldless enum asks for a discriminant as
                 // wide as a machine word, which is the tag this build already
@@ -9384,6 +9409,16 @@ fn ty_of(
             let Some(pointee) = ty_of(store, res, module, &args[0], scope, what, span, diags) else {
                 return None;
             };
+            // A `Box` of a type with no size is a two-word pointer in rustc — data
+            // beside a length — and this build's `Box<T>` is one word. Refused by
+            // name rather than laid out at 8 where rustc says 16; the message says
+            // which half is missing.
+            if let Ty::Adt(def) = pointee {
+                if is_box_of_unsized(store, res, def) {
+                    refusal(diags, span, BOX_OF_UNSIZED);
+                    return None;
+                }
+            }
             let pointee = match pointee {
                 // Monomorphisation substitutes a parameter in a signature; a
                 // pointee row is a type the substitution rewrites, and this build
@@ -9868,6 +9903,36 @@ fn aggregate_elements(res: &Resolution, ty: Ty) -> u64 {
     }
 }
 
+/// The alignment `#[repr(align(N))]` asks for, or 0 for the natural one.
+///
+/// The argument arrives as token text (`C, align(16)`), the same spelling the
+/// attribute check reads, and a struct with no `align` in its `repr` lays out
+/// exactly as it did before: its fields decide the alignment.
+/// Every `repr` attribute on the item is read, not the first: `#[repr(C)]` and
+/// `#[repr(align(16))]` on separate lines is what `libc` writes, and `Attrs::get`
+/// answers only the first of a path, so a lookup keyed on it would drop the
+/// alignment without a word.
+fn repr_align(attrs: &busty_syntax::Attrs) -> u64 {
+    let mut align = 0;
+    for attr in &attrs.list {
+        if attr.path != "repr" {
+            continue;
+        }
+        for term in attr.args.split(',') {
+            let Some(rest) = term.trim().strip_prefix("align") else { continue };
+            let Some(inner) = rest.trim().strip_prefix('(').and_then(|rest| rest.strip_suffix(')')) else { continue };
+            // rustc refuses an `align(0)` and a non-power-of-two; `classify`
+            // refuses those by name, so a number that reaches here is a legal one.
+            // The *last* one wins, which is rustc's rule for a repeated `align`:
+            // `#[repr(align(16))] #[repr(align(32))]` is 32-aligned there.
+            if let Ok(n) = inner.trim().parse::<u64>() {
+                align = n;
+            }
+        }
+    }
+    align
+}
+
 /// One struct or enum, with its fields resolved.
 fn resolve_adt(
     store: &mut Store,
@@ -9903,6 +9968,7 @@ fn resolve_adt(
                     tuple: s.style == FieldsStyle::Tuple,
                     named: s.style == FieldsStyle::Named,
                 }],
+                align: repr_align(&s.attrs),
             })
         }
         PendingItem::Enum(e) => {
@@ -9976,7 +10042,7 @@ fn resolve_adt(
                 );
                 return None;
             }
-            Some(AdtDef { name: e.name.clone(), kind: AdtKind::Enum, variants })
+            Some(AdtDef { name: e.name.clone(), kind: AdtKind::Enum, variants, align: repr_align(&e.attrs) })
         }
     }
 }
@@ -10041,11 +10107,50 @@ fn resolve_fields(
     Some(resolved)
 }
 
+/// What a `Box` of a type with no size is refused with, wherever the shape is
+/// written: the declaration of a field or a parameter (here) and a body's
+/// annotation or `Box::new` (the checker). One string, because a wall is only a
+/// wall where every path meets the same one.
+pub const BOX_OF_UNSIZED: &str = "a `Box` of a type with no size (`Box<core::ffi::CStr>`): rustc's is a two-word pointer and this build's `Box<T>` is one word";
+
+/// Whether this ADT is the unsized type a `Box` of it cannot be laid out at one
+/// word: the `core::ffi::CStr` this compiler ships, or any type the driver has
+/// marked as having no size.
+pub fn is_box_of_unsized(store: &Store, res: &Resolution, def: DefId) -> bool {
+    res.layouts.get(def).is_some_and(|layout| layout.no_size) || shipped_cstr(store, res).is_some_and(|cstr| cstr == def)
+}
+
+/// The `core::ffi::CStr` this compiler ships, by def: the one type whose body rustc
+/// declares unsized.
+///
+/// It is looked up rather than read from `AdtLayout::no_size`, because the driver
+/// writes that mark in `prelude::classify`, which runs at the end of `register` —
+/// after the types of this crate's own declarations have been lowered, so a
+/// `Box<CStr>` field would be laid out before the mark could be read. The def
+/// comparison is what keeps the refusal exact: a crate's own sized `CStr` is a
+/// different def and a `Box` of it is the one word it really is. Both shipped roots
+/// are searched because `core::ffi::CStr` and `std::ffi::CStr` are one type reached
+/// by two paths.
+fn shipped_cstr(store: &Store, res: &Resolution) -> Option<DefId> {
+    ["core", "std"].iter().find_map(|root| {
+        let (_, root) = res.floor_roots.iter().find(|(name, _)| name == root)?;
+        let ffi = res.child_module(store, *root, "ffi")?;
+        res.lookup_type(store, ffi, "CStr")
+    })
+}
+
 /// An ADT's layout from its resolved fields: the tag first for an enum, then every
 /// variant's payload in order. An instantiation's layout is this same walk over
 /// substituted fields, which is why the two can never disagree about a position.
 fn layout_from_adt(adt: &AdtDef) -> AdtLayout {
-    let mut layout = AdtLayout { has_tag: adt.kind == AdtKind::Enum, variants: Vec::with_capacity(adt.variants.len()) };
+    let mut layout = AdtLayout {
+        has_tag: adt.kind == AdtKind::Enum,
+        variants: Vec::with_capacity(adt.variants.len()),
+        align: adt.align,
+        // Set by the driver for the one prelude type whose body rustc declares
+        // unsized (`core::ffi::CStr`); a declaration cannot say it here.
+        no_size: false,
+    };
     let mut first = u32::from(layout.has_tag);
     for variant in &adt.variants {
         let fields: Vec<Ty> = variant.fields.iter().map(|field| field.ty).collect();
