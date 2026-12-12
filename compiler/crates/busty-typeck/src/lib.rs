@@ -12298,10 +12298,20 @@ self.is_place(base)
         span: Span,
         expected: Option<Ty>,
     ) -> Result<Option<TExpr>, ()> {
+        // Whether the receiver is a raw pointer is a question about its type, and
+        // reading it must not cost this call the receiver: `p.add(3)` on a struct is
+        // an ordinary method call with an argument, and the read here would mark
+        // `p` moved on the way to discovering it is not a pointer at all — which the
+        // ordinary lookup then reported as E0382 on a program rustc compiles. The
+        // move marks are put back when this is not a pointer call.
+        let saved = self.move_flags();
         let value = self.check_expr(receiver, None)?;
         let (mutable, elem) = match self.representative(value.ty) {
             Ty::RawPtr { mutable, elem } => (mutable, elem),
-            _ => return Ok(None),
+            _ => {
+                self.restore_move_flags(&saved);
+                return Ok(None);
+            }
         };
         let _ = mutable;
         let count_ty = match name {
