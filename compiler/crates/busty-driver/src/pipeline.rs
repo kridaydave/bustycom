@@ -999,6 +999,28 @@ pub mod core {
         pub trait Send {}
 
         pub trait Sync {}
+
+        /// `core::marker::PhantomData<T>`: the name a struct gives a type or a
+        /// lifetime it holds no value of. It is a unit struct here as in rustc —
+        /// `PhantomData` is a value and `PhantomData<X>` a type — so a field of it
+        /// occupies no bytes and is laid out the way `()` is (resolve's
+        /// `zero_sized_uses_are_plain` admits it for exactly this reason).
+        ///
+        /// The declaration carries no `?Sized` bound, because this build has no
+        /// sizedness bound to write; `PhantomData<[u8]>` is the one shape a caller
+        /// writes without a reference, and nothing here holds a value of it.
+        pub struct PhantomData<T>;
+
+        // rustc's marker is `Copy` and `Clone` for every `T`, and a struct that
+        // derives either over a `PhantomData` field needs the bound to hold
+        // (`memchr`'s `Iter` derives `Clone`).
+        impl<T> Copy for PhantomData<T> {}
+
+        impl<T> Clone for PhantomData<T> {
+            fn clone(&self) -> PhantomData<T> {
+                PhantomData
+            }
+        }
     }
 
     // `core::iter`: the trait a `for` loop and `Vec::from_iter` name. rustc's

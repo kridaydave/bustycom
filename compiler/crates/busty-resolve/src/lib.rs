@@ -1955,6 +1955,12 @@ impl Resolution {
     }
 
     /// The parameters a def declares, or an empty slice for a non-generic one.
+    /// The template an instantiated def was built from, when it is one: the def
+    /// whose parameter rows keep the bounds the instantiation dropped.
+    pub fn instantiation_of(&self, def: DefId) -> Option<DefId> {
+        self.instantiated_from.get(&def).copied()
+    }
+
     pub fn params(&self, def: DefId) -> &[GenericParam] {
         if let Some(params) = self.generics.get(def) {
             return params.as_slice();
@@ -2688,6 +2694,16 @@ impl Resolution {
         // `I: IntoIterator<Item = T>` against the shapes this build iterates: the
         // item is the element, and no impl row exists to say so.
         if let Some(trait_def) = trait_def {
+            // A primitive answers its own type for every operator trait's
+            // `Output`: `u32: BitOr<Output = u32>` is the impl rustc ships.
+            if name == "Output" {
+                if let Some(decl) = self.trait_of(trait_def).filter(|decl| decl.builtin && is_operator_trait(&decl.name)) {
+                    let stem = decl.name.strip_suffix("Assign").unwrap_or(&decl.name).to_owned();
+                    if primitive_operator(&stem, self_ty) {
+                        return vec![self_ty];
+                    }
+                }
+            }
             // The materialised iterator a chain builds is the vector it
             // collected into, so `Iterator` on that vector carries the same
             // item `IntoIterator` does: the element, by value.
@@ -2860,6 +2876,33 @@ impl Resolution {
                     if template == cow && args.len() == 1 && args[0] == Ty::Str {
                         return true;
                     }
+                }
+            }
+        }
+        // The operator traits for the primitive types: `u32: BitOr<Output = u32>`
+        // is true because rustc implements it, and this build has no row to write
+        // it. Answered here rather than as impl rows because the families differ
+        // per trait; a struct still answers through the impl the crate wrote.
+        if let Some(decl) = self.trait_of(trait_def).filter(|decl| decl.builtin && is_operator_trait(&decl.name)) {
+            let stem = decl.name.strip_suffix("Assign").unwrap_or(&decl.name).to_owned();
+            let settled = |asked: Ty| match asked {
+                Ty::Param(index) => subst.get(index as usize).copied().unwrap_or(asked),
+                other => other,
+            };
+            if primitive_operator(&stem, ty) {
+                // `Rhs`: a shift's count is any integer, and every other operator
+                // takes its own type. An argument nothing has settled yet says
+                // nothing decidable, which is the rule the conversion arms follow.
+                let rhs_ok = match args.first() {
+                    None => true,
+                    Some(arg) => match settled(*arg) {
+                        Ty::Param(_) => true,
+                        arg if matches!(stem.as_str(), "Shl" | "Shr") => matches!(arg, Ty::Int(_)),
+                        arg => arg == ty,
+                    },
+                };
+                if rhs_ok {
+                    return true;
                 }
             }
         }
@@ -10482,6 +10525,23 @@ fn resolve_fields(
             return None;
         }
         let ty = ty_of(store, res, module, &field.ty, scope, &format!("{what} `{}`", field.describe()), field.span, diags)?;
+        // A field whose *written* type holds the shipped unsized type by value has
+        // no place: rustc is `E0277` for `a: [CStr; 1]` and for `a: (CStr, u8)`,
+        // and the same rule reaches one level down through a generic argument. A
+        // field written as the unsized type itself is not this check's to answer:
+        // `zero_sized_uses_are_plain` refuses it with the build's own message.
+        if !matches!(field.ty, TySrc::Named(_) | TySrc::Path(_)) {
+            if let Some(name) = written_type_holds_unsized(store, res, module, &field.ty, field.span) {
+                diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    field.span,
+                    format!(
+                        "the size for values of type `[i8]` cannot be known at compilation time: `{name}` is an unsized slice of `c_char`, and a field holds its value in place"
+                    ),
+                );
+                return None;
+            }
+        }
         // A field whose type is an associated type has a layout only at an
         // instantiation, and this build reads a template's field types once:
         // `struct Holder<T: Sealed> { b: T::Buffer }` is a struct whose size depends
@@ -10652,6 +10712,82 @@ fn layout_of(
     Some(())
 }
 
+/// Whether a zero-sized `def` is a value this build can place.
+///
+/// A struct is: `layout_from_adt` gives every field a slot, `()` included, so a
+/// marker struct is carried the way the unit type is. An enum is not — its tag is
+/// a shape with no slot in this model — and neither is the shipped `CStr`, whose
+/// rustc body is an unsized slice: a value of either is refused where a marker,
+/// which rustc accepts, is not.
+fn zero_sized_is_placeable(store: &Store, res: &Resolution, def: DefId) -> bool {
+    res.adt(def).is_some_and(|adt| adt.kind == AdtKind::Struct && adt.variants.len() == 1)
+        && shipped_cstr(store, res) != Some(def)
+}
+
+/// The name of the shipped unsized type a written type places by value, if any.
+///
+/// rustc's rule is recursive: `core::ffi::CStr` is an unsized slice of `c_char`,
+/// so a type that puts one beside anything else — a tuple element, an array
+/// element, a generic argument — has no size either and no place can hold it.
+/// `Option<CStr>` is `E0277` in rustc for the same reason `(CStr, u8)` is. An
+/// indirection stops the walk: `&CStr`, `Box<CStr>` and `*const CStr` are words
+/// (wide ones), and the store sizes them by the `no_size` mark.
+///
+/// The head case — a field or a parameter written as the unsized type itself —
+/// is not this function's to answer: `zero_sized_uses_are_plain` refuses it with
+/// the build's own message, and a caller that wants both passes the written type
+/// rather than its head.
+pub fn written_type_holds_unsized(
+    store: &Store,
+    res: &Resolution,
+    module: ModuleId,
+    ty: &TySrc,
+    span: Span,
+) -> Option<String> {
+    match ty {
+        TySrc::Ref { .. } | TySrc::Ptr { .. } => None,
+        TySrc::Tuple(items) => items.iter().find_map(|item| written_type_holds_unsized(store, res, module, item, span)),
+        TySrc::Array { elem, .. } => written_type_holds_unsized(store, res, module, elem, span),
+        TySrc::App { name, args } => {
+            // `Box<T>` is one address whatever `T` is, and rustc declares its
+            // parameter `?Sized` for exactly that.
+            if name.rsplit("::").next().unwrap_or(name) == "Box" {
+                return None;
+            }
+            match written_type_def(store, res, module, ty, span) {
+                Some(def) if is_box_of_unsized(store, res, def) => {
+                    return Some(res.adt_name(def).unwrap_or("that type").to_owned())
+                }
+                _ => {}
+            }
+            args.iter().find_map(|arg| written_type_holds_unsized(store, res, module, arg, span))
+        }
+        _ => match written_type_def(store, res, module, ty, span) {
+            Some(def) if is_box_of_unsized(store, res, def) => {
+                Some(res.adt_name(def).unwrap_or("that type").to_owned())
+            }
+            _ => None,
+        },
+    }
+}
+
+/// The def a written type names, when it names one this crate can resolve.
+fn written_type_def(store: &Store, res: &Resolution, module: ModuleId, ty: &TySrc, span: Span) -> Option<DefId> {
+    match ty {
+        TySrc::Named(name) => res.lookup_type(store, module, name),
+        TySrc::Path(segments) => res.item_path(store, module, segments, false, Namespace::Type, span).ok(),
+        TySrc::App { name, .. } => match name.split("::").count() {
+            1 => res.lookup_type(store, module, name),
+            _ => {
+                let segments: Vec<String> = name.split("::").map(str::to_owned).collect();
+                res.item_path(store, module, &segments, false, Namespace::Type, span).ok()
+            }
+        },
+        _ => None,
+    }
+}
+
+
 /// The layout a `#[repr(transparent)]` struct promises: the one non-trivial field's
 /// size and alignment, whatever else the declaration spells.
 ///
@@ -10733,15 +10869,22 @@ fn transparent_layout(
     })
 }
 
-/// Refuse a zero-sized struct where it would need a slot: a parameter (the ABI
-/// gives it none) and a field (the struct type would carry a `void` member).
+/// Refuse a zero-sized struct where it would need a slot the model cannot give it.
+///
+/// A field or a parameter of a zero-sized *struct* is legal Rust and is laid out
+/// here the way `()` is: the layout gives every field a slot, `()` included, and a
+/// zero-sized one is the `{}` member with no bytes (`layout_from_adt`). What is
+/// refused is the rest — a zero-sized enum has a tag, so a caller writing one is
+/// holding a shape this build cannot place, not a marker.
 fn zero_sized_uses_are_plain(store: &Store, res: &Resolution, diags: &mut Diags) -> bool {
     let mut plain = true;
     for (_, adt) in &res.adts {
         for variant in &adt.variants {
             for field in &variant.fields {
                 if let Ty::Adt(def) = field.ty {
-                    if res.layout(def).is_some_and(|layout| layout.is_zst()) {
+                    if res.layout(def).is_some_and(|layout| layout.is_zst())
+                        && !zero_sized_is_placeable(store, res, def)
+                    {
                         refusal(
                             diags,
                             field.span,
@@ -10761,7 +10904,9 @@ fn zero_sized_uses_are_plain(store: &Store, res: &Resolution, diags: &mut Diags)
     for (def, sig) in &res.sigs {
         for param in &sig.params {
             if let Ty::Adt(inner) = param {
-                if res.layout(*inner).is_some_and(|layout| layout.is_zst()) {
+                if res.layout(*inner).is_some_and(|layout| layout.is_zst())
+                    && !zero_sized_is_placeable(store, res, *inner)
+                {
                     let span = store
                         .defs
                         .get(*def as usize)
@@ -10810,6 +10955,18 @@ fn signature_of(
             diags,
         )?;
         params.push(ty);
+        if !matches!(param.ty, TySrc::Named(_) | TySrc::Path(_)) {
+            if let Some(name) = written_type_holds_unsized(store, res, module, &param.ty, param.span) {
+                diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    param.span,
+                    format!(
+                        "the size for values of type `[i8]` cannot be known at compilation time: `{name}` is an unsized slice of `c_char`, and a parameter is passed by value"
+                    ),
+                );
+                return None;
+            }
+        }
     }
     // `-> impl Trait`: an opaque type the tail of this body's check settles.
     // The bounds are resolved here, in the item's own scope, exactly as a
@@ -10868,6 +11025,16 @@ fn signature_of(
         }
         _ => ty_of(store, res, module, &f.ret, scope, &format!("the return type of `{}`", f.name), f.name_span, diags)?,
     };
+    if let Some(name) = written_type_holds_unsized(store, res, module, &f.ret, f.name_span) {
+        diags.error(
+            Code::TRAIT_NOT_IMPLEMENTED,
+            f.name_span,
+            format!(
+                "the size for values of type `[i8]` cannot be known at compilation time: `{name}` is an unsized slice of `c_char`, and a function cannot return one by value"
+            ),
+        );
+        return None;
+    }
     let ref_return = matches!(ret, Ty::Ref { .. } | Ty::ParamRef { .. }) && !matches!(receiver, Some(Ty::Ref { .. }));
     if ref_return || matches!(ret, Ty::Slice { .. }) {
         // A function returning a reference is a lifetime-annotated program, and
@@ -10948,6 +11115,33 @@ const ASSIGN_TRAITS: &[(&str, &str)] = &[
 ];
 
 const UNARY_TRAITS: &[(&str, &str)] = &[("Neg", "neg"), ("Not", "not")];
+
+/// Whether a primitive type implements the operator `stem` intrinsically — the
+/// impls rustc ships for `u8`…`i128`, `usize`, `isize`, `f32`, `f64` and `bool`,
+/// which no crate writes and this build has no rows for.
+///
+/// The families differ and the difference is the point: the arithmetic traits are
+/// the numbers', the three bit operators are the integers' and `bool`'s, shifts
+/// are the integers', `Neg` is the signed numbers', and `Not` is the integers'
+/// and `bool`'s — a `bool` has no `+` and a float has no `|`.
+fn primitive_operator(stem: &str, ty: Ty) -> bool {
+    let signed = match ty {
+        Ty::Int(int) => int.signed(),
+        Ty::Float(_) => true,
+        _ => false,
+    };
+    let numeric = matches!(ty, Ty::Int(_) | Ty::Float(_));
+    let integral = matches!(ty, Ty::Int(_));
+    let flag = matches!(ty, Ty::Bool);
+    match stem {
+        "Add" | "Sub" | "Mul" | "Div" | "Rem" => numeric,
+        "BitAnd" | "BitOr" | "BitXor" => integral || flag,
+        "Shl" | "Shr" => integral,
+        "Neg" => signed,
+        "Not" => integral || flag,
+        _ => false,
+    }
+}
 
 /// Whether `name` is one of the operator traits a row is declared for: the one
 /// kind of synthesised row whose method list is exactly what an impl owes, so an
