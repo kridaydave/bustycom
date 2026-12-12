@@ -923,5 +923,113 @@ fn a_block_comment_is_numbered_and_named_like_rustdoc() {
     // The `///` block's row names the item, not a `-`: the scan walks past the
     // `/** */` document that follows it.
     assert!(stdout.contains(" - both (line 11) ... ok"), "a following block document does not lose the name:\n{stdout}");
+
+    // The other half of the arithmetic, and the half that regressed once already: a
+    // bare `/**` opener excludes its own line, so a fence on physical line 20 is
+    // rowed at 19. Both spellings are pinned, because a stage that gets this wrong
+    // prints the wrong place for a test it did run.
+    std::fs::write(
+        dir.join("h.rs"),
+        "/** A summary on the opener line.\n\
+         *\n\
+         * ```\n\
+         * assert!(true);\n\
+         * ```\n\
+         */\n\
+         pub fn summary() -> i64 { 1 }\n\
+         \n\
+         /// A line document for the next item.\n\
+         ///\n\
+         /// ```\n\
+         /// assert!(true);\n\
+         /// ```\n\
+         /** A second document for the same item. */\n\
+         pub fn both() -> i64 { 2 }\n\
+         \n\
+         /**\n\
+         * A bare opener.\n\
+         *\n\
+         * ```\n\
+         * assert!(true);\n\
+         * ```\n\
+         */\n\
+         pub fn bare() -> i64 { 3 }\n",
+    )
+    .expect("the crate");
+    let (code, stdout, stderr) = run(&[
+        "--edition=2024".as_ref(),
+        "--test".as_ref(),
+        dir.join("h.rs").as_os_str(),
+        "--test-run-directory".as_ref(),
+        dir.as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "three documents run:\n{stderr}{stdout}");
+    assert!(stdout.contains(" - bare (line 19) ... ok"), "a bare opener subtracts its own line:\n{stdout}");
+
+    // `/*! */` is the inner spelling and numbers the same way; it has to sit at the
+    // top of the crate, which is why it is a file of its own.
+    std::fs::write(
+        dir.join("i.rs"),
+        "/*!\n\
+         * The inner spelling, bare opener.\n\
+         *\n\
+         * ```\n\
+         * assert!(true);\n\
+         * ```\n\
+         */\n\
+         pub fn inner_bare() -> i64 { 4 }\n",
+    )
+    .expect("the crate");
+    let (code, stdout, stderr) = run(&[
+        "--edition=2024".as_ref(),
+        "--test".as_ref(),
+        dir.join("i.rs").as_os_str(),
+        "--test-run-directory".as_ref(),
+        dir.as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "the inner spelling runs:\n{stderr}{stdout}");
+    assert!(stdout.contains(" - (line 3) ... ok"), "`/*! */` subtracts its opener line too, and has no item name:\n{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A row is named after the item rustdoc names it after, which is not always the
+/// keyword's following word: `impl` names its self type (`P<A,B>`, tight), `use`
+/// names its last segment or alias, and an `extern` block names nothing. Each form
+/// was measured against rustdoc 1.100 rather than guessed.
+#[test]
+fn item_rows_are_named_the_way_rustdoc_names_them() {
+    let dir = scratch("doctest-item-names");
+    std::fs::create_dir_all(dir.join("out")).expect("an output directory");
+    std::fs::write(
+        dir.join("n.rs"),
+        "pub struct P<A, B>(A, B);\n\
+         /// ```\n\
+         /// assert!(true);\n\
+         /// ```\n\
+         impl<A, B> P<A, B> { pub fn m(&self) {} }\n\
+         \n\
+         pub mod m { pub fn f() {} }\n\
+         /// ```\n\
+         /// assert!(true);\n\
+         /// ```\n\
+         pub use m::f as g;\n\
+         \n\
+         /// ```\n\
+         /// assert!(true);\n\
+         /// ```\n\
+         extern \"C\" { pub fn ext(); }\n",
+    )
+    .expect("the crate");
+    let (code, stdout, stderr) = run(&[
+        "--edition=2024".as_ref(),
+        "--test".as_ref(),
+        dir.join("n.rs").as_os_str(),
+        "--test-run-directory".as_ref(),
+        dir.as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "every item's fence runs:\n{stderr}{stdout}");
+    assert!(stdout.contains(" - P<A,B> (line 2) ... ok"), "`impl` names its self type, spaced like rustdoc:\n{stdout}");
+    assert!(stdout.contains(" - g (line 8) ... ok"), "`use` names its alias:\n{stdout}");
+    assert!(stdout.contains(" - (line 13) ... ok"), "an `extern` block names nothing:\n{stdout}");
     let _ = std::fs::remove_dir_all(&dir);
 }

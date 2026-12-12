@@ -704,29 +704,132 @@ fn item_name(lines: &[&str], last_doc_line: usize) -> String {
         {
             continue;
         }
-        return item_of(line).unwrap_or_else(|| "-".to_owned());
+        return item_of(line);
     }
-    "-".to_owned()
+    String::new()
 }
 
-/// The name a declaration line introduces, walked the way an item head is
-/// written: visibility and modifiers first, then the keyword that owns the name.
-fn item_of(line: &str) -> Option<String> {
+/// The name rustdoc gives the item a declaration line introduces, walked the way an
+/// item head is written: visibility and modifiers first, then the keyword that owns
+/// it. An item rustdoc has no name for — an `extern` block, a braced `use` — is the
+/// empty string, which a row prints as `lib.rs - (line N)`.
+///
+/// The forms were measured against rustdoc 1.100 rather than guessed: `impl S` and
+/// `impl Tr for S` both name `S` (the self type, not the trait), `impl<A, B> P<A, B>`
+/// names `P<A,B>` with rustdoc's own spacing, `use m::f` names `f` and `use m::f as g`
+/// names `g`, and a braced `use m::{a, b}` names nothing.
+fn item_of(line: &str) -> String {
     const KEYWORDS: [&str; 10] =
         ["fn", "struct", "enum", "trait", "mod", "union", "type", "const", "static", "macro_rules!"];
-    let mut tokens = line.split_whitespace();
-    while let Some(token) = tokens.next() {
-        let bare = token.split('(').next().unwrap_or(token);
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = tokens[index];
+        // `impl<T>` and `pub(crate)` are one token: the head is what precedes the
+        // generic parameters or the visibility's arguments.
+        let bare = token.split(['(', '<']).next().unwrap_or(token);
         if KEYWORDS.contains(&bare) {
-            let name = tokens.next()?;
+            let name = tokens.get(index + 1).copied().unwrap_or_default();
             let name: String = name.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
-            return (!name.is_empty()).then_some(name);
+            return name;
+        }
+        match bare {
+            // `impl<T> Tr for P<T> where ..` names the self type, and rustdoc prints it
+            // the way its own path display does, with the arguments' commas tight.
+            "impl" => return impl_name(&line[line.find("impl").unwrap_or(0) + "impl".len()..]),
+            "use" => return use_name(&tokens[index + 1..]),
+            // An `extern` block has no name of its own to name the row by.
+            "extern" if tokens.get(index + 1) == Some(&"{") => return String::new(),
+            _ => {}
         }
         if !matches!(bare, "pub" | "unsafe" | "async" | "const" | "extern") && !token.starts_with("pub(") && !token.starts_with('"') {
-            return None;
+            return String::new();
+        }
+        index += 1;
+    }
+    String::new()
+}
+
+/// The self type of an `impl`, as rustdoc prints it: the impl's own parameters and
+/// any `for Trait` prefix dropped, `where` and the body cut off.
+fn impl_name(rest: &str) -> String {
+    let mut text = rest.trim_start();
+    if text.starts_with('<') {
+        text = after_balanced(text).trim_start();
+    }
+    // `impl Tr for Foo` names `Foo`: the type after the `for` at the head's depth.
+    let mut depth = 0i32;
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    while at < text.len() {
+        match bytes[at] {
+            b'<' | b'(' | b'[' => depth += 1,
+            b'>' | b')' | b']' => depth -= 1,
+            b'{' if depth == 0 => {
+                text = &text[..at];
+                break;
+            }
+            b'w' if depth == 0 && text[at..].starts_with("where") && (at == 0 || text.as_bytes()[at - 1].is_ascii_whitespace()) => {
+                text = &text[..at];
+                break;
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    let text = match text.split_once(" for ") {
+        Some((_, self_type)) => self_type,
+        None => text,
+    };
+    text.trim().replace(", ", ",").replace(",  ", ",")
+}
+
+/// Skip a balanced `<...>` group, returning what follows it.
+fn after_balanced(text: &str) -> &str {
+    let mut depth = 0i32;
+    for (at, byte) in text.bytes().enumerate() {
+        match byte {
+            b'<' => depth += 1,
+            b'>' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &text[at + 1..];
+                }
+            }
+            _ => {}
         }
     }
-    None
+    ""
+}
+
+/// The name a `use` introduces: its last segment, or the alias when it has one. A
+/// braced list imports several names, which rustdoc does not name a row by.
+fn use_name(tokens: &[&str]) -> String {
+    let mut path = String::new();
+    let mut alias: Option<String> = None;
+    let mut pending_alias = false;
+    for token in tokens {
+        if *token == "as" {
+            pending_alias = true;
+            continue;
+        }
+        if pending_alias {
+            alias = Some(token.trim_end_matches(';').to_owned());
+            break;
+        }
+        path.push_str(token);
+        if token.contains('{') || token.contains(';') {
+            break;
+        }
+    }
+    let path = path.trim_end_matches(';');
+    if path.contains('{') || path.is_empty() {
+        return String::new();
+    }
+    if let Some(alias) = alias {
+        return alias;
+    }
+    path.rsplit("::").next().unwrap_or(path).to_owned()
 }
 
 /// `(attributes, warnings)` for one fence tag; `None` means the fence is not Rust.
