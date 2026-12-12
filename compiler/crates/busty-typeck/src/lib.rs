@@ -68,7 +68,10 @@ fn names_unsized_cstr(ty: &TySrc) -> bool {
                 && rest[..rest.len() - 1].contains(&"ffi".to_owned())
         }
         TySrc::Array { elem, .. } => names_unsized_cstr(elem),
-        TySrc::Ref { of, .. } | TySrc::Slice { of, .. } => names_unsized_cstr(of),
+        // A reference is a *value* with a size of its own — rustc's `&CStr` is a
+        // wide pointer, 16 bytes — so a type argument that is a reference to
+        // `CStr` is sized and is not this case. `[&CStr; 2]` and `Option<&CStr>`
+        // follow the same rule through their element.
         TySrc::App { args, .. } => args.iter().any(names_unsized_cstr),
         _ => false,
     }

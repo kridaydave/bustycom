@@ -1608,7 +1608,19 @@ because they are runtime behaviour this layer deliberately does not implement:
   `E0277` ("the size for values of type `CStr` cannot be known at compilation
   time") rather than the 0 this build's sized stand-in would report
   (`errors/cstr_has_no_size`). A bare `CStr` name is not matched, because a crate
-  may declare its own; the qualified path is what identifies the prelude's.
+  may declare its own; the qualified path is what identifies the prelude's, so
+  `use core::ffi::CStr; size_of::<CStr>()` still answers 0. A *reference* to it is
+  the wide pointer rustc's is — `&CStr` is 16 bytes at alignment 8, `Option<&CStr>`
+  16, `*const CStr` 16, and a struct holding one is 16
+  (`core_ffi_cstr_reference_width`) — and a `CStr` by value is refused as "a
+  parameter of the zero-sized type `CStr`" where rustc is `E0277`.
+- **`#[repr(align(N))]` is honoured on a struct or an enum's *size and alignment*
+  and nowhere else.** The value travels onto the ADT and both `align_of` and
+  `size_of` read it, so it reaches containers. Two walls remain, both by name:
+  `align` on an *enum* is refused (this build's enum layout is a tag and a payload
+  it chooses), and an ADT from a metadata image keeps its natural alignment, because
+  the image carries no attributes and a dependent's `align_of` would otherwise
+  disagree with the library's.
   The scalar aliases rustc's `core::ffi` carries (`c_int`, `c_long`, `c_char`, …)
   are absent because each is a `pub type` and a type alias is refused by name here;
   they are the C ABI's sizes on this target and cannot be spelled another way.

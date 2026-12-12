@@ -2682,7 +2682,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // `Store::prelude`, which is `None`.
     if !s.diags.has_errors()
         && !s.preludes().is_empty()
-        && !crate::prelude::classify(&mut s.store, &resolution, &mut s.diags)
+        && !crate::prelude::classify(&mut s.store, &mut resolution, &mut s.diags)
     {
         return stop_at(s, inv, Phase::Resolve, input_path.as_deref());
     }

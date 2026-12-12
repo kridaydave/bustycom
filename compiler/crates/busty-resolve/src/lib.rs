@@ -5914,9 +5914,11 @@ fn classify(attr: &busty_syntax::Attr, shape: Shape) -> Verdict {
                                     .trim_end_matches(')')
                                     .trim();
                                 match inner.parse::<u64>() {
-                                    // rustc's E0693: an alignment has to be a power
-                                    // of two, and a value with no alignment at all
-                                    // is not a layout any program can own.
+                                    // rustc's E0589, "invalid alignment value:
+                                    // not a power of two": a value with no
+                                    // alignment at all is not a layout a program
+                                    // can own. Refused on the same rule, from the
+                                    // same pass, with this build's own text.
                                     Ok(n) if n.is_power_of_two() => {}
                                     _ => {
                                         return Verdict::Refused(
@@ -9432,6 +9434,9 @@ fn layout_from_adt(adt: &AdtDef) -> AdtLayout {
         has_tag: adt.kind == AdtKind::Enum,
         variants: Vec::with_capacity(adt.variants.len()),
         align: adt.align,
+        // Set by the driver for the one prelude type whose body rustc declares
+        // unsized (`core::ffi::CStr`); a declaration cannot say it here.
+        no_size: false,
     };
     let mut first = u32::from(layout.has_tag);
     for variant in &adt.variants {

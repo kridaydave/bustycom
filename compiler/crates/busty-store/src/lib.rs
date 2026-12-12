@@ -1224,9 +1224,22 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) -> 
         Ty::Int(int) => (int.bits() / 8).max(1) as u64,
         Ty::Float(FloatTy::F32) => 4,
         Ty::Float(FloatTy::F64) => 8,
-        Ty::Ref { .. }
-        | Ty::PrimRef { .. }
-        | Ty::RawPtr { .. }
+        // A reference to a type with no size is wide: rustc's `&CStr` is a data
+        // pointer beside a length, 16 bytes, and `&T` of a sized type stays one
+        // word. Nothing here can build one, so the width is all a program can read.
+        Ty::Ref { def, .. } => match layouts.iter().find(|(id, _)| *id == def).map(|(_, layout)| layout.no_size) {
+            Some(true) => 16,
+            _ => 8,
+        },
+        // The same rule for a raw pointer: rustc's `*const CStr` is wide.
+        Ty::RawPtr { elem, .. } => match elem.ty() {
+            Ty::Adt(def) => match layouts.iter().find(|(id, _)| *id == def).map(|(_, layout)| layout.no_size) {
+                Some(true) => 16,
+                _ => 8,
+            },
+            _ => 8,
+        },
+        Ty::PrimRef { .. }
         | Ty::RefTo { .. }
         | Ty::Ptr(_)
         | Ty::Box(_)
@@ -1594,6 +1607,14 @@ pub struct AdtLayout {
     /// The members decide the rest, so an aggregate is as aligned as the widest of
     /// the two.
     pub align: u64,
+    /// Whether the type's body has no size: rustc's `core::ffi::CStr` is the one,
+    /// and a reference to it is a wide pointer.
+    ///
+    /// The front end cannot spell an unsized struct (a slice field is `E0106`), so
+    /// the prelude's `CStr` is marked here by the driver once the prelude is
+    /// classified. What it changes is the width of a pointer to it: rustc's `&CStr`
+    /// is data and length, 16 bytes, where `&T` of a sized type is 8.
+    pub no_size: bool,
 }
 
 impl AdtLayout {
