@@ -664,19 +664,20 @@ because they are runtime behaviour this layer deliberately does not implement:
   constant inside a larger expression
   (`refusals/array_len_associated_in_expr.rs`, where rustc accepts `[u8; Self::N +
   1]`), a negative value, a shift past the width, a division by zero, or a value
-  that does not fit a `usize`. It must also be at most
-  65535 elements (`refusals/array_too_long.rs`, `refusals/array_too_long_by_one.rs`
-  and the same bound through a type in `refusals/array_type_too_long.rs`): measured,
-  `llc` crashes in X86 instruction selection at 65536 elements and not at 65535, in
-  both element widths tried, so 65535 is the last length below the first failure
-  found — the boundary above it is not clean, since 65537 assembles. rustc accepts
-  all of them. That bound is one rule, checked wherever a length is written — a
-  literal (`refusals/array_literal_too_long.rs`), a repeat
-  (`refusals/array_too_long_by_one.rs`), an annotation
+  that does not fit a `usize`. A length that is *written* must also be at most
+  65535 elements (`refusals/array_too_long.rs` and the same bound through a type in
+  `refusals/array_type_too_long.rs`): measured, `llc` crashes in X86 instruction
+  selection at 65536 elements and not at 65535, in both element widths tried, so
+  65535 is the last length below the first failure found — the boundary above it is
+  not clean, since 65537 assembles. rustc accepts all of them. That bound is one
+  rule, checked wherever a length is written — a literal
+  (`refusals/array_literal_too_long.rs`), an annotation
   (`refusals/array_annotation_too_long.rs`) and a type in a signature or a field
-  (`refusals/array_type_too_long.rs`, `refusals/array_field_too_long.rs`) — and
-  measured again over a whole type, because `llc` builds one node per element of
-  the type it lays out: a struct's fields are summed
+  (`refusals/array_type_too_long.rs`, `refusals/array_field_too_long.rs`), plus
+  `conformance/corpus/arrays/written_len_over_bound.rs`, which pins an annotated
+  70000-element array beside an accepted repeat of the same count — and measured
+  again over a whole type, because `llc` builds one node per element of the type it
+  lays out: a struct's fields are summed
   (`refusals/aggregate_too_long.rs`), so are an enum's variant payloads
   (`refusals/enum_aggregate_too_long.rs`), and an array of an aggregate is its
   length times what the element holds (`refusals/array_of_aggregate_too_long.rs`),
@@ -695,8 +696,22 @@ because they are runtime behaviour this layer deliberately does not implement:
   (`refusals/instance_temporary_too_long.rs`), and a value that nests two
   instances is one diagnostic at the line that built it
   (`refusals/nested_instance_too_long.rs`), because one over-long type is one
-  thing to fix and the reader is owed one place to start. What a
-  *literal* pays and the others do not is the front end's cost on a very long single
+  thing to fix and the reader is owed one place to start. A repeat's count is *not*
+  a written length and is not held to 65535: `[v; N]` is one value and one length,
+  and codegen fills the array with a loop, so `llc` is handed one store rather than
+  a node per element. A repeat's count is held to `busty_store::MAX_REPEAT_LEN`,
+  1048576 — `conformance/corpus/arrays/large_byte_repeat.rs` is a 524288-element
+  byte repeat whose elements read back at both ends, in the middle and in a full
+  sum, `conformance/corpus/arrays/large_i64_repeat.rs` is 100000 eight-byte
+  elements, and
+  `refusals/array_too_long_by_one.rs` walks one past 1048576 — and the array a
+  repeat builds is not measured again as a laid-out list, so `a.len()` and
+  `let b = a` on one are accepted too. The aggregate measure above is the one this
+  written bound is still exercised against; a 1M-element shape of each refused kind
+  was measured to assemble in 0.25 s on the native backend, so a wave that
+  re-measures the written bound — and this paragraph with it — is planned rather
+  than shipped. What a *literal* pays and the others do not is the front end's cost
+  on a very long single
   line, which is this build's and not the bound's: a 4096-element literal on one line
   takes 2.8 s and laid out one element per line it takes 80 ms, so a generated table
   belongs one element per line. Within the bound codegen's cost does not grow with
