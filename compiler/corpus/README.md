@@ -1432,10 +1432,13 @@ because they are runtime behaviour this layer deliberately does not implement:
   alloc crate. A re-export names the same `DefId`; that is what makes
   `use core::result::Result;` bind the prelude's own `Result` rather than a second
   type spelled the same, and `conformance/corpus/crate/core_result_same_type.rs`
-  crosses the spellings in one program to hold it. `core::option::Option` is
-  deliberately still refused by name: `Option` exists here twice — the declared
-  enum and the builtin tag-and-payload — and importing the name binds the enum,
-  which does not unify with a `Some(..)` value (TBE-414).
+  crosses the spellings in one program to hold it.
+  `core::option::Option` was the last name to join them and joined by the same
+  `pub use`: until `Option` was one type (#336) the builtin tag-and-payload and the
+  declared enum sat side by side, so importing the name bound a type a `Some(..)`
+  value did not answer (TBE-414). `conformance/corpus/crate/option_same_type.rs`
+  now crosses that identity in both directions, and `crate/option_glob.rs` holds
+  the glob.
 - **`std::sync` excludes nothing and runs no destructors.** Every program in this
   corpus is single-threaded, so what the sync types buy here is ordering, not
   concurrency, and the build says so rather than pretending:
