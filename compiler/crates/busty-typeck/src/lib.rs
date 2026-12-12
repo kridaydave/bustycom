@@ -3234,7 +3234,7 @@ impl<'a> Checker<'a> {
         };
         let Some(row) = self.res.projection_row(id) else { return ty };
         let self_ty = self.representative(row.self_ty);
-        if !self.res.is_closed(self_ty) {
+        if !self.self_settled(self_ty) {
             return ty;
         }
         let name = self.store.get_str(row.name).unwrap_or_default().to_owned();
@@ -3257,6 +3257,24 @@ impl<'a> Checker<'a> {
                     _ => ty,
                 },
             },
+        }
+    }
+
+    /// Whether `ty` holds no parameter and no inference variable, so a bound over
+    /// it can be judged against a concrete impl now. `res.is_closed` answers for
+    /// every shape it can see, but a tuple's elements live in the store — the one
+    /// place the resolver cannot read — so a tuple is settled exactly when each of
+    /// its elements is. Without this, `< (i64, i64) as Pair>::First` read as an
+    /// open projection over a closed tuple and was left for finalisation.
+    fn self_settled(&self, ty: Ty) -> bool {
+        match ty {
+            Ty::Tuple(index) => match self.store.tuple_of(index) {
+                Some(elems) => elems.iter().all(|elem| self.self_settled(*elem)),
+                None => self.res.is_closed(ty),
+            },
+            Ty::Ref { def, .. } => self.self_settled(Ty::Adt(def)),
+            Ty::AppRef { app, .. } => self.self_settled(Ty::App(app)),
+            other => self.res.is_closed(other),
         }
     }
 
@@ -7590,6 +7608,15 @@ self.is_place(base)
     /// is the reborrow every method taking `&self` needs and which can never change
     /// what the program means.
     fn coerce(&mut self, span: Span, expected: Ty, found: TExpr) -> Result<TExpr, ()> {
+        // An associated type whose self is a settled type is that type: a
+        // parameter written `private::First<(i64, i64)>` is `i64` at the call,
+        // and a body returning it is `i64` too. `projection` reads a closed-self
+        // `Ty::Assoc` to its concrete type and leaves a still-open one as it is
+        // (the generic path), so normalising both sides here is the one seam the
+        // call-argument and return paths share. An assoc that cannot be read
+        // stays one and the mismatch below still names it — never an acceptance.
+        let expected = self.projection(self.representative(expected));
+        let found = TExpr { ty: self.projection(self.representative(found.ty)), ..found };
         // Where rustc writes `impl AsRef<OsStr>` or `impl AsRef<Path>`, this build
         // writes a `&str`: an `OsString`, an `OsStr`, a `Path`, a `PathBuf` or a
         // `String`, by value or behind a reference, passes where a `&str` is wanted
