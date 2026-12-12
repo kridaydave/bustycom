@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""The pull-request comment's own tests: one comment, and never a green zero.
+
+`scripts/pr_memory_comment.py` is the writer half of the CI memory job, and it has
+one property that costs a reader their trust if it breaks and one that costs them
+the pull request's comment list:
+
+- **one comment, not ten.** The body is found by a hidden marker and edited. A
+  branch pushed ten times must leave one comment, so the PATCH path is tested
+  against a runner that answers with an existing id, and the POST path against a
+  runner that answers with none;
+- **"could not measure", never a zero.** A rung that refused, a harness that wrote
+  no artifact, and a ratio inside the noise floor are each rendered as the reason
+  they are, because `0.00x` and a blank cell both read as a measurement.
+
+Nothing here touches GitHub: `upsert` takes its runner as an argument, which is
+why it can.
+
+  python3 scripts/test_pr_memory_comment.py -v
+"""
+
+import json
+import os
+import sys
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+
+import pr_memory_comment as pmc  # noqa: E402
+
+
+def _row(name="tier:10k", kind="tier", label="10k", crate_type="lib", children=False,
+         rustc_kb=220_000, bustc_kb=20_000, ratio=11.0, claimable=True, status="measured"):
+    row = {
+        "input": name, "kind": kind, "label": label, "crate_type": crate_type,
+        "children": children, "lines": 10000, "status": status,
+        "arms": {
+            "rustc": {"median_kb": rustc_kb, "process_peak_kb": [rustc_kb],
+                      "load1_before": {"min": 0.4, "max": 0.7, "values": [0.4, 0.7]}},
+            "bustc": {"median_kb": bustc_kb, "process_peak_kb": [bustc_kb],
+                      "load1_before": {"min": 0.4, "max": 0.4, "values": [0.4]}},
+        },
+    }
+    if status == "measured":
+        row["ratio"] = {"value": ratio, "range": [ratio - 0.1, ratio + 0.1],
+                        "claimable": claimable, "refused": None if claimable else "inside the floor"}
+    else:
+        row["ratio"] = None
+        row["refused"] = {"first_error": "error[BUSTY002]: the wall", "errors": 1,
+                          "peak_before_refusal_mb": 12.1}
+    return row
+
+
+def _payload(rows):
+    return {
+        "ok": True, "reps": 3, "warmup": 1,
+        "bustc": {"path": "/nonexistent/bustc", "md5": "06c927c578a39408938571d341f72e52",
+                  "sha256": "29d877ef35e1ed50993f6cccf5b99758946f9c1327180465a6d5ce6255e0bdfd",
+                  "profile": "debug"},
+        "rustc": {"vV": "rustc 1.96.1 (31fca3adb 2026-06-26)\nbinary: rustc\n"
+                        "host: x86_64-unknown-linux-gnu\nLLVM version: 21.1.2\n"},
+        "host": {"noise": {"level": "quiet", "before": {"level": "quiet",
+                                                        "load": {"load1": 0.32, "threads": 2}}}},
+        "inputs": [{"name": "tier:10k", "kind": "tier", "label": "10k",
+                    "path": "/nonexistent/10k/src/lib.rs", "dir": "/nonexistent/10k",
+                    "sha256": "9a465fef09b937bd28c9d7d66e4837628cc5e7026887957b622ee9db052eb8ef",
+                    "lines": 10000}],
+        "rows": rows,
+    }
+
+
+class Rendering(unittest.TestCase):
+    def render(self, payload, **kw):
+        facts = pmc._facts(payload or {}, pmc.COMMAND)
+        facts["reason"] = kw.pop("reason", "")
+        return pmc.render(payload, facts, **kw)
+
+    def test_the_marker_is_always_first_so_the_next_run_finds_it(self):
+        body = self.render(_payload([_row()]))
+        self.assertTrue(body.startswith(pmc.MARKER))
+
+    def test_both_arms_and_the_ratio_are_named(self):
+        body = self.render(_payload([_row()]))
+        self.assertIn("220.0 MB", body)
+        self.assertIn("20.0 MB", body)
+        self.assertIn("11.00x", body)
+
+    def test_the_row_names_the_binary_rustc_and_both_input_digests(self):
+        body = self.render(_payload([_row()]))
+        self.assertIn("06c927c578a39408938571d341f72e52", body)
+        self.assertIn("rustc 1.96.1 (31fca3adb 2026-06-26)", body)
+        self.assertIn("x86_64-unknown-linux-gnu", body)
+        self.assertIn("9a465fef09b937bd28c9d7d66e4837628cc5e7026887957b622ee9db052eb8ef", body)
+        self.assertIn("1-minute load as each arm started", body)
+        self.assertIn("reps 3", body)
+
+    def test_a_ratio_inside_the_floor_is_not_quoted(self):
+        body = self.render(_payload([_row(ratio=1.02, claimable=False)]))
+        self.assertIn("inside the floor", body)
+        self.assertNotIn("1.02x", body)
+
+    def test_a_bin_rung_says_it_carries_the_linker(self):
+        body = self.render(_payload([
+            _row("bin:hello", kind="bin", label="hello", crate_type="bin", children=True,
+                 rustc_kb=130_200, bustc_kb=23_800, ratio=5.48),
+            _row()]))
+        self.assertIn("both arms spawn the system linker `cc`", body)
+        self.assertIn("links nothing", body)
+
+    def test_a_refusal_is_could_not_measure_with_the_reason_not_a_zero(self):
+        body = self.render(_payload([_row(status="refused")]))
+        self.assertIn("could not measure", body)
+        self.assertIn("BUSTY002", body)
+        self.assertNotIn("0.00x", body)
+
+    def test_no_artifact_says_why_and_quotes_no_number(self):
+        body = self.render(None, reason="head_to_head exited 4: no bustc")
+        self.assertTrue(body.startswith(pmc.MARKER))
+        self.assertIn("could not measure", body)
+        self.assertIn("head_to_head exited 4: no bustc", body)
+        self.assertNotIn("x |", body)
+
+
+class Upsert(unittest.TestCase):
+    """`gh api` is the client; the runner is injected so this needs no network."""
+
+    def calls(self, list_answer, post_code=0):
+        seen = []
+
+        def run(argv, stdin=None):
+            seen.append((argv, stdin))
+            if "comments?per_page=100" in " ".join(argv):
+                return 0, list_answer
+            return post_code, "https://api.github.com/repos/x/y/issues/comments/7"
+        return seen, run
+
+    def test_an_existing_comment_is_edited_rather_than_joined_by_a_second(self):
+        seen, run = self.calls("4242\n")
+        what, _ = pmc.upsert(run, "kridaydave/bustycom", 291, "body", sleep=lambda s: None)
+        self.assertEqual(what, "updated")
+        method = " ".join(seen[-1][0])
+        self.assertIn("PATCH", method)
+        self.assertIn("/issues/comments/4242", method)
+        self.assertEqual(json.loads(seen[-1][1])["body"], "body")
+
+    def test_the_first_run_posts_one_comment(self):
+        seen, run = self.calls("")
+        what, _ = pmc.upsert(run, "kridaydave/bustycom", 291, "body", sleep=lambda s: None)
+        self.assertEqual(what, "posted")
+        method = " ".join(seen[-1][0])
+        self.assertIn("POST", method)
+        self.assertIn("/issues/291/comments", method)
+
+    def test_a_refused_post_exits_three_and_says_so(self):
+        seen, run = self.calls("", post_code=1)
+        what, detail = pmc.upsert(run, "kridaydave/bustycom", 291, "body", sleep=lambda s: None)
+        self.assertIsNone(what)
+        self.assertIn("could not post", detail)
+
+    def test_the_marker_is_the_query_and_not_a_match_on_the_title(self):
+        seen, run = self.calls("")
+        pmc.upsert(run, "kridaydave/bustycom", 291, "body", sleep=lambda s: None)
+        self.assertIn(pmc.MARKER, " ".join(seen[0][0]))
+
+
+class Workflow(unittest.TestCase):
+    """The two promises this job makes to the pipeline, asserted in the YAML.
+
+    Everything else about the job is a measurement and could change; these two are
+    what Kriday asked for. A job that another job waits on, or a step that can fail
+    it for its own subject matter, is not this job any more.
+    """
+
+    WORKFLOW = os.path.join(ROOT, ".github", "workflows", "busty.yml")
+
+    def job(self):
+        with open(self.WORKFLOW) as f:
+            text = f.read()
+        start = text.index("\n  memory-comment:\n")
+        end = len(text)
+        for line in text[start + 1:].splitlines(True)[1:]:
+            if line.startswith("  ") and not line.startswith("    ") and line.strip():
+                end = start + 1 + text[start + 1:].index(line)
+                break
+        return text, text[start:end]
+
+    def test_nothing_waits_on_it(self):
+        text, _ = self.job()
+        self.assertNotRegex(text, r"needs:\s*\[[^\]]*memory-comment")
+        self.assertNotRegex(text, r"^\s+- memory-comment$", )
+
+    def test_a_measurement_that_fails_cannot_fail_the_job(self):
+        _, job = self.job()
+        self.assertGreaterEqual(job.count("continue-on-error: true"), 2,
+                                "the measuring and posting steps both carry it")
+        self.assertIn("if: github.event_name == 'pull_request'", job)
+
+    def test_the_rendered_body_is_what_gets_posted(self):
+        _, job = self.job()
+        self.assertIn("scripts/pr_memory_comment.py", job)
+        self.assertIn("--summary", job)
+
+
+if __name__ == "__main__":
+    unittest.main()
