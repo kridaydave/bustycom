@@ -80,19 +80,24 @@ right file. The manifest must name exactly one `[[bin]] path` and the case must 
 that file. A case that ships no manifest keeps the layout above exactly — the
 generated `Cargo.toml` and the `src/` staging included.
 
-A manifest below the case root is a second crate, and the case builds it: a
-`[dependencies]` entry with a `path` names it, and the binary links it like any other
-dependency. `corpus/crate/path_dependency/` is the shape — `helper/Cargo.toml` beside
-the crate that declares `helper = { path = "helper" }`.
+A manifest below the case root is a second crate, and it is staged only where the case
+declares it: the root manifest names it with a `path` in one of its dependency tables,
+a `[patch]` entry or a `[workspace]` member, and a crate those manifests reach may name
+another in turn. A `Cargo.toml` nothing declares is refused like any other file the
+case does not build, so a stray manifest inside a crate's own tree is a corpus error
+rather than a crate staged on the strength of its name. The second crate keeps the
+paths its own manifest reads it by: `corpus/crate/path_dependency/` is the shape, with
+`helper/Cargo.toml` naming `[lib] path = "src/lib.rs"` inside `helper/`.
 
 The manifest is trusted as written, and nothing outside the case is checked: a
 `[dependencies]` entry with a `path`, a `[patch]` section, a `[lib] path` and a
 `[package] build` script are followed wherever they point, so a case can build against
-a crate that lives outside its own directory and can cause a script of its own to run.
-The script runs before the crate is compiled and its effects — the environment it sets,
-the files it writes — are the case's, which is not a wider trust boundary but a wider
-statement than "a case's binary is run": a case is code this rig executes, earlier than
-its binary does. A `.rs` file the case holds is staged at the path it holds even when
+a crate that lives outside its own directory — that crate is not staged, only the
+crates the case ships are — and can cause a script of its own to run. The script runs
+before the crate is compiled and its effects — the environment it sets, the files it
+writes — are the case's, which is not a wider trust boundary but a wider statement
+than "a case's binary is run": a case is code this rig executes, earlier than its
+binary does. A `.rs` file the case holds is staged at the path it holds even when
 it is a symbolic link, and the bytes it points at are what the crate compiles, which
 is the reading module files have always had.
 
