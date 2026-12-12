@@ -96,6 +96,12 @@ MASTER_ONLY = {
 CORPUS_FLOOR = "compiler/corpus/floor.tsv"
 CORPUS = "compiler/corpus"
 
+# The corpus's cases: the files whose appearance or disappearance a floor is a promise
+# about. The ledgers and the floor itself are outside this set on purpose — a tree may
+# carry a stale page or floor and still be judged, so the check that reads them keeps a
+# condition as narrow as the claim it makes (TBE-367's reviewer found it was not).
+CORPUS_CASES = ("compiler/corpus/src/bin/", "compiler/corpus/refusals/", "conformance/corpus/")
+
 # What `--writer` may publish: exactly what `scripts/derive_publish.py` commits, named
 # the same way and for the same reason. The exemption is the publisher's output and
 # nothing else — a change set that holds one line of code beside these five is a
@@ -389,7 +395,27 @@ def _region_problem(root, path, expected, block_of, label):
     return None
 
 
-def published_problems(root=ROOT):
+def floor_context(changes, master_push=False):
+    """Which arm of the floor comparison a change set needs, if any.
+
+    A landing that carries the publisher's five is the one context where the floor must
+    cover the corpus it measured; a change set that touches a corpus case anywhere else
+    is a tree that has to be asked whether the corpus still holds what the floor
+    promised. Anything else needs no arm: no case moved, so no count can have.
+
+    Written as its own function because the arm this returns is the whole point of
+    TBE-367, and a rule whose only caller is a test is a rule with no caller at all —
+    the reviewer of #268 measured a corpus one program under its floor and every gate
+    on that tree said ok.
+    """
+    if master_push and changes and set(changes) <= PUBLISHED:
+        return "publisher"
+    if any(str(path).startswith(CORPUS_CASES) for path in changes):
+        return "branch"
+    return None
+
+
+def published_problems(root=ROOT, publisher=False, floor_only=False):
     """Whether each of the publisher's five files is what its generator produces.
 
     `judged` answers shape: which of the five a push carries. This answers content, and
@@ -397,6 +423,12 @@ def published_problems(root=ROOT):
     the corpus floors are counted from the corpus directory, the scoreboard's totals are
     the sum of its own rows, the conformance floor's rungs sit inside the record it ships
     beside, and both rendered pages are re-rendered from the artifacts they render.
+
+    **Two contexts, and the floor is compared in the one that is asking** (`publisher`):
+    on a branch the guarantee is anti-shrink — the corpus still holds at least what
+    master's floor promised, so a branch that *adds* programs passes and one that
+    removes them fails; in the publisher's context, which is a landing on master, the
+    floor must have caught up to the measurement it ships with.
 
     **The boundary, stated rather than implied:** the scoreboard's rows themselves are
     trusted. Re-deriving a row means compiling its case twice, with `rustc` and with
@@ -424,13 +456,26 @@ def published_problems(root=ROOT):
             values[key.strip()] = int(value.strip())
         except ValueError:
             problems.append("%s states `%s` as %r, which is not a count" % (CORPUS_FLOOR, key.strip(), value.strip()))
+    # Which way the floor and the corpus are compared depends on who is asking, and
+    # getting that wrong once made the gate refuse the behaviour it exists to reward:
+    # a branch that ADDS corpus programs cannot raise `floor.tsv`, because that file is
+    # master's to write, so asking it for `floor >= count` failed a branch for growing
+    # the corpus (TBE-367). The anti-shrink guarantee on a branch is the other
+    # direction — the corpus still holds at least what master's floor promised — and
+    # the publisher is the one context where the floor must catch up to what it measured.
     for key, count in sorted(counts.items()):
         if key not in values:
             problems.append("%s does not state `%s`, so a corpus holding %d can shrink past it"
                             % (CORPUS_FLOOR, key, count))
-        elif values[key] < count:
+        elif publisher and values[key] < count:
             problems.append("%s states `%s` %d and the corpus holds %d: that is not what --raise-floors derives "
-                            "from this tree" % (CORPUS_FLOOR, key, values[key], count))
+                            "from the tree this landing measured" % (CORPUS_FLOOR, key, values[key], count))
+        elif not publisher and count < values[key]:
+            problems.append("%s states `%s` %d and this tree holds %d: the corpus shrank below the floor, and a "
+                            "floor only rises — a branch that adds programs cannot raise it, and one that removes "
+                            "them cannot pass it" % (CORPUS_FLOOR, key, values[key], count))
+    if floor_only:
+        return problems
 
     scoreboard = _json_at(root, "conformance/scoreboard.json", problems)
     floor = _json_at(root, "conformance/floor.json", problems)
@@ -542,8 +587,14 @@ def check(base=None, cwd=None, writer=False, master_push=False):
     # produces, which is the difference between publishing and editing. It runs for a
     # measurement's three as well as for all five, because that is the shape a real
     # landing has.
-    if master_push and changes and set(changes) <= PUBLISHED and not problems:
-        problems.extend(published_problems(root))
+    context = floor_context(changes, master_push=master_push)
+    if context == "publisher" and not problems:
+        problems.extend(published_problems(root, publisher=True))
+    elif context == "branch":
+        # The floors and the cases they count, and nothing else: this tree may not carry
+        # the page or the floor that lag behind a corpus it grew, so the branch arm reads
+        # the counts and leaves the derived files to the landing.
+        problems.extend(published_problems(root, publisher=False, floor_only=True))
     # A marker a merge left behind is the same class arriving by hand: it is not
     # code, it is a resolution nobody finished, and it reads as prose in a table.
     problems.extend("%s:%d carries a merge marker: %s" % (row["path"], row["line"], row["text"])
@@ -681,6 +732,19 @@ IDENTITY = {"GIT_AUTHOR_NAME": "derived-merge-simulation", "GIT_AUTHOR_EMAIL": "
             "GIT_COMMITTER_NAME": "derived-merge-simulation", "GIT_COMMITTER_EMAIL": "simulation@invalid"}
 
 
+def is_shallow(root=ROOT):
+    """Whether this clone has no history below its tips.
+
+    `simulate` merges the trees two branches would carry, and a shallow clone has
+    neither those trees nor the commits that name them: it answers `fatal: unable to
+    read tree`. The check is named so the caller can say *which* problem it met — a
+    shallow box is an environment, and a red harness lane on one is not a verdict
+    (TBE-346).
+    """
+    done = git("rev-parse", "--is-shallow-repository", cwd=root, check=False)
+    return done.stdout.strip() == "true"
+
+
 def simulate(legacy=False, root=ROOT):
     """Two branches, each adding one corpus case and one refusal, merged both ways.
 
@@ -692,6 +756,12 @@ def simulate(legacy=False, root=ROOT):
     The commits are synthetic and never pushed, and CI has no git identity at all,
     so one is named for this clone rather than taken from whoever runs the check.
     """
+    if is_shallow(root):
+        return {"ok": False, "shallow": True,
+                "error": "this checkout is shallow (`git rev-parse --is-shallow-repository` says so): the "
+                         "simulation merges the trees of two branches and a shallow clone carries neither them "
+                         "nor the commits that name them, so it can prove nothing here. That is an environment, "
+                         "not a verdict — run it in a full clone, which CI is (`fetch-depth: 0`)."}
     work = tempfile.mkdtemp(prefix="derived-sim-")
     clone = os.path.join(work, "repo")
     env = dict(os.environ, **IDENTITY)
@@ -1037,7 +1107,9 @@ def main(argv=None):
         if args.simulate:
             result = simulate(legacy=args.legacy, root=args.repo)
             if "error" in result:
-                return report(False, [result["error"]], args.text, {"simulation": result})
+                report(False, [result["error"]], args.text, {"simulation": result})
+                # 4 is this script's "the clone cannot answer", not "the branch is wrong".
+                return 4 if result.get("shallow") else 2
             problems = []
             for order in result["orders"]:
                 where = "merging %s into %s" % (order["from_branch"], order["into"])
