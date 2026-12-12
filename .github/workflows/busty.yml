@@ -792,7 +792,16 @@ jobs:
           for log in lane-harness.log lane-compiler.log lane-conformance.log; do
             if [ -f "$log" ]; then
               echo "===== $log: failures"
-              grep -n -E 'FAIL:|FAILED|Traceback|::error|Error' "$log" | head -20
+              # A lane that fails through a JSON aggregate prints no `FAIL:` line:
+              # `./busty selftest --json` reports {"ran": N, "failures": M, "ok":
+              # false, "detail": [...]} and the test names live in `detail`, so the
+              # section meant to name the failure printed nothing while the lane had
+              # named it 60 lines later — a lane that failed with an empty failure
+              # list (run 48957188393). `"failures": [1-9]` and `(test_` carry the
+              # aggregate and its entries; `"ok": false` is deliberately NOT matched,
+              # because the mutation tests print it for inputs they are supposed to
+              # make fail, and a green lane must still print nothing here.
+              grep -n -E 'FAIL:|FAILED|Traceback|::error|Error|"failures": [1-9]|\(test_' "$log" | head -20
               echo "===== $log: tail"
               tail -n 60 "$log"
             fi
