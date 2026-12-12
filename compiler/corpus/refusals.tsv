@@ -112,6 +112,7 @@ mut_field_through_shared.rs	E0596	as it is behind a `&` reference
 array_too_long.rs	BUSTY002	an annotated array holding
 array_type_too_long.rs	BUSTY002	an array holding
 array_too_long_by_one.rs	BUSTY002	a repeat longer than
+repeat_bytes_too_large.rs	BUSTY002	a repeat of 545259520 bytes
 array_literal_too_long.rs	BUSTY002	an array literal longer than
 array_field_too_long.rs	BUSTY002	an array holding
 array_annotation_too_long.rs	BUSTY002	an annotated array holding

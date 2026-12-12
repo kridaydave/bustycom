@@ -17005,6 +17005,24 @@ self.function_item_of(segments)
                     refusal(self.diags, span, what);
                     return Err(());
                 };
+                // What the repeat costs is its bytes, not its count: the backend
+                // frames an array value at a multiple of its own size in one `i32`
+                // frame, so the ceiling that keeps that arithmetic sound is
+                // `count * size_of(elem)` — checked here, where the element type is
+                // finally known, and refused by name rather than framed and wrapped.
+                let element_bytes = busty_store::size_of(elem.ty(), &self.res.layouts, &self.store.tuples);
+                let bytes = (count as u64).saturating_mul(element_bytes);
+                if bytes > busty_store::MAX_REPEAT_BYTES {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!(
+                            "a repeat of {bytes} bytes ({count} elements of {element_bytes} bytes, more than the {} this backend frames)",
+                            busty_store::MAX_REPEAT_BYTES
+                        ),
+                    );
+                    return Err(());
+                }
                 // `[v; N]` needs `Copy`, and a struct's copy is a whole store per
                 // element, which the backend emits: only a type that is not `Copy`
                 // is refused, and that is rustc's own `E0277`.

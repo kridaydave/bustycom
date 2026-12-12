@@ -649,11 +649,26 @@ pub const MAX_ARRAY_LEN: u64 = 65535;
 /// never a node per element, and the array's type is a length it multiplies rather
 /// than a list it enumerates. Measured on the release binary, `[0u8; 524288]` (the
 /// 512 kB buffer `[0u8; 512 * 1024]` writes), `[0u8; 1048576]` and `[0i64; 100000]`
-/// assemble in 0.25 s and read back the value at both ends and the middle. What a
-/// repeat does cost is its bytes on the stack, one local's worth — `rustc` reserves
-/// the same ones for the same array — so a count this large with an eight-byte
-/// element is past what a default 8 MiB stack runs, in both compilers.
+/// assemble in 0.41 s and read back the value at both ends and the middle, at a flat
+/// 5.9–6.1 MB of compiler memory. The count alone is not the ceiling that matters —
+/// see [`MAX_REPEAT_BYTES`] — it is the cheap bound a count is refused at before any
+/// element type is read.
 pub const MAX_REPEAT_LEN: u64 = 1_048_576;
+
+/// The most bytes of element a repeat expression may frame: `count * size_of(elem)`.
+///
+/// This is the ceiling that keeps the backend's frame arithmetic sound. A repeat is
+/// materialized, and the native backend reserves the array's bytes for the local and
+/// again for each temp the value passes through — measured from the emitted prologue
+/// at **4.00x** the array's bytes (a 1 MiB array frames 4,195,696 bytes; 131072 bytes
+/// frames 525,488–535,520 depending on use), and the accumulator is an `i32`, so an
+/// array past ~512 MiB wraps it and the stores land outside the frame. At this ceiling
+/// the frame is 4 MiB, which is inside a default 8 MiB stack and far inside the `i32`;
+/// the largest accepted shape (`[0u8; 1048576]`) runs, and the first refused one
+/// (`[0u16; 524289]`) is refused by name rather than framed. `rustc` accepts shapes
+/// past this and dies at run time on a small stack — a named refusal is the honest
+/// answer until the frame is `i64` and the 4x is cut.
+pub const MAX_REPEAT_BYTES: u64 = 1_048_576;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum TyKind {

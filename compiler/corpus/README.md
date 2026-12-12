@@ -706,7 +706,19 @@ because they are runtime behaviour this layer deliberately does not implement:
   elements, and
   `refusals/array_too_long_by_one.rs` walks one past 1048576 — and the array a
   repeat builds is not measured again as a laid-out list, so `a.len()` and
-  `let b = a` on one are accepted too. The aggregate measure above is the one this
+  `let b = a` on one are accepted too. A count is not the ceiling that matters,
+  though: a repeat *frames* `count * size_of(elem)` bytes, and the native backend
+  reserves four times an array value's bytes in one `i32` frame — measured from the
+  emitted prologue, 4.00x, a 1 MiB array framing 4,195,696 bytes. So a repeat's
+  bytes are held to `busty_store::MAX_REPEAT_BYTES`, 1048576: the accepted side is
+  `conformance/corpus/arrays/repeat_bytes_at_bound.rs` (`[0u8; 1048576]`, exactly
+  the ceiling, a 4 MiB frame that runs), the first refused side is
+  `conformance/corpus/arrays/repeat_bytes_over_bound.rs` (`[0u16; 524289]`, two
+  bytes past it, rustc runs it), and the shape that made the byte bound necessary —
+  a 520-byte `Copy` struct repeated 1048576 times, 545 MB of array — is the pin
+  `refusals/repeat_bytes_too_large.rs`. Several large repeats in one frame still add
+  up: the ceiling bounds one array value, and the frame it lands in is the backend's
+  to keep in range. The aggregate measure above is the one this
   written bound is still exercised against; a 1M-element shape of each refused kind
   was measured to assemble in 0.25 s on the native backend, so a wave that
   re-measures the written bound — and this paragraph with it — is planned rather
