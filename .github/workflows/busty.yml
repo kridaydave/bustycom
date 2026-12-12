@@ -215,11 +215,14 @@ jobs:
         # "Artifact not found" on a tree that was fine (TBE-368). The run id is the
         # same in every job of the run, so producer and consumer cannot disagree;
         # `overwrite` is what makes a re-run replace the previous attempt's binaries
-        # instead of failing on the name it already holds -- and every other artifact
-        # in this workflow is named the same way (for the run or the commit, never for
-        # the attempt) and carries `overwrite` for the same reason: a partial re-run
-        # re-uploads records that attempt 1 already published, and without it the lane
-        # dies on a name collision one step after the download that used to kill it.
+        # instead of failing on the name it already holds. Every artifact here that is
+        # named for the run or the commit carries `overwrite` for the same reason: a
+        # partial re-run re-uploads records that attempt 1 already published, and
+        # without it the lane dies on a name collision one step after the download that
+        # used to kill it. The per-attempt records `in-process` keeps --
+        # `busty-llvm-<arm>-<run>-<attempt>` -- keep the attempt on purpose: a
+        # per-attempt record wants a name of its own, and a distinct name cannot
+        # collide.
         uses: actions/upload-artifact@v4
         with:
           name: busty-build-${{ github.run_id }}
