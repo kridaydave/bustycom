@@ -2122,9 +2122,11 @@ struct Checker<'a> {
     /// `Fn`/`FnMut` closure borrows the closure, and reading it as a value first
     /// would have consumed it.
     no_move: bool,
-    /// The by-value type parameters of the body being checked that declare no
-    /// `Copy` and have been read once: what the operator rule counts against.
-    param_consumed: Vec<LocalId>,
+    /// Every read of a by-value type parameter that declares no `Copy`, as the
+    /// binding it reads and the span it is read at. The span is what keeps one
+    /// occurrence counted once: a single read is walked more than once by this
+    /// checker, and a second *occurrence* is what rustc refuses.
+    param_reads: Vec<(LocalId, Span)>,
     /// The constants whose initialisers are being expanded right now: a constant
     /// that names itself is a dependency cycle, refused by name rather than
     /// expanded forever.
@@ -2634,7 +2636,7 @@ impl<'a> Checker<'a> {
             inner_closures: Vec::new(),
             suppressed: false,
             no_move: false,
-            param_consumed: Vec::new(),
+            param_reads: Vec::new(),
             created_closures: Vec::new(),
             expanding_consts: Vec::new(),
             expanding_assoc_consts: Vec::new(),
@@ -3829,14 +3831,26 @@ impl<'a> Checker<'a> {
         {
             return Ok(());
         }
-        // A read of a by-value type parameter that declares no `Copy` consumes it,
-        // for the operator rule's benefit: this build checks the body at one
-        // instantiation, and the second read is what rustc refuses. Recorded here
-        // and refused there rather than refused here, because a body that only
-        // passes such a value around is the library's and the corpus's business.
+        // A by-value type parameter that declares no `Copy` is one value for the
+        // whole body, which rustc checks once for every instantiation. This build
+        // checks the body at the instantiation it became, where the argument may be
+        // copyable while the declaration is not, so the reuse is counted on the
+        // source instead: a second *occurrence* of the name is E0382. The span keeps
+        // one occurrence from counting twice, because a single read is walked more
+        // than once here.
+        //
+        // Deliberately a syntactic approximation: `let r = &a; use_it(a);` is legal
+        // rustc and refuses here, and so is a body that shadows the name. Being
+        // wrong in the direction of a refusal someone reports beats accepting a
+        // program that reads one value as two owners.
         if let Some(false) = self.generic_param_copies(local) {
-            if !self.param_consumed.contains(&local) {
-                self.param_consumed.push(local);
+            if !self.param_reads.iter().any(|(seen, at)| *seen == local && *at == span) {
+                if self.param_reads.iter().any(|(seen, _)| *seen == local) {
+                    let name = self.locals[local as usize].name.clone();
+                    self.diags.error(Code::USE_OF_MOVED, span, format!("use of moved value: `{name}`"));
+                    return Err(());
+                }
+                self.param_reads.push((local, span));
             }
         }
         let ty = self.representative(self.locals[local as usize].ty);
@@ -6379,15 +6393,6 @@ self.is_place(base)
         let right_tree = right;
         // Before the operands are read: an operator that reads a by-value type
         // parameter a second time, where the parameter declares no `Copy`.
-        for operand in [left_tree, right_tree] {
-            if let Some(message) = self.operator_param_refusal(operand) {
-                // rustc's own code: the program really does read one value twice,
-                // and a second read of a `Copy`-less parameter is E0382 however the
-                // body came to be checked.
-                self.diags.error(Code::USE_OF_MOVED, span, message);
-                return Err(());
-            }
-        }
         // A comparison of two places of one type this crate declares is that
         // type's own `PartialEq`/`PartialOrd` impl, and a `&str` place compares
         // byte for byte. It is decided on the places themselves — borrowing them
@@ -13833,7 +13838,7 @@ self.is_place(base)
             frozen_roots: Vec::new(),
             suppressed: false,
             no_move: false,
-            param_consumed: self.param_consumed.clone(),
+            param_reads: self.param_reads.clone(),
             created_closures: Vec::new(),
             expanding_consts: Vec::new(),
             expanding_assoc_consts: Vec::new(),
@@ -15398,34 +15403,6 @@ self.is_place(base)
     /// that parameter declares `Copy`. `None` when the local is not a parameter, or
     /// when the body has no parameters of its own — the instantiation's own
     /// copyability is the answer there, and `move_out` already reads it.
-    /// A by-value type parameter without a `Copy` marker, whose operator
-    /// expression this build refuses.
-    ///
-    /// The body is checked at the instantiation it became, so `T` arrives as the
-    /// argument's type and looks copyable; rustc checks the body once, for every
-    /// instantiation. Reading the parameter twice — `(a + b) + b` — is E0382 there
-    /// and computes on a value whose ownership was already given away, so the
-    /// operator is refused by name instead. Narrow on purpose: a body that only
-    /// *passes* such a value around is untouched, and adding `Copy` is the fix a
-    /// crate writes.
-    fn operator_param_refusal(&mut self, expr: &ExprTree) -> Option<String> {
-        let ExprKind::Path(payload) = &expr.kind else { return None };
-        let segments = &payload.segments;
-        if segments.len() != 1 {
-            return None;
-        }
-        let local = self.lookup_local(&segments[0])?;
-        let Some(false) = self.generic_param_copies(local) else { return None };
-        if !self.param_consumed.contains(&local) {
-            // A first read is not the question; the second one is, and it is the one
-            // no instantiation of this body can promise anything about.
-            self.param_consumed.push(local);
-            return None;
-        }
-        let name = self.locals[local as usize].name.clone();
-        Some(format!("a second operator read of the type parameter `{name}` (the parameter declares no `Copy`)"))
-    }
-
     fn generic_param_copies(&self, local: LocalId) -> Option<bool> {
         let decl = self.locals.get(local as usize)?;
         if !decl.param {
