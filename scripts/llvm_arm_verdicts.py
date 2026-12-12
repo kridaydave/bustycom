@@ -86,12 +86,6 @@ def load_ceiling(text):
     return entries(text, 1)
 
 
-def load_exempt(text):
-    """`refused_exempt` as case -> the code the case may be refused with."""
-    floor = json.loads(text)
-    return {entry["case"]: entry.get("code") for entry in floor.get("refused_exempt") or []}
-
-
 def signature(row):
     busty = row.get("busty") or {}
     if busty.get("status") == "refused":

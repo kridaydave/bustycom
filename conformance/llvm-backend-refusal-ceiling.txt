@@ -21,6 +21,12 @@
 #
 #   <case> <code>
 #
+# `<case>` is the path exactly as the corpus record spells it, from the repository
+# root — a name without `conformance/corpus/` matches nothing, because the key the
+# bar compares is the record's own. The line below is that shape, literally:
+#
+#   conformance/corpus/arrays/large_byte_repeat.rs BUSTY002
+#
 # `code` is always `BUSTY002`, the code for a surface this build does not
 # implement. `BUSTY001` is an internal invariant — a compiler bug — so a line that
 # named it would let a defect through as a ceiling, and `scripts/llvm_arm_verdicts.py`
@@ -31,7 +37,10 @@
 # array past `MAX_ARRAY_LEN` (65535) elements, so it refuses one by name
 # (`busty-codegen/src/lib.rs`, the `CODEGEN_REFUSAL` message). The native backend reads a
 # repeat as a loop and compiles all three, which is why the corpus calls them
-# `pass`; the ceiling is the assembler's, so it is named here.
+# `pass`; the ceiling is the assembler's, so it is named here. The two pass-cases
+# the arm also refuses (`conformance/corpus/crate/enum_variant_payload.rs`,
+# `conformance/corpus/slice/empty_println.rs`) are not here: master's floor already
+# allows them, and they are not the LLVM backend's business to re-declare.
 conformance/corpus/arrays/large_byte_repeat.rs BUSTY002
 conformance/corpus/arrays/large_i64_repeat.rs BUSTY002
 conformance/corpus/arrays/repeat_bytes_at_bound.rs BUSTY002
