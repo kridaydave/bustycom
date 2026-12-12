@@ -6016,9 +6016,18 @@ fn bind_item(
                 // it is said with `BUSTY002` by name rather than leaving the
                 // internal-invariant code to reach a user program; a qualified path
                 // still names the alias.
-                // A type alias is a type-namespace name; an import binds it, and a
-                // use of the bound name expands through the alias like a path does.
-                def_kind::ALIAS => namespaces.push(Namespace::Type),
+                def_kind::ALIAS => {
+                    // Name the imported item, not the local binding: `use m::Pair as
+                    // P;` binds `P` but it is `Pair` the path refused.
+                    let item = store
+                        .defs
+                        .get(def as usize)
+                        .map(|row| row.name)
+                        .and_then(|name| store.get_str(name))
+                        .unwrap_or(name);
+                    refusal(diags, span, &format!("an import of the type alias `{item}`"));
+                    return;
+                }
                 _ => {}
             }
             // A `trait` is a type-namespace name like a struct: `use core::fmt::Display;`
