@@ -140,8 +140,13 @@ class StopClassification(unittest.TestCase):
         self.assertIn("timeout", h2h.render({"rows": rows, "summary": h2h.summary_of(rows)}))
 
     def test_a_timeout_does_not_poison_the_rows_after_it(self):
+        # The fast arm has to outlive the sampler's cadence. A shell that exits in
+        # a millisecond is often gone before its `VmHWM` can be read at all, and
+        # then the row is not a measurement -- which is a different test (below).
+        # This one is about the timeout on the row above it, so its fake compiler
+        # has to be a process the instrument can actually see.
         bustc = _write(self.tmp, "case-by-case",
-                       'case "$*" in *slow*) sleep 30;; esac\nexit 0\n')
+                       'case "$*" in *slow*) sleep 30;; *) sleep 0.02;; esac\nexit 0\n')
         entries = [_case(self.tmp, "slow"), _case(self.tmp, "fast")]
         rows = h2h.measure(entries, bustc, 2, 0, self.out, 1.0, 0, None, rustc=self.ok)
         self.assertEqual([r["status"] for r in rows], ["timeout", "measured"])
@@ -174,6 +179,49 @@ class StopClassification(unittest.TestCase):
         self.assertEqual(h2h.status_of("timeout"), "timeout")
         for outcome in ("refused", "failed", "budget", "timed_out", None, ""):
             self.assertNotEqual(h2h.status_of(outcome), "measured", outcome)
+
+    def test_a_row_that_read_no_compiler_peak_did_not_run(self):
+        """A stub compiler that exits 0 without doing anything is not a measurement.
+
+        The row's `peak_kb` here is the harness's own `ru_maxrss`, not the child's
+        peak -- a number that is always large enough to pass the floor. Judging the
+        floor on it is how a compiler that never ran used to read as measured.
+        """
+        stub = _write(self.tmp, "stub", "exit 0\n")
+        rows = self.measure([_case(self.tmp, "stub-case")], stub)
+        arm = rows[0]["arms"]["bustc"]
+        self.assertEqual(rows[0]["status"], "measured")
+        self.assertEqual(arm["exits"], [0, 0])
+        # What the old check saw, and passed: a peak comfortably over the floor.
+        self.assertGreaterEqual(min(arm["peak_kb"]), h2h.MIN_PEAK_KB, arm["peak_kb"])
+        problems = h2h.gate(rows)
+        self.assertTrue(any("compiler did not run" in p for p in problems)
+                        or any("under the %d kB floor" % h2h.MIN_PEAK_KB in p for p in problems),
+                        problems)
+
+    def test_a_compiler_that_cannot_run_is_not_a_measurement(self):
+        rows = self.measure([_case(self.tmp, "missing-case")],
+                            os.path.join(self.tmp, "no-such-bustc"), reps=1)
+        self.assertNotEqual(rows[0]["status"], "measured")
+        problems = h2h.gate(rows)
+        self.assertTrue(any("exec failed" in p for p in problems), problems)
+
+    def test_a_peak_read_inside_the_loader_window_is_not_a_measurement(self):
+        """4 kB is a dash sampled before its own text was mapped, not a compiler.
+
+        Built by hand because it is the sampler's race, not a program: a process
+        that lives a millisecond is read at 4 kB or not at all.
+        """
+        def arm(own):
+            return {"reps": len(own), "exits": [0] * len(own), "peak_kb": own,
+                    "process_hwm_kb": own, "process_peak_kb": own}
+        row = {"input": "loader-case", "status": "measured",
+               "arms": {"rustc": arm([9000, 9100]), "bustc": arm([4, 1016])}}
+        problems = h2h.gate([row])
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("under the %d kB floor" % h2h.MIN_PEAK_KB, problems[0])
+        self.assertIn("before it finished starting", problems[0])
+        self.assertNotIn("did not run", problems[0])
 
 
 def _rung(lines, rustc_tree, bustc_tree, rustc_process, bustc_process):

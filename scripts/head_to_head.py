@@ -42,6 +42,12 @@ Per arm and rep:
   wall           recorded on every row and never gated: a shared runner cannot
                  claim it, and RSS and byte counts survive one.
 
+A measured row has to have read the child's own peak at least once: a row with no
+such reading ran no compiler, whatever `ru_maxrss` says, and the `gate` says that
+in those words. A reading under `MIN_PEAK_KB` is a different fault — a process the
+sampler caught inside its loader window — and it is named as one, because the two
+are different bugs and a reader has to be able to tell which happened.
+
 Reps are interleaved and the order alternates (`rustc` then `bustc`, then
 `bustc` then `rustc`), so a box that gets busier mid-sweep moves both arms
 together instead of charging one of them. The ratio is the median of the paired
@@ -133,7 +139,11 @@ DEFAULT_PORTABLE = "2k,20k"
 BAR = 10.0
 # 10 ms, the interval every tree series in this repository is sampled at.
 SAMPLE_INTERVAL_S = 0.010
-# A peak below this is a compiler that did not start, not a measurement.
+# A compiler's own peak below this is a process that was read before it finished
+# starting, not a measurement. The number is the smallest a program that actually
+# runs can show: `/bin/sh` running a two-line script peaks at 1,884 kB here, so a
+# reading in the hundreds of kB — never mind the 4 kB a dash is sampled at inside
+# its loader window — is the loader, not the compiler.
 MIN_PEAK_KB = 1024
 # Read enough stderr to find the first refusal and count the rest.
 CAPTURE = 1 << 16
@@ -906,10 +916,24 @@ def gate(rows):
                                     "refused" % (tag, stop.get("exit")))
         elif row["status"] == "measured":
             for name in ("rustc", "bustc"):
-                peaks = row["arms"][name]["peak_kb"]
-                if not peaks or min(peaks or [0]) < MIN_PEAK_KB:
-                    problems.append("%s/%s: peak %r is under the %d kB floor, so the "
-                                    "compiler did not run" % (tag, name, peaks, MIN_PEAK_KB))
+                arm = row["arms"][name]
+                # The floor judges the compiler's OWN peak, the child's `VmHWM`
+                # readings. Not `peak_kb`: that is the tree peak when there is one
+                # and `process_peak_kb` otherwise, and `process_peak_kb` falls back
+                # to `ru_maxrss`, whose floor is this harness's resident set at
+                # fork. Such a number is always large enough to pass, so it can
+                # never show that a compiler ran -- and a row that has no reading of
+                # the child's own peak is a row that did not run the compiler.
+                own = [p for p in (arm.get("process_hwm_kb") or []) if p]
+                if not own:
+                    problems.append("%s/%s: none of the %d reps read the compiler's own "
+                                    "peak (exits %r), so the compiler did not run"
+                                    % (tag, name, arm.get("reps") or 0, arm.get("exits")))
+                elif min(own) < MIN_PEAK_KB:
+                    problems.append("%s/%s: the compiler's own peak %r kB is under the %d kB "
+                                    "floor, so the process was read before it finished "
+                                    "starting and this row is not a measurement"
+                                    % (tag, name, own, MIN_PEAK_KB))
     return problems
 
 
