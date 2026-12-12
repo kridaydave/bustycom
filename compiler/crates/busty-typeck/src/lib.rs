@@ -14448,13 +14448,33 @@ self.is_place(base)
                 self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this function takes 1 argument but {} were supplied", args.len()));
                 return Err(());
             }
-            // Bind the open generic to an Option of a fresh payload variable,
-            // then check the payload against it as the concrete arm does.
-            let payload_ty = self.fresh_var(false);
-            let payload_var = match payload_ty { Ty::IntVar(i) => i, _ => 0 };
-            let _ = self.unify(open, Ty::Option { elem: ElemTy::IntVar(payload_var) });
-            let value = self.check_expr(&args[0], Some(payload_ty))?;
-            let elem = ElemTy::of(self.representative(value.ty)).unwrap_or(ElemTy::IntVar(payload_var));
+            // The payload is read off the argument first: an open return slot is
+            // exactly the case `Option::and_then(|s| Some(..))` reaches, and a
+            // payload of a different type than the receiver's — `&str` in,
+            // `bool` out — is the common shape rather than the exception.
+            let value = self.check_expr(&args[0], None)?;
+            let value_ty = self.representative(value.ty);
+            if matches!(value_ty, Ty::IntVar(_) | Ty::FloatVar(_) | Ty::GenVar(_)) {
+                // Still open (`Some(3)` under an open slot): bind the slot to an
+                // option of a fresh payload variable and settle the payload
+                // against it, which is where an integer literal takes its
+                // fallback width — rustc's own order.
+                let payload_ty = self.fresh_var(false);
+                let payload_var = match payload_ty { Ty::IntVar(i) => i, _ => 0 };
+                let _ = self.unify(open, Ty::Option { elem: ElemTy::IntVar(payload_var) });
+                let value = self.check_expr(&args[0], Some(payload_ty))?;
+                let elem = ElemTy::of(self.representative(value.ty)).unwrap_or(ElemTy::IntVar(payload_var));
+                let _ = self.unify(open, Ty::Option { elem });
+                return Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::Some(Box::new(value)) });
+            }
+            let Some(elem) = ElemTy::of(value_ty) else {
+                refusal(
+                    self.diags,
+                    span,
+                    &format!("`Some(..)` whose payload is `{}`: this build has no `Option` of that payload", self.shown(value_ty)),
+                );
+                return Err(());
+            };
             let _ = self.unify(open, Ty::Option { elem });
             return Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::Some(Box::new(value)) });
         }
@@ -14488,12 +14508,26 @@ self.is_place(base)
                         format!("mismatched types: expected `{}`, found `Option<_>`", self.shown(found)),
                     );
                 }
+                // Nothing names the payload, so the payload names it: rustc reads
+                // `Some(expr)`'s payload type off `expr`, which is what makes
+                // `Some(true)`, `Some("-3")` and `Some(point)` usable as values.
+                // Only an argument whose own type is still open keeps the
+                // annotation error.
                 None => {
-                    self.diags.error(
-                        Code::TYPE_ANNOTATION_NEEDED,
-                        span,
-                        "type annotations needed: `Some(…)` takes its payload's type from the place it is used",
-                    );
+                    let value = self.check_expr(&args[0], None)?;
+                    let value_ty = self.representative(value.ty);
+                    let Some(elem) = ElemTy::of(value_ty) else {
+                        refusal(
+                            self.diags,
+                            span,
+                            &format!(
+                                "`Some(..)` whose payload is `{}`: this build has no `Option` of that payload",
+                                self.shown(value_ty)
+                            ),
+                        );
+                        return Err(());
+                    };
+                    return Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::Some(Box::new(value)) });
                 }
             }
             return Err(());
