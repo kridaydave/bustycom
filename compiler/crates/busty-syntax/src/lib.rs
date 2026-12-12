@@ -7511,6 +7511,7 @@ impl BuiltinExpansion {
         diags: &mut Diags,
         depth: usize,
         dir: Option<&std::path::Path>,
+        mod_dir: Option<&std::path::Path>,
     ) -> Vec<ItemTree> {
         let mut made = Vec::new();
         let ItemData::Macro(name) = &item.data else {
@@ -7563,9 +7564,21 @@ impl BuiltinExpansion {
         // A spliced `include!` inside what the macro wrote pushes its items back
         // here, so they are walked like the rest of the expansion's output — each
         // with the directory of the file it was read from.
-        let mut queue: std::collections::VecDeque<(ItemTree, Option<std::path::PathBuf>)> =
-            items.into_iter().map(|item| (item, dir.map(std::path::Path::to_path_buf))).collect();
-        while let Some((mut item, item_dir)) = queue.pop_front() {
+        let mut queue: std::collections::VecDeque<(
+            ItemTree,
+            Option<std::path::PathBuf>,
+            Option<std::path::PathBuf>,
+        )> = items
+            .into_iter()
+            .map(|item| {
+                (
+                    item,
+                    dir.map(std::path::Path::to_path_buf),
+                    mod_dir.map(std::path::Path::to_path_buf),
+                )
+            })
+            .collect();
+        while let Some((mut item, item_dir, item_mod_dir)) = queue.pop_front() {
             item.origin = Some(origin.clone());
             // What a macro writes holds a place of its own in the walk, which is what
             // orders it against the file's definitions and the expansion's own.
@@ -7576,13 +7589,16 @@ impl BuiltinExpansion {
                 ItemKind::MacroCall => match self.include_tokens(&item) {
                     Some(tokens) => {
                         if let Some((spliced, file)) = self.splice_include(&item, tokens, diags, item_dir.as_deref()) {
+                            // A textual splice: the included file's items are this
+                            // module's, so both the `include!` and the `mod` search
+                            // inside them use the included file's own directory.
                             let beside = file.parent().map(std::path::Path::to_path_buf);
                             for entry in spliced.into_iter().rev() {
-                                queue.push_front((entry, beside.clone()));
+                                queue.push_front((entry, beside.clone(), beside.clone()));
                             }
                         }
                     }
-                    None => made.extend(self.expand_item(&item, diags, depth + 1, item_dir.as_deref())),
+                    None => made.extend(self.expand_item(&item, diags, depth + 1, item_dir.as_deref(), item_mod_dir.as_deref())),
                 },
                 ItemKind::Mod => {
                     // An inline module a macro wrote is expanded like a written one.
@@ -7596,7 +7612,7 @@ impl BuiltinExpansion {
                             ItemData::Mod(module) => (module.name.clone(), module.attrs.has("path")),
                             _ => unreachable!("only a module reaches here"),
                         };
-                        if let Some((loaded, path)) = self.load_file_module(&module_name, has_path, item_dir.as_deref(), item.span, diags) {
+                        if let Some((loaded, path)) = self.load_file_module(&module_name, has_path, item_mod_dir.as_deref(), item.span, diags) {
                             if let ItemData::Mod(module) = &mut item.data {
                                 module.file = Some(path.display().to_string());
                                 module.items = Some(loaded);
@@ -7605,15 +7621,19 @@ impl BuiltinExpansion {
                     }
                     if let ItemData::Mod(tree) = &mut item.data {
                         if let Some(nested) = &mut tree.items {
-                            // A module file just read has its own children in
-                            // `module_dir_of`; an inline module's items are the
-                            // invocation file's, so they keep the walk's directory.
-                            let child = match &tree.file {
-                                Some(file) => module_dir_of(std::path::Path::new(file)),
-                                None => item_dir.clone(),
+                            // Two directories for the same reason as `expand_items`: a
+                            // module file's `mod name;` children resolve in
+                            // `module_dir_of`, its relative `include!` beside the file
+                            // itself; an inline module's items keep the walk's both.
+                            let (child_include, child_mod) = match &tree.file {
+                                Some(file) => (
+                                    std::path::Path::new(file).parent().map(std::path::Path::to_path_buf),
+                                    module_dir_of(std::path::Path::new(file)),
+                                ),
+                                None => (item_dir.clone(), item_mod_dir.clone()),
                             };
                             self.module.push(tree.name.clone());
-                            self.expand_items(nested, diags, depth + 1, child.as_deref());
+                            self.expand_items(nested, diags, depth + 1, child_include.as_deref(), child_mod.as_deref());
                             self.module.pop();
                         }
                     }
@@ -8370,6 +8390,7 @@ impl BuiltinExpansion {
         diags: &mut Diags,
         depth: usize,
         dir: Option<&std::path::Path>,
+        mod_dir: Option<&std::path::Path>,
     ) {
         let mut at = 0usize;
         while at < items.len() {
@@ -8396,7 +8417,11 @@ impl BuiltinExpansion {
                         // relative `include!` inside it names a file beside *it*.
                         let made = match self.splice_include(&item, tokens, diags, dir) {
                             Some((mut spliced, file)) => {
-                                self.expand_items(&mut spliced, diags, depth, file.parent());
+                                // `include!` is a textual splice: the file's items are
+                                // the including module's, so both the `include!` and the
+                                // `mod` search inside them use the included file's own
+                                // directory, exactly as a written file beside it would.
+                                self.expand_items(&mut spliced, diags, depth, file.parent(), file.parent());
                                 spliced
                             }
                             None => Vec::new(),
@@ -8406,7 +8431,7 @@ impl BuiltinExpansion {
                         at += count;
                         continue;
                     }
-                    let made = self.expand_item(&item, diags, depth, dir);
+                    let made = self.expand_item(&item, diags, depth, dir, mod_dir);
                     let count = made.len();
                     // The call is replaced by what it wrote, in the place it was
                     // written: an item-level macro inside a module produces items
@@ -8425,7 +8450,7 @@ impl BuiltinExpansion {
                             ItemData::Mod(module) => (module.name.clone(), module.attrs.has("path")),
                             _ => unreachable!("only a module reaches here"),
                         };
-                        if let Some((loaded, path)) = self.load_file_module(&name, has_path, dir, items[at].span, diags) {
+                        if let Some((loaded, path)) = self.load_file_module(&name, has_path, mod_dir, items[at].span, diags) {
                             loaded_child = module_dir_of(&path);
                             if let ItemData::Mod(module) = &mut items[at].data {
                                 module.file = Some(path.display().to_string());
@@ -8446,18 +8471,26 @@ impl BuiltinExpansion {
                                     MacroScope { modules: self.module.clone(), seq },
                                 ));
                             }
-                            // A `mod name;` this walk just read has its children in
-                            // `module_dir_of` — `src/a/mod.rs` and `src/a.rs` both
-                            // look for `a/*.rs`. A module the driver loaded resolves
-                            // a relative `include!` beside its own file, so it keeps
-                            // that file's directory; an inline module's items are its
-                            // own declaring file's, so they keep the walk's.
-                            let child = loaded_child
-                                .clone()
-                                .or_else(|| tree.file.as_ref().and_then(|file| std::path::Path::new(file).parent().map(std::path::Path::to_path_buf)))
+                            // Two directories, because a module file's own `mod name;`
+                            // children and its relative `include!` resolve in different
+                            // places. A `mod name;` this walk just read has its children
+                            // in `module_dir_of` — `src/a/mod.rs` and `src/a.rs` both
+                            // look for `a/*.rs`; a module the driver loaded has its
+                            // children there too (`module_dir_of(tree.file)`), even
+                            // though its relative `include!` resolves beside the file
+                            // itself (that file's parent). An inline module's items are
+                            // its own declaring file's, so they keep the walk's both.
+                            let child_include = tree
+                                .file
+                                .as_ref()
+                                .and_then(|file| std::path::Path::new(file).parent().map(std::path::Path::to_path_buf))
                                 .or_else(|| dir.map(std::path::Path::to_path_buf));
+                            let child_mod = loaded_child
+                                .clone()
+                                .or_else(|| tree.file.as_ref().and_then(|file| module_dir_of(std::path::Path::new(file))))
+                                .or_else(|| mod_dir.map(std::path::Path::to_path_buf));
                             self.module.push(tree.name.clone());
-                            self.expand_items(nested, diags, depth, child.as_deref());
+                            self.expand_items(nested, diags, depth, child_include.as_deref(), child_mod.as_deref());
                             self.module.pop();
                             self.macro_use = saved;
                         }
@@ -8577,7 +8610,9 @@ impl Expand for BuiltinExpansion {
         // Out of the engine for the walk, which takes `&mut self`, and back after:
         // the root's directory is read once per crate, not per item.
         let root = self.root.take();
-        self.expand_items(items, diags, 0, root.as_deref());
+        // The crate root is not a module: `include!` and `mod name;` both resolve in
+        // its own directory, so the two are the same here.
+        self.expand_items(items, diags, 0, root.as_deref(), root.as_deref());
         self.root = root;
     }
 
