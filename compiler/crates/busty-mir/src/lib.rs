@@ -653,6 +653,15 @@ fn owns_something(store: &Store, ty: Ty) -> bool {
     }
 }
 
+/// Whether a type owns a buffer the runtime frees rather than one its own glue
+/// releases. A `String` and a `Vec` are freed by `Statement::DropVec`, and a
+/// `Statement::Drop` of one frees nothing, which is why the two questions are
+/// asked apart: `owns_something` answers "does its glue have work to do" and
+/// this answers "does a buffer have to go back to the allocator".
+fn owns_buffer(ty: Ty) -> bool {
+    matches!(ty, Ty::String | Ty::Vec { .. })
+}
+
 /// One lexical scope's locals.
 struct Scope {
     locals: Vec<Local>,
@@ -1175,11 +1184,16 @@ impl Builder<'_> {
                     match init {
                         Some(init) => {
                             if let Some(from) = self.owner_place(init) {
+                                self.set_flag(from.local, false);
                                 self.emit(Statement::MoveVec { from, to: Local(*local) });
+                                // The buffer moved: the new binding owns it, and
+                                // the old one was emptied so its own drop frees
+                                // nothing.
+                                self.set_flag(Local(*local), true);
                             } else {
                                 let value = self.lower_expr(init)?;
                                 self.assign(Local(*local), Rvalue::Use(value));
-                                if owns_something(self.store, init.ty) {
+                                if owns_something(self.store, init.ty) || owns_buffer(init.ty) {
                                     self.set_flag(Local(*local), true);
                                 }
                             }
@@ -1190,7 +1204,7 @@ impl Builder<'_> {
                         // destructor runs only on the paths that assigned it.
                         None => {
                             let ty = self.mir.locals.get(*local as usize).copied();
-                            if ty.is_some_and(|ty| owns_something(self.store, ty)) {
+                            if ty.is_some_and(|ty| owns_something(self.store, ty) || owns_buffer(ty)) {
                                 self.set_flag(Local(*local), false);
                             }
                         }
@@ -1365,7 +1379,14 @@ impl Builder<'_> {
         // panic inside that glue unwinds past a flag that already says so instead
         // of releasing the same value a second time.
         self.assign(flag, Rvalue::Use(Operand::Bool(false)));
-        self.emit(Statement::Drop(place));
+        // A buffer goes back to the allocator through the runtime's own free; a
+        // value with glue goes through the glue.
+        match self.mir.locals.get(place.local.0 as usize).copied() {
+            Some(ty) if owns_buffer(ty) && place.projections.is_empty() => {
+                self.emit(Statement::DropVec { base: place })
+            }
+            _ => self.emit(Statement::Drop(place)),
+        }
         self.terminate(Terminator::Goto(join_bb));
         self.switch_to(join_bb);
     }
@@ -1375,7 +1396,7 @@ impl Builder<'_> {
     /// nothing, so the statement only needs the coarse test.
     fn drop_local(&mut self, local: Local) {
         let Some(ty) = self.mir.locals.get(local.0 as usize).copied() else { return };
-        if !owns_something(self.store, ty) {
+        if !owns_something(self.store, ty) && !owns_buffer(ty) {
             return;
         }
         let flag = self.flag_of(local);
@@ -1484,6 +1505,15 @@ impl Builder<'_> {
                 if owns_something(self.store, expr.ty) {
                     self.set_flag(Local(*local), false);
                 }
+                // A buffer leaves through `MoveVec`, which empties the binding it
+                // came from: the scope's own free would otherwise release what the
+                // new owner holds.
+                if owns_buffer(expr.ty) {
+                    let moved = self.temp(expr.ty);
+                    self.emit(Statement::MoveVec { from: Place { local: Local(*local), projections: Vec::new() }, to: moved });
+                    self.set_flag(Local(*local), false);
+                    return Ok(Operand::Copy(moved));
+                }
                 Ok(Operand::Copy(Local(*local)))
             }
             // A `char` is its scalar value, which codegen prints as an `i32`.
@@ -1584,7 +1614,7 @@ impl Builder<'_> {
                     .locals
                     .get(target.0 as usize)
                     .copied()
-                    .is_some_and(|ty| owns_something(self.store, ty));
+                    .is_some_and(|ty| owns_something(self.store, ty) || owns_buffer(ty));
                 if whole_binding && target_owns {
                     // A binding that was moved out of holds nothing: its new owner
                     // drops it, and freeing it here as well is a double free
