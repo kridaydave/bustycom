@@ -34,8 +34,19 @@ harness    > lane-harness.log 2>&1 & H=$!
 compiler   > lane-compiler.log 2>&1 & K=$!
 conformance > lane-conformance.log 2>&1 & N=$!
 
+# Each lane's own exit code, written as the lane is reaped, because a lane can
+# end without leaving a line in its log: an unbound variable under `set -u`, a
+# kill, or an OOM leaves the log empty or truncated, and "the harness lane
+# failed" was then the whole evidence (TBE-381). The file is created before the
+# first wait, so a run that stops early leaves the codes it did record rather
+# than nothing, and a reader can tell "this lane exited 2" from "this lane never
+# reported". It is not a verdict: the verdict is still `rc` below.
+: > lane-exit.tsv
 rc=0
-wait "$H" || { echo "the harness lane failed"; rc=1; }
-wait "$K" || { echo "the compiler lane failed"; rc=1; }
-wait "$N" || { echo "the conformance lane failed"; rc=1; }
+wait "$H"; h=$?; printf 'harness\t%d\n' "$h" >> lane-exit.tsv
+[ "$h" -eq 0 ] || { echo "the harness lane failed"; rc=1; }
+wait "$K"; k=$?; printf 'compiler\t%d\n' "$k" >> lane-exit.tsv
+[ "$k" -eq 0 ] || { echo "the compiler lane failed"; rc=1; }
+wait "$N"; n=$?; printf 'conformance\t%d\n' "$n" >> lane-exit.tsv
+[ "$n" -eq 0 ] || { echo "the conformance lane failed"; rc=1; }
 exit "$rc"

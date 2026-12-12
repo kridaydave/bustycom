@@ -207,12 +207,27 @@ jobs:
           echo "BUSTY_BUILD_TAR=$handoff" >> "$GITHUB_ENV"
 
       - name: Keep the build for the gate that runs it
-        # Named for the run and the attempt, and scoped to this run: the gate can
-        # only ever download the binaries this run built.
+        # Named for the RUN, not the attempt, and overwritten when a later attempt
+        # rebuilds it -- `run_attempt` is not a value every job of a run agrees on.
+        # `gh run rerun --failed` advances it only for the jobs it re-runs, so the
+        # gate asked for `busty-build-<run>-2` while this job, which had already
+        # succeeded, had published `busty-build-<run>-1`, and the lane died with
+        # "Artifact not found" on a tree that was fine (TBE-368). The run id is the
+        # same in every job of the run, so producer and consumer cannot disagree;
+        # `overwrite` is what makes a re-run replace the previous attempt's binaries
+        # instead of failing on the name it already holds. Every artifact here that is
+        # named for the run or the commit carries `overwrite` for the same reason: a
+        # partial re-run re-uploads records that attempt 1 already published, and
+        # without it the lane dies on a name collision one step after the download that
+        # used to kill it. The per-attempt records `in-process` keeps --
+        # `busty-llvm-<arm>-<run>-<attempt>` -- keep the attempt on purpose: a
+        # per-attempt record wants a name of its own, and a distinct name cannot
+        # collide.
         uses: actions/upload-artifact@v4
         with:
-          name: busty-build-${{ github.run_id }}-${{ github.run_attempt }}
+          name: busty-build-${{ github.run_id }}
           path: ${{ env.BUSTY_BUILD_TAR }}
+          overwrite: true
           if-no-files-found: error
           retention-days: 3
 
@@ -305,6 +320,23 @@ jobs:
         # LLVM's packaging key, and only then named in a `signed-by` sources line,
         # so this key can vouch for this suite and no other.
         #
+        # The fetch is retried, and the retry does not weaken the check. Three
+        # things came back that were not the key — a CDN error page served with a
+        # 200, a 403 from a mirror, and a connection that never completed — and the
+        # old one-shot pipeline turned the first of those into a fingerprint
+        # mismatch, which reads exactly like a rotated key. So the body is written
+        # to a file, dearmored only if it is a PGP block, and its fingerprint
+        # compared against the pinned one on every attempt: an unverifiable attempt
+        # is retried, an attempt that verifies is done, and three failures exit 1
+        # with the body's first bytes printed. Nothing accepts an unverified key,
+        # and nothing skips the install.
+        #
+        # "Verified" is exactly one public key, whose fingerprint is the pinned one.
+        # A first-`fpr` read would accept a body carrying the pinned key next to a
+        # second valid key and then name a keyring holding both in the `signed-by`
+        # line — verified *one* is not verified *only*. So the listing must carry a
+        # single `pub:`, and any other count is a retry and then a failure.
+        #
         # The file is stored dearmored under a `.gpg` name on purpose. A keyring
         # named `.asc` goes down apt's `apt-key` path, which dearmors the file
         # again, imports nothing, and then reads every package in the suite as
@@ -316,13 +348,51 @@ jobs:
         run: |
           set -euo pipefail
           key=/usr/share/keyrings/apt.llvm.org.gpg
+          url=https://apt.llvm.org/llvm-snapshot.gpg.key
           expected=6084F3CF814B57C1CF12EFD515CF4D18AF4F7421
-          curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key \
-            | sudo gpg --dearmor --yes --output "$key"
-          got=$(gpg --show-keys --with-colons "$key" | awk -F: '/^fpr:/{print $10; exit}')
-          echo "apt.llvm.org key fingerprint: $got"
+          attempts=3
+          raw=$(mktemp)
+          err=$(mktemp)
+          trap 'rm -f "$raw" "$err"' EXIT
+          got=""
+          for attempt in $(seq 1 "$attempts"); do
+            : > "$raw"
+            if ! curl -fsSL --retry 2 --retry-delay 2 --max-time 60 "$url" -o "$raw" 2>"$err"; then
+              echo "attempt $attempt/$attempts: the fetch failed: $(tail -1 "$err")"
+              sleep $((attempt * 2))
+              continue
+            fi
+            if ! sudo gpg --dearmor --yes --output "$key" "$raw" 2>/dev/null; then
+              echo "attempt $attempt/$attempts: what came back is not a PGP key"
+              sleep $((attempt * 2))
+              continue
+            fi
+            listing=$(gpg --show-keys --with-colons "$key" 2>/dev/null || true)
+            pubs=$(printf '%s\n' "$listing" | grep -c '^pub:' || true)
+            if [ "$pubs" != "1" ]; then
+              echo "attempt $attempt/$attempts: the body carries $pubs public keys, and a keyring named in a signed-by line must carry exactly the one key it was pinned to"
+              sleep $((attempt * 2))
+              continue
+            fi
+            got=$(printf '%s\n' "$listing" | awk -F: '/^fpr:/{print $10; exit}')
+            echo "attempt $attempt/$attempts: apt.llvm.org key fingerprint: ${got:-<none>}"
+            if [ "$got" = "$expected" ]; then
+              break
+            fi
+            sleep $((attempt * 2))
+          done
           if [ "$got" != "$expected" ]; then
-            echo "::error::the key at apt.llvm.org is $got, not LLVM's packaging key $expected"
+            echo "::error::the key at $url is ${got:-<none>} after $attempts attempts, not LLVM's packaging key $expected"
+            if [ -s "$raw" ]; then
+              echo "the first bytes of the last response were:"
+              head -c 400 "$raw" | cat -v | sed -n '1,4p'
+            else
+              echo "the last fetch produced no response body at all"
+            fi
+            # Nothing verified the body, so nothing may keep it: the keyring a
+            # `signed-by` line would name is removed, and the failure exits before
+            # such a line is written.
+            sudo rm -f "$key"
             exit 1
           fi
           echo "deb [signed-by=$key] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
@@ -423,78 +493,21 @@ jobs:
             ./scripts/conformance.py --run --bustc "$PWD/compiler/target/debug/bustc" > "$record"
           fi
 
-      - name: Fail on any case outside the known LLVM-backend failures
+      - name: Hold the record to the LLVM arm's two bars
         # `--run` is a recording and not a verdict: it exits 0 on a failing case, so
-        # a step that only ran the corpus would go green on a broken one. The bar is
-        # `conformance/llvm-backend-known-failures.txt`, and it is a quarantine with
-        # a ratchet — a failure not in the list fails this job, a listed case failing
-        # with a different diagnostic fails it, and a listed case that stops failing
-        # fails it until its line is removed. Five LLVM-backend defects are on
-        # master; the point is that a sixth shows up as the sixth, not as more noise
-        # on top of five.
-        #
-        # The floor is read from master's copy through git for the vacuity case: a
-        # corpus that assembled nothing is not a verdict about anything.
+        # a step that only ran the corpus would go green on a broken one. The bars
+        # are `scripts/llvm_arm_verdicts.py`'s, and they are two clauses, both keyed
+        # by case: no `failed` row outside `conformance/llvm-backend-known-failures.txt`,
+        # and no `kind = "pass"` row that comes back `refused` unless the case is
+        # allowed to be refused. The second is the one this job was missing: a
+        # refusal lands in the *refused* tally, which no floor reads, so a backend
+        # could quietly decline programs the corpus says it must compile and the
+        # arm would report green. `--mutate` runs first, so the step proves both
+        # clauses can fire before it asks them about this record.
         shell: bash
         run: |
-          python3 - "llvm-${{ matrix.arm }}-run.json" conformance/llvm-backend-known-failures.txt <<'PY'
-          import json, subprocess, sys
-
-          record, list_path = sys.argv[1], sys.argv[2]
-          run = json.load(open(record))
-          totals = run["totals"]
-
-          known = {}
-          for line in open(list_path, encoding="utf-8"):
-              line = line.strip()
-              if not line or line.startswith("#"):
-                  continue
-              case, reason, signature = line.split()
-              known[case] = (reason, signature)
-
-          floor = json.loads(subprocess.run(["git", "show", "origin/master:conformance/floor.json"],
-                                            check=True, capture_output=True, text=True).stdout)
-          min_cases = floor["min_cases"]
-          print("%s: %d cases, %d passed, %d refused, %d failed (master's floor: %d cases)"
-                % (record, totals["cases"], totals["passed"], totals["refused"], totals["failed"], min_cases))
-          bad = 0
-          if totals["cases"] < min_cases:
-              bad += 1
-              print("::error::the corpus assembled %d cases, fewer than master's floor of %d: this run is not a verdict on the corpus"
-                    % (totals["cases"], min_cases))
-
-          def signature(row):
-              busty = row.get("busty") or {}
-              if busty.get("status") == "refused":
-                  return "code:%s" % busty.get("code")
-              return "exit:%s" % busty.get("exit")
-
-          failed = set()
-          for row in run["cases"]:
-              if row["verdict"] != "failed":
-                  continue
-              case = row["case"]
-              failed.add(case)
-              got = (row.get("reason") or "", signature(row))
-              want = known.get(case)
-              if want is None:
-                  bad += 1
-                  print("::error::%s fails (%s) and is not a known LLVM-backend failure: %s"
-                        % (case, got[0], row.get("detail") or row.get("refusal") or ""))
-              elif tuple(want) != got:
-                  bad += 1
-                  print("::error::%s fails as %s, but conformance/llvm-backend-known-failures.txt says %s"
-                        % (case, got, want))
-
-          for case in sorted(set(known) - failed):
-              bad += 1
-              print("::error::%s is listed as a known LLVM-backend failure and passed: remove its line from conformance/llvm-backend-known-failures.txt"
-                    % case)
-
-          print("%d known LLVM-backend failure(s), %d unexpected outcome(s)" % (len(failed & set(known)), bad))
-          if bad:
-              raise SystemExit("%d corpus case(s) outside the known LLVM-backend failures" % bad)
-          PY
+          python3 scripts/llvm_arm_verdicts.py --mutate
+          python3 scripts/llvm_arm_verdicts.py "llvm-${{ matrix.arm }}-run.json"
 
       - name: Record the verdicts case by case beside master's native record
         # A verdict that exists only as a line in a log that is gone in an hour is
@@ -657,11 +670,12 @@ jobs:
 
       - name: Take this run's build
         # The artifact this run's `build` job uploaded, whichever runner either job
-        # landed on — the handoff is a file named for the run and the attempt, not a
-        # path under one worker's `_work`.
+        # landed on — the handoff is a file named for the run, not a path under one
+        # worker's `_work`. A name for the run alone is also what lets a partial
+        # `gh run rerun --failed` find it: see `Keep the build for the gate`.
         uses: actions/download-artifact@v4
         with:
-          name: busty-build-${{ github.run_id }}-${{ github.run_attempt }}
+          name: busty-build-${{ github.run_id }}
           path: ${{ runner.temp }}/busty-build
 
       - name: Unpack this run's build
@@ -789,14 +803,60 @@ jobs:
           set +e
           ./scripts/gate_lanes.sh > lane-all.log 2>&1
           rc=$?
+          # Which lanes get a section at all is decided by the lane's own exit
+          # code, not by the pattern below: a green log can match it by accident
+          # (`Intrinsic::OsErrorKind` inside a compiler warning excerpt matched the
+          # `Error` alternative on a green run, 4 lines, and said nothing about
+          # anything), and a lane that died before it could print anything is the
+          # case this section most needs to name (TBE-381). A missing code reads
+          # as `?`, never as success.
           for log in lane-harness.log lane-compiler.log lane-conformance.log; do
             if [ -f "$log" ]; then
-              echo "===== $log: failures"
-              grep -n -E 'FAIL:|FAILED|Traceback|::error|Error' "$log" | head -20
+              lane=${log#lane-}; lane=${lane%.log}
+              code=$(awk -F'\t' -v l="$lane" '$1 == l { print $2; found = 1 } END { if (!found) print "?" }' lane-exit.tsv 2>/dev/null)
+              [ -n "$code" ] || code="?"
+              if [ "$code" = "0" ]; then
+                echo "===== $log: ok (exit 0)"
+                continue
+              fi
+              echo "===== $log: failures (exit ${code})"
+              # A lane that fails through a JSON aggregate prints no `FAIL:` line:
+              # `./busty selftest --json` reports {"ran": N, "failures": M, "ok":
+              # false, "detail": [...]} and the test names live in `detail`, so the
+              # section meant to name the failure printed nothing while the lane had
+              # named it 60 lines later — a lane that failed with an empty failure
+              # list (run 48957188393).
+              #
+              # Two of these alternatives are a contract on someone else's formatting,
+              # so a change on the other side must change this line:
+              #   `"failures": [1-9]` needs the SPACE after the colon. The aggregate is
+              #     dumped with `indent=2` (harness/cli.py: the `--json` question), and
+              #     a `--compact` dump would write `"failures":2` and never match.
+              #   `(test_` needs unittest's `-v` id shape, `test_x (__main__.C.test_x)`.
+              #     A lane switched to `python3 -m test_module -v` prints that shape on
+              #     every line, so this alternative would match a whole green run.
+              # `error[E…]` and a rustc `error: ` line are here because a lane log can
+              # carry a compile error and nothing above would catch it; both are silent
+              # on the green captures they were checked against. `"ok": false` is
+              # deliberately NOT matched: the mutation tests print it for inputs they
+              # are supposed to make fail, and a green lane must still print nothing.
+              grep -n -E 'FAIL:|FAILED|Traceback|::error|Error|"failures": [1-9]|\(test_|error\[E[0-9]+\]|^error: ' "$log" | head -20
               echo "===== $log: tail"
               tail -n 60 "$log"
             fi
           done
+          # How each lane ended, and the gate's own status: the only evidence a
+          # lane that died before it could print anything leaves (TBE-381). A
+          # missing file is a fact too — it means the gate stopped before it
+          # reaped a lane, which is what a `set -u` abort at its own top level
+          # looks like. Always printed; the failure sections above stay silent on
+          # a green run.
+          echo "===== lane exit codes (gate_lanes.sh exited ${rc})"
+          if [ -f lane-exit.tsv ]; then
+            cat lane-exit.tsv
+          else
+            echo "(none recorded: the gate stopped before it reaped its lanes)"
+          fi
           [ -f lane-all.log ] && tail -n 20 lane-all.log
           # The conformance lane sends the rig's record to `conformance-run.json` and
           # only its stderr to the lane log, so a `--gate` that exits 2 leaves an empty
@@ -867,6 +927,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: proc-macro-host-cost-${{ github.event.pull_request.head.sha || github.sha }}
+          overwrite: true
           path: macro-host-cost.json
           # A measurement step that writes no file must fail here, not pass as an
           # empty artifact: the run's numbers are what a reviewer opens first.
@@ -878,6 +939,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: compiler-slice-stamps-${{ github.event.pull_request.head.sha || github.sha }}
+          overwrite: true
           path: slice-stamps.json
           retention-days: 90
 
@@ -886,6 +948,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: conformance-run-${{ github.event.pull_request.head.sha || github.sha }}
+          overwrite: true
           path: conformance-run.json
           # The record is the thing a reviewer is told to open first, so a job that
           # measured nothing must not report a successful upload of nothing: at
@@ -958,11 +1021,13 @@ jobs:
 
       - name: Take this run's build
         # The artifact this run's `build` job uploaded: the writer runs hosted, where
-        # that is the only handoff, and naming it for the run and the attempt keeps a
-        # re-run from picking up its predecessor's binaries.
+        # that is the only handoff. The name carries no attempt (TBE-368): a partial
+        # re-run never re-runs `build`, and the attempt counter would then point at an
+        # artifact nobody published. A full re-run replaces it, which is what a
+        # rebuilt tree should do.
         uses: actions/download-artifact@v4
         with:
-          name: busty-build-${{ github.run_id }}-${{ github.run_attempt }}
+          name: busty-build-${{ github.run_id }}
           path: ${{ runner.temp }}/busty-build
 
       - name: Unpack this run's build
@@ -1024,6 +1089,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: derived-write-${{ github.run_id }}
+          overwrite: true
           path: |
             write.json
             corpus.json
@@ -1124,6 +1190,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: compat-inventory-${{ github.sha }}
+          overwrite: true
           path: compat-inventory/
           retention-days: 90
 
@@ -1586,6 +1653,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: busty-memory-${{ github.sha }}
+          overwrite: true
           path: |
             memory/
             runs/
@@ -1655,6 +1723,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: busty-codegen-${{ github.sha }}
+          overwrite: true
           path: |
             codegen/
             codegen-split/
@@ -1716,6 +1785,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: busty-${{ github.sha }}
+          overwrite: true
           path: |
             run.json
             doctor.json
@@ -1778,6 +1848,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: busty-coverage-${{ github.sha }}
+          overwrite: true
           path: |
             coverage.json
             runs/
@@ -1814,7 +1885,7 @@ jobs:
       - name: Take this run's build
         uses: actions/download-artifact@v4
         with:
-          name: busty-build-${{ github.run_id }}-${{ github.run_attempt }}
+          name: busty-build-${{ github.run_id }}
           path: ${{ runner.temp }}/busty-build
 
       - name: Unpack this run's build
@@ -1840,6 +1911,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: busty-distance-${{ github.sha }}
+          overwrite: true
           path: |
             distance-run.json
             distance.txt

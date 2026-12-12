@@ -38,3 +38,8 @@ distance.txt
 
 # A build tree of this checkout, when it is a symlink to a shared target dir.
 /compiler/target
+
+# gate_lanes.sh and the compiler-slice script write these into the checkout.
+lane-*.log
+lane-exit.tsv
+/slice-stamps.json

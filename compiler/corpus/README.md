@@ -151,6 +151,11 @@ comparison. Neither is a discovery.
 | `generic_bound_calls` | builtin-trait bounds (`Clone`, `PartialEq`, `Default`, `Debug`) dispatching through a generic receiver, as user traits do |
 | `nested_items` | items declared inside function bodies: a nested `fn`, a nested derived enum (its `Copy`/`PartialEq` derives and a `match` over it, steered by `char::is_lowercase`/`is_uppercase`/`is_alphanumeric`), a nested struct with an `impl`, and an enum in an inner block |
 | `impl_trait_return` | an opaque `impl FnOnce` return type settled from the tail closure's signature, then called by the caller |
+| `macro_dollar_crate` | `$crate` in a transcriber is the defining crate's root, so `$crate::helper` reaches a helper written beside the macro |
+| `macro_item_fragment` | `$item:item` takes a whole item — a braced `struct` and a `macro_rules!` definition — and hands it back |
+| `macro_ambiguous_shorthand` | `$ty:ident { field }` reads as a struct literal's field list (an ident cannot take a block), so the shorthand is written out |
+| `macro_decoy_mod` | a macro-produced `mod inner;` inside `outer.rs` resolves in `outer/`, not beside `outer.rs` where a decoy `inner.rs` sits |
+| `macro_produced_mod` | `mod name;` a macro writes after the parse phase is read during expansion, in the invoking module's directory (the crate root's for a `mod` at the root, `outer/` for one inside `outer.rs`) |
 
 <!-- /corpus:programs -->
 
@@ -730,19 +735,20 @@ because they are runtime behaviour this layer deliberately does not implement:
   constant inside a larger expression
   (`refusals/array_len_associated_in_expr.rs`, where rustc accepts `[u8; Self::N +
   1]`), a negative value, a shift past the width, a division by zero, or a value
-  that does not fit a `usize`. It must also be at most
-  65535 elements (`refusals/array_too_long.rs`, `refusals/array_too_long_by_one.rs`
-  and the same bound through a type in `refusals/array_type_too_long.rs`): measured,
-  `llc` crashes in X86 instruction selection at 65536 elements and not at 65535, in
-  both element widths tried, so 65535 is the last length below the first failure
-  found — the boundary above it is not clean, since 65537 assembles. rustc accepts
-  all of them. That bound is one rule, checked wherever a length is written — a
-  literal (`refusals/array_literal_too_long.rs`), a repeat
-  (`refusals/array_too_long_by_one.rs`), an annotation
+  that does not fit a `usize`. A length that is *written* must also be at most
+  65535 elements (`refusals/array_too_long.rs` and the same bound through a type in
+  `refusals/array_type_too_long.rs`): measured, `llc` crashes in X86 instruction
+  selection at 65536 elements and not at 65535, in both element widths tried, so
+  65535 is the last length below the first failure found — the boundary above it is
+  not clean, since 65537 assembles. rustc accepts all of them. That bound is one
+  rule, checked wherever a length is written — a literal
+  (`refusals/array_literal_too_long.rs`), an annotation
   (`refusals/array_annotation_too_long.rs`) and a type in a signature or a field
-  (`refusals/array_type_too_long.rs`, `refusals/array_field_too_long.rs`) — and
-  measured again over a whole type, because `llc` builds one node per element of
-  the type it lays out: a struct's fields are summed
+  (`refusals/array_type_too_long.rs`, `refusals/array_field_too_long.rs`), plus
+  `conformance/corpus/arrays/written_len_over_bound.rs`, which pins an annotated
+  70000-element array beside an accepted repeat of the same count — and measured
+  again over a whole type, because `llc` builds one node per element of the type it
+  lays out: a struct's fields are summed
   (`refusals/aggregate_too_long.rs`), so are an enum's variant payloads
   (`refusals/enum_aggregate_too_long.rs`), and an array of an aggregate is its
   length times what the element holds (`refusals/array_of_aggregate_too_long.rs`),
@@ -761,8 +767,41 @@ because they are runtime behaviour this layer deliberately does not implement:
   (`refusals/instance_temporary_too_long.rs`), and a value that nests two
   instances is one diagnostic at the line that built it
   (`refusals/nested_instance_too_long.rs`), because one over-long type is one
-  thing to fix and the reader is owed one place to start. What a
-  *literal* pays and the others do not is the front end's cost on a very long single
+  thing to fix and the reader is owed one place to start. A repeat's count is *not*
+  a written length and is not held to 65535: `[v; N]` is one value and one length,
+  and codegen fills the array with a loop, so `llc` is handed one store rather than
+  a node per element (`llvm`, the alternate backend, hands its module to clang and
+  keeps the 65535 bound, refusing an over-long array by name instead of crashing the
+  pass). A repeat's count is held to `busty_store::MAX_REPEAT_LEN`,
+  1048576 — `conformance/corpus/arrays/large_byte_repeat.rs` is a 524288-element
+  byte repeat whose elements read back at both ends, in the middle and in a full
+  sum, `conformance/corpus/arrays/large_i64_repeat.rs` is 100000 eight-byte
+  elements, and
+  `refusals/array_too_long_by_one.rs` walks one past 1048576 — and the array a
+  repeat builds is not measured again as a laid-out list, so `a.len()` and
+  `let b = a` on one are accepted too. A count is not the ceiling that matters,
+  though: a repeat *frames* `count * size_of(elem)` bytes, and the native backend
+  reserves four times an array value's bytes in one `i32` frame — measured from the
+  emitted prologue, 4.00x, a 1 MiB array framing 4,195,696 bytes. So a repeat's
+  bytes are held to `busty_store::MAX_REPEAT_BYTES`, 1048576: the accepted side is
+  `conformance/corpus/arrays/repeat_bytes_at_bound.rs` (`[0u8; 1048576]`, exactly
+  the ceiling, a 4 MiB frame that runs), the first refused side is
+  `conformance/corpus/arrays/repeat_bytes_over_bound.rs` (`[0u16; 524289]`, two
+  bytes past it, rustc runs it), and the shape that made the byte bound necessary —
+  a 520-byte `Copy` struct repeated 1048576 times, 545 MB of array — is the pin
+  `refusals/repeat_bytes_too_large.rs`. Several large repeats in one frame add up,
+  and what catches that is the *frame* bound: `native::lower`'s `MAX_FRAME_BYTES`
+  (5 MiB of a default 8 MiB stack, leaving three for the caller chain) refuses a
+  function whose whole frame is past what a stack holds, where each array on its own
+  was inside the byte ceiling — `conformance/corpus/arrays/frame_over_budget.rs` is
+  two 1 MiB repeats, refused by name. That case is a refusal `rustc` does not make
+  (rustc frames the same two arrays at 2 MiB and runs them), so it is a deliberate
+  surface loss stated here rather than a claim about rustc. The aggregate measure above is the one this
+  written bound is still exercised against; a 1M-element shape of each refused kind
+  was measured to assemble in 0.25 s on the native backend, so a wave that
+  re-measures the written bound — and this paragraph with it — is planned rather
+  than shipped. What a *literal* pays and the others do not is the front end's cost
+  on a very long single
   line, which is this build's and not the bound's: a 4096-element literal on one line
   takes 2.8 s and laid out one element per line it takes 80 ms, so a generated table
   belongs one element per line. Within the bound codegen's cost does not grow with
@@ -1586,6 +1625,69 @@ because they are runtime behaviour this layer deliberately does not implement:
     published as a type the dependent would guess at.
   - **Only `&dyn Trait` and `Box<dyn Trait>` are nameable.** `dyn Trait` by value
     has no size and is refused with rustc's E0277 (`refusals/dyn_by_value.rs`).
+
+- **`core::arch::x86_64`'s vector types are their layout and nothing else.**
+  `__m128i`, `__m256i`, `__m128` and `__m128d` exist so a crate's import of one
+  resolves and a field, an element or an associated type may name one, and each is
+  what rustc's `#[repr(simd)]` version is: the same fields, so `size_of` and
+  `align_of` answer 16/32/16/16 here and there and a struct holding one is padded
+  and aligned identically (`core_arch_vector_widths`, `core_arch_vector_alignment`).
+  No operation on one exists: no
+  intrinsic is declared, because a scalar emulation wearing the name of an
+  instruction is a silent miscompile and a clean refusal is not, and
+  `#[target_feature(enable = "sse2")]`, which every vector kernel in these crates
+  is gated on, is refused by name for the same reason. A crate whose SIMD path is
+  behind that attribute therefore stops where it asks for the feature.
+- **`core::ffi::CStr` has no size**, reached as `std::ffi::CStr` too, and the two
+  are one type (`core_arch_ffi_std_paths`). The *widths* below are the model's —
+  `&CStr` and `*const CStr` are 16 bytes in `size_of`/`align_of` as rustc's are —
+  and no such value exists here to measure. rustc's is an unsized slice of bytes
+  behind a reference and this build has no unsized type beyond `str`, so a `CStr`
+  is a name and not a value: a `CStr` field is refused by name, no operation on one
+  is declared, and a call whose *written* type argument is `core::ffi::CStr` or
+  `std::ffi::CStr` — bare or inside an array or an applied type — is rustc's
+  `E0277` ("the size for values of type `CStr` cannot be known at compilation
+  time") rather than the 0 this build's sized stand-in would report
+  (`errors/cstr_has_no_size`). A bare `CStr` name is not matched, because a crate
+  may declare its own; the qualified path is what identifies the prelude's, so
+  `use core::ffi::CStr; size_of::<CStr>()` still answers 0. A *reference* to it is
+  the wide pointer rustc's is — `&CStr` is 16 bytes at alignment 8, `Option<&CStr>`
+  16, `*const CStr` and `*mut CStr` 16, and a struct holding one is 16
+  (`core_ffi_cstr_reference_width`) — a bare slice `[CStr]` and `&[CStr]` are
+  `E0277` as rustc has them, `Box<CStr>` is refused by name as "a `Box` of a type
+  with no size (`Box<core::ffi::CStr>`): rustc's is a two-word pointer and this
+  build's `Box<T>` is one word" — the same sentence for a field, a parameter, a
+  local annotation and a call's type argument, so the 8 this build would otherwise
+  answer for it never appears (`errors/box_of_unsized_cstr`). The rule reads the
+  type's identity rather than its spelling: a crate's own **sized** `CStr` in a
+  `Box` prints rustc's `7 8` (`own_cstr_in_a_box`) — and a `CStr` by value is
+  refused as "a parameter of the zero-sized type `CStr`" where rustc is `E0277`.
+  **An ADT with an alignment larger than its members' cannot cross a crate
+  boundary**: the metadata image carries the field types and not the alignment, so
+  the writer drops such a public type from the image with a coded `BUSTY002` warning
+  and a dependent that names it meets `cannot find type` rather than a layout that
+  quietly lost the alignment. Carrying the alignment in `busty_meta::MetaStruct` is
+  the fix that would let these cross.
+- **`#[repr(align(N))]` is honoured in the layout model, and the emitted code does
+  not honour it yet — which a program *can* see.** The value travels onto the ADT
+  and both `align_of` and `size_of` read it, so it reaches containers, and every
+  `repr` attribute on the item is read, so `#[repr(C)]` beside `#[repr(align(N))]`
+  on separate lines (libc's spelling) keeps both (`align_in_a_second_repr`); a
+  repeated `align` takes the last, as rustc does. What it does **not** do is place
+  the value on an N-byte boundary: an object of a 16-aligned type sits at an address
+  8 (mod 16) on the native encoder and on the LLVM path, and
+  `(&arr[0..2]).as_ptr() as usize % 16` prints **8** where rustc prints **0**. A
+  pointer-to-integer cast does exist in this build (through a slice's `as_ptr`), so
+  the divergence is observable and is stated rather than denied: `align_of` and
+  `size_of` are facts about the model, and the machine does not follow them yet.
+  Whoever teaches the encoders to pad and align has to remove this paragraph. Two
+  walls remain, both by name:
+  `align` on an *enum* is refused (this build's enum layout is a tag and a payload
+  it chooses), and an ADT from a metadata image, which is dropped from the image
+  rather than written down without its alignment.
+  The scalar aliases rustc's `core::ffi` carries (`c_int`, `c_long`, `c_char`, …)
+  are absent because each is a `pub type` and a type alias is refused by name here;
+  they are the C ABI's sizes on this target and cannot be spelled another way.
 
 ## The builtin derives, and what they do not say
 
