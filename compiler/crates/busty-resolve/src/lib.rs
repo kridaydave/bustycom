@@ -5715,9 +5715,10 @@ pub fn resolve_leaf(
         return Err(PathError {
             code: Code::UNSUPPORTED,
             message: format!(
-                "an import of `{}` is not implemented in this build: `{}` ships as a module and nothing in it is built yet",
+                "an import of `{}` is not implemented in this build: `{}` ships as a module and `{}` is not built in it yet",
                 written.join("::"),
-                res.module_name(module)
+                res.module_name(module),
+                last
             ),
         });
     }
@@ -10591,6 +10592,150 @@ fn auto_trait(res: &Resolution, store: &Store, def: DefId) -> bool {
     res.item_path(store, CRATE_ROOT, &path, false, Namespace::Type, Span::DUMMY).ok() == Some(def)
 }
 
+/// The operator traits this build can name, and the method an impl of each writes.
+///
+/// The rows carry what an `impl` header has to match: the binary operators take
+/// a `Rhs` parameter defaulting to `Self` and promise an `Output` associated
+/// type; the assignment forms take `Rhs` and promise nothing; the unary ones
+/// (`Neg`, `Not`) take neither parameter and promise `Output`. Naming the trait
+/// is a declaration, not a lowering: an operator *expression* over a user type
+/// still refuses by name (see `E0369`), which is the only honest answer until
+/// the operators are lowered.
+const OPERATOR_TRAITS: &[(&str, &str)] = &[
+    ("Add", "add"),
+    ("Sub", "sub"),
+    ("Mul", "mul"),
+    ("Div", "div"),
+    ("Rem", "rem"),
+    ("BitAnd", "bitand"),
+    ("BitOr", "bitor"),
+    ("BitXor", "bitxor"),
+    ("Shl", "shl"),
+    ("Shr", "shr"),
+];
+
+const ASSIGN_TRAITS: &[(&str, &str)] = &[
+    ("AddAssign", "add_assign"),
+    ("SubAssign", "sub_assign"),
+    ("MulAssign", "mul_assign"),
+    ("DivAssign", "div_assign"),
+    ("RemAssign", "rem_assign"),
+    ("BitAndAssign", "bitand_assign"),
+    ("BitOrAssign", "bitor_assign"),
+    ("BitXorAssign", "bitxor_assign"),
+    ("ShlAssign", "shl_assign"),
+    ("ShrAssign", "shr_assign"),
+];
+
+const UNARY_TRAITS: &[(&str, &str)] = &[("Neg", "neg"), ("Not", "not")];
+
+/// Whether `name` is one of the operator traits a row is declared for: the one
+/// kind of synthesised row whose method list is exactly what an impl owes, so an
+/// `impl Add for S { type Output = S; }` that forgets `add` is `E0046`.
+fn is_operator_trait(name: &str) -> bool {
+    OPERATOR_TRAITS.iter().any(|(trait_name, _)| *trait_name == name)
+        || ASSIGN_TRAITS.iter().any(|(trait_name, _)| *trait_name == name)
+        || UNARY_TRAITS.iter().any(|(trait_name, _)| *trait_name == name)
+}
+
+/// The row for one operator trait, materialised on first use like `Deref`.
+///
+/// `Output` is a declaration the impl owes a binding for, and the method's return
+/// is the subject itself: an `impl BitOr for A { type Output = A; fn bitor(self,
+/// rhs: A) -> A }` type-checks, while the projection `Self::Output` is not
+/// selected here — nothing in this build lowers an operator yet, so nothing reads
+/// it. The alternative — declaring the return as a projection the impl's own
+/// binding has to satisfy — would make every impl fail on a selection the
+/// compiler cannot perform.
+fn operator_trait(store: &mut Store, res: &mut Resolution, name: &str) -> Option<DefId> {
+    let binary = OPERATOR_TRAITS.iter().find(|(trait_name, _)| *trait_name == name);
+    let assign = ASSIGN_TRAITS.iter().find(|(trait_name, _)| *trait_name == name);
+    let unary = UNARY_TRAITS.iter().find(|(trait_name, _)| *trait_name == name);
+    let (method, kind) = match (binary, assign, unary) {
+        (Some((_, method)), _, _) => ((*method).to_owned(), 0),
+        (_, Some((_, method)), _) => ((*method).to_owned(), 1),
+        (_, _, Some((_, method))) => ((*method).to_owned(), 2),
+        _ => return None,
+    };
+    if let Some(trait_def) = res.traits.iter().find(|trait_def| trait_def.builtin && trait_def.name == name) {
+        return Some(trait_def.def);
+    }
+    let self_ty = Ty::Param(0);
+    let receiver = match kind {
+        1 => ReceiverKind::MutRef,
+        _ => ReceiverKind::Value,
+    };
+    let params = match kind {
+        0 | 1 => vec![Ty::Param(1)],
+        _ => Vec::new(),
+    };
+    let ret = match kind {
+        1 => Ty::Unit,
+        _ => self_ty,
+    };
+    let name_id = store.intern_str(name);
+    let def = store.add_def(DefRow {
+        span_lo: 0,
+        file: FileId::DUMMY,
+        name: name_id,
+        kind: def_kind::OTHER,
+        sig: 0,
+        parent: 0,
+    });
+    let outputs = match kind {
+        // `BitOrAssign` promises no associated type; the other two promise `Output`.
+        1 => Vec::new(),
+        _ => vec![AssocTyDecl {
+            name: "Output".to_owned(),
+            bounds: Vec::new(),
+            static_bound: false,
+            span: Span::DUMMY,
+        }],
+    };
+    res.traits.push(TraitDef {
+        def,
+        name: name.to_owned(),
+        methods: vec![TraitMethod {
+            name: method,
+            receiver: Some(receiver),
+            params,
+            ret,
+            own_params: Vec::new(),
+            span: Span::DUMMY,
+        }],
+        consts: Vec::new(),
+        assoc_types: outputs,
+        supertraits: Vec::new(),
+        // Not `prelude`: that flag means the language's own glue traits (`Drop`,
+        // `Deref`), whose bindings are read into the glue rather than checked
+        // against the declaration. An operator trait's `Output` *is* checked.
+        prelude: false,
+        builtin: true,
+        auto: false,
+    });
+    let param = |pname: &str, default: Option<Ty>| GenericParam {
+        name: pname.to_owned(),
+        bounds: Vec::new(),
+        markers: Vec::new(),
+        call: None,
+        assoc: Vec::new(),
+        applied: Vec::new(),
+        is_const: false,
+        const_ty: None,
+        default,
+        span: Span::DUMMY,
+    };
+    // `trait Add<Rhs = Self>`: an impl that writes `impl Add for A` means
+    // `Add<A>`, which is what makes `fn add(self, rhs: A) -> A` the signature the
+    // impl header and the method body are checked against.
+    let mut params = vec![param("Self", None)];
+    if kind != 2 {
+        params.push(param("Rhs", Some(self_ty)));
+    }
+    res.generics.push(def, params);
+    Some(def)
+}
+
 fn prelude_trait(store: &mut Store, res: &mut Resolution, path: &str) -> Option<DefId> {
     let (prefix, name) = match path.rsplit_once("::") {
         Some((prefix, name)) => (Some(prefix), name),
@@ -10603,8 +10748,14 @@ fn prelude_trait(store: &mut Store, res: &mut Resolution, path: &str) -> Option<
         None => name == "Drop",
         Some(prefix) => matches!(prefix, "std::ops" | "core::ops"),
     };
-    if !qualifies || !matches!(name, "Drop" | "Deref" | "DerefMut") {
+    if !qualifies {
         return None;
+    }
+    if !matches!(name, "Drop" | "Deref" | "DerefMut") {
+        // The operator traits: a program names them through `core::ops`/`std::ops`
+        // and nowhere else, and an `impl Add for T` is the shape a crate writes
+        // before it ever writes `a + b`.
+        return operator_trait(store, res, name);
     }
     if let Some(trait_def) = res.traits.iter().find(|trait_def| trait_def.prelude && trait_def.name == name) {
         return Some(trait_def.def);
@@ -10945,6 +11096,29 @@ fn register_impl(
                     None => match prelude_trait(store, res, path) {
                         Some(def) => Some(def),
                         None => {
+                            // `impl core::ops::RangeBounds for T`: the qualifier is
+                            // a module this build ships and the trait is one it has
+                            // not built. Refused by name for the same reason an
+                            // import is — the wall should name the item the compiler
+                            // is missing rather than claim no such trait exists,
+                            // which is not true of a program rustc accepts.
+                            let qualifier = &segments[..segments.len() - 1];
+                            let floor = !qualifier.is_empty()
+                                && leaf_modules(res, store, module, qualifier, false)
+                                    .is_ok_and(|at| res.is_floor(at));
+                            if floor {
+                                diags.error(
+                                    Code::UNSUPPORTED,
+                                    tree.self_ty_span,
+                                    format!(
+                                        "an impl of `{}` is not implemented in this build: `{}` ships as a module and `{}` is not built in it yet",
+                                        segments.join("::"),
+                                        qualifier.join("::"),
+                                        segments[segments.len() - 1]
+                                    ),
+                                );
+                                return;
+                            }
                             diags.error(
                                 Code::TRAIT_NOT_FOUND,
                                 tree.self_ty_span,
@@ -11554,7 +11728,7 @@ fn register_impl(
         // A synthesised row's completeness was judged above against the
         // required/alternative sets; reading its declared methods here would
         // refuse the alternative shapes (`partial_cmp` for `PartialOrd`).
-        if let Some(trait_decl) = res.trait_of(trait_def).cloned().filter(|decl| !decl.builtin) {
+        if let Some(trait_decl) = res.trait_of(trait_def).cloned().filter(|decl| !decl.builtin || is_operator_trait(&decl.name)) {
             for required in &trait_decl.methods {
                 // The block's own names, not the type's: one type may implement
                 // one trait at two argument lists, and the other impl's method is
