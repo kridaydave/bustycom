@@ -5763,7 +5763,60 @@ pub fn resolve_leaf(
             ),
         });
     }
+    // `core::arch` is different from the rest of the floor: its content is a
+    // *declared* subset, so a name missing from it is one this build chose not
+    // to lower rather than one the crate mistyped. Refused by name and with the
+    // reason, because `E0432` here would claim rustc rejects a program it
+    // accepts.
+    if let Some(intrinsic) = arch_intrinsic(&written) {
+        return Err(PathError { code: Code::UNSUPPORTED, message: arch_intrinsic_message(intrinsic) });
+    }
     Err(PathError { code: Code::UNRESOLVED_IMPORT, message: format!("unresolved import `{}`", written.join("::")) })
+}
+
+/// The last segment of a `core::arch::…`/`std::arch::…` import: the vector
+/// intrinsic (or vector type) a crate asked for by name.
+fn arch_intrinsic(written: &[String]) -> Option<&str> {
+    if written.len() < 3 {
+        return None;
+    }
+    if written[0] != "core" && written[0] != "std" {
+        return None;
+    }
+    if written[1] != "arch" {
+        return None;
+    }
+    written.last().map(String::as_str)
+}
+
+/// Why `core::arch`'s `name` is absent. A float op is absent on principle — its
+/// result at a rounding boundary is the instruction's decision — and an integer
+/// op outside the lowered set is absent because the set is closed over what an
+/// sse2 kernel calls.
+fn arch_intrinsic_message(name: &str) -> String {
+    if name == "asm" || name == "global_asm" {
+        return format!(
+            "`{name}!` is not implemented in this build: an `asm!` block is machine code that this backend does not emit, so the name is refused rather than treated as a no-op"
+        );
+    }
+    if name.starts_with("__m") {
+        return format!(
+            "the vector type `{name}` is not one this build declares: it carries `__m128i`, `__m256i`, `__m128` and `__m128d`, at rustc's widths and alignments"
+        );
+    }
+    let float = name.ends_with("_ps")
+        || name.ends_with("_pd")
+        || name.ends_with("_ss")
+        || name.ends_with("_sd");
+    if float {
+        format!(
+            "the vector op `{name}` is not lowered in this build: a float op's result at a rounding boundary is the instruction's decision and this backend decides nothing there, so the name is refused rather than emulated"
+        )
+    } else {
+        format!(
+            "the vector op `{name}` is not lowered in this build: the subset is `__m128i`'s sse2 loads, lane arithmetic, shifts, `cmpgt_epi8`, `movemask_epi8` and `shuffle_epi32`, and every name outside it — sse4.1 and later included — is refused by name"
+        )
+    }
 }
 
 /// Whether `use <module>::<last>;` names one of the three collection types this
