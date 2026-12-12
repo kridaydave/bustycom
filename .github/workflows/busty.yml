@@ -316,6 +316,12 @@ jobs:
         # with the body's first bytes printed. Nothing accepts an unverified key,
         # and nothing skips the install.
         #
+        # "Verified" is exactly one public key, whose fingerprint is the pinned one.
+        # A first-`fpr` read would accept a body carrying the pinned key next to a
+        # second valid key and then name a keyring holding both in the `signed-by`
+        # line — verified *one* is not verified *only*. So the listing must carry a
+        # single `pub:`, and any other count is a retry and then a failure.
+        #
         # The file is stored dearmored under a `.gpg` name on purpose. A keyring
         # named `.asc` goes down apt's `apt-key` path, which dearmors the file
         # again, imports nothing, and then reads every package in the suite as
@@ -332,6 +338,7 @@ jobs:
           attempts=3
           raw=$(mktemp)
           err=$(mktemp)
+          trap 'rm -f "$raw" "$err"' EXIT
           got=""
           for attempt in $(seq 1 "$attempts"); do
             : > "$raw"
@@ -346,6 +353,12 @@ jobs:
               continue
             fi
             listing=$(gpg --show-keys --with-colons "$key" 2>/dev/null || true)
+            pubs=$(printf '%s\n' "$listing" | grep -c '^pub:' || true)
+            if [ "$pubs" != "1" ]; then
+              echo "attempt $attempt/$attempts: the body carries $pubs public keys, and a keyring named in a signed-by line must carry exactly the one key it was pinned to"
+              sleep $((attempt * 2))
+              continue
+            fi
             got=$(printf '%s\n' "$listing" | awk -F: '/^fpr:/{print $10; exit}')
             echo "attempt $attempt/$attempts: apt.llvm.org key fingerprint: ${got:-<none>}"
             if [ "$got" = "$expected" ]; then
@@ -361,6 +374,10 @@ jobs:
             else
               echo "the last fetch produced no response body at all"
             fi
+            # Nothing verified the body, so nothing may keep it: the keyring a
+            # `signed-by` line would name is removed, and the failure exits before
+            # such a line is written.
+            sudo rm -f "$key"
             exit 1
           fi
           echo "deb [signed-by=$key] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
