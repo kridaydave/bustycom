@@ -1672,6 +1672,21 @@ because they are runtime behaviour this layer deliberately does not implement:
   and a dependent that names it meets `cannot find type` rather than a layout that
   quietly lost the alignment. Carrying the alignment in `busty_meta::MetaStruct` is
   the fix that would let these cross.
+- **`#[repr(transparent)]` is the one field's layout, and the rule is rustc's.**
+  `size_of`, `align_of` and every container of the type answer as the single
+  non-trivial field does — `struct Holder { a: u8, w: Wrapped(u32, ()) }` is 8 bytes
+  at alignment 4 in both compilers, because `()` is a **1-ZST** and changes nothing,
+  and a fieldless `#[repr(transparent)] struct Empty;` is 0 bytes at alignment 1
+  rather than an error (`items/transparent_layout`). Two shapes are refused in
+  rustc's own codes rather than approximated: two non-trivial fields is `E0690` —
+  and "non-trivial" means *not a 1-ZST*, so `[u64; 0]` counts even though it
+  occupies no byte (`errors/transparent_aligned_zst_field`) — and transparency
+  beside any other hint (`#[repr(transparent, align(16))]`, which is how libc-minted
+  code sometimes writes it) is `E0692` (`errors/transparent_other_repr`). **No
+  C-ABI promise is made here**: an `extern` function and an `extern` block are both
+  refused by name in this build, so nothing can pass one of these across an ABI
+  boundary; whoever implements `extern` inherits the rule that the struct passes as
+  its field.
 - **`#[repr(align(N))]` is honoured in the layout model, and the emitted code does
   not honour it yet — which a program *can* see.** The value travels onto the ADT
   and both `align_of` and `size_of` read it, so it reaches containers, and every

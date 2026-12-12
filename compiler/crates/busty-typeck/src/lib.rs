@@ -1160,6 +1160,7 @@ fn register_environment(
             name: name.to_owned(),
             kind: AdtKind::Struct,
             variants: vec![busty_store::VariantDef { name: String::new(), fields, tuple: true, named: false }],
+            transparent: false,
             // A tuple this build synthesises has no `repr` to read an alignment from.
             align: 0,
         },
@@ -13514,6 +13515,7 @@ self.is_place(base)
                 tuple: true,
                 named: false,
             }],
+            transparent: false,
             align: 0,
         });
         // The env pointer's type: `Ty::Ptr` over the environment's own type, which

@@ -233,6 +233,15 @@ impl Code {
     /// A struct or enum that contains itself with no indirection, so it has no
     /// finite size.
     pub const RECURSIVE_TYPE: Code = Code("E0072");
+    /// `#[repr(transparent)]` on a shape whose layout no single field can stand
+    /// for: rustc's rule, in rustc's words — "transparent struct needs at most one
+    /// non-trivial field". A promise about a layout this build cannot read is
+    /// refused rather than approximated.
+    pub const TRANSPARENT_NEEDS_ONE_FIELD: Code = Code("E0690");
+    /// `#[repr(transparent)]` beside another `repr` hint, which rustc refuses
+    /// because the other hint is a promise about the same layout that transparency
+    /// has already fixed.
+    pub const TRANSPARENT_WITH_OTHER_REPR: Code = Code("E0692");
     /// A type alias whose definition names itself (directly or through another
     /// alias), so expanding it never reaches a concrete type.
     pub const RECURSIVE_ALIAS: Code = Code("E0391");

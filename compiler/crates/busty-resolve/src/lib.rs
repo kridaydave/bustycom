@@ -4632,6 +4632,10 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                         busty_meta::MetaKind::Enum => AdtKind::Enum,
                     },
                     variants: Vec::new(),
+                    // A metadata image carries no attributes, so a struct written
+                    // by this build keeps the layout its fields give it — which is
+                    // the field's own when `#[repr(transparent)]` asked for it.
+                    transparent: false,
                     // A metadata image carries no attributes: an alignment this
                     // build has to promise is one the dependent's own `align_of`
                     // would then read differently from the library's, so the
@@ -4696,6 +4700,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 name: store.get_str(store.defs[def as usize].name).unwrap_or_default().to_owned(),
                 kind,
                 variants,
+                transparent: false,
                 align: 0,
             };
             if kind == AdtKind::Struct && adt.variants.first().is_some_and(|variant| variant.fields.is_empty()) {
@@ -6191,7 +6196,7 @@ fn classify(attr: &busty_syntax::Attr, shape: Shape) -> Verdict {
         "repr" => {
             let terms: Vec<&str> = attr.args.split(',').map(str::trim).collect();
             match shape {
-                Shape::Struct { fields } => {
+                Shape::Struct { .. } => {
                     // `align(N)` is a promise about the address a value is placed
                     // at, and a promise is readable: `align_of` and `size_of` both
                     // answer a type's layout here, so `align(N)` is carried onto the
@@ -6202,10 +6207,16 @@ fn classify(attr: &busty_syntax::Attr, shape: Shape) -> Verdict {
                     for term in &terms {
                         match *term {
                             "C" => {}
-                            "transparent" if fields == 1 => {}
-                            "transparent" => {
-                                return Verdict::Refused("a `#[repr(transparent)]` on a struct that does not have exactly one field")
-                            }
+                            // rustc's rule is "at most one non-trivial field", not
+                            // "exactly one field": a trailing `#[repr(transparent)]`
+                            // beside a 1-ZST such as `()` changes no byte, and a
+                            // fieldless transparent struct is a zero-sized type rustc
+                            // accepts. The count of non-trivial fields needs the field
+                            // types, so it is verified where they are laid out
+                            // (`transparent_layout`), and the shape this pass *can*
+                            // see — transparency beside another hint — is refused
+                            // above, in rustc's `E0692`.
+                            "transparent" => {}
                             // The argument tokens are spaced (`align (8)`), so the
                             // term is matched on its name and its parentheses, not
                             // on a spelling nobody writes.
@@ -6314,6 +6325,35 @@ fn classify(attr: &busty_syntax::Attr, shape: Shape) -> Verdict {
 /// does not.
 fn judge_attrs(attrs: &busty_syntax::Attrs, shape: Shape, span: Span, name: &str, diags: &mut Diags) -> bool {
     let mut accepted = true;
+    // `#[repr(transparent)]` fixes the layout to a field's, so any other hint asks
+    // for a layout that is already decided: rustc refuses the pair (`E0692`),
+    // whichever attribute each one is written in, which is why the check reads the
+    // whole list rather than one attribute at a time.
+    if shape_may_be_transparent(shape) {
+        let mut hints: Vec<&str> = attrs
+            .list
+            .iter()
+            .filter(|attr| attr.path == "repr")
+            .flat_map(|attr| attr.args.split(','))
+            .map(str::trim)
+            .collect();
+        if hints.iter().any(|term| *term == "transparent") && hints.iter().any(|term| *term != "transparent") {
+            hints.retain(|term| *term != "transparent");
+            let subject = match name.is_empty() {
+                true => shape.describe().to_owned(),
+                false => format!("{} `{}`", shape.describe(), name),
+            };
+            diags.error(
+                Code::TRANSPARENT_WITH_OTHER_REPR,
+                span,
+                format!(
+                    "transparent struct cannot have other repr hints: `#[repr(transparent)]` on {subject} fixes the layout to a field's, and `{}` asks for another",
+                    hints.join(", ")
+                ),
+            );
+            accepted = false;
+        }
+    }
     // An item with no name to quote (a `static`, a `macro_rules!`) is named by its
     // shape alone, so the message reads `on this item` rather than `on this item ``.
     let subject = match name.is_empty() {
@@ -7097,7 +7137,7 @@ pub fn register(
     // Every type's layout, now that every field has one. Nothing before this point
     // needs it: an impl's self type and its methods' signatures name types, and only
     // a `Copy` check, the zero-sized-use check and the backend lay one out.
-    compute_layouts(&res.adts, &mut res.layouts, diags);
+    compute_layouts(&res.adts, &mut res.layouts, diags, &store.tuples);
 
     // `DerefMut` promises `Deref` as a supertrait: an impl of the mutable
     // dereference with no immutable one beside it is rustc's E0277. It is checked
@@ -10094,6 +10134,25 @@ fn aggregate_elements(res: &Resolution, ty: Ty) -> u64 {
 /// `#[repr(align(16))]` on separate lines is what `libc` writes, and `Attrs::get`
 /// answers only the first of a path, so a lookup keyed on it would drop the
 /// alignment without a word.
+/// Whether a `#[repr(transparent)]` is even a candidate on this shape: rustc
+/// accepts it on a struct and (for one variant) an enum, and refuses it elsewhere
+/// before any layout question arises.
+fn shape_may_be_transparent(shape: Shape) -> bool {
+    matches!(shape, Shape::Struct { .. })
+}
+
+/// Whether `#[repr]` asks for transparency. Read from the same text `repr_align`
+/// reads: one `repr` may carry both (`#[repr(C, transparent)]` is not legal, but
+/// `#[repr(transparent)] #[repr(align(16))]` is, and libc writes it that way).
+fn repr_transparent(attrs: &busty_syntax::Attrs) -> bool {
+    attrs
+        .list
+        .iter()
+        .filter(|attr| attr.path == "repr")
+        .flat_map(|attr| attr.args.split(','))
+        .any(|term| term.trim() == "transparent")
+}
+
 fn repr_align(attrs: &busty_syntax::Attrs) -> u64 {
     let mut align = 0;
     for attr in &attrs.list {
@@ -10144,6 +10203,7 @@ fn resolve_adt(
             Some(AdtDef {
                 name: s.name.clone(),
                 kind: AdtKind::Struct,
+                transparent: repr_transparent(&s.attrs),
                 variants: vec![VariantDef {
                     name: s.name.clone(),
                     fields,
@@ -10224,7 +10284,13 @@ fn resolve_adt(
                 );
                 return None;
             }
-            Some(AdtDef { name: e.name.clone(), kind: AdtKind::Enum, variants, align: repr_align(&e.attrs) })
+            Some(AdtDef {
+                name: e.name.clone(),
+                kind: AdtKind::Enum,
+                variants,
+                transparent: false,
+                align: repr_align(&e.attrs),
+            })
         }
     }
 }
@@ -10349,11 +10415,11 @@ fn layout_from_adt(adt: &AdtDef) -> AdtLayout {
 
 /// Compute every ADT's layout, and refuse a type that contains itself with no
 /// indirection (`E0072`) — the case a layout walk would otherwise never finish.
-fn compute_layouts(adts: &[(DefId, AdtDef)], layouts: &mut Table<AdtLayout>, diags: &mut Diags) {
+fn compute_layouts(adts: &[(DefId, AdtDef)], layouts: &mut Table<AdtLayout>, diags: &mut Diags, tuples: &[Box<[Ty]>]) {
     let mut done: Vec<(DefId, AdtLayout)> = Vec::with_capacity(adts.len());
     let mut state: HashMap<DefId, Visit> = HashMap::new();
     for (def, _) in adts.iter() {
-        if layout_of(*def, adts, &mut done, &mut state, diags).is_none() {
+        if layout_of(*def, adts, &mut done, &mut state, diags, tuples).is_none() {
             return;
         }
     }
@@ -10374,6 +10440,7 @@ fn layout_of(
     layouts: &mut Vec<(DefId, AdtLayout)>,
     state: &mut HashMap<DefId, Visit>,
     diags: &mut Diags,
+    tuples: &[Box<[Ty]>],
 ) -> Option<()> {
     match state.get(&def) {
         Some(Visit::Done) => return Some(()),
@@ -10402,14 +10469,91 @@ fn layout_of(
                     return None;
                 }
                 if adts.iter().any(|(id, _)| *id == inner) {
-                    layout_of(inner, adts, layouts, state, diags)?;
+                    layout_of(inner, adts, layouts, state, diags, tuples)?;
                 }
             }
         }
     }
     state.insert(def, Visit::Done);
-    layouts.push((def, layout_from_adt(adt)));
+    let layout = match adt.transparent {
+        true => transparent_layout(adt, layouts, tuples, diags)?,
+        false => layout_from_adt(adt),
+    };
+    layouts.push((def, layout));
     Some(())
+}
+
+/// The layout a `#[repr(transparent)]` struct promises: the one field with a size,
+/// and nothing of its own.
+///
+/// rustc's rule is "at most one non-trivial field" — every other field must be a
+/// 1-ZST — and the promise is that the
+/// struct *is* that field — same size, same alignment, same ABI when passed by
+/// value. This is where the count can be checked, because a field's size needs the
+/// layouts the walk above has already computed; a shape that breaks the rule is
+/// refused in rustc's own code (`E0690`) rather than laid out from its fields and
+/// given a width the promise does not hold for.
+///
+/// The declared `#[repr(align(N))]` stays a floor: `#[repr(transparent, align(16))]
+/// struct W(u32)` is 16 bytes at alignment 16 in rustc, so the alignment is the
+/// larger of the promise and the field's own.
+fn transparent_layout(
+    adt: &AdtDef,
+    layouts: &[(DefId, AdtLayout)],
+    tuples: &[Box<[Ty]>],
+    diags: &mut Diags,
+) -> Option<AdtLayout> {
+    let variant = adt.variants.first();
+    let fields = variant.map(|variant| variant.fields.as_slice()).unwrap_or_default();
+    // A field whose type is an ADT this walk has not laid out would be sized as 0,
+    // which would read as "no size" and pick the wrong field: refused by name.
+    for field in fields {
+        if let Ty::Adt(inner) = field.ty {
+            if !layouts.iter().any(|(id, _)| *id == inner) {
+                refusal(
+                    diags,
+                    field.span,
+                    "a `#[repr(transparent)]` struct whose field's type has no layout this pass can read",
+                );
+                return None;
+            }
+        }
+    }
+    // A field that changes nothing is a **1-ZST**: zero bytes and alignment 1.
+    // rustc's count is of everything else, which is why `[u64; 0]` beside a sized
+    // field is two non-trivial fields there even though it occupies no byte — its
+    // alignment would still be a promise transparency has already made. Measured
+    // against rustc 1.99 rather than guessed from "zero-sized".
+    let sized: Vec<&busty_store::FieldDef> = fields
+        .iter()
+        .filter(|field| {
+            busty_store::size_of(field.ty, layouts, tuples) != 0 || busty_store::align_of(field.ty, layouts, tuples) > 1
+        })
+        .collect();
+    // rustc's own sentence, and rustc's own count: a fieldless transparent struct
+    // is a zero-sized type there and is not an error, so 0 and 1 are both accepted.
+    if sized.len() > 1 {
+        let span = sized[1].span;
+        diags.error(
+            Code::TRANSPARENT_NEEDS_ONE_FIELD,
+            span,
+            format!(
+                "transparent struct needs at most one non-trivial field, but has {}: `{}` promises the layout of a single field",
+                sized.len(),
+                adt.name
+            ),
+        );
+        return None;
+    }
+    // The promise itself: the one field's layout, or nothing at all. `repr(align)`
+    // cannot arrive here beside transparency (`E0692` refuses the pair), so there is
+    // no alignment floor to fold in.
+    Some(AdtLayout {
+        has_tag: false,
+        variants: vec![VariantLayout { first: 0, fields: sized.iter().map(|field| field.ty).collect() }],
+        align: sized.first().map(|field| busty_store::align_of(field.ty, layouts, tuples)).unwrap_or(0),
+        no_size: false,
+    })
 }
 
 /// Refuse a zero-sized struct where it would need a slot: a parameter (the ABI
