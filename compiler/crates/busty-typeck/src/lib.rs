@@ -18082,14 +18082,18 @@ self.function_item_of(segments)
                     // write is, one projection further in.
                     Ty::Ref { def, mutable } => (Ty::Adt(def), mutable),
                     other => {
-                        // `*w = v` on a wrapper with a user `DerefMut`: rustc calls
-                        // `deref_mut` and stores into the target, which this build
-                        // lowers for method calls only. Naming it as a place write is
-                        // the refusal master's place arm gives; `E0614` would name a
-                        // type that cannot be dereferenced, which is a different
-                        // mistake.
-                        if self.res.deref_impl(other, true).is_some() || self.res.deref_impl(other, false).is_some() {
-                            refusal(self.diags, span, "a write through a user `Deref`/`DerefMut` (`*w = v`)");
+                        // A user `Deref` with no `DerefMut` (or a place that is not a
+                        // binding, so the `DerefMut` write above did not take it): the
+                        // star yields a shared place, and a write through it is rustc's
+                        // E0594 ("cannot assign to data in dereference of `W`"). A
+                        // `DerefMut` write over a place was lowered above, so this arm
+                        // is what a `Deref`-only wrapper gets.
+                        if self.has_user_deref(other, false) {
+                            self.diags.error(
+                                Code::ASSIGN_TO_FROZEN,
+                                span,
+                                format!("cannot assign to data in dereference of `{}`", self.shown(other)),
+                            );
                             return Err(());
                         }
                         self.diags.error(
