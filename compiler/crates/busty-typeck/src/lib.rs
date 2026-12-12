@@ -9218,13 +9218,24 @@ self.is_place(base)
     /// reading as the view. Every other source is `E0277` — the trait bound rustc
     /// names — including a `String`, which rustc's identity `impl<T> From<T> for T`
     /// accepts and this build does not.
-    fn check_string_ctor(&mut self, name: &str, args: &[ExprTree], span: Span) -> Result<TExpr, ()> {
+    fn check_string_ctor(&mut self, name: &str, args: &[ExprTree], expected: Option<Ty>, span: Span) -> Result<TExpr, ()> {
         match (name, args.len()) {
-            ("new", 0) => Ok(TExpr { ty: Ty::String, span, kind: TExprKind::StringNew }),
+            // `String` is the constructor's type, and the position's expectation is
+            // judged against it here: a `String` where an `i64`, a `bool` or a
+            // `&[u8]` is declared is rustc's E0308, and this constructor used to
+            // answer without ever being compared (`h(String::from("ab"))` at an
+            // `i64` parameter compiled and printed the fat pointer's bytes).
+            ("new", 0) => {
+                let ty = self.expect(span, Ty::String, expected)?;
+                Ok(TExpr { ty, span, kind: TExprKind::StringNew })
+            }
             ("from", 1) => {
                 let source = self.check_expr(&args[0], None)?;
                 match self.representative(source.ty) {
-                    Ty::Str => Ok(TExpr { ty: Ty::String, span, kind: TExprKind::StringFrom(Box::new(source)) }),
+                    Ty::Str => {
+                        let ty = self.expect(span, Ty::String, expected)?;
+                        Ok(TExpr { ty, span, kind: TExprKind::StringFrom(Box::new(source)) })
+                    }
                     // rustc answers `From<i64> for String` with `E0277`, the
                     // trait bound it is missing; this build has the one impl and
                     // says the same thing with the same code.
@@ -17545,7 +17556,7 @@ self.is_place(base)
                     && self.res.lookup_type(self.store, self.module, "String").is_none()
                     && matches!(item.as_str(), "new" | "from")
                 {
-                    return self.check_string_ctor(item, args, span);
+                    return self.check_string_ctor(item, args, expected, span);
                 }
             }
             // A vector constructor is recognised before any path is resolved:
