@@ -395,6 +395,10 @@ pub enum Intrinsic {
     /// `bytes`, with no validation — the caller has already vouched for the
     /// text. Appended last so no existing id moves.
     StrFromUtf8Unchecked,
+    /// `Formatter`-internal: a raw pointer as `{:?}` writes it — `0x` and the
+    /// address in lowercase hex, no leading zeros. Appended so no existing
+    /// id moves.
+    WritePtr,
 }
 
 impl Intrinsic {
@@ -540,6 +544,7 @@ impl Intrinsic {
             89 => Intrinsic::CatchSet,
             90 => Intrinsic::CowOwned,
             91 => Intrinsic::StrFromUtf8Unchecked,
+            92 => Intrinsic::WritePtr,
             _ => return None,
         })
     }
@@ -2057,7 +2062,7 @@ mod tests {
             assert_eq!(intrinsic.code(), code, "{intrinsic:?} reports a code from_code does not read back");
             code += 1;
         }
-        assert_eq!(code, 92, "the intrinsic table has {code} codes; a new one takes the next number at the end");
+        assert_eq!(code, 93, "the intrinsic table has {code} codes; a new one takes the next number at the end");
     }
 
     #[test]

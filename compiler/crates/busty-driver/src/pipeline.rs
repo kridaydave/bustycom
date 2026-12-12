@@ -248,6 +248,77 @@ pub mod core {
             fn fmt(&self, f: &mut Formatter) -> Result;
         }
 
+        /// `impl Display for char`: one scalar, encoded as UTF-8 by the
+        /// formatter's own leaf.
+        impl Display for char {
+            fn fmt(&self, f: &mut Formatter) -> Result {
+                f.write_char(*self)
+            }
+        }
+
+        /// The one-scalar case mappings `char::to_lowercase` and
+        /// `char::to_uppercase` answer with here: rustc's iterators also
+        /// carry the multi-scalar expansions (`ß` uppercases to `SS`, `İ`
+        /// lowercases to two scalars), which a single `char` answer cannot
+        /// spell, so those scalars come back unchanged. The ranges below are
+        /// the contiguous blocks where the mapping is one offset — ASCII,
+        /// Latin-1 supplement, Greek and Cyrillic — plus the few singled-out
+        /// scalars whose pair is one scalar (`ı` to `I`, `ſ` to `S`).
+        pub fn lower_char(c: char) -> char {
+            let n = c as u32;
+            if n >= 65 && n <= 90 {
+                return char::from_u32(n + 32).unwrap();
+            }
+            if n >= 0xC0 && n <= 0xDE && n != 0xD7 {
+                return char::from_u32(n + 32).unwrap();
+            }
+            if n >= 0x391 && n <= 0x3A1 {
+                return char::from_u32(n + 32).unwrap();
+            }
+            if n >= 0x3A3 && n <= 0x3A9 {
+                return char::from_u32(n + 32).unwrap();
+            }
+            if n >= 0x410 && n <= 0x42F {
+                return char::from_u32(n + 32).unwrap();
+            }
+            if n >= 0x400 && n <= 0x40F {
+                return char::from_u32(n + 80).unwrap();
+            }
+            c
+        }
+
+        pub fn upper_char(c: char) -> char {
+            let n = c as u32;
+            if n >= 97 && n <= 122 {
+                return char::from_u32(n - 32).unwrap();
+            }
+            if n >= 0xE0 && n <= 0xFE && n != 0xF7 {
+                return char::from_u32(n - 32).unwrap();
+            }
+            if n >= 0x3B1 && n <= 0x3C1 {
+                return char::from_u32(n - 32).unwrap();
+            }
+            if n >= 0x3C3 && n <= 0x3CB {
+                return char::from_u32(n - 32).unwrap();
+            }
+            if n == 0x3C2 {
+                return 'Σ';
+            }
+            if n >= 0x430 && n <= 0x44F {
+                return char::from_u32(n - 32).unwrap();
+            }
+            if n >= 0x450 && n <= 0x45F {
+                return char::from_u32(n - 80).unwrap();
+            }
+            if n == 0x131 {
+                return 'I';
+            }
+            if n == 0x17F {
+                return 'S';
+            }
+            c
+        }
+
         pub trait Debug {
             fn fmt(&self, f: &mut Formatter) -> Result;
         }
@@ -497,6 +568,160 @@ pub mod core {
                     Result::Ok(value) => Result::Ok(value),
                     Result::Err(_) => Result::Err(ParseError { code: 1 }),
                 }
+            }
+        }
+
+        /// One UTF-8 scalar at `at` in `text`, and its byte length: the lead
+        /// byte's range gives the length, the continuation bytes the low six
+        /// bits each. Text here is valid UTF-8 by construction (it arrived as
+        /// a `&str`), so a sequence that does not decode reads as the
+        /// replacement character one byte at a time rather than being
+        /// re-validated.
+        fn decode_at(text: &str, at: usize) -> (char, usize) {
+            let bytes = text.as_bytes();
+            let b0 = bytes[at] as u32;
+            let (len, first) = if b0 < 0x80 {
+                (1usize, b0)
+            } else if b0 < 0xE0 {
+                (2usize, b0 & 0x1F)
+            } else if b0 < 0xF0 {
+                (3usize, b0 & 0x0F)
+            } else {
+                (4usize, b0 & 0x07)
+            };
+            let mut cp = first;
+            let mut i = 1usize;
+            while i < len {
+                cp = (cp << 6) | (bytes[at + i] as u32 & 0x3F);
+                i += 1;
+            }
+            match char::from_u32(cp) {
+                Some(c) => (c, len),
+                None => ('\u{fffd}', 1),
+            }
+        }
+
+        /// `core::str::CharIndices`: the byte index and scalar at each step of
+        /// a text, with the unconsumed remainder under `as_str`. A struct of
+        /// the text and the next index, walked by its own `next` — there is
+        /// no `Iterator` trait here for it to implement, so `next` is an
+        /// inherent method and a `for` loop over one is not its shape.
+        #[derive(Clone, Debug)]
+        pub struct CharIndices<'a> {
+            text: &'a str,
+            index: usize,
+        }
+
+        impl<'a> CharIndices<'a> {
+            pub fn as_str(&self) -> &'a str {
+                &self.text[self.index..]
+            }
+
+            pub fn next(&mut self) -> Option<(usize, char)> {
+                if self.index >= self.text.len() {
+                    return None;
+                }
+                let start = self.index;
+                let (c, len) = decode_at(self.text, start);
+                self.index += len;
+                Some((start, c))
+            }
+
+            pub fn peekable(self) -> PeekableCharIndices<'a> {
+                PeekableCharIndices { inner: self, peeked: None }
+            }
+        }
+
+        /// `core::str::Chars`: the scalars of a text, one per step.
+        #[derive(Clone, Debug)]
+        pub struct Chars<'a> {
+            text: &'a str,
+            index: usize,
+        }
+
+        impl<'a> Chars<'a> {
+            pub fn as_str(&self) -> &'a str {
+                &self.text[self.index..]
+            }
+
+            pub fn next(&mut self) -> Option<char> {
+                if self.index >= self.text.len() {
+                    return None;
+                }
+                let (c, len) = decode_at(self.text, self.index);
+                self.index += len;
+                Some(c)
+            }
+
+            pub fn peekable(self) -> PeekableChars<'a> {
+                PeekableChars { inner: self, peeked: None }
+            }
+        }
+
+        /// A one-step lookahead over char indices: `peek` caches the next
+        /// item by value (a borrowed peek cannot be spelled here), `next`
+        /// hands the cache back first.
+        pub struct PeekableCharIndices<'a> {
+            inner: CharIndices<'a>,
+            peeked: Option<(usize, char)>,
+        }
+
+        impl<'a> PeekableCharIndices<'a> {
+            pub fn peek(&mut self) -> Option<(usize, char)> {
+                if self.peeked.is_none() {
+                    self.peeked = self.inner.next();
+                }
+                self.peeked
+            }
+
+            pub fn next(&mut self) -> Option<(usize, char)> {
+                match self.peeked {
+                    Some(v) => {
+                        self.peeked = None;
+                        Some(v)
+                    }
+                    None => self.inner.next(),
+                }
+            }
+        }
+
+        /// A one-step lookahead over chars, as above.
+        pub struct PeekableChars<'a> {
+            inner: Chars<'a>,
+            peeked: Option<char>,
+        }
+
+        impl<'a> PeekableChars<'a> {
+            pub fn peek(&mut self) -> Option<char> {
+                if self.peeked.is_none() {
+                    self.peeked = self.inner.next();
+                }
+                self.peeked
+            }
+
+            pub fn next(&mut self) -> Option<char> {
+                match self.peeked {
+                    Some(v) => {
+                        self.peeked = None;
+                        Some(v)
+                    }
+                    None => self.inner.next(),
+                }
+            }
+        }
+
+        // No inherent `impl str` here: registration refuses an inherent impl
+        // for the unsized `str`, so `char_indices()`/`chars()` on a text are
+        // the checker's calls into these constructors, by name.
+        impl<'a> CharIndices<'a> {
+            pub fn from_text(text: &'a str) -> CharIndices<'a> {
+                CharIndices { text, index: 0 }
+            }
+        }
+
+        impl<'a> Chars<'a> {
+            pub fn from_text(text: &'a str) -> Chars<'a> {
+                Chars { text, index: 0 }
             }
         }
     }
@@ -825,6 +1050,67 @@ pub mod core {
             }
         }
     }
+
+    // The scalar leaves' own `Clone`, `Default` and `Hash`: the impls rustc's
+    // core writes one by one. They are what a generic body dispatches to when
+    // its parameter settles on a number — a derived `Clone` over `T` clones
+    // through `T`'s impl at the instantiation, and without these rows there is
+    // no method there to call. Hashing a wide integer mixes its low word, the
+    // same narrowing the derived `Hash` already applies to an integer field;
+    // a hash is only ever compared inside the program that mixes it.
+    impl Clone for i8 { fn clone(&self) -> i8 { *self } }
+    impl Clone for i16 { fn clone(&self) -> i16 { *self } }
+    impl Clone for i32 { fn clone(&self) -> i32 { *self } }
+    impl Clone for i64 { fn clone(&self) -> i64 { *self } }
+    impl Clone for i128 { fn clone(&self) -> i128 { *self } }
+    impl Clone for isize { fn clone(&self) -> isize { *self } }
+    impl Clone for u8 { fn clone(&self) -> u8 { *self } }
+    impl Clone for u16 { fn clone(&self) -> u16 { *self } }
+    impl Clone for u32 { fn clone(&self) -> u32 { *self } }
+    impl Clone for u64 { fn clone(&self) -> u64 { *self } }
+    impl Clone for u128 { fn clone(&self) -> u128 { *self } }
+    impl Clone for usize { fn clone(&self) -> usize { *self } }
+    impl Clone for f32 { fn clone(&self) -> f32 { *self } }
+    impl Clone for f64 { fn clone(&self) -> f64 { *self } }
+    impl Clone for bool { fn clone(&self) -> bool { *self } }
+    impl Clone for char { fn clone(&self) -> char { *self } }
+    // No `Clone`/`Hash` for `String` here: a `&self` receiver on `String` is
+    // not a reference this build spells, so both are dispatched by the
+    // checker at the call (`clone` through `as_str`, `hash` through
+    // `write_str`) rather than through an impl row.
+
+    impl Default for i8 { fn default() -> i8 { 0 } }
+    impl Default for i16 { fn default() -> i16 { 0 } }
+    impl Default for i32 { fn default() -> i32 { 0 } }
+    impl Default for i64 { fn default() -> i64 { 0 } }
+    impl Default for i128 { fn default() -> i128 { 0 } }
+    impl Default for isize { fn default() -> isize { 0 } }
+    impl Default for u8 { fn default() -> u8 { 0 } }
+    impl Default for u16 { fn default() -> u16 { 0 } }
+    impl Default for u32 { fn default() -> u32 { 0 } }
+    impl Default for u64 { fn default() -> u64 { 0 } }
+    impl Default for u128 { fn default() -> u128 { 0 } }
+    impl Default for usize { fn default() -> usize { 0 } }
+    impl Default for f32 { fn default() -> f32 { 0.0 } }
+    impl Default for f64 { fn default() -> f64 { 0.0 } }
+    impl Default for bool { fn default() -> bool { false } }
+    impl Default for char { fn default() -> char { '\0' } }
+    impl Default for String { fn default() -> String { String::new() } }
+
+    impl crate::core::hash::Hash for i8 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_i8(*self); } }
+    impl crate::core::hash::Hash for i16 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_i16(*self); } }
+    impl crate::core::hash::Hash for i32 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_i32(*self); } }
+    impl crate::core::hash::Hash for i64 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_i64(*self); } }
+    impl crate::core::hash::Hash for i128 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_i64(*self as i64); } }
+    impl crate::core::hash::Hash for isize { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_isize(*self); } }
+    impl crate::core::hash::Hash for u8 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u8(*self); } }
+    impl crate::core::hash::Hash for u16 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u16(*self); } }
+    impl crate::core::hash::Hash for u32 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u32(*self); } }
+    impl crate::core::hash::Hash for u64 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u64(*self); } }
+    impl crate::core::hash::Hash for u128 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u64(*self as u64); } }
+    impl crate::core::hash::Hash for usize { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_usize(*self); } }
+    impl crate::core::hash::Hash for bool { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_bool(*self); } }
+    impl crate::core::hash::Hash for char { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u32(*self as u32); } }
 
     // `core::error::Error`: the trait an error type is, and the one a program
     // names when it returns `Box<dyn Error>`. Its `description` is rustc's own

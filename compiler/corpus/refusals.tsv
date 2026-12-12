@@ -178,7 +178,6 @@ derive_copy_noncopy_field.rs	E0204	the trait `Copy` cannot be implemented for th
 derive_eq_float_field.rs	E0277	the trait bound `f64: Eq` is not satisfied
 derive_copy_without_clone.rs	E0277	the trait bound `Tag: Clone` is not satisfied
 derive_eq_without_partial_eq.rs	E0277	can't compare `Tag` with `Tag`
-derive_generic_parameter.rs	BUSTY002	a `#[derive(Clone)]` on a type with a generic parameter
 derive_copy_unbounded_parameter.rs	E0204	the trait `Copy` cannot be implemented for this type
 derive_clone_vec_of_not_clone.rs	E0277	the trait bound `Plain: Clone` is not satisfied
 derive_debug_vec_of_not_debug.rs	E0277	the trait bound `Plain: Debug` is not satisfied

@@ -902,6 +902,10 @@ impl Builder<'_> {
                     self.terminate(Terminator::Goto(join));
                     self.switch_to(join);
                 }
+                TFmtPart::Ptr(value) => {
+                    let operand = self.lower_expr(value)?;
+                    self.intrinsic(Intrinsic::WritePtr, vec![formatter, operand]);
+                }
                 TFmtPart::Str(value) => {
                     let operand = self.lower_expr(value)?;
                     self.intrinsic(Intrinsic::WriteStr, vec![formatter, operand]);
@@ -1117,7 +1121,11 @@ impl Builder<'_> {
     /// The address of a value the formatting call borrows as `&self`: an
     /// intermediate step so `{}` of a type's own value reaches its `fmt`.
     fn borrow_adt(&mut self, operand: Operand, ty: Ty) -> Result<Operand, ()> {
-        let Ty::Adt(def) = ty else { return Err(()) };
+        let reference_ty = match ty {
+            Ty::Adt(def) => Ty::Ref { def, mutable: false },
+            Ty::Char => Ty::PrimRef { elem: busty_store::ElemTy::Char, mutable: false },
+            _ => return Err(()),
+        };
         let local = match operand {
             Operand::Copy(local) => local,
             other => {
@@ -1126,7 +1134,7 @@ impl Builder<'_> {
                 temp
             }
         };
-        let reference = self.temp(Ty::Ref { def, mutable: false });
+        let reference = self.temp(reference_ty);
         self.assign(reference, Rvalue::Borrow(Place { local, projections: Vec::new() }));
         Ok(Operand::Copy(reference))
     }
@@ -4149,7 +4157,7 @@ impl Builder<'_> {
                     Rvalue::Binary(BinOp::Eq, Operand::Copy(tag), Operand::Int(*variant as i128, Ty::Int(IntTy::I32))),
                 );
             }
-            TPat::OptionSome(_) => {
+            TPat::OptionSome(_) | TPat::OptionTuple { .. } => {
                 self.assign(yes, Rvalue::OptionTag { value: Operand::Copy(place.local), negated: false });
             }
             TPat::OptionNone => {
@@ -4216,6 +4224,15 @@ impl Builder<'_> {
             }
             TPat::OptionSome(local) => {
                 bind(self, Local(*local), Rvalue::OptionPayload(Operand::Copy(scrutinee_local)), &mut bound);
+            }
+            TPat::OptionTuple { payload, elements } => {
+                // The payload local holds the tuple copied out of the option;
+                // each element local reads its field out of it.
+                bind(self, Local(*payload), Rvalue::OptionPayload(Operand::Copy(scrutinee_local)), &mut bound);
+                for (index, local) in elements.iter().enumerate() {
+                    let place = Place { local: Local(*payload), projections: vec![Projection::Field(index as u32)] };
+                    bind(self, Local(*local), Rvalue::Read(place), &mut bound);
+                }
             }
             TPat::Slice { bindings, .. } => {
                 // The length test has already passed, so each index is in bounds

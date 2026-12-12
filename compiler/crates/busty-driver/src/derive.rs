@@ -202,10 +202,14 @@ pub fn expand(shape: &Shape, derives: &[Derive]) -> Result<String, (Builtin, Ref
 
 /// The impl header's generic parameters, and the type written after `for`.
 ///
-/// A type parameter is a type this build cannot operate through: a method call on
-/// a bound names a trait the build does not declare for the derives, which is
-/// rustc's `E0599` inside the impl rather than the shape of a wrong answer. Such a
-/// type is refused beside the derive that met it, by name.
+/// rustc's derive writes the type's own parameters on the impl, each carrying
+/// the derived trait as its bound — `impl<T: Clone> Clone for Wrap<T>` — and
+/// the field walk then operates on a `T` through that bound, exactly as a
+/// hand-written generic impl would. Lifetimes are erased by the front end, so
+/// they never appear here; a const parameter is written back with the type it
+/// declared (`usize` when none was read). The bound is the trait being
+/// derived, for every type parameter, which is the obligation rustc's own
+/// expansion writes.
 fn generics_of(shape: &Shape, trait_name: &str) -> Result<(String, String), Refusal> {
     let generics = shape.generics();
     if let Some(text) = &generics.unsupported {
@@ -213,14 +217,21 @@ fn generics_of(shape: &Shape, trait_name: &str) -> Result<(String, String), Refu
             "a `#[derive({trait_name})]` on a type with {text}: this build refuses the type itself by name"
         )));
     }
-    if !generics.params.is_empty() {
-        let names: Vec<&str> = generics.params.iter().map(|param| param.name.as_str()).collect();
-        return Err(Refusal::not_built(format!(
-            "a `#[derive({trait_name})]` on a type with a generic parameter (`{}`): this build does not carry a bound on a builtin trait through a method call, so the impl would not compile — refused rather than written",
-            names.join("`, `")
-        )));
+    if generics.params.is_empty() {
+        return Ok((String::new(), shape.name().to_owned()));
     }
-    Ok((String::new(), shape.name().to_owned()))
+    let mut written: Vec<String> = Vec::with_capacity(generics.params.len());
+    let mut args: Vec<String> = Vec::with_capacity(generics.params.len());
+    for param in &generics.params {
+        if param.is_const {
+            let const_ty = param.const_ty.as_ref().map(|ty| ty.spelling()).unwrap_or_else(|| "usize".to_owned());
+            written.push(format!("const {}: {const_ty}", param.name));
+        } else {
+            written.push(format!("{}: {trait_name}", param.name));
+        }
+        args.push(param.name.clone());
+    }
+    Ok((format!("<{}>", written.join(", ")), format!("{}<{}>", shape.name(), args.join(", "))))
 }
 
 /// One field of a struct or variant, as a place on `self` or on `other`.
@@ -1241,7 +1252,7 @@ fn debug_check(holder: &str, ty: &TySrc) -> Result<(), Refusal> {
             debug_check(holder, container.inner())
         }
         None => match ty {
-            TySrc::Unit | TySrc::Int(_) | TySrc::Float(_) | TySrc::Bool | TySrc::Char | TySrc::Str => Ok(()),
+            TySrc::Unit | TySrc::Int(_) | TySrc::Float(_) | TySrc::Bool | TySrc::Char | TySrc::Str | TySrc::Ptr { .. } => Ok(()),
             // A reference prints the value it points at, which this build prints
             // for a `&str` (quoted and escaped) and for a reference to a type that
             // has a `Debug` impl of its own.
@@ -1250,6 +1261,10 @@ fn debug_check(holder: &str, ty: &TySrc) -> Result<(), Refusal> {
             // by walking it, as a vector does: the length is the type's, and
             // the walk needs no number this table cannot read.
             TySrc::Array { elem, .. } => debug_check(holder, elem),
+            // A slice prints through `{:?}` on the slice itself, the leaf the
+            // formatter already writes for a byte slice (memchr's `&[u8]`
+            // haystack fields): the element check is the array's.
+            TySrc::Slice { of, .. } => debug_check(holder, of),
             TySrc::Named(_) | TySrc::Path(_) => Ok(()),
             TySrc::App { name, .. } if name == "String" => Ok(()),
             // A trait object is written through its vtable, and the floor's

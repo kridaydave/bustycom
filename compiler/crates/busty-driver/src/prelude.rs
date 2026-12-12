@@ -1685,7 +1685,7 @@ pub mod std {
     pub mod str {
         // The trait `str::FromStr` is the floor's; `String` implements it, and a
         // crate that imports the trait by name is how it reaches `parse`.
-        pub use crate::core::str::{FromStr, ParseError};
+        pub use crate::core::str::{CharIndices, Chars, FromStr, ParseError, PeekableCharIndices, PeekableChars};
 
         pub use crate::std::io::Utf8Error;
         use crate::std::result::Result;

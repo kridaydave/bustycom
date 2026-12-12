@@ -43,6 +43,7 @@ pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
         | Intrinsic::WriteStringDebug
         | Intrinsic::WriteFloat
         | Intrinsic::WriteFloatDebug
+        | Intrinsic::WritePtr
         | Intrinsic::Exit => &[],
         // The C std runtime's entry points: declared where the caller declares
         // the runtime's symbols, not through libc spellings here.
@@ -184,6 +185,7 @@ pub fn emit(
         | Intrinsic::WriteStringDebug
         | Intrinsic::WriteFloat
         | Intrinsic::WriteFloatDebug
+        | Intrinsic::WritePtr
         | Intrinsic::Exit => Err(format!("{intrinsic:?}, which is a `core::fmt` leaf and not a kernel call")),
         Intrinsic::StrFromUtf8Unchecked => Err(format!("{intrinsic:?}, which MIR lowers to `MakeStr` and never calls")),
         Intrinsic::StrReplace

@@ -6527,6 +6527,14 @@ fn pat_tree<S: SpanSource>(pat: &syn::Pat, lines: &S, file: FileId) -> PatTree {
             elems: tuple.elems.iter().map(|elem| pat_tree(elem, lines, file)).collect(),
             span: lines.span_of(tuple.span(), file),
         },
+        // `&(a, b)`: a reference pattern over a tuple. The checker binds
+        // through it only where the payload local it matches against is an
+        // owned copy (an `Option` payload), so the bindings read by value
+        // exactly as rustc's through-reference bindings name the fields;
+        // any other reference pattern keeps its refusal below.
+        syn::Pat::Reference(reference) if matches!(&*reference.pat, syn::Pat::Tuple(_)) => {
+            pat_tree(&reference.pat, lines, file)
+        }
         // `[a, b, ..]`: the elements in order and where the `..` stands. A rest
         // binding (`rest @ ..`) is a subslice this build has no value for, so it is
         // refused by name rather than read as a plain `..`.
@@ -7063,9 +7071,15 @@ impl BuiltinExpansion {
                     }
                     // A definition exists, below this call: that is a scope
                     // mistake with its own message, not an unknown macro. The
-                    // builtin `println!` is exempt because a program that defines
-                    // its own `println!` still has std's in scope above it.
-                    if path[0] != "println" && self.definitions.iter().any(|def| def.name == path[0]) {
+                    // builtin fmt macros are exempt because a program that
+                    // defines its own `println!` (or `write!`) still has std's
+                    // in scope above it: the definition lookup above already
+                    // took the user's where it is in scope, and where it is
+                    // not, the builtin is the macro rustc reaches — which is
+                    // also what generated code (a derived `Debug` writing
+                    // through `write!`) needs in a file that writes no such
+                    // definition of its own.
+                    if !is_std_prelude_macro(&path[0]) && self.definitions.iter().any(|def| def.name == path[0]) {
                         self.no_definition(&path[0], expr.span, diags, "expression");
                         *failed = true;
                         return keep(ExprKind::Unsupported(kind_name(&expr.kind)));
@@ -7348,7 +7362,7 @@ impl BuiltinExpansion {
                     }
                 }
             }
-            if path[0] != "println" && self.definitions.iter().any(|def| def.name == path[0]) {
+            if !is_std_prelude_macro(&path[0]) && self.definitions.iter().any(|def| def.name == path[0]) {
                 self.no_definition(&path[0], call.span, diags, "statement");
                 *failed = true;
                 return vec![StmtTree { span: call.span, form: StmtForm::Unsupported(kind_name(&call.kind)) }];
@@ -8062,6 +8076,20 @@ fn is_inline_arg(name: &str) -> bool {
 /// tokens: `matches!` takes a *pattern*, and a pattern is not an expression, so it
 /// cannot go through the parsed argument list the way `println!` does.
 #[cfg(feature = "syn-frontend")]
+/// The macros std puts in every scope: the [`PRELUDE_MACROS`] above the
+/// formatter's, and the fmt macros `expand_macro` answers by name. A user's
+/// `macro_rules!` of one of these names shadows it only where the definition
+/// is in scope (the lookup that runs first); everywhere else the builtin is
+/// still the macro in scope, so a same-named definition in another file or
+/// module must not turn the builtin's call sites into refusals.
+fn is_std_prelude_macro(name: &str) -> bool {
+    PRELUDE_MACROS.contains(&name)
+        || matches!(
+            name,
+            "print" | "println" | "eprint" | "eprintln" | "format" | "format_args" | "write" | "writeln"
+        )
+}
+
 const PRELUDE_MACROS: &[&str] = &[
     "assert",
     "assert_eq",
