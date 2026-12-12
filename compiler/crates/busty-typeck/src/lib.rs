@@ -4082,6 +4082,29 @@ impl<'a> Checker<'a> {
         })
     }
 
+    /// The pattern a `str` method's `P: Pattern` position names, as the `&str`
+    /// the byte kernels below compare: rustc's `strip_prefix`, `strip_suffix`,
+    /// `starts_with`, `ends_with` and `contains` take a `char` as well as a
+    /// `&str`, and a `char` below 0x80 is one byte, which is the same pattern a
+    /// one-byte `&str` is. A wider `char` would need a comparison over several
+    /// bytes this build does not lower, so it is refused by name — the bound
+    /// `split`'s own separator already has.
+    fn pattern_arg(&mut self, arg: &ExprTree, span: Span) -> Result<TExpr, ()> {
+        if let ExprKind::Char(value) = &arg.kind {
+            let Some(ch) = char::from_u32(*value) else {
+                refusal(self.diags, span, "a `char` pattern whose value is not a scalar");
+                return Err(());
+            };
+            if !ch.is_ascii() {
+                refusal(self.diags, span, "a `char` pattern that is not an ASCII character literal");
+                return Err(());
+            }
+            return Ok(TExpr { ty: Ty::Str, span: arg.span, kind: TExprKind::Str(ch.to_string()) });
+        }
+        let pat = self.check_expr(arg, Some(Ty::Str))?;
+        self.coerce(span, Ty::Str, pat)
+    }
+
     fn adt(&self, def: DefId) -> Option<AdtDef> {
         self.res.adt(def).cloned()
     }
@@ -10141,12 +10164,11 @@ self.is_place(base)
                 }
                 if let ("starts_with" | "ends_with" | "contains", 1) = (name, args.len()) {
                     let kind = match name { "starts_with" => 0u8, "ends_with" => 1u8, _ => 2u8 };
-                    let pat = self.check_expr(&args[0], Some(Ty::Str))?;
+                    let pat = self.pattern_arg(&args[0], span)?;
                     return Ok(TExpr { ty: Ty::Bool, span, kind: TExprKind::StrTest { base: Box::new(receiver_expr), pat: Box::new(pat), kind } });
                 }
                 if let ("strip_prefix" | "strip_suffix", 1) = (name, args.len()) {
-                    let pat = self.check_expr(&args[0], Some(Ty::Str))?;
-                    let pat = self.coerce(span, Ty::Str, pat)?;
+                    let pat = self.pattern_arg(&args[0], span)?;
                     return self.strip_slice(receiver_expr, pat, name == "strip_suffix", span);
                 }
                 if let ("split_at", 1) = (name, args.len()) {
