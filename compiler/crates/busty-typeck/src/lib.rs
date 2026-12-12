@@ -7438,7 +7438,16 @@ self.is_place(base)
         }
         // A tuple `struct`'s constructor is named like a function and is not one:
         // its fields are their own types, checked positionally.
-        if let Some(def) = self.lookup_type(callee) {
+        //
+        // `Self` in that position is the type the block is implementing for, the
+        // same answer the `Self { .. }` literal already reads: `anstyle` writes
+        // `Self(0)` in a `const fn`, and the plain name lookup found nothing and
+        // reported `cannot find function `Self``.
+        let callee_def = match (callee, self.self_ty) {
+            ("Self", Some(self_ty)) => self.decompose(self_ty),
+            _ => self.lookup_type(callee).map(|def| (def, Vec::new())),
+        };
+        if let Some((def, inst)) = callee_def {
             let Some(adt) = self.res.adt(def) else {
                 refusal(self.diags, callee_span, &format!("calling `{callee}`"));
                 return Err(());
@@ -7450,7 +7459,7 @@ self.is_place(base)
                 if !type_args_ok(self, callee_span) {
                     return Err(());
                 }
-                return self.check_variant_ctor(def, Vec::new(), 0, args, hint, span);
+                return self.check_variant_ctor(def, inst, 0, args, hint, span);
             }
             // A braced struct or an enum is not a constructor, so `x()` may still be
             // a call of a function of that name — a type and a function may share
@@ -11736,15 +11745,34 @@ self.is_place(base)
             // borrow of the binding.
             Ty::Ref { mutable, .. } | Ty::AppRef { mutable, .. } | Ty::PrimRef { mutable, .. } => match kind {
                 busty_syntax::ReceiverKind::Value => {
-                    self.diags.error(
-                        Code::MOVE_OUT_OF_REF,
-                        span,
-                        format!(
-                            "cannot move out of a reference in a call to `{name}`: `{}` is not `Copy`",
-                            self.shown(receiver_ty)
+                    // A `Copy` referent is *copied* out of the reference, and a copy
+                    // is a load this build emits; only a referent that is not `Copy`
+                    // is rustc's E0507. `anstyle` writes `pub const fn index(self)` on
+                    // a `Copy` newtype and calls it as `self.index()` from a `&self`
+                    // method, which rustc accepts and this build refused.
+                    let referent = match receiver_ty {
+                        Ty::Ref { def, .. } => Some(Ty::Adt(def)),
+                        Ty::AppRef { app, .. } => Some(Ty::App(app)),
+                        Ty::PrimRef { elem, .. } => Some(elem.ty()),
+                        _ => None,
+                    };
+                    match referent {
+                        Some(referent) if self.res.is_copy_with(self.store, referent) => (
+                            TExpr { ty: referent, span, kind: TExprKind::Deref(Box::new(receiver_expr)) },
+                            None,
                         ),
-                    );
-                    return Err(());
+                        _ => {
+                            self.diags.error(
+                                Code::MOVE_OUT_OF_REF,
+                                span,
+                                format!(
+                                    "cannot move out of a reference in a call to `{name}`: `{}` is not `Copy`",
+                                    self.shown(receiver_ty)
+                                ),
+                            );
+                            return Err(());
+                        }
+                    }
                 }
                 busty_syntax::ReceiverKind::Ref => (receiver_expr, None),
                 busty_syntax::ReceiverKind::MutRef => {

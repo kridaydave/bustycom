@@ -2911,6 +2911,20 @@ impl Resolution {
     /// that wrote the bound, applying to the bound's own `Ty::Param`s.
     pub fn implements_args(&self, ty: Ty, trait_def: DefId, args: &[Ty], own: &[GenericParam], subst: &[Ty]) -> bool {
         let ty = ty_matched(self, ty);
+        // A bare marker bound on a scalar, which is a builtin impl rustc ships and
+        // this build has no row for: `&str: Copy`, `u8: Send`, `char: Sized`.
+        // `bound_holds_in` answers this for the bounds a *parameter* writes; an
+        // opaque return type reached this function instead, so `impl Display + Copy`
+        // over two `&'static str` branches failed on `&str: Copy` inside an `impl`
+        // method while passing at the top of a file.
+        if args.is_empty()
+            && self.scalar(ty)
+            && self.trait_of(trait_def).is_some_and(|decl| {
+                decl.builtin && matches!(decl.name.as_str(), "Copy" | "Clone" | "Sized" | "Send" | "Sync" | "Unpin")
+            })
+        {
+            return true;
+        }
         // `IntoIterator` has no `impl` blocks here and needs none: the shapes its
         // `for` lowering walks are the ones the trait is implemented for, and this
         // is the same list `builtin_iter_item` yields items for.
@@ -2926,6 +2940,16 @@ impl Resolution {
         if self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "Iterator")
             && self.builtin_iter_item(ty).is_some()
         {
+            return true;
+        }
+        // `Display` and `Debug` for the primitives and the two text shapes:
+        // rustc implements both, this build prints both (`{}` is `printf` and
+        // `{:?}` the leaf set beside it), and no impl row spells them — the
+        // floor's `impl Display for char` is the only one of them written out.
+        // An opaque `impl Display + Copy` over two `&'static str` branches is
+        // what `anstyle::Style::render_reset` returns, and without this list
+        // that return type failed its own bound.
+        if (self.builtins.display == Some(trait_def) || self.builtins.debug == Some(trait_def)) && builtin_format(ty) {
             return true;
         }
         // `Cow<str>: Display`: the checker's `CowView` answers a format
@@ -11437,6 +11461,15 @@ const UNARY_TRAITS: &[(&str, &str)] = &[("Neg", "neg"), ("Not", "not")];
 /// the numbers', the three bit operators are the integers' and `bool`'s, shifts
 /// are the integers', `Neg` is the signed numbers', and `Not` is the integers'
 /// and `bool`'s — a `bool` has no `+` and a float has no `|`.
+/// Whether rustc implements `Display` and `Debug` for `ty` and this build prints
+/// it: the numeric primitives, `bool`, `char` and the two text shapes. A
+/// reference to one of them is `T` here — `&str` is `Ty::Str`, the pointer and
+/// the length — so the list is the whole of what a format argument can be that
+/// has no impl row of its own.
+fn builtin_format(ty: Ty) -> bool {
+    matches!(ty, Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Str | Ty::String)
+}
+
 fn primitive_operator(stem: &str, ty: Ty) -> bool {
     let signed = match ty {
         Ty::Int(int) => int.signed(),
