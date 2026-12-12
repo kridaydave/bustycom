@@ -647,9 +647,9 @@ fn owns_something(store: &Store, ty: Ty) -> bool {
         Ty::Box(_) | Ty::Adt(_) | Ty::Array { .. } | Ty::Dyn { owned: true, .. } => true,
         // A tuple owns whatever its elements own: `(String, u8)` releases its
         // first field at the end of the scope that holds it, in order.
-        Ty::Tuple(index) => store
-            .tuple_of(index)
-            .is_some_and(|elements| elements.iter().any(|element| owns_something(store, *element))),
+        Ty::Tuple(index) => store.tuple_of(index).is_some_and(|elements| {
+            elements.iter().any(|element| owns_something(store, *element) || option_owns(store, *element))
+        }),
         _ => false,
     }
 }
@@ -4321,6 +4321,13 @@ impl Builder<'_> {
             _ => Vec::new(),
         };
         let scrutinee_place = Place { local: scrutinee_local, projections: through.clone() };
+        // A payload taken out of a place is a move: the place no longer holds it,
+        // so the scope that owns the place does not release it a second time.
+        // rustc's `match s.inner { Some(x) => .. }` leaves `s.inner` empty.
+        let moved_from = match (&scrutinee.kind, &scrutinee.ty) {
+            (TExprKind::Read { place }, Ty::Option { elem }) => Some((self.place(place), *elem)),
+            _ => None,
+        };
         let dest = self.temp(expr.ty);
         let join = self.new_block();
         let mut arm_blocks = Vec::with_capacity(arms.len());
@@ -4355,6 +4362,13 @@ impl Builder<'_> {
             let bound = self.bind_pattern(&arm.pattern, scrutinee_local, &through);
             if let Some(scope) = self.scopes.last_mut() {
                 scope.locals.extend(bound);
+            }
+            if let Some((place, elem)) = &moved_from {
+                if matches!(arm.pattern, TPat::OptionSome(_) | TPat::OptionTuple { .. }) {
+                    let empty = self.temp(Ty::Option { elem: *elem });
+                    self.assign(empty, Rvalue::OptionNone { elem: *elem });
+                    self.emit(Statement::Store { place: place.clone(), value: Operand::Copy(empty) });
+                }
             }
             let value = self.lower_expr(&arm.body)?;
             if self.open {
