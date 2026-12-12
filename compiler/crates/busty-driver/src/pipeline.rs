@@ -989,6 +989,120 @@ pub mod core {
         }
     }
 
+    // `core::ops`: the range types and the bound that describes them.
+    //
+    // The operator traits are not written here — this build materialises one row
+    // per operator on demand (`Add`, `Sub`, …) rather than declaring them — so
+    // this module holds the range surface, which is ordinary Rust: a range is a
+    // struct of two endpoints, and `RangeBounds` is the trait whose two methods
+    // answer them as `Bound<&T>`.
+    //
+    // `Bound` is the enum rustc declares, in rustc's variant order, so a program
+    // that matches on `start_bound()` reads the same three answers. `Unbounded`
+    // is what `..`, `a..` and `..b` answer on the side they leave open.
+    //
+    // `RangeInclusive` keeps rustc's third field (`exhausted`) and its private
+    // fields: a `for` loop over one toggles that flag in rustc, and this build
+    // never iterates a range *value*, so the field is declared to make the layout
+    // and the constructor's shape the same and is never read.
+    pub mod ops {
+        pub enum Bound<T> {
+            Included(T),
+            Excluded(T),
+            Unbounded,
+        }
+
+        pub trait RangeBounds<T> {
+            fn start_bound(&self) -> Bound<&T>;
+            fn end_bound(&self) -> Bound<&T>;
+        }
+
+        pub struct Range<T> {
+            pub start: T,
+            pub end: T,
+        }
+
+        pub struct RangeFrom<T> {
+            pub start: T,
+        }
+
+        pub struct RangeTo<T> {
+            pub end: T,
+        }
+
+        pub struct RangeToInclusive<T> {
+            pub end: T,
+        }
+
+        pub struct RangeInclusive<T> {
+            start: T,
+            end: T,
+            exhausted: bool,
+        }
+
+        pub struct RangeFull {}
+
+        impl<T> RangeBounds<T> for Range<T> {
+            fn start_bound(&self) -> Bound<&T> {
+                Bound::Included(&self.start)
+            }
+
+            fn end_bound(&self) -> Bound<&T> {
+                Bound::Excluded(&self.end)
+            }
+        }
+
+        impl<T> RangeBounds<T> for RangeFrom<T> {
+            fn start_bound(&self) -> Bound<&T> {
+                Bound::Included(&self.start)
+            }
+
+            fn end_bound(&self) -> Bound<&T> {
+                Bound::Unbounded
+            }
+        }
+
+        impl<T> RangeBounds<T> for RangeTo<T> {
+            fn start_bound(&self) -> Bound<&T> {
+                Bound::Unbounded
+            }
+
+            fn end_bound(&self) -> Bound<&T> {
+                Bound::Excluded(&self.end)
+            }
+        }
+
+        impl<T> RangeBounds<T> for RangeToInclusive<T> {
+            fn start_bound(&self) -> Bound<&T> {
+                Bound::Unbounded
+            }
+
+            fn end_bound(&self) -> Bound<&T> {
+                Bound::Included(&self.end)
+            }
+        }
+
+        impl<T> RangeBounds<T> for RangeInclusive<T> {
+            fn start_bound(&self) -> Bound<&T> {
+                Bound::Included(&self.start)
+            }
+
+            fn end_bound(&self) -> Bound<&T> {
+                Bound::Included(&self.end)
+            }
+        }
+
+        impl<T> RangeBounds<T> for RangeFull {
+            fn start_bound(&self) -> Bound<&T> {
+                Bound::Unbounded
+            }
+
+            fn end_bound(&self) -> Bound<&T> {
+                Bound::Unbounded
+            }
+        }
+    }
+
     // `core::marker`: the auto traits a crate binds with an `unsafe impl`. rustc
     // derives both for every type whose fields are likewise, so an `unsafe impl`
     // exists to *remove* that implicit promise rather than add one; this build has

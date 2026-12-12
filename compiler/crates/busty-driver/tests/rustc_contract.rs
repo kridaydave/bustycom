@@ -158,14 +158,14 @@ fn hello_compiles_through_cargo_with_rustc_pointing_at_bustc_and_runs() {
 #[test]
 fn an_unsupported_construct_is_a_coded_refusal_through_cargo() {
     let dir = scratch("refusal");
-    // One construct above this compiler's surface: a range is read by a `for`
-    // loop and by an index, but a range *as a value* has no type here, so the
-    // value use is the construct the refusal has to name. (A tuple pattern
-    // used to be that construct; it is implemented now.)
+    // One construct above this compiler's surface: an empty array literal has no
+    // element type to give a slot, so the literal is the construct the refusal has
+    // to name. (A range as a value and a tuple pattern used to be that construct;
+    // both are implemented now.)
     write_crate(
         &dir,
         "refusal",
-        "fn main() {\n    let mut it = (0..3).into_iter();\n    println!(\"{}\", it.next().unwrap_or(9));\n}\n",
+        "fn main() {\n    let empty: [i32; 0] = [];\n    println!(\"{}\", empty.len());\n}\n",
     );
 
     let build = cargo_build(&dir, None);
@@ -173,7 +173,7 @@ fn an_unsupported_construct_is_a_coded_refusal_through_cargo() {
     assert!(!build.status.success(), "a refused crate must not build\n{stderr}");
     assert!(stderr.contains("BUSTY002"), "the refusal carries its code; cargo prints it as error[BUSTY002]:\n{stderr}");
     assert!(
-        stderr.contains("a range used as a value"),
+        stderr.contains("an empty array literal"),
         "the refusal names the construct it met, not a generic message:\n{stderr}"
     );
     assert!(!dir.join("target/debug/refusal").exists(), "a refused crate produces no executable");
