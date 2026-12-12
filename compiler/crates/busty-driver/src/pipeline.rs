@@ -1644,17 +1644,16 @@ pub mod core {
         pub use crate::std::result::Result;
     }
 
-    // `core::option::Option` is deliberately *not* re-exported here yet, and the
-    // module is left to the floor table so the import refuses by name. This build
-    // carries `Option` twice — the prelude's declared enum and the builtin
-    // tag-and-payload `Ty::Option` that `Some`/`None` build — and importing the
-    // name binds the enum, so an annotation written with it does not unify with a
-    // `Some(..)` value: `let v: Option<i32> = Some(1);` after
-    // `use std::option::Option;` is `expected Option, found Option<_>`, which is a
-    // program rustc accepts. Resolving this path before that seam closes would hand
-    // a crate a name that is not the prelude's type (TBE-414). Once the one-`Option`
-    // change (kridaydave/bustycom#336) lands, this becomes the same one-line
-    // `pub use` `result` above is.
+    // `core::option::Option`: the same one-line re-export `result` above is. It
+    // needed `Option` to be *one* type first — this build carried the prelude's
+    // declared enum and the builtin tag-and-payload `Ty::Option` side by side, so
+    // importing the name bound a type a `Some(..)` value did not answer (TBE-414,
+    // closed by kridaydave/bustycom#336). With that seam gone the two spellings are
+    // the same type in both directions, which `conformance/corpus/crate/
+    // option_same_type.rs` holds.
+    pub mod option {
+        pub use crate::std::option::Option;
+    }
 
     /// `core::sync::atomic`: rustc's defining module for the atomics, of which
     /// this build models five plus `Ordering` — declared here under `std` for the
