@@ -1034,12 +1034,22 @@ because they are runtime behaviour this layer deliberately does not implement:
   fields are laid out in declaration order with their natural alignment, which is
   C's layout), a lint level, `#[inline]`, `#[doc]`, `#[rustfmt::skip]`,
   `#[must_use]`, `#[deprecated]` and the test metadata are accepted and reported as
-  warnings naming what they decided that this build does not, and `#[cfg]`/
+  warnings naming what they decided that this build does not — once per reason per
+  crate, since one namespace attribute on twenty traits is one decision and not
+  twenty lines of stderr — and `#[cfg]`/
   `#[cfg_attr]` are *evaluated* against the target's cfgs (`unix`,
   `target_pointer_width = "64"`, …) plus every `--cfg` the invocation passes (so
   cargo's `feature = "…"` gates select the same items rustc selects). An attribute
   on a `mod` or on a `use` is judged the same way and says out loud that it decided
-  nothing here. `use core::…` and `use std::…` resolve against the modules the
+  nothing here. The one namespace attribute is `#[diagnostic::on_unimplemented(
+  message = …, label = …, note = …)]`: on a trait declaration its payload is read,
+  decoded and validated against that trait's own parameters — every `{…}` is `Self`
+  or one of them, `{{`/`}}` are literal braces, no positional argument or format
+  specifier — and it is **not applied**, because this build prints its own text for
+  a failed trait bound. A member of the `diagnostic` namespace that is not that
+  attribute, a payload outside the grammar, the attribute on an item that is not a
+  trait, and the bare `#[diagnostic]` are each refused by name under `BUSTY002`
+  where rustc only warns and compiles. `use core::…` and `use std::…` resolve against the modules the
   compiler ships (`core::fmt`, `core::mem`, `std::io`, … — the floor is a table in
   `busty-resolve`, composed with the `core`/`std` sources the driver splices beside
   the crate root): a module in that table resolves, and an item inside it is refused
