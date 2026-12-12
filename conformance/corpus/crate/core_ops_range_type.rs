@@ -1,13 +1,14 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = "3\n"
 // exit = 0
 //
-// `core::ops::Range` is a type this build does not have: `a..b` exists as an
-// expression form, but there is no nominal `Range<T>` to name, place a value in
-// or pass. The refusal names the type rather than the module.
-// The `stdout` and `exit` lines are what rustc does with this program; bustc stops at
-// the import and never reaches it, which is what a `refuse` case records.
+// `core::ops::Range` reached this file as a `refuse` case: `use core::ops::Range;`
+// named an item the module did not build yet, and the range *values* were declared
+// after that case landed. With `Range`/`RangeFrom`/`RangeTo`/`RangeInclusive` built and
+// `a..b` typing as one, the import resolves and a range can be passed by value —
+// the shape a real crate writes when it takes `Range<usize>` in a signature. The
+// case is promoted rather than deleted: the resolution it used to refuse is now
+// pinned, so a regression shows up as this file failing rather than as silence.
 // ---
 use core::ops::Range;
 

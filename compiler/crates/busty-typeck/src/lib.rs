@@ -14255,10 +14255,20 @@ self.is_place(base)
                         // build models no iterator for — is a surface it still owes
                         // and is refused by name rather than given rustc's code for
                         // an answer it has not reached.
-                        let declared = self
-                            .res
-                            .decompose(other)
-                            .is_some_and(|(def, _)| self.res.builtin_kind(def).is_none());
+                        //
+                        // "This crate declares" excludes the shipped library: a type
+                        // the prelude carries is not the program's own struct, so a
+                        // loop over one is a protocol this build has not written
+                        // (`Range` is an iterator in rustc and no `Iterator` impl
+                        // here) rather than a loop rustc would reject. Telling them
+                        // apart needed the floor distinction; before it, `Range`
+                        // stopped being a builtin and started being treated as a
+                        // declared type, which turned a by-name refusal into E0277
+                        // for a program rustc accepts and runs.
+                        let declared = self.res.decompose(other).is_some_and(|(def, _)| {
+                            self.res.builtin_kind(def).is_none()
+                                && !self.res.is_floor(self.res.module_of(def))
+                        });
                         if declared {
                             self.diags.error(
                                 Code::TRAIT_NOT_IMPLEMENTED,
