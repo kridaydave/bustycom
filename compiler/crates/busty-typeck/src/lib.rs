@@ -6974,8 +6974,11 @@ self.is_place(base)
                     }
                 };
                 if !mutable {
+                    // An assignment behind a `&` or a `*const` is rustc's E0594
+                    // ("cannot assign to `*p`, which is behind a `&` reference"),
+                    // not the E0596 a mutable *borrow* of one is.
                     self.diags.error(
-                        Code::BORROW_AS_MUTABLE,
+                        Code::ASSIGN_TO_FROZEN,
                         span,
                         "cannot assign through a shared reference or a `*const` pointer".to_owned(),
                     );
@@ -11462,6 +11465,137 @@ self.is_place(base)
             },
         };
         Some((call, row.target))
+    }
+
+    /// Whether `ty` dereferences through a **user** `Deref`/`DerefMut` impl: a
+    /// type this build declares itself, not a `&`, a box, a raw pointer or one of
+    /// the standard library's smart pointers, whose place walks are builtin and
+    /// are taken by [`Self::check_place`] before this question is asked. `mutable`
+    /// picks `DerefMut` over `Deref`, which `DerefMut: Deref` makes a refinement.
+    fn has_user_deref(&self, ty: Ty, mutable: bool) -> bool {
+        let base = self.representative(ty);
+        if matches!(
+            base,
+            Ty::Box(_)
+                | Ty::Ref { .. }
+                | Ty::AppRef { .. }
+                | Ty::PrimRef { .. }
+                | Ty::Ptr(_)
+                | Ty::RawPtr { .. }
+                | Ty::RefTo { .. }
+                | Ty::Str
+                | Ty::Slice { .. }
+        ) {
+            return false;
+        }
+        if self.smart_pointer_argument(base).is_some() {
+            return false;
+        }
+        self.res.deref_impl(base, mutable).is_some()
+    }
+
+    /// `*place` read, or `*place = v` written, through a **user** `Deref`/
+    /// `DerefMut` impl: rustc calls the impl's method and the reference it hands
+    /// back is the place. `mutable` picks `deref_mut` and a `&mut` autoref.
+    ///
+    /// Returns `(call, target)`: `call`'s type is the reference `deref` promises
+    /// (`&Target`, and `&mut Target` for `deref_mut`), and `target` is its
+    /// pointee substituted at this instantiation — so a generic `type Target = T`
+    /// on `W<i64>` resolves to `i64` here rather than the open parameter. `target`
+    /// is `None` when the pointee is unsized (`Target = str`), which is a place
+    /// this build has no value or store for.
+    fn user_deref_place(&mut self, receiver: TExpr, base_ty: Ty, span: Span, mutable: bool) -> Option<(TExpr, Option<Ty>)> {
+        let base = self.representative(base_ty);
+        // The `Target` association lives on the `Deref` impl — `DerefMut` inherits
+        // it and names only its method — so the row that answers "what does this
+        // deref to" is always the shared one.
+        let target_row = self.res.deref_impl(base, false)?.clone();
+        self.res.deref_impl(base, mutable)?;
+        let name = if mutable { "deref_mut" } else { "deref" };
+        let Lookup::Found(method, inst) = self.applicable_method(base_ty, name, span, true) else {
+            return None;
+        };
+        // Settle the instantiation before it rides the call: an inference variable
+        // bound to `i64` is `i64` here, and a monomorphized body left holding the
+        // open variable reaches codegen as "a type parameter no instantiation
+        // replaced" — the shape a generic `Deref<Target = T>` takes.
+        let inst: Vec<Ty> = inst.iter().map(|ty| self.settled(*ty)).collect();
+        let shape = self.shape_of_sig(&method.sig, &inst);
+        // The target, substituted at this instantiation. `&Target` on a concrete
+        // target is the reference's own pointee; a generic `type Target = T` stays
+        // an open `&T` in the signature (`subst_shape` does not fold a reference
+        // over a scalar parameter), so the association's target is substituted
+        // here instead — `i64` on `W<i64>`, which is the `RefCell` guard's shape.
+        // An unsized target (`str`) or a target still open with nothing to settle
+        // it has no size to name, and is reported as absent.
+        let target = match self.reference_target(shape.ret) {
+            Some(inner) => Some(inner),
+            None => {
+                let substituted = self.res.subst_shape(&mut *self.store, target_row.target, &inst);
+                self.closed_pointee(substituted)
+            }
+        };
+        // The call's type is the reference *to that target* rather than the
+        // signature's raw return: for a scalar target the raw `&T` is still the
+        // open parameter here, and an open type on the call's temporary is what
+        // codegen refuses. Building it from the resolved target keeps the two in
+        // step (`&i64` and `i64`), and is identical to the signature for every
+        // aggregate target.
+        let call_ty = match target {
+            Some(inner) => self.reference_of(inner, mutable),
+            None => shape.ret,
+        };
+        let call = TExpr {
+            ty: call_ty,
+            span,
+            kind: TExprKind::MethodCall {
+                callee: method.def,
+                inst: inst.clone(),
+                receiver: Box::new(receiver),
+                autoref: Some(mutable),
+                args: Vec::new(),
+            },
+        };
+        Some((call, target))
+    }
+
+    /// The reference form a borrow of `target` takes, matching the spelling a
+    /// written `&T`/`&mut T` gets: a struct by its def, an instantiation as a
+    /// `Ref` over its template, a number or a `bool` as a [`Ty::PrimRef`], and
+    /// anything else (a tuple, an option) as a [`Ty::RefTo`].
+    fn reference_of(&mut self, target: Ty, mutable: bool) -> Ty {
+        match target {
+            Ty::Adt(def) => Ty::Ref { def, mutable },
+            Ty::App(app) => Ty::AppRef { app, mutable },
+            other => match ElemTy::of(other) {
+                Some(elem) if !elem.is_open() => Ty::PrimRef { elem, mutable },
+                _ => Ty::RefTo { pointee: self.store.intern_pointee(other), mutable },
+            },
+        }
+    }
+
+    /// A target a place can be built on: sized and concrete. `None` for an unsized
+    /// type (`str`, a slice) or one still open (`T`, an uninstantiated generic).
+    fn closed_pointee(&self, ty: Ty) -> Option<Ty> {
+        match self.representative(ty) {
+            Ty::Str | Ty::Slice { .. } | Ty::Param(_) | Ty::ParamRef { .. } | Ty::GenVar(_) | Ty::GenRef { .. } | Ty::Unit | Ty::Never => None,
+            other => Some(other),
+        }
+    }
+
+    /// What a reference type points at, for the place a `Deref` call hands back.
+    /// `None` for an unsized pointee — `&str` is `Ty::Str`, which names no sized
+    /// target this build can write a place of.
+    fn reference_target(&self, ty: Ty) -> Option<Ty> {
+        match self.representative(ty) {
+            Ty::Ref { def, .. } => Some(Ty::Adt(def)),
+            Ty::AppRef { app, .. } => Some(Ty::App(app)),
+            Ty::PrimRef { elem, .. } => Some(elem.ty()),
+            Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee),
+            Ty::RawPtr { elem, .. } => Some(elem.ty()),
+            Ty::Ptr(id) => self.store.pointee_of(id),
+            _ => None,
+        }
     }
 
     /// Why an expression cannot be an array's element, for a refusal that names
@@ -17909,6 +18043,32 @@ self.function_item_of(segments)
                                 kind: TExprKind::Assign { place: target, value: Box::new(value) },
                             });
                         }
+                        // `*w = v` through a user `DerefMut`: rustc calls
+                        // `deref_mut(&mut w)` and stores into the target. The call
+                        // is a value, so the store rides [`TExprKind::DerefAssign`]
+                        // with the reference as the pointer — the same store a raw
+                        // pointer write is. The binding must be writable (`&mut`
+                        // receiver or a `mut` binding), which the borrow check here
+                        // keeps exactly as rustc's `&mut w` does.
+                        if self.has_user_deref(ty, true) {
+                            self.check_place_can_write(&target, span, false)?;
+                            let receiver = TExpr { ty, span: place.span, kind: TExprKind::Read { place: target } };
+                            let Some((call, target_ty)) = self.user_deref_place(receiver, ty, span, true) else {
+                                refusal(self.diags, span, "a write through a user `DerefMut`");
+                                return Err(());
+                            };
+                            let Some(target_ty) = target_ty else {
+                                refusal(self.diags, span, "a write through a user `DerefMut` whose target is unsized");
+                                return Err(());
+                            };
+                            let value = self.check_expr(value, Some(target_ty))?;
+                            let value = self.coerce(span, target_ty, value)?;
+                            return Ok(TExpr {
+                                ty: Ty::Unit,
+                                span,
+                                kind: TExprKind::DerefAssign { ptr: Box::new(call), value: Box::new(value) },
+                            });
+                        }
                     }
                 }
                 let ptr = self.check_expr(place, None)?;
@@ -17941,8 +18101,11 @@ self.function_item_of(segments)
                     }
                 };
                 if !mutable {
+                    // An assignment behind a `&` or a `*const` is rustc's E0594
+                    // ("cannot assign to `*p`, which is behind a `&` reference"),
+                    // not the E0596 a mutable *borrow* of one is.
                     self.diags.error(
-                        Code::BORROW_AS_MUTABLE,
+                        Code::ASSIGN_TO_FROZEN,
                         span,
                         "cannot assign through a shared reference or a `*const` pointer".to_owned(),
                     );
@@ -18447,6 +18610,33 @@ self.function_item_of(segments)
             ExprKind::Field(payload) => {
                 let FieldExpr { base, field, field_span } = &**payload;
 {
+                // `(*w).f` through a user `Deref`: the field is read off the
+                // reference the deref hands back, the same shape a field of a
+                // temporary behind a pointer takes. `w.f` — autoderef of the field
+                // *name* — is a different shape and stays refused below.
+                if let ExprKind::Unary(UnOp::Deref, pointed) = &base.kind {
+                    if self.is_place(pointed) {
+                        if let Ok((place, pointed_ty)) = self.check_place(pointed) {
+                            if self.has_user_deref(pointed_ty, false) {
+                                let receiver = TExpr { ty: pointed_ty, span: pointed.span, kind: TExprKind::Read { place } };
+                                let Some((call, target)) = self.user_deref_place(receiver, pointed_ty, span, false) else {
+                                    refusal(self.diags, span, "a field read through a user `Deref`");
+                                    return Err(());
+                                };
+                                let Some(target) = target else {
+                                    refusal(self.diags, span, "a field read through a user `Deref` whose target is unsized");
+                                    return Err(());
+                                };
+                                let (index, ty) = self.field_of(self.representative(target), field, *field_span)?;
+                                if self.owns_a_droppable(ty) {
+                                    refusal(self.diags, span, &format!("moving a field out of a struct (`{}`)", field_text(base, field)));
+                                    return Err(());
+                                }
+                                return Ok(TExpr { ty, span, kind: TExprKind::ReadField { base: Box::new(call), deref: true, index } });
+                            }
+                        }
+                    }
+                }
                 if self.is_place(expr) {
                     let (place, ty) = self.check_place(expr)?;
                     // Reading a field whose type owns something is a *partial
@@ -18590,6 +18780,36 @@ self.function_item_of(segments)
                                 return Ok(TExpr { ty, span, kind: TExprKind::Cast { value: Box::new(value), to: Ty::Str } });
                             }
                             _ => {}
+                        }
+                    }
+                }
+                // `&*w` / `&mut *w` through a user `Deref`/`DerefMut`: the call's
+                // reference *is* the borrow rustc forms, so it is returned as it
+                // stands. `&mut *w` needs `DerefMut`; with only `Deref` it falls to
+                // the place walk below, which refuses it by name.
+                if let ExprKind::Unary(UnOp::Deref, pointed) = &inner.kind {
+                    if self.is_place(pointed) {
+                        if let Ok((place, pointed_ty)) = self.check_place(pointed) {
+                            if self.has_user_deref(pointed_ty, *mutable) {
+                                // `&mut *w` borrows `w` mutably: a frozen binding is
+                                // rustc's E0596 ("cannot borrow `w` as mutable").
+                                if *mutable {
+                                    self.check_place_can_write(&place, span, false)?;
+                                }
+                                let receiver = TExpr { ty: pointed_ty, span: pointed.span, kind: TExprKind::Read { place } };
+                                let Some((call, target)) = self.user_deref_place(receiver, pointed_ty, span, *mutable) else {
+                                    refusal(self.diags, span, "a borrow of a place reached through a user `Deref`");
+                                    return Err(());
+                                };
+                                if target.is_none() {
+                                    refusal(self.diags, span, "a borrow of a place reached through a user `Deref` whose target is unsized");
+                                    return Err(());
+                                }
+                                return Ok(match expected {
+                                    Some(want) => self.coerce(span, want, call)?,
+                                    None => call,
+                                });
+                            }
                         }
                     }
                 }
@@ -19159,6 +19379,31 @@ self.function_item_of(segments)
                     if let Some(pointee) = self.deref_scalar_pointee(value.ty, span)? {
                         let ty = self.expect(span, pointee, expected)?;
                         return Ok(TExpr { ty, span, kind: TExprKind::Deref(Box::new(value)) });
+                    }
+                }
+                // `*w` through a user `Deref`: rustc calls `deref` and reads the
+                // pointee. The call's reference is the place. Only a `Copy` pointee
+                // can be read out by value — a move out of a `Deref` is rustc's
+                // E0507 — and an unsized target has no value to read.
+                if self.is_place(inner) {
+                    if let Ok((place, inner_ty)) = self.check_place(inner) {
+                        if self.has_user_deref(inner_ty, false) {
+                            let receiver = TExpr { ty: inner_ty, span: inner.span, kind: TExprKind::Read { place } };
+                            let Some((call, target)) = self.user_deref_place(receiver, inner_ty, span, false) else {
+                                refusal(self.diags, span, "a read through a user `Deref`");
+                                return Err(());
+                            };
+                            let Some(target) = target else {
+                                refusal(self.diags, span, "a read through a user `Deref` whose target is unsized");
+                                return Err(());
+                            };
+                            if !self.is_copy_ty(target) {
+                                refusal(self.diags, span, "a value read through a user `Deref` whose target is not `Copy`");
+                                return Err(());
+                            }
+                            let ty = self.expect(span, target, expected)?;
+                            return Ok(TExpr { ty, span, kind: TExprKind::Deref(Box::new(call)) });
+                        }
                     }
                 }
                 if self.is_place(expr) {

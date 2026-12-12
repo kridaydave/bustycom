@@ -1,12 +1,12 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = "4\n"
 // exit = 0
 //
-// A write through a user `Deref`/`DerefMut`: rustc calls `deref_mut` and stores
-// into the target. This build lowers the method-call path through the same impl
-// and not the place path, so the write is refused by name — `E0614` would name a
-// type that cannot be dereferenced, which is a different mistake.
+// A write through a user `DerefMut`: starring `w` and storing an `M { v: 4 }` calls
+// `deref_mut` and stores into the target the wrapper owns. The program reads the
+// wrapper's own field back, so a build that stores into a *copy* the read made — a
+// value, not the place — prints the old `1`; the `4` here is the store landing
+// where rustc puts it.
 // ---
 struct M {
     v: i64,
