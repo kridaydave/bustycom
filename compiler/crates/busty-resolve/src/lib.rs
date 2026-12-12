@@ -6020,23 +6020,12 @@ fn bind_item(
             match kind_of(store, def) {
                 def_kind::STRUCT | def_kind::ENUM | def_kind::TRAIT => namespaces.push(Namespace::Type),
                 def_kind::FN | def_kind::METHOD | def_kind::CONST => namespaces.push(Namespace::Value),
-                // A type alias is a type-namespace name, but the import path does
-                // not carry it yet. That is a surface this build has not built, so
-                // it is said with `BUSTY002` by name rather than leaving the
-                // internal-invariant code to reach a user program; a qualified path
-                // still names the alias.
-                def_kind::ALIAS => {
-                    // Name the imported item, not the local binding: `use m::Pair as
-                    // P;` binds `P` but it is `Pair` the path refused.
-                    let item = store
-                        .defs
-                        .get(def as usize)
-                        .map(|row| row.name)
-                        .and_then(|name| store.get_str(name))
-                        .unwrap_or(name);
-                    refusal(diags, span, &format!("an import of the type alias `{item}`"));
-                    return;
-                }
+                // A type alias is a type-namespace name; an import binds it and a
+                // use of the bound name expands through the alias like a path does.
+                // A `pub type First<T> = <T as Pair>::First;` imported and used with
+                // a concrete argument is `serde_core`'s `First`, and the projection
+                // normalise reads it once the self type is settled.
+                def_kind::ALIAS => namespaces.push(Namespace::Type),
                 _ => {}
             }
             // A `trait` is a type-namespace name like a struct: `use core::fmt::Display;`

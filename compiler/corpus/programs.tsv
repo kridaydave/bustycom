@@ -143,3 +143,5 @@ p_alias_nested	an alias naming another alias declared below it resolves to the s
 p_io_result_alias	`std::io::Result<T>` is a public type alias for the prelude `Result` with the io `Error`, nameable in a signature
 p_include_data	`include_str!`/`include_bytes!` read files beside the source at compile time — text with and without a trailing newline, and a binary blob with a zero byte
 p_include_stmt	`include!` at statement position splices a single expression into the block
+p_include_stmt	`include!` at statement position splices a file of statements into the block
+p_alias_import	`use m::Pair;` binds a type alias and a use expands through it
