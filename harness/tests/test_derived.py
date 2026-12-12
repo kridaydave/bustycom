@@ -485,7 +485,7 @@ class MasterPushRuleTest(unittest.TestCase):
         page or `floor.tsv` (both written on master), so on that branch the page and the
         floor are *supposed* to disagree with the corpus until the publisher reconciles
         them. Running this on such a branch punished the behaviour the gate wants
-        (TBE-349), so it skips there — loudly — and runs where the five are meant to be
+        (TBE-367), so it skips there — loudly — and runs where the five are meant to be
         consistent: a tree whose corpus is master's, including the publisher's landing.
         """
         diverged = subprocess.run(["git", "-C", ROOT, "diff", "--quiet", "origin/master", "--",
@@ -493,7 +493,7 @@ class MasterPushRuleTest(unittest.TestCase):
         if diverged.returncode != 0:
             reason = ("this tree's corpus differs from master's, and a branch may not write the page or the "
                       "floor that lag behind it: the whole-tree check belongs to the publisher's landing")
-            print("\nSKIP (TBE-349): %s" % reason, file=sys.stderr)
+            print("\nSKIP (TBE-367): %s" % reason, file=sys.stderr)
             self.skipTest(reason)
         problems = check_derived.published_problems(check_derived.ROOT, publisher=True)
         self.assertEqual(problems, [], "the five on this tree are not what their generators produce: %s" % problems)
@@ -517,7 +517,7 @@ class MasterPushRuleTest(unittest.TestCase):
     def test_a_branch_that_adds_corpus_programs_passes(self):
         """The gate exists to stop shrink. A branch that grows the corpus cannot raise the
         floor — `floor.tsv` is master's to write — so asking a branch for `floor >= count`
-        failed a correct pull request (TBE-349)."""
+        failed a correct pull request (TBE-367)."""
         root = self.tree_with(programs=3, floor_programs=1)
         problems = check_derived.published_problems(root)
         self.assertFalse([p for p in problems if "min_programs" in p],

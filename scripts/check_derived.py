@@ -434,7 +434,7 @@ def published_problems(root=ROOT, publisher=False):
     # getting that wrong once made the gate refuse the behaviour it exists to reward:
     # a branch that ADDS corpus programs cannot raise `floor.tsv`, because that file is
     # master's to write, so asking it for `floor >= count` failed a branch for growing
-    # the corpus (TBE-349). The anti-shrink guarantee on a branch is the other
+    # the corpus (TBE-367). The anti-shrink guarantee on a branch is the other
     # direction — the corpus still holds at least what master's floor promised — and
     # the publisher is the one context where the floor must catch up to what it measured.
     for key, count in sorted(counts.items()):
