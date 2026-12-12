@@ -10412,15 +10412,34 @@ fn layout_of(
     Some(())
 }
 
-/// Refuse a zero-sized struct where it would need a slot: a parameter (the ABI
-/// gives it none) and a field (the struct type would carry a `void` member).
+/// Whether a zero-sized `def` is a value this build can place.
+///
+/// A struct is: `layout_from_adt` gives every field a slot, `()` included, so a
+/// marker struct is carried the way the unit type is. An enum is not — its tag is
+/// a shape with no slot in this model — and neither is the shipped `CStr`, whose
+/// rustc body is an unsized slice: a value of either is refused where a marker,
+/// which rustc accepts, is not.
+fn zero_sized_is_placeable(store: &Store, res: &Resolution, def: DefId) -> bool {
+    res.adt(def).is_some_and(|adt| adt.kind == AdtKind::Struct && adt.variants.len() == 1)
+        && shipped_cstr(store, res) != Some(def)
+}
+
+/// Refuse a zero-sized struct where it would need a slot the model cannot give it.
+///
+/// A field or a parameter of a zero-sized *struct* is legal Rust and is laid out
+/// here the way `()` is: the layout gives every field a slot, `()` included, and a
+/// zero-sized one is the `{}` member with no bytes (`layout_from_adt`). What is
+/// refused is the rest — a zero-sized enum has a tag, so a caller writing one is
+/// holding a shape this build cannot place, not a marker.
 fn zero_sized_uses_are_plain(store: &Store, res: &Resolution, diags: &mut Diags) -> bool {
     let mut plain = true;
     for (_, adt) in &res.adts {
         for variant in &adt.variants {
             for field in &variant.fields {
                 if let Ty::Adt(def) = field.ty {
-                    if res.layout(def).is_some_and(|layout| layout.is_zst()) {
+                    if res.layout(def).is_some_and(|layout| layout.is_zst())
+                        && !zero_sized_is_placeable(store, res, def)
+                    {
                         refusal(
                             diags,
                             field.span,
@@ -10440,7 +10459,9 @@ fn zero_sized_uses_are_plain(store: &Store, res: &Resolution, diags: &mut Diags)
     for (def, sig) in &res.sigs {
         for param in &sig.params {
             if let Ty::Adt(inner) = param {
-                if res.layout(*inner).is_some_and(|layout| layout.is_zst()) {
+                if res.layout(*inner).is_some_and(|layout| layout.is_zst())
+                    && !zero_sized_is_placeable(store, res, *inner)
+                {
                     let span = store
                         .defs
                         .get(*def as usize)

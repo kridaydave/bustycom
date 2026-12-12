@@ -17867,8 +17867,15 @@ self.function_item_of(segments)
                                         .first()
                                         .is_some_and(|variant| variant.fields.is_empty() && !variant.tuple && !variant.named);
                                 if unit {
-                                    let ty = Ty::Adt(value);
-                                    let kind = TExprKind::Struct { def: value, variant: Some(0), inst: Vec::new(), fields: Vec::new() };
+                                    let inst: Vec<Ty> = (0..self.res.params(value).len())
+                                        .map(|_| self.fresh_generic(span))
+                                        .collect();
+                                    let ty = if inst.is_empty() {
+                                        Ty::Adt(value)
+                                    } else {
+                                        self.res.app(value, inst.clone())
+                                    };
+                                    let kind = TExprKind::Struct { def: value, variant: Some(0), inst, fields: Vec::new() };
                                     return Ok(TExpr { ty, span, kind });
                                 }
                             }
@@ -18059,7 +18066,22 @@ self.function_item_of(segments)
                             );
                             return Err(());
                         }
-                        (Ty::Adt(adt_def), TExprKind::Struct { def: adt_def, inst: Vec::new(), variant: None, fields: Vec::new() })
+                        // A generic unit struct's value is an instantiation whose
+                        // arguments the context supplies: `let m: PhantomData<&[u8]>
+                        // = PhantomData` infers the one written on the field, and
+                        // one open variable per parameter is what lets the expected
+                        // type fill them in. A bare `PhantomData` where the context
+                        // asks for something else still fails to unify, as rustc's
+                        // missing-generic-arguments case does.
+                        let inst: Vec<Ty> = (0..self.res.params(adt_def).len())
+                            .map(|_| self.fresh_generic(span))
+                            .collect();
+                        let ty = if inst.is_empty() {
+                            Ty::Adt(adt_def)
+                        } else {
+                            self.res.app(adt_def, inst.clone())
+                        };
+                        (ty, TExprKind::Struct { def: adt_def, inst, variant: None, fields: Vec::new() })
                     } else if let Some(def) = self
                         .lookup_value(&name)
                         .filter(|def| self.res.sig(*def).is_some())

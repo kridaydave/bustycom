@@ -140,3 +140,4 @@ macro_produced_mod	`mod name;` a macro writes after the parse phase is read duri
 p_alias_plain	`type Name = T;` names an existing type, used in a binding and a signature
 p_alias_generic	`type Pair<T> = (T, T);` substitutes its argument in a signature and a local annotation
 p_alias_nested	an alias naming another alias declared below it resolves to the same type
+zst_slot	a zero-sized marker field: the layout gives it the slot `()` gets and no bytes, so a struct holding one keeps the size and alignment of its real field and reads it back
