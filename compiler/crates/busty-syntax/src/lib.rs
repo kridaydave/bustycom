@@ -546,8 +546,11 @@ pub enum BoundTree {
     /// `C: Carrier<K>`: a bound on a trait that takes type arguments, written
     /// positionally. The arguments are carried, because `Carrier<u8>` and
     /// `Carrier<i64>` are different promises and a bound read as the bare name
-    /// accepts a type that implements only the other one.
-    Applied { name: String, args: Vec<TySrc> },
+    /// accepts a type that implements only the other one. A list that also binds
+    /// an associated type (`I: Add<I, Output = I>`) carries both: the arguments
+    /// pick the instantiation and the bindings say what its associated types are,
+    /// which is how `core::ops` writes every operator bound.
+    Applied { name: String, args: Vec<TySrc>, bindings: Vec<(String, TySrc)> },
     /// `T: 'a`: a bound on how long a borrow lives. This build erases lifetimes, so
     /// the bound constrains nothing here and is accepted without a diagnosis.
     Lifetime(String),
@@ -571,6 +574,11 @@ pub struct GenericParamTree {
     /// declares one this build reads: the body's read of the parameter is a
     /// value of this type, not the `usize` an array-length parameter is.
     pub const_ty: Option<TySrc>,
+    /// `trait Add<Rhs = Self>`: the type a use of the name takes at this
+    /// position when it writes none. Carried, not dropped: a bare `Add` and
+    /// `impl Add for N` mean `Add<Self>` and `Add<N>`, and reading a default as
+    /// "no argument" refused the spelling `core::ops` is written in.
+    pub default: Option<TySrc>,
 }
 
 /// The subject of one `where` predicate: what the clause puts a bound on.
@@ -3984,7 +3992,7 @@ fn fn_tree_of_sig<S: SpanSource>(
                             let pname = anonymous_param_name(anonymous.len());
                             let inner_bounds: Vec<BoundTree> =
                                 inner.into_iter().map(|b| rewrite_bound(b, anonymous, span)).collect();
-                            anonymous.push(GenericParamTree { name: pname.clone(), span, bounds: inner_bounds, is_const: false, const_ty: None });
+                            anonymous.push(GenericParamTree { name: pname.clone(), span, bounds: inner_bounds, is_const: false, const_ty: None, default: None });
                             (n, TySrc::Named(pname))
                         }
                         other => (n, other),
@@ -3992,21 +4000,20 @@ fn fn_tree_of_sig<S: SpanSource>(
                     .collect();
                 BoundTree::Assoc { name, bindings }
             }
-            BoundTree::Applied { name, args } => {
-                let args = args
-                    .into_iter()
-                    .map(|ty| match ty {
-                        TySrc::ImplTrait { bounds: inner } => {
-                            let pname = anonymous_param_name(anonymous.len());
-                            let inner_bounds: Vec<BoundTree> =
-                                inner.into_iter().map(|b| rewrite_bound(b, anonymous, span)).collect();
-                            anonymous.push(GenericParamTree { name: pname.clone(), span, bounds: inner_bounds, is_const: false, const_ty: None });
-                            TySrc::Named(pname)
-                        }
-                        other => other,
-                    })
-                    .collect();
-                BoundTree::Applied { name, args }
+            BoundTree::Applied { name, args, bindings } => {
+                let mut rewrite = |ty: TySrc| match ty {
+                    TySrc::ImplTrait { bounds: inner } => {
+                        let pname = anonymous_param_name(anonymous.len());
+                        let inner_bounds: Vec<BoundTree> =
+                            inner.into_iter().map(|b| rewrite_bound(b, anonymous, span)).collect();
+                        anonymous.push(GenericParamTree { name: pname.clone(), span, bounds: inner_bounds, is_const: false, const_ty: None, default: None });
+                        TySrc::Named(pname)
+                    }
+                    other => other,
+                };
+                let args = args.into_iter().map(&mut rewrite).collect();
+                let bindings = bindings.into_iter().map(|(n, ty)| (n, rewrite(ty))).collect();
+                BoundTree::Applied { name, args, bindings }
             }
             other => other,
         }
@@ -4039,6 +4046,7 @@ fn fn_tree_of_sig<S: SpanSource>(
                         bounds,
                         is_const: false,
                         const_ty: None,
+                        default: None,
                     });
                     tree.ty = TySrc::Named(name);
                 }
@@ -4889,6 +4897,10 @@ fn bound_tree(bound: &syn::TypeParamBound) -> BoundTree {
                     let mut types: Vec<TySrc> = Vec::new();
                     let mut bindings: Vec<(String, TySrc)> = Vec::new();
                     let mut read = true;
+                    // A list may write both (`I: Add<I, Output = I>`): the
+                    // positional arguments pick the instantiation and the
+                    // bindings say what its associated types are. rustc reads
+                    // them as one bound, so they are told apart, not mixed.
                     for argument in arguments
                         .args
                         .iter()
@@ -4903,7 +4915,7 @@ fn bound_tree(bound: &syn::TypeParamBound) -> BoundTree {
                         }
                     }
                     match (read, types.is_empty(), bindings.is_empty()) {
-                        (true, false, true) => BoundTree::Applied { name, args: types },
+                        (true, false, _) => BoundTree::Applied { name, args: types, bindings },
                         (true, true, false) => BoundTree::Assoc { name, bindings },
                         _ => BoundTree::Unsupported(format!("the bound `{}`", quote::quote!(#trait_bound))),
                     }
@@ -5052,6 +5064,7 @@ fn generics_tree<S: SpanSource>(generics: &syn::Generics, lines: &S, file: FileI
                     bounds,
                     is_const: false,
                     const_ty: None,
+                    default: ty.default.as_ref().map(ty_src),
                 });
             }
             // A lifetime parameter is a generic parameter this build accepts and
@@ -5072,6 +5085,7 @@ fn generics_tree<S: SpanSource>(generics: &syn::Generics, lines: &S, file: FileI
                     bounds: Vec::new(),
                     is_const: true,
                     const_ty: Some(ty_src(&constant.ty)),
+                    default: None,
                 }),
                 None => {
                     let text = format!("a const parameter that is not an integer, `bool` or `char` (`{}`)", quote::quote!(#constant));
