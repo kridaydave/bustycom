@@ -3488,6 +3488,44 @@ impl<'a> Checker<'a> {
             (Ty::Bool, Ty::Bool) => Some(Ty::Bool),
             (Ty::Unit, Ty::Unit) => Some(Ty::Unit),
             (Ty::Adt(a), Ty::Adt(b)) if a == b => Some(Ty::Adt(a)),
+            // One instantiated type, two spellings: a constructor such as
+            // `Option::ok_or` answers `res.app(..)` (a `Ty::App` row holding the
+            // arguments) while an annotation resolves to a specialised def (a
+            // `Ty::Adt`), and `decompose` already reads both as the same template
+            // and arguments. Comparing the two by their names is what made
+            // `Option<(Result<usize, bool>, i32)>` reject `ok_or`'s answer.
+            (Ty::Adt(a), Ty::App(app)) | (Ty::App(app), Ty::Adt(a)) => {
+                let (left, left_args) = self.res.decompose(Ty::Adt(a))?;
+                let (right, right_args) = self.res.decompose(Ty::App(app))?;
+                if left != right || left_args.len() != right_args.len() {
+                    return None;
+                }
+                for (one, other) in left_args.iter().zip(right_args.iter()) {
+                    self.unify(*one, *other)?;
+                }
+                // The applied row is the one that keeps its arguments: answering
+                // the specialised def would drop what just agreed.
+                Some(Ty::App(app))
+            }
+            // Two tuples agree when their members do, and the joined tuple is a
+            // row of the joined members: a member spelled two ways — `Result`
+            // above — is the same member, and a member that is still open settles
+            // on the one it meets.
+            (Ty::Tuple(left), Ty::Tuple(right)) => {
+                if left == right {
+                    return Some(Ty::Tuple(left));
+                }
+                let one = self.store.tuple_of(left)?.to_vec();
+                let other = self.store.tuple_of(right)?.to_vec();
+                if one.len() != other.len() {
+                    return None;
+                }
+                let mut members = Vec::with_capacity(one.len());
+                for (a, b) in one.iter().zip(other.iter()) {
+                    members.push(self.unify(*a, *b)?);
+                }
+                Some(Ty::Tuple(self.store.intern_tuple(&members)))
+            }
             // A closure, a pointer signature, a function item and a captured
             // address are closed: two of them agree when they are the same one.
             (Ty::Closure(a), Ty::Closure(b)) if a == b => Some(Ty::Closure(a)),
