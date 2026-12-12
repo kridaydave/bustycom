@@ -189,6 +189,83 @@ pub mod core {
         }
     }
 
+    /// `core::arch`: the target's intrinsics, one module per architecture.
+    ///
+    /// The module and the vector types are here so an import of one resolves: a
+    /// crate that writes `use core::arch::x86_64::__m128i;` at the top of a
+    /// vector kernel can name the type in a signature, a field or an associated
+    /// type, and stops where it asks to *use* one instead of at its first line.
+    ///
+    /// What is not here is any operation, and that is deliberate. This backend
+    /// emits no SIMD, so `_mm_add_epi64` written here could only be a scalar
+    /// emulation wearing the name of an instruction; a caller would have no way
+    /// to tell a correct answer from a wrong one, which is a silent miscompile,
+    /// while a clean refusal is a wall the campaign can remove when the backend
+    /// grows the instruction. The same rule refuses
+    /// `#[target_feature(enable = "sse2")]` — the attribute every vector kernel
+    /// in these crates is gated on — by name, so a crate that owns an SSE2 kernel
+    /// stops where it asks for the feature rather than where it calls through it.
+    ///
+    /// Each type is what rustc's `#[repr(simd)]` version is: the same width and
+    /// the same alignment, from the same fields, so `size_of` and `align_of` answer
+    /// 16, 32, 16 and 16 in both compilers and a struct that holds one is padded
+    /// and aligned identically. The fields are private and no constructor exists,
+    /// so no value of one can be built, loaded or stored here except by
+    /// `mem::transmute`, which is byte order for byte order.
+    pub mod arch {
+        pub mod x86_64 {
+            #[repr(C, align(16))]
+            pub struct __m128i {
+                lo: i64,
+                hi: i64,
+            }
+
+            #[repr(C, align(32))]
+            pub struct __m256i {
+                a: i64,
+                b: i64,
+                c: i64,
+                d: i64,
+            }
+
+            #[repr(C, align(16))]
+            pub struct __m128 {
+                a: f32,
+                b: f32,
+                c: f32,
+                d: f32,
+            }
+
+            #[repr(C, align(16))]
+            pub struct __m128d {
+                a: f64,
+                b: f64,
+            }
+        }
+    }
+
+    /// `core::ffi`: the C ABI's types.
+    ///
+    /// `CStr` is a nominal type and resolves, so a signature that names `&CStr`
+    /// reads exactly as rustc's does. It is a name and not a value: rustc's is an
+    /// unsized slice of bytes behind a reference, and a slice field is refused by
+    /// name here ("a slice field needs a lifetime and a length this build does not
+    /// store"), so nothing in this build can hold a `CStr`'s body. Its operations
+    /// — `to_bytes`, `from_bytes_with_nul`, `from_ptr` — are absent, and the one
+    /// surface that could produce a value, the `c"…"` literal and the pointer
+    /// constructor, is absent too, so nothing can reach an operation on one.
+    ///
+    /// The scalar aliases rustc's `core::ffi` carries (`c_char`, `c_int`,
+    /// `c_long`, …) are **not** here: each one is a `pub type`, and this build
+    /// refuses a type alias by name ("a type alias is not implemented in this
+    /// build"). They are the C ABI's sizes on this target and cannot be spelled
+    /// any other way, so `core::ffi::c_int` stays refused until aliases exist.
+    pub mod ffi {
+        pub struct CStr {
+            _opaque: (),
+        }
+    }
+
     pub mod fmt {
         // `fmt::Result`: `Ok(())` or `Err(Error)`. A nominal type of its own, not
         // the generic `Result`, so a `std::io::Result` — a differently-declared
@@ -239,7 +316,7 @@ pub mod core {
 
         impl<'a> Display for Arguments<'a> {
             fn fmt(&self, f: &mut Formatter) -> Result {
-                f.write_str(self.text.as_bytes());
+                f.write_str(self.text.as_str());
                 Result::Ok(())
             }
         }
@@ -393,7 +470,7 @@ pub mod core {
             pub fn flush(&mut self) {
                 loop {}
             }
-            pub fn write_str(&mut self, s: &[u8]) {
+            pub fn write_str(&mut self, s: &str) {
                 loop {}
             }
             pub fn write_int(&mut self, v: i64) {
@@ -2619,7 +2696,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // `Store::prelude`, which is `None`.
     if !s.diags.has_errors()
         && !s.preludes().is_empty()
-        && !crate::prelude::classify(&mut s.store, &resolution, &mut s.diags)
+        && !crate::prelude::classify(&mut s.store, &mut resolution, &mut s.diags)
     {
         return stop_at(s, inv, Phase::Resolve, input_path.as_deref());
     }
@@ -3837,7 +3914,22 @@ fn metadata_image(
         })
         .cloned()
         .collect();
-    let mut kept = candidates.clone();
+    // An ADT whose declared alignment is greater than its members' cannot cross
+    // this boundary: the image carries the field types and not the alignment, so a
+    // dependent would lay the type out with its natural alignment and `align_of`
+    // would answer a number that is not the layout's. Dropped here, so the
+    // dependent meets a `cannot find type` rather than a wrong number.
+    let aligned_beyond_natural = |def: DefId| -> bool {
+        let Some(layout) = res.layouts.get(def) else { return false };
+        let natural = layout
+            .members()
+            .iter()
+            .map(|member| busty_store::align_of(*member, &res.layouts, &store.tuples))
+            .max()
+            .unwrap_or(1);
+        layout.align > natural
+    };
+    let mut kept: Vec<(DefId, String)> = candidates.iter().filter(|(def, _)| !aligned_beyond_natural(*def)).cloned().collect();
     loop {
         let snapshot = kept.clone();
         let name = |def: DefId| snapshot.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone());
@@ -3885,12 +3977,14 @@ fn metadata_image(
     // becomes a puzzle.
     for (def, path) in &candidates {
         if !kept.iter().any(|(kept_def, _)| kept_def == def) {
+            let why = match aligned_beyond_natural(*def) {
+                true => "it carries a `#[repr(align(N))]` larger than its members' and this build's metadata image has no field to carry an alignment, so a dependent would lay it out with its natural alignment",
+                false => "a field's type is not a type this image can spell (only local, carried types are)",
+            };
             diags.push(busty_diag::Diagnostic::warning(
-                None,
+                Some(Code::UNSUPPORTED),
                 Span::DUMMY,
-                format!(
-                    "the public type `{path}` is not in this crate's metadata image: a field's type is not a type this image can spell (only local, carried types are), so a dependent cannot name it"
-                ),
+                format!("the public type `{path}` is not in this crate's metadata image: {why}, so a dependent cannot name it"),
             ));
         }
     }
@@ -6910,8 +7004,9 @@ mod tests {
             "pub fn one() -> u8 { 1 }\n",
             "#[repr(C)]\n",
             "pub struct Pair { a: u8, b: u32 }\n",
-            // An explicit alignment is a promise about an address, and nothing in
-            // this language observes one: accepted and said out loud.
+            // An explicit alignment is honoured: `align_of` and `size_of` answer a
+            // type's layout here, so the promise is carried onto the ADT (and
+            // through it to every container of one) rather than dropped as a hint.
             "#[repr(C, align(8))]\n",
             "pub struct Aligned { a: u8, b: u32 }\n",
             // An integer repr on an enum asks for a narrower tag than the
@@ -6929,7 +7024,28 @@ mod tests {
         let inv = inv_for(&path, "--crate-type lib --emit=metadata");
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
-        for named in ["#[inline]", "#[allow(unused)]", "#[rustfmt::skip]", "#[repr(C , align (8))]", "#[repr(u8)]"] {
+        // `align(8)` is honoured in the layout this build writes — `align_of`,
+        // `size_of` and every container of the type answer it — but the metadata
+        // image has no field to carry an alignment, so `Aligned` is dropped from the
+        // image and named with the code that means a surface is not implemented.
+        // Said out loud for the old reason (that this build does not read an
+        // alignment) would be false; said out loud for this one is the point, so the
+        // test reads the drop and the neighbour that still crosses.
+        let dropped = s
+            .diags
+            .items()
+            .iter()
+            .find(|d| d.message.contains("`Aligned`"))
+            .unwrap_or_else(|| panic!("the aligned type is dropped from the image by name: {:?}", s.diags.items()));
+        assert_eq!(dropped.level, busty_diag::Level::Warning, "{}", dropped.message);
+        assert_eq!(dropped.code, Some(Code::UNSUPPORTED), "{}", dropped.message);
+        assert!(dropped.message.contains("no field to carry an alignment"), "{}", dropped.message);
+        assert!(
+            !s.diags.items().iter().any(|d| d.message.contains("`Pair`")),
+            "a type at its members' alignment still crosses: {:?}",
+            s.diags.items()
+        );
+        for named in ["#[inline]", "#[allow(unused)]", "#[rustfmt::skip]", "#[repr(u8)]"] {
             assert!(
                 s.diags.items().iter().any(|d| d.level == busty_diag::Level::Warning && d.message.contains(named)),
                 "{named} is accepted and said out loud: {:?}",
