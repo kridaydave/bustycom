@@ -305,6 +305,17 @@ jobs:
         # LLVM's packaging key, and only then named in a `signed-by` sources line,
         # so this key can vouch for this suite and no other.
         #
+        # The fetch is retried, and the retry does not weaken the check. Three
+        # things came back that were not the key — a CDN error page served with a
+        # 200, a 403 from a mirror, and a connection that never completed — and the
+        # old one-shot pipeline turned the first of those into a fingerprint
+        # mismatch, which reads exactly like a rotated key. So the body is written
+        # to a file, dearmored only if it is a PGP block, and its fingerprint
+        # compared against the pinned one on every attempt: an unverifiable attempt
+        # is retried, an attempt that verifies is done, and three failures exit 1
+        # with the body's first bytes printed. Nothing accepts an unverified key,
+        # and nothing skips the install.
+        #
         # The file is stored dearmored under a `.gpg` name on purpose. A keyring
         # named `.asc` goes down apt's `apt-key` path, which dearmors the file
         # again, imports nothing, and then reads every package in the suite as
@@ -316,13 +327,39 @@ jobs:
         run: |
           set -euo pipefail
           key=/usr/share/keyrings/apt.llvm.org.gpg
+          url=https://apt.llvm.org/llvm-snapshot.gpg.key
           expected=6084F3CF814B57C1CF12EFD515CF4D18AF4F7421
-          curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key \
-            | sudo gpg --dearmor --yes --output "$key"
-          got=$(gpg --show-keys --with-colons "$key" | awk -F: '/^fpr:/{print $10; exit}')
-          echo "apt.llvm.org key fingerprint: $got"
+          attempts=3
+          raw=$(mktemp)
+          err=$(mktemp)
+          got=""
+          for attempt in $(seq 1 "$attempts"); do
+            : > "$raw"
+            if ! curl -fsSL --retry 2 --retry-delay 2 --max-time 60 "$url" -o "$raw" 2>"$err"; then
+              echo "attempt $attempt/$attempts: the fetch failed: $(tail -1 "$err")"
+              sleep $((attempt * 2))
+              continue
+            fi
+            if ! sudo gpg --dearmor --yes --output "$key" "$raw" 2>/dev/null; then
+              echo "attempt $attempt/$attempts: what came back is not a PGP key"
+              sleep $((attempt * 2))
+              continue
+            fi
+            got=$(gpg --show-keys --with-colons "$key" | awk -F: '/^fpr:/{print $10; exit}')
+            echo "attempt $attempt/$attempts: apt.llvm.org key fingerprint: ${got:-<none>}"
+            if [ "$got" = "$expected" ]; then
+              break
+            fi
+            sleep $((attempt * 2))
+          done
           if [ "$got" != "$expected" ]; then
-            echo "::error::the key at apt.llvm.org is $got, not LLVM's packaging key $expected"
+            echo "::error::the key at $url is ${got:-<none>} after $attempts attempts, not LLVM's packaging key $expected"
+            if [ -s "$raw" ]; then
+              echo "the first bytes of the last response were:"
+              head -c 400 "$raw" | cat -v | sed -n '1,4p'
+            else
+              echo "the last fetch produced no response body at all"
+            fi
             exit 1
           fi
           echo "deb [signed-by=$key] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
