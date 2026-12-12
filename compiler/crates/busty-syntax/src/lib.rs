@@ -8086,9 +8086,18 @@ impl BuiltinExpansion {
                 // takes may be another macro call: `println!("{}", seven!())`.
                 // `vec!` reads its own tokens (the `;` form is not an expression
                 // list), so a failed generic parse is no refusal for it.
-                let is_vec = path.len() == 1 && path[0] == "vec" && !*leading_colon;
+                // `vec!` reads its own tokens (the `;` form is not an expression
+                // list) and so does `asm!` (`inout(reg) p` is not one either), so a
+                // failed generic parse is no refusal for either.
+                let reads_its_own_tokens = !*leading_colon
+                    && ((path.len() == 1 && path[0] == "vec")
+                        || (path.len() == 1 && path[0] == "asm")
+                        || (path.len() == 3
+                            && (path[0] == "core" || path[0] == "std")
+                            && path[1] == "arch"
+                            && path[2] == "asm"));
                 if let Some(why) = arguments_error {
-                    if !is_vec {
+                    if !reads_its_own_tokens {
                     diags.error(
                         busty_diag::Code::UNSUPPORTED,
                         expr.span,
@@ -8932,6 +8941,21 @@ fn expand_macro(
     let refuse = |diags: &mut Diags, message: String| {
         diags.error(busty_diag::Code::UNSUPPORTED, span, message);
     };
+    // `asm!`, and the path a crate reaches it by: `zmij` writes
+    // `use core::arch::asm;` and then `asm!("/*{0}*/", inout(reg) p)`. The one
+    // shape this build lowers is a template that is a comment over a single
+    // `inout(reg)`/`inout(vreg)` place — an optimisation barrier whose block
+    // emits nothing and changes nothing, which is a no-op this build may keep.
+    // Every other form names the form it met rather than the macro.
+    if !leading_colon
+        && ((path.len() == 1 && path[0] == "asm")
+            || (path.len() == 3
+                && (path[0] == "core" || path[0] == "std")
+                && path[1] == "arch"
+                && path[2] == "asm"))
+    {
+        return builtin_asm_macro(tokens, span, diags);
+    }
     // The prelude's other macros. Each is expanded from its own tokens rather than
     // from the expression list, because one of them (`matches!`) takes a pattern,
     // which is not an expression this layer reads.
@@ -9795,6 +9819,209 @@ const PRELUDE_MACROS: &[&str] = &[
 /// two cases are refused by name rather than printed as the braces themselves.
 fn brace_in_static_message(text: &str) -> bool {
     text.contains('{') || text.contains('}')
+}
+
+/// Whether an `asm!` template holds nothing but comments: `/*{0}*/`, or an empty
+/// string, and whitespace between them. rustc substitutes the operand into the
+/// placeholder *inside* the comment, so a template that survives this check
+/// assembles to nothing and its block changes neither its operand nor memory.
+fn asm_template_is_a_comment(template: &str) -> bool {
+    let mut rest = template;
+    loop {
+        let trimmed = rest.trim_start();
+        if let Some(after) = trimmed.strip_prefix("/*") {
+            match after.find("*/") {
+                Some(end) => rest = &after[end + 2..],
+                None => return false,
+            }
+        } else if let Some(after) = trimmed.strip_prefix("//") {
+            match after.find('\n') {
+                Some(end) => rest = &after[end + 1..],
+                None => return true,
+            }
+        } else {
+            return trimmed.is_empty();
+        }
+    }
+}
+
+/// `asm!(…)`: the one shape this build lowers, and the form it met for everything
+/// else.
+///
+/// The accepted shape is a template that is only a comment over a single
+/// `inout(reg)` or `inout(vreg)` place. That block is an optimisation barrier:
+/// it assembles to no instruction, so the barrier's operand keeps its value and
+/// the program's output is rustc's. It lowers to `()`, which is what rustc types
+/// `asm!` as, and the operand is read as a place so a program cannot write
+/// something that is not one.
+///
+/// Everything else — a template with an instruction in it, `in`/`out`/`lateout`/
+/// `inlateout`, `const`, `sym`, `options(…)`, `clobber_abi(…)`, a register class
+/// other than `reg`/`vreg`, a second operand — is refused **naming that form**,
+/// because the next crate's wall should say which part of `asm!` is missing
+/// rather than that the macro is.
+fn builtin_asm_macro(tokens: &proc_macro2::TokenStream, span: Span, diags: &mut Diags) -> Option<ExprKind> {
+    let refuse = |diags: &mut Diags, message: String| {
+        diags.error(busty_diag::Code::UNSUPPORTED, span, message);
+    };
+    let mut parts: Vec<proc_macro2::TokenStream> = Vec::new();
+    let mut current = proc_macro2::TokenStream::new();
+    for tree in tokens.clone() {
+        if matches!(&tree, proc_macro2::TokenTree::Punct(punct) if punct.as_char() == ',') {
+            parts.push(std::mem::take(&mut current));
+        } else {
+            current.extend(std::iter::once(tree));
+        }
+    }
+    if !current.is_empty() {
+        parts.push(current);
+    }
+    let Some(template) = parts.first() else {
+        refuse(diags, "`asm!` with no template: this build lowers only `asm!(\"<comment>\", inout(reg|vreg) <place>)`".to_owned());
+        return None;
+    };
+    let text = match syn::parse2::<syn::Lit>(template.clone()) {
+        Ok(syn::Lit::Str(text)) => text.value(),
+        _ => {
+            refuse(
+                diags,
+                format!("an `asm!` whose template is `{template}`: this build lowers only a template that is one string literal holding a comment"),
+            );
+            return None;
+        }
+    };
+    if !asm_template_is_a_comment(&text) {
+        refuse(
+            diags,
+            format!(
+                "an `asm!` whose template carries machine code (`{text}`): this backend emits no instruction, so only a template that is a comment — the optimisation barrier `zmij` writes — is lowered"
+            ),
+        );
+        return None;
+    }
+    // A trailing `options(…)` or `clobber_abi(…)` is named as itself rather than
+    // counted as a second operand: it is the form that is missing, not the count.
+    for part in parts.iter().skip(1) {
+        let first = part.clone().into_iter().next();
+        if let Some(proc_macro2::TokenTree::Ident(ident)) = first {
+            let ident = ident.to_string();
+            if ident == "options" || ident == "clobber_abi" {
+                refuse(
+                    diags,
+                    format!("an `asm!` with `{ident}(…)`: a comment-only template needs no options and clobbers nothing, so this build accepts no `{ident}`"),
+                );
+                return None;
+            }
+        }
+    }
+    match parts.len() {
+        1 => {
+            // An operand-free block whose template still names one is rustc's
+            // `argument never used` read the other way round: the placeholder is
+            // the missing operand, and this build refuses it by that name.
+            if text.contains('{') {
+                refuse(
+                    diags,
+                    format!("an `asm!` with no operand and a template that names one (`{text}`): rustc refuses the placeholder as an argument that is never used"),
+                );
+                return None;
+            }
+            return Some(ExprKind::Unit);
+        }
+        2 => {}
+        count => {
+            refuse(
+                diags,
+                format!(
+                    "an `asm!` with {} operands: this build lowers one `inout(reg)` or `inout(vreg)` operand, whose block changes nothing",
+                    count - 1
+                ),
+            );
+            return None;
+        }
+    }
+    // The mirror of the case above: an operand no placeholder references is
+    // rustc's `argument never used`, so it is refused rather than lowered as a
+    // barrier that quietly ignores what it was given.
+    if !text.contains('{') {
+        refuse(
+            diags,
+            format!("an `asm!` whose template names no operand (`{text}`): rustc refuses an operand the template never uses"),
+        );
+        return None;
+    }
+    let operand = &parts[1];
+    let mut written = operand.clone().into_iter();
+    let Some(proc_macro2::TokenTree::Ident(kind)) = written.next() else {
+        refuse(diags, format!("an `asm!` operand written `{operand}`: this build reads `inout(reg) <place>` and nothing else"));
+        return None;
+    };
+    let kind = kind.to_string();
+    let place = match kind.as_str() {
+        "inout" => {
+            let Some(proc_macro2::TokenTree::Group(class)) = written.next() else {
+                refuse(diags, format!("an `asm!` `inout` with no register class: this build reads `inout(reg)` and `inout(vreg)`"));
+                return None;
+            };
+            let class = class.stream().to_string().replace(' ', "");
+            if class != "reg" && class != "vreg" {
+                refuse(
+                    diags,
+                    format!("an `asm!` operand in the register class `{class}`: this build reads `inout(reg)` for a scalar and `inout(vreg)` for a vector, and no other class"),
+                );
+                return None;
+            }
+            let rest: proc_macro2::TokenStream = written.collect();
+            if rest.is_empty() {
+                refuse(diags, format!("an `asm!` `inout({class})` with no place written after it"));
+                return None;
+            }
+            rest
+        }
+        "in" | "out" | "lateout" | "inlateout" => {
+            refuse(
+                diags,
+                format!("an `asm!` with an `{kind}(…)` operand: this build lowers `inout`, because a comment-only template neither reads nor writes its operand observably"),
+            );
+            return None;
+        }
+        "const" | "sym" => {
+            refuse(
+                diags,
+                format!("an `asm!` with a `{kind}` operand: a comment-only template names no symbol and computes with no constant, so this build reads a place"),
+            );
+            return None;
+        }
+        "options" | "clobber_abi" => {
+            refuse(
+                diags,
+                format!("an `asm!` with `{kind}(…)`: a comment-only template needs no options and clobbers nothing, so this build accepts no `{kind}`"),
+            );
+            return None;
+        }
+        other => {
+            refuse(diags, format!("an `asm!` with `{other}(…)`: this build reads `inout(reg) <place>` and `inout(vreg) <place>`"));
+            return None;
+        }
+    };
+    match syn::parse2::<syn::Expr>(place.clone()) {
+        Ok(expr)
+            if matches!(
+                expr,
+                syn::Expr::Path(_) | syn::Expr::Field(_) | syn::Expr::Index(_) | syn::Expr::Unary(syn::ExprUnary { op: syn::UnOp::Deref(_), .. })
+            ) =>
+        {
+            Some(ExprKind::Unit)
+        }
+        Ok(expr) => {
+            refuse(diags, format!("an `asm!` whose operand `{}` is not a place: an `inout` operand names storage the block would write back", quote::ToTokens::to_token_stream(&expr)));
+            None
+        }
+        Err(err) => {
+            refuse(diags, format!("an `asm!` whose operand `{place}` could not be read as a place, because {err}"));
+            None
+        }
+    }
 }
 
 fn builtin_prelude_macro(name: &str, tokens: &proc_macro2::TokenStream, span: Span, diags: &mut Diags) -> Option<ExprKind> {

@@ -227,3 +227,4 @@ const_in_type_position.rs	E0573	cannot find type `C` in this scope
 alias_default_names_param.rs	BUSTY002	a default on the type parameter `U` that names another parameter of the same item
 alias_default_generic_alias.rs	BUSTY002	a default on the type parameter `E` that applies a generic type alias
 alias_default_not_trailing.rs	BUSTY002	generic parameters with a default must be trailing
+asm_options_refused.rs	BUSTY002	an `asm!` with `options(…)`
