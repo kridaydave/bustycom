@@ -375,7 +375,15 @@ def bin_inputs(specs):
             digest = hashlib.sha256(f.read()).hexdigest()
         with open(path) as f:
             lines = len(f.readlines())
-        label = spec if spec in BIN_SOURCES else os.path.splitext(os.path.basename(path))[0]
+        # A rung is named for the directory that holds it when its file is `main.rs`:
+        # two crates' entry points are both `main`, and two rows labelled `bin:main`
+        # are one rung measured twice as far as anything downstream can tell.
+        if spec in BIN_SOURCES:
+            label = spec
+        elif os.path.basename(path) == "main.rs":
+            label = os.path.basename(os.path.dirname(os.path.abspath(path)))
+        else:
+            label = os.path.splitext(os.path.basename(path))[0]
         out.append({"name": "bin:%s" % label, "kind": "bin", "label": label,
                     "crate_type": "bin", "children": True, "lines": lines, "files": 1,
                     "dir": os.path.dirname(path), "path": path, "sha256": digest,
