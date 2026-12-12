@@ -2,10 +2,11 @@
 // stdout = "3\n"
 // exit = 0
 // ---
-// A literal at the shared bound, 65535 elements laid out one per line. It is here
-// so that a ceiling applied to a literal and not to a repeat — the shape this PR
-// shipped for one round — fails a case: anything below 65535 refuses this program,
-// and the repeat's boundary case above refuses its sibling at 65536.
+// A literal at the shared bound a written length is held to, 65535 elements laid
+// out one per line. It is here so that a ceiling applied to a literal and not to a
+// repeat — the shape this PR shipped for one round — fails a case: anything below
+// 65535 refuses this program, and the repeat's boundary case above refuses its
+// sibling past 1048576.
 fn main() {
     let a = [
 1i8,
