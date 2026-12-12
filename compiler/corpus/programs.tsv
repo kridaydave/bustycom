@@ -140,9 +140,11 @@ macro_produced_mod	`mod name;` a macro writes after the parse phase is read duri
 p_alias_plain	`type Name = T;` names an existing type, used in a binding and a signature
 p_alias_generic	`type Pair<T> = (T, T);` substitutes its argument in a signature and a local annotation
 p_alias_nested	an alias naming another alias declared below it resolves to the same type
+zst_slot	a zero-sized marker field: the layout gives it the slot `()` gets and no bytes, so a struct holding one keeps the size and alignment of its real field and reads it back
 p_io_result_alias	`std::io::Result<T>` is a public type alias for the prelude `Result` with the io `Error`, nameable in a signature
 p_include_data	`include_str!`/`include_bytes!` read files beside the source at compile time — text with and without a trailing newline, and a binary blob with a zero byte
 p_include_stmt	`include!` at statement position splices a single expression into the block
 p_alias_import	`use m::Pair;` binds a type alias and a use expands through it
 p_vec_element_owns_a_buffer	`Vec<Inner>` where `Inner` holds a `Vec` — the element's glue releases its buffer on `clear`, in a by-value `for`, and at the end of scope
 p_vec_of_hashtables	`Vec<HashMap<i64, i64>>` — each element's table block goes back where the vector gives the element up
+p_alias_default_param	`type Res<T, E = Boom> = Result<T, E>;` takes its default in a one-argument use, the obvious two-argument use writes it, and a bare `Row` defaults every parameter

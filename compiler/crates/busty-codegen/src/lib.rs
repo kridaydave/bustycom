@@ -4141,6 +4141,48 @@ fn allocation_count_offset(item: &CodegenItem<'_>, value: Ty) -> u64 {
     size_of(item, value).next_multiple_of(8)
 }
 
+/// The last thing an `Arc`'s glue does: one count off its block, the value's own
+/// glue when that count was the last, and the block back to the allocator.
+///
+/// `pointer` is the address of the handle, and the count sits past the value at a
+/// multiple of eight — the layout `__busty_arc_new` writes. The decrement is an
+/// `atomicrmw` because an `Arc` is `Sync`: a clone on another thread may be taking
+/// the same word at the same moment.
+fn emit_arc_release(
+    item: &CodegenItem<'_>,
+    value_ty: Ty,
+    pointer: &str,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let count_at = allocation_count_offset(item, value_ty);
+    let block = temps.next();
+    ir.push_str(&format!("  %{block} = load ptr, ptr {pointer}\n"));
+    let slot = temps.next();
+    let previous = temps.next();
+    let last = temps.next();
+    let dropped = temps.label();
+    let done = temps.label();
+    ir.push_str(&format!("  %{slot} = getelementptr i8, ptr %{block}, i64 {count_at}\n"));
+    ir.push_str(&format!("  %{previous} = atomicrmw sub ptr %{slot}, i64 1 seq_cst\n"));
+    ir.push_str(&format!("  %{last} = icmp eq i64 %{previous}, 1\n"));
+    ir.push_str(&format!("  br i1 %{last}, label %{dropped}, label %{done}\n"));
+    ir.push_str(&format!("{dropped}:\n"));
+    // The value's own glue runs before the block goes back: rustc drops the value
+    // at the last strong handle, and an `Arc<String>` frees its text here.
+    if matches!(value_ty, Ty::Vec { .. } | Ty::String) {
+        let data = temps.next();
+        ir.push_str(&format!("  %{data} = load ptr, ptr %{block}\n"));
+        ir.push_str(&format!("  call void @free(ptr noundef %{data})\n"));
+    } else if needs_glue(item, value_ty) && size_of(item, value_ty) > 0 {
+        emit_drop(item, value_ty, format!("%{block}"), temps, ir)?;
+    }
+    ir.push_str(&format!("  call void @free(ptr %{block})\n"));
+    ir.push_str(&format!("  br label %{done}\n"));
+    ir.push_str(&format!("{done}:\n"));
+    Ok(())
+}
+
 /// The value type behind an `Arc` handle: the operand is either the value itself
 /// (a `drop`) or a reference to an `Arc<T>` (a clone, a count).
 fn arc_value_ty(item: &CodegenItem<'_>, ty: Ty) -> Ty {
@@ -4432,44 +4474,22 @@ fn intrinsic_call(
             store_result(ir, "i1", &format!("%{same}"));
         }
         // `core::mem::drop`: the value was moved here and nothing else will release
-        // it, so this is where its destructor runs. Two things release: the glue a
-        // scope's end would have run (a `Box`, an array, a struct or an enum with
-        // its own `Drop`), and an `Arc`'s reference count, which is not a `Drop`
-        // impl here but the one allocation this build counts.
+        // it, so this is where its destructor runs. Every owner is the type's own
+        // glue — a `Box`, an array, a struct or an enum with its own `Drop`, and an
+        // `Arc`, whose count is a field store the glue makes.
         "__busty_release" => {
             let value_ty = param(0);
-            if needs_glue(item, value_ty) {
-                let (value, _) = argument(0, temps, ir)?;
-                let text = item.llvm(value_ty);
-                if size_of(item, value_ty) > 0 {
-                    let slot = temps.next();
-                    ir.push_str(&format!("  %{slot} = alloca {text}, align {}\n", align_of(item, value_ty)));
-                    ir.push_str(&format!("  store {text} {value}, ptr %{slot}\n"));
-                    emit_drop(item, value_ty, format!("%{slot}"), temps, ir)?;
-                }
-            }
-            let Ty::Adt(adt) = value_ty else { return Ok(()) };
-            if item.builtin_kind(adt) != Some(busty_store::BuiltinKind::Arc) {
+            if !needs_glue(item, value_ty) {
                 return Ok(());
             }
-            let (value, value_ty) = argument(0, temps, ir)?;
-            let adt_ty = item.llvm(value_ty);
-            let block = temps.next();
-            let slot = temps.next();
-            let previous = temps.next();
-            let last = temps.next();
-            let freed = label(temps);
-            let done = label(temps);
-            let count_at = allocation_count_offset(item, arc_value_ty(item, value_ty));
-            ir.push_str(&format!("  %{block} = extractvalue {adt_ty} {value}, 0\n"));
-            ir.push_str(&format!("  %{slot} = getelementptr i8, ptr %{block}, i64 {count_at}\n"));
-            ir.push_str(&format!("  %{previous} = atomicrmw sub ptr %{slot}, i64 1 seq_cst\n"));
-            ir.push_str(&format!("  %{last} = icmp eq i64 %{previous}, 1\n"));
-            ir.push_str(&format!("  br i1 %{last}, label %{freed}, label %{done}\n"));
-            ir.push_str(&format!("{freed}:\n"));
-            ir.push_str(&format!("  call void @free(ptr %{block})\n"));
-            ir.push_str(&format!("  br label %{done}\n"));
-            ir.push_str(&format!("{done}:\n"));
+            let (value, _) = argument(0, temps, ir)?;
+            let text = item.llvm(value_ty);
+            if size_of(item, value_ty) > 0 {
+                let slot = temps.next();
+                ir.push_str(&format!("  %{slot} = alloca {text}, align {}\n", align_of(item, value_ty)));
+                ir.push_str(&format!("  store {text} {value}, ptr %{slot}\n"));
+                emit_drop(item, value_ty, format!("%{slot}"), temps, ir)?;
+            }
         }
         // A `Mutex` is one pointer to the value it holds. There is no exclusion to
         // take: this build's programs are single-threaded, so `lock` hands out a
@@ -4737,6 +4757,11 @@ fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
             if item.builtin_kind(def) == Some(busty_store::BuiltinKind::BTreeMap) {
                 return true;
             }
+            // An `Arc` owns the block its count lives in, so the end of the
+            // binding's scope is where the count comes off.
+            if item.builtin_kind(def) == Some(busty_store::BuiltinKind::Arc) {
+                return true;
+            }
             match item.layout(def) {
                 Some(layout) => layout
                     .variants
@@ -4784,6 +4809,12 @@ fn adt_frees(item: &CodegenItem<'_>, def: DefId, seen: &mut Vec<DefId>) -> bool 
         return false;
     }
     seen.push(def);
+    // A counted handle frees its block from the glue itself, not from a field:
+    // `Arc` is the allocation this build owns, and its module must declare
+    // `free` even when its body never allocates.
+    if item.builtin_kind(def) == Some(busty_store::BuiltinKind::Arc) {
+        return true;
+    }
     let Some(layout) = item.layout(def) else { return false };
     for variant in &layout.variants {
         for field in &variant.fields {
@@ -4936,6 +4967,13 @@ fn emit_adt_glue(
         let block = temps.next();
         ir.push_str(&format!("  %{block} = load ptr, ptr {pointer}\n"));
         ir.push_str(&format!("  call void @busty_btree_free(ptr noundef %{block})\n"));
+    }
+    // An `Arc` is one counted handle: the block it names is the allocation, and
+    // the count that comes off here is the handle's.
+    if item.builtin_kind(def) == Some(busty_store::BuiltinKind::Arc) {
+        let value_ty = item.builtin_row(def).and_then(|row| row.args.first().copied()).unwrap_or(Ty::Unit);
+        emit_arc_release(item, value_ty, pointer, temps, ir)?;
+        return Ok(());
     }
     if layout.is_zst() {
         return Ok(());

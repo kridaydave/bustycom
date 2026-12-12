@@ -1644,18 +1644,37 @@ because they are runtime behaviour this layer deliberately does not implement:
   - **Only `&dyn Trait` and `Box<dyn Trait>` are nameable.** `dyn Trait` by value
     has no size and is refused with rustc's E0277 (`refusals/dyn_by_value.rs`).
 
-- **`core::arch::x86_64`'s vector types are their layout and nothing else.**
+- **`core::arch::x86_64`'s vector types are their layout, and its *integer*
+  operations are the lane arithmetic they are defined as.**
   `__m128i`, `__m256i`, `__m128` and `__m128d` exist so a crate's import of one
   resolves and a field, an element or an associated type may name one, and each is
   what rustc's `#[repr(simd)]` version is: the same fields, so `size_of` and
   `align_of` answer 16/32/16/16 here and there and a struct holding one is padded
   and aligned identically (`core_arch_vector_widths`, `core_arch_vector_alignment`).
-  No operation on one exists: no
-  intrinsic is declared, because a scalar emulation wearing the name of an
-  instruction is a silent miscompile and a clean refusal is not, and
-  `#[target_feature(enable = "sse2")]`, which every vector kernel in these crates
-  is gated on, is refused by name for the same reason. A crate whose SIMD path is
-  behind that attribute therefore stops where it asks for the feature.
+  Eighteen sse2 and pre-sse4.1 integer intrinsic names are lowered — the two
+  `set`/`setzero`/`cvtsi128_si64`/`load_si128` moves, `add_epi64`, `sub_epi16`,
+  `mullo_epi16`, `mulhi_epu16`, `mul_epu32`, `or_si128`, the four
+  `slli`/`srli` shifts, `shuffle_epi32`, `cmpgt_epi8` and `movemask_epi8` — each
+  as the per-lane arithmetic the instruction performs, over the value's two
+  64-bit halves (`core_arch_x86_64_integer_ops`). Integer lanes have no rounding
+  mode and no undefined lane, so that spelling is not an approximation: a lane
+  add here and a `paddq` there answer the same 16 bytes for every input, and the
+  case's BCD round trip is the self-checking form of the claim. Each is declared
+  `unsafe fn` as rustc's is, though this build checks `unsafe` at the operation
+  rather than at the call, so a call written outside an `unsafe` block is
+  accepted here where rustc answers `E0133`; the case wraps every call.
+  **Every other name stays absent and is refused at the import with its own name
+  in the message** — a float op (`_mm_add_ps`, `core_arch_float_intrinsic_absent`)
+  because its result at a rounding boundary is the instruction's decision and
+  this backend decides nothing there, and the sse4.1 integer ops
+  (`_mm_shuffle_epi8`, `core_arch_sse41_intrinsic_absent`) because the subset is
+  closed over what an sse2 kernel calls and nothing more.
+  `#[target_feature(enable = "sse2")]`, which many vector kernels are gated on,
+  is still refused by name: the attribute promises the *code generator* will use
+  the feature and this one does not. A crate behind that attribute therefore
+  stops where it asks for the feature; a crate gated on `cfg(target_feature =
+  "sse2")` — `zmij` is — takes its sse2 branch and is compiled by the lowered
+  operations.
 - **`core::ffi::CStr` has no size**, reached as `std::ffi::CStr` too, and the two
   are one type (`core_arch_ffi_std_paths`). The *widths* below are the model's —
   `&CStr` and `*const CStr` are 16 bytes in `size_of`/`align_of` as rustc's are —
