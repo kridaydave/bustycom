@@ -674,6 +674,24 @@ fn option_owns(store: &Store, ty: Ty) -> bool {
     }
 }
 
+/// Whether a pattern takes the matched value over: a binding by value, of the
+/// whole scrutinee (`x => …`) or of one of its fields (`E::A(n) => …`). A `_`, a
+/// tag-only variant arm (`E::B => …`) and a literal read only, so the matched
+/// value stays where it is and the scope that owns it drops it.
+///
+/// `Some(_)` is not a read: the payload is bound either way, and only the shape of
+/// the pattern may be a wildcard, not the binding that carries it — which the type
+/// alone cannot tell, so an `Option` pattern counts as taking the value over.
+fn pattern_binds_value(pattern: &TPat) -> bool {
+    match pattern {
+        TPat::Bind(_) | TPat::OptionSome(_) | TPat::OptionTuple { .. } => true,
+        // A binding through a reference holds the field's address, not the field.
+        TPat::Variant { bindings, .. } => bindings.iter().any(|(_, _, by_ref)| !*by_ref),
+        TPat::Slice { bindings, .. } => !bindings.is_empty(),
+        TPat::Wild | TPat::Bool(_) | TPat::Int { .. } | TPat::OptionNone => false,
+    }
+}
+
 /// One lexical scope's locals.
 struct Scope {
     locals: Vec<Local>,
@@ -4272,15 +4290,23 @@ impl Builder<'_> {
     /// arm's bindings are read out of the scrutinee's place. A `_` or a binding
     /// covers the rest and ends the chain.
     fn lower_match(&mut self, expr: &TExpr, scrutinee: &TExpr, arms: &[TArm]) -> Result<Operand, ()> {
-        // One copy of the scrutinee: a `match` moves its scrutinee, so it is
-        // evaluated once and every arm reads that value.
-        let scrutinee_local = match self.lower_expr(scrutinee)? {
-            Operand::Copy(local) => local,
-            value => {
-                let temp = self.temp(scrutinee.ty);
-                self.assign(temp, Rvalue::Use(value));
-                temp
-            }
+        // One copy of the scrutinee: every arm reads that value, and it is
+        // evaluated once. A match whose arms only read leaves its scrutinee where
+        // it is — rustc marks the value moved only for an arm that binds it by
+        // value, and a wildcard or a tag-only arm leaves the owner's own scope to
+        // drop it, in that scope's order.
+        let reads_only =
+            matches!(scrutinee.kind, TExprKind::Local(_)) && !arms.iter().any(|arm| pattern_binds_value(&arm.pattern));
+        let scrutinee_local = match (&scrutinee.kind, reads_only) {
+            (TExprKind::Local(local), true) => Local(*local),
+            _ => match self.lower_expr(scrutinee)? {
+                Operand::Copy(local) => local,
+                value => {
+                    let temp = self.temp(scrutinee.ty);
+                    self.assign(temp, Rvalue::Use(value));
+                    temp
+                }
+            },
         };
         // A reference scrutinee is read through itself before the patterns see it:
         // `match self` inside an `&self` method compares the tag of the value the
@@ -4724,7 +4750,7 @@ mod tests {
         let mut store = Store::new();
         let mut diags = Diags::new();
         let file = busty_syntax::ParsedFile { file: busty_span::FileId(0), items: Vec::new(), attrs: Vec::new() };
-        let res = busty_resolve::register(&mut store, &[file], Default::default(), &Default::default(), &mut diags);
+        let res = busty_resolve::register(&mut store, &[file], Default::default(), &Default::default(), &[], &mut diags);
         assert!(!diags.has_errors(), "an empty crate resolves without diagnostics: {:?}", diags.items());
         (store, res)
     }

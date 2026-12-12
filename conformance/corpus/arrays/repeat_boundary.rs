@@ -2,9 +2,10 @@
 // stdout = "6\n"
 // exit = 0
 // ---
-// The largest array this build lays out, at 65535 elements: the length on the
-// accepted side of the bound, and cheap because the element is a byte. One more
-// element is a refusal (see the corpus's `array_too_long_by_one`).
+// A repeat at the bound a *written* length is held to, 65535 elements: an array
+// this build lays out, cheap because the element is a byte. A repeat's own count
+// runs to 1048576 (see `large_byte_repeat.rs`); past that, one more element is a
+// refusal (see the corpus's `array_too_long_by_one`).
 fn main() {
     let a = [3i8; 65535];
     println!("{}", a[0] + a[65534]);
