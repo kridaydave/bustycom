@@ -7244,6 +7244,17 @@ self.is_place(base)
                 let mut place = match found.kind {
                     TExprKind::Borrow { place, .. } => place,
                     TExprKind::Local(local) => TPlace { local, projections: vec![TProjection::Deref] },
+                    // `self.inner == "-"` on a field whose type is a borrow of a text
+                    // type: the read already names the place the borrow lives in, so
+                    // the view steps through it like a local's.
+                    TExprKind::Read { place } => TPlace {
+                        local: place.local,
+                        projections: {
+                            let mut projections = place.projections.clone();
+                            projections.push(TProjection::Deref);
+                            projections
+                        },
+                    },
                     _ => return None,
                 };
                 place.projections.push(TProjection::Field(0));
