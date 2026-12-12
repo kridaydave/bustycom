@@ -3899,6 +3899,20 @@ fn sized_llvm(item: &CodegenItem<'_>, ty: Ty) -> Option<(String, u64)> {
     }
 }
 
+/// Whether the type a `size_of`/`align_of` instantiation names has no size *by
+/// its def* — the shipped `core::ffi::CStr`, or any `AdtLayout` the driver marks
+/// `no_size`. The type checker refuses these as `E0277`; this is the invariant
+/// guard so no route reaches an arm that would answer `0` for an unsized type.
+fn size_answer_has_no_size(item: &CodegenItem<'_>, ty: Ty) -> bool {
+    match ty {
+        Ty::Str => true,
+        Ty::Adt(def) => item.layouts.get(def).is_some_and(|layout| layout.no_size),
+        Ty::Array { elem: ElemTy::Adt(def), .. } => item.layouts.get(def).is_some_and(|layout| layout.no_size),
+        Ty::Array { elem: ElemTy::Str, .. } => true,
+        _ => false,
+    }
+}
+
 fn intrinsic_call(
     item: &CodegenItem<'_>,
     name: &str,
@@ -4287,6 +4301,9 @@ fn intrinsic_call(
                 .instance_types(def)
                 .and_then(|args| args.first().copied())
                 .ok_or_else(|| "`size_of` was called with no type argument: the instantiation and the call disagree".to_owned())?;
+            if size_answer_has_no_size(item, ty) {
+                return Err("`size_of` of a type with no size (`core::ffi::CStr`, or a type the driver marks with no size): this build's sized stand-in would answer 0, so the call is refused".to_owned());
+            }
             store_result(ir, "i64", &size_of(item, ty).to_string());
         }
         "__busty_align_of" => {
@@ -4296,6 +4313,9 @@ fn intrinsic_call(
                 .instance_types(def)
                 .and_then(|args| args.first().copied())
                 .ok_or_else(|| "`align_of` was called with no type argument: the instantiation and the call disagree".to_owned())?;
+            if size_answer_has_no_size(item, ty) {
+                return Err("`align_of` of a type with no size (`core::ffi::CStr`, or a type the driver marks with no size): this build's sized stand-in would answer 0, so the call is refused".to_owned());
+            }
             store_result(ir, "i64", &align_of(item, ty).to_string());
         }
         "__busty_size_of_val" => {
