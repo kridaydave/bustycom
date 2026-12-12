@@ -1,4 +1,4 @@
-// `include!` at statement position splices a file of statements into the block.
+// `include!` at statement position splices a single expression into the block.
 fn main() {
     include!("body.rs");
 }

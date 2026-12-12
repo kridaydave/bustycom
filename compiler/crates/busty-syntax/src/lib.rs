@@ -8262,10 +8262,9 @@ impl BuiltinExpansion {
                 return vec![StmtTree { span: call.span, form: StmtForm::Unsupported(kind_name(&call.kind)) }];
             }
             // Statement-position `include!`: rustc's textual splice inside a block.
-            // The file is read and parsed as a block, so its items become block
-            // items (hoisted by the driver) and a `macro_rules!` it writes is in
-            // scope for the rest of the block — as if the file's text stood where
-            // the invocation is.
+            // The file is parsed as a single expression — statement position is
+            // expression position in rustc — and its text stands where the
+            // invocation is. Its items and any `macro_rules!` are not hoisted.
             if path[0] == "include" {
                 return match self.statement_include(tokens, call.span, diags, depth) {
                     Some(stmts) => stmts,
