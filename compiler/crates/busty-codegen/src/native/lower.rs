@@ -1633,12 +1633,33 @@ fn lower_store(ctx: &mut FnCtx, ty: &Ty, val: &Operand, dst: &Operand, _atomic: 
         return Ok(());
     }
     ctx.load_val(val, ty);
-    let m = Mem::Base(R11);
-    match ty {
-        Ty::I1|Ty::I8 => ctx.asm.mov_mem_r8(m, RAX),
-        Ty::I16 => ctx.asm.mov_mem_r16(m, RAX),
-        Ty::I32 => ctx.asm.mov_mem_r32(m, RAX),
-        _ => ctx.asm.mov_mem_r64(m, RAX),
+    // A store writes its destination's own width, and for a struct that is not a
+    // word: a one-byte struct stored through an index sits one byte inside an
+    // array, so an eight-byte store there overwrites the elements that follow it.
+    // `[A { v: u8 }; 3]` read at index 2 came back as a neighbour's zero exactly
+    // this way (an element store of seven bytes too many per element).
+    let width = match ty {
+        Ty::I1 | Ty::I8 => 1,
+        Ty::I16 => 2,
+        Ty::I32 => 4,
+        _ => ctx.sz(ty),
+    };
+    match width {
+        1 => ctx.asm.mov_mem_r8(Mem::Base(R11), RAX),
+        2 => ctx.asm.mov_mem_r16(Mem::Base(R11), RAX),
+        4 => ctx.asm.mov_mem_r32(Mem::Base(R11), RAX),
+        8 => ctx.asm.mov_mem_r64(Mem::Base(R11), RAX),
+        // A zero-sized value writes nothing, and 3, 5, 6 and 7 are written one
+        // byte at a time so the bytes after the destination stay untouched.
+        0 => {}
+        n => {
+            for i in 0..n {
+                ctx.asm.mov_mem_r8(Mem::BaseDisp(R11, i as i32), RAX);
+                if i + 1 < n {
+                    ctx.asm.shr_r64_imm(RAX, 8);
+                }
+            }
+        }
     }
     Ok(())
 }
