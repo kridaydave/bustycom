@@ -9307,7 +9307,13 @@ self.is_place(base)
                         // i32 — and MIR then stored the i64 payload into an i32
                         // temporary: the value a reader got back was the low half
                         // (measured: 1432778632 for an Ok of 0x1122334455667788).
-                        let _ = self.unify(out_ty, ok_ty);
+                        // The unification is the rule itself, so it is checked and
+                        // not discarded: a closure answering `&str` where the payload
+                        // is `i64` is E0308, and answering anyway would accept a
+                        // program whose payload cannot be read as the closure's type.
+                        if self.unify(out_ty, ok_ty).is_none() {
+                            return self.mismatch(args[0].span, ok_ty, out_ty);
+                        }
                         self.representative(ok_ty)
                     } else { Ty::Adt(out_def) };
                     return Ok(TExpr { ty, span, kind });
