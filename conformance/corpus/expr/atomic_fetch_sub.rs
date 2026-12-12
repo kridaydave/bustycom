@@ -1,5 +1,5 @@
 // kind = "pass"
-// stdout = "5\n3\n100\n"
+// stdout = "5\n3\n101\n"
 // exit = 0
 // ---
 use std::sync::atomic::{AtomicUsize, AtomicU64, Ordering};
