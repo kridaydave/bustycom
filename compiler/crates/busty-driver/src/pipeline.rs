@@ -2060,7 +2060,15 @@ impl Session {
             // the build a build script was told about, or a crate gated on
             // `proc_macro` sees the item in one and not the other.
             frontend: Box::new(busty_syntax::SynFrontend::from_lines(&inv.cfg_lines())),
-            expansion: Box::new(busty_syntax::BuiltinExpansion::from_lines(&inv.cfg_lines())),
+            // The crate root is named so a relative `include!` written in it resolves
+            // beside it, exactly as one in a module file or an included file does:
+            // `[lib] path = "other/lib.rs"` is a root outside `src/`, and rustc reads
+            // its includes there.
+            expansion: {
+                let mut expansion = busty_syntax::BuiltinExpansion::from_lines(&inv.cfg_lines());
+                expansion.set_crate_root(inv.input.as_deref());
+                Box::new(expansion)
+            },
             cfgs: busty_syntax::CfgSet::new(&inv.cfg_lines()),
             error_format_hint: ErrorFormat::Human,
             stamps: PhaseStamps::from_env(),
