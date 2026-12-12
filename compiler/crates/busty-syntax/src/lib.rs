@@ -1243,6 +1243,28 @@ pub fn drop_scopes(items: &mut [ItemTree]) {
     }
 }
 
+/// Release the source locations `proc_macro2` kept for every text this front end
+/// has parsed.
+///
+/// `proc_macro2`'s fallback lexer records each parsed string in a thread-local
+/// `SourceMap` so a span can answer `start()`/`end()`, and nothing ever removes an
+/// entry: one file's parse leaves its whole text plus a line table resident for the
+/// life of the thread. On `tier:100k` that is 859 file parses (2,508 kB) plus one
+/// entry per body the item pass re-reads through the `syn` fallback (262 B each) —
+/// retained forever, at the peak.
+///
+/// The truncation drops every entry but the dummy, so **spans taken before it
+/// become unreadable**: calling `start()`/`end()` on one afterwards panics in
+/// `SourceMap::find`. The contract is therefore that this is called only when every
+/// span the front end still holds has already been converted to a [`Span`] of this
+/// crate's own — which every parse does before it returns, and which nothing in
+/// expansion or lowering reverses. `drop_tokens` is the boundary where the last
+/// proc-macro2 token stream of the parse goes, and the item pass is a sequence of
+/// parse-and-rebase steps, so both are safe points.
+pub fn release_parsed_spans() {
+    proc_macro2::extra::invalidate_current_thread_spans();
+}
+
 pub fn drop_tokens(items: &mut [ItemTree]) {
     for item in items.iter_mut() {
         item.tokens = proc_macro2::TokenStream::new();
