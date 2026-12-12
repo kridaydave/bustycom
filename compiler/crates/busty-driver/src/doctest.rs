@@ -328,6 +328,9 @@ impl Flags {
                 _ => (arg.clone(), None),
             };
             if let Some(inline) = inline {
+                if !understood(&name) {
+                    unrecognised.push(name.clone());
+                }
                 match name.as_str() {
                     "--edition" => edition = inline,
                     "--test-run-directory" => run_dir = Some(PathBuf::from(inline)),
@@ -533,9 +536,11 @@ fn edition_word(word: &str) -> Option<&'static str> {
 /// and the text the fence sits in.
 struct DocLine {
     /// rustdoc's own number for this line. A line comment is numbered by its
-    /// physical line; a `/** */` block excludes its opening delimiter, so its
-    /// lines are one lower — measured, not assumed: a fence on physical line 4 of a
-    /// block is reported at 3, and one on 10 at 9.
+    /// physical line; a `/** */` block whose opener line is bare excludes that
+    /// line from the count, so its lines are one lower — measured, not assumed: a
+    /// fence on physical line 4 of a bare block is reported at 3, and one on 10 at
+    /// 9. An opener line that carries the summary is the document's first line, and
+    /// the lines under it keep their physical numbers.
     reported: usize,
     physical: usize,
     text: String,
@@ -552,22 +557,18 @@ struct DocLine {
 fn doc_blocks(lines: &[&str]) -> Vec<(bool, Vec<DocLine>)> {
     let mut blocks: Vec<(bool, Vec<DocLine>)> = Vec::new();
     let mut open: Option<usize> = None;
-    let mut block: Option<(bool, usize)> = None;
+    let mut block: Option<(bool, bool)> = None;
     for (index, raw) in lines.iter().enumerate() {
         let physical = index + 1;
         let text = raw.trim_start();
-        if let Some((inner, opened)) = block {
+        if let Some((inner, bare_opener)) = block {
             let closed_at = text.find("*/");
             let content = match closed_at {
                 Some(at) => &text[..at],
                 None => text,
             };
             let content = strip_block_star(content);
-            // rustdoc numbers a block comment's lines one lower than their physical
-            // line, so `/**` on line 4 puts a fence on line 7 at 6. Measured on
-            // three shapes (fence on the first content line, mid-block, deep).
-            let number = physical.saturating_sub(1);
-            let _ = opened;
+            let number = block_line(physical, bare_opener);
             push_line(&mut blocks, &mut open, inner, DocLine { reported: number, physical, text: content });
             if closed_at.is_some() {
                 block = None;
@@ -578,20 +579,22 @@ fn doc_blocks(lines: &[&str]) -> Vec<(bool, Vec<DocLine>)> {
             // `/***/` is an empty document, and `/*** text */` is rustdoc's too.
             if let Some(at) = rest.find("*/") {
                 let content = strip_block_star(&rest[..at]);
-                push_line(&mut blocks, &mut open, false, DocLine { reported: physical.saturating_sub(1), physical, text: content });
+                push_line(&mut blocks, &mut open, false, DocLine { reported: physical, physical, text: content });
             } else {
-                push_line(&mut blocks, &mut open, false, DocLine { reported: physical.saturating_sub(1), physical, text: strip_block_star(rest) });
-                block = Some((false, physical));
+                let bare = rest.trim().is_empty();
+                push_line(&mut blocks, &mut open, false, DocLine { reported: block_line(physical, bare), physical, text: strip_block_star(rest) });
+                block = Some((false, bare));
             }
             continue;
         }
         if let Some(rest) = text.strip_prefix("/*!") {
             if let Some(at) = rest.find("*/") {
                 let content = strip_block_star(&rest[..at]);
-                push_line(&mut blocks, &mut open, true, DocLine { reported: physical.saturating_sub(1), physical, text: content });
+                push_line(&mut blocks, &mut open, true, DocLine { reported: physical, physical, text: content });
             } else {
-                push_line(&mut blocks, &mut open, true, DocLine { reported: physical.saturating_sub(1), physical, text: strip_block_star(rest) });
-                block = Some((true, physical));
+                let bare = rest.trim().is_empty();
+                push_line(&mut blocks, &mut open, true, DocLine { reported: block_line(physical, bare), physical, text: strip_block_star(rest) });
+                block = Some((true, bare));
             }
             continue;
         }
@@ -617,6 +620,19 @@ fn push_line(blocks: &mut Vec<(bool, Vec<DocLine>)>, open: &mut Option<usize>, i
             blocks.push((inner, vec![line]));
             *open = Some(blocks.len() - 1);
         }
+    }
+}
+
+/// rustdoc's line number for a line of a block doc comment: one lower than the
+/// physical line when the opener line carried nothing (`/**` alone), and the
+/// physical line itself when it did (`/** Summary.`), whose own line is the
+/// document's first. Measured on both geometries, with a fence on the opener line
+/// included — an opener holding content does not shift the lines under it.
+fn block_line(physical: usize, bare_opener: bool) -> usize {
+    if bare_opener {
+        physical.saturating_sub(1)
+    } else {
+        physical
     }
 }
 
@@ -677,7 +693,15 @@ fn hidden(line: &str) -> String {
 fn item_name(lines: &[&str], last_doc_line: usize) -> String {
     for line in lines.iter().skip(last_doc_line) {
         let text = line.trim();
-        if text.is_empty() || text.starts_with("#[") || text.starts_with("//") {
+        // A doc line of either spelling — `//`, `/*`, `*/`, and the `*` gutter of a
+        // block comment — is not the item the block documents: the scan continues
+        // past it to the declaration. No item head begins with any of them.
+        if text.is_empty()
+            || text.starts_with("#[")
+            || text.starts_with("//")
+            || text.starts_with("/*")
+            || text.starts_with('*')
+        {
             continue;
         }
         return item_of(line).unwrap_or_else(|| "-".to_owned());

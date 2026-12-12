@@ -865,5 +865,63 @@ fn an_ununderstood_doc_test_flag_is_refused() {
     assert_eq!(code, Some(2), "nothing was measured:\n{stderr}");
     assert!(stderr.contains("`--cfg` is not a flag this doc-test stage understands"), "the flag is named:\n{stderr}");
     assert!(stdout.is_empty(), "and no verdict is reported:\n{stdout}");
+
+    // The `--name=value` spelling is the one `RUSTDOCFLAGS` usually uses, so it has
+    // to be read the same way as the split form.
+    let (code, stdout, stderr) = run(&[
+        "--edition=2024".as_ref(),
+        "--test".as_ref(),
+        dir.join("f.rs").as_os_str(),
+        "--test-run-directory".as_ref(),
+        dir.as_os_str(),
+        "--cfg=docsrs".as_ref(),
+    ]);
+    assert_eq!(code, Some(2), "the inline spelling is refused too:\n{stderr}");
+    assert!(stderr.contains("`--cfg`"), "and named without its value:\n{stderr}");
+    assert!(stdout.is_empty(), "with no verdict:\n{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A block comment's line numbers are rustdoc's in both geometries: `/**` alone on
+/// its line excludes that line from the count, and `/** Summary.` does not. The row
+/// name is the item's either way, across a `///` block and a `/** */` block that
+/// document the same item.
+#[test]
+fn a_block_comment_is_numbered_and_named_like_rustdoc() {
+    let dir = scratch("doctest-block-geometry");
+    std::fs::create_dir_all(dir.join("out")).expect("an output directory");
+    std::fs::write(
+        dir.join("g.rs"),
+        "/** A summary on the opener line.\n\
+         *\n\
+         * ```\n\
+         * assert!(true);\n\
+         * ```\n\
+         */\n\
+         pub fn summary() -> i64 { 1 }\n\
+         \n\
+         /// A line document for the next item.\n\
+         ///\n\
+         /// ```\n\
+         /// assert!(true);\n\
+         /// ```\n\
+         /** A second document for the same item. */\n\
+         pub fn both() -> i64 { 2 }\n",
+    )
+    .expect("the crate");
+    let (code, stdout, stderr) = run(&[
+        "--edition=2024".as_ref(),
+        "--test".as_ref(),
+        dir.join("g.rs").as_os_str(),
+        "--test-run-directory".as_ref(),
+        dir.as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "both documents run:\n{stderr}{stdout}");
+    assert!(stdout.contains("running 2 tests"), "one row each:\n{stdout}");
+    // `/** Summary.` puts the fence on physical line 3 and rustdoc reports 3.
+    assert!(stdout.contains(" - summary (line 3) ... ok"), "an opener with content keeps the physical line:\n{stdout}");
+    // The `///` block's row names the item, not a `-`: the scan walks past the
+    // `/** */` document that follows it.
+    assert!(stdout.contains(" - both (line 11) ... ok"), "a following block document does not lose the name:\n{stdout}");
     let _ = std::fs::remove_dir_all(&dir);
 }
