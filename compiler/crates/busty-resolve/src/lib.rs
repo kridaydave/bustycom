@@ -4416,7 +4416,7 @@ fn register_module(
 const CORE_FLOOR: &[&str] = &[
     "any", "alloc", "array", "ascii", "borrow", "boxed", "cell", "char", "clone", "cmp", "convert", "ffi", "fmt",
     "hash", "hint", "iter", "marker", "mem", "num", "ops", "option", "ptr", "result", "slice", "str", "string",
-    "sync", "task", "vec",
+    "sync", "task", "vec", "f32", "f64", "time", "net",
 ];
 
 /// The modules of `std` this build ships. `std` re-exports every `core` module
@@ -4427,7 +4427,7 @@ const STD_FLOOR: &[&str] = &[
     "any", "alloc", "array", "ascii", "borrow", "boxed", "cell", "char", "clone", "cmp", "collections", "convert",
     "env", "error", "ffi", "fmt", "fs", "hash", "hint", "io", "iter", "marker", "mem", "net", "num", "ops", "os",
     "option", "panic", "path", "prelude", "process", "ptr", "result", "slice", "str", "string", "sync", "task",
-    "thread", "time", "vec",
+    "thread", "time", "vec", "f32", "f64",
 ];
 
 /// Register the shipped `core` and `std` modules.
