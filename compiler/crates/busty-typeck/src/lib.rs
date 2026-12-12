@@ -3510,9 +3510,12 @@ impl<'a> Checker<'a> {
                 for (one, other) in left_args.iter().zip(right_args.iter()) {
                     self.unify(*one, *other)?;
                 }
-                // The applied row is the one that keeps its arguments: answering
-                // the specialised def would drop what just agreed.
-                Some(Ty::App(app))
+                // The specialised def is the spelling the rest of the checker
+                // substitutes through, so it is the answer: an applied row keeps
+                // its arguments too, but nothing rewrites through it, and
+                // answering it left `make::<T>`'s payload holding the parameter
+                // it was supposed to have replaced.
+                Some(Ty::Adt(a))
             }
             // Two tuples agree when their members do, and the joined tuple is a
             // row of the joined members: a member spelled two ways — `Result`
