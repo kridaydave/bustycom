@@ -17987,6 +17987,25 @@ self.function_item_of(segments)
                 {
                     return self.check_none(expected, span);
                 }
+                // A type name where a value is expected is rustc's E0423 ("expected
+                // value, found type `P`"), not a body the checker drops: a
+                // single-segment path naming a type and no value is exactly that
+                // mistake, in every value position -- `let x = P;`, `P(1)`, `P.field`,
+                // an argument, an operand -- because each reaches this arm. Firing
+                // here is what keeps BUSTY001 ("body dropped with no diagnostic")
+                // unreachable from a program that parses.
+                if segments.len() == 1
+                    && self.lookup_local(&segments[0]).is_none()
+                    && self.res.lookup_value(self.store, self.module, &segments[0]).is_none()
+                    && self.res.lookup_type(self.store, self.module, &segments[0]).is_some()
+                {
+                    self.diags.error(
+                        Code::EXPECTED_VALUE_FOUND_ENUM,
+                        span,
+                        format!("expected value, found type `{}`", segments[0]),
+                    );
+                    return Err(());
+                }
                 if segments.len() > 1 {
                     // `tables::TABLE`: another module's constant, materialised for
                     // this body like a bare one.
