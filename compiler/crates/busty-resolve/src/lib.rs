@@ -4141,7 +4141,7 @@ fn register_items<'a>(
             (ItemData::Struct(s), def_kind::STRUCT) => {
                 let shape = Shape::Struct { fields: s.fields.len() };
                 if judge_attrs(&s.attrs, shape, item.span, &s.name, diags)
-                    && structure_is_plain(&s.generics, s.where_clause, item.span, diags)
+                    && structure_is_plain(&s.generics, item.span, diags)
                 {
                     register_type_name(store, res, module, def, &s.name, &s.visibility, item.span, diags);
                     if s.style == FieldsStyle::Unit {
@@ -4157,7 +4157,7 @@ fn register_items<'a>(
                 // variants, and a name it does not went to the proc-macro path and
                 // was refused there if it could not be answered.
                 if judge_attrs(&e.attrs, Shape::Enum, item.span, &e.name, diags)
-                    && structure_is_plain(&e.generics, e.where_clause, item.span, diags)
+                    && structure_is_plain(&e.generics, item.span, diags)
                 {
                     register_type_name(store, res, module, def, &e.name, &e.visibility, item.span, diags);
                     res.enum_variants.push((def, e.variants.iter().map(|variant| variant.name.clone()).collect()));
@@ -6563,8 +6563,12 @@ pub fn register(
                 }
                 None => None,
             },
-            PendingItem::Struct(s) => generic_params(store, &mut res, *module, &s.generics, None, false, diags),
-            PendingItem::Enum(e) => generic_params(store, &mut res, *module, &e.generics, None, false, diags),
+            // A struct's or an enum's parameters, with its `where` clause folded
+            // into them: `struct S<T> where T: Show` constrains `T` exactly as
+            // `struct S<T: Show>` does, and a clause about something that is not
+            // a parameter is refused by name, as a function's is.
+            PendingItem::Struct(s) => adt_params(store, &mut res, *module, &s.generics, diags),
+            PendingItem::Enum(e) => adt_params(store, &mut res, *module, &e.generics, diags),
             // A trait's parameter list is `Self` first and then what it declared:
             // `trait Carrier<K: Kernel>` has two, and a method's signature names
             // them by those positions. A declaration this build cannot read has
@@ -7511,24 +7515,19 @@ fn reference_pointee(ty: Ty) -> bool {
     )
 }
 
-/// The refusals every struct and enum shares: a `where` clause, a parameter kind
-/// this build does not implement, and an attribute. A derive is not one of them:
-/// the expansion phase runs the macro and refuses what it cannot host. Each
-/// changes what the declaration means — a derive writes an `impl`, a `cfg`
-/// decides whether the item exists at all — so each is a refusal by name rather
-/// than a dropped fact.
-fn structure_is_plain(
-    generics: &busty_syntax::GenericsTree,
-    where_clause: bool,
-    span: Span,
-    diags: &mut Diags,
-) -> bool {
+/// The refusals every struct and enum shares: a parameter kind this build does
+/// not implement, and an attribute. A derive is not one of them: the expansion
+/// phase runs the macro and refuses what it cannot host. Each changes what the
+/// declaration means — a derive writes an `impl`, a `cfg` decides whether the
+/// item exists at all — so each is a refusal by name rather than a dropped fact.
+///
+/// A `where` clause is not one either: it is folded into the parameter rows at
+/// pass 2 by [`where_bounds`], the way a function's is, so `struct S<T> where T:
+/// Show` constrains `T` exactly as `struct S<T: Show>` does. A clause whose
+/// subject is not a parameter is refused there, by name.
+fn structure_is_plain(generics: &busty_syntax::GenericsTree, span: Span, diags: &mut Diags) -> bool {
     if let Some(text) = &generics.unsupported {
         refusal(diags, span, text);
-        return false;
-    }
-    if where_clause {
-        refusal(diags, span, "a `where` clause");
         return false;
     }
     true
@@ -8005,7 +8004,7 @@ fn where_bounds(
             WhereTarget::Param(name) => match params.iter().position(|param| &param.name == name) {
                 Some(index) => index,
                 None => {
-                    refusal(diags, *span, &format!("a `where` clause on `{name}`, which is not a parameter of the item"));
+                    refusal(diags, *span, &format!("a `where` clause on `{name}`, which is not a parameter of the item,"));
                     return None;
                 }
             },
@@ -8051,6 +8050,25 @@ fn where_bounds(
         params[index].applied = applied;
     }
     Some(())
+}
+
+/// A struct's or an enum's parameter list, with its `where` clause folded in.
+/// The folded bound lives in the parameter row, which is what every later
+/// question about the type reads: a field's type, a body's instantiation, and
+/// the check an instantiation runs against these bounds, so `struct S<T> where
+/// T: Show` is judged exactly as `struct S<T: Show>` is. A clause this build
+/// cannot fold has already been refused by name; the parameters stay registered
+/// so the fields below name one mistake rather than a second one about them.
+fn adt_params(
+    store: &mut Store,
+    res: &mut Resolution,
+    module: ModuleId,
+    generics: &busty_syntax::GenericsTree,
+    diags: &mut Diags,
+) -> Option<Vec<GenericParam>> {
+    let mut params = generic_params(store, res, module, generics, None, false, diags)?;
+    where_bounds(store, res, module, generics, &mut params, None, diags);
+    Some(params)
 }
 
 /// Key one value name, refusing a second definition of it in the crate (E0428).

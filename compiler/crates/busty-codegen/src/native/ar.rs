@@ -189,11 +189,13 @@ pub fn archive_files_to(out: &std::path::Path, members: &[MemberRef<'_>]) -> std
 /// per item that is 4.9 MB at `tier:100k` (42,353 members, 116 MB of archive),
 /// resident from the first item to the link and therefore at the item pass's
 /// peak. Instead each append writes a record beside the payload — the member's
-/// name, its symbol count and its symbols, NUL-terminated — to a scratch stream
-/// that `finish_into` appends to the pack itself, and the tables are read back
-/// out of the pack in one sequential pass each. What stays resident is
-/// `members` (8 B a member: where its payload starts and how long it is), the
-/// three totals the index size is computed from, and two reusable buffers.
+/// name, its symbol count, its payload length and its symbols, NUL-terminated —
+/// to a scratch stream that `finish_into` appends to the pack itself, and the
+/// tables are read back out of the pack in one sequential pass each. What stays
+/// resident is a member *count*, the three totals the index size is computed
+/// from, and two reusable buffers: the per-member offset table this used to hold
+/// is derived in `finish_into` from the records, where it is needed for the
+/// length of one pass rather than for the length of the compile.
 pub struct PackWriter {
     writer: Option<BufWriter<std::fs::File>>,
     /// The record stream: one temp file beside the pack while the pass runs,
@@ -201,8 +203,11 @@ pub struct PackWriter {
     meta: Option<BufWriter<std::fs::File>>,
     path: std::path::PathBuf,
     meta_path: std::path::PathBuf,
-    /// Where each member's payload starts in the pack, and how long it is.
-    members: Vec<(u32, u32)>,
+    /// How many members have been appended. Their payload offsets and lengths
+    /// are not kept here: each member's length is in its record, and
+    /// `finish_into` derives the offsets from those in one pass.
+    count: u32,
+    /// Where the next payload goes, which is also where the records start.
     payload_len: u64,
     /// `Σ(name length + 2)` over the members: the size of the `//` table.
     names_total: u64,
@@ -214,9 +219,9 @@ pub struct PackWriter {
     record: Vec<u8>,
 }
 
-/// One record's header: total length, name length, symbol count. The name and
-/// the NUL-terminated symbols follow.
-const RECORD_HEADER: usize = 12;
+/// One record's header: total length, name length, symbol count, payload length.
+/// The name and the NUL-terminated symbols follow.
+const RECORD_HEADER: usize = 16;
 
 impl PackWriter {
     /// A pack file unique to this process and call, inside `dir` (created
@@ -236,7 +241,7 @@ impl PackWriter {
             meta: Some(BufWriter::with_capacity(64 * 1024, meta)),
             path,
             meta_path,
-            members: Vec::new(),
+            count: 0,
             payload_len: 0,
             names_total: 0,
             sym_total: 0,
@@ -248,7 +253,7 @@ impl PackWriter {
 
     pub fn path(&self) -> &std::path::Path { &self.path }
 
-    pub fn member_count(&self) -> usize { self.members.len() }
+    pub fn member_count(&self) -> usize { self.count as usize }
 
     /// Harvest `bytes`' symbols, write this member's record and append the
     /// payload to the pack. The record carries the name and the symbols, so the
@@ -262,6 +267,7 @@ impl PackWriter {
         self.record.extend_from_slice(&(record_len as u32).to_le_bytes());
         self.record.extend_from_slice(&(name.len() as u32).to_le_bytes());
         self.record.extend_from_slice(&(symbols.len() as u32).to_le_bytes());
+        self.record.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
         self.record.extend_from_slice(name.as_bytes());
         for symbol in &symbols {
             self.record.extend_from_slice(symbol.as_bytes());
@@ -272,7 +278,7 @@ impl PackWriter {
         self.names_total += name.len() as u64 + 2;
         self.sym_total += symbols.len() as u32;
         self.sym_bytes_total += symbols_len as u64;
-        self.members.push((self.payload_len as u32, bytes.len() as u32));
+        self.count += 1;
         self.payload_len += bytes.len() as u64;
         self.writer.as_mut().expect("pack writer open").write_all(bytes)
     }
@@ -315,24 +321,34 @@ impl PackWriter {
         let mut off = 8u64;
         if has_index { off += 60 + index_data_len + index_data_len % 2; }
         if self.needs_strtab { off += 60 + self.names_total + self.names_total % 2; }
-        let mut member_offsets: Vec<u32> = Vec::with_capacity(self.members.len());
-        for &(_, size) in &self.members {
-            member_offsets.push(off as u32);
-            off += 60 + size as u64 + (size as u64 % 2);
+        let count = self.count as usize;
+        // The offsets are derived here, from the records, rather than kept for the
+        // length of the compile: `off` accumulates exactly what each member's header
+        // and payload take, and the length is one record read apiece.
+        let mut member_offsets: Vec<u32> = Vec::with_capacity(count);
+        {
+            let mut read = Records::open(&self.path, records_at)?;
+            let mut record = Vec::new();
+            for _ in 0..count {
+                let Some(view) = read.next(&mut record)? else { break };
+                member_offsets.push(off as u32);
+                let size = view.payload_len as u64;
+                off += 60 + size + (size % 2);
+            }
         }
         if has_index {
             writer.write_all(&header("/", index_data_len as usize, 0))?;
             writer.write_all(&(self.sym_total).to_be_bytes())?;
             let mut read = Records::open(&self.path, records_at)?;
             let mut record = Vec::new();
-            for (i, _) in self.members.iter().enumerate() {
+            for offset in &member_offsets {
                 let Some(view) = read.next(&mut record)? else { break };
                 for _ in 0..view.symbols {
-                    writer.write_all(&member_offsets[i].to_be_bytes())?;
+                    writer.write_all(&offset.to_be_bytes())?;
                 }
             }
             let mut read = Records::open(&self.path, records_at)?;
-            for _ in 0..self.members.len() {
+            for _ in 0..count {
                 let Some(view) = read.next(&mut record)? else { break };
                 for symbol in view.symbol_names() {
                     writer.write_all(symbol)?;
@@ -345,7 +361,7 @@ impl PackWriter {
             writer.write_all(&header("//", self.names_total as usize, 0))?;
             let mut read = Records::open(&self.path, records_at)?;
             let mut record = Vec::new();
-            for _ in 0..self.members.len() {
+            for _ in 0..count {
                 let Some(view) = read.next(&mut record)? else { break };
                 writer.write_all(view.name())?;
                 writer.write_all(b"/\n")?;
@@ -359,8 +375,9 @@ impl PackWriter {
         let mut read = Records::open(&self.path, records_at)?;
         let mut record = Vec::new();
         let mut name_off = 0usize;
-        for &(_, size) in &self.members {
+        for _ in 0..count {
             let Some(view) = read.next(&mut record)? else { break };
+            let size = view.payload_len as u64;
             let field = match self.needs_strtab {
                 true => format!("/{name_off}"),
                 false => format!("{}/", std::str::from_utf8(view.name()).unwrap_or_default()),
@@ -402,10 +419,11 @@ impl Records {
         let record_len = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
         let name_len = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as usize;
         let symbols = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+        let payload_len = u32::from_le_bytes(buf[12..16].try_into().unwrap());
         if record_len < RECORD_HEADER + name_len { return Ok(None); }
         buf.resize(record_len, 0);
         self.file.read_exact(&mut buf[RECORD_HEADER..])?;
-        Ok(Some(RecordView { bytes: buf, name_len, symbols }))
+        Ok(Some(RecordView { bytes: buf, name_len, symbols, payload_len }))
     }
 }
 
@@ -414,6 +432,8 @@ struct RecordView<'a> {
     bytes: &'a [u8],
     name_len: usize,
     symbols: u32,
+    /// How many bytes this member's payload takes in the pack.
+    payload_len: u32,
 }
 
 impl<'a> RecordView<'a> {

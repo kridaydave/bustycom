@@ -41,4 +41,5 @@ distance.txt
 
 # gate_lanes.sh and the compiler-slice script write these into the checkout.
 lane-*.log
+lane-exit.tsv
 /slice-stamps.json
