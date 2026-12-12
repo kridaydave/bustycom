@@ -1,5 +1,6 @@
 /* The runtime leaves `std`'s surface needs and no source body can write:
- * float formatting, `str::replace`, and the checkpoint `catch_unwind` arms.
+ * float formatting, the format-specifier leaves, `str::replace`, and the
+ * checkpoint `catch_unwind` arms.
  *
  * Compiled by the same `cc` the link step already requires and linked into
  * every binary, exactly as `hashmap_runtime.c` is. Everything here is a leaf:
@@ -7,17 +8,19 @@
  *
  * Floats follow rustc's rule, which is shortest round-trip digits laid out
  * two ways. The digits are the shortest decimal that reads back to the same
- * bits: `snprintf` with `%.*g` at the smallest precision that round-trips
- * through `strtod` (9 digits suffice for an `f32`, 17 for an `f64`, and the
- * values `%.17g` cannot spell — subnormals — are reached by the same search
- * because `strtod` is correctly rounded). `ryu` would find the same digits;
- * the search finds them by asking the library, which is slower per print and
- * correct by construction. `Display` writes those digits as a full decimal
- * with no exponent and no trailing `.0`; `Debug` writes exponent form when
- * the decimal exponent is at least 16 or at most -5 (and the value is not
- * zero), and otherwise the full decimal with `.0` appended when it carries
- * no fraction. `NaN`, `inf` and `-inf` spell themselves in both, and the
- * sign of `-0.0` survives in both.
+ * bits: the value's exact expansion — `%.800e`, which for a double is its own
+ * digits and then padding, since the longest one is 751 — rounded at one, two,
+ * three … significant digits until the result reads back through `strtod` (9
+ * digits suffice for an `f32`, 17 for an `f64`). Ties round away from zero,
+ * the direction Rust's search takes and `%g`'s round-half-to-even does not.
+ * `ryu` would find the same digits; this finds them by asking the library for
+ * the expansion and rounding it here, which is slower per print and correct by
+ * construction. `Display` writes those digits as a full decimal with no
+ * exponent and no trailing `.0`; `Debug` writes exponent form when the decimal
+ * exponent is at least 16 or at most -5 (and the value is not zero), and
+ * otherwise the full decimal with `.0` appended when it carries no fraction.
+ * `NaN`, `inf` and `-inf` spell themselves in both, and the sign of `-0.0`
+ * survives in both.
  *
  * `malloc` failure writes one line to stderr and exits 101, rustc's
  * allocation-failure status, as the map runtime does.
@@ -50,40 +53,19 @@ static void *busty_std_alloc(size_t bytes) {
 
 /* ------------------------------------------------------------------ floats */
 
-/* The shortest digit string that round-trips, as `digits` (no sign, no dot)
- * and `exp10`, the decimal exponent of the first digit: value is
- * digits[0].digits[1..] * 10^exp10. A shortest `1e20` is digits "1" with
- * exp10 20. Zero answers digits "0", exp10 0. */
-static void busty_shortest_digits(double value, int is_f32, char *digits, int *ndigits, int *exp10) {
-    char buf[64];
-    int prec_max = is_f32 ? 9 : 17;
-    for (int prec = 1; prec <= prec_max; prec++) {
-        snprintf(buf, sizeof buf, "%.*g", prec, value);
-        char *end = NULL;
-        double back = strtod(buf, &end);
-        int same;
-        if (is_f32) {
-            float a = (float)value;
-            float b = (float)back;
-            uint32_t ua, ub;
-            memcpy(&ua, &a, sizeof ua);
-            memcpy(&ub, &b, sizeof ub);
-            same = ua == ub;
-        } else {
-            uint64_t ua, ub;
-            memcpy(&ua, &value, sizeof ua);
-            memcpy(&ub, &back, sizeof ub);
-            same = ua == ub;
-        }
-        if (same) {
-            break;
-        }
-    }
-    /* `buf` is `%g` output: digits, an optional dot, an optional exponent. */
+/* The exact decimal expansion of a finite, non-zero value: `digits` (no sign,
+ * no point), `*ndigits` significant digits, and `*exp10`, the decimal exponent
+ * of the first digit. Both `NaN` and `inf` are spelled before any caller asks
+ * for digits, and zero before any caller asks for a shortest form.
+ *
+ * A double's expansion is finite, and the longest one — `2^-1074`'s — is 751
+ * significant digits, so the 800 the `%e` asks for can never round: what is
+ * left in `buf` is the value's own digits and then padding zeros. */
+static void busty_exact_digits(double value, char *digits, int *ndigits, int *exp10) {
+    char buf[840];
+    snprintf(buf, sizeof buf, "%.800e", value);
     int n = 0;
     int exp = 0;
-    int seen_dot = 0;
-    int frac_digits = 0;
     for (char *p = buf; *p != '\0'; p++) {
         if (*p == '-') {
             continue;
@@ -93,28 +75,110 @@ static void busty_shortest_digits(double value, int is_f32, char *digits, int *n
             break;
         }
         if (*p == '.') {
-            seen_dot = 1;
             continue;
         }
         digits[n++] = *p;
-        if (seen_dot) {
-            frac_digits++;
-        }
-    }
-    /* value = digits * 10^(exp - frac_digits); the first digit sits at
-     * exp10 = exp + (position of the point)... normalise: strip leading
-     * zeros (only `0` itself has any), then the first digit's place is
-     * (n - 1 + exp - frac_digits). */
-    while (n > 1 && digits[0] == '0') {
-        memmove(digits, digits + 1, (size_t)(n - 1));
-        n--;
     }
     while (n > 1 && digits[n - 1] == '0') {
         n--;
     }
     *ndigits = n;
-    *exp10 = (n - 1) + exp - frac_digits;
+    *exp10 = exp;
     digits[n] = '\0';
+}
+
+/* `digits` × 10^exp10 rounded to `p` significant digits, ties away from zero.
+ *
+ * Away from zero is the rule Rust's shortest-digit search uses and the one
+ * `%g` does not: an `f32` holding 1543608.25 is `1543608.3` in rustc and
+ * `1543608.2` under round-half-to-even, because at that digit it is exactly
+ * half way between the two shortest forms. Trailing zeros are stripped, so the
+ * answer is a shortest form for its own rounding. */
+static void busty_round_digits(const char *digits, int ndigits, int exp10, int p, char *out, int *out_ndigits, int *out_exp10) {
+    if (p > ndigits) {
+        p = ndigits;
+    }
+    int up = ndigits > p && digits[p] >= '5';
+    for (int i = 0; i < p; i++) {
+        out[i] = digits[i];
+    }
+    int n = p;
+    if (up) {
+        int i = n - 1;
+        while (i >= 0 && out[i] == '9') {
+            out[i] = '0';
+            i--;
+        }
+        if (i < 0) {
+            /* every kept digit carried: 9.99 rounded to two is 10, one place up */
+            memmove(out + 1, out, (size_t)n);
+            out[0] = '1';
+            n++;
+            exp10++;
+        } else {
+            out[i] = (char)(out[i] + 1);
+        }
+    }
+    while (n > 1 && out[n - 1] == '0') {
+        n--;
+    }
+    *out_ndigits = n;
+    *out_exp10 = exp10;
+}
+
+/* Whether `digits` × 10^exp10 reads back as `value`. `strtod` is correctly
+ * rounded, so the test is the conversion the compiler itself would make. */
+static int busty_round_trips(const char *digits, int ndigits, int exp10, double value, int is_f32) {
+    char text[860];
+    int n = 0;
+    for (int i = 0; i < ndigits; i++) {
+        text[n++] = digits[i];
+    }
+    n += snprintf(text + n, sizeof text - (size_t)n, "e%d", exp10 - (ndigits - 1));
+    char *end = NULL;
+    double back = strtod(text, &end);
+    if (is_f32) {
+        float a = (float)value;
+        float b = (float)back;
+        uint32_t ua, ub;
+        memcpy(&ua, &a, sizeof ua);
+        memcpy(&ub, &b, sizeof ub);
+        return ua == ub;
+    }
+    uint64_t ua, ub;
+    memcpy(&ua, &value, sizeof ua);
+    memcpy(&ub, &back, sizeof ub);
+    return ua == ub;
+}
+
+/* The shortest digit string that round-trips, as `digits` (no sign, no dot)
+ * and `exp10`, the decimal exponent of the first digit: value is
+ * digits[0].digits[1..] * 10^exp10. A shortest `1e20` is digits "1" with
+ * exp10 20.
+ *
+ * The digits are the value's exact expansion rounded at one, two, three …
+ * significant digits until the result reads back — the nearest form of that
+ * length, and no shorter form round-trips when the nearest one does not. 9
+ * digits suffice for an `f32` and 17 for an `f64`. */
+static void busty_shortest_digits(double value, int is_f32, char *digits, int *ndigits, int *exp10) {
+    char exact[840];
+    int exact_len = 0;
+    int exact_exp = 0;
+    busty_exact_digits(value, exact, &exact_len, &exact_exp);
+    int prec_max = is_f32 ? 9 : 17;
+    char rounded[840];
+    int n = 0;
+    int e = 0;
+    for (int p = 1; p <= prec_max; p++) {
+        busty_round_digits(exact, exact_len, exact_exp, p, rounded, &n, &e);
+        if (busty_round_trips(rounded, n, e, value, is_f32)) {
+            break;
+        }
+    }
+    memcpy(digits, rounded, (size_t)n);
+    digits[n] = '\0';
+    *ndigits = n;
+    *exp10 = e;
 }
 
 /* Write the digits as a full decimal: `digits`, the point `exp10 + 1` places
@@ -285,6 +349,353 @@ size_t busty_fmt_f32_debug(const float *value, char *out) {
         return at;
     }
     return at + busty_write_debug((double)mag, 1, out + at);
+}
+
+/* ------------------------------------------------------- format specifiers */
+
+/* One placeholder's flags, laid by the compiler for the leaves below: the same
+ * eleven fields for every type, so a caller builds one record per placeholder
+ * and each leaf reads only the fields its type can use.
+ *
+ * `width` and `precision` are counts, or -1 when the format string named
+ * neither. `fill` is the pad byte, read only when `width` is set. `align` is 0
+ * when the format named none and then the type picks the default (right for
+ * numbers, left for text), or 1 for `<`, 2 for `>`, 3 for `^`. `sign` is 1 for
+ * `+` and 2 for ` ` (a space where a sign would be). `alt` is the `#` flag,
+ * which adds `0x`/`0o`/`0b` to a radix other than ten. `radix` is 10 unless the
+ * placeholder named `x`, `X`, `b` or `o`. `upper` uppercases the digits above
+ * nine and an exponent's `e`. `exp` selects exponent form for a float, `debug`
+ * the `?` rendering. */
+typedef struct {
+    int32_t width;
+    int32_t precision;
+    int32_t fill;
+    int32_t align;
+    int32_t sign;
+    int32_t alt;
+    int32_t zero;
+    int32_t radix;
+    int32_t upper;
+    int32_t exp;
+    int32_t debug;
+} busty_spec;
+
+/* The most fraction digits the leaves lay out; `snprintf` below is given this
+ * much room per number. rustc allows any precision, and past this the exact
+ * decimal of a double is still finite, but no case this build writes asks for
+ * more than a few dozen. */
+#define BUSTY_SPEC_PRECISION 400
+
+/* The room one number's own digits take: the 309 of a finite double's integer
+ * part, plus the fraction cap above, plus a point. */
+#define BUSTY_SPEC_DIGITS (BUSTY_SPEC_PRECISION + 400)
+
+/* How many characters `text` holds: a byte that is not a continuation byte
+ * starts one. */
+static size_t busty_utf8_len(const char *text, size_t len) {
+    size_t count = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (((unsigned char)text[i] & 0xC0) != 0x80) {
+            count++;
+        }
+    }
+    return count;
+}
+
+/* The byte at which the `n`th character of `text` starts, or `len` when the
+ * text holds fewer than that many. A precision spec truncates a string on a
+ * character boundary, as rustc's does. */
+static size_t busty_utf8_at(const char *text, size_t len, size_t n) {
+    size_t seen = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (((unsigned char)text[i] & 0xC0) != 0x80) {
+            if (seen == n) {
+                return i;
+            }
+            seen++;
+        }
+    }
+    return len;
+}
+
+/* Lay `prefix` + `body` out at the placeholder's width and answer the block
+ * holding it, with its length in `*out_len`. Padding is `spec->fill` (a space
+ * unless the format said otherwise) on the side `spec->align` names, or on the
+ * side `default_right` names when the format named none.
+ *
+ * The `0` flag is sign-aware and belongs to numbers only (`numeric`): it puts
+ * zeros between the prefix and the body rather than fill on one side, and it
+ * answers only when the format named no alignment, because an explicit
+ * alignment and `{:0N}` are two different requests — rustc's rule, and the one
+ * that makes `{:08}` on -5 spell `-0000005` while `{:>08}` pads as a string.
+ *
+ * An answer is always a fresh block; the caller appends it and frees it. */
+static char *busty_spec_pad(
+    const char *prefix,
+    size_t prefix_len,
+    const char *body,
+    size_t body_len,
+    size_t columns,
+    const busty_spec *spec,
+    int default_right,
+    int numeric,
+    size_t *out_len
+) {
+    size_t total = prefix_len + body_len;
+    /* The width counts columns, not bytes: rustc's `pad` measures a string in
+     * characters, so a two-byte character is one column. A number's columns are
+     * its bytes, and its caller says so. */
+    size_t filled = columns;
+    size_t width = spec->width > 0 ? (size_t)spec->width : 0;
+    char *out = NULL;
+    if (width <= filled) {
+        out = (char *)busty_std_alloc(total);
+        memcpy(out, prefix, prefix_len);
+        memcpy(out + prefix_len, body, body_len);
+        *out_len = total;
+        return out;
+    }
+    size_t pad = width - filled;
+    out = (char *)busty_std_alloc(total + pad);
+    size_t at = 0;
+    if (numeric && spec->zero) {
+        memcpy(out, prefix, prefix_len);
+        at = prefix_len;
+        memset(out + at, '0', pad);
+        at += pad;
+        memcpy(out + at, body, body_len);
+        at += body_len;
+        *out_len = at;
+        return out;
+    }
+    int align = spec->align != 0 ? spec->align : (default_right ? 2 : 1);
+    char fill = (char)spec->fill;
+    size_t before = align == 1 ? 0 : align == 2 ? pad : pad / 2;
+    size_t after = pad - before;
+    memset(out + at, fill, before);
+    at += before;
+    memcpy(out + at, prefix, prefix_len);
+    at += prefix_len;
+    memcpy(out + at, body, body_len);
+    at += body_len;
+    memset(out + at, fill, after);
+    at += after;
+    *out_len = at;
+    return out;
+}
+
+/* The digits of `magnitude` in the placeholder's radix, uppercase past nine
+ * when the format asked, written into `digits` from its end: the answer is the
+ * first digit. `digits` must hold 65 bytes, binary `u64::MAX` being 64. */
+static const char *busty_spec_digits(uint64_t magnitude, const busty_spec *spec, char *digits, size_t *ndigits) {
+    int radix = spec->radix == 0 ? 10 : spec->radix;
+    char *at = digits + 72;
+    if (magnitude == 0) {
+        *--at = '0';
+    }
+    while (magnitude != 0) {
+        unsigned digit = (unsigned)(magnitude % (uint64_t)radix);
+        *--at = (char)(digit < 10 ? '0' + digit : (spec->upper ? 'A' : 'a') + (digit - 10));
+        magnitude /= (uint64_t)radix;
+    }
+    *ndigits = (size_t)(digits + 72 - at);
+    return at;
+}
+
+/* A whole number at the placeholder's flags: `magnitude` with `negative` its
+ * sign. A radix other than ten is printed as an unsigned value — rustc's
+ * `LowerHex` on a signed integer writes the type's two's complement — so a
+ * caller passing one passes `negative` clear and the value already read at the
+ * type's own width. */
+static const char *busty_spec_integer(uint64_t magnitude, int negative, const busty_spec *spec, size_t *out_len) {
+    char digits[72];
+    size_t ndigits = 0;
+    const char *body = busty_spec_digits(magnitude, spec, digits, &ndigits);
+    char prefix[3];
+    size_t prefix_len = 0;
+    if (negative) {
+        prefix[prefix_len++] = '-';
+    } else if (spec->sign == 1) {
+        prefix[prefix_len++] = '+';
+    }
+    if (spec->alt && spec->radix != 0 && spec->radix != 10) {
+        /* The prefix is lowercase whatever the digits' case: rustc writes
+         * `{:#X}` of 255 as `0xFF`. */
+        prefix[prefix_len++] = '0';
+        prefix[prefix_len++] = spec->radix == 16 ? 'x' : spec->radix == 2 ? 'b' : 'o';
+    }
+    return busty_spec_pad(prefix, prefix_len, body, ndigits, prefix_len + ndigits, spec, 1, 1, out_len);
+}
+
+/* `i64` at a placeholder's flags. Precision does not reach an integer: rustc's
+ * `pad_integral` has no use for it, so `{:.2}` on 5 is `5`. */
+const char *busty_fmt_i64_spec(int64_t value, size_t *out_len, const busty_spec *spec) {
+    if (value < 0) {
+        return busty_spec_integer((uint64_t)0 - (uint64_t)value, 1, spec, out_len);
+    }
+    return busty_spec_integer((uint64_t)value, 0, spec, out_len);
+}
+
+/* `u64` at a placeholder's flags. */
+const char *busty_fmt_u64_spec(uint64_t value, size_t *out_len, const busty_spec *spec) {
+    return busty_spec_integer(value, 0, spec, out_len);
+}
+
+/* The body of a finite, non-negative float at the placeholder's flags: the
+ * shortest digits that read back when no precision is named, or exactly
+ * `precision` fraction digits when one is (`snprintf` rounds correctly for the
+ * binary value, which is the rounding rustc's own algorithm does), in exponent
+ * form when `spec->exp` is set and plain otherwise. `debug` appends `.0` to a
+ * whole number and takes exponent form past a decimal exponent of 15, which is
+ * the shape `{:?}` has. */
+static size_t busty_spec_float_body(double mag, int is_f32, const busty_spec *spec, int debug, char *out) {
+    int precision = spec->precision;
+    if (precision > BUSTY_SPEC_PRECISION) {
+        precision = BUSTY_SPEC_PRECISION;
+    }
+    if (spec->exp) {
+        char letter = spec->upper ? 'E' : 'e';
+        size_t at = 0;
+        if (precision >= 0) {
+            int written = snprintf(out, BUSTY_SPEC_DIGITS, "%.*e", precision, mag);
+            at = written < 0 ? 0 : (size_t)written;
+        } else {
+            char digits[32];
+            int ndigits = 0;
+            int exp10 = 0;
+            busty_shortest_digits(mag, is_f32, digits, &ndigits, &exp10);
+            out[at++] = digits[0];
+            if (ndigits > 1) {
+                out[at++] = '.';
+                for (int i = 1; i < ndigits; i++) {
+                    out[at++] = digits[i];
+                }
+            }
+            out[at++] = letter;
+            at += (size_t)snprintf(out + at, 16, "%d", exp10);
+            return at;
+        }
+        /* `snprintf` writes `1.23e+04`; rustc writes `1.23e4` — no sign on a
+         * non-negative exponent, no leading zeros. */
+        char *mark = strchr(out, 'e');
+        if (mark != NULL) {
+            int exp = atoi(mark + 1);
+            char *to = mark;
+            *to++ = letter;
+            if (exp < 0) {
+                *to++ = '-';
+                exp = -exp;
+            }
+            to += (size_t)snprintf(to, 16, "%d", exp);
+            at = (size_t)(to - out);
+        }
+        return at;
+    }
+    if (precision >= 0) {
+        int written = snprintf(out, BUSTY_SPEC_DIGITS, "%.*f", precision, mag);
+        return written < 0 ? 0 : (size_t)written;
+    }
+    char digits[32];
+    int ndigits = 0;
+    int exp10 = 0;
+    busty_shortest_digits(mag, is_f32, digits, &ndigits, &exp10);
+    if (debug) {
+        return busty_write_debug(mag, is_f32, out);
+    }
+    return busty_write_plain(digits, ndigits, exp10, 0, out);
+}
+
+/* A float at the placeholder's flags, `value` already absolute: the sign and
+ * the `NaN`/`inf` spellings first, then the digits, then the padding. */
+static const char *busty_spec_float(double value, int is_f32, const busty_spec *spec, size_t *out_len) {
+    char body[BUSTY_SPEC_DIGITS];
+    if (isnan(value)) {
+        memcpy(body, "NaN", 3);
+        return busty_spec_pad("", 0, body, 3, 3, spec, 1, 1, out_len);
+    }
+    char prefix[1];
+    size_t prefix_len = 0;
+    if (signbit(value)) {
+        prefix[prefix_len++] = '-';
+    } else if (spec->sign == 1) {
+        prefix[prefix_len++] = '+';
+    }
+    if (isinf(value)) {
+        memcpy(body, "inf", 3);
+        return busty_spec_pad(prefix, prefix_len, body, 3, prefix_len + 3, spec, 1, 1, out_len);
+    }
+    size_t body_len = busty_spec_float_body(signbit(value) ? -value : value, is_f32, spec, spec->debug, body);
+    return busty_spec_pad(prefix, prefix_len, body, body_len, prefix_len + body_len, spec, 1, 1, out_len);
+}
+
+/* `f64` at a placeholder's flags. */
+const char *busty_fmt_f64_spec(const double *value, size_t *out_len, const busty_spec *spec) {
+    return busty_spec_float(*value, 0, spec, out_len);
+}
+
+/* `f32` at a placeholder's flags. */
+const char *busty_fmt_f32_spec(const float *value, size_t *out_len, const busty_spec *spec) {
+    return busty_spec_float((double)*value, 1, spec, out_len);
+}
+
+/* The bytes a `{:?}` string writes: a quote, `text` with rustc's `escape_debug`
+ * escapes, a quote. Answers in a fresh block with its length in `*out_len`. */
+static const char *busty_spec_str_quoted(const char *text, size_t len, size_t *out_len) {
+    /* Every byte can become `\u{XX}` — six — and the quotes are two. */
+    size_t cap = len * 6 + 2;
+    char *out = (char *)busty_std_alloc(cap);
+    size_t at = 0;
+    out[at++] = '"';
+    for (size_t i = 0; i < len; i++) {
+        unsigned char byte = (unsigned char)text[i];
+        switch (byte) {
+            case '"': out[at++] = '\\'; out[at++] = '"'; break;
+            case '\\': out[at++] = '\\'; out[at++] = '\\'; break;
+            case '\n': out[at++] = '\\'; out[at++] = 'n'; break;
+            case '\t': out[at++] = '\\'; out[at++] = 't'; break;
+            case '\r': out[at++] = '\\'; out[at++] = 'r'; break;
+            case 0: out[at++] = '\\'; out[at++] = '0'; break;
+            default:
+                if (byte < 32 || byte == 127) {
+                    out[at++] = '\\';
+                    out[at++] = 'u';
+                    out[at++] = '{';
+                    at += (size_t)snprintf(out + at, 8, "%x", byte);
+                    out[at++] = '}';
+                } else {
+                    out[at++] = (char)byte;
+                }
+                break;
+        }
+    }
+    out[at++] = '"';
+    *out_len = at;
+    return out;
+}
+
+/* A string at the placeholder's flags: a precision truncates it to that many
+ * characters, and the width pads what is left, on the left when the format
+ * named no alignment — rustc's default for text. `{:?}` reads neither: rustc's
+ * `Debug` for a string writes the quotes and the escaped bytes itself and never
+ * reaches the formatter's padding, so `{:.2?}` of "abcdef" is the whole string
+ * quoted. */
+const char *busty_fmt_str_spec(const char *text, size_t len, size_t *out_len, const busty_spec *spec) {
+    if (spec->debug) {
+        return busty_spec_str_quoted(text, len, out_len);
+    }
+    size_t shown = spec->precision >= 0 ? busty_utf8_at(text, len, (size_t)spec->precision) : len;
+    return busty_spec_pad("", 0, text, shown, busty_utf8_len(text, shown), spec, 0, 0, out_len);
+}
+
+/* A `bool` at the placeholder's flags: the same two words a string writes, so a
+ * precision truncates `true` to `tru` and a width pads it, and `{:?}` spells
+ * them without the quotes a string's `Debug` adds. rustc's `Display` and `Debug`
+ * for a `bool` both hand the word to the formatter's padding; its `Debug` for a
+ * `str` writes its own quotes and escapes and pads nothing. */
+const char *busty_fmt_bool_spec(int value, size_t *out_len, const busty_spec *spec) {
+    busty_spec plain = *spec;
+    plain.debug = 0;
+    return busty_fmt_str_spec(value ? "true" : "false", value ? 4 : 5, out_len, &plain);
 }
 
 /* ------------------------------------------------------------- `str::replace` */
