@@ -18,15 +18,22 @@ members = [
 # The release binary's own footprint is part of every peak this compiler
 # reports: its mapped text is resident before the first source byte is read,
 # so the floor every rung stands on is the binary's size plus libc. Size
-# optimisations, thin LTO across the workspace, one codegen unit and stripped
+# optimisations, fat LTO across the workspace, one codegen unit and stripped
 # symbols take the release `bustc` from 7.9 MB to about 3.9 MB and the empty
-# crate's peak from 5,772 kB to about 4,680 kB. Panic stays `unwind`: the
-# worker thread's join in `busty-driver`'s `main` is the one place that turns
-# an internal panic into rustc's exit 101, and `panic = "abort"` would trade
-# that for a signal to gain only a few hundred kB.
+# crate's peak from 5,772 kB to about 4,680 kB. Fat rather than thin LTO since
+# the hot crates went to `opt-level = 2`: measured on the tree that grew
+# `bustc` back to 5.1 MB of text (`/usr/bin/time -v`, empty median, 9 reps),
+# fat takes the text to 4.7 MB and the empty peak from 5,064 kB to 4,604 kB
+# with the tier:100k wall unchanged (9.2 s to 9.0 s) — the win is layout as
+# much as size, since an all-`z` thin build at 4.5 MB of text peaks *higher*
+# on the empty crate than the fat one. Panic stays `unwind`: the worker
+# thread's join in `busty-driver`'s `main` is the one place that turns an
+# internal panic into rustc's exit 101, and `panic = "abort"` would trade
+# that for a signal to gain only a few hundred kB (measured: text 3.9 MB,
+# empty median 4,288 kB against 4,488 kB here).
 [profile.release]
 opt-level = "z"
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = "symbols"
 

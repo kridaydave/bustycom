@@ -2337,8 +2337,13 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // through the front end costs about 4 MB, almost all of it the parse's own
     // transient tree — and a program that names nothing in them keeps nothing.
     // A test build writes a harness of its own over this crate, and that harness is
-    // this compiler's source like the preludes are: it forces them.
-    if inv.test || names_the_prelude(s) {
+    // this compiler's source like the preludes are: it forces them. A crate with
+    // no items names nothing either — an empty or comment-only file holds no
+    // item whose resolution could read a prelude row — so the word scan is
+    // skipped for it as well: building that set faults in the preludes' own
+    // text (a few hundred kB of rodata) on the one crate shape that can never
+    // use it, and the empty crate's peak is exactly that faulting.
+    if inv.test || (!parsed.items.is_empty() && names_the_prelude(s)) {
         if let Some(prelude_file) = s.sources.add("<core>".to_owned(), CORE_PRELUDE.to_owned()) {
             s.core_file = Some(prelude_file);
             let before_prelude = crate::accounting::live();

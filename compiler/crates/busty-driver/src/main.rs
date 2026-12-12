@@ -24,12 +24,31 @@ static ALLOCATOR: busty_driver::accounting::Counting<std::alloc::System> =
 
 fn main() -> ExitCode {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    let worker = std::thread::Builder::new().name("bustc".to_owned()).stack_size(COMPILE_STACK).spawn(move || {
-        busty_driver::run(args)
+    // The worker exits the process itself once `run` answers, flush first:
+    // `process::exit` runs no Rust destructors, so the stdio buffers `run`
+    // wrote to (a piped `--print` block sits in `print!`'s buffer) would be
+    // lost without the flush. Leaving teardown to the main thread's return
+    // instead costs real resident pages on every invocation: thread-exit,
+    // TLS destructors and the runtime cleanup fault in roughly 1.9 MB of
+    // cold std/libc text a one-shot compiler never touches again, which is
+    // most of the empty crate's peak over the compile's own high-water mark
+    // (measured at the stamps: 2.6 MB at the last phase boundary, 4.6 MB at
+    // exit; ~4.5 MB with the exit taken here). A panic in the worker still
+    // unwinds out of the closure — the exit below is never reached — so the
+    // join in `main` keeps turning it into rustc's exit 101. The `Ok(())`
+    // arm is therefore unreachable in practice (the worker exits the process
+    // or panics out of it); 101 is kept as its answer so the fallback reads
+    // the same as the ICE it sits beside.
+    let worker: Result<std::thread::JoinHandle<()>, std::io::Error> = std::thread::Builder::new().name("bustc".to_owned()).stack_size(COMPILE_STACK).spawn(move || {
+        let status = busty_driver::run(args);
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        std::process::exit(status.code());
     });
     let code = match worker {
         Ok(handle) => match handle.join() {
-            Ok(status) => status.code(),
+            Ok(()) => 101,
             // A panic in the compiler is this compiler's bug, and it exits the way
             // rustc's own ICEs do rather than pretending the program compiled.
             Err(_) => 101,
