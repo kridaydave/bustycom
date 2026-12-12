@@ -127,7 +127,11 @@ pub mod std {
     /// program that needs one meets a name that is not declared rather than a
     /// count that lies.
     pub mod rc {
-        pub use crate::std::option::Option;
+        /// The shipped `Option`, imported under a name that is not the word
+        /// `Option`: a type position wants the enum's own identity here, and the
+        /// builtin reading of the bare name would make the signature and the
+        /// constructor two different types.
+        pub use crate::std::option::Option as UpgradeResult;
 
         pub struct Rc<T> {
             p: __ptr<T>,
@@ -168,10 +172,10 @@ pub mod std {
                 __busty_weak_new()
             }
 
-            /// `Some` only while some strong handle is alive. The read and the
-            /// count are one backend instruction pair and a single thread cannot
-            /// split them, which is what makes the answer exact.
-            pub fn upgrade(&self) -> Option<Rc<T>> {
+            /// `Some` only while some strong handle is alive. The count and the
+            /// handle it authorizes are one backend instruction pair, and a
+            /// single thread cannot split them.
+            pub fn upgrade(&self) -> UpgradeResult<Rc<T>> {
                 __busty_weak_upgrade(self)
             }
 
@@ -212,7 +216,7 @@ pub mod std {
             loop {}
         }
 
-        fn __busty_weak_upgrade<T>(this: &Weak<T>) -> Option<Rc<T>> {
+        fn __busty_weak_upgrade<T>(this: &Weak<T>) -> UpgradeResult<Rc<T>> {
             loop {}
         }
 
@@ -732,38 +736,15 @@ pub mod std {
     }
 
     pub mod option {
+        // One `Option` in this build: the tag-and-payload type `Some` and `None`
+        // build, which a type position reads through this declared item's name
+        // whether the name was written bare or bound by a `use`. So the item is
+        // a name, not a second enum — no `impl` here, because every method
+        // (`is_some`, `is_none`, `unwrap`, `map`, …) is the checker's on that
+        // one shape, for the borrowed spellings as well as the owned ones.
         pub enum Option<T> {
             Some(T),
             None,
-        }
-
-        // The three a `std` caller reads an `Option` with. `unwrap` on a `None`
-        // unwinds and ends the process with rustc's exit status, without a message.
-        impl<T> Option<T> {
-            pub fn is_some(&self) -> bool {
-                match self {
-                    Option::Some(_) => true,
-                    Option::None => false,
-                }
-            }
-
-            pub fn is_none(&self) -> bool {
-                match self {
-                    Option::Some(_) => false,
-                    Option::None => true,
-                }
-            }
-
-            pub fn unwrap(self) -> T {
-                match self {
-                    Option::Some(value) => value,
-                    Option::None => __busty_panic(),
-                }
-            }
-        }
-
-        fn __busty_panic<T>() -> T {
-            loop {}
         }
     }
 
