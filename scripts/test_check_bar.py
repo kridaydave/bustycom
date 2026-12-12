@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""The bar's own tests: a gate that cannot fail is a green light with no bulb.
+
+`scripts/check_bar.py` turns Kriday's 10x rule into an exit code, and it has one
+failure mode that matters more than the rest: passing when it measured nothing, or
+passing a rung whose difference was inside the instrument's own noise. Both are green
+over an unpriced set, and both are worse than no gate at all.
+
+Nothing here runs a compiler. `judge()` is pure -- payload in, verdict out -- so the
+cases are synthetic artifacts shaped exactly like the ones `head_to_head.py` writes.
+
+  python3 scripts/test_check_bar.py -v
+"""
+
+import os
+import sys
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+import check_bar  # noqa: E402
+
+
+def _row(name="bin:hello", own=13.26, tree=7.04, own_reps=5, status="measured",
+         own_claimable=True, tree_claimable=True, rustc_own=79_776, bustc_own=6_024,
+         rustc_tree=120_048, bustc_tree=17_032):
+    row = {"input": name, "status": status, "children": True,
+           "arms": {"rustc": {"median_kb": rustc_tree, "process_peak_kb": [rustc_own] * 2},
+                    "bustc": {"median_kb": bustc_tree, "process_peak_kb": [bustc_own] * 2}}}
+    if status == "measured":
+        row["own_ratio"] = {"value": own, "range": [own - 0.1, own + 0.1],
+                            "paired_reps": own_reps, "claimable": own_claimable,
+                            "refused": None if own_claimable else "inside the run-to-run floor"}
+        row["ratio"] = {"value": tree, "range": [tree - 0.1, tree + 0.1],
+                        "claimable": tree_claimable, "refused": None}
+    else:
+        row["refused"] = {"first_error": "error[BUSTY002]: the wall", "errors": 1}
+    return row
+
+
+def _payload(rows):
+    return {"ok": True, "reps": 5, "warmup": 1, "rows": rows,
+            "bustc": {"path": "/nonexistent/bustc", "md5": "06c927c578a39408938571d341f72e52"},
+            "rustc": {"vV": "rustc 1.96.1 (31fca3adb 2026-06-26)\n"}}
+
+
+class TheBar(unittest.TestCase):
+    def test_a_rung_under_the_bar_fails_and_names_the_number(self):
+        verdict = check_bar.judge(_payload([_row(own=9.48)]))
+        self.assertFalse(verdict["ok"])
+        self.assertEqual(verdict["priced"], 1)
+        message = " ".join(verdict["problems"])
+        self.assertIn("9.48x", message)
+        self.assertIn("under the 10x bar", message)
+
+    def test_the_failure_names_the_rung_both_bases_the_medians_and_the_reps(self):
+        verdict = check_bar.judge(_payload([_row(own=9.48)]))
+        message = " ".join(verdict["problems"])
+        for fact in ("bin:hello", "own 9.48x", "whole tree 7.04x", "79.8", "6.0",
+                     "120.0", "17.0", "5 reps", "judged on `own`"):
+            self.assertIn(fact, message)
+
+    def test_a_rung_at_or_over_the_bar_passes(self):
+        verdict = check_bar.judge(_payload([_row(own=10.81)]))
+        self.assertTrue(verdict["ok"], verdict["problems"])
+        self.assertEqual(verdict["rows"][0]["verdict"], "pass")
+
+    def test_the_whole_tree_ratio_is_never_the_basis(self):
+        # 7.04x on the tree with 10.81x on own is a pass: the tree carries the host's
+        # linker and asserting on it would enforce a number no change of ours moves.
+        verdict = check_bar.judge(_payload([_row(own=10.81, tree=7.04)]))
+        self.assertTrue(verdict["ok"], verdict["problems"])
+        self.assertEqual(verdict["basis"], "own")
+
+    def test_the_tree_being_high_does_not_rescue_an_own_ratio_under_the_bar(self):
+        verdict = check_bar.judge(_payload([_row(own=9.0, tree=20.0)]))
+        self.assertFalse(verdict["ok"])
+
+    def test_a_ratio_inside_the_noise_floor_is_not_a_pass(self):
+        verdict = check_bar.judge(_payload([_row(own=12.0, own_claimable=False)]))
+        self.assertFalse(verdict["ok"])
+        self.assertIn("inside the run-to-run floor", " ".join(verdict["problems"]))
+
+    def test_an_allow_listed_rung_passes_and_names_why(self):
+        exempt = {"bin:hello": {"reason": "links a binary; its own peak sits at the bar's edge"}}
+        verdict = check_bar.judge(_payload([_row(own=9.6)]), exempt=exempt)
+        self.assertTrue(verdict["ok"], verdict["problems"])
+        self.assertTrue(verdict["rows"][0]["exempt"])
+
+    def test_an_exemption_without_a_reason_is_refused(self):
+        verdict = check_bar.judge(_payload([_row(own=9.6)]),
+                                  exempt={"bin:hello": {"reason": "  "}})
+        self.assertFalse(verdict["ok"])
+        self.assertIn("exception nobody can review", " ".join(verdict["problems"]))
+
+    def test_a_refused_rung_is_skipped_and_said_to_be_skipped(self):
+        verdict = check_bar.judge(_payload([_row(name="bin:workload", status="refused")]))
+        self.assertFalse(verdict["ok"], "nothing was priced, so nothing passed")
+        self.assertTrue(any("bin:workload refused" in s for s in verdict["skipped"]))
+        self.assertIn("nothing was priced", " ".join(verdict["problems"]))
+
+    def test_a_skip_does_not_condemn_a_run_that_also_priced_a_rung(self):
+        verdict = check_bar.judge(_payload([_row(own=13.26),
+                                            _row(name="bin:workload", status="refused")]))
+        self.assertTrue(verdict["ok"], verdict["problems"])
+        self.assertEqual(verdict["priced"], 1)
+        self.assertEqual(len(verdict["skipped"]), 1)
+
+    def test_an_empty_artifact_fails_rather_than_passing(self):
+        verdict = check_bar.judge(_payload([]))
+        self.assertFalse(verdict["ok"])
+        self.assertIn("worse than no check", " ".join(verdict["problems"]))
+
+    def test_a_measured_row_with_no_own_peak_is_unpriced_not_a_pass(self):
+        row = _row(own=13.26)
+        row["own_ratio"] = {"value": None, "claimable": False, "refused": "no reading"}
+        verdict = check_bar.judge(_payload([row]))
+        self.assertFalse(verdict["ok"])
+
+    def test_the_recorded_link_path_figure_is_checked_against_the_run(self):
+        # The recorded reason for `hello` says its whole tree is 7.04x; a run that
+        # measures 12.0x has moved the link path and the sentence is now false.
+        verdict = check_bar.judge(_payload([_row(own=13.26, tree=12.0)]))
+        self.assertFalse(verdict["ok"])
+        self.assertIn("restate it from a measurement", " ".join(verdict["problems"]))
+
+    def test_the_recorded_child_megabytes_are_checked_too(self):
+        # The recorded reason says 9.8 MB of linker child explains the tree figure; a run
+        # whose tree is 0.5 MB above its own peak has no such child, so the recorded
+        # reason no longer describes this measurement.
+        verdict = check_bar.judge(_payload([_row(own=13.26, tree=7.04,
+                                                 bustc_tree=7_500, bustc_own=7_000)]))
+        self.assertFalse(verdict["ok"])
+        self.assertIn("has to match the measurement it explains", " ".join(verdict["problems"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

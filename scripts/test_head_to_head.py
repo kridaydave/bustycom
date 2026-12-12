@@ -291,6 +291,22 @@ def _ladder():
             _rung(52735, 244200, 230300, 240000, 172000)]
 
 
+class BinRungLabels(unittest.TestCase):
+    """Two crates' entry points are both `main.rs`, so a bin rung is named for its
+    directory. Two rows labelled `bin:main` are one rung measured twice as far as
+    anything downstream can tell -- `check_bar.py` keys its record on this name."""
+
+    def test_two_main_rs_in_different_directories_get_different_names(self):
+        entries = h2h.bin_inputs([os.path.join(h2h.ROOT, "bench", "hello", "main.rs"),
+                                  os.path.join(h2h.ROOT, "bench", "workload", "main.rs")])
+        self.assertEqual([e["name"] for e in entries], ["bin:hello", "bin:workload"])
+        self.assertEqual([e["label"] for e in entries], ["hello", "workload"])
+
+    def test_a_known_spec_keeps_the_name_it_is_known_by(self):
+        entries = h2h.bin_inputs(["hello"])
+        self.assertEqual(entries[0]["name"], "bin:hello")
+
+
 class ScalingFromMeasuredRungs(unittest.TestCase):
     """A slope is one arm against size; a ratio is the arms against each other.
 
