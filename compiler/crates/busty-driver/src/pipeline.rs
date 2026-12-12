@@ -189,6 +189,83 @@ pub mod core {
         }
     }
 
+    /// `core::arch`: the target's intrinsics, one module per architecture.
+    ///
+    /// The module and the vector types are here so an import of one resolves: a
+    /// crate that writes `use core::arch::x86_64::__m128i;` at the top of a
+    /// vector kernel can name the type in a signature, a field or an associated
+    /// type, and stops where it asks to *use* one instead of at its first line.
+    ///
+    /// What is not here is any operation, and that is deliberate. This backend
+    /// emits no SIMD, so `_mm_add_epi64` written here could only be a scalar
+    /// emulation wearing the name of an instruction; a caller would have no way
+    /// to tell a correct answer from a wrong one, which is a silent miscompile,
+    /// while a clean refusal is a wall the campaign can remove when the backend
+    /// grows the instruction. The same rule refuses
+    /// `#[target_feature(enable = "sse2")]` — the attribute every vector kernel
+    /// in these crates is gated on — by name, so a crate that owns an SSE2 kernel
+    /// stops where it asks for the feature rather than where it calls through it.
+    ///
+    /// Each type is the width rustc's `#[repr(simd)]` version has, so
+    /// `size_of::<__m128i>()` answers 16 in both compilers. Alignment differs:
+    /// rustc's is 16-byte aligned and these are 8, because this build has no
+    /// 16-byte-aligned type. The fields are private and no constructor exists, so
+    /// no value of one can be built, loaded or stored here except by
+    /// `mem::transmute`, which is byte order for byte order.
+    pub mod arch {
+        pub mod x86_64 {
+            #[repr(C)]
+            pub struct __m128i {
+                lo: i64,
+                hi: i64,
+            }
+
+            #[repr(C)]
+            pub struct __m256i {
+                a: i64,
+                b: i64,
+                c: i64,
+                d: i64,
+            }
+
+            #[repr(C)]
+            pub struct __m128 {
+                a: f32,
+                b: f32,
+                c: f32,
+                d: f32,
+            }
+
+            #[repr(C)]
+            pub struct __m128d {
+                a: f64,
+                b: f64,
+            }
+        }
+    }
+
+    /// `core::ffi`: the C ABI's types.
+    ///
+    /// `CStr` is a nominal type and resolves, so a signature that names `&CStr`
+    /// reads exactly as rustc's does. It is a name and not a value: rustc's is an
+    /// unsized slice of bytes behind a reference, and a slice field is refused by
+    /// name here ("a slice field needs a lifetime and a length this build does not
+    /// store"), so nothing in this build can hold a `CStr`'s body. Its operations
+    /// — `to_bytes`, `from_bytes_with_nul`, `from_ptr` — are absent, and the one
+    /// surface that could produce a value, the `c"…"` literal and the pointer
+    /// constructor, is absent too, so nothing can reach an operation on one.
+    ///
+    /// The scalar aliases rustc's `core::ffi` carries (`c_char`, `c_int`,
+    /// `c_long`, …) are **not** here: each one is a `pub type`, and this build
+    /// refuses a type alias by name ("a type alias is not implemented in this
+    /// build"). They are the C ABI's sizes on this target and cannot be spelled
+    /// any other way, so `core::ffi::c_int` stays refused until aliases exist.
+    pub mod ffi {
+        pub struct CStr {
+            _opaque: (),
+        }
+    }
+
     pub mod fmt {
         // `fmt::Result`: `Ok(())` or `Err(Error)`. A nominal type of its own, not
         // the generic `Result`, so a `std::io::Result` — a differently-declared

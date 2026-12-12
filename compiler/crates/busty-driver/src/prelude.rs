@@ -42,6 +42,16 @@ pub mod std {
     pub use crate::core::marker;
     pub use crate::core::iter;
     pub use crate::core::ptr;
+    // `std::arch` and `std::ffi` are the paths crates spell these modules by, and
+    // rustc's `std` carries the same two as re-exports of `core`'s. The names
+    // inside them are `core`'s own — the vector types and `CStr` — so a crate that
+    // writes `use std::arch::x86_64::__m128i;` reaches the one declaration, not a
+    // second copy of it.
+    // `std::arch` is the path crates spell the vector modules by, and rustc's `std`
+    // carries it as a re-export of `core::arch` too. `std::ffi` is the module
+    // below, beside the `OsString` this build already ships there, so its `CStr`
+    // joins it rather than a second `std::ffi` being declared.
+    pub use crate::core::arch;
 
     /// `std::panic::Location`: where a caller stood. rustc fills the fields from
     /// the call site; this build carries the same three parts and never fills them,
@@ -1105,6 +1115,11 @@ pub mod std {
         use crate::core::fmt::Debug;
         use crate::core::fmt::Display;
         use crate::core::hash::Hash;
+
+        // The one `CStr` in the crate: `std::ffi::CStr` is `core::ffi::CStr`
+        // re-exported, as rustc's is, so a signature written against either path
+        // names the same type.
+        pub use crate::core::ffi::CStr;
 
         /// An owned OS string — `std::ffi::OsString`.
         ///
