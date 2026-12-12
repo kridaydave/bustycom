@@ -9192,12 +9192,8 @@ fn ty_of(
             // name rather than laid out at 8 where rustc says 16; the message says
             // which half is missing.
             if let Ty::Adt(def) = pointee {
-                if res.layouts.get(def).is_some_and(|layout| layout.no_size) || shipped_cstr(store, res).is_some_and(|cstr| cstr == def) {
-                    refusal(
-                        diags,
-                        span,
-                        "a `Box` of a type with no size (`Box<core::ffi::CStr>`): rustc's is a two-word pointer and this build's `Box<T>` is one word",
-                    );
+                if is_box_of_unsized(store, res, def) {
+                    refusal(diags, span, BOX_OF_UNSIZED);
                     return None;
                 }
             }
@@ -9887,6 +9883,19 @@ fn resolve_fields(
         resolved.push(FieldDef { name: field.name.clone(), ty, span: field.span, vis: field_vis(&field.visibility) });
     }
     Some(resolved)
+}
+
+/// What a `Box` of a type with no size is refused with, wherever the shape is
+/// written: the declaration of a field or a parameter (here) and a body's
+/// annotation or `Box::new` (the checker). One string, because a wall is only a
+/// wall where every path meets the same one.
+pub const BOX_OF_UNSIZED: &str = "a `Box` of a type with no size (`Box<core::ffi::CStr>`): rustc's is a two-word pointer and this build's `Box<T>` is one word";
+
+/// Whether this ADT is the unsized type a `Box` of it cannot be laid out at one
+/// word: the `core::ffi::CStr` this compiler ships, or any type the driver has
+/// marked as having no size.
+pub fn is_box_of_unsized(store: &Store, res: &Resolution, def: DefId) -> bool {
+    res.layouts.get(def).is_some_and(|layout| layout.no_size) || shipped_cstr(store, res).is_some_and(|cstr| cstr == def)
 }
 
 /// The `core::ffi::CStr` this compiler ships, by def: the one type whose body rustc

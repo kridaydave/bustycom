@@ -1650,17 +1650,19 @@ because they are runtime behaviour this layer deliberately does not implement:
   16, `*const CStr` and `*mut CStr` 16, and a struct holding one is 16
   (`core_ffi_cstr_reference_width`) — a bare slice `[CStr]` and `&[CStr]` are
   `E0277` as rustc has them, `Box<CStr>` is refused by name as "a `Box` of a type
-  with no size: rustc's is a two-word pointer and this build's `Box<T>` is one word"
-  — so the 8 this build would otherwise answer for it never appears, and the refusal
-  reads the type's identity rather than its spelling, so a crate's own sized `CStr`
-  is untouched (`errors/box_of_unsized_cstr`) — and a `CStr` by value is refused as
-  "a parameter of the zero-sized type `CStr`" where rustc is `E0277`. **An ADT with
-  an alignment larger than its members' cannot cross a crate boundary**: the metadata
-  image carries the field types and not the alignment, so the writer drops such a
-  public type from the image with a coded `BUSTY002` warning and a dependent that
-  names it meets `cannot find type` rather than a layout that quietly lost the
-  alignment. Carrying the
-  alignment in `busty_meta::MetaStruct` is the fix that would let these cross.
+  with no size (`Box<core::ffi::CStr>`): rustc's is a two-word pointer and this
+  build's `Box<T>` is one word" — the same sentence for a field, a parameter, a
+  local annotation and a call's type argument, so the 8 this build would otherwise
+  answer for it never appears (`errors/box_of_unsized_cstr`). The rule reads the
+  type's identity rather than its spelling: a crate's own **sized** `CStr` in a
+  `Box` prints rustc's `7 8` (`own_cstr_in_a_box`) — and a `CStr` by value is
+  refused as "a parameter of the zero-sized type `CStr`" where rustc is `E0277`.
+  **An ADT with an alignment larger than its members' cannot cross a crate
+  boundary**: the metadata image carries the field types and not the alignment, so
+  the writer drops such a public type from the image with a coded `BUSTY002` warning
+  and a dependent that names it meets `cannot find type` rather than a layout that
+  quietly lost the alignment. Carrying the alignment in `busty_meta::MetaStruct` is
+  the fix that would let these cross.
 - **`#[repr(align(N))]` is honoured in the layout model, and the emitted code does
   not honour it yet — which a program *can* see.** The value travels onto the ADT
   and both `align_of` and `size_of` read it, so it reaches containers, and every

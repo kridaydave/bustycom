@@ -4723,6 +4723,15 @@ self.is_place(base)
                         refusal(self.diags, span, "a `Box` of `()`");
                         return None;
                     }
+                    // The prelude's `CStr` is zero-sized here and unsized in
+                    // rustc, and it is the one shape a `Box` of a type with no size
+                    // is refused for: the same rule and the same sentence the
+                    // declaration paths use, so a written type argument meets the
+                    // wall the README states rather than a second, older wording.
+                    Ty::Adt(def) if busty_resolve::is_box_of_unsized(self.store, self.res, def) => {
+                        refusal(self.diags, span, busty_resolve::BOX_OF_UNSIZED);
+                        return None;
+                    }
                     Ty::Adt(def) if self.res.layout(def).is_some_and(|layout| layout.is_zst()) => {
                         refusal(self.diags, span, "a `Box` of a zero-sized type");
                         return None;
@@ -13584,6 +13593,10 @@ self.is_place(base)
         // A zero-sized pointee has no storage to allocate: the written form is
         // refused at registration, and the inferred one (`Box::new(Marker)`) here.
         if let Ty::Adt(def) = pointee {
+            if busty_resolve::is_box_of_unsized(self.store, self.res, def) {
+                refusal(self.diags, span, busty_resolve::BOX_OF_UNSIZED);
+                return Err(());
+            }
             if self.res.layout(def).is_some_and(|layout| layout.is_zst()) {
                 refusal(self.diags, span, "a `Box` of a zero-sized type");
                 return Err(());
