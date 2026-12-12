@@ -32,9 +32,21 @@ E0786: this script serves the doc-test stage, and only that.
 
 Fence attributes: `rust` and the bare fence compile and run; `no_run` compiles
 only; `ignore` is reported and not run; `should_panic` and `compile_fail` expect
-the failure they name; `edition2015|2018|2021|2024` picks the edition. A fence
-tagged with any other language is not Rust — skipped, as rustdoc skips it. `# `
-lines are compiled and not reported, and `##` is a literal `#`.
+the failure they name, and a `compile_fail` tag may carry an error code
+(`compile_fail,E0308`), which rustdoc accepts and does not check; `edition2015|
+2018|2021|2024` picks the edition. A fence with no Rust word at all (`text`,
+`sh`, `toml`) is not Rust — skipped, as rustdoc skips it. A fence that *is* Rust
+but carries a word this stage does not understand is refused: it is reported as
+a failed test that names the word, because skipping it would turn a test that
+must fail into a test that never runs. `# ` lines are compiled and not reported,
+and `##` is a literal `#`.
+
+The compiler it runs snippets with must be the one that built the crate. It is
+named by `$BUSTC`, `$RUSTC` or `[build] rustc`, and it is checked by its own
+image format: a compiler that writes rustc's metadata, or one that cannot compile
+an empty crate, is refused with exit 2 rather than used. Reporting a verdict from
+a compiler that did not build the crate is a wrong verdict, not a weaker check —
+it passes snippets this compiler refuses.
 
 What it does not collect, stated because a doc test that silently does not run is
 worse than one that fails: doctests reached through `include!`, `#[doc =
@@ -46,7 +58,8 @@ a crate root that declares its modules — is covered.
   ./scripts/bustc-rustdoc --test src/lib.rs        # one crate's doc tests
 
 Exit 0 when every snippet behaved, 1 when one did not (cargo's own doc-test
-verdict), 2 when the script cannot run at all: no `bustc`, no source root.
+verdict), 2 when the script cannot run at all: no `bustc`, no source root, or a
+compiler that is not this one.
 """
 
 import os
@@ -63,7 +76,8 @@ except ImportError:  # a Python without it still reads `build.rustc` by pattern
     tomllib = None
 
 LANGUAGES = {"", "rust", "rs"}
-# A tag this stage does not know is a fence it does not run: see `parse_tag`.
+# A Rust fence tagged with a word outside this set is refused, not skipped: see
+# `parse_tag`.
 ATTRIBUTES = {
     "no_run",
     "ignore",
@@ -74,6 +88,22 @@ ATTRIBUTES = {
     "edition2021",
     "edition2024",
 }
+# Words rustdoc accepts that change nothing about a doc test (`noplayground` is
+# the playground button's), and words that ask for semantics this stage does not
+# have: a `test_harness` snippet is compiled with `--test`, which is a different
+# program from the one a plain snippet becomes, so it is refused by name.
+HARMLESS = {"noplayground"}
+UNSUPPORTED = {"test_harness", "standalone_crate"}
+# `ignore-<target>` ignores on that target (rustdoc skips it there, and this
+# stage does not know which target it is running on, so it ignores). `only-
+# <target>` is accepted as rustdoc accepts it.
+TARGET_IGNORE = re.compile(r"^ignore-")
+TARGET_ONLY = re.compile(r"^only-")
+# `compile_fail,E0308`: rustdoc accepts a diagnostic code after `compile_fail`
+# and does not check it — a snippet tagged `E0308` that fails with another error
+# still passes — so neither does this stage, and the word must not be read as an
+# attribute it does not know (which would refuse a fence rustdoc runs).
+ERROR_CODE = re.compile(r"^E\d{4}$")
 EDITIONS = {
     "edition2015": "2015",
     "edition2018": "2018",
@@ -107,14 +137,19 @@ TAKES_VALUE = (
 
 
 class Snippet:
-    """One fenced block: where it came from, what it says, what its tag asks for."""
+    """One fenced block: where it came from, what it says, what its tag asks for.
 
-    def __init__(self, path, line, name, code, attributes):
+    `refusal` is set when the tag names something this stage cannot honour: the
+    block is a test it must report as failed rather than one it may drop.
+    """
+
+    def __init__(self, path, line, name, code, attributes, refusal=None):
         self.path = path
         self.line = line
         self.name = name
         self.code = code
         self.attributes = attributes
+        self.refusal = refusal
         self.edition = next((EDITIONS[a] for a in attributes if a in EDITIONS), None)
 
     @property
@@ -162,15 +197,50 @@ def configured_rustc():
 
 
 def compiler():
-    """The compiler that built the workspace: `$BUSTC`, `$RUSTC`, cargo's config, `PATH`."""
+    """The compiler the workspace names: `$BUSTC`, `$RUSTC`, cargo's config, then `bustc`.
+
+    `cargo test` exports the `$RUSTC` it built with to the doc-test process, so
+    the second entry is normally the compiler that wrote the crate's images.
+    There is no fallback to a `rustc` on `PATH`: an unnamed compiler is not a
+    compiler that built anything, and `identity` is what decides whether the one
+    found writes this compiler's images.
+    """
     for candidate in (os.environ.get("BUSTC"), os.environ.get("RUSTC"), configured_rustc()):
         if candidate:
             return candidate
-    for candidate in ("bustc", "rustc"):
-        found = shutil.which(candidate)
-        if found:
-            return found
-    return None
+    return shutil.which("bustc")
+
+
+def identity(path):
+    """Which images the compiler at `path` writes: `("bustc"|"rustc", "")` or `(None, why)`.
+
+    The image format is the identity. A path says nothing — a `bustc` in `$RUSTC`
+    and a `bustc` in `$BUSTC` may be different builds, and the `rustc` that a
+    `PATH` lookup finds is not this compiler at all — so the compiler is asked to
+    write one tiny metadata file and the answer is its magic.
+    """
+    work = tempfile.mkdtemp(prefix="bustc-rustdoc-identity-", dir=os.environ.get("TMPDIR") or None)
+    try:
+        source = os.path.join(work, "identity.rs")
+        image = os.path.join(work, "identity.rmeta")
+        with open(source, "w", encoding="utf-8") as handle:
+            handle.write("pub fn identity() {}\n")
+        try:
+            completed = subprocess.run(
+                [path, "--edition=2021", "--crate-type", "lib", "--emit=metadata", "-o", image, source],
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+        except OSError as error:
+            return None, "it cannot be run (%s)" % error
+        if completed.returncode != 0 or not os.path.isfile(image):
+            return None, "it cannot compile an empty crate (exit %d)" % completed.returncode
+        with open(image, "rb") as handle:
+            magic = handle.read(12)
+        return ("bustc" if magic.startswith(b"BUSTYMETA") else "rustc"), ""
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def real_rustdoc():
@@ -290,24 +360,51 @@ def item_name(lines, start):
 
 
 def parse_tag(tag):
-    """The snippet's attributes, or `None` when the fence is not a Rust snippet.
+    """`(attributes, refusal)` for one fence tag.
 
-    `should_panic` on its own is a Rust snippet — the language word is optional —
-    while `text`, `sh` and any other tag this stage does not know is a fence it
-    must not run. Skipping a fence it does not understand is the safe side of that
-    line: running a non-Rust block would report a failure that is not one.
+    `(None, None)` is a fence that is not Rust — `text`, `sh`, `toml`, no Rust
+    word anywhere — which rustdoc skips too, so skipping it is what "not Rust"
+    means. `(attributes, None)` is a Rust snippet this stage can honour.
+    `(attributes, reason)` is a Rust snippet it cannot: a word it does not know
+    may be asking for something (`compile_fail,nocheck`, a future attribute) that
+    skipping would silently drop and that running would silently misreport, so the
+    block is refused by name instead. `should_panic` on its own is Rust — the
+    language word is optional — and `ignore` absorbs unknown words because
+    nothing about an ignored fence is run either way.
     """
     words = [word.strip() for word in tag.split(",")] if tag else []
-    if words and words[0].lower() in LANGUAGES:
-        words = words[1:]
-    attributes = set()
+    if not words:
+        return set(), None
+    language = any(word.lower() in LANGUAGES for word in words)
+    attributes, unknown, unsupported = set(), [], []
     for word in words:
-        if not word:
+        if not word or word.lower() in LANGUAGES:
             continue
-        if word not in ATTRIBUTES:
-            return None
-        attributes.add(word)
-    return attributes
+        if word in ATTRIBUTES:
+            attributes.add(word)
+        elif TARGET_IGNORE.match(word):
+            attributes.add("ignore")
+        elif word in HARMLESS or TARGET_ONLY.match(word) or ERROR_CODE.match(word):
+            continue
+        elif word in UNSUPPORTED:
+            unsupported.append(word)
+        else:
+            unknown.append(word)
+    if "ignore" in attributes:
+        return attributes, None
+    if unsupported:
+        return attributes, (
+            "fence attribute `%s` asks for semantics this stage does not implement; the snippet "
+            "is refused rather than run as something else" % unsupported[0]
+        )
+    if not language and not attributes:
+        return None, None
+    if unknown:
+        return attributes, (
+            "unknown fence attribute `%s`: a Rust snippet is refused, not skipped, when its "
+            "tag names something this stage cannot honour" % unknown[0]
+        )
+    return attributes, None
 
 
 def doc_blocks(lines):
@@ -361,11 +458,12 @@ def snippets(path, display):
     for block in doc_blocks(lines):
         inner, entries, _ = block
         for fence, tag, opening, body in fences(block):
-            attributes = parse_tag(tag)
+            attributes, refusal = parse_tag(tag)
             if attributes is None:
                 continue
             name = "-" if inner else item_name(lines, entries[-1][0])
-            found.append(Snippet(display, opening, name, "\n".join(hidden(part) for part in body), attributes))
+            code = "\n".join(hidden(part) for part in body)
+            found.append(Snippet(display, opening, name, code, attributes, refusal))
     return found
 
 
@@ -416,6 +514,17 @@ def run(argv):
     if not bustc:
         sys.stderr.write("bustc-rustdoc: no `bustc`: set $RUSTC or $BUSTC, or put it on PATH\n")
         return 2
+    kind, why = identity(bustc)
+    if kind != "bustc":
+        sys.stderr.write(
+            "bustc-rustdoc: `%s` is not this compiler (%s), so it did not build this crate: a "
+            "doc test staged under it would report a verdict about a program this compiler never "
+            "saw, and it passes snippets this compiler refuses. Name the compiler that built the "
+            "crate in $RUSTC or $BUSTC (or `[build] rustc`), or unset $RUSTDOC and let rustdoc "
+            "serve the doc tests.\n"
+            % (bustc, why or "it writes rustc's metadata, not this compiler's")
+        )
+        return 2
 
     work = tempfile.mkdtemp(prefix="bustc-rustdoc-", dir=os.environ.get("TMPDIR") or None)
     started = time.monotonic()
@@ -431,6 +540,10 @@ def run(argv):
                 if "ignore" in snippet.attributes:
                     ignored += 1
                     rows.append((snippet, "ignored", ""))
+                    continue
+                if snippet.refusal:
+                    rows.append((snippet, "FAILED", snippet.refusal + "\n"))
+                    failures.append(rows[-1])
                     continue
                 binary, diagnostics = compile_one(bustc, snippet, flags, work, index)
                 if "compile_fail" in snippet.attributes:

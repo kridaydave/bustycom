@@ -15,21 +15,33 @@ Six scenarios, each a crate tree written to a scratch directory:
   dependency's `.rmeta`, not the archive, so this is the shape that says whether
   the link line follows the image's records.
 - `build-script`: `build.rs` prints `cargo:rerun-if-changed`, `cargo:rustc-cfg`
-  and `cargo:rustc-env`; the crate's `main` exists only behind the cfg and prints
-  the env value, so a run that prints is a run where both were honoured.
+  and `cargo:rustc-env`. The crate has one `main` per side of the cfg: the cfg-on
+  arm prints `cfg-on <env value>`, the cfg-off arm prints `cfg-off` and exits 3. So
+  the output says *which* arm the compiler kept and what `env!` expanded to, and a
+  `#[cfg]` that is ignored cannot pass either way — read as true it defines `main`
+  twice and the build fails, read as false it prints the wrong line.
 - `out-dir`: `build.rs` reads `OUT_DIR` and prints the path back as a
   `cargo:rustc-env`; the check asserts the crate prints a directory that exists.
   The script matches on `env::var`'s `Result`, which is rustc's signature, but the
   path it prints is each compiler's own target directory, so the two runs have
   nothing to compare byte for byte: this scenario is bustc-only by construction.
-- `tests`: `cargo test --lib` on a crate with three passing tests, one of them in
-  a nested module.
+- `tests`: `cargo test --lib` on a crate with three tests, one in a nested module,
+  each of which prints a mark carrying the value it asserts on. The scenario
+  requires the three marks, the three `... ok` rows and the count — so a harness
+  that reports tests it did not run, or a compiler that gets the arithmetic or the
+  loop wrong, prints a different line and fails here.
 - `doctests`: `cargo test` over a two-crate workspace, unit and doc tests both.
   The doc-test stage is rustdoc's, and rustdoc decodes a dependency's `.rmeta` with
   rustc's encoder, which this compiler does not write (`E0786`) — so the stage runs
   under `scripts/bustc-rustdoc`, which compiles and runs each snippet with the same
-  compiler that built the crate. The scenario then breaks the example and requires
-  the stage to fail: a doc test that cannot fail proves nothing.
+  compiler that built the crate. One clean run must report both of the crate's doc
+  tests, one of them `compile_fail,E0308` — a stage that does not know the code
+  word and drops the fence reports one, and fails here. Five more runs each hold a
+  property the stage may not lose: a fence with an unknown attribute is refused,
+  not skipped, and the run exits non-zero; a snippet the compiler refuses is
+  reported failed, never passed; a wrong example fails; and a run under the
+  toolchain's rustc — driven by cargo, and hand-run — is refused loudly instead of
+  reporting a verdict about a program this compiler never saw.
 
 The portable scenarios run a second time under the toolchain's own `rustc`, and
 the outputs must match: "same as rustc" is the claim, so it is compared, not
@@ -47,6 +59,7 @@ scenario disagrees, 4 when `bustc` is missing (nothing was measured).
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -141,9 +154,18 @@ def scenario_build_script(work):
         "    println!(\"cargo:rustc-env=BUILD_TAG=from-script\");\n"
         "}\n",
     )
+    # Two `main`s, one per side of the cfg. The output says which one the
+    # compiler kept, so a `#[cfg]` that is ignored cannot pass: read as true it
+    # defines `main` twice and the build fails, read as false it runs the arm
+    # that prints `cfg-off` and exits 3, where the build script's answer runs the
+    # arm that prints `env!("BUILD_TAG")`. One string, two facts: the cfg came
+    # from the build script's `cargo:rustc-cfg`, and the env from its
+    # `cargo:rustc-env`.
     write(
         os.path.join(work, "src", "main.rs"),
-        "#[cfg(script_ran)]\nfn main() {\n    println!(\"{}\", env!(\"BUILD_TAG\"));\n}\n",
+        "#[cfg(script_ran)]\nfn main() {\n    println!(\"cfg-on {}\", env!(\"BUILD_TAG\"));\n}\n\n"
+        "#[cfg(not(script_ran))]\nfn main() {\n"
+        "    println!(\"cfg-off\");\n    std::process::exit(3);\n}\n",
     )
     return ["run", "--quiet"]
 
@@ -166,19 +188,38 @@ def scenario_out_dir(work):
     return ["run", "--quiet"]
 
 
+TESTS_LIB = (
+    "pub fn add(a: i64, b: i64) -> i64 {\n    a + b\n}\n\n"
+    "pub fn twice(x: i64) -> i64 {\n    add(x, x)\n}\n\n"
+    "pub fn steps(n: i64) -> i64 {\n"
+    "    let mut total = 0;\n"
+    "    let mut i = 1;\n"
+    "    while i <= n {\n        total = total + i;\n        i = i + 1;\n    }\n"
+    "    total\n}\n\n"
+    "#[cfg(test)]\nmod tests {\n"
+    "    use crate::{add, twice};\n\n"
+    "    #[test]\n    fn adds() {\n"
+    "        println!(\"BUSTY-MARK adds {}\", add(-5, 8));\n"
+    "        assert_eq!(add(-5, 8), 3);\n    }\n\n"
+    "    #[test]\n    fn doubles() {\n"
+    "        println!(\"BUSTY-MARK doubles {}\", twice(4));\n"
+    "        assert_eq!(twice(4), 8);\n    }\n\n"
+    "    mod deeper {\n"
+    "        use crate::steps;\n\n"
+    "        #[test]\n        fn sums() {\n"
+    "            println!(\"BUSTY-MARK deeper {}\", steps(10));\n"
+    "            assert_eq!(steps(10), 55);\n        }\n    }\n}\n"
+)
+
+
 def scenario_tests(work):
     write(os.path.join(work, "Cargo.toml"), manifest("tt"))
-    write(
-        os.path.join(work, "src", "lib.rs"),
-        "pub fn add(a: i64, b: i64) -> i64 {\n    a + b\n}\n\n"
-        "pub fn twice(x: i64) -> i64 {\n    add(x, x)\n}\n\n"
-        "#[cfg(test)]\nmod tests {\n"
-        "    use crate::{add, twice};\n\n"
-        "    #[test]\n    fn adds() {\n        assert_eq!(add(1, 2), 3);\n    }\n\n"
-        "    #[test]\n    fn doubles() {\n        assert_eq!(twice(4), 8);\n    }\n\n"
-        "    mod deeper {\n        #[test]\n        fn compares() {\n            assert!(1 < 2);\n        }\n    }\n}\n",
-    )
-    return ["test", "--lib", "--quiet"]
+    write(os.path.join(work, "src", "lib.rs"), TESTS_LIB)
+    # `--nocapture`: a passing test's output is what says the body ran and what it
+    # computed. This compiler's harness ignores the flag because it never captures;
+    # libtest needs it to print. No `--quiet`, because libtest then reports each
+    # test by name, which is the same row shape this compiler's harness prints.
+    return ["test", "--lib", "--", "--nocapture"]
 
 
 def scenario_transitive(work):
@@ -200,19 +241,27 @@ def scenario_transitive(work):
     return ["run", "--quiet", "--manifest-path", os.path.join("app", "Cargo.toml")]
 
 
+DOC_LIB = (
+    "//! ```\n//! assert_eq!(dep::add(2, 3), 5);\n//! ```\n\n"
+    "/// A snippet that must fail to compile, in rustdoc's `compile_fail,<code>`\n"
+    "/// form: a stage that does not know the code word must refuse the block, never\n"
+    "/// drop it.\n"
+    "/// ```compile_fail,E0308\n"
+    "/// let x: i64 = \"not an integer\";\n"
+    "/// ```\n\n"
+    "pub fn add(a: i64, b: i64) -> i64 {\n    a + b\n}\n\n"
+    "#[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() {\n"
+    "        assert_eq!(super::add(1, 1), 2);\n    }\n}\n"
+)
+
+
 def scenario_doctests(work):
     write(
         os.path.join(work, "Cargo.toml"),
         "[workspace]\nmembers = [\"dep\", \"app\"]\nresolver = \"2\"\n",
     )
     write(os.path.join(work, "dep", "Cargo.toml"), manifest("dep"))
-    write(
-        os.path.join(work, "dep", "src", "lib.rs"),
-        "//! ```\n//! assert_eq!(dep::add(2, 3), 5);\n//! ```\n\n"
-        "pub fn add(a: i64, b: i64) -> i64 {\n    a + b\n}\n\n"
-        "#[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() {\n"
-        "        assert_eq!(super::add(1, 1), 2);\n    }\n}\n",
-    )
+    write(os.path.join(work, "dep", "src", "lib.rs"), DOC_LIB)
     write(
         os.path.join(work, "app", "Cargo.toml"),
         manifest("app", "\n[dependencies]\ndep = { path = \"../dep\" }\n"),
@@ -226,19 +275,107 @@ def scenario_doctests(work):
     return ["test", "--quiet"]
 
 
-def doctest_ran(stdout):
-    """Three stages ran one test each and passed, one of them dep's doc test.
+def tests_ran(stdout):
+    """Each of the three tests ran, printed what it asserts, and was counted.
 
-    `--quiet` hides cargo's own stage headers ("Doc-tests dep"), so the count of
-    result lines is what says the third stage ran at all, and the snippet's
-    `(line 1)` label is what says the third stage was the doc test.
+    `--nocapture` is what makes this readable: libtest holds a passing test's
+    output back, and this compiler's harness writes it out as it happens. So a
+    `BUSTY-MARK` line is a test body that ran to its `println!`, and the number on
+    it is the value that test asserts on — a compiler that gets `add`, `twice` or
+    the loop in `steps` wrong prints a different mark even if it compiled the
+    `assert_eq!` away. The three rows say the three names were registered and
+    returned, and the summary is the count the crate asked for.
+    """
+    marks = sorted(re.findall(r"BUSTY-MARK [a-z]+ -?\d+", stdout))
+    rows = re.findall(r"^test [A-Za-z_:]*(?:adds|doubles|sums) \.\.\.", stdout, re.M)
+    return (
+        marks == ["BUSTY-MARK adds 3", "BUSTY-MARK deeper 55", "BUSTY-MARK doubles 8"]
+        and len(rows) == 3
+        and "test result: ok. 3 passed; 0 failed" in stdout
+    )
+
+
+def doctest_ran(stdout):
+    """Three stages, two unit tests and *both* of dep's doc tests, all passing.
+
+    `--quiet` hides cargo's own stage headers ("Doc-tests dep"), so the result
+    lines are the count: two stages of one test (dep's and app's unit test) and
+    one stage of two (dep's doc tests, one of them `compile_fail,E0308`). A stage
+    that drops the fence it cannot read reports a single doc test here, and the
+    rows say the same thing one verdict at a time.
     """
     stages = [line for line in stdout.splitlines() if line.startswith("test result:")]
+    rows = [line for line in stdout.splitlines() if line.startswith("test dep/src/lib.rs - ")]
     return (
         len(stages) == 3
-        and all("ok. 1 passed; 0 failed" in line for line in stages)
-        and "- (line 1)" in stdout
+        and len([line for line in stages if "ok. 2 passed; 0 failed; 0 ignored" in line]) == 1
+        and len([line for line in stages if "ok. 1 passed; 0 failed; 0 ignored" in line]) == 2
+        and len(rows) == 2
     )
+
+
+def doctest_stages(bustc, arguments, work, target):
+    """The doc-test stage's properties, one run each. `(ok, detail)`."""
+    dep_lib = os.path.join(work, "dep", "src", "lib.rs")
+
+    def cargo_test(env):
+        return run(["cargo"] + arguments, env, work)
+
+    def refuses(stdout, stderr, marker):
+        return marker in stdout or marker in stderr
+
+    code, stdout, _ = cargo_test(cargo_env(bustc, target, RUSTDOC_WRAPPER))
+    if code != 0:
+        return False, "the doc-test run failed (cargo exit %d)" % code
+    if not doctest_ran(stdout):
+        return False, "the doc-test stage did not run every snippet the crate has"
+
+    # A Rust fence tagged with a word the stage does not know may be asking for
+    # something it cannot honour, so it is refused by name: a stage that skips it
+    # reports a verdict for a test that never ran.
+    write(dep_lib, DOC_LIB.replace("```compile_fail,E0308", "```rust,not_an_attribute")
+                           .replace('/// let x: i64 = "not an integer";', "/// assert_eq!(dep::add(2, 3), 5);"))
+    code, stdout, stderr = cargo_test(cargo_env(bustc, target, RUSTDOC_WRAPPER))
+    if code == 0 or not refuses(stdout, stderr, "unknown fence attribute"):
+        return False, "a fence with an unknown attribute was skipped instead of refused"
+
+    # A snippet the compiler refuses is a failed test, never a passing one.
+    write(dep_lib, DOC_LIB.replace("```compile_fail,E0308", "```"))
+    code, stdout, stderr = cargo_test(cargo_env(bustc, target, RUSTDOC_WRAPPER))
+    if code == 0 or "FAILED" not in stdout:
+        return False, "a snippet the compiler refused was reported as passed"
+
+    # A doc test that cannot fail proves nothing: break the example, and the stage
+    # must report it and cargo must exit non-zero.
+    write(
+        dep_lib,
+        "//! ```\n//! assert_eq!(dep::add(2, 3), 6);\n//! ```\n\n"
+        "pub fn add(a: i64, b: i64) -> i64 {\n    a + b\n}\n",
+    )
+    code, stdout, stderr = cargo_test(cargo_env(bustc, target, RUSTDOC_WRAPPER))
+    if code == 0 or "FAILED" not in stdout:
+        return False, "a wrong doc test passed anyway (cargo exit %d)" % code
+
+    # The stage must run under the compiler that built the crate. Here cargo
+    # builds with the toolchain's rustc and hands that same rustc to the stage
+    # through `$RUSTC`, which is exactly the false pass a wrapper that trusts the
+    # path produces: rustc accepts what this compiler refuses, and the run says
+    # "ok" about a program this compiler never saw.
+    write(dep_lib, DOC_LIB)
+    code, stdout, stderr = cargo_test(
+        cargo_env(shutil.which("rustc") or "rustc", target, RUSTDOC_WRAPPER)
+    )
+    if code == 0 or not refuses(stdout, stderr, "is not this compiler"):
+        return False, "the stage ran under rustc and reported a verdict instead of refusing"
+
+    # The same, hand-run: `RUSTC=rustc scripts/bustc-rustdoc --test src/lib.rs`.
+    hand = dict(os.environ)
+    hand.pop("BUSTC", None)
+    hand["RUSTC"] = shutil.which("rustc") or "rustc"
+    code, stdout, stderr = run([RUSTDOC_WRAPPER, "--test", "dep/src/lib.rs"], hand, work)
+    if code == 0 or "is not this compiler" not in stderr or "test result: ok" in stdout:
+        return False, "a hand run under rustc reported a verdict instead of refusing"
+    return True, ""
 
 
 SCENARIOS = [
@@ -247,9 +384,13 @@ SCENARIOS = [
     # Cargo hands a *library* target its dependency's `.rmeta`, not the `.rlib`;
     # only a graph this deep shows whether the link line follows that shape.
     ("transitive", scenario_transitive, True, "12\n"),
-    ("build-script", scenario_build_script, True, "from-script\n"),
+    # The marker is the cfg-on arm: the other arm prints `cfg-off` and exits 3, so
+    # a `#[cfg]` that is ignored either breaks the build or prints the wrong line.
+    ("build-script", scenario_build_script, True, "cfg-on from-script\n"),
     ("out-dir", scenario_out_dir, False, None),
-    ("tests", scenario_tests, True, "test result: ok. 3 passed; 0 failed"),
+    # Asserted by `tests_ran`, not by the summary line: three marks carrying the
+    # values the tests assert, three `... ok` rows, and the count.
+    ("tests", scenario_tests, True, None),
     # bustc-only by construction: this compiler's `.rmeta` is its own format, so
     # the doc-test stage is served by `scripts/bustc-rustdoc` rather than rustdoc,
     # and there is no rustc run whose output it could match character for
@@ -277,29 +418,14 @@ def one(bustc, name, builder, portable, marker, keep_root):
             result["detail"] = "the cargo run failed; stderr's last line is above"
             return result
         if name == "doctests":
-            result["ok"] = doctest_ran(stdout)
-            if not result["ok"]:
-                result["detail"] = "the doc-test stage did not run the crate's snippet"
-                return result
-            # A doc test that cannot fail proves nothing: break the example, and
-            # the stage must report it and cargo must exit non-zero.
-            write(
-                os.path.join(work, "dep", "src", "lib.rs"),
-                "//! ```\n//! assert_eq!(dep::add(2, 3), 6);\n//! ```\n\n"
-                "pub fn add(a: i64, b: i64) -> i64 {\n    a + b\n}\n",
-            )
-            code, stdout, stderr = run(
-                ["cargo"] + arguments, cargo_env(bustc, target_bustc, RUSTDOC_WRAPPER), work
-            )
-            result["ok"] = code != 0 and "FAILED" in stdout
-            if not result["ok"]:
-                result["detail"] = "a wrong doc test passed anyway (cargo exit %d)" % code
+            result["ok"], result["detail"] = doctest_stages(bustc, arguments, work, target_bustc)
             return result
-        if marker is not None:
-            if name == "tests":
-                result["ok"] = marker in stdout
-            else:
-                result["ok"] = stdout == marker
+        if name == "tests":
+            result["ok"] = tests_ran(stdout)
+            if not result["ok"]:
+                result["detail"] = "the tests did not print their marks and count three: %r" % stdout
+        elif marker is not None:
+            result["ok"] = stdout == marker
             if not result["ok"]:
                 result["detail"] = "the program printed %r, expected %r" % (stdout, marker)
         else:
@@ -322,10 +448,9 @@ def one(bustc, name, builder, portable, marker, keep_root):
                 )
                 return result
             if name == "tests":
-                want = "test result: ok. 3 passed; 0 failed"
-                result["ok"] = want in stdout
+                result["ok"] = tests_ran(stdout)
                 if not result["ok"]:
-                    result["detail"] = "rustc's own run did not report three passing tests"
+                    result["detail"] = "rustc's own run did not print the three marks and count three"
             else:
                 result["ok"] = stdout == marker
                 if not result["ok"]:

@@ -151,10 +151,28 @@ no shim at all.
 The doc-test stage is served instead of shimmed away: `scripts/bustc-rustdoc` is a
 `RUSTDOC` that compiles and runs each snippet with the same compiler that built the
 crate, so a doc test sees exactly what a dependent crate sees. It honours the fence
-attributes (`no_run`, `ignore`, `should_panic`, `compile_fail`, editions), reports
-rustdoc's line-per-snippet shape, exits non-zero on a failure, and passes anything
-that is not `--test` through to the toolchain's rustdoc — which is why `cargo doc`
-over this compiler's output still stops at `E0786`.
+attributes (`no_run`, `ignore`, `should_panic`, `compile_fail` including rustdoc's
+`compile_fail,E0308` form, editions), reports rustdoc's line-per-snippet shape,
+exits non-zero on a failure, and passes anything that is not `--test` through to
+the toolchain's rustdoc — which is why `cargo doc` over this compiler's output
+still stops at `E0786`.
+
+Two things it will not do, because either one turns a test that must fail into a
+test that never runs:
+
+- It does not skip a fence word it does not know. A fence with no Rust word
+  (`text`, `sh`, `toml`) is not Rust, and skipping it is what that means; a fence
+  that *is* Rust and carries a word this stage cannot honour is reported as a
+  failed test naming the word. So the number of tests it reports is the number
+  rustdoc would report for the same docs.
+- It does not run under a compiler that did not build the crate. The compiler is
+  named by `$BUSTC`, by the `$RUSTC` cargo hands the doc-test process, or by
+  `[build] rustc`, and it is then checked by asking it to write one tiny metadata
+  file and reading the magic: a compiler that writes rustc's metadata, or one
+  that cannot compile an empty crate, stops the stage with exit 2 and a message
+  instead of reporting a verdict. A doc test staged under rustc passes snippets
+  this compiler refuses, so its `ok` is a wrong answer rather than a weaker one.
+  There is no fallback to a `rustc` found on `PATH` alone.
 
 Either name it per command, or put both lines in the crate's `.cargo/config.toml`
 and `cargo build`, `cargo test` and `cargo run` all speak this compiler:
@@ -170,4 +188,6 @@ rustdoc = "/path/to/scripts/bustc-rustdoc"
 ```
 
 The shim takes its compiler from `$BUSTC`, `$RUSTC`, or that same `build.rustc`
-key, so a configured workspace needs no environment at all.
+key, so a configured workspace needs no environment at all — and it stops with
+exit 2 if the compiler it finds writes rustc's metadata instead of this
+compiler's, rather than reporting a doc test this compiler never ran.
