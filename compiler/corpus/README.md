@@ -492,13 +492,16 @@ because they are runtime behaviour this layer deliberately does not implement:
     `__busty_panic`, and the formatter's own exit — the one a formatted `panic!`
     reaches after its flush — calls the same walker; no corpus case pins the
     `unwrap` path because `unwrap` is refused for most receiver types.
-  - **A value released where it is consumed is not released again, but a temporary
-    that is still live at the panic leaks.** An owned temporary carries no drop
-    flag — liveness of temporaries across a statement is the one thing this MIR
-    does not have — so the unwind releases bindings only. The window is wider than
-    one statement in one place: a by-value `for` moves its buffer into a loop local
-    that is live for the whole body. A vector binding the checker has marked moved
-    but whose move has not run yet leaks the same way. The alternative, releasing a
+  - **A value released where it is consumed is not released again, and a temporary
+    a statement registered is released by the unwind.** An owned temporary carries
+    a drop flag of its own, and a temporary the statement registered — the base of a
+    field read, a borrowed receiver, an owned `dyn` receiver — is in the frame's
+    unwind record, so a panic raised while it is live releases it exactly once. A
+    temporary that is *not* registered is released where it is consumed, and a panic
+    between its creation and its consumption leaks it. The window is wider than one
+    statement in one place: a by-value `for` moves its buffer into a loop local that
+    is live for the whole body. A vector binding the checker has marked moved but
+    whose move has not run yet leaks the same way. The alternative, releasing a
     temporary through a slot no path has written, is a drop of an uninitialised
     value, which is worse than a leak: it is unsound.
   - **There is no `catch_unwind`, no `resume_unwind` and no panic hook**, so nothing
@@ -532,24 +535,22 @@ because they are runtime behaviour this layer deliberately does not implement:
     kept on the other is released exactly once on each path, which is what rustc
     does. A value moved out of a *field* is still the field-move refusal above: a
     field carries no flag.
-  - **A temporary's base is released where it is read, not at the end of the
-    statement.** `H { k: 5, m: N { .. } }.k` copies the field out and then drops the
-    rest of the base, once, before the rest of the statement runs; rustc keeps it
-    alive to the end of the statement (`println!("{}", H { .. }.k)` prints the
-    value and *then* the destructor there, and here the destructor comes first).
-    Holding a temporary to a point later on only some paths needs a drop flag per
-    temporary in every block that reaches it, which this MIR does not carry. A
-    temporary that lives only as an intermediate (`Box::new(x)` passed straight
-    into a call that keeps it) is the callee's to free, and a temporary that is the
-    receiver of a method call is released by the call: a receiver that was not a
-    place (`N { .. }.get()`, `Box::new(N { .. }).get()`) is dropped where the call
-    happens — once, and including the allocation behind a `Box` receiver — which is
-    earlier in the statement than rustc's. The same site releases an object a call
-    built and a `format` argument consumed (`println!("{}", make())`), so its
-    destructor runs before the line is written rather than after it. Neither this nor the base position above
-    is pinned by a corpus case: a case has to match rustc's bytes, and a divergent
-    order cannot. The divergence is this paragraph, and the shape is checked by
-    hand against rustc.
+  - **A temporary lives to the end of the statement that built it.** `H { k: 5, m:
+    N { .. } }.k` copies the field out and releases the rest of the base once the
+    statement's own value is complete, in reverse creation order, which is where
+    rustc releases it: `match D(7).0 { 7 => … }` runs the arm and *then* the
+    destructor, and a field read off a temporary that owns a buffer prints after the
+    arms too. The release is guarded by the temporary's own drop flag, which is what
+    makes a `return`, `break` or `continue` that leaves the statement release it on
+    that path exactly once, and what the unwind record releases at a panic. A
+    temporary that lives only as an intermediate (`Box::new(x)` passed straight into
+    a call that keeps it) is the callee's to free, and a receiver that was not a
+    place (`N { .. }.get()`, `Box::new(N { .. }).get()`) is the same statement's
+    temporary, released at the statement's end and not by the call. A value a
+    `format` argument built (`println!("{}", make())`) is released once the bytes
+    have gone out, by the format lowering's own list.
+    `conformance/corpus/expr/match_scrutinee_temp_statement.rs` pins the order and
+    the count of six of these shapes against rustc's bytes.
   - **`Box<T>` of a generic parameter is refused** (`BUSTY002`): monomorphisation
     would have to substitute inside a pointee row, which this build does not do
     yet. A **zero-sized pointee** is refused the same way, whether it is written
@@ -1688,6 +1689,29 @@ because they are runtime behaviour this layer deliberately does not implement:
   and a dependent that names it meets `cannot find type` rather than a layout that
   quietly lost the alignment. Carrying the alignment in `busty_meta::MetaStruct` is
   the fix that would let these cross.
+- **`#[repr(transparent)]` gives the type the layout of its one non-trivial field,
+  and the rule is rustc's.** `size_of`, `align_of`, the field read at the field's
+  offset and a container of the type all answer as that field does —
+  `struct Holder { a: u8, w: Wrapped(u32, ()) }` is 8 bytes at alignment 4 in both
+  compilers, because `()` is a **1-ZST** and changes nothing, and a fieldless
+  `#[repr(transparent)] struct Empty;` is 0 bytes at alignment 1 rather than an error
+  (`items/transparent_layout`). A 1-ZST before the value stays in the layout's field
+  list so the field is still readable at its declared position
+  (`items/transparent_field_read`); it costs no byte and moves no size. Two
+  divergences of this build's own model are still visible *through* a transparent
+  wrapper exactly as through any other type, and neither is transparency's doing:
+  `Option<T>` is un-niched (`Option<A(bool)>` is 2 here, 1 in rustc) and fields are
+  laid out in declaration order rather than reordered (`{ u8, W(u32), u8 }` is 12
+  here, 8 in rustc). Two shapes are refused in
+  rustc's own codes rather than approximated: two non-trivial fields is `E0690` —
+  and "non-trivial" means *not a 1-ZST*, so `[u64; 0]` counts even though it
+  occupies no byte (`errors/transparent_aligned_zst_field`) — and transparency
+  beside any other hint (`#[repr(transparent, align(16))]`, which is how libc-minted
+  code sometimes writes it) is `E0692` (`errors/transparent_other_repr`). **No
+  C-ABI promise is made here**: an `extern` function and an `extern` block are both
+  refused by name in this build, so nothing can pass one of these across an ABI
+  boundary; whoever implements `extern` inherits the rule that the struct passes as
+  its field.
 - **`#[repr(align(N))]` is honoured in the layout model, and the emitted code does
   not honour it yet — which a program *can* see.** The value travels onto the ADT
   and both `align_of` and `size_of` read it, so it reaches containers, and every

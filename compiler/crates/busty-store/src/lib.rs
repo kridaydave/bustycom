@@ -1586,6 +1586,9 @@ pub struct AdtDef {
     pub name: String,
     pub kind: AdtKind,
     pub variants: Vec<VariantDef>,
+    /// Whether `#[repr(transparent)]` asks for the layout of the one field with a
+    /// size, rather than a layout built from the fields themselves.
+    pub transparent: bool,
     /// The alignment `#[repr(align(N))]` asks for, or 0 for the natural one.
     ///
     /// rustc reads `align(N)` as a floor on the type's alignment: the value is
