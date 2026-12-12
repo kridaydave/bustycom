@@ -13,17 +13,11 @@
 # signal a program the build produced died with. A space separates the three
 # fields, and none of them contains a space.
 #
-# Each of the five is the LLVM backend's IR emitter, not the corpus and not the
-# in-process assembler: the same five fail through the subprocess path with
-# `llc` as a child. The native encoder passes all five.
-#
-#   expr/ptr_arith                emits `sext i64 2 to i64`; llc rejects the cast
-#   expr/option_result_and_then   declares an i64 where the use expects i32
-#   expr/str_replace              calls `@busty_str_replace`, which the LLVM backend never emits
-#   str/str_replace_tostring      the same missing runtime symbol
-#   expr/float_bits               the program the build produces segfaults after two of six lines
-conformance/corpus/expr/float_bits.rs mismatch exit:-11
+# Four of the five it carried were the LLVM backend's IR emitter and are fixed:
+# `ptr_arith` emitted `sext i64 2 to i64`, `str_replace` and
+# `str_replace_tostring` called `@busty_str_replace` without declaring it, and
+# `float_bits` produced a binary that segfaulted because `f32::to_bits` wrote
+# eight bytes into a four-byte slot. What is left is not the emitter: the type of
+# `Result::unwrap_or_else` is taken from the closure's return instead of being
+# unified with the payload, so an i64 payload is stored into an i32 slot.
 conformance/corpus/expr/option_result_and_then.rs wrong-code code:BUSTY001
-conformance/corpus/expr/ptr_arith.rs wrong-code code:BUSTY001
-conformance/corpus/expr/str_replace.rs wrong-code code:BUSTY001
-conformance/corpus/str/str_replace_tostring.rs wrong-code code:BUSTY001
