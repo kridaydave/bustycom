@@ -9082,6 +9082,9 @@ self.is_place(base)
             }
         };
         self.require_unsafe_callee(method.def, span)?;
+        if self.refused_call(method.def, callee_span) {
+            return Err(());
+        }
         if !self.res.method_visible(&method, self.module) {
             self.diags.error(Code::PRIVATE_METHOD, callee_span, format!("method `{item}` is private"));
             return Err(());
@@ -11812,6 +11815,9 @@ self.is_place(base)
             }
         };
         self.require_unsafe_callee(method.def, span)?;
+        if self.refused_call(method.def, span) {
+            return Err(());
+        }
         if !self.res.method_visible(&method, self.module) {
             self.diags.error(Code::PRIVATE_METHOD, name_span, format!("method `{name}` is private"));
             return Err(());
@@ -15534,6 +15540,7 @@ self.is_place(base)
             },
             Ty::Adt(_) | Ty::App(_) => match self.smart_pointer_argument(ty) {
                 Some(target) => Ok((true, target)),
+                None if self.refused_guard_deref(ty, span) => Err(()),
                 None => {
                     self.diags.error(
                         Code::CANNOT_DEREF,
@@ -16177,6 +16184,9 @@ self.is_place(base)
                     ty = target;
                 }
                 other => {
+                    if self.refused_guard_deref(other, place.span) {
+                        return Err(());
+                    }
                     if self.res.deref_impl(other, true).is_some() || self.res.deref_impl(other, false).is_some() {
                         refusal(self.diags, place.span, "a write through a user `Deref`/`DerefMut` (`*w = v`)");
                         return Err(());
@@ -18787,6 +18797,47 @@ self.is_place(base)
     /// a scope this check stops policing; nothing about the lowering changes.
     /// A call to an `unsafe fn` is itself unsafe: rustc asks for the block at
     /// the call, whatever the body may do without one.
+    /// Refuse `*guard` on one of `RefCell`'s guards by name. A guard's `Deref` is a
+    /// place use through a user impl, which this build does not lower, so the answer
+    /// is a refusal that names the guard rather than "type `Ref<i32>` cannot be
+    /// dereferenced" — a sentence that is false about rustc's `Ref` and says nothing
+    /// about what this build is missing.
+    fn refused_guard_deref(&mut self, ty: Ty, span: Span) -> bool {
+        let Some(prelude) = self.store.prelude else { return false };
+        let def = match self.representative(ty) {
+            Ty::Adt(def) => def,
+            Ty::App(id) => match self.res.apps.get(id as usize) {
+                Some((def, _)) => *def,
+                None => return false,
+            },
+            _ => return false,
+        };
+        let template = self.res.instance(def).map(|row| row.template).unwrap_or(def);
+        let shared = def == prelude.ref_cell_ref || template == prelude.ref_cell_ref;
+        let mutable = def == prelude.ref_cell_ref_mut || template == prelude.ref_cell_ref_mut;
+        if !shared && !mutable {
+            return false;
+        }
+        refusal(
+            self.diags,
+            span,
+            "a dereference of a `RefCell` guard (`*guard`, whose `Deref` is a place use through a user impl this build does not lower)",
+        );
+        true
+    }
+
+    /// Refuse a call to a prelude method this build declares and does not build,
+    /// at the call site and **with the method's own name**: the program wrote
+    /// `c.borrow_mut()`, so that is what the diagnostic has to say rather than the
+    /// intrinsic the declaration's body calls. The registrar fills the table.
+    fn refused_call(&mut self, def: DefId, span: Span) -> bool {
+        let Some((_, name, why)) = self.store.not_built.iter().find(|(row, ..)| *row == def).copied() else {
+            return false;
+        };
+        refusal(self.diags, span, &format!("a call to `RefCell::{name}` ({why})"));
+        true
+    }
+
     fn require_unsafe_callee(&mut self, def: DefId, span: Span) -> Result<(), ()> {
         let unsafe_fn = self.store.defs.get(def as usize).is_some_and(|row| row.sig & def_sig::UNSAFE != 0);
         if unsafe_fn {

@@ -602,14 +602,21 @@ pub mod std {
     /// needs no run-time flag, and `try_borrow` is the same borrow with the error a
     /// caller can match on.
     ///
-    /// `borrow_mut` and `try_borrow_mut` are **refused by name**: their bodies call
-    /// `__busty_refcell_borrow_mut` and `__busty_refcell_try_borrow_mut`, which have
-    /// no emission in the backend, so a program that wants a mutable borrow meets
-    /// *"the intrinsic `__busty_refcell_borrow_mut` has no emission in this
-    /// backend"* rather than a type that quietly lets two borrows alias. What is
-    /// **not** declared at all — `get_mut`, `replace`, `into_inner`, `swap`, `take`,
-    /// `as_ptr` — lands on the ordinary `E0599` no-method-such-name, so nothing a
-    /// crate can spell is silently modelled as something it is not.
+    /// `borrow_mut`, `try_borrow_mut`, `replace` and `into_inner` are **refused by
+    /// name at the call site**, and the name is the *method's*: the checker reads the
+    /// four from a table the registrar fills, so a program that writes
+    /// `c.borrow_mut()` meets *"a call to `RefCell::borrow_mut` (…) is not
+    /// implemented in this build"* rather than a diagnostic about an intrinsic in
+    /// the prelude. Their bodies name intrinsics with no emission as a second line:
+    /// a call the checker somehow missed still cannot be compiled into a `&mut` a
+    /// shared reference handed out. What is **not** declared at all — `get_mut`,
+    /// `swap`, `take`, `as_ptr` — lands on the ordinary `E0599` no-method-such-name,
+    /// so nothing a crate can spell is silently modelled as something it is not.
+    ///
+    /// A guard's `value` cannot be read either: `*guard` is a place use through a
+    /// `Deref`, which this build refuses by name at the call, and the guard has no
+    /// `Deref` impl to imply otherwise. `guard.clone()` is declared, because a copy
+    /// of one reference is still one borrow.
     ///
     /// `BorrowError`/`BorrowMutError` are one byte where rustc's are zero-sized: a
     /// zero-sized payload in a `Result` is a shape this build refuses, and nothing
@@ -679,6 +686,14 @@ pub mod std {
             pub fn try_borrow_mut(&self) -> Result<RefMut<T>, BorrowMutError> {
                 __busty_refcell_try_borrow_mut(self)
             }
+
+            pub fn replace(&self, value: T) -> T {
+                __busty_refcell_not_built()
+            }
+
+            pub fn into_inner(self) -> T {
+                __busty_refcell_not_built()
+            }
         }
 
         /// The shared borrow of a `RefCell`, as long as its binding lives. A guard
@@ -695,6 +710,15 @@ pub mod std {
         /// type and its two shared borrows.
         pub struct Ref<'a, T> {
             value: &'a T,
+        }
+
+        impl<'a, T> Ref<'a, T> {
+            /// A second shared borrow of the same cell, which is `Clone`'s promise
+            /// and nothing more: the guard is one reference, so a copy of it points
+            /// at the same value and there is still no second borrower.
+            pub fn clone(&self) -> Ref<'a, T> {
+                Ref { value: self.value }
+            }
         }
 
         /// The mutable borrow of a `RefCell`. No value of this type can be built in
@@ -717,6 +741,10 @@ pub mod std {
         }
 
         fn __busty_refcell_try_borrow_mut<T>(this: &RefCell<T>) -> Result<RefMut<T>, BorrowMutError> {
+            loop {}
+        }
+
+        fn __busty_refcell_not_built<T>() -> T {
             loop {}
         }
 
@@ -2227,6 +2255,27 @@ pub fn classify(store: &mut busty_store::Store, res: &mut busty_resolve::Resolut
         Some((get, set)) if get != 0 && set != 0 => (get, set),
         _ => (0, 0),
     };
+    // `RefCell`'s guards, and the four methods that are declared and not built. The
+    // bodies of those four name intrinsics with no emission, but what a program
+    // meets is this table: a call is refused at the call site with the method's own
+    // name, which is the surface the program wrote.
+    let (ref_cell, ref_cell_ref, ref_cell_ref_mut) = match cell_mod {
+        Some(cell) => (item(cell, "RefCell", true), item(cell, "Ref", true), item(cell, "RefMut", true)),
+        None => (0, 0, 0),
+    };
+    let mut not_built: Vec<(busty_store::DefId, &'static str, &'static str)> = Vec::new();
+    if ref_cell != 0 {
+        for (name, why) in [
+            ("borrow_mut", "a `&mut` out of a shared reference, which only the backend can hand out"),
+            ("try_borrow_mut", "a `&mut` out of a shared reference, which only the backend can hand out"),
+            ("replace", "a write through a shared reference, which only the backend can hand out"),
+            ("into_inner", "moving the value out of a cell a guard may still be reading"),
+        ] {
+            if let Some(def) = res.method(ref_cell, name).map(|method| method.def) {
+                not_built.push((def, name, why));
+            }
+        }
+    }
     let str_eq = item(ffi_mod, "__busty_str_eq", false);
     let path_exists = item(path_mod, "__busty_path_exists", false);
     let path_is_dir = item(path_mod, "__busty_path_is_dir", false);
@@ -2365,8 +2414,11 @@ pub fn classify(store: &mut busty_store::Store, res: &mut busty_resolve::Resolut
         ok: ok_variant as u32,
         err: err_variant as u32,
         some: some_variant as u32,
+        ref_cell_ref,
+        ref_cell_ref_mut,
     });
     store.intrinsics = intrinsics;
+    store.not_built = not_built;
     store.bytes_view = vec![(fs_write, 1)];
     // `core::ffi::CStr` is the one type in this build whose body has no size.
     // rustc spells it as a slice of `c_char` behind a reference and a slice field
