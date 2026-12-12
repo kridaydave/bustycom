@@ -320,6 +320,23 @@ jobs:
         # LLVM's packaging key, and only then named in a `signed-by` sources line,
         # so this key can vouch for this suite and no other.
         #
+        # The fetch is retried, and the retry does not weaken the check. Three
+        # things came back that were not the key — a CDN error page served with a
+        # 200, a 403 from a mirror, and a connection that never completed — and the
+        # old one-shot pipeline turned the first of those into a fingerprint
+        # mismatch, which reads exactly like a rotated key. So the body is written
+        # to a file, dearmored only if it is a PGP block, and its fingerprint
+        # compared against the pinned one on every attempt: an unverifiable attempt
+        # is retried, an attempt that verifies is done, and three failures exit 1
+        # with the body's first bytes printed. Nothing accepts an unverified key,
+        # and nothing skips the install.
+        #
+        # "Verified" is exactly one public key, whose fingerprint is the pinned one.
+        # A first-`fpr` read would accept a body carrying the pinned key next to a
+        # second valid key and then name a keyring holding both in the `signed-by`
+        # line — verified *one* is not verified *only*. So the listing must carry a
+        # single `pub:`, and any other count is a retry and then a failure.
+        #
         # The file is stored dearmored under a `.gpg` name on purpose. A keyring
         # named `.asc` goes down apt's `apt-key` path, which dearmors the file
         # again, imports nothing, and then reads every package in the suite as
@@ -331,13 +348,51 @@ jobs:
         run: |
           set -euo pipefail
           key=/usr/share/keyrings/apt.llvm.org.gpg
+          url=https://apt.llvm.org/llvm-snapshot.gpg.key
           expected=6084F3CF814B57C1CF12EFD515CF4D18AF4F7421
-          curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key \
-            | sudo gpg --dearmor --yes --output "$key"
-          got=$(gpg --show-keys --with-colons "$key" | awk -F: '/^fpr:/{print $10; exit}')
-          echo "apt.llvm.org key fingerprint: $got"
+          attempts=3
+          raw=$(mktemp)
+          err=$(mktemp)
+          trap 'rm -f "$raw" "$err"' EXIT
+          got=""
+          for attempt in $(seq 1 "$attempts"); do
+            : > "$raw"
+            if ! curl -fsSL --retry 2 --retry-delay 2 --max-time 60 "$url" -o "$raw" 2>"$err"; then
+              echo "attempt $attempt/$attempts: the fetch failed: $(tail -1 "$err")"
+              sleep $((attempt * 2))
+              continue
+            fi
+            if ! sudo gpg --dearmor --yes --output "$key" "$raw" 2>/dev/null; then
+              echo "attempt $attempt/$attempts: what came back is not a PGP key"
+              sleep $((attempt * 2))
+              continue
+            fi
+            listing=$(gpg --show-keys --with-colons "$key" 2>/dev/null || true)
+            pubs=$(printf '%s\n' "$listing" | grep -c '^pub:' || true)
+            if [ "$pubs" != "1" ]; then
+              echo "attempt $attempt/$attempts: the body carries $pubs public keys, and a keyring named in a signed-by line must carry exactly the one key it was pinned to"
+              sleep $((attempt * 2))
+              continue
+            fi
+            got=$(printf '%s\n' "$listing" | awk -F: '/^fpr:/{print $10; exit}')
+            echo "attempt $attempt/$attempts: apt.llvm.org key fingerprint: ${got:-<none>}"
+            if [ "$got" = "$expected" ]; then
+              break
+            fi
+            sleep $((attempt * 2))
+          done
           if [ "$got" != "$expected" ]; then
-            echo "::error::the key at apt.llvm.org is $got, not LLVM's packaging key $expected"
+            echo "::error::the key at $url is ${got:-<none>} after $attempts attempts, not LLVM's packaging key $expected"
+            if [ -s "$raw" ]; then
+              echo "the first bytes of the last response were:"
+              head -c 400 "$raw" | cat -v | sed -n '1,4p'
+            else
+              echo "the last fetch produced no response body at all"
+            fi
+            # Nothing verified the body, so nothing may keep it: the keyring a
+            # `signed-by` line would name is removed, and the failure exits before
+            # such a line is written.
+            sudo rm -f "$key"
             exit 1
           fi
           echo "deb [signed-by=$key] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
@@ -751,7 +806,27 @@ jobs:
           for log in lane-harness.log lane-compiler.log lane-conformance.log; do
             if [ -f "$log" ]; then
               echo "===== $log: failures"
-              grep -n -E 'FAIL:|FAILED|Traceback|::error|Error' "$log" | head -20
+              # A lane that fails through a JSON aggregate prints no `FAIL:` line:
+              # `./busty selftest --json` reports {"ran": N, "failures": M, "ok":
+              # false, "detail": [...]} and the test names live in `detail`, so the
+              # section meant to name the failure printed nothing while the lane had
+              # named it 60 lines later — a lane that failed with an empty failure
+              # list (run 48957188393).
+              #
+              # Two of these alternatives are a contract on someone else's formatting,
+              # so a change on the other side must change this line:
+              #   `"failures": [1-9]` needs the SPACE after the colon. The aggregate is
+              #     dumped with `indent=2` (harness/cli.py: the `--json` question), and
+              #     a `--compact` dump would write `"failures":2` and never match.
+              #   `(test_` needs unittest's `-v` id shape, `test_x (__main__.C.test_x)`.
+              #     A lane switched to `python3 -m test_module -v` prints that shape on
+              #     every line, so this alternative would match a whole green run.
+              # `error[E…]` and a rustc `error: ` line are here because a lane log can
+              # carry a compile error and nothing above would catch it; both are silent
+              # on the green captures they were checked against. `"ok": false` is
+              # deliberately NOT matched: the mutation tests print it for inputs they
+              # are supposed to make fail, and a green lane must still print nothing.
+              grep -n -E 'FAIL:|FAILED|Traceback|::error|Error|"failures": [1-9]|\(test_|error\[E[0-9]+\]|^error: ' "$log" | head -20
               echo "===== $log: tail"
               tail -n 60 "$log"
             fi

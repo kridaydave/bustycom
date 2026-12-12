@@ -2567,6 +2567,12 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // copy of the crate held as token trees goes back here rather than at the
         // end of the compile. It is the largest thing the parsed list holds.
         busty_syntax::drop_tokens(&mut parsed.items);
+        // Every span this parse produced is one of this crate's own by now, and the
+        // token streams that could still hold a proc-macro2 span are what
+        // `drop_tokens` just released: the source text `proc_macro2` copied into its
+        // thread-local map to answer `start()` for each of those files goes back
+        // here, rather than staying resident for the rest of the compile.
+        busty_syntax::release_parsed_spans();
         // 4. Lower into the flat store. One item, one row; the store's arenas are
         //    the budget, and nothing here is kept per file.
         s.trace.push(Phase::Lower);
@@ -3136,6 +3142,12 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // check+codegen.
         if position % 4096 == 0 {
             crate::trim_heap();
+            // A body parsed through the `syn` fallback leaves its text in
+            // `proc_macro2`'s thread-local map, 262 B that never comes back. The
+            // parse rebased every span it produced onto this crate's own `Span`
+            // before it returned, so the last window's entries are readable by
+            // nobody and the map is bounded by the window rather than by the crate.
+            busty_syntax::release_parsed_spans();
         }
         if !wants_objects {
             drop(mir);
@@ -4446,9 +4458,9 @@ fn stamp_scope(item: &mut ItemTree, scope: &busty_syntax::MacroScope) {
         ItemData::Mod(tree) => {
             if let Some(nested) = &mut tree.items {
                 let inner = busty_syntax::MacroScope { modules: {
-                    let mut modules = outer.modules.clone();
+                    let mut modules = (*outer.modules).clone();
                     modules.push(tree.name.clone());
-                    modules
+                    std::sync::Arc::new(modules)
                 }, seq: outer.seq };
                 for item in nested.iter_mut() {
                     stamp_scope(item, &inner);
@@ -4753,9 +4765,13 @@ fn compact_tree(items: &mut Vec<ItemTree>) {
             origin.shrink_to_fit();
         }
         if let Some(scope) = &mut item.scope {
-            scope.modules.shrink_to_fit();
-            for module in &mut scope.modules {
-                module.shrink_to_fit();
+            // The path is shared with every item in its module, so it is only this
+            // walk's to trim where nothing else still points at it.
+            if let Some(modules) = std::sync::Arc::get_mut(&mut scope.modules) {
+                modules.shrink_to_fit();
+                for module in modules.iter_mut() {
+                    module.shrink_to_fit();
+                }
             }
         }
         match &mut item.data {
@@ -6667,12 +6683,18 @@ mod tests {
             origin: Some("`#[derive(Helpers)]`".to_owned()),
             scope: None,
         };
-        let outer = busty_syntax::MacroScope { modules: vec!["outer".to_owned()], seq: 7 };
+        let outer = busty_syntax::MacroScope { modules: std::sync::Arc::new(vec!["outer".to_owned()]), seq: 7 };
         stamp_scope(&mut written, &outer);
         assert_eq!(written.scope, Some(outer.clone()));
         let ItemData::Mod(tree) = &written.data else { panic!("a module") };
         let inner = tree.items.as_ref().expect("items").first().expect("a fn").scope.clone().expect("a stamp");
-        assert_eq!(inner, busty_syntax::MacroScope { modules: vec!["outer".to_owned(), "inner".to_owned()], seq: 7 });
+        assert_eq!(
+            inner,
+            busty_syntax::MacroScope {
+                modules: std::sync::Arc::new(vec!["outer".to_owned(), "inner".to_owned()]),
+                seq: 7
+            }
+        );
     }
 
     #[test]
