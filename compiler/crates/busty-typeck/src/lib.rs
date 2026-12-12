@@ -754,6 +754,11 @@ pub enum TFmtPart {
     OptionDbg { expr: Box<TExpr>, elem: ElemTy },
     /// `{:?}` on a `Vec`: `[a, b, c]`, each element through Debug.
     VecDbg { expr: Box<TExpr>, elem: ElemTy },
+    /// `{:?}` on a slice: the same `[a, b, c]`, which is rustc's `Debug` for
+    /// `[T]`. A slice is those two words a `Vec` is, so MIR answers both parts
+    /// with one loop; they are told apart because a slice is *not* a `Vec` —
+    /// `Debug` prints it the same way and `Display` has no impl for either.
+    SliceDbg { expr: Box<TExpr>, elem: ElemTy },
     /// `{:?}` on a raw pointer: `0x` and the address in lowercase hex, which
     /// is rustc's `Ptr` debug shape — the leaf a derived `Debug` over a
     /// `*const T` field writes through.
@@ -1326,6 +1331,7 @@ fn shift_expr(expr: &mut TExpr) {
                     | TFmtPart::Float { expr, .. }
                     | TFmtPart::ResultDbg { expr, .. }
                     | TFmtPart::OptionDbg { expr, .. } | TFmtPart::VecDbg { expr, .. }
+                    | TFmtPart::SliceDbg { expr, .. }
                     | TFmtPart::Call { expr, .. } | TFmtPart::Ptr(expr) => shift_expr(expr),
                 }
             }
@@ -3554,9 +3560,13 @@ impl<'a> Checker<'a> {
                 // ask for a type, that type is the expression's answer: an annotated
                 // `let` stores what it declared, not `!`. (A struct field's operand is
                 // a separate, pre-existing defect: KRI-156.)
-                // A `&str` where a `&[u8]` is expected is the same two words, so it
-                // is accepted rather than refused: `core::fmt`'s `write_str` takes the
-                // bytes, and a literal is how source writes them.
+                // A `&str` where a `&[u8]` is expected is accepted rather than
+                // refused: rustc reaches this position through `AsRef<[u8]>`
+                // (what `fs::write` declares), and this build has no `AsRef` to
+                // dispatch on, so the parameter's own type carries the view. A
+                // user function taking `&[u8]` is therefore wider here than in
+                // rustc, which says E0308 — the wall that removing this leaves
+                // until `AsRef` exists in the prelude (TBE-380).
                 if matches!(self.representative(ty), Ty::Str)
                     && matches!(
                         self.representative(expected),
@@ -5546,10 +5556,42 @@ self.is_place(base)
             self.unify(arg.ty, int);
             TFmtPart::Int { expr: Box::new(arg), unsigned: false }
         }
-        Ty::Slice { elem: ElemTy::Int(IntTy::U8), .. } => match debug {
-            true => TFmtPart::StrDebug(Box::new(arg)),
-            false => TFmtPart::Str(Box::new(arg)),
-        },
+        // A `&[u8]` is a slice, not text: its `{:?}` is the element list rustc
+        // writes for any slice, and its `{}` is rustc's E0277, because `[u8]`
+        // implements `Debug` and not `Display`. Reading it as text printed a
+        // quoted rendering of bytes that are not a string, and accepted `{}` on
+        // a value rustc refuses.
+        Ty::Slice { elem, .. } => {
+            if !debug {
+                // rustc names the unsized slice itself (`[u8]`), not the reference.
+                let name = format!("[{}]", self.ty_text(elem.ty()));
+                self.diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    arg.span,
+                    format!("`{name}` doesn't implement `std::fmt::Display`: a slice is formatted with `{{:?}}`"),
+                );
+                return Err(());
+            }
+            match elem {
+                ElemTy::Int(IntTy::U8) => TFmtPart::SliceDbg { expr: Box::new(arg), elem },
+                other => {
+                    let name = self.ty_text(ty);
+                    let _ = other;
+                    refusal(
+                        self.diags,
+                        arg.span,
+                        &format!("formatting a `{name}` with `Debug` (this build formats `&[u8]`, not every slice)"),
+                    );
+                    return Err(());
+                }
+            }
+        }
+        // `&[u8; N]` is the same bytes in a fixed array: rustc's `Debug` prints
+        // the element list, exactly as it does for the slice, so the array and
+        // the slice agree rather than the array being the one that refuses.
+        Ty::Array { elem: ElemTy::Int(IntTy::U8), .. } if debug => {
+            TFmtPart::SliceDbg { expr: Box::new(arg), elem: ElemTy::Int(IntTy::U8) }
+        }
         // A `&str` is the same two words a `&[u8]` slice is —
         // a pointer and a length — so a formatter writes it
         // through the same leaves rather than a second one.
@@ -20437,7 +20479,9 @@ impl Finalize<'_> {
                         // expression: it settles here with the expression,
                         // or a payload left open at the format (`Option`
                         // of a range's counter) reaches MIR unresolved.
-                        TFmtPart::OptionDbg { expr, elem } | TFmtPart::VecDbg { expr, elem } => {
+                        TFmtPart::OptionDbg { expr, elem }
+                        | TFmtPart::VecDbg { expr, elem }
+                        | TFmtPart::SliceDbg { expr, elem } => {
                             *elem = self.resolve_elem(*elem);
                             self.expr(expr, false);
                         }

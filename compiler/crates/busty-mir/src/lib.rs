@@ -863,7 +863,7 @@ impl Builder<'_> {
                     self.terminate(Terminator::Goto(join));
                     self.switch_to(join);
                 }
-                TFmtPart::VecDbg { expr: value, elem } => {
+                TFmtPart::VecDbg { expr: value, elem } | TFmtPart::SliceDbg { expr: value, elem } => {
                     // `[a, b, c]`: MIR has no phi nodes, so the loop is built
                     // the way `lower_option_map` builds its arms — a head
                     // block, a body block that leaves its tail in locals the
