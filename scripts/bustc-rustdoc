@@ -1,0 +1,483 @@
+#!/usr/bin/env python3
+"""The doc-test stage of `cargo test`, served by this compiler.
+
+`cargo test` runs doc tests by spawning `rustdoc --test <root>.rs --extern
+dep=<libdep-<hash>>.rlib`, and rustdoc is rustc: it decodes that dependency's
+`libdep-<hash>.rmeta` with rustc's own metadata encoder. This compiler writes its
+own image (`BUSTYMETA`, see `compiler/crates/busty-meta`), so rustdoc stops with
+
+    E0786: found invalid metadata files for crate `dep`
+
+and the unit-test stage — which never reads a dependency's image — is fine. That
+is the whole failure: the *doc-test* stage is the part of `cargo test` that needs
+rustc's metadata format, and no amount of codegen compatibility reaches it.
+
+So the stage is served the way the rest of cargo is: the doc tests are compiled
+and run by this compiler, reading this compiler's own images. A snippet then sees
+exactly what a dependent crate sees, which is the comparison a doc test is for.
+
+    RUSTC=compiler/target/release/bustc \\
+    RUSTDOC=scripts/bustc-rustdoc \\
+    cargo test
+
+Every flag cargo hands a `--test` run is either used (the source root, `--edition`,
+`--extern`, `-L`, `--crate-name`, `--test-run-directory`) or ignored, never
+refused: `--check-cfg`, `-C embed-bitcode=no`, `--color` and `--error-format`
+change nothing about a snippet.
+
+Anything that is not `--test` (`cargo doc`) is passed through to the toolchain's
+rustdoc, found in `$BUSTC_RUSTDOC_REAL` or on `PATH`. That path reads rustc
+metadata, so `cargo doc` over a workspace this compiler built still stops at
+E0786: this script serves the doc-test stage, and only that.
+
+Fence attributes: `rust` and the bare fence compile and run; `no_run` compiles
+only; `ignore` is reported and not run; `should_panic` and `compile_fail` expect
+the failure they name; `edition2015|2018|2021|2024` picks the edition. A fence
+tagged with any other language is not Rust — skipped, as rustdoc skips it. `# `
+lines are compiled and not reported, and `##` is a literal `#`.
+
+What it does not collect, stated because a doc test that silently does not run is
+worse than one that fails: doctests reached through `include!`, `#[doc =
+include_str!(..)]`, or a macro's expansion. Module files declared with `mod x;`
+(and `#[path = ".."] mod x;`) are followed from the root, so the ordinary shape —
+a crate root that declares its modules — is covered.
+
+  RUSTDOC=scripts/bustc-rustdoc cargo test         # the stage, driven by cargo
+  ./scripts/bustc-rustdoc --test src/lib.rs        # one crate's doc tests
+
+Exit 0 when every snippet behaved, 1 when one did not (cargo's own doc-test
+verdict), 2 when the script cannot run at all: no `bustc`, no source root.
+"""
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+try:
+    import tomllib
+except ImportError:  # a Python without it still reads `build.rustc` by pattern
+    tomllib = None
+
+LANGUAGES = {"", "rust", "rs"}
+# A tag this stage does not know is a fence it does not run: see `parse_tag`.
+ATTRIBUTES = {
+    "no_run",
+    "ignore",
+    "should_panic",
+    "compile_fail",
+    "edition2015",
+    "edition2018",
+    "edition2021",
+    "edition2024",
+}
+EDITIONS = {
+    "edition2015": "2015",
+    "edition2018": "2018",
+    "edition2021": "2021",
+    "edition2024": "2024",
+}
+ITEM = re.compile(
+    r"^\s*(?:pub(?:\([^)]*\))?\s+)?"
+    r"(?:unsafe\s+|async\s+|const\s+|extern\s+\"\w*\"\s+)*"
+    r"(fn|struct|enum|trait|mod|union|type|const|static|macro_rules!)\s+([A-Za-z_]\w*)"
+)
+PATH_ATTRIBUTE = re.compile(r'^#\[path\s*=\s*"([^"]+)"\]$')
+MOD_DECLARATION = re.compile(r"^(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_]\w*)\s*;$")
+MAIN = re.compile(r"\bfn\s+main\b")
+# Flags whose value cargo passes as the next argument. They say nothing about a
+# snippet, and the value must not be mistaken for the source root.
+TAKES_VALUE = (
+    "-C",
+    "-o",
+    "--cfg",
+    "--check-cfg",
+    "--target",
+    "--sysroot",
+    "--output",
+    "--markdown-css",
+    "--markdown-playground-url",
+    "--crate-type",
+    "--color",
+    "--error-format",
+)
+
+
+class Snippet:
+    """One fenced block: where it came from, what it says, what its tag asks for."""
+
+    def __init__(self, path, line, name, code, attributes):
+        self.path = path
+        self.line = line
+        self.name = name
+        self.code = code
+        self.attributes = attributes
+        self.edition = next((EDITIONS[a] for a in attributes if a in EDITIONS), None)
+
+    @property
+    def label(self):
+        return "%s - %s (line %d)" % (self.path, self.name, self.line)
+
+
+class Flags:
+    """What a `rustdoc --test` command line tells a doc-test run."""
+
+    def __init__(self, source, edition, run_dir, externs, libraries):
+        self.source = source
+        self.edition = edition
+        self.run_dir = run_dir
+        self.externs = externs
+        self.libraries = libraries
+
+
+def configured_rustc():
+    """`build.rustc` from the nearest cargo config: the compiler cargo itself used.
+
+    A workspace that names its compiler in `.cargo/config.toml` exports no
+    `$RUSTC`, so that file is where the doc-test stage has to look to find the
+    compiler that wrote the images it is about to link against.
+    """
+    directory = os.getcwd()
+    while True:
+        for name in ("config.toml", "config"):
+            path = os.path.join(directory, ".cargo", name)
+            if not os.path.isfile(path):
+                continue
+            value = None
+            try:
+                with open(path, "rb") as handle:
+                    value = tomllib.load(handle).get("build", {}).get("rustc")
+            except (OSError, ValueError, AttributeError):
+                match = re.search(r'^\s*rustc\s*=\s*"([^"]+)"', open(path, encoding="utf-8", errors="replace").read(), re.M)
+                value = match.group(1) if match else None
+            if isinstance(value, str) and value:
+                return value if os.path.isabs(value) else os.path.join(directory, ".cargo", value)
+        parent = os.path.dirname(directory)
+        if parent == directory:
+            return None
+        directory = parent
+
+
+def compiler():
+    """The compiler that built the workspace: `$BUSTC`, `$RUSTC`, cargo's config, `PATH`."""
+    for candidate in (os.environ.get("BUSTC"), os.environ.get("RUSTC"), configured_rustc()):
+        if candidate:
+            return candidate
+    for candidate in ("bustc", "rustc"):
+        found = shutil.which(candidate)
+        if found:
+            return found
+    return None
+
+
+def real_rustdoc():
+    """The toolchain's rustdoc, for the invocations that are not doc tests."""
+    candidate = os.environ.get("BUSTC_RUSTDOC_REAL")
+    if candidate:
+        return candidate
+    this = os.path.realpath(__file__)
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        found = os.path.join(entry, "rustdoc")
+        if os.path.isfile(found) and os.access(found, os.X_OK) and os.path.realpath(found) != this:
+            return found
+    return shutil.which("rustdoc")
+
+
+def split_flags(argv):
+    """The rustdoc flags this stage reads. One value per flag; the last one wins."""
+    source, edition, run_dir = None, "2015", None
+    externs, libraries = [], []
+    index = 0
+    while index < len(argv):
+        arg = argv[index]
+        index += 1
+        name, value = (arg.split("=", 1) + [None])[:2] if arg.startswith("--") else (arg, None)
+        if value is not None:
+            if name == "--edition":
+                edition = value
+            elif name == "--test-run-directory":
+                run_dir = value
+            elif name == "--extern":
+                externs.append(value)
+            continue
+        if name in ("--edition", "--test-run-directory", "--extern") and index < len(argv):
+            value = argv[index]
+            index += 1
+            if name == "--edition":
+                edition = value
+            elif name == "--test-run-directory":
+                run_dir = value
+            else:
+                externs.append(value)
+        elif name == "-L" and index < len(argv):
+            libraries.append(argv[index])
+            index += 1
+        elif arg.startswith("-L") and len(arg) > 2:
+            libraries.append(arg[2:])
+        elif name in TAKES_VALUE and "=" not in arg:
+            index += 1
+        elif name in TAKES_VALUE:
+            continue
+        elif not arg.startswith("-") and source is None and arg.endswith(".rs"):
+            source = arg
+    return Flags(source, edition, run_dir, externs, libraries)
+
+
+def module_file(current, name, attribute_path):
+    """The file a `mod name;` declaration loads, given the file that declares it."""
+    base = os.path.dirname(current)
+    if attribute_path:
+        return os.path.normpath(os.path.join(base, attribute_path))
+    flat = os.path.join(base, name + ".rs")
+    if os.path.isfile(flat):
+        return flat
+    nested = os.path.join(base, name, "mod.rs")
+    return nested if os.path.isfile(nested) else None
+
+
+def files(root):
+    """The root file and every module file `mod x;` reaches from it, once each."""
+    seen, order, queue = set(), [], [os.path.abspath(root)]
+    while queue:
+        path = queue.pop(0)
+        if path in seen or not os.path.isfile(path):
+            continue
+        seen.add(path)
+        order.append(path)
+        attribute_path = None
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                text = line.strip()
+                match = PATH_ATTRIBUTE.match(text)
+                if match:
+                    attribute_path = match.group(1)
+                    continue
+                match = MOD_DECLARATION.match(text)
+                if match:
+                    found = module_file(path, match.group(1), attribute_path)
+                    if found:
+                        queue.append(found)
+                if text:
+                    attribute_path = None
+    return order
+
+
+def hidden(line):
+    """Strip rustdoc's hidden-line marker: `# ` is compiled and not shown."""
+    stripped = line.lstrip()
+    indent = line[: len(line) - len(stripped)]
+    if stripped.startswith("##"):
+        return indent + stripped[1:]
+    if stripped.startswith("# "):
+        return indent + stripped[2:]
+    if stripped == "#":
+        return indent
+    return line
+
+
+def item_name(lines, start):
+    """The name of the item a `///` block documents: the first item below it."""
+    for line in lines[start:]:
+        text = line.strip()
+        if not text or text.startswith("#[") or text.startswith("//"):
+            continue
+        match = ITEM.match(line)
+        return match.group(2) if match else "-"
+    return "-"
+
+
+def parse_tag(tag):
+    """The snippet's attributes, or `None` when the fence is not a Rust snippet.
+
+    `should_panic` on its own is a Rust snippet — the language word is optional —
+    while `text`, `sh` and any other tag this stage does not know is a fence it
+    must not run. Skipping a fence it does not understand is the safe side of that
+    line: running a non-Rust block would report a failure that is not one.
+    """
+    words = [word.strip() for word in tag.split(",")] if tag else []
+    if words and words[0].lower() in LANGUAGES:
+        words = words[1:]
+    attributes = set()
+    for word in words:
+        if not word:
+            continue
+        if word not in ATTRIBUTES:
+            return None
+        attributes.add(word)
+    return attributes
+
+
+def doc_blocks(lines):
+    """Contiguous doc-comment blocks, each as `(inner, [(line, text)], last_line)`.
+
+    `//!` and `///` are different documents — a module's and its next item's — so a
+    block ends when the prefix changes, when an ordinary comment intervenes, and
+    at the first line that is not a comment.
+    """
+    blocks, current = [], None
+    for number, line in enumerate(lines, 1):
+        text = line.lstrip()
+        if text.startswith("///") or text.startswith("//!"):
+            inner = text.startswith("//!")
+            if current is None or current[0] != inner:
+                current = (inner, [], number)
+                blocks.append(current)
+            current[1].append((number, text[3:]))
+            continue
+        if text.startswith("//"):
+            continue
+        current = None
+    return blocks
+
+
+def fences(block):
+    """The fenced blocks one doc block holds: `(fence, tag, opening_line, body)`."""
+    opening, found = None, []
+    for number, text in block[1]:
+        stripped = text.strip()
+        if opening is None:
+            if stripped.startswith("```") or stripped.startswith("~~~"):
+                opening = [stripped[:3], stripped[3:].strip(), number, []]
+            continue
+        if stripped.startswith(opening[0]):
+            if stripped[3:].strip():
+                opening[3].append(text)
+                continue
+            found.append(opening)
+            opening = None
+            continue
+        opening[3].append(text)
+    return found
+
+
+def snippets(path, display):
+    """Every Rust fence in one file's doc comments, with the line it opens on."""
+    with open(path, encoding="utf-8", errors="replace") as handle:
+        lines = handle.read().split("\n")
+    found = []
+    for block in doc_blocks(lines):
+        inner, entries, _ = block
+        for fence, tag, opening, body in fences(block):
+            attributes = parse_tag(tag)
+            if attributes is None:
+                continue
+            name = "-" if inner else item_name(lines, entries[-1][0])
+            found.append(Snippet(display, opening, name, "\n".join(hidden(part) for part in body), attributes))
+    return found
+
+
+def wrap(code):
+    """A snippet with no `fn main` runs inside one, as rustdoc's harness does."""
+    return code if MAIN.search(code) else "fn main() {\n%s\n}\n" % code
+
+
+def compile_one(bustc, snippet, flags, work, index):
+    """Compile one snippet; `(executable, None)` or `(None, diagnostics)`."""
+    stem = "snippet%d" % index
+    source = os.path.join(work, stem + ".rs")
+    binary = os.path.join(work, stem)
+    with open(source, "w", encoding="utf-8") as handle:
+        handle.write(wrap(snippet.code))
+    command = [
+        bustc,
+        "--edition=" + (snippet.edition or flags.edition),
+        "--crate-type",
+        "bin",
+        "--crate-name",
+        stem,
+        "-o",
+        binary,
+        source,
+    ]
+    for extern in flags.externs:
+        command.extend(["--extern", extern])
+    for library in flags.libraries:
+        command.extend(["-L", library])
+    completed = subprocess.run(
+        command, capture_output=True, text=True, cwd=flags.run_dir or work, timeout=300
+    )
+    if completed.returncode != 0:
+        return None, completed.stdout + completed.stderr
+    return binary, None
+
+
+def run(argv):
+    """One `rustdoc`-style invocation: the doc tests, or a passthrough."""
+    if "--test" not in argv:
+        return passthrough(argv)
+    flags = split_flags([arg for arg in argv if arg != "--test"])
+    if not flags.source or not os.path.isfile(flags.source):
+        sys.stderr.write("bustc-rustdoc: no source root in `%s`\n" % " ".join(argv))
+        return 2
+    bustc = compiler()
+    if not bustc:
+        sys.stderr.write("bustc-rustdoc: no `bustc`: set $RUSTC or $BUSTC, or put it on PATH\n")
+        return 2
+
+    work = tempfile.mkdtemp(prefix="bustc-rustdoc-", dir=os.environ.get("TMPDIR") or None)
+    started = time.monotonic()
+    rows, failures, ignored = [], [], 0
+    index = 0
+    try:
+        for path in files(flags.source):
+            # rustdoc names a snippet by its path from the workspace root, which is
+            # the directory cargo runs this script in: `dep/src/lib.rs - f (line 12)`.
+            display = os.path.relpath(path) if path.startswith(os.getcwd() + os.sep) else path
+            for snippet in snippets(path, display):
+                index += 1
+                if "ignore" in snippet.attributes:
+                    ignored += 1
+                    rows.append((snippet, "ignored", ""))
+                    continue
+                binary, diagnostics = compile_one(bustc, snippet, flags, work, index)
+                if "compile_fail" in snippet.attributes:
+                    note = "" if binary is None else "expected the snippet to fail to compile, but it compiled\n"
+                    rows.append((snippet, "ok" if binary is None else "FAILED", note))
+                elif binary is None:
+                    rows.append((snippet, "FAILED", diagnostics))
+                elif "no_run" in snippet.attributes:
+                    rows.append((snippet, "ok", ""))
+                else:
+                    completed = subprocess.run(
+                        [binary], capture_output=True, text=True, cwd=flags.run_dir or work, timeout=300
+                    )
+                    panicked = "should_panic" in snippet.attributes
+                    ok = (completed.returncode != 0) if panicked else (completed.returncode == 0)
+                    rows.append((snippet, "ok" if ok else "FAILED", "" if ok else completed.stdout + completed.stderr))
+                if rows[-1][1] == "FAILED":
+                    failures.append(rows[-1])
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+    elapsed = time.monotonic() - started
+    print("\nrunning %d tests" % len(rows))
+    for snippet, verdict, _ in rows:
+        print("test %s ... %s" % (snippet.label, verdict))
+    if failures:
+        print("\nfailures:\n")
+        for snippet, _, output in failures:
+            print("---- %s stdout ----" % snippet.label)
+            print(output.rstrip())
+            print()
+    print(
+        "\ntest result: %s. %d passed; %d failed; %d ignored; 0 measured; 0 filtered out; finished in %.2fs\n"
+        % ("FAILED" if failures else "ok", len(rows) - len(failures) - ignored, len(failures), ignored, elapsed)
+    )
+    return 1 if failures else 0
+
+
+def passthrough(argv):
+    """Not a doc-test run: the toolchain's rustdoc answers it, exactly as before."""
+    rustdoc = real_rustdoc()
+    if not rustdoc:
+        sys.stderr.write("bustc-rustdoc: not a `--test` run, and no toolchain `rustdoc` to pass it to; "
+                         "set $BUSTC_RUSTDOC_REAL\n")
+        return 2
+    return subprocess.run([rustdoc] + argv).returncode
+
+
+if __name__ == "__main__":
+    sys.exit(run(sys.argv[1:]))

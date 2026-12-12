@@ -130,3 +130,5 @@ path_attr	a `#[path = "..."]` module: the file the attribute names, beside the d
 derive_generic_parameter	a `#[derive]` on a generic type writes the trait as each parameter's bound, so the field walk operates through the bound (`self.inner.clone()` on `T: Clone`) at every instantiation
 char_case	`char::to_lowercase`/`to_uppercase` one-scalar mappings, `char::from_u32` at the range edges and the surrogate gap, and `_` elements in a tuple pattern
 generic_bound_calls	builtin-trait bounds (`Clone`, `PartialEq`, `Default`, `Debug`) dispatching through a generic receiver, as user traits do
+nested_items	items declared inside function bodies: a nested `fn`, a nested derived enum (its `Copy`/`PartialEq` derives and a `match` over it, steered by `char::is_lowercase`/`is_uppercase`/`is_alphanumeric`), a nested struct with an `impl`, and an enum in an inner block
+impl_trait_return	an opaque `impl FnOnce` return type settled from the tail closure's signature, then called by the caller

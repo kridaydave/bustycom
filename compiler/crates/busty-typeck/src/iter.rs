@@ -46,7 +46,7 @@ const SOURCES: [&str; 2] = ["iter", "into_iter"];
 /// The calls that transform a sequence into another one.
 const ADAPTERS: [&str; 5] = ["map", "filter", "take", "skip", "rev"];
 /// The calls that end a sequence with a value.
-const CONSUMERS: [&str; 6] = ["collect", "count", "sum", "for_each", "last", "next"];
+const CONSUMERS: [&str; 7] = ["collect", "count", "sum", "for_each", "last", "next", "find"];
 
 /// Where a chain's elements come from.
 enum Source {
@@ -55,12 +55,15 @@ enum Source {
     /// A vector taken by value: `v.into_iter()`. The loop owns the buffer and
     /// releases it at its end, exactly as `for x in v` already does.
     Vec { value: TExpr, elem: ElemTy },
+    /// A range written at the receiver (`(0..n).find(..)`): the counter a
+    /// `for` over a range already walks, with no sequence behind it.
+    Range { start: TExpr, end: TExpr, inclusive: bool, elem: ElemTy },
 }
 
 impl Source {
     fn elem(&self) -> ElemTy {
         match self {
-            Source::Slice { elem, .. } | Source::Vec { elem, .. } => *elem,
+            Source::Slice { elem, .. } | Source::Vec { elem, .. } | Source::Range { elem, .. } => *elem,
         }
     }
 }
@@ -123,6 +126,8 @@ enum Ask {
     Last,
     /// Remember the first one.
     Next,
+    /// Remember the first one the closure answers `true` for, and stop.
+    Find(TExpr),
 }
 
 /// One step after the block's declarations are laid down: each closure and each
@@ -143,6 +148,7 @@ enum Terminal {
     ForEach { f: LocalId, f_ty: Ty },
     Last { r: LocalId },
     Next { r: LocalId },
+    Find { r: LocalId, f: LocalId, f_ty: Ty },
 }
 
 /// What a loop walks: the chain's own source, or the vector `rev` materialised.
@@ -159,6 +165,56 @@ impl<'a> Checker<'a> {
     /// is a sequence, so a user type with a method called `map` is never read as an
     /// adapter: the root is probed from the binding's own type, which reports
     /// nothing and evaluates nothing.
+    /// An adapter or consumer written on a range (`(0..n).find(..)`,
+    /// `(0..n).sum()`): the bounds are checked exactly as a `for` over the
+    /// same range checks them, and the chain then walks the counter a
+    /// `for` would. A range with no start or no end refuses here as it
+    /// does there.
+    pub(crate) fn range_chain_call(
+        &mut self,
+        receiver: &ExprTree,
+        name: &str,
+        args: &[ExprTree],
+        span: Span,
+        expected: Option<Ty>,
+    ) -> Result<Option<TExpr>, ()> {
+        let ExprKind::Range { start, end, inclusive } = &receiver.kind else { return Ok(None) };
+        if !is_iter_name(name) {
+            return Ok(None);
+        }
+        let (Some(start), Some(end)) = (start, end) else {
+            refusal(self.diags, span, "an iterator over a range with no start or no end");
+            return Err(());
+        };
+        let start = self.check_expr(start, None)?;
+        let end = self.check_expr(end, Some(self.representative(start.ty)))?;
+        let var_ty = self.representative(start.ty);
+        // `into_iter` materialises the range into a vector of its element
+        // type, and an open integer variable does not name one: the value
+        // path refuses the range by name rather than letting
+        // `Vec<{integer}>` reach codegen. A consumer (`(0..=n).find(..)`)
+        // needs no element type of its own and is left to the chain.
+        if name == "into_iter" && matches!(var_ty, Ty::IntVar(_)) {
+            return Ok(None);
+        }
+        if !matches!(var_ty, Ty::Int(_) | Ty::IntVar(_)) {
+            refusal(self.diags, span, &format!("an iterator over a range of `{}`", self.shown(var_ty)));
+            return Err(());
+        }
+        let Some(elem) = ElemTy::of(var_ty) else {
+            refusal(self.diags, span, &format!("an iterator over a range of `{}`", self.shown(var_ty)));
+            return Err(());
+        };
+        let end = self.coerce(span, start.ty, end)?;
+        let chain = Chain {
+            source: Source::Range { start, end, inclusive: *inclusive, elem },
+            steps: Vec::new(),
+            prelude: Vec::new(),
+            bound: None,
+        };
+        self.apply_iter(name, chain, args, span, expected).map(Some)
+    }
+
     pub(crate) fn iter_chain_call(
         &mut self,
         receiver: &ExprTree,
@@ -412,7 +468,17 @@ match name.as_str() {
             "map" => {
                 let want = FnSig { params: vec![item], ret: self.fresh_generic(span) };
                 let (f, ret) = self.iter_closure(&args[0], &want, span)?;
-                let Some(to) = ElemTy::of(ret) else {
+                // A closure answering a reference (`|s| s.as_os_str()`) is
+                // materialised as the pointee by value — the same reading
+                // this build already gives the items a chain hands its
+                // closures (values, not `&T`): the loop copies through the
+                // reference into the vector's element.
+                let to = match self.representative(ret) {
+                    Ty::Ref { def, .. } => Some(ElemTy::Adt(def)),
+                    Ty::PrimRef { elem, .. } => Some(elem),
+                    other => ElemTy::of(other),
+                };
+                let Some(to) = to else {
                     refusal(
                         self.diags,
                         span,
@@ -623,6 +689,19 @@ match name.as_str() {
                 self.iter_no_args(args, span)?;
                 self.chain_block(chain, Ask::Last, span, expected)
             }
+            "find" => {
+                if args.len() != 1 {
+                    self.diags.error(
+                        Code::WRONG_ARG_COUNT,
+                        span,
+                        format!("this method takes 1 argument but {} were supplied", args.len()),
+                    );
+                    return Err(());
+                }
+                let want = FnSig { params: vec![elem], ret: Ty::Bool };
+                let (f, _) = self.iter_closure(&args[0], &want, span)?;
+                self.chain_block(chain, Ask::Find(f), span, expected)
+            }
             "next" => {
                 self.iter_no_args(args, span)?;
                 // An iterator bound to a name is advanced, not re-read: rustc's
@@ -730,6 +809,15 @@ match name.as_str() {
                 block.push(TStmt::Let { local, init: Some(f) });
                 (Terminal::ForEach { f: local, f_ty }, Ty::Unit)
             }
+            Ask::Find(f) => {
+                let f_ty = f.ty;
+                let local = self.mint(f_ty, true, span);
+                block.push(TStmt::Let { local, init: Some(f) });
+                let r = self.mint(Ty::Option { elem: item }, true, span);
+                let none = TExpr { ty: Ty::Option { elem: item }, span, kind: TExprKind::None { elem: item } };
+                block.push(TStmt::Let { local: r, init: Some(none) });
+                (Terminal::Find { r, f: local, f_ty }, Ty::Option { elem: item })
+            }
             Ask::Last | Ask::Next => {
                 let r = self.mint(Ty::Option { elem: item }, true, span);
                 let none = TExpr { ty: Ty::Option { elem: item }, span, kind: TExprKind::None { elem: item } };
@@ -749,7 +837,7 @@ match name.as_str() {
                     Terminal::Collect { out } => *out,
                     Terminal::Count { n } => *n,
                     Terminal::Sum { acc } => *acc,
-                    Terminal::Last { r } | Terminal::Next { r } => *r,
+                    Terminal::Last { r } | Terminal::Next { r } | Terminal::Find { r, .. } => *r,
                     Terminal::ForEach { .. } => unreachable!("a `for_each` has no value"),
                 };
                 Some(Box::new(read(result, ty, span)))
@@ -858,7 +946,15 @@ match name.as_str() {
         for (step, next) in steps.iter().zip(elems.iter().skip(1)) {
             match step {
                 Prepared::Map { f, f_ty, .. } => {
-                    let called = call(read(*f, *f_ty, span), read(cur, cur_ty, span), next.ty(), span);
+                    // A closure answering a reference is copied through it
+                    // into the element (see `push_step`): the call keeps the
+                    // reference as its answer and this step dereferences it.
+                    let ret_ty = self.callable_sig(*f_ty).map(|sig| sig.ret).unwrap_or_else(|| next.ty());
+                    let called = if matches!(self.representative(ret_ty), Ty::Ref { .. } | Ty::PrimRef { .. }) {
+                        TExpr { ty: next.ty(), span, kind: TExprKind::Deref(Box::new(call(read(*f, *f_ty, span), read(cur, cur_ty, span), ret_ty, span))) }
+                    } else {
+                        call(read(*f, *f_ty, span), read(cur, cur_ty, span), next.ty(), span)
+                    };
                     let y = self.mint(next.ty(), false, span);
                     body.push(TStmt::Let { local: y, init: Some(called) });
                     cur = y;
@@ -930,6 +1026,23 @@ match name.as_str() {
                 body.push(assign(*r, some(value, item, span), span));
                 body.push(TStmt::Expr(diverging(TExprKind::Break, span)));
             }
+            Terminal::Find { r, f, f_ty } => {
+                let hit = call(read(*f, *f_ty, span), value.clone(), Ty::Bool, span);
+                body.push(if_stmt(
+                    hit,
+                    TBlock {
+                        stmts: vec![
+                            assign(*r, some(value, item, span), span),
+                            TStmt::Expr(diverging(TExprKind::Break, span)),
+                        ],
+                        tail: None,
+                        ty: Ty::Unit,
+                        diverges: false,
+                    },
+                    false,
+                    span,
+                ));
+            }
         }
         let block = TBlock { stmts: body, tail: None, ty: Ty::Unit, diverges: false };
         let kind = match input {
@@ -938,6 +1051,9 @@ match name.as_str() {
             }
             Input::Source(Source::Vec { value, .. }) => {
                 TExprKind::ForVec { var, vec: Box::new(value.clone()), body: block }
+            }
+            Input::Source(Source::Range { start, end, inclusive, .. }) => {
+                TExprKind::ForRange { var, start: Box::new(start.clone()), end: Box::new(end.clone()), inclusive: *inclusive, reversed: false, body: block }
             }
             Input::Vec { local, elem } => {
                 self.locals[*local as usize].moved = true;

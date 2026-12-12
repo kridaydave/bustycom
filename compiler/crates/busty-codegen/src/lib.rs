@@ -300,7 +300,11 @@ impl<'a> CodegenItem<'a> {
             // arrived here means this compiler failed to.
             | Ty::ArrayParam { .. }
             | Ty::Const(_)
-            | Ty::ConstParam(_) => "i32".to_owned(),
+            | Ty::ConstParam(_)
+            // An opaque type reaching codegen unsettled is the same class of
+            // bug: the item pass retries a body that met one, and a body
+            // still carrying one after its retries is refused upstream.
+            | Ty::Opaque(_) => "i32".to_owned(),
         }
     }
 
@@ -1263,13 +1267,18 @@ impl LlvmBackend {
                 let Some(Ty::Int(int)) = operand_ty(item, value) else { continue };
                 let bits = int.bits();
                 let declaration = match op {
-                    IntMethod::CheckedAdd | IntMethod::CheckedSub | IntMethod::CheckedMul => {
+                    IntMethod::CheckedAdd
+                    | IntMethod::CheckedSub
+                    | IntMethod::CheckedMul
+                    | IntMethod::SaturatingAdd
+                    | IntMethod::SaturatingSub
+                    | IntMethod::SaturatingMul => {
                         let step = match (op, int.signed()) {
-                            (IntMethod::CheckedAdd, true) => "sadd",
-                            (IntMethod::CheckedAdd, false) => "uadd",
-                            (IntMethod::CheckedSub, true) => "ssub",
-                            (IntMethod::CheckedSub, false) => "usub",
-                            (IntMethod::CheckedMul, true) => "smul",
+                            (IntMethod::CheckedAdd, true) | (IntMethod::SaturatingAdd, true) => "sadd",
+                            (IntMethod::CheckedAdd, false) | (IntMethod::SaturatingAdd, false) => "uadd",
+                            (IntMethod::CheckedSub, true) | (IntMethod::SaturatingSub, true) => "ssub",
+                            (IntMethod::CheckedSub, false) | (IntMethod::SaturatingSub, false) => "usub",
+                            (IntMethod::CheckedMul, true) | (IntMethod::SaturatingMul, true) => "smul",
                             _ => "umul",
                         };
                         format!(
@@ -1651,12 +1660,24 @@ impl LlvmBackend {
         }
 
         let is_main = item.symbol == "main";
-        let params: Vec<String> = (0..item.mir.params)
+        // The generated `main` captures the process's argument table into
+        // module globals (`env::args_os` reads them; a library item in
+        // another module references the same names and resolves at link).
+        if is_main {
+            ir.push_str("@busty_argc = global i32 0\n@busty_argv = global ptr null\n");
+        }
+        let params: Vec<String> = match is_main {
+            true => vec![
+                "i32 noundef %busty_argc_in".to_owned(),
+                "ptr noundef %busty_argv_in".to_owned(),
+            ],
+            false => (0..item.mir.params)
             .map(|index| {
                 let ty = item.mir.locals.get(index as usize).copied().unwrap_or(Ty::Unit);
                 format!("{} noundef %p{index}", item.llvm(ty))
             })
-            .collect();
+            .collect()
+        };
         // `main` returns `int` to the C runtime whatever this compiler's `()` is:
         // a `void main` would leave the exit status to whatever the caller's
         // register held.
@@ -1679,6 +1700,13 @@ impl LlvmBackend {
                 continue;
             }
             ir.push_str(&format!("  store {ty} %p{index}, ptr %l{index}\n"));
+        }
+        // After the allocas and the parameter spills: the capture is the
+        // entry block's own work, and llc keeps the incoming values in
+        // their spill slots by the time it gets here.
+        if is_main {
+            ir.push_str("  store i32 %busty_argc_in, ptr @busty_argc\n");
+            ir.push_str("  store ptr %busty_argv_in, ptr @busty_argv\n");
         }
         // A vector, a string or an option local starts empty: no buffer, no length,
         // no capacity, and `None`. That is what makes a free of one that a path
@@ -2651,6 +2679,8 @@ impl LlvmBackend {
                         ir.push_str(&format!("  %{filled} = insertvalue {option} %{tagged}, {payload_ty} {payload}, 1\n",
                             payload_ty = match dest_ty {
                                 Ty::Option { elem } => item.llvm(elem.ty()),
+                                // An `OptRef` is `{ i1, ptr }`: its payload is the address.
+                                Ty::OptRef { .. } => "ptr".to_owned(),
                                 _ => return Err(format!("`Some` into a `{}`", dest_ty.name())),
                             }));
                         ir.push_str(&format!("  store {option} %{filled}, ptr %l{}\n", dest.0));
@@ -2837,7 +2867,9 @@ impl LlvmBackend {
                                 | Intrinsic::Utf8ValidUpTo
                                 | Intrinsic::EnvVar
                                 | Intrinsic::EnvVarOs
+                                | Intrinsic::ArgsOs
                                 | Intrinsic::SplitNext
+                                | Intrinsic::SplitPredNext
                                 | Intrinsic::StrEq
                                 | Intrinsic::StrCmp
                                 | Intrinsic::StrParseInt
@@ -5083,11 +5115,14 @@ fn emit_str_test(
     ir: &mut String,
 ) -> Result<(), String> {
     let (text_data, text_len, text_ty) = sequence_parts_of_value(item, base, temps, ir)?;
-    if !matches!(text_ty, Ty::Str) {
+    // A byte slice is the same two words a `&str` is, and the kernel reads
+    // bytes either way: `&[u8]`'s `starts_with` is the string test.
+    let is_bytes = |ty: Ty| matches!(ty, Ty::Str | Ty::Slice { elem: ElemTy::Int(IntTy::U8), .. });
+    if !is_bytes(text_ty) {
         return Err(format!("a text test on a `{}`", text_ty.name()));
     }
     let (pat_data, pat_len, pat_ty) = sequence_parts_of_value(item, pat, temps, ir)?;
-    if !matches!(pat_ty, Ty::Str) {
+    if !is_bytes(pat_ty) {
         return Err(format!("a text-test pattern `{}`", pat_ty.name()));
     }
     let hit = temps.next();
@@ -6090,6 +6125,76 @@ fn int_method(
             ir.push_str(&format!("  %{ok} = xor i1 %{overflowed}, true\n"));
             wrap_option(temps, ir, &llvm_ty, &ok, &result)
         }
+        IntMethod::SaturatingAdd | IntMethod::SaturatingSub | IntMethod::SaturatingMul => {
+            let arg = typed_arg.ok_or_else(|| "a saturating binary method with no argument".to_owned())?;
+            let step = match (op, int.signed()) {
+                (IntMethod::SaturatingAdd, true) => "sadd",
+                (IntMethod::SaturatingAdd, false) => "uadd",
+                (IntMethod::SaturatingSub, true) => "ssub",
+                (IntMethod::SaturatingSub, false) => "usub",
+                (IntMethod::SaturatingMul, true) => "smul",
+                _ => "umul",
+            };
+            let pair = temps.next();
+            ir.push_str(&format!(
+                "  %{pair} = call {{ {llvm_ty}, i1 }} @llvm.{step}.with.overflow.i{bits}({llvm_ty} {value}, {llvm_ty} {arg})\n"
+            ));
+            let result = temps.next();
+            ir.push_str(&format!("  %{result} = extractvalue {{ {llvm_ty}, i1 }} %{pair}, 0\n"));
+            let overflowed = temps.next();
+            ir.push_str(&format!("  %{overflowed} = extractvalue {{ {llvm_ty}, i1 }} %{pair}, 1\n"));
+            // The clamp: the extreme the unclamped result overshot toward.
+            // Unsigned addition and multiplication overshoot only upward,
+            // subtraction only downward; signed, the direction is the
+            // operands' sign pattern (multiplication takes both).
+            let (hi, lo) = if int.signed() {
+                // The two extrema of the width. Half of `i128`'s own range is
+                // its minimum, which has no positive counterpart, so the two
+                // bounds are read off `i128`'s directly instead of by negation.
+                if bits < 128 {
+                    let half = 1i128 << (bits - 1);
+                    ((half - 1).to_string(), (-half).to_string())
+                } else {
+                    (i128::MAX.to_string(), i128::MIN.to_string())
+                }
+            } else {
+                ("-1".to_owned(), "0".to_owned())
+            };
+            let clamped = if int.signed() {
+                let positive = temps.next();
+                match op {
+                    IntMethod::SaturatingAdd => {
+                        ir.push_str(&format!("  %{positive} = icmp sgt {llvm_ty} {value}, 0\n"));
+                    }
+                    IntMethod::SaturatingSub => {
+                        ir.push_str(&format!("  %{positive} = icmp sge {llvm_ty} {value}, 0\n"));
+                    }
+                    _ => {
+                        let neg_value = temps.next();
+                        ir.push_str(&format!("  %{neg_value} = icmp slt {llvm_ty} {value}, 0\n"));
+                        let neg_arg = temps.next();
+                        ir.push_str(&format!("  %{neg_arg} = icmp slt {llvm_ty} {arg}, 0\n"));
+                        ir.push_str(&format!("  %{positive} = xor i1 %{neg_value}, %{neg_arg}\n"));
+                        let picked = temps.next();
+                        ir.push_str(&format!("  %{picked} = select i1 %{positive}, {llvm_ty} {lo}, {llvm_ty} {hi}\n"));
+                        let temp = temps.next();
+                        ir.push_str(&format!("  %{temp} = select i1 %{overflowed}, {llvm_ty} %{picked}, {llvm_ty} %{result}\n"));
+                        return Ok(format!("%{temp}"));
+                    }
+                }
+                let picked = temps.next();
+                ir.push_str(&format!("  %{picked} = select i1 %{positive}, {llvm_ty} {hi}, {llvm_ty} {lo}\n"));
+                format!("%{picked}")
+            } else {
+                let extreme = if op == IntMethod::SaturatingSub { &lo } else { &hi };
+                let picked = temps.next();
+                ir.push_str(&format!("  %{picked} = add {llvm_ty} 0, {extreme}\n"));
+                format!("%{picked}")
+            };
+            let temp = temps.next();
+            ir.push_str(&format!("  %{temp} = select i1 %{overflowed}, {llvm_ty} {clamped}, {llvm_ty} %{result}\n"));
+            Ok(format!("%{temp}"))
+        }
         IntMethod::CheckedDiv => {
             let arg = typed_arg.ok_or_else(|| "a checked division with no divisor".to_owned())?;
             // Two divisions have no quotient: by zero, and — signed — `MIN / -1`.
@@ -6703,14 +6808,21 @@ fn fmt_runtime(used: &[Intrinsic], wide_int: bool) -> String {
         out.push_str("@.fmt.false = private unnamed_addr constant [6 x i8] c\"false\\00\"\n");
     }
     if has(Intrinsic::WriteStrDebug) || has(Intrinsic::WriteStringDebug) {
-        out.push_str("@.fmt.quote = private unnamed_addr constant [2 x i8] c\"\\22\\00\"\n");
-        out.push_str("@.fmt.esc_quote = private unnamed_addr constant [3 x i8] c\"\\5C\\22\\00\"\n");
-        out.push_str("@.fmt.esc_backslash = private unnamed_addr constant [3 x i8] c\"\\5C\\5C\\00\"\n");
-        out.push_str("@.fmt.esc_n = private unnamed_addr constant [3 x i8] c\"\\5C\\6E\\00\"\n");
-        out.push_str("@.fmt.esc_t = private unnamed_addr constant [3 x i8] c\"\\5C\\74\\00\"\n");
-        out.push_str("@.fmt.esc_r = private unnamed_addr constant [3 x i8] c\"\\5C\\72\\00\"\n");
-        out.push_str("@.fmt.esc_zero = private unnamed_addr constant [3 x i8] c\"\\5C\\30\\00\"\n");
-        out.push_str("@.fmt.esc_u = private unnamed_addr constant [7 x i8] c\"\\5C\\75\\7B\\25\\78\\7D\\00\"\n");
+        // One `busty_spec` record for `{:?}` of a string: no width, no precision,
+        // a space fill, radix ten and `debug` set, the rest zero. Twelve
+        // `int32_t` and nothing between them, so the leaf reads it as it stands —
+        // the escaping itself is the runtime's, against the table it verified
+        // against rustc over every scalar value, and not a rule restated here.
+        let mut spec = String::new();
+        for word in [-1i32, -1, ' ' as i32, 0, 0, 0, 0, 10, 0, 0, 1, 0] {
+            for byte in word.to_le_bytes() {
+                spec.push_str(&format!("\\{:02X}", byte));
+            }
+        }
+        out.push_str(&format!(
+            "@.fmt.spec.str_debug = private unnamed_addr constant [48 x i8] c\"{spec}\", align 4\n"
+        ));
+        out.push_str("declare ptr @busty_fmt_str_spec(ptr, i64, ptr, ptr)\n");
     }
     out.push_str(FMT_APPEND_RAW);
     if has(Intrinsic::Open) {
@@ -7245,73 +7357,11 @@ const FMT_WRITE_STR_DEBUG: &str = r#"define internal void @busty_fmt_write_str_d
 entry:
   %data = extractvalue { ptr, i64 } %s, 0
   %len = extractvalue { ptr, i64 } %s, 1
-  call void @busty_fmt_append_raw(ptr %f, ptr @.fmt.quote, i64 1)
-  %i = alloca i64
-  store i64 0, ptr %i
-  br label %head
-head:
-  %iv = load i64, ptr %i
-  %more = icmp ult i64 %iv, %len
-  br i1 %more, label %body, label %done
-body:
-  %bp = getelementptr inbounds i8, ptr %data, i64 %iv
-  %b = load i8, ptr %bp
-  %isq = icmp eq i8 %b, 34
-  br i1 %isq, label %q, label %c1
-q:
-  call void @busty_fmt_append_raw(ptr %f, ptr @.fmt.esc_quote, i64 2)
-  br label %step
-c1:
-  %isb = icmp eq i8 %b, 92
-  br i1 %isb, label %bs, label %c2
-bs:
-  call void @busty_fmt_append_raw(ptr %f, ptr @.fmt.esc_backslash, i64 2)
-  br label %step
-c2:
-  %isn = icmp eq i8 %b, 10
-  br i1 %isn, label %nl, label %c3
-nl:
-  call void @busty_fmt_append_raw(ptr %f, ptr @.fmt.esc_n, i64 2)
-  br label %step
-c3:
-  %ist = icmp eq i8 %b, 9
-  br i1 %ist, label %tb, label %c4
-tb:
-  call void @busty_fmt_append_raw(ptr %f, ptr @.fmt.esc_t, i64 2)
-  br label %step
-c4:
-  %isr = icmp eq i8 %b, 13
-  br i1 %isr, label %cr, label %c5
-cr:
-  call void @busty_fmt_append_raw(ptr %f, ptr @.fmt.esc_r, i64 2)
-  br label %step
-c5:
-  %isz = icmp eq i8 %b, 0
-  br i1 %isz, label %zero, label %c6
-zero:
-  call void @busty_fmt_append_raw(ptr %f, ptr @.fmt.esc_zero, i64 2)
-  br label %step
-c6:
-  %control = icmp ult i8 %b, 32
-  %delete = icmp eq i8 %b, 127
-  %escaped = or i1 %control, %delete
-  br i1 %escaped, label %unicode, label %plain
-unicode:
-  %ubuf = alloca [8 x i8]
-  %wide = zext i8 %b to i32
-  %written = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %ubuf, i64 8, ptr @.fmt.esc_u, i32 %wide)
-  %un = sext i32 %written to i64
-  call void @busty_fmt_append_raw(ptr %f, ptr %ubuf, i64 %un)
-  br label %step
-plain:
-  call void @busty_fmt_append_raw(ptr %f, ptr %bp, i64 1)
-  br label %step
-step:
-  %next = add i64 %iv, 1
-  store i64 %next, ptr %i
-  br label %head
-done:
-  call void @busty_fmt_append_raw(ptr %f, ptr @.fmt.quote, i64 1)
+  %outlen = alloca i64
+  %text = call ptr @busty_fmt_str_spec(ptr %data, i64 %len, ptr %outlen, ptr @.fmt.spec.str_debug)
+  %n = load i64, ptr %outlen
+  call void @busty_fmt_append_raw(ptr %f, ptr %text, i64 %n)
+  call void @free(ptr %text)
   ret void
 }
 "#;
@@ -7724,7 +7774,7 @@ mod tests {
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("@.str.0 = private unnamed_addr constant [7 x i8] c\"hello\\0A\\00\""), "{text}");
         assert!(text.contains("declare i32 @printf(ptr noundef, ...)"), "{text}");
-        assert!(text.contains("define i32 @main()"), "{text}");
+        assert!(text.contains("define i32 @main(i32 noundef %busty_argc_in, ptr noundef %busty_argv_in)"), "{text}");
         assert!(text.contains("ret i32 0"), "{text}");
         assert!(!text.contains("@llvm.module.flags"), "nothing of the last item survives into the next module");
     }
