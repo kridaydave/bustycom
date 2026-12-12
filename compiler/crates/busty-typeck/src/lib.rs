@@ -4096,10 +4096,14 @@ impl<'a> Checker<'a> {
     }
 
     /// `core::arch::x86_64`'s `imm8` ops take the count as a const generic in
-    /// rustc, which demands a literal that fits in 8 bits: `-1` and `300` are
+    /// rustc, which demands a constant that fits in 8 bits: `-1` and `300` are
     /// `E0080` there and a runtime value is `E0435`. This build reads the same
-    /// position, so it refuses the same three rather than folding an out-of-range
-    /// count to zero and answering a number rustc never would.
+    /// position, so it folds what rustc's const argument accepts — a literal, a
+    /// literal arithmetic expression (`2 + 2`), and a module-level `const` that
+    /// folds — and refuses the rest with the code each one deserves, rather than
+    /// folding an out-of-range count to zero and answering a number rustc never
+    /// would. A named `const` is how a kernel spells a shift count, so refusing it
+    /// would stop code rustc compiles.
     fn check_arch_immediate(&mut self, def: DefId, args: &[ExprTree]) -> Result<(), ()> {
         if !self.arch_immediate(def) {
             return Ok(());
@@ -4107,14 +4111,7 @@ impl<'a> Checker<'a> {
         let Some(second) = args.get(1) else {
             return Ok(());
         };
-        let value = match &second.kind {
-            ExprKind::Int { value, .. } => Some(value.get()),
-            ExprKind::Unary(UnOp::Neg, inner) => match &inner.kind {
-                ExprKind::Int { value, .. } => Some(-value.get()),
-                _ => None,
-            },
-            _ => None,
-        };
+        let value = self.fold_arch_immediate(second);
         match value {
             Some(n) if (0..=255).contains(&n) => Ok(()),
             Some(n) => {
@@ -4125,14 +4122,65 @@ impl<'a> Checker<'a> {
                 );
                 Err(())
             }
+            // A name that *is* a constant, whose initialiser this build cannot
+            // fold, is not the runtime value `E0435` names: refused by name, with
+            // the constant in the message.
             None => {
+                if let ExprKind::Path(payload) = &second.kind {
+                    if let [name] = payload.segments.as_slice() {
+                        if let Some(const_def) = self.lookup_value(name) {
+                            if self.res.value_item(const_def).is_some() {
+                                self.diags.error(
+                                    Code::UNSUPPORTED,
+                                    second.span,
+                                    format!("the immediate of this intrinsic is a const generic rustc folds at compile time, and this build cannot fold the constant `{name}`: it is refused here rather than read at run time"),
+                                );
+                                return Err(());
+                            }
+                        }
+                    }
+                }
                 self.diags.error(
                     Code::NOT_A_CONSTANT,
                     second.span,
-                    "attempt to use a non-constant value in a constant: the immediate of this intrinsic is a const generic rustc reads at compile time, so it must be a literal".to_owned(),
+                    "attempt to use a non-constant value in a constant: the immediate of this intrinsic is a const generic rustc reads at compile time, so it must be a literal or a `const` this build can fold".to_owned(),
                 );
                 Err(())
             }
+        }
+    }
+
+    /// The number a written immediate stands for, or `None` when it is not a
+    /// constant this build folds: a literal, a path to a module-level `const`
+    /// (whose initialiser is folded in the module that declared it), or an
+    /// expression over those — `2 + 2`, `1 << 3`, `size_of::<u64>() as i32`.
+    fn fold_arch_immediate(&mut self, second: &ExprTree) -> Option<i128> {
+        match &second.kind {
+            ExprKind::Int { value, .. } => return Some(value.get()),
+            ExprKind::Unary(UnOp::Neg, inner) => {
+                if let ExprKind::Int { value, .. } = &inner.kind {
+                    return Some(-value.get());
+                }
+            }
+            _ => {}
+        }
+        if let ExprKind::Path(payload) = &second.kind {
+            if let Some(const_def) = self.try_value_path(&payload.segments, second.span) {
+                let named = self.res.value_item(const_def).map(|item| (item.module, item.value.clone(), item.is_static));
+                if let Some((module, initialiser, is_static)) = named {
+                    if !is_static {
+                        if let busty_resolve::ScalarFold::Int(value) =
+                            busty_resolve::const_scalar_value(self.store, self.res, module, &initialiser)
+                        {
+                            return Some(value);
+                        }
+                    }
+                }
+            }
+        }
+        match busty_resolve::const_scalar_value(self.store, self.res, self.module, second) {
+            busty_resolve::ScalarFold::Int(value) => Some(value),
+            _ => None,
         }
     }
 
@@ -14235,10 +14283,20 @@ self.is_place(base)
                         // build models no iterator for — is a surface it still owes
                         // and is refused by name rather than given rustc's code for
                         // an answer it has not reached.
-                        let declared = self
-                            .res
-                            .decompose(other)
-                            .is_some_and(|(def, _)| self.res.builtin_kind(def).is_none());
+                        //
+                        // "This crate declares" excludes the shipped library: a type
+                        // the prelude carries is not the program's own struct, so a
+                        // loop over one is a protocol this build has not written
+                        // (`Range` is an iterator in rustc and no `Iterator` impl
+                        // here) rather than a loop rustc would reject. Telling them
+                        // apart needed the floor distinction; before it, `Range`
+                        // stopped being a builtin and started being treated as a
+                        // declared type, which turned a by-name refusal into E0277
+                        // for a program rustc accepts and runs.
+                        let declared = self.res.decompose(other).is_some_and(|(def, _)| {
+                            self.res.builtin_kind(def).is_none()
+                                && !self.res.is_floor(self.res.module_of(def))
+                        });
                         if declared {
                             self.diags.error(
                                 Code::TRAIT_NOT_IMPLEMENTED,
