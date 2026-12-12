@@ -81,6 +81,7 @@ import sys
 import tempfile
 import textwrap
 import time
+import tomllib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -99,6 +100,13 @@ KINDS = ("pass", "refuse", "error")
 # other `.rs` file in it has to be reachable from the root through `mod name;` or
 # an item-level `include!`.
 CASE_ROOT = "main.rs"
+# A case that ships its own `Cargo.toml` at its root declares its own layout: cargo
+# reads that file instead of the one this rig generates, and every file the case
+# ships is staged at the path it holds, so a crate whose root is `[[bin]] path =
+# "other/main.rs"` — and a decoy beside the package root that the crate must not
+# read — is a shape a case can state. A case that ships neither keeps the generated
+# manifest and the `src/` staging exactly.
+CASE_MANIFEST = "Cargo.toml"
 # A `mod` declaration as the reachability scan reads it, with an optional visibility.
 MOD_DECL = re.compile(r"\bmod\s+([A-Za-z_][A-Za-z0-9_]*)\s*([;{])")
 # The same name after `mod`, for the scanner below.
@@ -334,32 +342,69 @@ def included_files(text):
     return out
 
 
-def case_files(directory):
-    """Every `.rs` file under a case directory except the root, and the check that
-    the crate actually loads them.
+def crate_root(directory, found):
+    """The path a case's crate root is at, relative to the case directory.
 
-    Returns `[(path relative to the case directory, text)]`. A file neither a `mod`
-    declaration nor an `include!` reaches is an error: neither compiler would see
-    it, so a case that held one would count a file it never compiled.
+    Without a manifest this rig owns the layout, and the root is `main.rs`. A case
+    that ships one has nominated its own bin path, and that is the file the header
+    lives in and the `mod` and `include!` paths resolve from. A manifest that names
+    no single path, or a path the case does not ship, is an error: a case is staged
+    from what it holds, so a root nobody wrote is a case no compiler would build.
+    """
+    where = os.path.relpath(directory, ROOT)
+    if CASE_MANIFEST not in found:
+        if CASE_ROOT not in found:
+            raise CaseError("%s: a case directory's root source is `%s`" % (where, CASE_ROOT))
+        return CASE_ROOT
+    try:
+        data = tomllib.loads(found[CASE_MANIFEST])
+    except tomllib.TOMLDecodeError as e:
+        raise CaseError("%s/%s is not TOML: %s" % (where, CASE_MANIFEST, e))
+    bins = data.get("bin") or []
+    paths = [binary.get("path") for binary in bins
+             if isinstance(binary, dict) and isinstance(binary.get("path"), str)]
+    if len(paths) != 1:
+        raise CaseError("%s/%s names %d `[[bin]] path`s: a case is one binary, and that path is the root its header "
+                        "and its module scan are read from" % (where, CASE_MANIFEST, len(paths)))
+    root = os.path.normpath(paths[0])
+    if root not in found:
+        raise CaseError("%s/%s names %r as the crate root and the case does not ship that file"
+                        % (where, CASE_MANIFEST, paths[0]))
+    return root
+
+
+def case_files(directory):
+    """Every file under a case directory except the root, the root's path, and the
+    manifest the case ships if it ships one.
+
+    Returns `(root, manifest, [(path relative to the case directory, text)])`. A case
+    without a manifest is the generated layout, and a `.rs` file neither a `mod`
+    declaration nor an `include!` reaches is an error there: neither compiler would
+    see it, so the case would count a file it never compiled. A case that ships a
+    manifest owns its layout, so a file nothing reaches is then a decoy the case
+    exists to distinguish — `b.rs` beside a package root whose `other/main.rs`
+    declares `mod b;` is the shape, and only one of those two files is the module
+    rustc reads.
     """
     found = {}
     for root, dirs, names in os.walk(directory, onerror=_walk_error):
         dirs.sort()
         if not names and not dirs:
             raise CaseError("%s is an empty directory in a case: a case directory holds `.rs` files and the "
-                            "directories its modules live in" % os.path.relpath(root, ROOT))
+                            "directories its modules live in" % (os.path.relpath(root, ROOT)))
         for name in names:
             path = os.path.join(root, name)
-            if not name.endswith(".rs"):
-                raise CaseError("%s is in a case directory and is not a source: a case directory holds `%s` and the "
-                                "`.rs` files its `mod` declarations reach" % (os.path.relpath(path, ROOT), CASE_ROOT))
+            relative = os.path.relpath(path, directory)
+            if not name.endswith(".rs") and relative != CASE_MANIFEST:
+                raise CaseError("%s is in a case directory and is not a source: a case directory holds `%s`, the "
+                                "`.rs` files its `mod` declarations reach, and at most one `%s`"
+                                % (os.path.relpath(path, ROOT), CASE_ROOT, CASE_MANIFEST))
             try:
                 with open(path, "r", encoding="utf-8") as f:
-                    found[os.path.relpath(path, directory)] = f.read()
+                    found[relative] = f.read()
             except (OSError, UnicodeDecodeError) as e:
                 raise CaseError("%s cannot be read as UTF-8 source: %s" % (os.path.relpath(path, ROOT), e))
-    if CASE_ROOT not in found:
-        raise CaseError("%s: a case directory's root source is `%s`" % (os.path.relpath(directory, ROOT), CASE_ROOT))
+    root = crate_root(directory, found)
     # What the crate loads: the root, then every `mod name;` in a file already
     # reached, resolved as `name.rs` or `name/mod.rs` beside the declaring place —
     # where the declaring place of an inline module is a directory named after it,
@@ -367,8 +412,8 @@ def case_files(directory):
     # `include!` in a reached file names, resolved from that file's own directory
     # and not from a module's. One pass reaches a fixpoint because a file can only
     # declare or include something once it is read.
-    reached = {CASE_ROOT}
-    frontier = [CASE_ROOT]
+    reached = {root}
+    frontier = [root]
     while frontier:
         current = frontier.pop()
         text = strip_comments(found[current])
@@ -381,7 +426,7 @@ def case_files(directory):
         # The case's own root file is the crate root wherever its name says it is;
         # a module file called `main.rs` deep in the tree is a module like any
         # other, so the exclusion is the path, not the name.
-        if current != CASE_ROOT and name != "mod.rs":
+        if current != root and name != "mod.rs":
             base = os.path.join(base, os.path.splitext(name)[0])
         for prefix, name in module_files(text):
             where = os.path.join(base, *prefix) if prefix else base
@@ -394,12 +439,13 @@ def case_files(directory):
             if candidate in found and candidate not in reached:
                 reached.add(candidate)
                 frontier.append(candidate)
-    invisible = sorted(set(found) - reached)
-    if invisible:
+    invisible = sorted(set(found) - reached - {CASE_MANIFEST})
+    if invisible and CASE_MANIFEST not in found:
         raise CaseError("%s: %s is not reachable from `%s` through a `mod` declaration or an `include!`, so "
                         "neither compiler would compile it"
                         % (os.path.relpath(directory, ROOT), ", ".join(invisible), CASE_ROOT))
-    return [(name, found[name]) for name in sorted(found) if name != CASE_ROOT]
+    return (root, found.get(CASE_MANIFEST),
+            [(name, found[name]) for name in sorted(found) if name not in (root, CASE_MANIFEST)])
 
 
 def parse_case(path):
@@ -407,18 +453,18 @@ def parse_case(path):
     directory the files the root's `mod` declarations and `include!`s reach.
 
     A case is one file (`corpus/<category>/<name>.rs`), or a directory whose root
-    source is `main.rs`: the modules beside it are the crate's other files, and a
+    source is `main.rs` — or, when the case ships its own `Cargo.toml`, the bin path
+    that manifest names: the modules beside it are the crate's other files, and a
     file the root does not reach is refused here rather than compiled by neither
-    compiler and counted anyway.
+    compiler and counted anyway (unless the case owns its layout, where that file is
+    a decoy).
     """
     extra = []
+    manifest = None
+    root = path
     if os.path.isdir(path):
-        root = os.path.join(path, CASE_ROOT)
-        if not os.path.isfile(root):
-            raise CaseError("%s: a case directory's root source is `%s`" % (os.path.relpath(root, ROOT), CASE_ROOT))
-        extra = case_files(path)
-    else:
-        root = path
+        relative, manifest, extra = case_files(path)
+        root = os.path.join(path, relative)
     try:
         with open(root, "rb") as f:
             raw = f.read()
@@ -521,7 +567,12 @@ def parse_case(path):
     # changed case, even when the source under it did not. A case directory's digest
     # covers every file, named, so moving a line between two files changes it.
     digest = hashlib.sha256()
-    digest.update(CASE_ROOT.encode("utf-8") + b"\0" + raw + b"\0")
+    # The root's own path, so moving the crate root is a changed case; the generated
+    # layout's root is `main.rs`, which is what this always hashed.
+    label = os.path.relpath(root, path) if os.path.isdir(path) else CASE_ROOT
+    digest.update(label.encode("utf-8") + b"\0" + raw + b"\0")
+    if manifest is not None:
+        digest.update(CASE_MANIFEST.encode("utf-8") + b"\0" + manifest.encode("utf-8") + b"\0")
     for name, text in sorted(extra):
         digest.update(name.encode("utf-8") + b"\0" + text.encode("utf-8") + b"\0")
     return {
@@ -537,6 +588,10 @@ def parse_case(path):
         "source": source,
         # The modules beside the root, relative to the case directory, verbatim.
         "files": extra,
+        # Where the crate root sits in the case directory, and the manifest the case
+        # ships instead of the generated one (`None` when it ships none).
+        "root": label,
+        "manifest": manifest,
         "file_sha256": digest.hexdigest(),
     }
 
@@ -788,6 +843,16 @@ def same_output(one, other):
 
 def stage(case, root):
     crate_dir = os.path.join(root, "__".join([case["category"], case["name"]]))
+    if case.get("manifest") is not None:
+        # The case owns its layout: cargo reads the manifest the case wrote, and
+        # every file lands at the path the case holds it at — so the root can be
+        # outside `src/` and a decoy can sit beside the package root.
+        for where, text in [(CASE_MANIFEST, case["manifest"]), (case["root"], case["source"])] + case["files"]:
+            target = os.path.join(crate_dir, where)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target, "w", encoding="utf-8") as f:
+                f.write(text)
+        return crate_dir
     os.makedirs(os.path.join(crate_dir, "src"), exist_ok=True)
     name = crate_name(case)
     with open(os.path.join(crate_dir, "Cargo.toml"), "w", encoding="utf-8") as f:
@@ -1154,6 +1219,28 @@ def derive_categories(rows):
     return categories
 
 
+def subject_path(bustc):
+    """The compiler under test: an absolute path to a file that is there.
+
+    `cargo` is run inside each staged crate, so the path reaches the build through
+    `RUSTC=` from a directory that is not the caller's. A relative path names
+    nothing there, the build fails with no diagnostic code, and every case reads
+    `nocode` — a broken invocation wearing the shape of a broken compiler, which is
+    how two jobs of one campaign measured nothing and stayed green. So a relative
+    path is refused by name instead of resolved against a directory the compiler
+    never runs in.
+    """
+    if not os.path.isabs(bustc):
+        raise NoSubject("%r is a relative path: the rig runs `cargo` inside each staged crate, so a relative "
+                        "`--bustc` names no file there and every case would read `nocode`. Pass an absolute path, "
+                        "e.g. %s" % (bustc, os.path.join(ROOT, "compiler", "target", "debug", "bustc")))
+    if not os.path.exists(bustc):
+        raise NoSubject("no bustc at %s: build it with `cargo build --manifest-path compiler/Cargo.toml "
+                        "-p busty-driver --bin bustc` — a gate that skips is not a gate"
+                        % _label(bustc, "compiler/target/debug/bustc"))
+    return bustc
+
+
 def measure(corpus=CORPUS, bustc=BUSTC):
     # Both limits are read before anything is staged, so a typo in one costs nothing
     # rather than 62 cargo invocations before the message arrives.
@@ -1167,10 +1254,7 @@ def measure(corpus=CORPUS, bustc=BUSTC):
     if not cases:
         raise NoSubject("%s holds no case: an empty corpus is not a corpus that passed"
                         % repo_path(corpus))
-    if not os.path.exists(bustc):
-        raise NoSubject("no bustc at %s: build it with `cargo build --manifest-path compiler/Cargo.toml "
-                        "-p busty-driver --bin bustc` — a gate that skips is not a gate"
-                        % _label(bustc, "compiler/target/debug/bustc"))
+    bustc = subject_path(bustc)
     with tempfile.TemporaryDirectory(prefix="conformance-") as work:
         started = time.time()
         rows = [run_case(case, work, bustc) for case in cases]

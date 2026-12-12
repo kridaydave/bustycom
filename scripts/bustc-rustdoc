@@ -30,11 +30,26 @@ rustdoc, found in `$BUSTC_RUSTDOC_REAL` or on `PATH`. That path reads rustc
 metadata, so `cargo doc` over a workspace this compiler built still stops at
 E0786: this script serves the doc-test stage, and only that.
 
-Fence attributes: `rust` and the bare fence compile and run; `no_run` compiles
-only; `ignore` is reported and not run; `should_panic` and `compile_fail` expect
-the failure they name; `edition2015|2018|2021|2024` picks the edition. A fence
-tagged with any other language is not Rust — skipped, as rustdoc skips it. `# `
-lines are compiled and not reported, and `##` is a literal `#`.
+Fence words are rustdoc's, measured word by word: `rust` (case-sensitive) and the
+bare fence are Rust; `no_run` compiles only; `ignore` is reported and not run,
+and `ignore-<target>` only when the host triple contains the target;
+`should_panic` and `should_panic(expected = "..")` expect a panic and the message
+is not checked; `compile_fail` and `compile_fail,<code>` expect a compile error
+and the code is not checked; `test_harness` builds the snippet with `--test`;
+`standalone_crate` changes nothing here; `edition2015|2018|2021|2024` picks the
+edition; `playground` and `only-<target>` are no-ops the way they are to rustdoc.
+A fence that is Rust and carries a word nobody knows still runs, and the word is
+reported as a warning — a Rust fence is never dropped. A fence whose first word is
+not Rust is a foreign-language block and is skipped, which is rustdoc's own rule:
+`text,no_run` is skipped and `rust,not_an_attribute` runs. `# ` lines are compiled
+and not reported, and `##` is a literal `#`.
+
+The compiler it runs snippets with must be the one that built the crate. It is
+named by `$BUSTC`, `$RUSTC` or `[build] rustc`, and it is checked by its own
+image format: a compiler that writes rustc's metadata, or one that cannot compile
+an empty crate, is refused with exit 2 rather than used. Reporting a verdict from
+a compiler that did not build the crate is a wrong verdict, not a weaker check —
+it passes snippets this compiler refuses.
 
 What it does not collect, stated because a doc test that silently does not run is
 worse than one that fails: doctests reached through `include!`, `#[doc =
@@ -46,7 +61,8 @@ a crate root that declares its modules — is covered.
   ./scripts/bustc-rustdoc --test src/lib.rs        # one crate's doc tests
 
 Exit 0 when every snippet behaved, 1 when one did not (cargo's own doc-test
-verdict), 2 when the script cannot run at all: no `bustc`, no source root.
+verdict), 2 when the script cannot run at all: no `bustc`, no source root, or a
+compiler that is not this one.
 """
 
 import os
@@ -62,18 +78,35 @@ try:
 except ImportError:  # a Python without it still reads `build.rustc` by pattern
     tomllib = None
 
-LANGUAGES = {"", "rust", "rs"}
-# A tag this stage does not know is a fence it does not run: see `parse_tag`.
-ATTRIBUTES = {
-    "no_run",
-    "ignore",
-    "should_panic",
-    "compile_fail",
-    "edition2015",
-    "edition2018",
-    "edition2021",
-    "edition2024",
-}
+# Every word below was measured against rustdoc 1.99 with one fence per file
+# (`rustdoc --test` on this host), so the accepted set is rustdoc's, not a guess
+# at it: a word rustdoc accepts and this stage refused would turn a passing doc
+# test into a failing one.
+#
+# The language word is `rust` and only `rust`, case-sensitive: `Rust`, `rs` and
+# `Rs` are foreign-language markers to rustdoc, which skips those fences.
+RUST_WORD = "rust"
+# Words that make a fence Rust when they are its first word.
+RUST_ATTRIBUTES = {"no_run", "ignore", "compile_fail", "test_harness"}
+# `should_panic(expected = "boom")` is one word — the form is accepted and the
+# message is not checked (a snippet that panics with another message passes), so
+# the parenthesised form is plain `should_panic` here too.
+SHOULD_PANIC = re.compile(r"^should_panic\s*(?:\(.*\))?$")
+# HTML-only: rustdoc runs the fence under these.
+HARMLESS = {"playground", "noplayground"}
+# `ignore-<target>` ignores when the host triple *contains* the word — `gnu`,
+# `nux`, `unknown` and the whole triple all ignore on this host, `darwin` does
+# not — and `only-<target>` is a no-op to rustdoc 1.99 (`only-aarch64` runs the
+# test on x86_64), so it is a no-op here.
+IGNORE_TARGET = re.compile(r"^ignore-(.*)$")
+ONLY_TARGET = re.compile(r"^only-(.*)$")
+# `compile_fail,E0308`: rustdoc accepts a diagnostic code after `compile_fail`
+# and does not check it — a snippet tagged `E0308` that fails with another error
+# still passes — so neither does this stage.
+ERROR_CODE = re.compile(r"^E\d{4}$")
+# `standalone_crate` is what every snippet here already is: each one is compiled
+# as its own binary crate, so the word changes nothing and is accepted.
+STANDALONE = "standalone_crate"
 EDITIONS = {
     "edition2015": "2015",
     "edition2018": "2018",
@@ -107,14 +140,20 @@ TAKES_VALUE = (
 
 
 class Snippet:
-    """One fenced block: where it came from, what it says, what its tag asks for."""
+    """One fenced block: where it came from, what it says, what its tag asks for.
 
-    def __init__(self, path, line, name, code, attributes):
+    `warnings` are the tag words rustdoc ignores and this stage ignores too: the
+    block still runs, so a word nobody understands cannot make a test disappear,
+    and it is named rather than passed over in silence.
+    """
+
+    def __init__(self, path, line, name, code, attributes, warnings=None):
         self.path = path
         self.line = line
         self.name = name
         self.code = code
         self.attributes = attributes
+        self.warnings = warnings or []
         self.edition = next((EDITIONS[a] for a in attributes if a in EDITIONS), None)
 
     @property
@@ -125,12 +164,13 @@ class Snippet:
 class Flags:
     """What a `rustdoc --test` command line tells a doc-test run."""
 
-    def __init__(self, source, edition, run_dir, externs, libraries):
+    def __init__(self, source, edition, run_dir, externs, libraries, target=None):
         self.source = source
         self.edition = edition
         self.run_dir = run_dir
         self.externs = externs
         self.libraries = libraries
+        self.target = target
 
 
 def configured_rustc():
@@ -162,15 +202,50 @@ def configured_rustc():
 
 
 def compiler():
-    """The compiler that built the workspace: `$BUSTC`, `$RUSTC`, cargo's config, `PATH`."""
+    """The compiler the workspace names: `$BUSTC`, `$RUSTC`, cargo's config, then `bustc`.
+
+    `cargo test` exports the `$RUSTC` it built with to the doc-test process, so
+    the second entry is normally the compiler that wrote the crate's images.
+    There is no fallback to a `rustc` on `PATH`: an unnamed compiler is not a
+    compiler that built anything, and `identity` is what decides whether the one
+    found writes this compiler's images.
+    """
     for candidate in (os.environ.get("BUSTC"), os.environ.get("RUSTC"), configured_rustc()):
         if candidate:
             return candidate
-    for candidate in ("bustc", "rustc"):
-        found = shutil.which(candidate)
-        if found:
-            return found
-    return None
+    return shutil.which("bustc")
+
+
+def identity(path):
+    """Which images the compiler at `path` writes: `("bustc"|"rustc", "")` or `(None, why)`.
+
+    The image format is the identity. A path says nothing — a `bustc` in `$RUSTC`
+    and a `bustc` in `$BUSTC` may be different builds, and the `rustc` that a
+    `PATH` lookup finds is not this compiler at all — so the compiler is asked to
+    write one tiny metadata file and the answer is its magic.
+    """
+    work = tempfile.mkdtemp(prefix="bustc-rustdoc-identity-", dir=os.environ.get("TMPDIR") or None)
+    try:
+        source = os.path.join(work, "identity.rs")
+        image = os.path.join(work, "identity.rmeta")
+        with open(source, "w", encoding="utf-8") as handle:
+            handle.write("pub fn identity() {}\n")
+        try:
+            completed = subprocess.run(
+                [path, "--edition=2021", "--crate-type", "lib", "--emit=metadata", "-o", image, source],
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+        except OSError as error:
+            return None, "it cannot be run (%s)" % error
+        if completed.returncode != 0 or not os.path.isfile(image):
+            return None, "it cannot compile an empty crate (exit %d)" % completed.returncode
+        with open(image, "rb") as handle:
+            magic = handle.read(12)
+        return ("bustc" if magic.startswith(b"BUSTYMETA") else "rustc"), ""
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def real_rustdoc():
@@ -186,9 +261,40 @@ def real_rustdoc():
     return shutil.which("rustdoc")
 
 
+_HOST = []
+
+
+def host_triple(compiler):
+    """The triple this stage compiles for, as rustdoc decides `ignore-<target>`.
+
+    Asked of the compiler the stage runs snippets with (`-vV`), because that is
+    the triple the snippet is built for; `rustc -vV` answers the same question
+    when the named compiler does not. `None` when neither answers, which makes an
+    `ignore-<target>` word ignore nothing rather than everything: running a test
+    rustdoc would skip is a visible failure, skipping one it would run is the
+    silence this stage exists to remove.
+    """
+    if _HOST:
+        return _HOST[0]
+    triple = None
+    for candidate in (compiler, shutil.which("rustc")):
+        if not candidate:
+            continue
+        try:
+            completed = subprocess.run([candidate, "-vV"], capture_output=True, text=True, timeout=300)
+        except OSError:
+            continue
+        match = re.search(r"^host:\s*(\S+)", completed.stdout, re.M)
+        if completed.returncode == 0 and match:
+            triple = match.group(1)
+            break
+    _HOST.append(triple)
+    return triple
+
+
 def split_flags(argv):
     """The rustdoc flags this stage reads. One value per flag; the last one wins."""
-    source, edition, run_dir = None, "2015", None
+    source, edition, run_dir, target = None, "2015", None, None
     externs, libraries = [], []
     index = 0
     while index < len(argv):
@@ -200,16 +306,20 @@ def split_flags(argv):
                 edition = value
             elif name == "--test-run-directory":
                 run_dir = value
+            elif name == "--target":
+                target = value
             elif name == "--extern":
                 externs.append(value)
             continue
-        if name in ("--edition", "--test-run-directory", "--extern") and index < len(argv):
+        if name in ("--edition", "--test-run-directory", "--target", "--extern") and index < len(argv):
             value = argv[index]
             index += 1
             if name == "--edition":
                 edition = value
             elif name == "--test-run-directory":
                 run_dir = value
+            elif name == "--target":
+                target = value
             else:
                 externs.append(value)
         elif name == "-L" and index < len(argv):
@@ -223,7 +333,7 @@ def split_flags(argv):
             continue
         elif not arg.startswith("-") and source is None and arg.endswith(".rs"):
             source = arg
-    return Flags(source, edition, run_dir, externs, libraries)
+    return Flags(source, edition, run_dir, externs, libraries, target)
 
 
 def module_file(current, name, attribute_path):
@@ -289,25 +399,109 @@ def item_name(lines, start):
     return "-"
 
 
-def parse_tag(tag):
-    """The snippet's attributes, or `None` when the fence is not a Rust snippet.
+def split_words(tag):
+    """The tag's words: commas and whitespace separate them, outside quotes and brackets.
 
-    `should_panic` on its own is a Rust snippet — the language word is optional —
-    while `text`, `sh` and any other tag this stage does not know is a fence it
-    must not run. Skipping a fence it does not understand is the safe side of that
-    line: running a non-Rust block would report a failure that is not one.
+    rustdoc accepts either separator — ` ```rust no_run ` and ` ```rust,no_run `
+    are the same fence to it — and `should_panic(expected = "a, b")` carries both
+    inside one argument, so the split tracks quotes and bracket depth on the way.
+    Missing the space form would drop a Rust fence, which is the one thing this
+    stage may not do.
     """
-    words = [word.strip() for word in tag.split(",")] if tag else []
-    if words and words[0].lower() in LANGUAGES:
-        words = words[1:]
-    attributes = set()
+    words, current, depth, quote = [], [], 0, None
+    for character in tag:
+        if quote:
+            if character == quote:
+                quote = None
+            current.append(character)
+        elif character in "\"'":
+            quote = character
+            current.append(character)
+        elif character in "([{":
+            depth += 1
+            current.append(character)
+        elif character in ")]}":
+            depth = max(0, depth - 1)
+            current.append(character)
+        elif depth == 0 and (character == "," or character.isspace()):
+            if current:
+                words.append("".join(current))
+                current = []
+        else:
+            current.append(character)
+    if current:
+        words.append("".join(current))
+    return [word.strip() for word in words if word.strip()]
+
+
+def ignored_here(target, host):
+    """Whether `ignore-<target>` ignores on this host: rustdoc's containment rule."""
+    return host is not None and target in host
+
+
+def parse_tag(tag, host=None):
+    """`(attributes, warnings)` for one fence tag; `None` attributes means not Rust.
+
+    rustdoc's own rule, measured word by word: an explicit `rust` makes a fence
+    Rust; otherwise its *first* word decides, and the first word is the language
+    slot — a Rust attribute there makes it Rust, an edition makes it Rust as long
+    as every word is known, and anything else (`text`, `sh`, `toml`, `playground`,
+    `only-x86_64`, a typo) is a foreign-language marker, so the fence is skipped
+    exactly as rustdoc skips it. On a fence that *is* Rust, a word rustdoc does
+    not know is ignored and reported as a warning — never skipped, because
+    skipping a Rust fence is a test that never runs.
+    """
+    words = split_words(tag) if tag else []
+    if not words:
+        return set(), []
+    explicit = RUST_WORD in words
+    unknown = [word for word in words if not recognized(word)]
+    first = words[0]
+    if explicit:
+        rust = True
+    elif first in RUST_ATTRIBUTES or SHOULD_PANIC.match(first) or first == STANDALONE:
+        rust = True
+    elif IGNORE_TARGET.match(first):
+        rust = True
+    elif first in EDITIONS:
+        rust = not unknown
+    else:
+        rust = False
+    if not rust:
+        return None, []
+    attributes, warnings = set(), []
     for word in words:
-        if not word:
+        if word == RUST_WORD or word in EDITIONS or word == STANDALONE:
+            if word in EDITIONS:
+                attributes.add(word)
             continue
-        if word not in ATTRIBUTES:
-            return None
-        attributes.add(word)
-    return attributes
+        if word in RUST_ATTRIBUTES:
+            attributes.add(word)
+        elif SHOULD_PANIC.match(word):
+            attributes.add("should_panic")
+        elif word in HARMLESS or ONLY_TARGET.match(word) or ERROR_CODE.match(word):
+            continue
+        elif IGNORE_TARGET.match(word):
+            if ignored_here(IGNORE_TARGET.match(word).group(1), host):
+                attributes.add("ignore")
+        else:
+            warnings.append(word)
+    return attributes, warnings
+
+
+def recognized(word):
+    """Whether rustdoc knows this tag word at all."""
+    return (
+        word == RUST_WORD
+        or word in RUST_ATTRIBUTES
+        or word in EDITIONS
+        or word in HARMLESS
+        or word == STANDALONE
+        or bool(SHOULD_PANIC.match(word))
+        or bool(IGNORE_TARGET.match(word))
+        or bool(ONLY_TARGET.match(word))
+        or bool(ERROR_CODE.match(word))
+    )
 
 
 def doc_blocks(lines):
@@ -353,7 +547,7 @@ def fences(block):
     return found
 
 
-def snippets(path, display):
+def snippets(path, display, host=None):
     """Every Rust fence in one file's doc comments, with the line it opens on."""
     with open(path, encoding="utf-8", errors="replace") as handle:
         lines = handle.read().split("\n")
@@ -361,11 +555,12 @@ def snippets(path, display):
     for block in doc_blocks(lines):
         inner, entries, _ = block
         for fence, tag, opening, body in fences(block):
-            attributes = parse_tag(tag)
+            attributes, warnings = parse_tag(tag, host)
             if attributes is None:
                 continue
             name = "-" if inner else item_name(lines, entries[-1][0])
-            found.append(Snippet(display, opening, name, "\n".join(hidden(part) for part in body), attributes))
+            code = "\n".join(hidden(part) for part in body)
+            found.append(Snippet(display, opening, name, code, attributes, warnings))
     return found
 
 
@@ -379,8 +574,11 @@ def compile_one(bustc, snippet, flags, work, index):
     stem = "snippet%d" % index
     source = os.path.join(work, stem + ".rs")
     binary = os.path.join(work, stem)
+    # `test_harness` is a harness build: the snippet already holds its own
+    # `#[test]`s and its entry point comes from the harness, so it is not wrapped.
+    harness = "test_harness" in snippet.attributes
     with open(source, "w", encoding="utf-8") as handle:
-        handle.write(wrap(snippet.code))
+        handle.write(snippet.code if harness else wrap(snippet.code))
     command = [
         bustc,
         "--edition=" + (snippet.edition or flags.edition),
@@ -390,17 +588,21 @@ def compile_one(bustc, snippet, flags, work, index):
         stem,
         "-o",
         binary,
-        source,
     ]
+    if harness:
+        command.append("--test")
     for extern in flags.externs:
         command.extend(["--extern", extern])
     for library in flags.libraries:
         command.extend(["-L", library])
+    command.append(source)
     completed = subprocess.run(
         command, capture_output=True, text=True, cwd=flags.run_dir or work, timeout=300
     )
     if completed.returncode != 0:
         return None, completed.stdout + completed.stderr
+    if not os.path.isfile(binary) or not os.access(binary, os.X_OK):
+        return None, "the compiler reported success but wrote no executable at %s\n" % binary
     return binary, None
 
 
@@ -416,7 +618,21 @@ def run(argv):
     if not bustc:
         sys.stderr.write("bustc-rustdoc: no `bustc`: set $RUSTC or $BUSTC, or put it on PATH\n")
         return 2
+    kind, why = identity(bustc)
+    if kind != "bustc":
+        sys.stderr.write(
+            "bustc-rustdoc: `%s` is not this compiler (%s), so it did not build this crate: a "
+            "doc test staged under it would report a verdict about a program this compiler never "
+            "saw, and it passes snippets this compiler refuses. Name the compiler that built the "
+            "crate in $RUSTC or $BUSTC (or `[build] rustc`), or unset $RUSTDOC and let rustdoc "
+            "serve the doc tests.\n"
+            % (bustc, why or "it writes rustc's metadata, not this compiler's")
+        )
+        return 2
 
+    # `ignore-<target>` is decided for the target the snippets are built for: the
+    # `--target` cargo named, else the compiler's own host.
+    host = flags.target or host_triple(bustc)
     work = tempfile.mkdtemp(prefix="bustc-rustdoc-", dir=os.environ.get("TMPDIR") or None)
     started = time.monotonic()
     rows, failures, ignored = [], [], 0
@@ -426,8 +642,13 @@ def run(argv):
             # rustdoc names a snippet by its path from the workspace root, which is
             # the directory cargo runs this script in: `dep/src/lib.rs - f (line 12)`.
             display = os.path.relpath(path) if path.startswith(os.getcwd() + os.sep) else path
-            for snippet in snippets(path, display):
+            for snippet in snippets(path, display, host):
                 index += 1
+                for word in snippet.warnings:
+                    sys.stderr.write(
+                        "warning: %s: unknown fence attribute `%s`, which rustdoc ignores too; "
+                        "the test runs anyway\n" % (snippet.label, word)
+                    )
                 if "ignore" in snippet.attributes:
                     ignored += 1
                     rows.append((snippet, "ignored", ""))

@@ -71,7 +71,12 @@ impl Source {
 /// One adapter, with its argument checked against the item type the step before it
 /// hands over.
 enum Step {
-    Map { f: TExpr, to: ElemTy },
+    /// `by_ref` is the reference type the closure answered, when it answered one
+    /// (`|p| &p.x`). The item this build carries is the pointee by value, which is
+    /// the model every chain in this build follows; the answer is kept so a
+    /// consumer that demands the reference's own type can be refused where rustc
+    /// refuses it, instead of quietly receiving the value.
+    Map { f: TExpr, to: ElemTy, by_ref: Option<Ty> },
     Filter { f: TExpr },
     Take(TExpr),
     Skip(TExpr),
@@ -468,28 +473,44 @@ match name.as_str() {
             "map" => {
                 let want = FnSig { params: vec![item], ret: self.fresh_generic(span) };
                 let (f, ret) = self.iter_closure(&args[0], &want, span)?;
-                // A closure answering a reference (`|s| s.as_os_str()`) is
-                // materialised as the pointee by value — the same reading
-                // this build already gives the items a chain hands its
-                // closures (values, not `&T`): the loop copies through the
-                // reference into the vector's element.
-                let to = match self.representative(ret) {
-                    Ty::Ref { def, .. } => Some(ElemTy::Adt(def)),
-                    Ty::PrimRef { elem, .. } => Some(elem),
-                    other => ElemTy::of(other),
+                // A closure answering a reference (`|p| &p.x`) hands this build the
+                // pointee by value — the same reading every chain has here (values,
+                // not `&T`) — and the answer is remembered: `impl Sum<&i64> for i64`
+                // makes that chain legal in rustc, so the chain itself is not the
+                // place to refuse it. A `collect` that names the value's own type
+                // is (`Vec<i64>` from `&i64` items, rustc's E0277).
+                let answered = self.representative(ret);
+                let by_ref = match answered {
+                    Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::AppRef { .. } | Ty::RefTo { .. } => Some(answered),
+                    _ => None,
                 };
-                let Some(to) = to else {
-                    refusal(
-                        self.diags,
-                        span,
-                        &format!(
-                            "a `map` to `{}`: the item of a chain is held in a vector, whose element is a number, a `bool`, a `char` or a struct",
-                            self.shown(ret)
-                        ),
-                    );
-                    return Err(());
+                let to = match by_ref {
+                    Some(Ty::Ref { def, .. }) => ElemTy::Adt(def),
+                    Some(Ty::AppRef { app, .. }) => match ElemTy::of(Ty::App(app)) {
+                        Some(elem) => elem,
+                        None => {
+                            refusal(self.diags, span, "a `map` whose closure answers a reference to an instantiated type");
+                            return Err(());
+                        }
+                    },
+                    Some(Ty::PrimRef { elem, .. }) => elem,
+                    Some(Ty::RefTo { .. }) | None => match ElemTy::of(answered) {
+                        Some(elem) => elem,
+                        None => {
+                            refusal(
+                                self.diags,
+                                span,
+                                &format!(
+                                    "a `map` to `{}`: the item of a chain is held in a vector, whose element is a number, a `bool`, a `char` or a struct",
+                                    self.shown(ret)
+                                ),
+                            );
+                            return Err(());
+                        }
+                    },
+                    Some(_) => unreachable!("by_ref is a reference"),
                 };
-                chain.steps.push(Step::Map { f, to });
+                chain.steps.push(Step::Map { f, to, by_ref });
                 Ok(())
             }
             "filter" => {
@@ -775,7 +796,7 @@ match name.as_str() {
         let mut settled = Vec::with_capacity(chain.steps.len());
         for step in std::mem::take(&mut chain.steps) {
             settled.push(match step {
-                Step::Map { f, to } => Step::Map { f, to: self.settle_elem(to) },
+                Step::Map { f, to, by_ref } => Step::Map { f, to: self.settle_elem(to), by_ref },
                 other => other,
             });
         }
@@ -786,6 +807,36 @@ match name.as_str() {
         let prepared = self.prepare(&chain, &mut block, span);
         let (terminal, ty) = match ask {
             Ask::Collect => {
+                // rustc builds a collection only from items the collection accepts:
+                // `Vec<i64>: FromIterator<&i64>` does not hold, so a chain whose
+                // closure answers a reference cannot collect into the value's own
+                // type. This build carries the value as the item, so without this
+                // the program compiles into a different collection than the one
+                // written; rustc's answer is E0277, and so is this.
+                if let (Some(action), Some(Ty::Vec { elem })) = (chain.steps.last(), expected.map(|ty| self.representative(ty))) {
+                    if let Step::Map { by_ref: Some(answer), .. } = action {
+                        let answer = self.representative(*answer);
+                        let pointee = match answer {
+                            Ty::Ref { def, .. } => Some(Ty::Adt(def)),
+                            Ty::PrimRef { elem, .. } => Some(elem.ty()),
+                            Ty::AppRef { app, .. } => Some(Ty::App(app)),
+                            Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee),
+                            _ => None,
+                        };
+                        if pointee.is_some_and(|pointee| self.representative(pointee) == self.representative(elem.ty())) {
+                            self.diags.error(
+                                Code::TRAIT_NOT_IMPLEMENTED,
+                                span,
+                                format!(
+                                    "a value of type `{}` cannot be built from an iterator over elements of type `{}`",
+                                    self.shown(Ty::Vec { elem }),
+                                    self.shown(answer)
+                                ),
+                            );
+                            return Err(());
+                        }
+                    }
+                }
                 let out = self.mint(Ty::Vec { elem: item }, true, span);
                 block.push(TStmt::Let { local: out, init: Some(vec_new(item, span)) });
                 // The block's tail is this local, so its buffer leaves the block with
@@ -853,7 +904,7 @@ match name.as_str() {
         let mut prepared = Vec::with_capacity(chain.steps.len());
         for step in &chain.steps {
             prepared.push(match step {
-                Step::Map { f, to } => {
+                Step::Map { f, to, .. } => {
                     let local = self.mint(f.ty, true, span);
                     block.push(TStmt::Let { local, init: Some(f.clone()) });
                     Prepared::Map { f: local, f_ty: f.ty, to: *to }
