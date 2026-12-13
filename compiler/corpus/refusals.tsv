@@ -148,7 +148,7 @@ command_spawn.rs	BUSTY002	a `Command` method this build does not implement
 hashmap_untyped_new.rs	E0282	type annotations needed
 hashmap_insert_immutable.rs	E0596	cannot borrow `m` as mutable
 hashmap_wrong_key.rs	E0308	mismatched types
-hashmap_array_move.rs	BUSTY002	reading an element that owns something out of an array
+hashmap_array_move.rs	E0508	cannot move out of type `[HashMap; 2]`, a non-copy array
 hashmap_frozen_walk.rs	E0502	cannot borrow `m` as mutable
 hashmap_struct_key.rs	BUSTY002	keyed by `Point`
 hashmap_owned_value.rs	BUSTY002	a value that owns a buffer
@@ -194,7 +194,7 @@ let_uninit_no_type.rs	E0282	type annotations needed
 let_tuple_pattern.rs	BUSTY002	a binding pattern
 array_len_call.rs	BUSTY002	an array length that is not an integer this build folds
 array_len_associated_in_expr.rs	BUSTY002	is an associated constant, and this build folds one only where the whole length is that path
-if_let_or_chain.rs	BUSTY002	a `let` expression (a let-chain)
+if_let_or_chain.rs	BUSTY002	a `||` operator beside a `let` in a condition
 generic_method_bound.rs	E0277	the trait bound `bool: Integer` is not satisfied
 generic_method_arg_count.rs	E0107	method takes 1 generic argument but 2 generic arguments were supplied
 safe_impl_of_auto_trait.rs	E0200	requires an `unsafe impl` declaration
@@ -241,7 +241,13 @@ for_mut_ref_container.rs	BUSTY002	a `for` loop over a `&mut [T]`
 int128_spec.rs	BUSTY002	a placeholder's flags on a 128-bit integer
 float_f32_out_of_range.rs	BUSTY003	literal out of range for `f32`
 system_time_now_refused.rs	BUSTY002	a call to `SystemTime::now`
+static_reference_to_number.rs	BUSTY002	only a byte literal's bytes can be placed in read-only data
 path_file_name_temporary.rs	BUSTY002	a temporary path
 higher_ranked_one_lifetime.rs	BUSTY002	higher-ranked bound whose type is implemented for one lifetime only
+float_method_sqrt.rs	BUSTY002	a float method this build does not implement (`sqrt`)
+option_type_parameter.rs	BUSTY002	an `Option` of `{type parameter}`
+range_pattern.rs	BUSTY002	a range pattern is not implemented in this build
+negative_literal_pattern.rs	BUSTY002	the integer literal `- 1` is not implemented in this build
+iterator_fold_not_a_place.rs	BUSTY002	`fold` on a `Vec` that is not a place
 sync_rwlock_read_refused.rs	BUSTY002	a call to `RwLock::read`
 sync_rwlock_write_refused.rs	BUSTY002	a call to `RwLock::write`

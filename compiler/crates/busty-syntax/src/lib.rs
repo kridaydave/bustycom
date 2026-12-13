@@ -64,6 +64,17 @@ pub struct ItemTree {
     /// module, so a call is answered from these two and never guessed from a span:
     /// items a macro writes all carry the invocation's span, which cannot order them.
     pub scope: Option<MacroScope>,
+    /// The directory this item was *read from*, when that is not the directory of the
+    /// file its span names. An `include!` splices another file's text into this one,
+    /// and the spliced items keep the invocation's span and `FileId`, so the file they
+    /// came from can be carried nowhere else: a relative `include_str!` in a
+    /// fragment's body names a file beside the *fragment*, while a relative path in
+    /// the including file names one beside the includer. Recording the fragment's
+    /// directory against the file id instead moved the including file's own paths:
+    /// `include!("sub/mods.rs")` then `static S: &str = include_str!("expr.rs")` in
+    /// the crate root printed `sub/expr.rs` with no diagnostic. Shared, because one
+    /// splice's items share one directory.
+    pub dir: Option<std::sync::Arc<std::path::PathBuf>>,
 }
 
 /// Where an item sits: `modules` is the path of the `mod`s around it, and `seq` its
@@ -785,6 +796,13 @@ pub struct WherePredTree {
     pub target: WhereTarget,
     pub bounds: Vec<BoundTree>,
     pub span: Span,
+    /// The subject as the type grammar read it, for a subject that is a type of
+    /// its own — `Self::Item`, `&'a T`, `u8`. Resolution reads it like any other
+    /// type, so a bound on one is judged rather than carried as its spelling.
+    /// A bare name is here too (`TySrc::Named`), which is how a name the
+    /// parameter list does not hold (`where u8: Show`) is read as a type. `None`
+    /// for a predicate whose subject is not a type at all (a lifetime bound).
+    pub subject: Option<TySrc>,
 }
 
 /// A generic parameter list: its parameters, and a parameter kind this build
@@ -2525,6 +2543,12 @@ pub trait Expand {
     /// that is never told (a unit test's, `default()`) keeps the package-root
     /// search `resolve_include` documents.
     fn set_crate_root(&mut self, _file: Option<&std::path::Path>) {}
+
+    /// Point the engine at the directory the item whose body it is about to expand
+    /// was read from, when that is not the directory of the file its span names —
+    /// an item spliced out of another file by `include!`, which keeps the
+    /// fragment's own relative paths. `None` for an item written in its own file.
+    fn set_item_dir(&mut self, _dir: Option<&std::path::Path>) {}
 }
 
 /// The v1 front end.
@@ -2620,7 +2644,13 @@ impl SynFrontend {
         let shell;
         let (item, anchored) = match piece.body {
             Some((open, _)) => {
-                shell = format!("{}}}", &text[..(open - piece.lo + 1) as usize]);
+                // `open` is the byte after the module's `{`, so the header this
+                // shell needs ends *at* it. Reaching one byte further was harmless
+                // for a body that begins with whitespace and fatal for one that is
+                // empty, where that byte is the module's own `}`: the prelude's
+                // `pub mod usize {}` produced `pub mod usize {}}`, `syn` refused
+                // the shell, and every compile fell back to a whole-file parse.
+                shell = format!("{}}}", &text[..(open - piece.lo) as usize]);
                 (syn::parse_str::<syn::Item>(&shell).ok()?, shell.as_str())
             }
             None => (syn::parse_str::<syn::Item>(text).ok()?, text),
@@ -2887,6 +2917,84 @@ pub fn strip_fn_bodies(src: &str) -> String {
     // comment is inside a body that was jumped over, and its bytes were
     // blanked to spaces, which is valid UTF-8 of the same length.
     String::from_utf8(out).expect("blanking ASCII over ASCII keeps the text valid")
+}
+
+/// One inner attribute a block opens with: `#![allow(unused_variables)]` written as
+/// the first thing in a function's body.
+///
+/// rustc permits it there — the attribute governs the block — and `syn`'s `Block`
+/// has no field to carry one, so the parser cannot see it at all. It is stripped
+/// before the body is parsed and decided by the caller, which is why the path and
+/// the span come back rather than the attribute's effect.
+#[derive(Clone, Debug)]
+pub struct BlockAttr {
+    /// The attribute's path, as written: `allow`, `cfg`, `no_std`.
+    pub path: String,
+    /// The whole `#![…]` group in the file's own bytes.
+    pub span: Span,
+}
+
+/// `src` with the inner attributes that open its block blanked to spaces, and one
+/// [`BlockAttr`] per attribute removed.
+///
+/// The block a body slice is — `{ … }` at `file`, starting at `base` — is the one
+/// place this build takes them, because it is the one place rustc takes them
+/// unconditionally: a `fn`'s body, a method's body. A block used as an *expression*
+/// (`if c { … }`, a match arm, a closure's body, a const initialiser) is rustc's
+/// E0658 "attributes on expressions are experimental" and stays a refusal here, and
+/// a nested block *statement* (`{ #![allow(..)] }`) is one this build does not take
+/// either — the `syn` parse still refuses it, and that refusal is named.
+///
+/// The bytes blanked become spaces and newlines stay, so every span in the tree the
+/// parser builds is still the source's own; only the body's opening does this, so a
+/// `#!` inside a string, a comment or a macro's token trees is never touched.
+#[cfg(feature = "syn-frontend")]
+pub fn strip_block_inner_attrs(src: &str, file: FileId, base: u32) -> (String, Vec<BlockAttr>) {
+    let bytes = src.as_bytes();
+    let mut attrs: Vec<BlockAttr> = Vec::new();
+    let mut out = bytes.to_vec();
+    if bytes.first() != Some(&b'{') {
+        return (src.to_owned(), attrs);
+    }
+    let mut at = 1usize;
+    loop {
+        let start = skip_ws(bytes, at);
+        if bytes.get(start) != Some(&b'#') || bytes.get(start + 1) != Some(&b'!') {
+            break;
+        }
+        let bracket = skip_ws(bytes, start + 2);
+        if bytes.get(bracket) != Some(&b'[') {
+            break;
+        }
+        let Some(close) = match_delim(bytes, bracket, b'[', b']') else {
+            break;
+        };
+        let path = {
+            let mut i = skip_ws(bytes, bracket + 1);
+            let lo = i;
+            while bytes.get(i).is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_') {
+                i += 1;
+            }
+            String::from_utf8_lossy(&bytes[lo..i]).into_owned()
+        };
+        for byte in out[start..=close].iter_mut() {
+            if *byte != b'\n' && *byte != b'\r' {
+                *byte = b' ';
+            }
+        }
+        let width = (close + 1 - start).min(u16::MAX as usize) as u16;
+        attrs.push(BlockAttr { path, span: Span::new(file, base + start as u32, width) });
+        at = close + 1;
+    }
+    match attrs.is_empty() {
+        true => (src.to_owned(), attrs),
+        // SAFETY of the text: only ASCII spaces were written, over bytes that were
+        // ASCII (the `#`, `[`, `]` and the attribute's own path), and every newline
+        // kept. A multi-byte character inside the attribute's arguments — a
+        // `#![doc = "…"]` — is blanked byte by byte to spaces, which is valid UTF-8
+        // of the same length.
+        false => (String::from_utf8(out).expect("blanking ASCII over ASCII keeps the text valid"), attrs),
+    }
 }
 
 /// The heading every packed constant array carries: long enough that a byte
@@ -3883,6 +3991,12 @@ pub fn parse_body(file: FileId, slice: &str, base: u32, diags: &mut Diags) -> Op
 /// exists in exactly one arm, as rustc writes it.
 #[cfg(feature = "syn-frontend")]
 pub fn parse_body_in(file: FileId, slice: &str, base: u32, cfg: &CfgSet, diags: &mut Diags) -> Option<BodyTree> {
+    // The same take the fast parser does, for the same reason: `syn::Block` has no
+    // field for a body's inner attributes, so the two front ends would disagree
+    // about a body that opens with one unless both blank it. What the attribute
+    // *means* is decided by the driver before this point.
+    let stripped = strip_block_inner_attrs(slice, file, base);
+    let slice = stripped.0.as_str();
     // A body is a block: `syn::parse_str::<syn::Block>` reads `{ ... }` and
     // nothing else, which is the slice's shape by construction. The tree's
     // spans are relative to the slice (`LineIndex` over the slice, eager: a
@@ -5642,6 +5756,7 @@ fn item_tree_spans<S: SpanSource>(item: &syn::Item, spans: &S, file: FileId, cfg
     Some(ItemTree {
         span: spans.span_of(item.span(), file),
         scope: None,
+        dir: None,
         kind,
         // Only a `macro_rules!` definition and an item-level macro invocation are
         // ever read as tokens — a matcher needs token trees, and everything else
@@ -5969,8 +6084,14 @@ fn where_preds_tree<S: SpanSource>(
                     // clause names outright. Whether it is one of the item's
                     // parameters is a fact about the item — a method's clause may
                     // name one of its impl's — so the name is carried and resolution
-                    // decides.
-                    syn::Type::Path(path) if path.qself.is_none() && path.path.segments.len() == 1 => {
+                    // decides. A name applied to arguments is not a bare name: it is
+                    // a type built from others, and the refusal about one has to
+                    // quote the arguments it was written at.
+                    syn::Type::Path(path)
+                        if path.qself.is_none()
+                            && path.path.segments.len() == 1
+                            && matches!(path.path.segments[0].arguments, syn::PathArguments::None) =>
+                    {
                         let name = path.path.segments[0].ident.to_string();
                         if name == "Self" {
                             WhereTarget::SelfType
@@ -5984,6 +6105,14 @@ fn where_preds_tree<S: SpanSource>(
                     span: lines.span_of(predicate.bounded_ty.span(), file),
                     target,
                     bounds,
+                    // A reference in a `where` clause has no elision context —
+                    // rustc's E0637 — so `where &T: Clone` is not a predicate about
+                    // a type this build reads; it is refused by name rather than
+                    // read as the `&'static T` elision would guess.
+                    subject: match &predicate.bounded_ty {
+                        syn::Type::Reference(reference) if reference.lifetime.is_none() => None,
+                        other => Some(ty_src(other)),
+                    },
                 }
             }
             // `for<'a> F: Fn(&'a str)` writes a binder over the predicate rather
@@ -5995,6 +6124,7 @@ fn where_preds_tree<S: SpanSource>(
                 span: lines.span_of(other.span(), file),
                 target: WhereTarget::Other(quote::quote!(#other).to_string()),
                 bounds: Vec::new(),
+                subject: None,
             },
         })
         .collect()
@@ -7937,9 +8067,7 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
 fn condition_has_let(cond: &syn::Expr) -> bool {
     match cond {
         syn::Expr::Let(_) => true,
-        syn::Expr::Binary(binary) if matches!(binary.op, syn::BinOp::And(_)) => {
-            condition_has_let(&binary.left) || condition_has_let(&binary.right)
-        }
+        syn::Expr::Binary(binary) => condition_has_let(&binary.left) || condition_has_let(&binary.right),
         syn::Expr::Paren(paren) => condition_has_let(&paren.expr),
         _ => false,
     }
@@ -7992,9 +8120,19 @@ fn condition_tree<S: SpanSource>(
             };
             condition_tree(&binary.left, then, otherwise, span, lines, file)
         }
-        // A `let` anywhere else in a condition (`!let …`, `let … || …`, the left
-        // side of `==`) is not a chain rustc reads either, and the plain lowering
-        // refuses it by name when it meets the `let` expression itself.
+        // `t || let Some(x) = o`: rustc forbids `||` beside a `let` in a condition,
+        // and that is the sentence it reports. Naming the `let` instead would
+        // describe a let-chain the program does not have: the operator is what
+        // rustc refuses.
+        syn::Expr::Binary(binary)
+            if matches!(binary.op, syn::BinOp::Or(_))
+                && (condition_has_let(&binary.left) || condition_has_let(&binary.right)) =>
+        {
+            ExprKind::Unsupported(crate::fast::body::LET_CHAIN_OR_REFUSAL.to_owned())
+        }
+        // A `let` anywhere else in a condition (`!let …`, the left side of `==`) is
+        // not a chain rustc reads either, and the plain lowering refuses it by name
+        // when it meets the `let` expression itself.
         other => ExprKind::If(Box::new(IfExpr {
             cond: Box::new(expr_tree(other, lines, file)),
             then,
@@ -8403,6 +8541,27 @@ pub struct BuiltinExpansion {
     /// relative `include!` written in the root resolves beside it as it does in
     /// any other file. `None` when the caller never named the file.
     root: Option<std::path::PathBuf>,
+    /// Every item name the walk has seen a `use` item bring in, with the path it
+    /// wrote and the module chain the import stands in. A macro name can arrive
+    /// that way and reach no definition here — the expander resolves a macro from a
+    /// `macro_rules!` this file writes and nothing else — so the refusal must say
+    /// it arrived through an import rather than blame definition order, which is a
+    /// different program (serde_json's `use serde::forward_to_deserialize_any;`).
+    imported_items: Vec<ImportedItem>,
+    /// The directory of the file the item whose body is being expanded was read
+    /// from, when that is not the directory of its span's file: the driver sets it
+    /// from [`ItemTree::dir`] for each item it hands over.
+    item_dir: Option<std::sync::Arc<std::path::PathBuf>>,
+}
+
+/// One name a `use` item brings into scope: the name it binds, the path as
+/// written, and the module chain the import was written in.
+#[cfg(feature = "syn-frontend")]
+#[derive(Clone)]
+struct ImportedItem {
+    name: String,
+    path: String,
+    modules: Vec<String>,
 }
 
 /// The most invocations one *crate* may expand. One engine serves the whole item
@@ -8457,6 +8616,23 @@ impl BuiltinExpansion {
             .map(|((def, _), _)| def)
     }
 
+    /// The macro named `name` that `#[macro_export]` put in the crate root, for a
+    /// `crate::name!` path: a definition whose scope is the crate root (`modules`
+    /// empty) and written before this point. `crate::` is an absolute path, so a
+    /// local macro of the same name in a module the caller sits in does not answer
+    /// it — rustc reaches only the exported root one.
+    fn definition_at_root(&self, name: &str, at: Span) -> Option<&macro_rules::Definition> {
+        self.definitions.iter().zip(self.definition_scopes.iter())
+            .rev()
+            .find(|(def, scope)| {
+                def.name == name
+                    && scope.modules.is_empty()
+                    && scope.seq <= self.position
+                    && (def.span.file == at.file || self.definition_imported.iter().any(|_| true))
+            })
+            .map(|(def, _)| def)
+    }
+
     /// The place the next item the walk reaches holds.
     fn next_position(&mut self) -> u32 {
         self.position += 1;
@@ -8493,6 +8669,26 @@ impl BuiltinExpansion {
         };
         match syn::parse2::<syn::ItemMacro>(item.tokens.clone()) {
             Ok(parsed) => {
+                // `#[macro_export]` puts the macro in the crate root's macro
+                // namespace. Two exported macros of one name claim the same root
+                // slot, which rustc refuses (`E0428`) rather than letting the later
+                // definition win silently. A non-exported macro of the same name in
+                // another module is module-scoped and does not collide.
+                let exported = item.attrs.has("macro_export");
+                if exported
+                    && self
+                        .definitions
+                        .iter()
+                        .zip(self.definition_scopes.iter())
+                        .any(|(def, scope)| def.name == *name && scope.modules.is_empty())
+                {
+                    diags.error(
+                        busty_diag::Code::DUPLICATE_DEFINITION,
+                        item.span,
+                        format!("the name `{name}` is defined multiple times"),
+                    );
+                    return;
+                }
                 self.definitions.push(macro_rules::Definition::read(name, item.span, parsed.mac.tokens));
                 // A definition written directly in a `#[macro_use]` module is
                 // imported into the parent module at the `mod` item's place —
@@ -8502,12 +8698,16 @@ impl BuiltinExpansion {
                     .macro_use
                     .as_ref()
                     .is_some_and(|(path, _)| self.module == *path);
-                let scope = match (&self.macro_use, imported) {
-                    (Some((_, scope)), true) => scope.clone(),
-                    _ => match self.context.clone() {
-                        Some(context) => context,
-                        None => MacroScope { modules: self.module_path(), seq: self.position },
-                    },
+                let scope = if exported {
+                    MacroScope { modules: std::sync::Arc::new(Vec::new()), seq: self.position }
+                } else {
+                    match (&self.macro_use, imported) {
+                        (Some((_, scope)), true) => scope.clone(),
+                        _ => match self.context.clone() {
+                            Some(context) => context,
+                            None => MacroScope { modules: self.module_path(), seq: self.position },
+                        },
+                    }
                 };
                 self.definition_scopes.push(scope);
                 self.definition_imported.push(imported);
@@ -8840,9 +9040,13 @@ impl BuiltinExpansion {
             }
         };
         let origin = format!("`include!(\"{path}\")`");
+        let dir = std::sync::Arc::new(included_dir(&resolved).to_path_buf());
         let mut made = Vec::new();
         for mut entry in items {
             entry.origin = Some(origin.clone());
+            // The spliced text keeps the invocation's span, so this is the only
+            // record that its own relative paths name files beside the fragment.
+            entry.dir = Some(std::sync::Arc::clone(&dir));
             made.push(entry);
         }
         Some((made, resolved))
@@ -8851,6 +9055,43 @@ impl BuiltinExpansion {
     /// A call whose name no definition before it declares. The message tells the
     /// two cases apart — a macro written later in the file is a different
     /// mistake from a macro that does not exist here at all.
+    /// The module chain an import or a call stands in: the scope of the item being
+    /// expanded when there is one, the walk's own module otherwise.
+    fn import_modules(&self) -> Vec<String> {
+        match &self.context {
+            Some(scope) => scope.modules.as_ref().clone(),
+            None => self.module.clone(),
+        }
+    }
+
+    /// Remember the names one `use` item brings into scope, so a call whose name
+    /// arrives that way is refused as an import.
+    fn record_imports(&mut self, tree: &UseTree) {
+        let modules = self.import_modules();
+        let mut made: Vec<ImportedItem> = Vec::new();
+        for leaf in &tree.leaves {
+            // A glob or a single-segment leaf binds no one name: `use serde::*;`
+            // and `use serde;` are the two spellings this record cannot answer.
+            if leaf.glob || leaf.segments.len() < 2 {
+                continue;
+            }
+            let Some(last) = leaf.segments.last().cloned() else { continue };
+            made.push(ImportedItem { name: leaf.alias.clone().unwrap_or(last), path: leaf.describe(), modules: modules.clone() });
+        }
+        self.imported_items.extend(made);
+    }
+
+    /// The `use` item that binds `name` in a module the caller is in, deepest
+    /// first. `None` when the name arrived any other way, which leaves the
+    /// definition-order explanation as the one the program earns.
+    fn imported_name(&self, name: &str) -> Option<&ImportedItem> {
+        let caller = self.import_modules();
+        self.imported_items
+            .iter()
+            .filter(|import| import.name == name && caller.starts_with(&import.modules))
+            .max_by_key(|import| import.modules.len())
+    }
+
     fn no_definition(&self, name: &str, span: Span, diags: &mut Diags, at: &str) {
         let elsewhere = self.definitions.iter().any(|def| def.name == name && def.span.file != span.file);
         // A definition of that name the caller cannot see, and whether it is one of
@@ -8893,9 +9134,23 @@ impl BuiltinExpansion {
             // and a `macro_rules!` is in scope only after the definition that
             // writes it, which is the rule the missing arm broke in the first
             // place.
-            (false, true, _) => format!(
-                "the {at}-level macro `{name}!` is not in scope where it is used: this build expands a `macro_rules!` macro only after the definition that writes it"
-            ),
+            // No definition the walk has reached is in scope: either none is
+            // written where the call can see it, or one is written below it — and a
+            // `macro_rules!` is in scope only after the definition that writes it.
+            // A name that arrived through a `use` is neither: the file is not
+            // missing a definition written before the call, it is reaching for one
+            // this build does not read, and saying "out of scope" sends the crate
+            // looking for a definition that was never going to be there
+            // (serde_json's `use serde::forward_to_deserialize_any;`).
+            (false, true, _) => match self.imported_name(name) {
+                Some(import) => format!(
+                    "the {at}-level macro `{name}!` arrives through `use {};`, and this build expands a `macro_rules!` only in the file that writes it: a name a `use` brings in is not resolved to a macro",
+                    import.path
+                ),
+                None => format!(
+                    "the {at}-level macro `{name}!` is not in scope where it is used: this build expands a `macro_rules!` macro only after the definition that writes it"
+                ),
+            },
         };
         diags.error(busty_diag::Code::UNSUPPORTED, span, message);
     }
@@ -8972,6 +9227,33 @@ impl BuiltinExpansion {
         match &expr.kind {
             ExprKind::Macro(payload) => {
                 let MacroExpr { path, leading_colon, format, first, args, tokens, arguments_error, from_expansion } = &**payload;
+                // `crate::name!` reaches the macro `#[macro_export]` put in the crate
+                // root; a path that does not name one is rustc's E0433, not a macro
+                // this build declines to read. `crate::a::b!` for a plain `macro_rules!`
+                // is E0433 in rustc too (only exported macros are path-addressable),
+                // so a middle segment never resolves here.
+                if !*leading_colon && path.len() >= 2 && path[0] == "crate" {
+                    let mname = path.last().cloned().unwrap_or_default();
+                    let root = if path.len() == 2 { self.definition_at_root(&mname, expr.span).cloned() } else { None };
+                    return match root {
+                        Some(definition) => match self.expand_expression(&mname, &definition, tokens.clone(), expr.span, diags, depth) {
+                            Some(expanded) => expanded,
+                            None => {
+                                *failed = true;
+                                keep(ExprKind::Unsupported(kind_name(&expr.kind)))
+                            }
+                        },
+                        None => {
+                            diags.error(
+                                busty_diag::Code::RESOLVE_FAILED,
+                                expr.span,
+                                format!("cannot find macro `{mname}!` in this scope"),
+                            );
+                            *failed = true;
+                            keep(ExprKind::Unsupported(kind_name(&expr.kind)))
+                        }
+                    };
+                }
                 if !*leading_colon && path.len() == 1 {
                     if let Some(definition) = self.definition(&path[0], expr.span).cloned() {
                         return match self.expand_expression(&path[0], &definition, tokens.clone(), expr.span, diags, depth) {
@@ -8996,6 +9278,19 @@ impl BuiltinExpansion {
                         self.no_definition(&path[0], expr.span, diags, "expression");
                         *failed = true;
                         return keep(ExprKind::Unsupported(kind_name(&expr.kind)));
+                    }
+                    // Expression-position `include!`: rustc's textual splice where a
+                    // value is wanted — `let x = include!("n.rs");`, `f(include!("n.rs"))`,
+                    // a `const`'s initialiser. The file holds one expression and its
+                    // tree stands where the invocation is.
+                    if path[0] == "include" {
+                        return match self.expression_include(tokens, expr.span, diags, depth) {
+                            Some(expanded) => expanded,
+                            None => {
+                                *failed = true;
+                                keep(ExprKind::Unsupported(kind_name(&expr.kind)))
+                            }
+                        };
                     }
                 }
                 // The builtin `println!` takes expressions, and an expression it
@@ -9065,10 +9360,7 @@ impl BuiltinExpansion {
                     &self.cfg,
                     *from_expansion,
                     expr.span,
-                    self.file_dirs
-                        .get(&expr.span.file)
-                        .map(|dir| dir.as_path())
-                        .or(self.root.as_deref()),
+                    self.span_dir(expr.span),
                     diags,
                 ) {
                     Some(kind) => keep(kind),
@@ -9376,18 +9668,44 @@ impl BuiltinExpansion {
         vec![StmtTree { span: call.span, form: StmtForm::Expr(self.expr(call, diags, failed, depth)) }]
     }
 
-    /// Splice a statement-position `include!`: read the file beside the invoking
-    /// file, parse its text as a block, and hand back the block's statements. Its
-    /// items reach the enclosing block as [`StmtForm::Item`] (the driver hoists
-    /// them), and a `macro_rules!` it writes is registered for the statements after
-    /// the splice. `None` is a refusal, already reported.
-    fn statement_include(
-        &mut self,
-        tokens: &TokenStream,
-        at: Span,
-        diags: &mut Diags,
-        depth: usize,
-    ) -> Option<Vec<StmtTree>> {
+    /// The directory a relative path written at `at` resolves in: the directory of
+    /// the file the item being expanded was *read from* when `include!` spliced it
+    /// out of another file, then the directory recorded for the span's file, then
+    /// the crate root's.
+    fn span_dir(&self, at: Span) -> Option<&std::path::Path> {
+        self.item_dir
+            .as_deref()
+            .map(|dir| dir.as_path())
+            .or_else(|| self.file_dirs.get(&at.file).map(|dir| dir.as_path()))
+            .or(self.root.as_deref())
+    }
+
+    /// Walk a tree a splice moved in, with relative paths resolving in `dir`.
+    ///
+    /// The same rule the item-position splice follows, one layer down: a fragment's
+    /// text is written *in the fragment*, so a statement `include!("b/body.rs")`
+    /// whose body reads `include_str!("t.txt")` names the file beside `b/body.rs` —
+    /// not beside the file that invoked the splice. The directory replaces the
+    /// item's own for the length of the walk (the splice is the innermost scope) and
+    /// is restored after, so the rest of the including body still resolves beside
+    /// itself.
+    ///
+    /// It scopes the *item's* directory slot and not the `FileId` map: the spliced
+    /// text carries the invocation's `FileId`, so a map entry for it would be the
+    /// including file's own entry — the leak this walk exists to avoid.
+    fn with_splice_dir<T>(&mut self, dir: &std::path::Path, walk: impl FnOnce(&mut Self) -> T) -> T {
+        let saved = self.item_dir.replace(std::sync::Arc::new(dir.to_path_buf()));
+        let out = walk(self);
+        self.item_dir = saved;
+        out
+    }
+
+    /// The file a body-position `include!` names, and its text: the path folded
+    /// the same way an item-level splice folds it, resolved beside the file the
+    /// invocation is written in. A file that includes itself, or two that include
+    /// each other, would read and parse without end, so the crate's
+    /// [`INCLUDE_LIMIT`] is spent here too. `None` is a refusal, already reported.
+    fn include_text(&mut self, tokens: &TokenStream, at: Span, diags: &mut Diags) -> Option<(String, std::path::PathBuf, String)> {
         let path = match fold_value(tokens) {
             LiteralMacro::Value(path) => path,
             LiteralMacro::Missing(variable) => {
@@ -9410,7 +9728,18 @@ impl BuiltinExpansion {
                 return None;
             }
         };
-        let dir = self.file_dirs.get(&at.file).map(|dir| dir.as_path()).or(self.root.as_deref());
+        if self.included >= INCLUDE_LIMIT {
+            diags.error(
+                busty_diag::Code::UNSUPPORTED,
+                at,
+                format!(
+                    "this crate reached {INCLUDE_LIMIT} `include!`s and `include!(\"{path}\")` asked for one more: refusing rather than splicing without a bound, which is what a file that includes itself would do"
+                ),
+            );
+            return None;
+        }
+        self.included += 1;
+        let dir = self.span_dir(at);
         let resolved = match resolve_include(&path, dir) {
             Ok(resolved) => resolved,
             Err(reason) => {
@@ -9429,6 +9758,22 @@ impl BuiltinExpansion {
                 return None;
             }
         };
+        Some((path, resolved, text))
+    }
+
+    /// Splice a statement-position `include!`: read the file beside the invoking
+    /// file, parse its text as a block, and hand back the block's statements. Its
+    /// items reach the enclosing block as [`StmtForm::Item`] (the driver hoists
+    /// them), and a `macro_rules!` it writes is registered for the statements after
+    /// the splice. `None` is a refusal, already reported.
+    fn statement_include(
+        &mut self,
+        tokens: &TokenStream,
+        at: Span,
+        diags: &mut Diags,
+        depth: usize,
+    ) -> Option<Vec<StmtTree>> {
+        let (path, resolved, text) = self.include_text(tokens, at, diags)?;
         // rustc parses an `include!` in statement position as an **expression**:
         // the file must hold exactly one expression (no trailing semicolon), and a
         // `let`, an item or a second expression is refused there ("include macro
@@ -9449,11 +9794,45 @@ impl BuiltinExpansion {
         };
         let tree = expr_tree(&parsed, &SpanMap(at), at.file);
         let mut failed = false;
-        let expanded = self.expr(&tree, diags, &mut failed, depth + 1);
+        // Everything written in the fragment is resolved in the fragment: the file
+        // this splice read was found beside the invoking file, and a relative path
+        // *inside* it names a file beside the fragment, at any depth of a mix of
+        // item and statement splices.
+        let expanded = self.with_splice_dir(included_dir(&resolved), |engine| engine.expr(&tree, diags, &mut failed, depth + 1));
         if failed {
             return None;
         }
         Some(vec![StmtTree { span: at, form: StmtForm::Expr(expanded) }])
+    }
+
+    /// Splice an expression-position `include!`: the file holds one expression and
+    /// its tree stands where the invocation is written, so `let x = include!("n.rs");`
+    /// and `f(include!("n.rs"))` read the file at build time as rustc does.
+    /// Statement position reaches [`Self::statement_include`] instead, through the
+    /// statement walk. `None` is a refusal, already reported.
+    fn expression_include(&mut self, tokens: &TokenStream, at: Span, diags: &mut Diags, depth: usize) -> Option<ExprTree> {
+        let (path, resolved, text) = self.include_text(tokens, at, diags)?;
+        let parsed = match syn::parse_str::<syn::Expr>(&text) {
+            Ok(expr) => expr,
+            Err(_) => {
+                diags.error(
+                    busty_diag::Code::UNSUPPORTED,
+                    at,
+                    format!(
+                        "`include!(\"{path}\")` reads {}, and rustc requires a single expression in that file (include macro expected single expression in source)",
+                        resolved.display()
+                    ),
+                );
+                return None;
+            }
+        };
+        let tree = expr_tree(&parsed, &SpanMap(at), at.file);
+        let mut failed = false;
+        let expanded = self.with_splice_dir(included_dir(&resolved), |engine| engine.expr(&tree, diags, &mut failed, depth + 1));
+        match failed {
+            true => None,
+            false => Some(expanded),
+        }
     }
 
     fn expand_statements(
@@ -9659,8 +10038,23 @@ impl BuiltinExpansion {
         // Remember this file's directory, so an `include_str!`/`include_bytes!`
         // whose body/expression is expanded in a later pass still resolves its
         // relative path beside the file that wrote it.
+        // Remember this file's directory, so an `include_str!`/`include_bytes!`
+        // whose body/expression is expanded in a later pass still resolves its
+        // relative path beside the file that wrote it.
+        //
+        // **A spliced list records nothing here, on purpose.** `splice_include`
+        // parses the fragment with the invocation's span, so every item it produced
+        // carries the *includer's* `FileId`; writing `dir` (the fragment's) against
+        // that id would move every later relative path in the including file beside
+        // the fragment — `include!("sub/mods.rs")` then `static S: &str =
+        // include_str!("expr.rs")` printed `sub/expr.rs`, with no diagnostic. The
+        // fragment's directory travels on the items instead ([`ItemTree::dir`]),
+        // which is also the only place it can live: the includer's own bodies need
+        // the includer's directory from this map at the same time.
         if let (Some(d), Some(first)) = (dir, items.first()) {
-            self.file_dirs.entry(first.span.file).or_insert_with(|| d.to_path_buf());
+            if first.dir.is_none() {
+                self.file_dirs.entry(first.span.file).or_insert_with(|| d.to_path_buf());
+            }
         }
         let mut at = 0usize;
         while at < items.len() {
@@ -9773,6 +10167,12 @@ impl BuiltinExpansion {
                     // writes items of that block, so they are spliced in where
                     // the invocation stood, in the walk's own order.
                     self.expand_impl_macros(&mut items[at], diags, depth);
+                    at += 1;
+                }
+                ItemKind::Use => {
+                    if let ItemData::Use(tree) = &items[at].data {
+                        self.record_imports(tree);
+                    }
                     at += 1;
                 }
                 _ => at += 1,
@@ -9900,6 +10300,10 @@ impl Expand for BuiltinExpansion {
 
     fn set_crate_root(&mut self, file: Option<&std::path::Path>) {
         self.root = file.and_then(std::path::Path::parent).map(std::path::Path::to_path_buf);
+    }
+
+    fn set_item_dir(&mut self, dir: Option<&std::path::Path>) {
+        self.item_dir = dir.map(|dir| std::sync::Arc::new(dir.to_path_buf()));
     }
 
     fn expand_body(&mut self, body: &BodyTree, diags: &mut Diags) -> Option<BodyTree> {
@@ -10328,6 +10732,14 @@ fn fold_value(tokens: &proc_macro2::TokenStream) -> LiteralMacro {
 /// cannot make, so it is refused by name rather than resolved from a guess. The
 /// fallback never applies to a file whose directory the walk knows, and a driver
 /// always names the root, so it is the shape a caller without paths gets.
+/// The directory a spliced file's own relative paths resolve in: the included
+/// file's parent, or the current directory when the path carries none.
+#[cfg(feature = "syn-frontend")]
+fn included_dir(path: &std::path::Path) -> &std::path::Path {
+    path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."))
+}
+
+
 #[cfg(feature = "syn-frontend")]
 fn resolve_include(path: &str, dir: Option<&std::path::Path>) -> Result<std::path::PathBuf, String> {
     let written = std::path::Path::new(path);
@@ -11216,6 +11628,34 @@ fn kind_name(kind: &ExprKind) -> String {
 mod tests {
     use super::*;
 
+    /// A body's opening inner attributes are taken off the text and reported with
+    /// the span they were written at: rustc permits them there and `syn::Block`
+    /// cannot carry one, so the strip is the only way the wrapper a doc fence gets
+    /// parses at all. Length and newlines are kept, so every later span is still the
+    /// source's own, and a `#!` that is not at the start of the block is left for the
+    /// parser to refuse.
+    #[test]
+    fn block_inner_attributes_are_stripped_with_their_own_span() {
+        let src = "{\n    #![allow(unused_variables)]\n    #![doc = \"note\"]\n    let x = 1;\n}\n";
+        let (stripped, attrs) = strip_block_inner_attrs(src, FileId(0), 100);
+        assert_eq!(stripped.len(), src.len(), "the text keeps its length");
+        assert_eq!(stripped.lines().count(), src.lines().count(), "and its newlines");
+        assert_eq!(stripped.lines().nth(3), Some("    let x = 1;"), "the code after them is untouched: {stripped:?}");
+        assert_eq!(attrs.len(), 2);
+        assert_eq!(attrs[0].path, "allow");
+        assert_eq!(attrs[1].path, "doc");
+        assert_eq!(attrs[0].span.lo, 100 + src.find('#').expect("the first attribute") as u32, "the span is the attribute's own");
+        assert_eq!(attrs[1].span.lo, 100 + src.rfind("#![doc").expect("the second attribute") as u32);
+
+        // Not at the start of the block: rustc refuses it ("an inner attribute is not
+        // permitted in this context"), so nothing is stripped and the parse fails.
+        let late = "{\n    let x = 1;\n    #![allow(unused)]\n}\n";
+        let (kept, none) = strip_block_inner_attrs(late, FileId(0), 0);
+        assert!(none.is_empty(), "a misplaced attribute is the parser's to refuse");
+        assert_eq!(kept, late);
+        assert!(syn::parse_str::<syn::Block>(late).is_err(), "and it is still refused");
+    }
+
     #[test]
     fn a_large_packed_table_round_trips() {
         let mut src = String::from("struct Wrap([u8; 8064]);\nstatic T: Wrap = Wrap([\n");
@@ -11474,6 +11914,7 @@ mod tests {
                             data: ItemData::Fn(FnTree { body, ..f.clone() }),
                             origin: item.origin.clone(),
                             scope: item.scope.clone(),
+                            dir: item.dir.clone(),
                         });
                     }
                 }
@@ -12418,6 +12859,39 @@ mod tests {
             panic!("the impl block")
         };
         assert!(tree.methods.is_empty(), "an invocation out of scope writes nothing");
+    }
+
+    /// A macro name that arrives through a `use` is not a definition written later
+    /// in the file, and the refusal has to say so: a crate told "expands only after
+    /// the definition" looks for a definition that was never going to be there.
+    /// serde_json is the program this sentence met — `use
+    /// serde::forward_to_deserialize_any;` at `src/de.rs:17` beside seven
+    /// `forward_to_deserialize_any! { … }` calls in the same file — and no
+    /// single-file corpus case can carry a dependency, so the expander's own test
+    /// is where the sentence is pinned.
+    #[test]
+    fn a_macro_name_brought_in_by_a_use_is_refused_as_an_import() {
+        let src = "use serde::forward_to_deserialize_any;\n\
+                   struct S;\n\
+                   impl S { forward_to_deserialize_any! { bool i64 } }\n";
+        let (items, diags) = expand_all(src);
+        let written: Vec<String> = diags.items().iter().map(|diag| diag.message.clone()).collect();
+        assert!(
+            written
+                .iter()
+                .any(|m| m.contains("arrives through `use serde::forward_to_deserialize_any;`")),
+            "{written:?}"
+        );
+        assert!(
+            written.iter().all(|m| !m.contains("only after the definition")),
+            "an imported name is not a definition-order mistake: {written:?}"
+        );
+        assert_eq!(diags.items()[0].code, Some(busty_diag::Code::UNSUPPORTED));
+        let Some(ItemData::Impl(tree)) = items.iter().map(|item| &item.data).find(|data| matches!(data, ItemData::Impl(_)))
+        else {
+            panic!("the impl block")
+        };
+        assert!(tree.methods.is_empty(), "an unresolved macro writes nothing");
     }
 
     #[test]

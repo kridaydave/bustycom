@@ -12,8 +12,9 @@
 //
 // A slice pair compares by the bytes it is made of — rustc's `PartialEq for [A]`,
 // answered element by element, which for the integers, `bool` and `char` is the same
-// byte walk a `&str` comparison is. An ordering (`a < b`) and an element whose bytes
-// are not the element (a float's `NaN`, a struct's own `PartialEq`) stay out.
+// byte walk a `&str` comparison is. An ordering is that walk read as a sign and is
+// `slice_ordering.rs`'s case for the byte element; a slice of an element whose bytes
+// are not the element (a float's `NaN`, a struct's own `PartialEq`) stays out.
 // ---
 struct Blob {
     head: [u8; 3],
