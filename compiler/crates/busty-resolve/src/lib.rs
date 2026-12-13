@@ -2601,6 +2601,26 @@ impl Resolution {
                 Some(mapped) => ElemTy::of(mapped).map(|elem| Ty::Option { elem }).unwrap_or(ty),
                 None => ty,
             },
+            // A vector's, a slice's and an array's element substitutes like an
+            // option's payload: `fn take<T>(v: Vec<T>)`, `fn first<T>(s: &[T])`
+            // and `fn span<T>(a: [T; N])` each name one, so the element goes
+            // through the declared-type substitution and the container is rebuilt
+            // at the argument's element. Without these arms the parameter reached
+            // the call still open and a legal program was `E0308` against
+            // `Vec<{type parameter}>` — a wall wearing a type error's code, naming
+            // a type the program never wrote.
+            Ty::Vec { elem } if elem.is_open() => match self.subst_ty(store, elem.ty(), args) {
+                Some(mapped) => ElemTy::of(mapped).map(|elem| Ty::Vec { elem }).unwrap_or(ty),
+                None => ty,
+            },
+            Ty::Slice { elem, mutable } if elem.is_open() => match self.subst_ty(store, elem.ty(), args) {
+                Some(mapped) => ElemTy::of(mapped).map(|elem| Ty::Slice { elem, mutable }).unwrap_or(ty),
+                None => ty,
+            },
+            Ty::Array { elem, len } if elem.is_open() => match self.subst_ty(store, elem.ty(), args) {
+                Some(mapped) => ElemTy::of(mapped).map(|elem| Ty::Array { elem, len }).unwrap_or(ty),
+                None => ty,
+            },
             Ty::Ref { def, mutable } => match self.instance(def).cloned() {
                 Some(row) => {
                     let mapped: Vec<Ty> = row.args.iter().map(|arg| self.subst_shape(store, *arg, args)).collect();
@@ -2707,6 +2727,14 @@ impl Resolution {
                 }
                 None => ty,
             },
+            // A container whose payload is an `ElemTy`: `Vec<T>`, `[T; N]`, `&[T]`
+            // and `*const T` all carried the callee's own `T` into the shape, so an
+            // argument met the parameter itself and was refused — `fn vec_len<T>(v:
+            // Vec<T>)` at `vec_len(vec![1i64, 2])` is one of the four.
+            Ty::Vec { elem } => Ty::Vec { elem: self.subst_elem(store, elem, args) },
+            Ty::Array { elem, len } => Ty::Array { elem: self.subst_elem(store, elem, args), len },
+            Ty::Slice { elem, mutable } => Ty::Slice { elem: self.subst_elem(store, elem, args), mutable },
+            Ty::RawPtr { elem, mutable } => Ty::RawPtr { elem: self.subst_elem(store, elem, args), mutable },
             // A signature over a parameter is a different signature once the
             // parameter has one: `fn() -> T` under `T = Config` is `fn() -> Config`,
             // which is what `OnceLock::get_or_init` is called with.
@@ -2717,6 +2745,51 @@ impl Resolution {
                     Ty::FnPtr(store.intern_fn_ptr(FnSig { params, ret }))
                 }
                 None => ty,
+            },
+            other => other,
+        }
+    }
+
+    /// One element of a container, under an instantiation: the same walk
+    /// `subst_shape` does for a type, for the containers whose payload is an
+    /// [`ElemTy`] rather than a [`Ty`]. An element the shape cannot name — a payload
+    /// that is an open application — is left as it stands rather than guessed at.
+    fn subst_elem(&mut self, store: &mut Store, elem: ElemTy, args: &[Ty]) -> ElemTy {
+        match elem {
+            ElemTy::Param(index) => match args.get(index as usize).copied() {
+                Some(arg) => ElemTy::of(arg).unwrap_or(elem),
+                None => elem,
+            },
+            ElemTy::Adt(def) => match self.instance(def).cloned() {
+                Some(row) => {
+                    let mapped: Vec<Ty> = row.args.iter().map(|arg| self.subst_shape(store, *arg, args)).collect();
+                    match self.instantiate(store, row.template, &mapped) {
+                        Some(clone) => ElemTy::Adt(clone),
+                        None => elem,
+                    }
+                }
+                None => elem,
+            },
+            ElemTy::Tuple(index) => match store.tuple_of(index) {
+                Some(elements) => {
+                    let elements = elements.to_vec();
+                    let mapped: Vec<Ty> = elements.iter().map(|element| self.subst_shape(store, *element, args)).collect();
+                    ElemTy::Tuple(store.intern_tuple(&mapped))
+                }
+                None => elem,
+            },
+            // `T::Item` as a payload: the binding the `impl` gives it at the self
+            // type this instantiation names — the normalisation `subst_ty` already
+            // performs for a declared type.
+            ElemTy::Assoc(id) => match self.projection_row(id) {
+                Some(row) => {
+                    let self_ty = self.subst_shape(store, row.self_ty, args);
+                    match self.normalise_assoc(store, row, self_ty) {
+                        Some(other) => ElemTy::of(other).unwrap_or(elem),
+                        None => elem,
+                    }
+                }
+                None => elem,
             },
             other => other,
         }
@@ -4211,8 +4284,8 @@ impl Resolution {
             // An option substitutes its payload: `Option<Self::Item>` under
             // an instantiation is the option of the binding, and a binding
             // that is a reference makes it the `OptRef` shape (`&OsStr` has
-            // no element type). Other containers' elements are not
-            // substituted here; no signature names one yet.
+            // no element type). A vector's, a slice's and an array's elements are
+            // substituted by the arms below.
             Ty::Option { elem } => {
                 let inner = self.subst_ty(store, elem.ty(), args)?;
                 match inner {
@@ -4221,6 +4294,37 @@ impl Resolution {
                     Ty::Assoc(id) => Some(Ty::Option { elem: ElemTy::Assoc(id) }),
                     other => ElemTy::of(other).map(|elem| Ty::Option { elem }),
                 }
+            }
+            // A container whose element is a parameter: `fn take<T>(v: Vec<T>)`,
+            // `fn first<T>(s: &[T])` and `fn span<T>(a: [T; 3])` all name one, so
+            // the element substitutes like any other parameter position and the
+            // container is rebuilt at the argument's element. Without this a call
+            // to any of them was `E0308` against a type the program never wrote —
+            // `expected `Vec<{type parameter}>, found `Vec<u8>`` — which is a wall
+            // wearing a type error's code.
+            Ty::Vec { elem: ElemTy::Param(index) } => {
+                let arg = self.subst_ty(store, Ty::Param(index), args)?;
+                ElemTy::of(arg).map(|elem| Ty::Vec { elem })
+            }
+            Ty::Vec { elem: ElemTy::Assoc(index) } => {
+                let arg = self.subst_ty(store, Ty::Assoc(index), args)?;
+                ElemTy::of(arg).map(|elem| Ty::Vec { elem })
+            }
+            Ty::Slice { elem: ElemTy::Param(index), mutable } => {
+                let arg = self.subst_ty(store, Ty::Param(index), args)?;
+                ElemTy::of(arg).map(|elem| Ty::Slice { elem, mutable })
+            }
+            Ty::Slice { elem: ElemTy::Assoc(index), mutable } => {
+                let arg = self.subst_ty(store, Ty::Assoc(index), args)?;
+                ElemTy::of(arg).map(|elem| Ty::Slice { elem, mutable })
+            }
+            Ty::Array { elem: ElemTy::Param(index), len } => {
+                let arg = self.subst_ty(store, Ty::Param(index), args)?;
+                ElemTy::of(arg).map(|elem| Ty::Array { elem, len })
+            }
+            Ty::Array { elem: ElemTy::Assoc(index), len } => {
+                let arg = self.subst_ty(store, Ty::Assoc(index), args)?;
+                ElemTy::of(arg).map(|elem| Ty::Array { elem, len })
             }
             // `Option<__ptr<T>>` is an `OptRef` whose pointee is the parameter:
             // instantiating the item substitutes the argument into the pointee
@@ -4233,6 +4337,14 @@ impl Resolution {
             },
             // A tuple substitutes element by element and re-interns, so
             // `fn first<T>(p: (T, u8)) -> T` is one signature per `T`.
+            // A container whose payload is an `ElemTy`, the same four shapes the
+            // call-shape walk now substitutes: a *declared* `Vec<T>` left `T` in
+            // place, so `fn vec_len<T>(xs: Vec<T>)` instantiated at `Vec<i64>` held
+            // the callee's own parameter in its body and reached codegen open.
+            Ty::Vec { elem } => Some(Ty::Vec { elem: self.subst_elem(store, elem, args) }),
+            Ty::Array { elem, len } => Some(Ty::Array { elem: self.subst_elem(store, elem, args), len }),
+            Ty::Slice { elem, mutable } => Some(Ty::Slice { elem: self.subst_elem(store, elem, args), mutable }),
+            Ty::RawPtr { elem, mutable } => Some(Ty::RawPtr { elem: self.subst_elem(store, elem, args), mutable }),
             Ty::Tuple(index) => {
                 let elements = store.tuple_of(index)?.to_vec();
                 let mapped = self.subst_all(store, &elements, args)?;
@@ -8058,6 +8170,13 @@ pub fn register(
                     continue;
                 }
             };
+            // `trait Sub: Sup` where `trait Sup<A>` asks for `Sup<A>`: the path
+            // wrote no argument the declaration requires, which is rustc's E0107.
+            // A supertrait whose parameters all declare defaults is the legal
+            // shape it fills in below (`trait UInt: Add<Output = Self>`).
+            if trait_arity(&res, found, written.len(), t.name_span, diags).is_none() {
+                continue;
+            }
             let mut concrete: Vec<Ty> = Vec::with_capacity(written.len());
             let mut read = true;
             for arg in written {
@@ -8080,30 +8199,14 @@ pub fn register(
             // already been reported.
             let args = if !read {
                 None
-            } else if concrete.len() > trait_param_count(&res, found) {
-                let expected = trait_param_count(&res, found);
-                diags.error(
-                    Code::GENERIC_ARGS,
-                    t.name_span,
-                    format!(
-                        "trait `{name}` takes {expected} generic argument{} but {} generic argument{} supplied",
-                        if expected == 1 { "" } else { "s" },
-                        concrete.len(),
-                        if concrete.len() == 1 { "" } else { "s" }
-                    ),
-                );
-                None
             } else {
                 match fill_trait_args(&mut res, store, found, concrete, Ty::Param(0)) {
                     Some(filled) => Some(filled),
                     None => {
-                        let expected = trait_param_count(&res, found);
                         diags.error(
                             Code::GENERIC_ARGS,
                             t.name_span,
-                            format!(
-                                "trait `{name}` takes {expected} generic arguments but its default for the missing one does not name a type this build can fill"
-                            ),
+                            format!("the default for a parameter of the trait `{name}` names no type this build can fill"),
                         );
                         None
                     }
@@ -9214,6 +9317,57 @@ fn trait_param_count(res: &Resolution, def: DefId) -> usize {
     res.params(def).len().saturating_sub(1)
 }
 
+/// The positions of a trait's parameters a use has to write: every one before the
+/// first that declares a default. rustc's E0107 is about this number rather than
+/// about defaults in general — `trait Add<Rhs = Self>` may be written bare, and
+/// `trait Foo<A, B = u8>` has to write `A` while `B` may be left out — so a rule
+/// that counted parameters would refuse `impl Add for S` and one that asked for a
+/// default in every omitted position would accept `T: Foo`.
+fn trait_required(res: &Resolution, def: DefId) -> usize {
+    let params = res.params(def);
+    params
+        .iter()
+        .skip(1)
+        .position(|param| param.default.is_some())
+        .unwrap_or_else(|| params.len().saturating_sub(1))
+}
+
+/// Check the arguments a trait path wrote against the arity its declaration
+/// requires, in rustc's sentence for the mistake. Every position that names a
+/// trait comes through here — a parameter list, a `where` clause, the bound on an
+/// associated type, a supertrait list and an `impl` header — so the five agree on
+/// what `T: core::ops::RangeBounds` means, and no position reads the path as the
+/// bare trait.
+///
+/// `supplied` counts the written type arguments only; the associated-type
+/// bindings beside them (`T: Iterator<Item = u8>`) are not arguments. A path that
+/// wrote none where the declaration requires some is "missing generics for trait
+/// `X`", and a wrong count either way is the takes/supplied sentence. `None`
+/// after reporting, so the caller stops at the first complaint.
+fn trait_arity(res: &Resolution, def: DefId, supplied: usize, span: Span, diags: &mut Diags) -> Option<()> {
+    let total = trait_param_count(res, def);
+    let required = trait_required(res, def);
+    if supplied >= required && supplied <= total {
+        return Some(());
+    }
+    if supplied == 0 {
+        diags.error(Code::GENERIC_ARGS, span, format!("missing generics for trait `{}`", res.trait_name_of(def)));
+        return None;
+    }
+    let noun = |count: usize| if count == 1 { "argument" } else { "arguments" };
+    let verb = if supplied == 1 { "was" } else { "were" };
+    diags.error(
+        Code::GENERIC_ARGS,
+        span,
+        format!(
+            "trait takes {total} generic {} but {supplied} generic {} {verb} supplied",
+            noun(total),
+            noun(supplied)
+        ),
+    );
+    None
+}
+
 /// Whether a trait declaration promises `Sized` of its own `Self`: the one
 /// promise that makes a supertrait applied to `Self` by value well formed.
 ///
@@ -9556,15 +9710,23 @@ fn apply_bound(
         }
         BoundTree::Trait(name) => match bound_trait(store, res, module, name) {
             Some(def) => {
-                bounds.push(def);
-                // `T: Add` where the trait writes `trait Add<Rhs = Self>` is
-                // `T: Add<T>`: a bare name takes the parameter defaults, with the
-                // bounded type standing for `Self`. A trait whose parameters have
-                // no default is left bare, as before.
-                if trait_param_count(res, def) > 0 {
-                    if let Some(args) = subject.and_then(|subject| fill_trait_args(res, store, def, Vec::new(), subject)) {
-                        if !args.is_empty() {
-                            applied.push((def, args));
+                // A bare path to a trait whose declaration needs arguments is
+                // rustc's E0107 here as in every other position: `T: Foo` under
+                // `trait Foo<A>` asks for `Foo<A>`, not for the trait itself. The
+                // parameter is still registered without this bound, so the mistake
+                // is one complaint rather than a second about a type the source
+                // did declare.
+                if trait_arity(res, def, 0, span, diags).is_some() {
+                    bounds.push(def);
+                    // `T: Add` where the trait writes `trait Add<Rhs = Self>` is
+                    // `T: Add<T>`: a bare name takes the parameter defaults, with the
+                    // bounded type standing for `Self`. A trait whose parameters have
+                    // no default is left bare, as before.
+                    if trait_param_count(res, def) > 0 {
+                        if let Some(args) = subject.and_then(|subject| fill_trait_args(res, store, def, Vec::new(), subject)) {
+                            if !args.is_empty() {
+                                applied.push((def, args));
+                            }
                         }
                     }
                 }
@@ -9636,28 +9798,33 @@ fn apply_bound(
                 return apply_bound(store, res, module, all, self_ty, subject, span, bound, bounds, markers, call, assoc, applied, higher_ranked, diags);
             }
             Some(def) => {
-                bounds.push(def);
-                // `T: Add<Output = Self>` names no positional argument, so the
-                // trait's default supplies one: the bound is `Add<Self, Output = Self>`.
-                if trait_param_count(res, def) > 0 {
-                    if let Some(args) = subject.and_then(|subject| fill_trait_args(res, store, def, Vec::new(), subject)) {
-                        if !args.is_empty() {
-                            applied.push((def, args));
+                // `T: Foo<Item = u8>` under `trait Foo<A>` binds an associated type
+                // of an instantiation the bound never picked: rustc's E0107, from
+                // the same arity rule the bare and applied arms read.
+                if trait_arity(res, def, 0, span, diags).is_some() {
+                    bounds.push(def);
+                    // `T: Add<Output = Self>` names no positional argument, so the
+                    // trait's default supplies one: the bound is `Add<Self, Output = Self>`.
+                    if trait_param_count(res, def) > 0 {
+                        if let Some(args) = subject.and_then(|subject| fill_trait_args(res, store, def, Vec::new(), subject)) {
+                            if !args.is_empty() {
+                                applied.push((def, args));
+                            }
                         }
                     }
-                }
-                let scope = Scope::plain(all, self_ty);
-                for (assoc_name, src) in bindings {
-                    // As in the applied arm: a bare `str` binding names the
-                    // `&str` view type.
-                    let Some(ty) = (if matches!(src, TySrc::Str) {
-                        Some(Ty::Str)
-                    } else {
-                        ty_of(store, res, module, src, &scope, "an associated-type binding in a bound", span, diags)
-                    }) else {
-                        return None;
-                    };
-                    assoc.push(AssocBound { trait_def: def, name: assoc_name.clone(), ty });
+                    let scope = Scope::plain(all, self_ty);
+                    for (assoc_name, src) in bindings {
+                        // As in the applied arm: a bare `str` binding names the
+                        // `&str` view type.
+                        let Some(ty) = (if matches!(src, TySrc::Str) {
+                            Some(Ty::Str)
+                        } else {
+                            ty_of(store, res, module, src, &scope, "an associated-type binding in a bound", span, diags)
+                        }) else {
+                            return None;
+                        };
+                        assoc.push(AssocBound { trait_def: def, name: assoc_name.clone(), ty });
+                    }
                 }
             }
             None => {
@@ -9680,11 +9847,17 @@ fn apply_bound(
                 return apply_bound(store, res, module, all, self_ty, subject, span, bound, bounds, markers, call, assoc, applied, higher_ranked, diags);
             }
             Some(def) => {
+                // `T: Foo<u8>` under `trait Foo<A, B>` wrote one argument where two
+                // are required: rustc's E0107. Registration continues without this
+                // bound, so the parameter the bound was written on keeps its row and
+                // the mistake is reported once.
+                if trait_arity(res, def, args.len(), span, diags).is_none() {
+                    return Some(());
+                }
                 let expected = trait_param_count(res, def);
-                let too_many = args.len() > expected;
                 let scope = Scope::plain(all, self_ty);
                 let mut concrete = Vec::with_capacity(args.len().max(expected));
-                let mut read = !too_many;
+                let mut read = true;
                 for arg in args {
                     // A bare `str` as a bound argument (`T: AsRef<str>`) is the
                     // `&str` view this build spells `Ty::Str`: unsized as a
@@ -9718,6 +9891,8 @@ fn apply_bound(
                 let concrete = if read && concrete.len() < expected {
                     // The positions the use did not write take the trait's
                     // defaults (`Add<i64>` under `trait Add<Rhs = Self, Out = …>`).
+                    // A default the declaration wrote but this build cannot read
+                    // into a type is refused by name rather than filled.
                     match subject.and_then(|subject| fill_trait_args(res, store, def, concrete, subject)) {
                         Some(filled) => filled,
                         None => {
@@ -9725,10 +9900,7 @@ fn apply_bound(
                                 Code::GENERIC_ARGS,
                                 span,
                                 format!(
-                                    "trait `{name}` takes {expected} generic argument{} but {} generic argument{} supplied",
-                                    if expected == 1 { "" } else { "s" },
-                                    args.len(),
-                                    if args.len() == 1 { "" } else { "s" }
+                                    "the default for a parameter of the trait `{name}` names no type this build can fill"
                                 ),
                             );
                             return None;
@@ -9737,19 +9909,6 @@ fn apply_bound(
                 } else {
                     concrete
                 };
-                if too_many {
-                    diags.error(
-                        Code::GENERIC_ARGS,
-                        span,
-                        format!(
-                            "trait `{name}` takes {expected} generic argument{} but {} generic argument{} supplied",
-                            if expected == 1 { "" } else { "s" },
-                            args.len(),
-                            if args.len() == 1 { "" } else { "s" }
-                        ),
-                    );
-                    return None;
-                }
                 if !read {
                     return None;
                 }
@@ -11614,8 +11773,13 @@ fn ty_of(
             Some(Ty::Str) => Some(Ty::Str),
             // A pointer to an array is thin, its pointee the array itself.
             Some(array @ Ty::Array { .. }) => Some(Ty::Ptr(store.intern_pointee(array))),
+            // A declaration may name a parameter: `fn peek<T>(p: *const T)` is a
+            // pointer whose pointee the instantiation supplies, and both
+            // substitutions now walk an `ElemTy`, so what reaches a body at a call is
+            // the settled pointee. An element inference has not settled is a
+            // different question — nothing supplies it — and stays refused.
             Some(other) => match ElemTy::of(other) {
-                Some(elem) if !elem.is_open() => Some(Ty::RawPtr { elem, mutable: *mutable }),
+                Some(elem) if !matches!(elem, ElemTy::IntVar(_) | ElemTy::FloatVar(_)) => Some(Ty::RawPtr { elem, mutable: *mutable }),
                 _ => {
                     refusal(
                         diags,
@@ -13027,7 +13191,15 @@ fn register_trait(
                 // `type Buffer: for<'a> Tr<'a>`: the binder is erased with the
                 // lifetime it binds, and the trait is the promise that is left.
                 BoundTree::Trait(name) | BoundTree::HigherRanked { name, .. } => match bound_trait(store, res, module, name) {
-                    Some(def) => bounds.push(def),
+                    Some(def) => {
+                        // `type Buffer: Show;` under `trait Show<T>` names a trait
+                        // without the argument its declaration requires: rustc's
+                        // E0107, and the declaration keeps its row without the
+                        // bound so the mistake is reported once.
+                        if trait_arity(res, def, 0, assoc.span, diags).is_some() {
+                            bounds.push(def);
+                        }
+                    }
                     None if marker_bound(name) => {}
                     None => {
                         diags.error(
@@ -13495,17 +13667,12 @@ fn register_impl(
         if !materialised {
             let expected = trait_param_count(res, def);
             let name = res.trait_name(store, def);
-            if tree.trait_args.len() > expected {
-                diags.error(
-                    Code::GENERIC_ARGS,
-                    tree.self_ty_span,
-                    format!(
-                        "trait `{name}` takes {expected} generic argument{} but {} generic argument{} supplied",
-                        if expected == 1 { "" } else { "s" },
-                        tree.trait_args.len(),
-                        if tree.trait_args.len() == 1 { "" } else { "s" }
-                    ),
-                );
+            // `impl core::ops::RangeBounds for Meters` under `trait
+            // RangeBounds<T>` is rustc's E0107, in the same sentence as a bound
+            // that wrote no argument. `impl Add for Meters` is legal because
+            // `Add`'s one parameter declares a default, and that distinction is
+            // the arity's, not this header's.
+            if trait_arity(res, def, tree.trait_args.len(), tree.self_ty_span, diags).is_none() {
                 return;
             }
             for arg in &tree.trait_args {
@@ -13517,8 +13684,10 @@ fn register_impl(
             }
             // The positions the header did not write take the trait's parameter
             // defaults, with the impl's own type standing for `Self`: `impl Add
-            // for N` under `trait Add<Rhs = Self>` is `impl Add<N> for N`, and a
-            // trait whose missing parameter declares no default is rustc's E0107.
+            // for N` under `trait Add<Rhs = Self>` is `impl Add<N> for N`. A
+            // default the declaration wrote but this build cannot read into a
+            // type is refused by name rather than filled with a type nobody
+            // wrote.
             if trait_args.len() < expected {
                 match fill_trait_args(res, store, def, trait_args, self_ty) {
                     Some(filled) => trait_args = filled,
@@ -13526,12 +13695,7 @@ fn register_impl(
                         diags.error(
                             Code::GENERIC_ARGS,
                             tree.self_ty_span,
-                            format!(
-                                "trait `{name}` takes {expected} generic argument{} but {} generic argument{} supplied",
-                                if expected == 1 { "" } else { "s" },
-                                tree.trait_args.len(),
-                                if tree.trait_args.len() == 1 { "" } else { "s" }
-                            ),
+                            format!("the default for a parameter of the trait `{name}` names no type this build can fill"),
                         );
                         return;
                     }

@@ -2675,7 +2675,13 @@ pub struct Session {
     /// item pass and dropped with its object, which is the residency rule the
     /// measured per-body cost is a statement about; `None` is a body already
     /// emitted.
-    pub bodies: Vec<Option<LoweredBody>>,
+    ///
+    /// Boxed, because the slot table is one row per *body* and the pass empties it
+    /// as it goes: an inline `LoweredBody` is 88 bytes a slot, so `tier:100k` paid
+    /// 1,234 kB for 14,027 slots that are `None` for almost the whole pass. A slot
+    /// is 8 bytes when it holds a pointer, and the 88-byte payload exists only
+    /// while the body does — the same lifetime the take-and-drop rule gives it.
+    pub bodies: Vec<Option<Box<LoweredBody>>>,
     /// Every item a function body declared — its span, and the span the def of the
     /// item that declared it was written with. rustc gives a block's items the
     /// block's scope, and resolution keeps that scope from this list: two functions
@@ -2917,7 +2923,7 @@ impl Session {
                 .bodies
                 .iter()
                 .flatten()
-                .map(LoweredBody::resident_bytes)
+                .map(|body| body.resident_bytes())
                 .sum::<u64>()
     }
 
@@ -5053,7 +5059,7 @@ fn ty_to_meta(ty: Ty, adt_name: &impl Fn(DefId) -> Option<String>) -> Option<bus
                 elem: Box::new(MetaTy::Primitive("u8".to_owned())),
                 mutable: false,
             }),
-            ElemTy::IntVar(_) | ElemTy::FloatVar(_) => None,
+            ElemTy::IntVar(_) | ElemTy::FloatVar(_) | ElemTy::GenVar(_) => None,
             // The image has no spelling for a tuple; a signature that names one is
             // kept out of the public surface rather than written down wrong.
             ElemTy::Tuple(_) => None,
@@ -6678,7 +6684,7 @@ fn lower_body(
         let end_hir = s.store.hir.len() as u32;
         let body_id = s.store.add_body(BodyData { owner: def, first_hir, end_hir, stmts: 0 });
         debug_assert_eq!(body_id as usize, s.bodies.len());
-        s.bodies.push(Some(LoweredBody { span: Some(span), ast: BodyTree::default(), params, scope }));
+        s.bodies.push(Some(Box::new(LoweredBody { span: Some(span), ast: BodyTree::default(), params, scope })));
         return Some(body_id as usize);
     }
     let body = std::mem::take(&mut f.body);
@@ -6735,7 +6741,7 @@ fn lower_body(
     // The table and the store's body rows are the same length by construction;
     // a body the item pass cannot find is this compiler's own bug and says so.
     debug_assert_eq!(body_id as usize, s.bodies.len());
-    s.bodies.push(Some(LoweredBody { span: None, ast: body, params, scope }));
+    s.bodies.push(Some(Box::new(LoweredBody { span: None, ast: body, params, scope })));
     Some(body_id as usize)
 }
 
