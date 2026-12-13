@@ -1568,9 +1568,22 @@ impl Builder<'_> {
             Ty::Tuple(index) => {
                 // A tuple payload's Debug: `(a, b, c)` with each element read
                 // out of the value and written by its own shape.
+                //
+                // **A payload printer borrows; it never copies as an owner.** The
+                // reads here are of values the caller already holds and none of
+                // the temporaries is registered for release, so nothing on this
+                // path is a second owner of what a member holds. An element this
+                // shape cannot read without taking ownership is refused by name
+                // rather than copied: a copy of an owning value is a second owner,
+                // and every statement now releases what it owns.
                 let members: Vec<Ty> = self.store.tuple_of(index).map(|row| row.to_vec()).unwrap_or_default();
+                // The value is read here, not owned: a copy of a tuple whose
+                // members hold buffers shares them with the binding, so this
+                // local must never be the one that releases them — the binding's
+                // own drop is. The flag says so at the copy's own scope end.
                 let held = self.temp(ty);
                 self.assign(held, Rvalue::Use(operand));
+                self.set_flag(held, false);
                 self.append_lit(formatter, "(");
                 for (at, member) in members.iter().enumerate() {
                     if at > 0 {
@@ -1578,6 +1591,7 @@ impl Builder<'_> {
                     }
                     let element = self.temp(*member);
                     self.assign(element, Rvalue::Read(Place { local: held, projections: vec![Projection::Field(at as u32)] }));
+                    self.set_flag(element, false);
                     self.write_debug_payload(formatter, Operand::Copy(element), *member)?;
                 }
                 if members.len() == 1 {
@@ -2076,13 +2090,35 @@ impl Builder<'_> {
         if !matches!(expr.ty, Ty::Vec { .. } | Ty::String) {
             return None;
         }
+        // A move out of a field is its own statement pair — the read, then the cut
+        // that empties the slot it came from — so it is not a place a `MoveVec`
+        // could take; the `let` that lowered it writes the binding from the copy
+        // the pair left. Everything else that names storage is that storage, and
+        // printing reads it where it lives.
+        self.place_of_expr(expr)
+    }
+
+    /// The storage an expression names, or `None` when it builds a value.
+    ///
+    /// A `String` printed as a field of a tuple or a struct is read **through**
+    /// this place rather than copied out of it: a copy is a second owner of the
+    /// buffer, and the statement's release of that copy frees what the tuple or
+    /// struct still owns. `let t = ("z".to_string(), 9); println!("{:?}", t);`
+    /// aborted with `free(): double free` for exactly that reason, and the nested
+    /// tuple `(("z".to_string(), 9), 5)` needs the walk to recurse through the
+    /// field read that names the inner one.
+    fn place_of_expr(&self, expr: &TExpr) -> Option<Place> {
         match &expr.kind {
             TExprKind::Local(local) => Some(Place { local: Local(*local), projections: Vec::new() }),
             TExprKind::Read { place } => Some(self.place(place)),
-            // A move out of a field is its own statement pair — the read, then the
-            // cut that empties the slot it came from — so it is not a place a
-            // `MoveVec` could take; the `let` that lowered it writes the binding
-            // from the copy the pair left.
+            TExprKind::ReadField { base, deref, index } => {
+                let mut place = self.place_of_expr(base)?;
+                if *deref {
+                    place.projections.push(Projection::Deref);
+                }
+                place.projections.push(Projection::Field(*index));
+                Some(place)
+            }
             _ => None,
         }
     }
@@ -2875,6 +2911,28 @@ impl Builder<'_> {
                 Ok(Operand::Copy(dest))
             }
             TExprKind::ReadField { base, deref, index } => {
+                // **A payload printer borrows; it never copies.** `{:?}` of a
+                // tuple is lowered as one field read per member, and reading a
+                // field off a *place* reads through that place — a copy of the
+                // base first would be a second owner of everything the base
+                // holds, and the statement's release of that copy frees what the
+                // binding still owns. `let t = ("z".to_string(), 9);
+                // println!("{:?}", t);` aborted with `free(): double free` from
+                // exactly that: the copy's `String` freed at the statement's end
+                // and the binding's tuple glue freeing the same bytes after.
+                //
+                // Clearing the copy's drop flag does not help — the release on
+                // this path is not consulting it — so the copy is not made at
+                // all when the base can be named as a place.
+                if let Some(mut place) = self.place_of_expr(base) {
+                    if *deref {
+                        place.projections.push(Projection::Deref);
+                    }
+                    place.projections.push(Projection::Field(*index));
+                    let dest = self.temp(expr.ty);
+                    self.assign(dest, Rvalue::Read(place));
+                    return Ok(Operand::Copy(dest));
+                }
                 let value = self.lower_expr(base)?;
                 let temp = self.temp(base.ty);
                 self.assign(temp, Rvalue::Use(value));
