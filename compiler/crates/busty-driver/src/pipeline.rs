@@ -1539,6 +1539,10 @@ pub mod core {
     //
     // Every method is required rather than defaulted: this build refuses a trait
     // method with a body, so a crate implementing `Hasher` writes each of them.
+    // The set is rustc's — `write`, `finish` and the narrower writers — because an
+    // impl has to compile under both compilers for a corpus case to exist, and a
+    // member rustc's `Hasher` does not declare (`write_bool`, `write_str`, which
+    // `Fnv` keeps as its own) made every user-written hasher fail there.
     pub mod hash {
         pub trait Hasher {
             fn write(&mut self, bytes: &[u8]);
@@ -1552,8 +1556,6 @@ pub mod core {
             fn write_i32(&mut self, value: i32);
             fn write_i64(&mut self, value: i64);
             fn write_isize(&mut self, value: isize);
-            fn write_bool(&mut self, value: bool);
-            fn write_str(&mut self, text: &str);
             fn finish(&self) -> u64;
         }
 
@@ -1564,6 +1566,46 @@ pub mod core {
         impl Fnv {
             pub fn new() -> Fnv {
                 Fnv { state: 14695981039346656037 }
+            }
+
+            /// `Fnv`'s own bool and text folds. rustc's `Hasher` declares neither
+            /// method — a hasher written for this build used to have to implement
+            /// them, which no crate could do and still compile under rustc — so they
+            /// live here, where a caller holding an `Fnv` can still reach them.
+            pub fn write_bool(&mut self, value: bool) {
+                if value {
+                    self.write_u64(1);
+                } else {
+                    self.write_u64(0);
+                }
+            }
+
+            pub fn write_str(&mut self, text: &str) {
+                let mut count: u64 = 0;
+                for byte in text.bytes() {
+                    self.state = (self.state ^ (byte as u64)).wrapping_mul(1099511628211);
+                    count = count + 1;
+                }
+                self.state = (self.state ^ count).wrapping_mul(1099511628211);
+            }
+        }
+
+        /// `core::hash::BuildHasher`: what a table is generic over when the caller
+        /// supplies the hash. rustc declares two methods and provides `hash_one`
+        /// from `build_hasher`; this build refuses a trait method with a body, so
+        /// `hash_one` is absent and a crate that wants one hashes through
+        /// `build_hasher` itself.
+        pub trait BuildHasher {
+            type Hasher: Hasher;
+
+            fn build_hasher(&self) -> Self::Hasher;
+        }
+
+        impl BuildHasher for Fnv {
+            type Hasher = Fnv;
+
+            fn build_hasher(&self) -> Fnv {
+                Fnv::new()
             }
         }
 
@@ -1622,23 +1664,6 @@ pub mod core {
 
             fn write_isize(&mut self, value: isize) {
                 self.write_u64(value as u64);
-            }
-
-            fn write_bool(&mut self, value: bool) {
-                if value {
-                    self.write_u64(1);
-                } else {
-                    self.write_u64(0);
-                }
-            }
-
-            fn write_str(&mut self, text: &str) {
-                let mut count: u64 = 0;
-                for byte in text.bytes() {
-                    self.state = (self.state ^ (byte as u64)).wrapping_mul(1099511628211);
-                    count = count + 1;
-                }
-                self.state = (self.state ^ count).wrapping_mul(1099511628211);
             }
 
             fn finish(&self) -> u64 {
