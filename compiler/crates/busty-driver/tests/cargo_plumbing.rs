@@ -1033,3 +1033,48 @@ fn item_rows_are_named_the_way_rustdoc_names_them() {
     assert!(stdout.contains(" - (line 13) ... ok"), "an `extern` block names nothing:\n{stdout}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A fence that divides by zero is a *failed* fence, and both stages say so:
+/// rustdoc compiles doctests under the deny-by-default `unconditional_panic` lint
+/// and does **not** cap it — `cargo test --doc` prints `error: this operation will
+/// panic at runtime` and `Couldn't compile the test` on rustc 1.99 — and this stage
+/// refuses the fence with the same sentence under `BUSTY003`, its name for that
+/// lint (`conformance/corpus/README.md`). Answering `ok` here would be a verdict
+/// about a program rustc never built.
+///
+/// Allowing the lint moves the failure in rustc rather than removing it: the fence
+/// then compiles and the binary panics when it runs, exit 101, so the fence is
+/// still FAILED. This build honours `-A unconditional_panic` on the command line
+/// the same way (the trap has no message and status 132 rather than 101) and its
+/// crate attributes carry no lint levels, so `#![allow(unconditional_panic)]` at a
+/// fence's top leaves the refusal standing. The fence fails either way, which is
+/// the half a doctest verdict reads.
+#[test]
+fn a_fence_that_divides_by_zero_fails_in_both_stages() {
+    let dir = scratch("doctest-divide-by-zero");
+    std::fs::create_dir_all(dir.join("out")).expect("an output directory");
+    std::fs::write(
+        dir.join("z.rs"),
+        "/// ```\n\
+         /// let never: i64 = 1 / 0;\n\
+         /// let _ = never;\n\
+         /// ```\n\
+         pub fn zero() {}\n",
+    )
+    .expect("the crate");
+    let (code, stdout, stderr) = run(&[
+        "--edition=2024".as_ref(),
+        "--test".as_ref(),
+        dir.join("z.rs").as_os_str(),
+        "--test-run-directory".as_ref(),
+        dir.as_os_str(),
+    ]);
+    assert_eq!(code, Some(1), "the stage fails a fence it could not build:\n{stdout}{stderr}");
+    assert!(stdout.contains(" - zero (line 1) ... FAILED"), "a zero divisor is a failure, not a pass:\n{stdout}");
+    assert!(
+        stdout.contains("this operation will panic at runtime"),
+        "the refusal carries rustc's sentence for the lint:\n{stdout}"
+    );
+    assert!(stdout.contains("test result: FAILED. 0 passed; 1 failed"), "the summary counts it:\n{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
