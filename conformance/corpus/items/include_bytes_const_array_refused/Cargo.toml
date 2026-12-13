@@ -1,0 +1,10 @@
+[package]
+name = "include_bytes_const_array_refused"
+version = "0.0.0"
+edition = "2024"
+
+[[bin]]
+name = "include_bytes_const_array_refused"
+path = "src/main.rs"
+
+[workspace]
