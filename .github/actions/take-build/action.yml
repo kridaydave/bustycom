@@ -1,0 +1,79 @@
+name: Take the build
+description: >
+  Download the build this run's `build` job published, unpack it into this job's
+  target tree, and hold it to the manifest that says which checkout it came from.
+  A lane that only reads the tree takes this instead of compiling: one compile per
+  run is the point, and the manifest is what makes the reuse honest — the commit,
+  a digest over the source bytes the build read, and each binary's own digest.
+
+inputs:
+  target:
+    description: >
+      The tree to unpack into. Empty means `compiler/target`, which is what a hosted
+      runner uses; a self-hosted worker passes the run's scratch root, because
+      `compiler/target` there is a symlink to it and two jobs must never share one.
+    default: ""
+  binaries:
+    description: >
+      Space separated binaries this lane is about to run, relative to the tree.
+      Each one is verified against the manifest and named in the log with its
+      sha256, so a report can say which binary it measured.
+    default: "debug/bustc"
+
+runs:
+  using: composite
+  steps:
+    - name: Take this run's build
+      # Named for the RUN, not the attempt: `gh run rerun --failed` advances
+      # `run_attempt` for the jobs it re-runs only, and the producer names the
+      # artifact for the run so the two cannot disagree (TBE-368).
+      uses: actions/download-artifact@v4
+      with:
+        name: busty-build-${{ github.run_id }}
+        path: ${{ runner.temp }}/busty-build
+
+    - name: Unpack this run's build
+      # A tar this run wrote and this job unpacks, not a directory left behind: a
+      # tree left in shared scratch lost its workspace crates between two jobs
+      # twice on the self-hosted worker (411M → 36M, registry deps surviving).
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+      run: |
+        set -o pipefail
+        handoff="$(ls "$RUNNER_TEMP"/busty-build/*.tar)"
+        target="${TARGET:-$GITHUB_WORKSPACE/compiler/target}"
+        du -h "$handoff"
+        rm -rf "$target"
+        mkdir -p "$(dirname "$target")"
+        tar -xf "$handoff" -C "$(dirname "$target")"
+        echo "unpacked $(tar -tf "$handoff" | wc -l) entries into $target"
+        du -sh "$target"
+        echo "BUSTY_BUILD_TAR=$handoff" >> "$GITHUB_ENV"
+        echo "BUSTY_BUILD_TARGET=$target" >> "$GITHUB_ENV"
+
+    - name: Hold the unpacked tree to the manifest the build wrote
+      # The half of the stale-binary check that travels: `build` refuses to package
+      # a binary older than any source it read, and this refuses a tree whose
+      # commit or source bytes are not this checkout's. Without it a lane runs a
+      # binary it did not produce, and nothing in the log says which tree it
+      # measured.
+      shell: bash
+      env:
+        BINARIES: ${{ inputs.binaries }}
+      run: |
+        target="${BUSTY_BUILD_TARGET:-$GITHUB_WORKSPACE/compiler/target}"
+        args=()
+        for binary in $BINARIES; do args+=(--binary "$binary"); done
+        python3 scripts/build_manifest.py verify \
+          --manifest "$target/build-manifest.json" --target "$target" "${args[@]}"
+
+    - name: Make the build newer than the checkout
+      # cargo compares mtimes and a fresh checkout writes every source now, so a
+      # restored artifact looks older than the tree and cargo would rebuild all of
+      # it — paying a download *and* a build. The caller that then runs cargo gets
+      # its own tree's timestamps back.
+      shell: bash
+      run: |
+        target="${BUSTY_BUILD_TARGET:-$GITHUB_WORKSPACE/compiler/target}"
+        find -L "$target" -exec touch {} +

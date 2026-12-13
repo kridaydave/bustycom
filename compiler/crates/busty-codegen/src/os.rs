@@ -31,6 +31,15 @@ pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
         // beside their own module.
         Intrinsic::CellGet
         | Intrinsic::CellSet
+        | Intrinsic::DequeNew
+        | Intrinsic::DequePushBack
+        | Intrinsic::DequePushFront
+        | Intrinsic::DequePopBack
+        | Intrinsic::DequePopFront
+        | Intrinsic::DequeClear
+        | Intrinsic::DequeReserve
+        | Intrinsic::DequeLen
+        | Intrinsic::DequeAt
         | Intrinsic::Open
         | Intrinsic::Take
         | Intrinsic::TakeString
@@ -189,6 +198,15 @@ pub fn emit(
         // reason.
         Intrinsic::CellGet
         | Intrinsic::CellSet
+        | Intrinsic::DequeNew
+        | Intrinsic::DequePushBack
+        | Intrinsic::DequePushFront
+        | Intrinsic::DequePopBack
+        | Intrinsic::DequePopFront
+        | Intrinsic::DequeClear
+        | Intrinsic::DequeReserve
+        | Intrinsic::DequeLen
+        | Intrinsic::DequeAt
         | Intrinsic::Open
         | Intrinsic::Take
         | Intrinsic::TakeString

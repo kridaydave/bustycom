@@ -168,13 +168,35 @@ def git(*args, cwd=None, check=True):
 
 
 def base_of(asked=None, cwd=None):
-    """The revision a branch is judged against: its merge base with master."""
+    """The revision a branch is judged against: its merge base with master.
+
+    The three steps are ordered by what they know, and the last one refuses rather
+    than judging a branch against nothing:
+
+    `origin/master` or `master`, when this clone has it. A `pull_request` checkout
+    fetches the merge ref and not the base branch's refs, so a clone can hold a
+    perfectly good history and no `origin/master` at all — that is the case the
+    second step is for.
+
+    A parent commit, when it does not: `HEAD^1` is where the two things this gate
+    is asked about actually diverge. On a merge head — the merge ref GitHub builds
+    for a pull request — the first parent is the base the head was merged with, so
+    `HEAD^1..HEAD` is the pull request's own change set; on an ordinary branch head
+    it is that branch's previous commit, which is what a dispatch rehearses. When
+    even that is absent the clone is too shallow to hold a change set at all, and
+    the caller must fail loudly: a guard that silently judged against nothing would
+    pass everything, which is worse than a red.
+    """
     if asked:
         return asked
     for candidate in ("origin/master", "master"):
         if git("rev-parse", "--verify", "--quiet", candidate, cwd=cwd, check=False).returncode == 0:
             return candidate
-    raise NoBase("no `origin/master` and no `master`: name a base with --base")
+    for candidate in ("HEAD^1", "HEAD~1"):
+        if git("rev-parse", "--verify", "--quiet", candidate, cwd=cwd, check=False).returncode == 0:
+            return candidate
+    raise NoBase("no `origin/master`, no `master`, and no parent commit: this clone cannot say where the branch "
+                 "diverged. Name a base with --base, or fetch one")
 
 
 def regions_of(text):

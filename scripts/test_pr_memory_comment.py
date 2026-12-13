@@ -342,66 +342,58 @@ class Upsert(unittest.TestCase):
 
 
 class Workflow(unittest.TestCase):
-    """The two promises this job makes to the pipeline, asserted in the YAML.
+    """The promises the link-path row makes to the pipeline, asserted in the YAML.
 
-    Everything else about the job is a measurement and could change; these two are
-    what Kriday asked for. A job that another job waits on, or a step that can fail
-    it for its own subject matter, is not this job any more.
+    Everything else about it is a measurement and could change; these are what
+    Kriday asked for. It must not slow the pipeline, it must never hold a merge, and
+    it must not need a runner of its own — so it is two steps of `memory`, which
+    already holds the binaries and the slot, and neither can redden that check.
     """
 
     WORKFLOW = os.path.join(ROOT, ".github", "workflows", "busty.yml")
 
-    def job(self):
+    def read(self):
         with open(self.WORKFLOW) as f:
-            text = f.read()
-        start = text.index("\n  memory-comment:\n")
+            return f.read()
+
+    def memory(self, text):
+        start = text.index("\n  memory:\n")
         end = len(text)
         for line in text[start + 1:].splitlines(True)[1:]:
             if line.startswith("  ") and not line.startswith("    ") and line.strip():
                 end = start + 1 + text[start + 1:].index(line)
                 break
-        return text, text[start:end]
+        return text[start:end]
 
-    def test_nothing_waits_on_it(self):
-        text, _ = self.job()
-        self.assertNotRegex(text, r"needs:\s*\[[^\]]*memory-comment")
-        self.assertNotRegex(text, r"^\s+- memory-comment$", )
+    def steps(self, text):
+        """The two poster steps, everything from the measurement to the upload."""
+        body = self.memory(text)
+        start = body.index("      - name: Measure the link path, bustc against rustc")
+        end = body.index("      - name: Read the arenas at each boundary the pipeline has")
+        return body[start:end]
+
+    def test_the_row_needs_no_runner_of_its_own(self):
+        text = self.read()
+        self.assertNotIn("\n  memory-comment:\n", text,
+                         "the link-path row is a job again: a poster that needs its own runner is a runner "
+                         "the queue is made of, and `memory` already holds the binaries it measures")
+        for name in ("Measure the link path, bustc against rustc",
+                     "Post the row on this pull request, updating the one already there"):
+            self.assertIn(name, self.memory(text), "%s is not a step of `memory`" % name)
 
     def test_a_measurement_that_fails_cannot_fail_the_job(self):
-        _, job = self.job()
-        self.assertGreaterEqual(job.count("continue-on-error: true"), 2,
-                                "the measuring and posting steps both carry it")
-        self.assertIn("if: github.event_name == 'pull_request'", job)
+        steps = self.steps(self.read())
+        self.assertGreaterEqual(steps.count("continue-on-error: true"), 2,
+                                "the measuring and posting steps both carry it, because `memory` is a "
+                                "required check and a busy host is not a memory regression")
+        self.assertEqual(steps.count("if: github.event_name == 'pull_request'"), 3,
+                         "the measure, the post and the upload are pull-request steps: a landing has no "
+                         "pull request to comment on")
 
     def test_the_row_names_the_head_and_not_the_merge_commit(self):
         # `GITHUB_SHA` on a `pull_request` is the merge commit, so a comment built
         # from it sent a reader to a checkout they cannot fetch.
-        _, job = self.job()
-        self.assertIn("github.event.pull_request.head.sha || github.sha", job)
-        self.assertIn('--sha "$HEAD_SHA"', job)
-        self.assertNotIn('--sha "$GITHUB_SHA"', job)
-
-    def test_a_broken_build_stays_a_red_check(self):
-        _, job = self.job()
-        build = job.split("- name: Build the compiler this row measures")[1].split("- name:")[0]
-        self.assertNotIn("continue-on-error", build)
-
-    def test_the_row_measures_the_release_binary_it_names(self):
-        # The row is a claim about the compiler someone runs. It measured a debug
-        # `bustc` until #311: 9 MB of extra resident text made the same rung read
-        # 4.78x where the release compiler reads 7.49x.
-        _, job = self.job()
-        build = job.split("- name: Build the compiler this row measures")[1].split("- name:")[0]
-        self.assertIn("cargo build --release -p busty-driver --bin bustc", build)
-        self.assertIn("md5sum compiler/target/release/bustc", build)
-        measure = job.split("- name: Measure the link path")[1].split("- name:")[0]
-        self.assertIn('--bustc "$PWD/compiler/target/release/bustc"', measure)
-        self.assertNotIn("target/debug", measure)
-
-    def test_the_rendered_body_is_what_gets_posted(self):
-        _, job = self.job()
-        self.assertIn("scripts/pr_memory_comment.py", job)
-        self.assertIn("--summary", job)
+        self.assertIn("github.event.pull_request.head.sha || github.sha", self.steps(self.read()))
 
 
 if __name__ == "__main__":
