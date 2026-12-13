@@ -12598,13 +12598,18 @@ self.is_place(base)
         // - the walk binds `&T` and a pop answers `Option<T>`, so an element that is
         //   neither (`Option`, `Vec`, an array, a slice) is a list nobody can read;
         // - a node's value is released where the list empties, through the emitter's
-        //   own release, so an element whose layout holds a `String` is refused —
-        //   this build's struct release does not free a `String` field anywhere yet,
-        //   and a list would be the one place that leak was quietly reachable.
+        //   own release, so an element that owns a `String` anywhere behind its
+        //   layout is refused — this build's release does not free a `String` field
+        //   anywhere yet (`BUST-282`), and a list would be one place that leak was
+        //   quietly reachable. "Anywhere" is `layout_holds_a_string`'s question and
+        //   it recurses: a field, a field's field, an array element, a tuple
+        //   element, or anything behind a `Box`.
         //
-        // An element that owns a `Box`, a `Vec`, an `Rc` or a `Drop` of its own is
-        // **not** refused: the drain pops a node and releases the value out of the
-        // slot, which is that glue, so the destructor runs and nothing leaks.
+        // An element that owns a `Box` of something releasable, a `Vec` of scalars
+        // or a `Drop` of its own is **not** refused: the drain pops a node and
+        // releases the value out of the slot, which is that glue, so the destructor
+        // runs and nothing leaks — `Box<Counted>` prints `Counted`'s lines and
+        // `Box<Vec<i64>>` frees both the box and the buffer.
         if let Some(elem) = self.list_element_of(receiver_expr.ty) {
             if let Some(held) = self.settled_element(elem) {
                 if ElemTy::of(held).is_none() {
@@ -12623,7 +12628,7 @@ self.is_place(base)
                         self.diags,
                         span,
                         &format!(
-                            "a `LinkedList` of `{}` elements (a node's value is released when the list empties, and this build's struct release does not free a `String` field yet — the element would leak it)"
+                            "a `LinkedList` of `{}` elements (a node's value is released when the list empties, and this build's release does not free everything that value owns yet — a `String` field, one behind a `Box`, or a payload behind a raw pointer (`Mutex`, `OnceLock`) — so the element would leak it)"
                             , self.shown(elem)
                         ),
                     );
@@ -15451,33 +15456,74 @@ self.is_place(base)
         }
     }
 
-    /// Whether a value of this type holds a `String` anywhere in its layout. Asked
-    /// of an element because this build's struct release has no `String` arm: the
-    /// question is about the layout, so a struct inside a struct inside a `String`
-    /// is the same answer as the `String` itself, and nothing here enumerates the
-    /// types that own buffers. A chain too deep to walk answers `true`: an element
-    /// this checker cannot see the bottom of is refused rather than trusted.
+    /// Whether a value of this type owns something the release path cannot give
+    /// back, so that a list holding one would leak it. Asked of an element, and
+    /// asked recursively, because the answer is a property of the whole value:
+    ///
+    /// - a `String` — this build's release has no `String` arm anywhere yet
+    ///   (`BUST-282`), so nothing frees its buffer;
+    /// - a `Box<T>` — recurse into the pointee: a `Box` the release can free, but a
+    ///   `String` behind one it cannot;
+    /// - a raw `__ptr<T>` field — the release frees the address and never runs the
+    ///   payload's destructor, which is what `Mutex<String>` and `OnceLock<String>`
+    ///   are: 100 elements measured 304 allocs / 104 frees, 2,400 direct plus 700
+    ///   indirect bytes lost. A shipped handle whose own glue *does* release its
+    ///   payload (`Arc`, `Rc`: the glue decrements and, at zero, releases what it
+    ///   points at) answers `false` here, which is why `LinkedList<Arc<String>>` is
+    ///   admitted and `LinkedList<Mutex<String>>` is not;
+    /// - an `Adt` field, an `Option`, a `Vec`, an array, a slice, a tuple — all
+    ///   delegate to this same function rather than deciding for themselves.
+    ///
+    /// A type this checker cannot see the bottom of — an unresolved layout, a
+    /// pointee with no row, a chain past sixteen levels — answers `true`: an element
+    /// whose contents are unknown is refused rather than trusted.
     fn layout_holds_a_string(&self, ty: Ty, depth: usize) -> bool {
         if depth > 16 {
             return true;
         }
         match self.representative(ty) {
             Ty::String => true,
-            Ty::Adt(def) => self.res.layout(def).is_none_or(|layout| {
-                layout
-                    .variants
-                    .iter()
-                    .any(|variant| variant.fields.iter().any(|field| self.layout_holds_a_string(*field, depth + 1)))
-            }),
-            Ty::Option { elem } => self.layout_holds_a_string(elem.ty(), depth + 1),
-            Ty::Array { elem, .. } => self.layout_holds_a_string(elem.ty(), depth + 1),
-            Ty::Vec { elem } => self.layout_holds_a_string(elem.ty(), depth + 1),
+            // One address the release frees, with no destructor for what it points
+            // at. Nothing here is a `String` and the answer is still "this value
+            // owns something nobody gives back".
+            Ty::Ptr(_) => true,
+            Ty::Box(index) => match self.store.pointee_of(index) {
+                Some(inner) => self.layout_holds_a_string(inner, depth + 1),
+                None => true,
+            },
+            Ty::Adt(def) => {
+                // A `Drop` of its own answers for its own payload, and a shipped
+                // handle whose glue releases what it points at needs no walk: the
+                // release it already has is the correct one.
+                if self.res.drop_method(Ty::Adt(def)).is_some() || self.release_runs_the_payload(def) {
+                    return false;
+                }
+                self.res.layout(def).is_none_or(|layout| {
+                    layout
+                        .variants
+                        .iter()
+                        .any(|variant| variant.fields.iter().any(|field| self.layout_holds_a_string(*field, depth + 1)))
+                })
+            }
+            Ty::Option { elem } | Ty::Vec { elem } => self.layout_holds_a_string(elem.ty(), depth + 1),
+            Ty::Array { elem, .. } | Ty::Slice { elem, .. } => self.layout_holds_a_string(elem.ty(), depth + 1),
             Ty::Tuple(index) => self
                 .store
                 .tuple_of(index)
                 .is_none_or(|elements| elements.iter().any(|element| self.layout_holds_a_string(*element, depth + 1))),
             _ => false,
         }
+    }
+
+    /// The shipped handles whose release runs the payload's own destructor and frees
+    /// the block. A reference count is exactly the mechanism that makes `Mutex` and
+    /// `OnceLock` different from `Arc`: they are a `__ptr` block whose release frees
+    /// the address and nothing inside it, so they are not here.
+    fn release_runs_the_payload(&self, def: busty_store::DefId) -> bool {
+        matches!(
+            self.res.builtin_kind(def).map(|(kind, _)| kind),
+            Some(busty_store::BuiltinKind::Arc | busty_store::BuiltinKind::Rc)
+        )
     }
 
     /// `for item in &list`: the one `LinkedList` walk this build has. The item is
