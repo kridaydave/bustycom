@@ -7294,12 +7294,22 @@ pub fn register(
                     continue;
                 }
             };
-            let Some(found) = res.trait_path(store, *module, name) else {
-                if marker_bound(name) {
+            let found = match res.trait_path(store, *module, name) {
+                Some(def) => def,
+                None if marker_bound(name) => continue,
+                // A prelude trait that no `impl` or import has materialised yet gets
+                // its row here, exactly as it does in a parameter's bound: the
+                // supertraits are resolved before any body is, and `zmij`'s
+                // `trait UInt: Copy + From<u8> + … + PartialOrd + Into<u64>` names
+                // four the crate never imports because rustc's prelude does.
+                None if materialisable_builtin_bound(name) => {
+                    let bare = name.rsplit("::").next().unwrap_or(name.as_str());
+                    ensure_builtin_trait(store, &mut res, bare)
+                }
+                None => {
+                    diags.error(Code::TRAIT_NOT_FOUND, t.name_span, format!("cannot find trait `{name}` in this scope"));
                     continue;
                 }
-                diags.error(Code::TRAIT_NOT_FOUND, t.name_span, format!("cannot find trait `{name}` in this scope"));
-                continue;
             };
             let mut concrete: Vec<Ty> = Vec::with_capacity(written.len());
             let mut read = true;
@@ -8349,10 +8359,19 @@ fn trait_param_count(res: &Resolution, def: DefId) -> usize {
 
 /// Whether a trait declaration promises `Sized` of its own `Self`: the one
 /// promise that makes a supertrait applied to `Self` by value well formed.
+///
+/// `Sized` is not the only name that keeps that promise: `Copy` has `Sized` as
+/// its own supertrait, so `trait UInt: Copy + Add<Output = Self>` is rustc-valid —
+/// `Add`'s implicit `Sized` is discharged by the `Copy` bound beside it. Reading
+/// the promise from the name alone refused that declaration while `Sized` written
+/// out was accepted, which is a difference rustc does not have.
 fn declared_sized(tree: &TraitTree) -> bool {
+    let promises = |name: &str| {
+        marker_bound(name) && matches!(marker_name(name), "Sized" | "Copy")
+    };
     tree.supertraits.iter().any(|bound| match bound {
-        BoundTree::Trait(name) => marker_bound(name) && marker_name(name) == "Sized",
-        BoundTree::Applied { name, .. } => marker_bound(name) && marker_name(name) == "Sized",
+        BoundTree::Trait(name) => promises(name),
+        BoundTree::Applied { name, .. } => promises(name),
         _ => false,
     })
 }
