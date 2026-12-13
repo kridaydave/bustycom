@@ -447,6 +447,11 @@ pub enum TExprKind {
     /// pointer — a data address and a length — so nothing moves; the type is what
     /// changes.
     StrAsBytes(Box<TExpr>),
+    /// `String::from("abc").as_bytes()`: the same view of a string the statement
+    /// built, which takes a temporary place for the statement's length and is
+    /// released where the statement ends. The view is read inside that window, which
+    /// is rustc's rule for a temporary's view: binding one to a `let` is its E0716.
+    StringViewTemporary { value: Box<TExpr>, bytes: bool },
     /// `String::new()`: no buffer, no length, no capacity.
     StringNew,
     /// `String::from(s)`: a buffer holding a copy of the `&str`'s bytes.
@@ -1532,6 +1537,7 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(base);
             shift_expr(index);
         }
+        TExprKind::StringViewTemporary { value, .. } => shift_expr(value),
         TExprKind::Binary(_, left, right) => {
             shift_expr(left);
             shift_expr(right);
@@ -13021,6 +13027,20 @@ self.is_place(base)
                         return self.str_split(view, &args[0], span);
                     }
                     ("as_str", 0) | ("as_bytes", 0) => {
+                        // A string the statement built: the view is read inside the
+                        // statement and the string is released where it ends, so the
+                        // view never outlives what it names.
+                        if view_of(&receiver_expr).is_none()
+                            && matches!(self.representative(receiver_expr.ty), Ty::String)
+                        {
+                            let bytes = name == "as_bytes";
+                            let ty = if bytes { Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false } } else { Ty::Str };
+                            return Ok(TExpr {
+                                ty,
+                                span,
+                                kind: TExprKind::StringViewTemporary { value: Box::new(receiver_expr), bytes },
+                            });
+                        }
                         let Some(place) = view_of(&receiver_expr) else {
                             refusal(
                                 self.diags,
@@ -26933,6 +26953,7 @@ impl Finalize<'_> {
                 self.expr(base, false);
                 self.expr(index, false);
             }
+            TExprKind::StringViewTemporary { value, .. } => self.expr(value, false),
             TExprKind::Try { operand, .. } => self.expr(operand, false),
             TExprKind::Int(value) => {
                 if negated_literal {

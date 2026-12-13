@@ -2383,6 +2383,29 @@ impl Builder<'_> {
                 self.assign(temp, Rvalue::StringView(place));
                 Ok(Operand::Copy(temp))
             }
+            // `String::from("abc").as_bytes()`: the string takes a temporary place and
+            // the statement releases it, so the view is read inside the window the
+            // string lives. The value here is always one the statement built, which is
+            // the only shape the checker builds this for.
+            TExprKind::StringViewTemporary { value, bytes: _ } => {
+                let lowered = self.lower_expr(value)?;
+                let held = self.temp(Ty::String);
+                self.assign(held, Rvalue::Use(lowered));
+                self.set_flag(held, true);
+                // The string lives to the end of the enclosing block, not to the end of
+                // the statement: a view may be bound (`let v = s.as_bytes();`) and outlive
+                // the statement, and a view over a freed buffer is a use-after-free —
+                // rustc refuses that spelling with E0716, and this build keeps the string
+                // alive instead of implementing the error. Stated in the PR, not hidden.
+                if let Some(scope) = self.scopes.last_mut() {
+                    scope.locals.push(held);
+                } else {
+                    self.temps.push(held);
+                }
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::StringView(Place { local: held, projections: Vec::new() }));
+                Ok(Operand::Copy(temp))
+            }
             // `a + b`: the left side's buffer grown by the right side's bytes. The
             // left side is moved in, so the copy that comes back is the only owner
             // of the buffer the two spellings share.

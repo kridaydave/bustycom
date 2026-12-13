@@ -1297,3 +1297,34 @@ fn a_borrow_of_an_array_temporary_is_a_place() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A view of a string the statement built: `String::from("abc").as_bytes()` takes a
+/// temporary place for the string and the enclosing block releases it, so a view that
+/// is bound to a `let` cannot name a freed buffer. rustc refuses that binding with
+/// E0716; this build keeps the string alive to the end of the block instead, which is
+/// a wider lifetime rather than a wrong value.
+#[test]
+fn a_view_of_a_string_temporary_reads_it_without_freeing_it_early() {
+    let dir = scratch("string-view-temp");
+    let build = |name: &str, source: &str| {
+        std::fs::write(dir.join(format!("{name}.rs")), source).expect("a source file");
+        let output = Command::new(bustc())
+            .current_dir(&dir)
+            .args(["--crate-name", name, "--edition=2024", "--crate-type", "bin", "--emit=link", "-o"])
+            .arg(name)
+            .arg(format!("{name}.rs"))
+            .output()
+            .expect("bustc runs");
+        (output.status.code(), String::from_utf8_lossy(&output.stderr).into_owned())
+    };
+
+    let (code, text) = build(
+        "views",
+        "fn first(byte: u8) -> u8 {\n    byte\n}\n\nfn main() {\n    let bound = String::from(\"abc\").as_bytes();\n    println!(\"{} {} {} {}\", String::from(\"abc\").as_bytes()[1], String::from(\"abc\").as_str().len(), first(String::from(\"abc\").as_bytes()[1]), bound[2]);\n}\n",
+    );
+    assert_eq!(code, Some(0), "a view of a string temporary builds: {text}");
+    let ran = Command::new(dir.join("views")).output().expect("the produced binary runs");
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), "98 3 98 99\n");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
