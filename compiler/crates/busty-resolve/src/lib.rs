@@ -614,6 +614,8 @@ pub struct Builtins {
     pub map_entry: Option<DefId>,
     /// `std::collections::BTreeMap`.
     pub btreemap: Option<DefId>,
+    /// `std::collections::LinkedList`.
+    pub linkedlist: Option<DefId>,
     /// `std::alloc::borrow::Cow`.
     pub cow: Option<DefId>,
     /// `std::result::Result`, `std::option::Option`, `std::sync::PoisonError`.
@@ -642,7 +644,7 @@ pub struct Builtins {
 
 impl Builtins {
     /// The template defs, paired with what each one is.
-    pub fn templates(&self) -> [(Option<DefId>, BuiltinKind); 13] {
+    pub fn templates(&self) -> [(Option<DefId>, BuiltinKind); 14] {
         [
             (self.ordering, BuiltinKind::Ordering),
             (self.arc, BuiltinKind::Arc),
@@ -657,6 +659,7 @@ impl Builtins {
             (self.hashmap, BuiltinKind::HashMap),
             (self.map_entry, BuiltinKind::MapEntry),
             (self.btreemap, BuiltinKind::BTreeMap),
+            (self.linkedlist, BuiltinKind::LinkedList),
         ]
     }
 }
@@ -8392,6 +8395,7 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     let hashmap = lookup(res, &["std", "collections", "HashMap"]);
     let map_entry = lookup(res, &["std", "collections", "Entry"]);
     let btreemap = lookup(res, &["std", "collections", "BTreeMap"]);
+    let linkedlist = lookup(res, &["std", "collections", "LinkedList"]);
     let cow = lookup(res, &["std", "alloc", "borrow", "Cow"]);
     let char_indices = lookup(res, &["core", "str", "CharIndices"]);
     let chars = lookup(res, &["core", "str", "Chars"]);
@@ -8413,6 +8417,7 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     res.builtins.hashmap = hashmap;
     res.builtins.map_entry = map_entry;
     res.builtins.btreemap = btreemap;
+    res.builtins.linkedlist = linkedlist;
     res.builtins.cow = cow;
     res.builtins.char_indices = char_indices;
     res.builtins.chars = chars;

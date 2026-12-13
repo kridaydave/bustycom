@@ -37,6 +37,11 @@ pub enum BuiltinKind {
     /// `std::collections::BTreeMap`: a sorted table a runtime owns, reached
     /// through the compiler's own methods as `HashMap` is.
     BTreeMap,
+    /// `std::collections::LinkedList`: the list is a value of three words — the
+    /// head node, the tail node and the length — and every node past it is a
+    /// separate allocation the std runtime makes. The value owns those nodes,
+    /// which is why the kind exists: the end of a binding's scope is where they go.
+    LinkedList,
 }
 
 /// One standard library type, template or instantiation. An instance carries the

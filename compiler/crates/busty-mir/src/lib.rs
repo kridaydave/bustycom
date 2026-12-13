@@ -304,6 +304,16 @@ pub enum Rvalue {
     BTreeOrInsert { entry: Operand, value: Operand },
     /// `m.iter()`'s running index: the `i`th entry in key order.
     BTreeNext { map: Operand, index: Local },
+    /// `list.pop_front()` / `list.pop_back()`: the runtime takes the node off the
+    /// end the flag names and writes the value into a slot, and the answer is the
+    /// `Option<T>` that slot and the call's status build.
+    ListPop { list: Place, elem: Ty, from_front: bool },
+    /// One turn of `for item in &list`: the node the cursor names becomes the
+    /// loop's reference, and the cursor is moved to the next node — the node
+    /// address itself, as a `usize` local, `0` at the end. The walk reads a
+    /// linked chain, so the cursor is a node and not an index: an index would
+    /// be the same chain walked from the head on every turn.
+    ListStep { cursor: Local },
     /// A `Cow` view (`as_ref`): the borrowed text, or the owned text's view.
     CowView(Operand),
     /// `std::panic::catch_unwind(f)`: the checkpoint form. `f` is built, then
@@ -433,6 +443,7 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         Rvalue::BTreeEntryNew { key, .. } => vec![key],
         Rvalue::BTreeOrInsert { entry, value } => vec![entry, value],
         Rvalue::BTreeNext { map, .. } => vec![map],
+        Rvalue::ListStep { .. } | Rvalue::ListPop { .. } => Vec::new(),
         Rvalue::CatchUnwind { callee, .. } => vec![callee],
         Rvalue::Read(_)
         | Rvalue::Borrow(_)
@@ -2235,6 +2246,12 @@ impl Builder<'_> {
             }
             TExprKind::ForBTree { key_var, value_var, map, body } => {
                 self.lower_for_btree(*key_var, *value_var, map, body)
+            }
+            TExprKind::ForList { var, list, body } => self.lower_for_list(*var, list, body),
+            TExprKind::ListPop { list, elem, from_front } => {
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::ListPop { list: self.place(list), elem: *elem, from_front: *from_front });
+                Ok(Operand::Copy(temp))
             }
             TExprKind::Len(receiver) => {
                 let place = match &receiver.kind {
@@ -4553,6 +4570,62 @@ impl Builder<'_> {
         Ok(Operand::Unit)
     }
 
+    /// `for item in &list`: one turn per node, front to back. The cursor is the
+    /// node the turn reads — the front node first, then whatever the node's own
+    /// `next` link says — and `0` is the end, which is how rustc's iterator ends
+    /// too. Nothing here indexes: a linked list has no element at an index, and
+    /// walking from the head on every turn would be the same chain read n times.
+    fn lower_for_list(&mut self, var: u32, list: &TExpr, body: &TBlock) -> Result<Operand, ()> {
+        // The iterated place's own first word is the front node. The type checker
+        // built this loop over a borrow of a local or a field, so the place is
+        // where the `LinkedList` value lives and no address has to be formed.
+        let cursor = self.temp(Ty::Int(IntTy::Usize));
+        let place = match &list.kind {
+            TExprKind::Borrow { place, .. } => {
+                let mut place = place.clone();
+                place.projections.push(TProjection::Field(0));
+                self.place(&place)
+            }
+            _ => {
+                let value = self.lower_expr(list)?;
+                let local = self.temp(list.ty);
+                self.assign(local, Rvalue::Use(value));
+                Place { local, projections: vec![Projection::Deref, Projection::Field(0)] }
+            }
+        };
+        self.assign(cursor, Rvalue::Read(place));
+        let head = self.new_block();
+        let body_bb = self.new_block();
+        let step = self.new_block();
+        let exit = self.new_block();
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(head);
+        let more = self.temp(Ty::Bool);
+        self.assign(
+            more,
+            Rvalue::Binary(BinOp::Ne, Operand::Copy(cursor), Operand::Int(0, Ty::Int(IntTy::Usize))),
+        );
+        self.terminate(Terminator::Switch { cond: Operand::Copy(more), then_bb: body_bb, else_bb: exit });
+        self.switch_to(body_bb);
+        let node = self.temp(self.mir.locals.get(var as usize).copied().unwrap_or(Ty::Unit));
+        self.assign(node, Rvalue::ListStep { cursor });
+        self.assign(Local(var), Rvalue::Use(Operand::Copy(node)));
+        // A loop body runs more than once: the temporaries its tail expression
+        // built are this turn's, and go before the next turn begins.
+        let temps = self.temps.len();
+        self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() });
+        self.lower_block(body, None)?;
+        self.loops.pop();
+        if self.open {
+            self.flush_temps_since(temps);
+            self.terminate(Terminator::Goto(step));
+        }
+        self.switch_to(step);
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(exit);
+        Ok(Operand::Unit)
+    }
+
     /// `for (k, v) in &btree`: one turn per entry in key order. The runtime
     /// answers the address at an index, or null past the end.
     fn lower_for_btree(&mut self, key_var: u32, value_var: u32, map: &TExpr, body: &TBlock) -> Result<Operand, ()> {
@@ -5082,6 +5155,8 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                             read.extend(operand_local(map));
                             read.push(*index);
                         }
+                        Rvalue::ListStep { cursor } => read.push(*cursor),
+                        Rvalue::ListPop { list, .. } => read.push(list.local),
                         Rvalue::CatchUnwind { callee, value } => {
                             read.extend(operand_local(callee));
                             read.push(*value);

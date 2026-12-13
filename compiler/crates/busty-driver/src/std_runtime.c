@@ -1482,3 +1482,280 @@ void *busty_btree_val_at(void *mp, size_t i) {
     }
     return (void *)(m->vals + i * m->vsize);
 }
+
+/* `LinkedList<T>`: a doubly linked list, and every node is its own allocation.
+ *
+ * The value is the three words the program's frame holds — the head node, the
+ * tail node and the length — so `list` here is the address of a `LinkedList<T>`
+ * and never a block this runtime owns. A node is `{ value, next, prev }` with
+ * the value first: a node's address is its value's, so the reference a loop
+ * binds is the node address itself and no separate offset has to be carried.
+ *
+ * `size` is the value's own byte size, which is all the layout needs: the links
+ * sit at the size rounded up to eight and eight bytes past that, so a node is
+ * `align8(size) + 16` bytes and malloc's sixteen-byte alignment holds the
+ * value's own alignment for every type this build lays out.
+ *
+ * The functions take `size` rather than a stride so that nothing here copies
+ * padding: the value moves as its own bytes and the links are written by name.
+ * Nothing in here touches the value's contents, which is why an element that
+ * owns a buffer is refused by the checker rather than freed here.
+ */
+typedef struct {
+    void *head;
+    void *tail;
+    long len;
+} busty_list;
+
+static size_t busty_list_next_at(long size) {
+    return ((size_t)size + 7u) & ~(size_t)7u;
+}
+
+static size_t busty_list_node_bytes(long size) {
+    return busty_list_next_at(size) + 16u;
+}
+
+static void *busty_list_node(long size) {
+    void *node = busty_std_alloc(busty_list_node_bytes(size));
+    memset(node, 0, busty_list_node_bytes(size));
+    return node;
+}
+
+static void *busty_list_link(const void *node, long size, size_t which) {
+    const unsigned char *bytes = (const unsigned char *)node;
+    void *link = NULL;
+    memcpy(&link, bytes + busty_list_next_at(size) + which * sizeof(void *), sizeof link);
+    return link;
+}
+
+static void busty_list_set_link(void *node, long size, size_t which, void *value) {
+    unsigned char *bytes = (unsigned char *)node;
+    memcpy(bytes + busty_list_next_at(size) + which * sizeof(void *), &value, sizeof value);
+}
+
+void busty_list_push_back(void *lp, const void *value, long size) {
+    busty_list *l = (busty_list *)lp;
+    void *node = busty_list_node(size);
+    memcpy(node, value, (size_t)size);
+    busty_list_set_link(node, size, 1, l->tail);
+    if (l->tail != NULL) {
+        busty_list_set_link(l->tail, size, 0, node);
+    } else {
+        l->head = node;
+    }
+    l->tail = node;
+    l->len += 1;
+}
+
+void busty_list_push_front(void *lp, const void *value, long size) {
+    busty_list *l = (busty_list *)lp;
+    void *node = busty_list_node(size);
+    memcpy(node, value, (size_t)size);
+    busty_list_set_link(node, size, 0, l->head);
+    if (l->head != NULL) {
+        busty_list_set_link(l->head, size, 1, node);
+    } else {
+        l->tail = node;
+    }
+    l->head = node;
+    l->len += 1;
+}
+
+/* Every pop writes the value's bytes to `out` and hands the node back to the
+ * allocator: the caller's answer is the value, and the node it came from is
+ * gone. The answer is whether there was one. */
+int busty_list_pop_front(void *lp, void *out, long size) {
+    busty_list *l = (busty_list *)lp;
+    void *node = l->head;
+    if (node == NULL) {
+        return 0;
+    }
+    void *next = busty_list_link(node, size, 0);
+    memcpy(out, node, (size_t)size);
+    free(node);
+    l->head = next;
+    if (next == NULL) {
+        l->tail = NULL;
+    } else {
+        busty_list_set_link(next, size, 1, NULL);
+    }
+    l->len -= 1;
+    return 1;
+}
+
+int busty_list_pop_back(void *lp, void *out, long size) {
+    busty_list *l = (busty_list *)lp;
+    void *node = l->tail;
+    if (node == NULL) {
+        return 0;
+    }
+    void *prev = busty_list_link(node, size, 1);
+    memcpy(out, node, (size_t)size);
+    free(node);
+    l->tail = prev;
+    if (prev == NULL) {
+        l->head = NULL;
+    } else {
+        busty_list_set_link(prev, size, 0, NULL);
+    }
+    l->len -= 1;
+    return 1;
+}
+
+/* The next node in the walk, or NULL at the end. A loop over the list holds a
+ * node address across the body and asks for its successor, so a pop inside the
+ * body cannot leave it reading a node that has gone: rustc's iterator has the
+ * same contract, which is what makes the loop refuse a write to the list. */
+void *busty_list_next(const void *node, long size) {
+    if (node == NULL) {
+        return NULL;
+    }
+    return busty_list_link(node, size, 0);
+}
+
+/* Every node back to the allocator, and the three words empty again. The list
+ * block is the program's own value, so it stays; a second clear finds nothing
+ * to free, which is what makes a list reusable after one. */
+void busty_list_clear(void *lp, long size) {
+    if (lp == NULL) {
+        return;
+    }
+    busty_list *l = (busty_list *)lp;
+    void *node = l->head;
+    while (node != NULL) {
+        void *next = busty_list_link(node, size, 0);
+        free(node);
+        node = next;
+    }
+    l->head = NULL;
+    l->tail = NULL;
+    l->len = 0;
+}
+
+#ifdef BUSTY_LIST_TEST
+/* The model's own test, built by `tests/list_runtime.rs`: the corpus proves what a
+ * program sees, and this proves the chain under it — order at both ends, the
+ * length, a `clear` that is reusable, and a stride wider than a machine word, which
+ * is where a node layout written by hand goes wrong. */
+typedef struct {
+    long a;
+    long b;
+    long c;
+} list_wide;
+
+static int list_failures = 0;
+
+static void list_want(long got, long expected, const char *what) {
+    if (got != expected) {
+        printf("the list's %s read %ld and not %ld\n", what, got, expected);
+        list_failures++;
+    }
+}
+
+/* The walk codegen emits: the value's first word is the front node, and a node's
+ * successor is what `busty_list_next` answers. */
+static void *list_walk(void *lp, void *out, long len, long size) {
+    unsigned char *bytes = (unsigned char *)out;
+    void *node = *(void **)lp;
+    long at = 0;
+    while (node != NULL && at < len) {
+        memcpy(bytes + at * size, node, (size_t)size);
+        at++;
+        node = busty_list_next(node, size);
+    }
+    return node;
+}
+
+int main(void) {
+    long values[8];
+    long list[3] = { 0, 0, 0 };
+    long size = (long)sizeof(long);
+
+    /* push_back appends: the walk is the push order. */
+    for (long i = 1; i <= 3; i++) {
+        long value = i;
+        busty_list_push_back(list, &value, size);
+    }
+    list_want(list[2], 3, "length after three pushes");
+    list_walk(list, values, 3, size);
+    list_want(values[0], 1, "first node");
+    list_want(values[1], 2, "second node");
+    list_want(values[2], 3, "third node");
+
+    /* push_front prepends, and the two ends are one chain. */
+    long zero = 0;
+    busty_list_push_front(list, &zero, size);
+    list_want(list[2], 4, "length after a front push");
+    list_walk(list, values, 4, size);
+    list_want(values[0], 0, "the front node");
+    list_want(values[3], 3, "the back node");
+
+    /* A pop writes the value out and takes the node away. */
+    long out = -1;
+    list_want(busty_list_pop_front(list, &out, size), 1, "a front pop that had one");
+    list_want(out, 0, "the front pop's value");
+    list_want(busty_list_pop_back(list, &out, size), 1, "a back pop that had one");
+    list_want(out, 3, "the back pop's value");
+    list_want(list[2], 2, "length after both pops");
+    list_walk(list, values, 2, size);
+    list_want(values[0], 1, "what the front pop left in front");
+    list_want(values[1], 2, "what the back pop left at the back");
+
+    /* clear, an empty pop, and reuse. */
+    busty_list_clear(list, size);
+    list_want(list[2], 0, "length after a clear");
+    list_want(list[0], 0, "the head after a clear");
+    list_want(list[1], 0, "the tail after a clear");
+    list_want(busty_list_pop_front(list, &out, size), 0, "a pop of an empty list");
+    long nine = 9;
+    busty_list_push_back(list, &nine, size);
+    list_want(list[2], 1, "length after a push onto a cleared list");
+    list_walk(list, values, 1, size);
+    list_want(values[0], 9, "the value pushed after a clear");
+
+    /* A stride wider than a word: the value is three words, so the links sit past
+     * it and a layout that assumed one would read a value as a link. */
+    long wide[3] = { 0, 0, 0 };
+    for (long i = 0; i < 5; i++) {
+        list_wide value;
+        value.a = i;
+        value.b = i * 10;
+        value.c = i * 100;
+        busty_list_push_back(wide, &value, (long)sizeof value);
+    }
+    list_want(wide[2], 5, "the wide list's length");
+    list_wide read[5];
+    list_walk(wide, read, 5, (long)sizeof(list_wide));
+    for (long i = 0; i < 5; i++) {
+        list_want(read[i].a, i, "a wide value's first word");
+        list_want(read[i].b, i * 10, "a wide value's second word");
+        list_want(read[i].c, i * 100, "a wide value's third word");
+    }
+    list_wide taken;
+    list_want(busty_list_pop_back(wide, &taken, (long)sizeof(list_wide)), 1, "a wide pop");
+    list_want(taken.c, 400, "the wide pop's value");
+
+    /* A value narrower than a word, so the padding is the node's and not the
+     * value's: five bytes-wide nodes still walk in order. */
+    long bytes[3] = { 0, 0, 0 };
+    for (unsigned char c = 'a'; c <= 'e'; c++) {
+        busty_list_push_front(bytes, &c, 1);
+    }
+    list_want(bytes[2], 5, "the byte list's length");
+    unsigned char walked[5] = { 0, 0, 0, 0, 0 };
+    list_walk(bytes, walked, 5, 1);
+    list_want(walked[0], 'e', "the byte list's front");
+    list_want(walked[4], 'a', "the byte list's back");
+
+    busty_list_clear(wide, (long)sizeof(list_wide));
+    busty_list_clear(bytes, 1);
+    list_want(wide[2], 0, "the wide list's length after a clear");
+    list_want(bytes[2], 0, "the byte list's length after a clear");
+
+    if (list_failures != 0) {
+        return 1;
+    }
+    puts("ok");
+    return 0;
+}
+#endif
