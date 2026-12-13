@@ -4197,10 +4197,15 @@ impl<'a> Checker<'a> {
     /// `Vec<T>`, `&[T]` or `[T; N]` whose `T` no substitution replaced. It is the
     /// one thing a type error is never about — the parameter is the signature's,
     /// not the program's.
+    ///
+    /// The entry point looks for an element position, and everything below it is
+    /// one recursive walk (`names_open_parameter`) rather than a list of the
+    /// containers this build happens to have: a shape added later is covered by the
+    /// recursion instead of reopening the hole.
     fn unsettled_element(&self, ty: Ty) -> bool {
         match self.representative(ty) {
             Ty::Vec { elem } | Ty::Slice { elem, .. } | Ty::Array { elem, .. } | Ty::Option { elem } => {
-                matches!(elem, ElemTy::Param(_))
+                self.names_open_parameter(elem.ty())
             }
             Ty::RefTo { pointee, .. } => {
                 self.store.pointee_of(pointee).is_some_and(|inner| self.unsettled_element(inner))
@@ -4209,6 +4214,47 @@ impl<'a> Checker<'a> {
                 .res
                 .instance(def)
                 .is_some_and(|row| row.args.iter().any(|arg| self.unsettled_element(*arg))),
+            Ty::App(id) => self
+                .res
+                .apps
+                .get(id as usize)
+                .is_some_and(|(_, args)| args.iter().any(|arg| self.unsettled_element(*arg))),
+            Ty::Tuple(index) => {
+                self.store.tuple_of(index).is_some_and(|elements| elements.iter().any(|e| self.unsettled_element(*e)))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether a type is, or holds anywhere inside it, a type parameter no
+    /// substitution replaced.
+    fn names_open_parameter(&self, ty: Ty) -> bool {
+        match self.representative(ty) {
+            // A type parameter, and the open variable an argument list that
+            // named no argument leaves in its place: both are the signature's, and
+            // neither is a type the program wrote.
+            Ty::Param(_) | Ty::GenVar(_) => true,
+            Ty::Vec { elem } | Ty::Slice { elem, .. } | Ty::Array { elem, .. } | Ty::Option { elem } => {
+                self.names_open_parameter(elem.ty())
+            }
+            Ty::RefTo { pointee, .. } | Ty::Ptr(pointee) | Ty::Box(pointee) => {
+                self.store.pointee_of(pointee).is_some_and(|inner| self.names_open_parameter(inner))
+            }
+            Ty::Ref { def, .. } | Ty::Adt(def) => self
+                .res
+                .instance(def)
+                .is_some_and(|row| row.args.iter().any(|arg| self.names_open_parameter(*arg))),
+            Ty::App(id) => self
+                .res
+                .apps
+                .get(id as usize)
+                .is_some_and(|(_, args)| args.iter().any(|arg| self.names_open_parameter(*arg))),
+            Ty::Tuple(index) => {
+                self.store.tuple_of(index).is_some_and(|elements| elements.iter().any(|e| self.names_open_parameter(*e)))
+            }
+            Ty::FnPtr(id) => self.store.fn_ptrs.get(id as usize).is_some_and(|sig| {
+                sig.params.iter().any(|param| self.names_open_parameter(*param)) || self.names_open_parameter(sig.ret)
+            }),
             _ => false,
         }
     }
