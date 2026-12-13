@@ -1,5 +1,5 @@
 // kind = "pass"
-// stdout = "8\n5\n5\n5 0\n4 7 8\n[30, 20, 10]\n2\ntrue\nfalse\n"
+// stdout = "8\n5\n5\n5 0\n4 7 8\n[30, 20, 10]\ntrue\nfalse\n"
 // exit = 0
 //
 // Three `Vec` methods that were refused by name. `reserve(n)` asks for `n` past
@@ -8,12 +8,13 @@
 // it. `swap` exchanges two bounds-checked elements. `is_empty` is the length
 // against zero, before and after a push.
 //
-// Two rows exist because the statements can be wrong in ways the obvious case
-// cannot see: `wide` reserves a `Vec` of a 16-byte struct before any push (an
+// The `wide` row exists because the statement can be wrong in a way the other
+// rows cannot see: it reserves a `Vec` of a 16-byte struct before any push, an
 // element wider than the `usize` the count carries, which is how a reservation
-// sized from the count corrupts the heap), and `pair` swaps after two pushes and
-// reads only the length, so the module must link its own out-of-bounds panic
-// without any other statement pulling one in.
+// sized from the count corrupts the heap. The panic-helper side is guarded by
+// `expr/vec_reserve_alone.rs` and `expr/vec_swap_alone.rs` instead: this program
+// pushes and indexes, so its module supplies both helpers however the two new
+// statements are declared, and no row here can see that declaration.
 // ---
 struct Pair { a: i64, b: i64 }
 
@@ -43,12 +44,6 @@ fn main() {
     order.push(30);
     order.swap(0, 2);
     println!("{:?}", order);
-
-    let mut pair: Vec<u32> = Vec::new();
-    pair.push(1);
-    pair.push(2);
-    pair.swap(1, 0);
-    println!("{}", pair.len());
 
     let mut empty: Vec<u32> = Vec::new();
     println!("{}", empty.is_empty());
