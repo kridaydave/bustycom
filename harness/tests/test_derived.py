@@ -1524,6 +1524,75 @@ class DirectRunTest(unittest.TestCase):
         self.assertIn("MasterPushRuleTest", (done.stderr or "") + (done.stdout or ""))
 
 
+class DiagnosticArtifactTest(unittest.TestCase):
+    """A diagnostic artifact must not be able to refuse a verdict the log already contains.
+
+    On #582 the `memory` lane passed every measuring step and `check_bar` printed `hello`
+    10.21x, `workload` 11.51x and `tier:10k` 14.51x, then ended `##[error]Upload progress
+    stalled.` at 58 MB — so the required check went red and the pull request could not
+    merge, on a network fact, for a verdict that had already been decided. `memory` is a
+    required check, which means this reds a different pull request every time a big diff
+    meets a slow artifact host.
+
+    Two properties are read out of the action rather than trusted: both upload attempts are
+    non-fatal, and the pair is followed by a step that says in the run's summary whether
+    anything was kept. A third is read out of the workflow: the lane's gating step comes
+    before the upload, because a non-fatal upload after the gate is a warning and a
+    non-fatal upload before it is a hole.
+    """
+
+    def read(self, path):
+        with open(os.path.join(ROOT, path), encoding="utf-8") as f:
+            return f.read()
+
+    def jobs(self):
+        text = self.read(".github/workflows/busty.yml")
+        body = text[text.index("\njobs:\n"):]
+        marks = [(m.start(), m.group(1)) for m in re.finditer(r"(?m)^  ([A-Za-z][\w-]*):$", body)]
+        return {name: body[at:(marks[i + 1][0] if i + 1 < len(marks) else len(body))]
+                for i, (at, name) in enumerate(marks)}
+
+    def action(self):
+        return self.read(".github/actions/keep-artifact/action.yml")
+
+    def test_a_stalled_upload_cannot_fail_the_job(self):
+        action = self.action()
+        uploads = [m.start() for m in re.finditer(r"(?m)^\s+uses: actions/upload-artifact@v4$", action)]
+        self.assertEqual(len(uploads), 2,
+                         "`keep-artifact` needs exactly two upload attempts: one on the happy path "
+                         "and one retry, or a stall is either fatal or final")
+        for at in uploads:
+            block = action[at:at + action[at:].index("\n\n") if "\n\n" in action[at:] else len(action)]
+            self.assertIn("continue-on-error: true", block,
+                          "an upload attempt is fatal, so a stalled upload reds a required check")
+        self.assertIn("if: steps.first.outcome != 'success'", action,
+                      "the retry is not gated on the first attempt, so it runs on every job and "
+                      "pays an upload twice")
+        summary = action.rindex("GITHUB_STEP_SUMMARY")
+        self.assertGreater(summary, uploads[-1],
+                           "the action decides in silence: a missing artifact has to be readable "
+                           "beside the run")
+        self.assertIn("::warning::", action[uploads[-1]:],
+                      "a lost artifact is reported as an error or not at all")
+        self.assertIn("The verdict is not affected", action[uploads[-1]:],
+                      "the summary does not say what the missing artifact costs, so a reader "
+                      "cannot tell a lost copy from a lost measurement")
+
+    def test_the_memory_lane_gates_before_it_uploads(self):
+        memory = self.jobs()["memory"]
+        self.assertNotIn("uses: actions/upload-artifact@v4", memory,
+                         "a `memory` upload bypasses `keep-artifact`, so a stall there can still "
+                         "refuse the lane's verdict")
+        kept = [m.start() for m in re.finditer(r"uses: \./\.github/actions/keep-artifact", memory)]
+        self.assertEqual(len(kept), 2,
+                         "`memory` keeps two artifact sets (the pull request's head-to-head record "
+                         "and the peaks); a third or a missing one is a change in what it keeps")
+        gate = memory.index("Assert the 10x bar on the compiler's own peak")
+        self.assertLess(gate, kept[0],
+                        "the upload runs before the bar is asserted, so a non-fatal upload is a "
+                        "hole in the gate rather than a courtesy after it")
+
+
 class MergeQueueTest(unittest.TestCase):
     """The `merge_group` half of the merge bar, walked from the YAML.
 
