@@ -5053,7 +5053,7 @@ fn ty_to_meta(ty: Ty, adt_name: &impl Fn(DefId) -> Option<String>) -> Option<bus
                 elem: Box::new(MetaTy::Primitive("u8".to_owned())),
                 mutable: false,
             }),
-            ElemTy::IntVar(_) | ElemTy::FloatVar(_) => None,
+            ElemTy::IntVar(_) | ElemTy::FloatVar(_) | ElemTy::GenVar(_) => None,
             // The image has no spelling for a tuple; a signature that names one is
             // kept out of the public surface rather than written down wrong.
             ElemTy::Tuple(_) => None,
