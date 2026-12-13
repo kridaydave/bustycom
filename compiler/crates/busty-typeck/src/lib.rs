@@ -26132,6 +26132,36 @@ fn fits_int(int: busty_store::IntTy, value: i128) -> bool {
     }
 }
 
+/// The bytes of a byte literal, when the expression is one: `b"…"` and
+/// `include_bytes!` both check to an array of `u8` values written at the literal,
+/// and an array of one repeated byte — `*b"…"`'s value and `[0u8; 64]` are the
+/// same shape. That is the one array this build places in read-only data: the
+/// bytes are known where the literal is, so the table can carry them.
+///
+/// `None` for every other value, including an array whose elements are constants
+/// rather than literals: those bytes are computed, and the table is a table of
+/// bytes, not of expressions.
+pub fn byte_blob(expr: &TExpr) -> Option<Vec<u8>> {
+    let Ty::Array { elem: ElemTy::Int(IntTy::U8), .. } = expr.ty else { return None };
+    match &expr.kind {
+        TExprKind::Array(elements) => elements
+            .iter()
+            .map(|element| match element.kind {
+                TExprKind::Int(value) if element.ty == Ty::Int(IntTy::U8) => u8::try_from(value).ok(),
+                _ => None,
+            })
+            .collect(),
+        TExprKind::Repeat { value, len } => {
+            let TExprKind::Int(byte) = value.kind else { return None };
+            if value.ty != Ty::Int(IntTy::U8) {
+                return None;
+            }
+            Some(vec![u8::try_from(byte).ok()?; usize::try_from(*len).ok()?])
+        }
+        _ => None,
+    }
+}
+
 fn not_constant(expr: &TExpr) -> Option<&'static str> {
     match &expr.kind {
         TExprKind::Int(_)
@@ -26144,6 +26174,15 @@ fn not_constant(expr: &TExpr) -> Option<&'static str> {
         | TExprKind::ReadField { .. }
         | TExprKind::Unit
         | TExprKind::None { .. } => None,
+        // A byte literal's reference is the address of read-only data, which is a
+        // value no code produces. Any other temporary has no address outside the
+        // body it was built in, so a constant holding one has nowhere to point.
+        TExprKind::TempRef { value, mutable: false } => match byte_blob(value) {
+            Some(_) => None,
+            None => Some("a reference to a temporary (only a byte literal's bytes can be placed in read-only data)"),
+        },
+        // A `&mut` promises a place to write, and read-only data is not one.
+        TExprKind::TempRef { mutable: true, .. } => Some("a mutable reference"),
         TExprKind::Unary(_, inner) | TExprKind::Some(inner) => not_constant(inner),
         TExprKind::Binary(_, left, right) => not_constant(left).or_else(|| not_constant(right)),
         TExprKind::Array(elements) | TExprKind::Tuple(elements) => elements.iter().find_map(not_constant),
