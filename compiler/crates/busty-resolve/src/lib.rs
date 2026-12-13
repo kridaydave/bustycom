@@ -4093,6 +4093,13 @@ impl Resolution {
                         row.args.iter().any(|arg| mentions_param(store, self, *arg, index, 0))
                     })
             }
+            // A slice is a reference with a length: a `&[T]` parameter supplies a
+            // `&[T]` return of the same element, and a `&mut [T]` either, but a
+            // `&[T]` never supplies a `&mut [T]` (`fn first(b: &[u8]) -> &mut [u8]`
+            // is rustc's E0596).
+            (Ty::Slice { elem: from, mutable: from_mut }, Ty::Slice { elem: to, mutable: to_mut }) => {
+                from == to && (from_mut || !to_mut)
+            }
             _ => false,
         }
     }
@@ -12199,6 +12206,10 @@ fn signature_of(
     // receiver or a shared `&T` parameter is a borrow rustc refuses (E0596), and
     // accepting it here would let a body write through a shared reference this
     // build cannot check.
+    //
+    // The same two sources are the whole of the rule for a slice, `-> &[u8]`
+    // included: the returned value is the pair a `&str` is, so the question is
+    // the reference question read over an element type.
     // An unsized written return (`-> [i8; 0]` standing in for `CStr`) has no size a
     // caller could hold; rustc's E0277, kept from master alongside the reference
     // sourcing below.
@@ -12212,19 +12223,36 @@ fn signature_of(
         );
         return None;
     }
-    let ref_return = matches!(ret, Ty::Ref { .. } | Ty::ParamRef { .. });
-    let mutable_return = matches!(ret, Ty::Ref { mutable: true, .. } | Ty::ParamRef { mutable: true, .. });
+    // A slice return (`-> &[u8]`) is the same question one word longer: the value
+    // is the pair a `&str` already is, so a view of a field, of a slice of a
+    // field, of an argument or of the receiver lowers along the paths a `&str`
+    // view takes. Its source rule is the reference one, read over the element
+    // type; what a body may actually hand back is proved at the body, below.
+    let ref_return = matches!(ret, Ty::Ref { .. } | Ty::ParamRef { .. } | Ty::Slice { .. });
+    let mutable_return = matches!(
+        ret,
+        Ty::Ref { mutable: true, .. } | Ty::ParamRef { mutable: true, .. } | Ty::Slice { mutable: true, .. }
+    );
     let sourced = match receiver {
         Some(Ty::Ref { mutable: false, .. }) => !mutable_return,
         Some(Ty::Ref { .. }) => true,
         _ => params.iter().any(|param| res.borrow_source(store, *param, ret)),
     };
-    if (ref_return && !sourced) || matches!(ret, Ty::Slice { .. }) {
-        refusal(
-            diags,
-            item_span,
-            &format!("a function that returns a reference (`{}`)", res.ty_name(ret)),
-        );
+    if ref_return && !sourced {
+        // The sentence keeps the prefix the refusal table already names, and says
+        // which of the two things was missing: a `&mut` return through a `&self`
+        // receiver has a source, just not one that may hand out a write.
+        let message = match mutable_return {
+            true => format!(
+                "a function that returns a reference (`{}`) that only a `&mut` parameter or `&mut` receiver can supply (rustc's E0596)",
+                res.ty_name(ret)
+            ),
+            false => format!(
+                "a function that returns a reference (`{}`) with no `&` parameter or receiver to borrow from",
+                res.ty_name(ret)
+            ),
+        };
+        refusal(diags, item_span, &message);
         return None;
     }
     Some(FnSig { params, ret })

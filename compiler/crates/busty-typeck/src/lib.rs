@@ -6311,6 +6311,11 @@ self.is_place(base)
         let right = self.representative(right);
         match (left, right) {
             (Ty::Str, Ty::Str) => true,
+            // Two slices of a byte-comparable element are compared by their bytes,
+            // the same walk a `&str` comparison is: rustc's `PartialEq for [A]`
+            // answers equality element by element, and for the integers, `bool`
+            // and `char` an element's bytes are the element.
+            (Ty::Slice { elem: a, .. }, Ty::Slice { elem: b, .. }) => byte_comparable(a) && byte_comparable(b),
             (Ty::Adt(a), Ty::Adt(b)) => a == b,
             // Both sides behind a reference, which is what an enum's payload has
             // after a match through `&self`. `T == &T` is rustc's E0308 and is not
@@ -6406,6 +6411,37 @@ self.is_place(base)
                     let zero = TExpr { ty: Ty::Int(IntTy::I64), span, kind: TExprKind::Int(0) };
                     Some(Ok((Ty::Bool, TExprKind::Binary(op, Box::new(order), Box::new(zero)))))
                 }
+            };
+        }
+        // A slice pair is the same byte walk: `&[u8] == &[u8]` is what a byte
+        // view is read against, and equality of the integers, `bool` and `char`
+        // is equality of their bytes. `byte_comparable` is what admitted the pair,
+        // so an element whose bytes are not the element, and every ordering, keeps
+        // rustc's `E0277` — this arm answers `==` and `!=` only.
+        if matches!((left_ty, right_ty), (Ty::Slice { .. }, Ty::Slice { .. })) {
+            return match op {
+                BinOp::Eq | BinOp::Ne => {
+                    let operand = left_ty;
+                    let equal = TExpr {
+                        ty: Ty::Bool,
+                        span,
+                        kind: TExprKind::Intrinsic {
+                            id: busty_resolve::Intrinsic::StrEq,
+                            receiver: None,
+                            args: vec![left.value(operand, span), right.value(operand, span)],
+                        },
+                    };
+                    let kind = match op {
+                        BinOp::Ne => TExprKind::Binary(
+                            BinOp::Eq,
+                            Box::new(equal),
+                            Box::new(TExpr { ty: Ty::Bool, span, kind: TExprKind::Bool(false) }),
+                        ),
+                        _ => equal.kind,
+                    };
+                    Some(Ok((Ty::Bool, kind)))
+                }
+                _ => None,
             };
         }
         // The subject the impl is looked up on and the reference the operands
@@ -11128,9 +11164,10 @@ self.is_place(base)
             }
         }
         // `as_encoded_bytes` on an `OsStr`/`OsString`: the byte view of the
-        // text field, exactly `String::as_bytes` over field 0. A declared
-        // method cannot spell it: a `&[u8]` return is refused at
-        // registration beside a bare reference return.
+        // text field, exactly `String::as_bytes` over field 0. The return type is
+        // not what stops a declared method spelling it — a `-> &[u8]` is accepted
+        // now — but the body: no signature here can view a field of a built-in
+        // container as a slice, so the checker reads the bytes off the place.
         if name == "as_encoded_bytes" && args.is_empty() {
             if let Some(prelude) = self.store.prelude {
                 if matches!(base_ty, Ty::Adt(def) if def == prelude.os_str || def == prelude.os_string) {
@@ -11166,13 +11203,14 @@ self.is_place(base)
                 }
             }
         }
-        // `CString::as_bytes` / `to_bytes`: the payload as a `&[u8]`, which no
-        // signature in the prelude can spell — a slice return is refused at
-        // registration beside a bare reference return — so the checker reads them
-        // off the value's own buffer, as it reads `OsStr::as_encoded_bytes`. The
-        // vector's live bytes are the payload (the payload's NUL sits in its spare
-        // capacity), so the view is the whole vector, taken of the receiver's
-        // place because a view of a temporary would outlive it.
+        // `CString::as_bytes` / `to_bytes`: the payload as a `&[u8]`. A declared
+        // method can spell the return type now, but not the body — the payload is a
+        // `Vec<u8>` field and no signature here views one as a slice — so the
+        // checker reads the bytes off the value's own buffer, as it reads
+        // `OsStr::as_encoded_bytes`. The vector's live bytes are the payload (the
+        // payload's NUL sits in its spare capacity), so the view is the whole
+        // vector, taken of the receiver's place because a view of a temporary would
+        // outlive it.
         if matches!(name, "as_bytes" | "to_bytes") && args.is_empty() {
             if let Some(prelude) = self.store.prelude {
                 if prelude.cstring != 0 && matches!(base_ty, Ty::Adt(def) if def == prelude.cstring) {
@@ -12867,6 +12905,22 @@ self.is_place(base)
                 }
             },
         };
+        // A declared method that hands out a *view* (`-> &[u8]`) is held to the
+        // rule `String::as_bytes` and `CString::as_bytes` already state: the view
+        // is a pointer into the receiver, and a receiver that is not a place is a
+        // temporary this build has no lifetime rule to keep alive, so the shape is
+        // refused by name rather than given a pointer into a slot that may be gone
+        // when the view is read — rustc's E0716 for the same program. A slice
+        // return is where that mistake would be easiest to make, because the two
+        // words it hands back are just an address and a length.
+        if matches!(args_sig.ret, Ty::Slice { .. }) && receiver_local.is_none() && !self.is_place(receiver) {
+            refusal(
+                self.diags,
+                span,
+                &format!("`{name}` on a temporary (the view would outlive it)"),
+            );
+            return Err(());
+        }
         let checked = self.check_args(&args_sig, args, span, &[], None)?;
         // A method that declares its own parameters carries its own bounds, and
         // they are answerable only now that the arguments have settled the types:
@@ -23646,6 +23700,14 @@ self.function_item_of(segments)
         let ty = self.expect(span, ty, expected)?;
         Ok(TExpr { ty, span, kind })
     }
+}
+
+/// Whether a slice element is compared correctly by comparing the bytes it is
+/// made of: the integers, `bool` and the byte view. A float's `NaN` and `-0.0`
+/// answer differently from their bytes, and a struct's `PartialEq` is a method
+/// this build would have to call, so those elements keep rustc's `E0277`.
+fn byte_comparable(elem: ElemTy) -> bool {
+    matches!(elem, ElemTy::Int(_) | ElemTy::Bool | ElemTy::Char | ElemTy::Bytes)
 }
 
 /// Whether a type is a reference: one of the shapes `&T` / `&mut T` resolves to.
