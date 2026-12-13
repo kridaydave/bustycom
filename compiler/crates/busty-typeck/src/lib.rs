@@ -1134,7 +1134,13 @@ pub enum TPat {
     /// nested pattern is matched against that local. The payload stays this
     /// local's, so a nested pattern that binds names would give one value two
     /// owners; the checker refuses those by name.
-    OptionNested { payload: LocalId, inner: Box<TPat> },
+    ///
+    /// `covers_all` is whether the nested pattern covers every value of the
+    /// payload's own type, which is the only case in which the whole pattern
+    /// covers the `Some` tag. Without it the exhaustiveness walk would count
+    /// `Some(A | B)` as covering every `Some(_)` and compile a `match` that falls
+    /// through on the payload it does not name — a crash, not a diagnostic.
+    OptionNested { payload: LocalId, inner: Box<TPat>, covers_all: bool },
 }
 
 /// What a slice pattern tests before it binds: rustc's length check.
@@ -1266,7 +1272,11 @@ fn note_cover(covered: &mut Vec<Cover>, pattern: &TPat) {
         // this build cannot enumerate an integer's range: the `_` arm is what
         // makes such a match exhaustive.
         TPat::Int { .. } => {}
-        TPat::OptionNested { .. } => covered.push(Cover::Variant(0)),
+        TPat::OptionNested { covers_all, .. } => {
+            if *covers_all {
+                covered.push(Cover::Variant(0))
+            }
+        }
         TPat::Or(alternatives) => {
             for alternative in alternatives {
                 note_cover(covered, alternative);
@@ -1773,7 +1783,7 @@ fn shift_expr(expr: &mut TExpr) {
 fn shift_pat(pattern: &mut TPat) {
     match pattern {
         TPat::Bind(local) => shift_local(local),
-        TPat::OptionNested { payload, inner } => {
+        TPat::OptionNested { payload, inner, .. } => {
             shift_local(payload);
             shift_pat(inner);
         }
@@ -1838,7 +1848,7 @@ fn retarget_locals(pattern: &mut TPat, map: &[(LocalId, LocalId)]) {
                 retarget(local);
             }
         }
-        TPat::OptionNested { payload, inner } => {
+        TPat::OptionNested { payload, inner, .. } => {
             retarget(payload);
             retarget_locals(inner, map);
         }
@@ -1874,7 +1884,7 @@ pub fn pattern_locals(pattern: &TPat) -> Vec<LocalId> {
         }
         TPat::Variant { bindings, .. } => out.extend(bindings.iter().map(|(_, local, _)| *local)),
         TPat::Slice { bindings, .. } => out.extend(bindings.iter().map(|(_, local)| *local)),
-        TPat::OptionNested { payload, inner } => {
+        TPat::OptionNested { payload, inner, .. } => {
             out.push(*payload);
             out.extend(pattern_locals(inner));
         }
@@ -18578,7 +18588,19 @@ self.is_place(base)
                                     refusal(self.diags, at, "an or-pattern inside a `Some` that binds a name");
                                     return Err(());
                                 }
-                                return Ok(TPat::OptionNested { payload: payload_local, inner: Box::new(inner) });
+                                // Does the nested pattern cover every value of the
+                                // payload's own type? Only then does the whole
+                                // pattern cover `Some(_)`, and the walk that answers
+                                // a `match`'s exhaustiveness and a `let`'s
+                                // irrefutability is the one that decides it.
+                                let mut nested = Vec::new();
+                                note_cover(&mut nested, &inner);
+                                let covers_all = uncovered_value(self.res, &nested, payload).is_none();
+                                return Ok(TPat::OptionNested {
+                                    payload: payload_local,
+                                    inner: Box::new(inner),
+                                    covers_all,
+                                });
                             }
                             // The payload of a `Some` read through a reference is
                             // the reference itself, and this build has no place to

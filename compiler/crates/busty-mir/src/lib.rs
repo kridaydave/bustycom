@@ -4996,7 +4996,7 @@ impl Builder<'_> {
             // `Some(A | B)`: the payload is read out of the option into a local and
             // the nested pattern is matched against that local, so the value has
             // one owner and the alternatives have a place to be compared in.
-            TPat::OptionNested { payload, inner } => {
+            TPat::OptionNested { payload, inner, .. } => {
                 let matched = self.new_block();
                 let Some(cond) = self.pattern_test(pattern, place) else { return Err(()) };
                 self.terminate(Terminator::Switch { cond, then_bb: matched, else_bb: on_fail });
