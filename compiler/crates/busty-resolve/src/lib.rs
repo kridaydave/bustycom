@@ -239,6 +239,11 @@ pub struct GenericParam {
     /// `Carrier<i64>` when a call asks whether a type satisfies it. A trait may be
     /// bounded twice at two argument lists, so this is a list and not a map.
     pub applied: Vec<(DefId, Vec<Ty>)>,
+    /// The traits this parameter is bound to by a higher-ranked binder:
+    /// `T: for<'de> Deserialize<'de>`. The definition is in `bounds` like every
+    /// other — an erased bound is the trait — and this is the promise the binder
+    /// adds: the impl that answers must hold for *every* lifetime, not for one.
+    pub higher_ranked: Vec<DefId>,
     /// `const N: usize`: a parameter that stands for a *value*. It occupies an
     /// argument position like a type parameter — `Cell<T, 3>` names it in that
     /// list — and an argument there is a constant rather than a type.
@@ -452,6 +457,12 @@ pub struct ImplHeader {
     /// `Carrier<u8>` and `Carrier<K>` are two rows. Empty for a trait that takes
     /// none, and what `implements` matches when a bound names arguments.
     pub trait_args: Vec<Ty>,
+    /// The one lifetime the header wrote as a lifetime of its own instead of a
+    /// parameter of the block: `impl Tr<'static> for X` names `'static` here and
+    /// `impl<'a> Tr<'a> for X` names nothing. Lifetimes are erased, so the two are
+    /// one row — and the first holds for a lifetime where the second holds for
+    /// every one, which is what a `for<'a>` bound asks about.
+    pub trait_lifetime_specific: Option<String>,
     pub self_ty: Ty,
     pub span: Span,
     /// The associated type bindings the block declares, with the types it gave
@@ -2004,11 +2015,14 @@ impl Resolution {
     /// path walk is what makes a private module's trait nameable from inside it and
     /// unnameable outside, which is the whole of what sealing a trait means here.
     pub fn trait_path(&self, store: &Store, from: ModuleId, path: &str) -> Option<DefId> {
-        if !path.contains("::") {
-            if let Some(found) = self.lookup_trait(store, path) {
-                return Some(found.def);
-            }
-        }
+        // In scope first, then the prelude, which is the order rustc resolves in:
+        // a crate that declares its own `Read` means *that* one in a bound, and
+        // `std::io::Read` is reached only by a path that names it. This is also how
+        // an impl header resolves its trait, and the two agreeing is what makes a
+        // bound and the impl that answers it the same trait — asked the other way
+        // round, a name a prelude trait also has (`Read`, `Write`, `Error`) put the
+        // bound on the prelude's row and the impl on the crate's, so a bound on a
+        // type the crate implements was reported unsatisfied.
         let segments: Vec<String> = path.split("::").map(|part| part.to_owned()).collect();
         if let Ok(def) = self.item_path(store, from, &segments, false, Namespace::Type, Span::DUMMY) {
             if self.trait_of(def).is_some() {
@@ -2278,10 +2292,30 @@ impl Resolution {
             if !self.is_closed(arg) {
                 return true;
             }
-            self.param_bounds(param)
-                .into_iter()
-                .all(|(bound, bound_args)| self.bound_holds_in(arg, bound, bound_args, args))
+            self.param_bounds(param).into_iter().all(|(bound, bound_args)| {
+                self.bound_holds_in(arg, bound, bound_args, args)
+                    && (!param.higher_ranked.contains(&bound) || self.higher_ranked_holds(arg, bound))
+            })
         })
+    }
+
+    /// The lifetime an impl of `trait_def` for `ty` names outright, where that is
+    /// what answers the obligation: `impl Tr<'static> for X` and a `for<'a> Tr<'a>`
+    /// bound. Lifetimes are erased in this build, so both impls are one row and the
+    /// difference between "for `'static`" and "for every lifetime" survives only as
+    /// the written text recorded on the header — which is what makes a
+    /// higher-ranked bound decidable at all here: the bound fails where the impl
+    /// that answers it holds for one lifetime, exactly as rustc's `E0277` refuses
+    /// `for<'a> Tr<'a>` for a type implemented at `Tr<'static>`.
+    pub fn higher_ranked_breaks(&self, ty: Ty, trait_def: DefId) -> Option<String> {
+        self.implementers_of(ty, trait_def).find_map(|header| header.trait_lifetime_specific.clone())
+    }
+
+    /// Whether every impl that answers a higher-ranked bound for `ty` holds for
+    /// every lifetime. A bound nothing implements is not this question: `bounds_hold`
+    /// has already refused it with rustc's own sentence.
+    pub fn higher_ranked_holds(&self, ty: Ty, trait_def: DefId) -> bool {
+        self.higher_ranked_breaks(ty, trait_def).is_none()
     }
 
     fn markers_hold(&self, markers: &[String], arg: Ty) -> bool {
@@ -3795,7 +3829,13 @@ impl Resolution {
                 continue;
             }
             for (bound, bound_args) in self.param_bounds(param) {
-                if !self.bound_holds_in(*arg, bound, bound_args, args) {
+                // A higher-ranked bound is broken by an impl that holds for one
+                // lifetime even where the erased obligation itself is answered:
+                // `for<'a> Tr<'a>` and `impl Tr<'static> for X` are one row here,
+                // and asking only the erased question would accept the promise
+                // the source did not make.
+                let rank_broken = param.higher_ranked.contains(&bound) && !self.higher_ranked_holds(*arg, bound);
+                if rank_broken || !self.bound_holds_in(*arg, bound, bound_args, args) {
                     broken.push((*arg, bound, bound_args.to_vec()));
                 }
             }
@@ -6044,6 +6084,7 @@ fn ensure_builtin_trait(store: &mut Store, res: &mut Resolution, name: &str) -> 
         call: None,
         assoc: Vec::new(),
         applied: Vec::new(),
+        higher_ranked: Vec::new(),
         is_const: false,
         const_ty: None,
         default: None,
@@ -7483,6 +7524,7 @@ pub fn register(
                             call: None,
                             assoc: Vec::new(),
                             applied: Vec::new(),
+                            higher_ranked: Vec::new(),
                             is_const: false,
                             const_ty: None,
                             default: None,
@@ -7506,6 +7548,7 @@ pub fn register(
                     call: None,
                     assoc: Vec::new(),
                     applied: Vec::new(),
+                    higher_ranked: Vec::new(),
                     is_const: false,
                     const_ty: None,
                     default: None,
@@ -7551,6 +7594,10 @@ pub fn register(
                 BoundTree::Trait(name) => (name, &[], &[]),
                 BoundTree::Assoc { name, bindings } => (name, &[], bindings.as_slice()),
                 BoundTree::Applied { name, args, bindings } => (name, args.as_slice(), bindings.as_slice()),
+                // `trait Feed: for<'a> Tr<'a>`: the binder is erased with the
+                // lifetime it binds and the supertrait is the trait it names,
+                // with the arguments that are left.
+                BoundTree::HigherRanked { name, args, bindings } => (name, args.as_slice(), bindings.as_slice()),
                 // `trait Foo: 'static` promises a borrow this build does not track,
                 // so the bound is erased with the lifetime it names. A parenthesised
                 // call-trait bound is not a supertrait shape this build has.
@@ -8753,7 +8800,7 @@ fn declared_sized(tree: &TraitTree) -> bool {
     };
     tree.supertraits.iter().any(|bound| match bound {
         BoundTree::Trait(name) => promises(name),
-        BoundTree::Applied { name, .. } => promises(name),
+        BoundTree::Applied { name, .. } | BoundTree::HigherRanked { name, .. } => promises(name),
         _ => false,
     })
 }
@@ -8935,6 +8982,7 @@ fn generic_params(
             call: None,
             assoc: Vec::new(),
             applied: Vec::new(),
+            higher_ranked: Vec::new(),
             is_const: false,
             const_ty: None,
             default: None,
@@ -8948,6 +8996,7 @@ fn generic_params(
         call: None,
         assoc: Vec::new(),
         applied: Vec::new(),
+        higher_ranked: Vec::new(),
         is_const: param.is_const,
         const_ty: None,
         default: None,
@@ -8964,6 +9013,7 @@ fn generic_params(
         let mut call = None;
         let mut assoc = Vec::new();
         let mut applied = Vec::new();
+        let mut higher_ranked = Vec::new();
         for bound in &param.bounds {
             apply_bound(
                 store,
@@ -8979,6 +9029,7 @@ fn generic_params(
                 &mut call,
                 &mut assoc,
                 &mut applied,
+                &mut higher_ranked,
                 diags,
             )?;
         }
@@ -8989,6 +9040,7 @@ fn generic_params(
             call,
             assoc,
             applied,
+            higher_ranked,
             default: None,
             is_const: param.is_const,
             const_ty: param.const_ty.as_ref().and_then(|written| match written {
@@ -9001,6 +9053,21 @@ fn generic_params(
         });
     }
     Some(params)
+}
+
+/// A higher-ranked bound with its binder dropped: `for<'de> Deserialize<'de>` is
+/// `Deserialize` once the lifetimes are erased. The shape is chosen exactly as the
+/// parser chooses between the same three, so the arms that read a plain bound read
+/// this one without knowing the binder was there.
+fn strip_binder(bound: &BoundTree) -> Option<BoundTree> {
+    let BoundTree::HigherRanked { name, args, bindings } = bound else { return None };
+    Some(if !args.is_empty() {
+        BoundTree::Applied { name: name.clone(), args: args.clone(), bindings: bindings.clone() }
+    } else if !bindings.is_empty() {
+        BoundTree::Assoc { name: name.clone(), bindings: bindings.clone() }
+    } else {
+        BoundTree::Trait(name.clone())
+    })
 }
 
 /// Fold one written bound into the parameter it constrains. A parameter list and a
@@ -9038,9 +9105,27 @@ fn apply_bound(
     call: &mut Option<CallBound>,
     assoc: &mut Vec<AssocBound>,
     applied: &mut Vec<(DefId, Vec<Ty>)>,
+    higher_ranked: &mut Vec<DefId>,
     diags: &mut Diags,
 ) -> Option<()> {
     match bound {
+        // `T: for<'de> Deserialize<'de>`: the binder is erased with every other
+        // lifetime, so the bound is the trait at the arguments that are left. It is
+        // read by the arms below — one obligation, the same one a plain
+        // `T: Deserialize` writes — and the trait is recorded beside it, because
+        // the binder promises something the plain bound does not: that the impl
+        // answering it holds for *every* lifetime. A call asks that at the
+        // instantiation, where the impl is known.
+        BoundTree::HigherRanked { .. } => {
+            let Some(plain) = strip_binder(bound) else { return None };
+            let before = bounds.len();
+            apply_bound(
+                store, res, module, all, self_ty, subject, span, &plain, bounds, markers, call, assoc, applied, higher_ranked, diags,
+            )?;
+            if let Some(def) = bounds.get(before) {
+                higher_ranked.push(*def);
+            }
+        }
         BoundTree::Trait(name) => match bound_trait(store, res, module, name) {
             Some(def) => {
                 bounds.push(def);
@@ -9120,7 +9205,7 @@ fn apply_bound(
             None if materialisable_builtin_bound(name) => {
                 let bare = name.rsplit("::").next().unwrap_or(name.as_str());
                 ensure_builtin_trait(store, res, bare);
-                return apply_bound(store, res, module, all, self_ty, subject, span, bound, bounds, markers, call, assoc, applied, diags);
+                return apply_bound(store, res, module, all, self_ty, subject, span, bound, bounds, markers, call, assoc, applied, higher_ranked, diags);
             }
             Some(def) => {
                 bounds.push(def);
@@ -9164,7 +9249,7 @@ fn apply_bound(
             None if materialisable_builtin_bound(name) => {
                 let bare = name.rsplit("::").next().unwrap_or(name.as_str());
                 ensure_builtin_trait(store, res, bare);
-                return apply_bound(store, res, module, all, self_ty, subject, span, bound, bounds, markers, call, assoc, applied, diags);
+                return apply_bound(store, res, module, all, self_ty, subject, span, bound, bounds, markers, call, assoc, applied, higher_ranked, diags);
             }
             Some(def) => {
                 let expected = trait_param_count(res, def);
@@ -9315,6 +9400,7 @@ fn where_bounds(
         let mut call = params[index].call.take();
         let mut assoc = std::mem::take(&mut params[index].assoc);
         let mut applied = std::mem::take(&mut params[index].applied);
+        let mut higher_ranked = std::mem::take(&mut params[index].higher_ranked);
         for bound in bounds {
             apply_bound(
                 store,
@@ -9330,6 +9416,7 @@ fn where_bounds(
                 &mut call,
                 &mut assoc,
                 &mut applied,
+                &mut higher_ranked,
                 diags,
             )?;
         }
@@ -9338,6 +9425,7 @@ fn where_bounds(
         params[index].call = call;
         params[index].assoc = assoc;
         params[index].applied = applied;
+        params[index].higher_ranked = higher_ranked;
     }
     Some(())
 }
@@ -12000,7 +12088,8 @@ fn signature_of(
                         let mut call: Option<CallBound> = None;
                         let mut assoc: Vec<AssocBound> = Vec::new();
                         let mut applied: Vec<(DefId, Vec<Ty>)> = Vec::new();
-                        apply_bound(store, res, module, scope.params, scope.self_ty, None, f.name_span, bound, &mut plain, &mut markers, &mut call, &mut assoc, &mut applied, diags);
+                        let mut higher_ranked: Vec<DefId> = Vec::new();
+                        apply_bound(store, res, module, scope.params, scope.self_ty, None, f.name_span, bound, &mut plain, &mut markers, &mut call, &mut assoc, &mut applied, &mut higher_ranked, diags);
                         if let Some(call) = call {
                             resolved.push(OpaqueBound { trait_def: 0, assoc: Vec::new(), args: Vec::new(), call: Some(call) });
                         }
@@ -12011,7 +12100,8 @@ fn signature_of(
                         let mut call: Option<CallBound> = None;
                         let mut assoc: Vec<AssocBound> = Vec::new();
                         let mut applied: Vec<(DefId, Vec<Ty>)> = Vec::new();
-                        apply_bound(store, res, module, scope.params, scope.self_ty, None, f.name_span, bound, &mut plain, &mut markers, &mut call, &mut assoc, &mut applied, diags);
+                        let mut higher_ranked: Vec<DefId> = Vec::new();
+                        apply_bound(store, res, module, scope.params, scope.self_ty, None, f.name_span, bound, &mut plain, &mut markers, &mut call, &mut assoc, &mut applied, &mut higher_ranked, diags);
                         for def in plain {
                             resolved.push(OpaqueBound {
                                 trait_def: def,
@@ -12300,6 +12390,7 @@ fn operator_trait(store: &mut Store, res: &mut Resolution, name: &str) -> Option
         call: None,
         assoc: Vec::new(),
         applied: Vec::new(),
+        higher_ranked: Vec::new(),
         is_const: false,
         const_ty: None,
         default,
@@ -12448,7 +12539,9 @@ fn register_trait(
                     refusal(diags, assoc.span, "a bound on an associated type that names type arguments (`Carrier<K>`)");
                     return;
                 }
-                BoundTree::Trait(name) => match bound_trait(store, res, module, name) {
+                // `type Buffer: for<'a> Tr<'a>`: the binder is erased with the
+                // lifetime it binds, and the trait is the promise that is left.
+                BoundTree::Trait(name) | BoundTree::HigherRanked { name, .. } => match bound_trait(store, res, module, name) {
                     Some(def) => bounds.push(def),
                     None if marker_bound(name) => {}
                     None => {
@@ -13527,7 +13620,18 @@ fn register_impl(
         }
         None => Vec::new(),
     };
-    res.push_impl(ImplHeader { def: impl_def, params, trait_def, trait_args, self_ty, span, assoc: bindings, derived, super_bounds });
+    res.push_impl(ImplHeader {
+        def: impl_def,
+        params,
+        trait_def,
+        trait_args,
+        trait_lifetime_specific: tree.trait_lifetime_specific.clone(),
+        self_ty,
+        span,
+        assoc: bindings,
+        derived,
+        super_bounds,
+    });
 }
 
 /// Walk the instantiation an `impl` header names, checking every bound the
