@@ -47,7 +47,7 @@ published sentence cannot blur them. Neither is an empty corpus counted as a pas
 `--write` is the scheduled writer's and needs `--as-writer`: it runs the corpus,
 writes `conformance/scoreboard.json`, raises `conformance/floor.json`'s rungs to
 what it measured and re-renders the block, all in one commit
-(the `derive` job of `.github/workflows/busty.yml`). A branch adds a case and states no count.
+(the `derive` workflow (`.github/workflows/derive.yml`)). A branch adds a case and states no count.
 The two rungs are minima, so growing the corpus never edits the floor, and the
 slack a minimum allows is published by both the artifact and the block.
 
@@ -2176,7 +2176,7 @@ def main(argv=None):
     ap.add_argument("--page", default=PAGE)
     ap.add_argument("--bustc", default=BUSTC)
     ap.add_argument("--as-writer", action="store_true",
-                    help="this process is the writer on master (the `derive` job of .github/workflows/busty.yml): required for "
+                    help="this process is the writer on master (the `derive` workflow (.github/workflows/derive.yml)): required for "
                          "--write, and the only mode that refuses slack between the floor and the run")
     ap.add_argument("--master-ref", default="origin/master",
                     help="with --gate on a branch: the revision whose floor and scoreboard this head is judged "
@@ -2202,7 +2202,7 @@ def main(argv=None):
                         json.loads(master_text(_label(args.artifact, "conformance/scoreboard.json"), args.master_ref)),
                         _label(args.artifact, "conformance/scoreboard.json") + " on " + args.master_ref)
             if args.write and not args.as_writer:
-                return report(False, ["`--write` is the scheduled writer's: the `derive` job of `.github/workflows/busty.yml` "
+                return report(False, ["`--write` is the scheduled writer's: the `derive` workflow (`.github/workflows/derive.yml`) "
                                       "regenerates %s and the block it renders, raises the floor and commits both. A "
                                       "branch that runs this is a branch that changes a derived file, which is the "
                                       "conflict between any two branches that both grew the corpus. Add the case; "

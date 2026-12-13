@@ -1,0 +1,215 @@
+name: derive
+
+# The writer, in a workflow of its own.
+#
+# It used to be the last job of `busty`, which meant it started about twenty minutes into
+# a push — behind `build` and `selftest` — and then spent ten more measuring the corpus.
+# The main workflow's concurrency group is `busty-${{ github.ref }}` with
+# `cancel-in-progress: true`, so any landing that arrived inside those twenty minutes
+# discarded the measurement: seven master runs produced two writer completions overnight,
+# and the manual freeze-and-refresh cycle was the workaround.
+#
+# So the writer is triggered by a *successful* master run rather than by a job inside it,
+# and it has a group of its own. Two properties follow, and both are load-bearers:
+#
+#   - **the measured tree is the run's head sha**, never `master` at the moment this
+#     starts: the numbers describe a tree whose `selftest` passed, and a landing that
+#     arrives afterwards cannot change what the measurement was about;
+#   - **a later landing queues behind this run instead of cancelling it** — the group is
+#     keyed on that sha with `cancel-in-progress: false`, so two events for one tree
+#     collapse into one writer and nothing is thrown away.
+#
+# It still never pushes master: `scripts/derive_publish.py` tries the direct push first
+# (it fails `GH006`, a `GITHUB_TOKEN` cannot satisfy the required checks) and falls back
+# to one `capy/derive` pull request, opened or updated. The gate's `--writer` exemption
+# stays scoped to that branch: when this pull request's own run gates it, `head_ref` is
+# `capy/derive` and `busty.yml` grants the exemption by name, exactly as before — nothing
+# about a `workflow_run` widens it.
+on:
+  workflow_run:
+    workflows: [busty]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "the tree to measure (default: the last successful master push)"
+        required: false
+
+concurrency:
+  group: derive-${{ github.event.workflow_run.head_sha || inputs.sha || 'master' }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  derive:
+    # A dispatch is the rehearsal door, and it measures the tree it names; everything else
+    # is a successful master push and nothing else. A pull request's run of `busty` never
+    # reaches the writer.
+    if: |
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'master')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The tree whose `selftest` passed, by sha. A dispatch that names none measures
+          # the tip, which is the only tree a rehearsal can have measured.
+          ref: ${{ github.event.workflow_run.head_sha || inputs.sha || 'master' }}
+          fetch-depth: 0
+
+      - name: Name the run that built this tree
+        # The build is the main workflow's artifact for this tree, not a second compile:
+        # the writer has to measure with the binary the gate just tested. A `workflow_run`
+        # knows that run; a rehearsal looks it up by sha and refuses if there is none.
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          run="$RUN"
+          if [ -z "$run" ]; then
+            run="$(gh run list --workflow busty.yml --commit "$sha" --event push --status success \
+                   --limit 1 --json databaseId --jq '.[0].databaseId // empty')"
+          fi
+          if [ -z "$run" ]; then
+            echo "::error::no successful busty run built $sha, so there is no build to measure it with"
+            exit 2
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "measuring $sha with the build from run $run"
+
+      - uses: ./.github/actions/rust-env
+        with:
+          shared-key: compiler
+          workspaces: compiler -> target
+          ir-assembler: true
+
+      - name: Take the build that run made
+        # The artifact the main workflow uploaded for this tree: the writer runs hosted,
+        # where that is the only handoff. The name carries the run, which is the sha's
+        # run and not this one's, so a rehearsal measures what it names.
+        uses: actions/download-artifact@v4
+        with:
+          name: busty-build-${{ steps.source.outputs.run }}
+          run-id: ${{ steps.source.outputs.run }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/busty-build
+
+      - name: Unpack that run's build
+        run: |
+          handoff="$(ls "$RUNNER_TEMP"/busty-build/*.tar)"
+          rm -rf compiler/target
+          mkdir -p compiler
+          tar -xf "$handoff" -C compiler
+          # A self-hosted build names the archive's member after that run's target
+          # tree, a hosted one calls it `target`; either way the gate wants it at
+          # `compiler/target`, and the `bustc` test below is what makes that true.
+          if [ ! -x compiler/target/debug/bustc ]; then
+            # `awk`, not `head -1`: `head` closes the pipe at the first line and
+            # `tar` then dies of SIGPIPE, which `-o pipefail` reports as a failed
+            # assignment — the same defect `build`'s packaging step had (runs
+            # 48181911981 and 48193480027). `awk` without `exit` reads to the end.
+            member="$(tar -tf "$handoff" | awk -F/ 'NR == 1 { print $1 }')"
+            rm -rf compiler/target
+            mv "compiler/$member" compiler/target
+          fi
+          echo "unpacked $(tar -tf "$handoff" | wc -l) entries into compiler/target"
+
+      - name: Make the build newer than the checkout
+        run: |
+          test -x compiler/target/debug/bustc || { echo '::error::the restored build carries no bustc'; exit 2; }
+          find compiler/target -exec touch {} +
+
+      - name: Gate the tree the writer was handed
+        # `--writer-input`: the floor's rungs and the corpus page are allowed to lag on
+        # this tree because the next two steps are what write them; everything else about
+        # the five must already agree with its generator. It is the same check `selftest`
+        # runs on a master that has only grown its corpus, and it is why that check can be
+        # green here: a stale floor is this job's input, not a reason to skip it.
+        run: ./scripts/check_derived.py --writer-input --text
+
+      - name: Render the corpus page's table from its rows
+        run: ./scripts/compiler_corpus.py --write --as-writer --json > corpus.json
+
+      - name: Raise the corpus floors to what the corpus holds
+        # Counting files needs no compiler, so this half of the ratchet is raised from
+        # the directory rather than from a measurement.
+        run: ./scripts/check_derived.py --raise-floors > floors.json
+
+      - name: Measure master, write the scoreboard, its block and the rungs
+        # No pipe, and `pipefail` if there ever is one: `--write` persists the artifact
+        # *before* it decides its exit code, so a step whose status is `tee`'s would
+        # commit a run that failed the floor.
+        run: |
+          set -o pipefail
+          ./scripts/conformance.py --write --as-writer --json > write.json
+          test -s write.json
+
+      - name: Gate the writer's own mode against the pair it just wrote
+        # Four tests assert what only a writer can make true — that a corpus and the
+        # artifact describing it are written together, and that a page which does not
+        # re-derive leaves both alone. On a branch they are skipped, because a branch's
+        # corpus is ahead of master's record by every case it adds, and demanding they
+        # agree is exactly the rule #112 removed. Here the pair was written a step ago,
+        # so they run: `BUSTY_WRITER` is the flag and this job is the only thing that
+        # sets it.
+        env:
+          BUSTY_WRITER: '1'
+        run: python3 -m unittest harness.tests.test_conformance.WriteTest harness.tests.test_conformance.WriteRefusalTest -v
+
+      - name: Keep the record
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: derived-write-${{ github.run_id }}
+          overwrite: true
+          path: |
+            write.json
+            corpus.json
+            floors.json
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Land the derived files, on master or as a pull request
+        # Master takes them only when the actor can satisfy its required checks, which a
+        # `GITHUB_TOKEN` push cannot: the job used to fail here with `GH006` on every
+        # landing and leave the page behind while reading red. Now the direct push is
+        # still the first attempt and the fallback is an ordinary pull request from
+        # `capy/derive` — one, updated rather than duplicated — with the run that
+        # produced the numbers in its body. `derived_publish.py` owns both doors and the
+        # lines it prints say which one was used.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DERIVE_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 scripts/derive_publish.py --write write.json --corpus corpus.json --floors floors.json --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Summarize
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ -s write.json ]; then
+            python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY" || true
+          import json
+          document = json.load(open("write.json"))
+          totals, gate = document.get("totals") or {}, document.get("gate") or {}
+          print("### derived-write")
+          print("- %s cases, %s passed, %s refused, %s failed"
+                % (totals.get("cases"), totals.get("passed"), totals.get("refused"), totals.get("failed")))
+          print("- floor %s passed of %s cases, slack %s"
+                % (gate.get("min_passed"), gate.get("min_cases"), gate.get("slack")))
+          print("- ok: %s" % gate.get("ok"))
+          for reason in gate.get("reasons") or []:
+              print("  - %s" % reason)
+          PY
+          fi

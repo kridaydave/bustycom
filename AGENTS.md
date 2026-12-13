@@ -54,7 +54,7 @@ tool; humans read `results/report.md`, agents drive `./busty`.
   and nothing else**: the two rungs are minima, no branch may touch the scoreboard or either
   floor (they are written on master only, and a branch's `--gate` reads master's copy through
   `git show`), and the writer
-  (the `derive` job of `.github/workflows/busty.yml`) raises them, rewrites the scoreboard and re-renders
+  (the `derive` workflow, `.github/workflows/derive.yml`) raises them, rewrites the scoreboard and re-renders
   the README block on master. `--write` refuses to run without `--as-writer`, and
   `scripts/check_derived.py` fails a branch that changes a generated file without changing its
   generator — see `docs/derived-artifacts.md` for why (20 concurrent landings, 50 of 64

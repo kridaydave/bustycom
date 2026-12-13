@@ -8,7 +8,7 @@ running both executables.
 Adding a case is adding a file (or a directory) and nothing else: the floor is a
 minimum, so growing the corpus never edits `floor.json`, and two branches that each
 add a case touch no line in common. `scoreboard.json` and the block in `../README.md`
-are written by the push job on master (the `derive` job of `.github/workflows/busty.yml`), which
+are written by the push job on master (the `derive` workflow (`.github/workflows/derive.yml`)), which
 measures master, raises the rungs to what it measured and commits all three files
 together — a branch that regenerates them is the conflict this arrangement removes,
 and `scripts/check_derived.py` fails a branch that touches them.
@@ -406,7 +406,7 @@ entry whose case starts passing is stale and fails the gate.
 
 `--write` is the scheduled writer's: it runs the corpus, writes
 `scoreboard.json`, raises `floor.json`'s rungs to what it measured and re-renders the
-block, in one commit (the `derive` job of `.github/workflows/busty.yml`). Without `--as-writer`
+block, in one commit (the `derive` workflow (`.github/workflows/derive.yml`)). Without `--as-writer`
 it exits 2 before measuring anything and names the writer, because a branch that
 regenerates these files is exactly the copy of a number that two branches then
 conflict over. A branch adds its case and states no count.
