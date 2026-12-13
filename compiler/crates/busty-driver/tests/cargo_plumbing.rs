@@ -1034,6 +1034,48 @@ fn item_rows_are_named_the_way_rustdoc_names_them() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A fence's leading `#![…]` lines are the *crate's* attributes: rustdoc hoists
+/// them above the program it generates, so `#![allow(unused_variables)]` at the top
+/// of a fence applies to the wrapper and is not a statement the parser has to read.
+/// Measured on rustdoc 1.99: the fence runs and reports `ok`. An inner attribute
+/// *after* a statement is rustc's error in both stages — rustdoc says "an inner
+/// attribute is not permitted in this context" and this build's parser says the
+/// attribute's brackets are unexpected, one sentence apart on the same refusal.
+#[test]
+fn a_crate_attribute_at_the_top_of_a_fence_is_hoisted() {
+    let dir = scratch("doctest-inner-attribute");
+    std::fs::create_dir_all(dir.join("out")).expect("an output directory");
+    std::fs::write(
+        dir.join("a.rs"),
+        "/// ```\n\
+         /// #![allow(unused_variables)]\n\
+         /// fn ignored(v: i64, w: i64) -> i64 { v }\n\
+         /// assert_eq!(ignored(1, 2), 1);\n\
+         /// ```\n\
+         pub fn leading() {}\n\
+         \n\
+         /// ```\n\
+         /// let x = 1;\n\
+         /// #![allow(unused_variables)]\n\
+         /// assert_eq!(x, 1);\n\
+         /// ```\n\
+         pub fn trailing() {}\n",
+    )
+    .expect("the crate");
+    let (code, stdout, stderr) = run(&[
+        "--edition=2024".as_ref(),
+        "--test".as_ref(),
+        dir.join("a.rs").as_os_str(),
+        "--test-run-directory".as_ref(),
+        dir.as_os_str(),
+    ]);
+    assert_eq!(code, Some(1), "the trailing attribute is a refusal, so the stage fails:\n{stdout}{stderr}");
+    assert!(stdout.contains(" - leading (line 1) ... ok"), "a hoisted crate attribute leaves the fence passing:\n{stdout}");
+    assert!(stdout.contains(" - trailing (line 8) ... FAILED"), "and one written after a statement is refused:\n{stdout}");
+    assert!(stdout.contains("test result: FAILED. 1 passed; 1 failed"), "the summary counts both:\n{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Compile one dependency exactly as cargo does, and answer the archive a
 /// dependent is handed.
 fn compile_dependency(dir: &std::path::Path, source: &str) -> PathBuf {
@@ -1436,5 +1478,56 @@ fn a_main_return_type_rustc_refuses_is_refused_with_its_sentence() {
     ]);
     assert_eq!(code, Some(1), "an error that is not `Debug` cannot be reported:\n{stderr}");
     assert!(stderr.contains("the trait bound `NoDebug: Debug` is not satisfied"), "and the bound is named:\n{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A fence that divides by zero is a *failed* fence, and both stages say so:
+/// rustdoc compiles doctests under the deny-by-default `unconditional_panic` lint
+/// and does **not** cap it — `cargo test --doc` prints `error: this operation will
+/// panic at runtime` and `Couldn't compile the test` on rustc 1.99 — and this stage
+/// refuses the fence with the same sentence under `BUSTY003`, its name for that
+/// lint (`conformance/corpus/README.md`). Answering `ok` here would be a verdict
+/// about a program rustc never built.
+///
+/// Two neighbouring facts, so the next reader does not take this pin for more than
+/// it holds. **The lint is not reachable from a fence's attribute at all**: an inner
+/// attribute written in a snippet is a parse refusal here — `#![allow(..)]` alone,
+/// with no division in the fence, is `BUSTY002: expected square brackets` — and the
+/// stage refuses `-A` on its line outright (`-A` is "not a flag this doc-test stage
+/// understands", exit 2), because a flag that can change what a snippet means has
+/// to take effect or be named. So the two stages cannot be compared
+/// through that path: allowing the lint is a *compiler-level* observation, where
+/// rustc downgrades the error to a panic (exit 101, with a message) and this build
+/// traps with an illegal instruction (status 132, no message). Both fail, which is
+/// what this test holds. A crate-level `#![allow]` is accepted and emits nothing
+/// (measured on a file, where `1 / 0` is still `BUSTY003`), so a stage that hoists a
+/// fence's attributes — #473 — reaches the same refusal rather than a downgrade.
+#[test]
+fn a_fence_that_divides_by_zero_fails_in_both_stages() {
+    let dir = scratch("doctest-divide-by-zero");
+    std::fs::create_dir_all(dir.join("out")).expect("an output directory");
+    std::fs::write(
+        dir.join("z.rs"),
+        "/// ```\n\
+         /// let never: i64 = 1 / 0;\n\
+         /// let _ = never;\n\
+         /// ```\n\
+         pub fn zero() {}\n",
+    )
+    .expect("the crate");
+    let (code, stdout, stderr) = run(&[
+        "--edition=2024".as_ref(),
+        "--test".as_ref(),
+        dir.join("z.rs").as_os_str(),
+        "--test-run-directory".as_ref(),
+        dir.as_os_str(),
+    ]);
+    assert_eq!(code, Some(1), "the stage fails a fence it could not build:\n{stdout}{stderr}");
+    assert!(stdout.contains(" - zero (line 1) ... FAILED"), "a zero divisor is a failure, not a pass:\n{stdout}");
+    assert!(
+        stdout.contains("this operation will panic at runtime"),
+        "the refusal carries rustc's sentence for the lint:\n{stdout}"
+    );
+    assert!(stdout.contains("test result: FAILED. 0 passed; 1 failed"), "the summary counts it:\n{stdout}");
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -220,16 +220,58 @@ class StopClassification(unittest.TestCase):
         self.assertNotIn("did not run", problems[0])
         self.assertNotIn("under the %d kB floor" % h2h.MIN_PEAK_KB, problems[0])
 
-    def test_a_live_stub_is_flagged_whichever_fault_the_sampler_catches(self):
-        """The same verdict end to end, without pinning a branch a 1 ms process flips."""
+    def test_each_peak_fault_is_named_from_a_recorded_stream(self):
+        """The classifier's two peak faults, fed as a recorded stream, one row each.
+
+        `gate` is pure over the row, so the row is the input. A live stub that
+        exits 0 in under a millisecond is read at 4 kB, at 780 kB or not at all
+        depending on when the 1 ms sampler looked, so a test that runs the stub and
+        then asserts *which* fault it earned is racing its own instrument. This one
+        did, and it cost a pull request a merge slot on a busy runner: the stub
+        outlived the peak floor, `gate` correctly found nothing, and the assertion
+        read `AssertionError: 0 != 1 : []`. The two entries below are what those
+        samplings look like once recorded.
+        """
+        def arm(own, reported):
+            return {"reps": len(own), "exits": [0] * len(own), "peak_kb": reported,
+                    "process_hwm_kb": own, "process_peak_kb": reported}
+
+        stream = [
+            # Gone before any rep could read it: only `ru_maxrss` at fork survives,
+            # which is always above the floor and can never show a compile happened.
+            ("nothing read", [None, None], [13924, 13944], "not a measurement"),
+            # Read inside its own loader window: a dash before its text was mapped.
+            ("read too early", [4, 1016], [78000, 80100],
+             "under the %d kB floor" % h2h.MIN_PEAK_KB),
+        ]
+        for name, own, reported, expected in stream:
+            with self.subTest(name):
+                row = {"input": "stub-case", "status": "measured",
+                       "arms": {"rustc": arm([78000, 80100], [78000, 80100]),
+                                "bustc": arm(own, reported)}}
+                problems = [p for p in h2h.gate([row]) if "bustc" in p]
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn(expected, problems[0])
+
+    def test_a_live_stub_reaches_the_gate_without_pinning_which_fault(self):
+        """The sampling path end to end, asserting only what cannot race.
+
+        The live case may earn either peak fault, or none on a box that is busy
+        enough for the stub to outlive the floor. What is not a race: the row comes
+        out `measured`, both exits are 0, and `gate` returns verdicts over it rather
+        than raising. Anything stronger would be the defect this pair replaced.
+        """
         stub = _write(self.tmp, "stub-live", "exit 0\n")
         rows = self.measure([_case(self.tmp, "stub-live-case")], stub)
         self.assertEqual(rows[0]["status"], "measured")
         self.assertEqual(rows[0]["arms"]["bustc"]["exits"], [0, 0])
-        problems = [p for p in h2h.gate(rows) if "bustc" in p]
-        self.assertEqual(len(problems), 1, problems)
-        self.assertTrue("not a measurement" in problems[0]
-                        or "under the %d kB floor" % h2h.MIN_PEAK_KB in problems[0], problems[0])
+        self.assertTrue(rows[0]["arms"]["bustc"]["peak_kb"],
+                        "the run recorded a peak, measured or sampled")
+        verdict = h2h.gate(rows)
+        self.assertIsInstance(verdict, list)
+        for problem in verdict:
+            self.assertIsInstance(problem, str)
+            self.assertIn("stub-live", problem)
 
     def test_a_compiler_that_cannot_run_is_not_a_measurement(self):
         rows = self.measure([_case(self.tmp, "missing-case")],
