@@ -2307,7 +2307,12 @@ pub struct ArmTree {
 #[derive(Clone, Debug)]
 pub enum PatTree {
     Wild,
-    Binding { name: String, mutable: bool, span: Span },
+    /// A name, and how it is bound: `x` takes the value, `mut x` takes it into a
+    /// mutable binding, `ref x` borrows the place it is matched against, and
+    /// `ref mut x` borrows it mutably. `by_ref` carries the last two — `Some(false)`
+    /// for `ref x`, `Some(true)` for `ref mut x` — and `mutable` is the binding's
+    /// own mutability, which `ref mut x`'s reference does not give it.
+    Binding { name: String, mutable: bool, by_ref: Option<bool>, span: Span },
     /// `0`, `1`, `true`, `false`. Anything else is [`PatTree::Unsupported`].
     Literal(ExprTree),
     Variant { path: Vec<String>, path_span: Span, args: Vec<PatTree>, parens: bool },
@@ -8305,9 +8310,12 @@ fn pat_tree<S: SpanSource>(pat: &syn::Pat, lines: &S, file: FileId) -> PatTree {
     use syn::spanned::Spanned;
     match pat {
         syn::Pat::Wild(_) => PatTree::Wild,
-        syn::Pat::Ident(ident) if ident.subpat.is_none() && ident.by_ref.is_none() => PatTree::Binding {
+        syn::Pat::Ident(ident) if ident.subpat.is_none() => PatTree::Binding {
             name: ident.ident.to_string(),
             mutable: ident.mutability.is_some(),
+            // `ref mut x` is `by_ref` plus syn's `mutability`, which is the
+            // reference's, not the binding's.
+            by_ref: ident.by_ref.is_some().then(|| ident.mutability.is_some()),
             span: lines.span_of(ident.ident.span(), file),
         },
         syn::Pat::Lit(literal) => {
