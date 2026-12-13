@@ -8,6 +8,29 @@ on:
     # label, and without these types a label added to an already-pushed head
     # started no run at all — the full ladder was reachable by dispatch only.
     types: [opened, synchronize, reopened, labeled, unlabeled]
+  merge_group:
+    # The merge queue's event: a queued entry is checked on a synthesized
+    # `gh-readonly-queue/master/...` commit, not on the pull request's head, so a
+    # workflow that runs only on `pull_request` reports nothing there and the
+    # queue waits forever on the checks branch protection requires. Both of the
+    # required checks live in this file — branch protection wants `selftest` and
+    # `memory`, by name, and `scripts/derive_publish.py` records the remote
+    # refusing a push with "2 of 2 required status checks are expected" — so
+    # `selftest` (whose `if` reads only `github.event.action`) and `memory`
+    # (whose `if` is "not a push") already start on this event.
+    #
+    # A merge-queue entry is judged like a pull request, never like a landing: no
+    # lane here measures something a *landed* tree needs, and the batch is what
+    # the push run after it sees anyway. So the four measurement lanes that read
+    # "not a pull request" as "a landing" (`compat`, `codegen`, `benchmark`,
+    # `coverage`) exclude this event explicitly, `distance` is pull-request-shaped
+    # advisory work the landing re-measures a minute later, and the load-dependent
+    # sampler tests and the wide memory ladder are held to a pull request's shape
+    # — see each `if` and each expression that names `merge_group` beside
+    # `pull_request` below. What the entry proves is what the merge is gated on,
+    # and it proves it once for every pull request in the group instead of once
+    # per pull request.
+    types: [checks_requested]
   schedule:
     # 20:30 UTC is 02:00 IST: the ladder takes 11-30 minutes and asks for every
     # rung, so it runs when the fleet is quiet and no landing can cancel it.
@@ -644,7 +667,12 @@ jobs:
       # skipped on a pull request, so the merge bar keeps only verdicts that do
       # not depend on the load. The page gates that re-derive the published
       # numbers from the artifact run in both cases.
-      BUSTY_SAMPLER_TESTS: ${{ github.event_name != 'pull_request' && '1' || '' }}
+      #
+      # A merge-queue entry is a merge bar too, and the same coin flip would there
+      # eject the whole batch rather than redden one run — so it is held to the
+      # pull request's shape: the load-sensitive tests run on the landing that
+      # follows, where they already ran before the queue existed.
+      BUSTY_SAMPLER_TESTS: ${{ (github.event_name != 'pull_request' && github.event_name != 'merge_group') && '1' || '' }}
     steps:
       # Full history: the derived-file gate judges this branch against its merge
       # base, and a depth-1 checkout of a pull request's merge ref carries neither
@@ -1032,7 +1060,9 @@ jobs:
     # --locked` behind a recorder that only appends argv), so it runs here and
     # never on the device. Not on a pull request: nothing about the change is
     # decided by the inventory, and a fold should not pay for it.
-    if: github.event_name != 'pull_request'
+    # A merge-queue entry is a pull request's question asked again, not a landing's: none of
+    # these lanes decides the merge, and the push run that follows the landing measures them.
+    if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
     runs-on: ubuntu-24.04
     needs: selftest
     timeout-minutes: 90
@@ -1107,6 +1137,12 @@ jobs:
     # row that never arrives is better paid as no push row: the nightly schedule
     # and a dispatch own it, and `memory-ladder-row` says so in words, with the
     # sha of the last nightly it had.
+    #
+    # It does run on a merge-queue entry, and it has to: branch protection requires
+    # this check by name, so a queue that skipped it would wait on a check that never
+    # reports — the stall this trigger exists to avoid. What it costs there is the
+    # pull request's ladder (`TIERS`), measured once for a batch of up to five
+    # entries rather than once per entry.
     if: github.event_name != 'push'
     # No `needs`: this job reads rustc and the bench crates, not the compiler this
     # repository builds, so it starts with `build` instead of behind it.
@@ -1135,7 +1171,12 @@ jobs:
       # The rungs a pull request skipped are in the job summary and in a step
       # annotation naming them, and the artifact carries the fraction, so a 10k
       # row is never read as a 500k one.
-      TIERS: ${{ github.event.inputs.tiers || (github.event_name == 'pull_request' && '10k' || '') }}
+      #
+      # A merge-queue entry is the third case, and it takes the pull request's
+      # ladder: `memory` is a required check, so the queue cannot be served without
+      # it, and an empty `TIERS` here would put the 11-30 minute nightly climb in
+      # front of every batch instead of the two rungs a merge is judged on.
+      TIERS: ${{ github.event.inputs.tiers || ((github.event_name == 'pull_request' || github.event_name == 'merge_group') && '10k' || '') }}
     # Above the sum of the budgets the driver hands out: 4 tiers x 1800 s + the
     # 120 s floor is 122 min, and a job cancelled by its own timeout writes no
     # gate.json, so the exit-3 contract would never be reachable.
@@ -1245,9 +1286,9 @@ jobs:
           # label, where the row is the named timeout it should be, and a wall
           # long enough to measure the tier is a separate decision from the lane.
           HEAD_TIERS: ${{ inputs.tiers || (contains(github.event.pull_request.labels.*.name, 'heavy') && '10k,100k' || '10k') }}
-          PORTABLE_RUNGS: ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'heavy') && '2k' || '2k,20k' }}
-          REPS: ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'heavy') && '1' || '3' }}
-          WARMUP: ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'heavy') && '0' || '1' }}
+          PORTABLE_RUNGS: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && !contains(github.event.pull_request.labels.*.name, 'heavy') && '2k' || '2k,20k' }}
+          REPS: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && !contains(github.event.pull_request.labels.*.name, 'heavy') && '1' || '3' }}
+          WARMUP: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && !contains(github.event.pull_request.labels.*.name, 'heavy') && '0' || '1' }}
 
       - name: Scale the ratio, and say which side grows with the input
         # The question the head-to-head above leaves open: the ratio was 4.41x at
@@ -1710,7 +1751,9 @@ jobs:
           if [ -f memory/tier/summary.md ]; then cat memory/tier/summary.md >> "$GITHUB_STEP_SUMMARY"; fi
 
   codegen:
-    if: github.event_name != 'pull_request'
+    # A merge-queue entry is a pull request's question asked again, not a landing's: none of
+    # these lanes decides the merge, and the push run that follows the landing measures them.
+    if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
     runs-on: ubuntu-24.04
     needs: selftest
     timeout-minutes: 180
@@ -1780,7 +1823,9 @@ jobs:
 
 
   benchmark:
-    if: github.event_name != 'pull_request'
+    # A merge-queue entry is a pull request's question asked again, not a landing's: none of
+    # these lanes decides the merge, and the push run that follows the landing measures them.
+    if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
     runs-on: ubuntu-24.04
     needs: selftest
     steps:
@@ -1847,7 +1892,9 @@ jobs:
           { echo '### busty'; echo '```'; cat summary.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
   coverage:
-    if: github.event_name != 'pull_request'
+    # A merge-queue entry is a pull request's question asked again, not a landing's: none of
+    # these lanes decides the merge, and the push run that follows the landing measures them.
+    if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
     runs-on: ubuntu-24.04
     needs: selftest
     # One crate per case, cargo check to metadata only. GitHub bills a 2-core
@@ -1912,6 +1959,11 @@ jobs:
     # is only that the attempt measured something. Hosted rather than the box
     # because the reference arm compiles the tree with rustc, which is the one
     # thing here that costs a minute.
+    #
+    # Not on a merge-queue entry: it is not a required check, and a lane that only
+    # reports is a lane that can eject a batch for a reason no merge waited on. The
+    # push run measures the landed tree a minute after the queue writes it.
+    if: github.event_name != 'merge_group'
     runs-on: ubuntu-24.04
     needs: build
     timeout-minutes: 30
