@@ -3947,7 +3947,19 @@ impl Resolution {
                 Ty::Adt(def) => Some(Ty::Ref { def, mutable }),
                 Ty::App(id) => Some(Ty::AppRef { app: id, mutable }),
                 Ty::Param(index) => Some(Ty::ParamRef { index, mutable }),
-                other => ElemTy::of(other).map(|elem| Ty::PrimRef { elem, mutable }),
+                other => match ElemTy::of(other) {
+                    Some(elem) => Some(Ty::PrimRef { elem, mutable }),
+                    // `&T` at `T = String` / `T = Vec<u8>` is the `RefTo` row a
+                    // written `&String` resolves to. `subst_shape` already
+                    // answers this pair this way; only this spelling of the same
+                    // substitution left the reference unbuildable, which made
+                    // `fn need<T>(x: &T)` impossible to instantiate at the two
+                    // types a program is most likely to pass it.
+                    None if reference_pointee(other) => {
+                        Some(Ty::RefTo { pointee: store.intern_pointee(other), mutable })
+                    }
+                    None => None,
+                },
             },
             // `fn(T) -> T` under an instantiation is a different signature, so it
             // is substituted inside and interned as its own row. A closure and a

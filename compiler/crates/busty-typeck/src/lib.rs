@@ -3468,6 +3468,13 @@ impl<'a> Checker<'a> {
                     // the call is refused rather than instantiated wrongly.
                     Ty::PrimRef { elem, mutable: mutability } if mutability == mutable => elem.ty(),
                     Ty::Ptr(row) => *self.store.pointees.get(row as usize)?,
+                    // `&s` for a `String` and `&v` for a `Vec<T>` are references
+                    // whose pointee this build names — the `RefTo` row a written
+                    // `&String` already has — so `fn need<T>(x: &T)` called with
+                    // one binds `T` to the string or the vector, as rustc does.
+                    Ty::RefTo { pointee, mutable: mutability } if mutability == mutable => {
+                        *self.store.pointees.get(pointee as usize)?
+                    }
                     _ => return None,
                 };
                 match self.generic[var as usize].0 {
@@ -3824,13 +3831,30 @@ impl<'a> Checker<'a> {
                         return Ok(self.representative(ty));
                     }
                 }
+                // A borrow of a container where the position wants the view it
+                // derefs to (`f(&s)` for `fn f(x: &str)`, `f(&v)` for
+                // `fn f(x: &[T])`): the reference keeps its own type here so
+                // `coerce` builds the view from the place it names. Reading the
+                // coercion into the borrow is what left a `&T` parameter with no
+                // referent to bind.
+                if let Ty::RefTo { pointee, .. } = self.representative(ty) {
+                    let pointee = self.store.pointee_of(pointee).map(|inner| self.representative(inner));
+                    let converts = match (self.representative(expected), pointee) {
+                        (Ty::Str, Some(Ty::String)) => true,
+                        (Ty::Slice { elem: want, mutable: false }, Some(Ty::Vec { elem: got })) => want == got,
+                        _ => false,
+                    };
+                    if converts {
+                        return Ok(self.representative(ty));
+                    }
+                }
                 // The same position filled by an owned `String` (serde's build
                 // script writes one): the value keeps its own type here so
                 // `coerce` can build the byte view while it is still the text
                 // type it started as. `String: AsRef<[u8]>` too, and only that
                 // bound puts the view in reach.
                 if self.bytes_view_param
-                    && (self.representative(ty) == Ty::String || self.is_text_ty(ty))
+                    && (self.representative(ty) == Ty::String || self.is_text_ty(ty) || self.is_text_ref(ty))
                     && matches!(
                         self.representative(expected),
                         Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false }
@@ -4407,6 +4431,14 @@ impl<'a> Checker<'a> {
         }
         let pat = self.check_expr(arg, Some(Ty::Str))?;
         self.coerce(span, Ty::Str, pat)
+    }
+
+    /// A `&str` argument of a string method: a `&str`, a `String` or a reference
+    /// to one, which is the view `coerce` builds. The borrow of a `String` keeps
+    /// its referent now, so the position is what asks for the view.
+    fn str_arg(&mut self, arg: &ExprTree, span: Span) -> Result<TExpr, ()> {
+        let value = self.check_expr(arg, Some(Ty::Str))?;
+        self.coerce(span, Ty::Str, value)
     }
 
     fn adt(&self, def: DefId) -> Option<AdtDef> {
@@ -6302,6 +6334,18 @@ self.is_place(base)
         _ => None,
     };
     if let Some((pointee_ty, _)) = derefed {
+        // A borrow of a text value formats as the view it derefs to. Reading the
+        // pointee as the owned string instead formatted a value the reference does
+        // not own — and dropped it, so `println!("{}", &s)` freed `s` twice.
+        if matches!(self.representative(ty), Ty::RefTo { .. }) {
+            if let Some(view) = self.text_view(span, arg.clone()) {
+                out.push(match debug {
+                    true => TFmtPart::StrDebug(Box::new(view)),
+                    false => TFmtPart::Str(Box::new(view)),
+                });
+                return Ok(out);
+            }
+        }
         let inner = TExpr { ty: pointee_ty, span, kind: TExprKind::Deref(Box::new(arg)) };
         // `&&str`'s pointee is `&str` (`Ty::Str`): Deref of a `&str` value is
         // the text itself, which formats as `Str`/`StrDebug` below via the
@@ -6896,10 +6940,13 @@ self.is_place(base)
         }
         // Two pointers compare by address: each side is read as a `usize`
         // (`ptrtoint` at the backend), which is the comparison rustc makes
-        // for `==` on raw pointers and references alike.
+        // for `==` on raw pointers and references alike. A borrow of a text value
+        // is not one of them: `&a == &b` compares the two strings, which the text
+        // branch below builds.
         if matches!(op, BinOp::Eq | BinOp::Ne) {
             let pointerish = |ty: Ty| matches!(ty, Ty::RawPtr { .. } | Ty::Ptr(_) | Ty::PrimRef { .. } | Ty::RefTo { .. });
-            if pointerish(left_ty) && pointerish(right_ty) {
+            let text = self.is_text_ref(left_ty) || self.is_text_ref(right_ty);
+            if pointerish(left_ty) && pointerish(right_ty) && !text {
                 let as_usize = |value: TExpr| TExpr {
                     ty: Ty::Int(IntTy::Usize),
                     span: value.span,
@@ -6964,7 +7011,7 @@ self.is_place(base)
         let string_side = self.is_str_or_string(left_ty) || self.is_str_or_string(right_ty);
         let left_reference = self.refers_to_a_string(left_tree, &left);
         let right_reference = self.refers_to_a_string(right_tree, &right);
-        if op.is_comparison() && string_side && (ordered || left_reference || right_reference) {
+        if op.is_comparison() && string_side && ordered {
             // A side that is a reference to a `String` names itself from the
             // source: the checked type of an inline `&other` is the `&str` view
             // it reads as, and `String == &str` is a pair rustc accepts, so the
@@ -7010,6 +7057,11 @@ self.is_place(base)
             }
         }
         if op == BinOp::Add && left_ty == Ty::String {
+            // `s + &t`: rustc's `Add<&str> for String` takes the right side as a
+            // `&str`, and a borrow of another `String` is the view this position
+            // asks for — the coercion, not a second spelling of the operand.
+            let right = self.coerce(span, Ty::Str, right)?;
+            let right_ty = self.representative(right.ty);
             if right_ty != Ty::Str {
                 self.diags.error(
                     Code::TYPE_MISMATCH,
@@ -8401,7 +8453,7 @@ self.is_place(base)
         // script writes a `String` that way. A text view is the same two
         // words a byte slice is, so the view is retyped, never copied.
         if self.bytes_view_param && matches!(self.representative(expected), Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false }) {
-            if self.representative(found.ty) == Ty::String || self.is_text_ty(found.ty) {
+            if self.representative(found.ty) == Ty::String || self.is_text_ty(found.ty) || self.is_text_ref(found.ty) {
                 if let Some(view) = self.text_view(span, found.clone()) {
                     return Ok(TExpr { ty: expected, ..view });
                 }
@@ -8425,6 +8477,11 @@ self.is_place(base)
                     return Ok(call);
                 }
             }
+            // Nothing here is text: a `&[u8]` value (`fn f(x: &str)` called with
+            // one is rustc's E0308) and a borrow this build cannot view are the
+            // same answer. Answering the value unchanged handed the backend a
+            // type the position never had.
+            return self.mismatch(span, expected, self.representative(found.ty));
         }
         // `&OsString` where a `&OsStr` is wanted, and `&PathBuf` where a `&Path`
         // is: rustc's `Deref` impls, which this build does not declare. All four
@@ -8468,42 +8525,44 @@ self.is_place(base)
             (Ty::Slice { elem: want, mutable: false }, Ty::Slice { elem: got, mutable: true }) if want == got => {
                 Ok(TExpr { ty: expected, ..found })
             }
-            // `&[T; N]` / `&mut [T; N]` where `&[T]` is wanted: a written array
-            // reference is one word over the array (a `RefTo`), a slice is two,
-            // so this is a real conversion — the `MakeSlice` a bare `&arr`
-            // already builds, taken from the place the value names.
-            (Ty::Slice { elem: want, mutable: false }, Ty::RefTo { pointee, mutable: _ }) => {
+            // `&[T; N]` / `&mut [T; N]` and `&Vec<T>` where a slice is wanted: a
+            // reference is one word and a slice is two, so this is a real
+            // conversion — the `MakeSlice` a bare `&arr` already builds, taken from
+            // the place the value names. `&v` reaches it because the borrow keeps
+            // the vector as its referent (`f(&v)` for `fn f(x: &[T])`); an array's
+            // length is its type's and a vector's is its own, which is the `len` 0
+            // `MakeSlice` reads at runtime.
+            (Ty::Slice { elem: want, mutable: want_mut }, Ty::RefTo { pointee, mutable: got_mut }) if !want_mut || got_mut => {
                 let pointee = self.representative(self.store.pointee_of(pointee).unwrap_or(Ty::Unit));
-                match pointee {
-                    Ty::Array { elem: got, len } if got == want => {
-                        // A `TempRef` (a byte literal's slot): the slot only
-                        // exists in MIR, so the conversion rides the
-                        // `TempRef` itself, which MIR lowers to the slice
-                        // when the value's type is one.
-                        if matches!(found.kind, TExprKind::TempRef { .. }) {
-                            return Ok(TExpr { ty: expected, span, ..found });
-                        }
-                        let place = match &found.kind {
-                            TExprKind::Local(local) => TPlace {
-                                local: *local,
-                                projections: vec![TProjection::Deref],
-                            },
-                            TExprKind::Read { place } => {
-                                let mut place = place.clone();
-                                place.projections.push(TProjection::Deref);
-                                place
-                            }
-                            TExprKind::Borrow { place, .. } => place.clone(),
-                            _ => return self.mismatch(span, expected, self.representative(found.ty)),
-                        };
-                        Ok(TExpr {
-                            ty: expected,
-                            span,
-                            kind: TExprKind::MakeSlice { place, mutable: false, elem: want, len },
-                        })
-                    }
-                    _ => Ok(found),
+                let len = match pointee {
+                    Ty::Array { elem: got, len } if got == want => len,
+                    Ty::Vec { elem } if elem == want => 0,
+                    _ => return Ok(found),
+                };
+                // A `TempRef` (a byte literal's slot): the slot only exists in
+                // MIR, so the conversion rides the `TempRef` itself, which MIR
+                // lowers to the slice when the value's type is one.
+                if matches!(found.kind, TExprKind::TempRef { .. }) {
+                    return Ok(TExpr { ty: expected, span, ..found });
                 }
+                let place = match &found.kind {
+                    TExprKind::Local(local) => TPlace {
+                        local: *local,
+                        projections: vec![TProjection::Deref],
+                    },
+                    TExprKind::Read { place } => {
+                        let mut place = place.clone();
+                        place.projections.push(TProjection::Deref);
+                        place
+                    }
+                    TExprKind::Borrow { place, .. } => place.clone(),
+                    _ => return self.mismatch(span, expected, self.representative(found.ty)),
+                };
+                Ok(TExpr {
+                    ty: expected,
+                    span,
+                    kind: TExprKind::MakeSlice { place, mutable: want_mut, elem: want, len },
+                })
             }
             // A `&str` is the same two words a `&[u8]` slice is, so it passes where
             // a slice of bytes is wanted: `core::fmt`'s own `write_str` takes the
@@ -8650,6 +8709,15 @@ self.is_place(base)
             // `&str` is the one text type this build spells as itself.
             Ty::Str => Some((TextKind::Str, true)),
             Ty::String => Some((TextKind::String, false)),
+            // `&s` on a `String`: rustc's table has the borrowed pair
+            // (`&String == &String`, through the blanket impl for references) and
+            // none for `String == &String`, which is what `borrows_owned` below
+            // reads this flag for.
+            Ty::RefTo { pointee, .. } => match self.store.pointee_of(pointee).map(|inner| self.representative(inner)) {
+                Some(Ty::String) => Some((TextKind::String, true)),
+                Some(Ty::Adt(def)) => kind(def).map(|kind| (kind, true)),
+                _ => None,
+            },
             Ty::Ref { def, .. } => kind(def).map(|kind| (kind, true)),
             Ty::Adt(def) => kind(def).map(|kind| (kind, false)),
             _ => None,
@@ -8688,7 +8756,15 @@ self.is_place(base)
     /// `PartialEq<str> for String` and `PartialEq for String` compare, and the two
     /// `text_view` reads as a byte run.
     fn is_str_or_string(&self, ty: Ty) -> bool {
-        matches!(self.representative(ty), Ty::Str | Ty::String)
+        match self.representative(ty) {
+            Ty::Str | Ty::String => true,
+            // `&s` for a `String` is the reference its pointee names, and a
+            // comparison of one is the same byte comparison a `&str` operand's is.
+            Ty::RefTo { pointee, .. } => {
+                matches!(self.store.pointee_of(pointee).map(|inner| self.representative(inner)), Some(Ty::String))
+            }
+            _ => false,
+        }
     }
 
     /// Whether one side of a comparison is a reference to a `String`, which rustc
@@ -8719,6 +8795,15 @@ self.is_place(base)
         }
     }
 
+    /// Whether `ty` is a reference to a text type or to a `String`: the `RefTo`
+    /// row a written `&s` has, whose pointee is the string the view reads.
+    fn is_text_ref(&self, ty: Ty) -> bool {
+        let Ty::RefTo { pointee, .. } = self.representative(ty) else { return false };
+        let Some(inner) = self.store.pointee_of(pointee) else { return false };
+        let inner = self.representative(inner);
+        inner == Ty::String || self.is_text_ty(inner)
+    }
+
     /// A `&str` view of a value of one of the text types — or of a `String`, or of
     /// a `&str` itself, which is already one. `None` is a type that has no text to
     /// show, and the caller's own refusal is what reports it.
@@ -8744,6 +8829,33 @@ self.is_place(base)
                     kind: TExprKind::StrViewOf { value: Box::new(found), field: None },
                 }),
             },
+            // `&String` where a `&str` is wanted (`push_str(&s)`, `s == &t`,
+            // `println!("{}", &s)`): the reference is one word over the string, so
+            // the view is the same two words read through it. `None` for a
+            // reference with no place of its own (`id(&s)`), which the caller
+            // reports as the refusal it is rather than viewing a value it cannot
+            // name.
+            Ty::RefTo { pointee, .. } => {
+                let pointee = self.representative(self.store.pointee_of(pointee)?);
+                let mut place = match &found.kind {
+                    TExprKind::Borrow { place, .. } => place.clone(),
+                    TExprKind::Local(local) => TPlace { local: *local, projections: vec![TProjection::Deref] },
+                    TExprKind::Read { place } => {
+                        let mut place = place.clone();
+                        place.projections.push(TProjection::Deref);
+                        place
+                    }
+                    _ => return None,
+                };
+                match pointee {
+                    Ty::String => Some(TExpr { ty: Ty::Str, span, kind: TExprKind::StringView { base: place, bytes: false } }),
+                    Ty::Adt(def) if self.is_text_def(def) => {
+                        place.projections.push(TProjection::Field(0));
+                        Some(TExpr { ty: Ty::Str, span, kind: TExprKind::StringView { base: place, bytes: false } })
+                    }
+                    _ => None,
+                }
+            }
             Ty::Adt(def) if self.is_text_def(def) => match place_of(&found) {
                 Some(mut place) => {
                     place.projections.push(TProjection::Field(0));
@@ -11183,8 +11295,8 @@ self.is_place(base)
                     return self.str_split(receiver_expr, &args[0], span);
                 }
                 if let ("replace", 2) = (name, args.len()) {
-                    let from = self.check_expr(&args[0], Some(Ty::Str))?;
-                    let to = self.check_expr(&args[1], Some(Ty::Str))?;
+                    let from = self.str_arg(&args[0], span)?;
+                    let to = self.str_arg(&args[1], span)?;
                     return Ok(TExpr {
                         ty: Ty::String,
                         span,
@@ -11362,8 +11474,8 @@ self.is_place(base)
                                 kind: TExprKind::StrViewOf { value: Box::new(receiver_expr), field: None },
                             },
                         };
-                        let from = self.check_expr(&args[0], Some(Ty::Str))?;
-                        let to = self.check_expr(&args[1], Some(Ty::Str))?;
+                        let from = self.str_arg(&args[0], span)?;
+                        let to = self.str_arg(&args[1], span)?;
                         return Ok(TExpr {
                             ty: Ty::String,
                             span,
@@ -11384,7 +11496,7 @@ self.is_place(base)
                         self.check_place_can_write(&place, span, false)?;
                         let pushed = match name {
                             "push_str" => {
-                                let value = self.check_expr(&args[0], Some(Ty::Str))?;
+                                let value = self.str_arg(&args[0], span)?;
                                 if self.representative(value.ty) != Ty::Str {
                                     self.diags.error(
                                         Code::TYPE_MISMATCH,
@@ -15107,6 +15219,18 @@ self.is_place(base)
                     let var = self.open_loop_binding(binding, elem.ty(), span, false);
                     TExprKind::ForVec { var, vec: Box::new(slice), body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
                 } else {
+                // `for x in &v`: the borrow keeps the vector as its referent now,
+                // and a vector borrowed in a loop's head is walked as its slice —
+                // the `MakeSlice` the borrow itself used to build. Building it here
+                // rather than at the borrow is what lets `&v` stay `&Vec<T>` for a
+                // `&T` parameter while a loop still reads its elements.
+                let slice = match self.representative(slice.ty) {
+                    Ty::RefTo { pointee, mutable } => match self.store.pointee_of(pointee).map(|ty| self.representative(ty)) {
+                        Some(Ty::Vec { elem }) => self.coerce(span, Ty::Slice { elem, mutable }, slice.clone())?,
+                        _ => slice.clone(),
+                    },
+                    _ => slice.clone(),
+                };
                 let elem = match self.representative(slice.ty) {
                     Ty::Slice { elem, mutable: false } => elem,
                     Ty::Slice { mutable: true, .. } => {
@@ -21322,38 +21446,32 @@ self.function_item_of(segments)
                             kind: TExprKind::MakeSlice { place, mutable: *mutable, elem, len },
                         });
                     }
-                    // `&v` is a slice too, and its length is the vector's own:
-                    // the fat pointer is built from the vector's words when the
-                    // program runs, so nothing here fixes a length.
-                    Ty::Vec { elem } => {
+                    // `&v` on a vector is rustc's `&Vec<T>`: one word, the
+                    // vector's address. The `&[T]` a slice parameter wants is the
+                    // coercion `coerce` builds from this borrow's place, so the
+                    // referent is not thrown away where nothing asked for a slice
+                    // (`f(&v)` for `f<T>(x: &T)` is `T = Vec<T>`, as rustc infers).
+                    Ty::Vec { .. } => {
                         if *mutable {
                             self.check_place_can_write(&place, inner.span, false)?;
                         }
-                        let ty = self.expect(span, Ty::Slice { elem, mutable: *mutable }, expected)?;
-                        return Ok(TExpr {
-                            ty,
-                            span,
-                            kind: TExprKind::MakeSlice { place, mutable: *mutable, elem, len: 0 },
-                        });
+                        let borrowed = Ty::RefTo { pointee: self.store.intern_pointee(referent), mutable: *mutable };
+                        let ty = self.expect(span, borrowed, expected)?;
+                        return Ok(TExpr { ty, span, kind: TExprKind::Borrow { place, mutable: *mutable } });
                     }
-                    // `&s` on a `String`: rustc's type is `&String`, and the
-                    // places that name it are its `Deref` target — a `&str`. This
-                    // build has no reference to a built-in string type, so the
-                    // borrow is read as the view, which is what every caller does
-                    // with one. A `&mut String` would be a place behind a pointer
-                    // and is refused by name rather than given a write it cannot
-                    // carry.
+                    // `&s` on a `String` is rustc's `&String` — a reference to the
+                    // string, not its `&str` view. The view is a choice the
+                    // position makes (`coerce` builds it where a `&str` is
+                    // wanted); reading the borrow as the view would leave a
+                    // `&T` parameter nothing to bind and lose the referent for
+                    // every caller that did not ask for one.
                     Ty::String => {
                         if *mutable {
-                            refusal(
-                                self.diags,
-                                span,
-                                "a `&mut String` (this build has no reference to a `String`; `as_str` reads one)",
-                            );
-                            return Err(());
+                            self.check_place_can_write(&place, inner.span, false)?;
                         }
-                        let ty = self.expect(span, Ty::Str, expected)?;
-                        return Ok(TExpr { ty, span, kind: TExprKind::StringView { base: place, bytes: false } });
+                        let borrowed = Ty::RefTo { pointee: self.store.intern_pointee(referent), mutable: *mutable };
+                        let ty = self.expect(span, borrowed, expected)?;
+                        return Ok(TExpr { ty, span, kind: TExprKind::Borrow { place, mutable: *mutable } });
                     }
                     // A place whose instantiation is still open: the borrow's type
                     // is settled when the body is finalised and the arguments are
