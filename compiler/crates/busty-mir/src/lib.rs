@@ -1267,13 +1267,37 @@ impl Builder<'_> {
                 // the bytes are out. Reading a binding through the move-clearing
                 // path here cleared its drop flag and leaked the value.
                 TFmtPart::Call { callee, expr: value, ret, .. } => {
-                    let (operand, holder) = self.lower_fmt_argument(value)?;
-                    let reference = self.borrow_adt(operand, value.ty)?;
+                    // A reference formats as its pointee (`&&str` is a `&str`), and
+                    // the pointee is read through the reference before it is
+                    // formatted. `fmt` borrows its receiver, so when the reference
+                    // names a place the borrow takes the pointee's own address:
+                    // copying the pointee out first would hand `fmt` a second owner
+                    // of whatever the pointee holds, and the statement's release of
+                    // that copy would free what the original still owns.
+                    let reference = match (&value.kind, value.ty) {
+                        (TExprKind::Deref(inner), Ty::Adt(def)) if self.is_place_expr(inner) => {
+                            let mut place = self.receiver_place(inner)?.0;
+                            place.projections.push(Projection::Deref);
+                            let reference = self.temp(Ty::Ref { def, mutable: false });
+                            self.assign(reference, Rvalue::Borrow(place));
+                            Operand::Copy(reference)
+                        }
+                        (TExprKind::Read { place }, Ty::Adt(def)) => {
+                            let place = self.place(place);
+                            let reference = self.temp(Ty::Ref { def, mutable: false });
+                            self.assign(reference, Rvalue::Borrow(place));
+                            Operand::Copy(reference)
+                        }
+                        _ => {
+                            let (operand, holder) = self.lower_fmt_argument(value)?;
+                            if let Some(local) = holder {
+                                pending.push(PendingDrop::Value(local));
+                            }
+                            self.borrow_adt(operand, value.ty)?
+                        }
+                    };
                     let result = self.temp(*ret);
                     self.assign(result, Rvalue::Call { callee: Callee::Func(*callee), args: vec![reference, formatter] });
-                    if let Some(local) = holder {
-                        pending.push(PendingDrop::Value(local));
-                    }
                 }
             }
         }
@@ -2234,7 +2258,10 @@ impl Builder<'_> {
                 // assignment wrote. Dropping in place instead would let the
                 // enclosing value's glue release the old value a second time as the
                 // panic unwinds, which is a drop of memory that is already gone.
-                if owns_something(self.store, value_ty) {
+                if owns_something(self.store, value_ty)
+                    || owns_buffer(value_ty)
+                    || option_owns(self.store, value_ty)
+                {
                     let old = self.temp(value_ty);
                     self.assign(old, Rvalue::Read(place.clone()));
                     self.emit(Statement::Store { place, value });
@@ -2632,6 +2659,36 @@ impl Builder<'_> {
                 let index = self.lower_expr(index)?;
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Index { base: self.place(base), index });
+                Ok(Operand::Copy(temp))
+            }
+            // `vec![1, 2][0]`: the base is a value, so it takes a temporary place for
+            // the statement — the same slot `Len` materialises its receiver into — and
+            // the read is the one an index of a place already is.
+            TExprKind::IndexTemporary { base, index } => {
+                let value = self.lower_expr(base)?;
+                let held = self.temp(base.ty);
+                self.assign(held, Rvalue::Use(value));
+                // Only a value the statement built is released here: a read of storage is
+                // a copy of that storage's words, and releasing a copy frees what the
+                // storage still owns.
+                let from_storage = matches!(
+                    base.kind,
+                    TExprKind::Local(_)
+                        | TExprKind::Read { .. }
+                        | TExprKind::ReadField { .. }
+                        | TExprKind::DerefRead { .. }
+                        | TExprKind::BoxTake { .. }
+                );
+                if !from_storage && (owns_something(self.store, base.ty) || owns_buffer(base.ty) || option_owns(self.store, base.ty)) {
+                    self.set_flag(held, true);
+                    self.temps.push(held);
+                }
+                let index = self.lower_expr(index)?;
+                let temp = self.temp(expr.ty);
+                self.assign(
+                    temp,
+                    Rvalue::Index { base: Place { local: held, projections: Vec::new() }, index },
+                );
                 Ok(Operand::Copy(temp))
             }
             TExprKind::IndexAssign { base, index, value } => {

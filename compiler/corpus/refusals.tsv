@@ -247,3 +247,4 @@ negative_literal_pattern.rs	BUSTY002	the integer literal `- 1` is not implemente
 iterator_fold_not_a_place.rs	BUSTY002	`fold` on a `Vec` that is not a place
 sync_rwlock_read_refused.rs	BUSTY002	a call to `RwLock::read`
 sync_rwlock_write_refused.rs	BUSTY002	a call to `RwLock::write`
+system_time_now_refused.rs	BUSTY002	a call to `SystemTime::now`

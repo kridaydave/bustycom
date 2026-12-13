@@ -710,8 +710,13 @@ pub mod core {
             pub fn flush(&mut self) {
                 loop {}
             }
-            pub fn write_str(&mut self, s: &str) {
-                loop {}
+            /// rustc's `Formatter::write_str` answers `fmt::Result`, and every
+            /// `Display`/`Debug` body in the ecosystem ends with it. It is source
+            /// rather than a leaf for that reason: the append is the leaf, and the
+            /// `Ok` is what a body hands back.
+            pub fn write_str(&mut self, s: &str) -> Result {
+                self.append(s.as_bytes());
+                Result::Ok(())
             }
             pub fn write_int(&mut self, v: i64) {
                 loop {}
@@ -5821,7 +5826,11 @@ fn lower(s: &mut Session, items: &mut [ItemTree]) {
             }
             ItemData::Trait(tree) => {
                 // A trait declares names and promises bodies it has none of: the
-                // def row carries its span, and registration reads the tree.
+                // def row carries its span, and registration reads the tree. A
+                // method the declaration *did* give a body is an item like any
+                // other — a def of its own and a body the item pass checks per
+                // instantiation, exactly as a generic function's — because an
+                // impl may leave it out and the call then runs this body.
                 let name = s.store.intern_str(&tree.name);
                 let def = s.store.add_def(DefRow {
                     span_lo: item.span.lo,
@@ -5832,6 +5841,36 @@ fn lower(s: &mut Session, items: &mut [ItemTree]) {
                     parent: 0,
                 });
                 s.store.push_hir(HirNode { kind: hir_kind::OTHER_ITEM, span: item.span, def });
+                for method in &mut tree.methods {
+                    if !method.has_default {
+                        continue;
+                    }
+                    let name = s.store.intern_str(&method.f.name);
+                    let method_def = s.store.add_def(DefRow {
+                        span_lo: method.f.name_span.lo,
+                        file: method.f.name_span.file,
+                        name,
+                        kind: def_kind::METHOD,
+                        sig: sig_bits(&method.f),
+                        parent: def,
+                    });
+                    s.store.push_hir(HirNode { kind: hir_kind::FN_ITEM, span: item.span, def: method_def });
+                    let mut params = Vec::with_capacity(method.f.params.len() + 1);
+                    if method.f.receiver.is_some() {
+                        params.push(ParamName {
+                            name: "self".to_owned(),
+                            mutable: true,
+                            span: method.f.receiver.map(|receiver| receiver.span).unwrap_or(item.span),
+                        });
+                    }
+                    params.extend(method.f.params.iter().map(|param| ParamName {
+                        name: param.name.clone(),
+                        mutable: param.mutable,
+                        span: param.span,
+                    }));
+                    let scope = item.scope.clone();
+                    lower_body(s, method_def, &mut method.f, params, scope);
+                }
             }
             ItemData::Impl(tree) => {
                 // One row for the block, then one def and one body per method:
