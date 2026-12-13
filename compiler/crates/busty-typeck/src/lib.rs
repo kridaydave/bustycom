@@ -21009,7 +21009,7 @@ self.is_place(base)
         // the shape would leak one buffer per entry alive at drop. A vector value is
         // refused above for the same reason, and a struct holding one is refused
         // here.
-        if matches!(self.representative(value), Ty::Adt(def) if self.adt_owns_a_read_value(def)) {
+        if matches!(self.representative(value), Ty::Adt(def) if self.owns_a_read_value(Ty::Adt(def))) {
             refusal(
                 self.diags,
                 span,
@@ -21090,7 +21090,7 @@ self.is_place(base)
             refusal(self.diags, span, &format!("a `BTreeMap` of `{}` values (a map's value is a number, a bool, a char, a struct or an enum here)", self.shown(value)));
             return Some(Err(()));
         }
-        if matches!(self.representative(value), Ty::Adt(def) if self.adt_owns_a_read_value(def)) {
+        if matches!(self.representative(value), Ty::Adt(def) if self.owns_a_read_value(Ty::Adt(def))) {
             refusal(self.diags, span, &format!("a `BTreeMap` of `{}` values (a value that owns a buffer needs element glue this build does not have)", self.shown(value)));
             return Some(Err(()));
         }
