@@ -439,7 +439,7 @@ pub enum TExprKind {
     /// `[1, 2][0]` — rather than a place. The value takes a temporary place for the
     /// length of the statement, which is the same slot `Len` materialises its
     /// receiver into, and the statement releases it where it ends.
-    IndexTemporary { base: Box<TExpr>, index: Box<TExpr> },
+    IndexTemporary { base: Box<TExpr>, index: Box<TExpr>, deref: bool },
     /// `base[index] = value`: the same bounds check, then the write.
     IndexAssign { base: TPlace, index: Box<TExpr>, value: Box<TExpr> },
     /// `arr.len()` / `slice.len()`: the length as a `usize`, of the receiver's
@@ -1524,7 +1524,7 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(value);
         }
         TExprKind::ReadField { base, .. } | TExprKind::DerefRead { base, .. } => shift_expr(base),
-        TExprKind::IndexTemporary { base, index } => {
+        TExprKind::IndexTemporary { base, index, .. } => {
             shift_expr(base);
             shift_expr(index);
         }
@@ -14673,7 +14673,16 @@ self.is_place(base)
     /// array and E0507 for a vector or a slice — because this read copies the element.
     fn check_index_of_temporary(&mut self, base: &ExprTree, index: &ExprTree, span: Span) -> Result<TExpr, ()> {
         let receiver = self.check_expr(base, None)?;
-        let sequence = self.representative(receiver.ty);
+        // `(&[10, 20, 30])[1]`: the base is a reference, and an index reads through
+        // it exactly as `(&a)[1]` reads through a place's reference.
+        let mut sequence = self.representative(receiver.ty);
+        let mut deref = false;
+        if let Ty::RefTo { pointee, .. } = sequence {
+            if let Some(inner @ (Ty::Array { .. } | Ty::Slice { .. } | Ty::Vec { .. })) = self.store.pointee_of(pointee) {
+                sequence = inner;
+                deref = true;
+            }
+        }
         let elem = match sequence {
             Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Vec { elem } => elem,
             other => {
@@ -14704,7 +14713,7 @@ self.is_place(base)
         Ok(TExpr {
             ty: elem.ty(),
             span,
-            kind: TExprKind::IndexTemporary { base: Box::new(receiver), index: Box::new(index) },
+            kind: TExprKind::IndexTemporary { base: Box::new(receiver), index: Box::new(index), deref },
         })
     }
 
@@ -24382,11 +24391,15 @@ self.function_item_of(segments)
                     // for `f(x: &[i64])`, and `let s: &[i64] = &[3, 9, 4];` — takes
                     // a slot like a literal does and is retyped as the slice, which
                     // `TempRef`'s lowering turns into the view's two words.
-                    let array = matches!(inner.kind, ExprKind::Array { .. } | ExprKind::Repeat { .. })
-                        && expected.is_some_and(|want| match self.representative(want) {
-                            Ty::Slice { elem, .. } => !self.owns_a_read_value(elem.ty()),
-                            _ => false,
-                        });
+                    // An array literal or a repeat gets the slot whether or not the
+                    // position names a slice: `&[10, 20, 30]` bound to a `let` is
+                    // rustc's temporary-lifetime extension, and `(&arr)[1]` reads it
+                    // inside the statement. What the slot may hold is the ownership
+                    // question the arm below asks, not the shape of the position —
+                    // an array of inert elements releases nothing, so nothing is lost
+                    // by the slot never being dropped, which is the whole reason the
+                    // gate is ownership and not depth.
+                    let array = matches!(inner.kind, ExprKind::Array { .. } | ExprKind::Repeat { .. });
                     let call_borrow = matches!(inner.kind, ExprKind::Call(_) | ExprKind::MethodCall(_))
                         && expected.is_some_and(|e| matches!(self.representative(e), Ty::Ref { .. } | Ty::AppRef { .. } | Ty::Dyn { .. } | Ty::RefTo { .. } | Ty::PrimRef { .. }));
                     if (self.temp_ref_ok || (!*mutable && (literal || array)) || matches!(inner.kind, ExprKind::StructLit { .. }) || call_borrow) && !through_read {
@@ -24430,7 +24443,15 @@ self.function_item_of(segments)
                             // predicate's, not this arm's.
                             Ty::Array { elem, .. } => match self.owns_a_read_value(elem.ty()) {
                                 true => None,
-                                false => Some(Ty::Slice { elem, mutable: *mutable }),
+                                // A position that names a slice gets the slice; any
+                                // other gets the array's own reference, which is the
+                                // shape `&a` of a place already produces and the one
+                                // `sequence_parts` reads a length and an element
+                                // through.
+                                false => Some(match expected.map(|want| self.representative(want)) {
+                                    Some(Ty::Slice { .. }) => Ty::Slice { elem, mutable: *mutable },
+                                    _ => Ty::RefTo { pointee: self.store.intern_pointee(referent), mutable: *mutable },
+                                }),
                             },
                             other => match ElemTy::of(other) {
                                 // `&y` where nothing has settled `y`'s width: rustc's
@@ -26702,7 +26723,7 @@ impl Finalize<'_> {
         }
         match &mut expr.kind {
             TExprKind::Str(_) | TExprKind::Unit => {}
-            TExprKind::IndexTemporary { base, index } => {
+            TExprKind::IndexTemporary { base, index, .. } => {
                 self.expr(base, false);
                 self.expr(index, false);
             }
