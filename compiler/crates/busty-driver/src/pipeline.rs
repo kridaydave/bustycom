@@ -3504,14 +3504,12 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                 };
                 let body = match parse_deferred_body(span.file, &src, span.lo, &s.cfgs, &mut s.diags) {
                     Some(body) => body,
-                    None => {
-                        s.diags.error(
-                            Code::NOT_BUILT,
-                            Span::DUMMY,
-                            format!("body {} does not re-read from its span: stripping and the item pass disagree", job.body),
-                        );
-                        return finish(s, inv, input_path.as_deref());
-                    }
+                    // The refusal is already the diagnostic: the body parser
+                    // named the program's own syntax at the byte that failed,
+                    // and a second error blaming the item pass would be this
+                    // compiler reporting its own reading of text it has the
+                    // span of.
+                    None => return finish(s, inv, input_path.as_deref()),
                 };
                 // The body's macros expand here, under the scope of the item
                 // that wrote them — the expansion the crate-wide pass used to
@@ -6260,7 +6258,7 @@ fn parse_deferred_body(file: FileId, slice: &str, base: u32, cfgs: &busty_syntax
             Err(_) => {}
         }
     }
-    let mut body = busty_syntax::parse_body_in(file, slice, cfgs, diags)?;
+    let mut body = busty_syntax::parse_body_in(file, slice, base, cfgs, diags)?;
     busty_syntax::rebase_body(&mut body, base);
     Some(body)
 }
@@ -8053,7 +8051,7 @@ mod tests {
         let span = slot.span.expect("a deferred body");
         let slice = &text[span.lo as usize..span.hi as usize];
         assert!(slice.starts_with('{') && slice.ends_with('}'), "the span is the body's braces: {slice:?}");
-        let mut body = busty_syntax::parse_body(span.file, slice, &mut s.diags).expect("the body re-reads");
+        let mut body = busty_syntax::parse_body(span.file, slice, span.lo, &mut s.diags).expect("the body re-reads");
         busty_syntax::rebase_body(&mut body, span.lo);
         let tail_lo = body.tail.as_ref().map(|tail| tail.span.lo).expect("`x * 2` is the tail");
         assert!(tail_lo > span.lo && tail_lo < span.hi, "the tail lands inside the file span, not the slice's");
