@@ -1539,10 +1539,13 @@ because they are runtime behaviour this layer deliberately does not implement:
     such method. `into_iter` moves a vector that is a *name* and is refused by name
     for a vector held in a field (`self.items.into_iter()`): moving one out of a
     field needs the field emptied, which this build has no place to do. `iter_mut`
-    and `enumerate` are refused by name instead of answered wrongly
-    (`refusals/iter_mut_item.rs`, `refusals/enumerate_item.rs`): the first because
-    an item is a copy a write would not reach the sequence through, the second
-    because a pair is a tuple, which this build has no type for. `zip`, `flat_map`,
+    is refused by name instead of answered wrongly (`refusals/iter_mut_item.rs`)
+    because an item is a copy a write would not reach the sequence through.
+    `enumerate` is answered: its item is the pair `(usize, T)`, interned like any
+    other tuple, and read by `.0` and `.1` or collected into a `Vec<(usize, T)>`.
+    What is still refused is *binding* the pair — a `for` pattern that destructures
+    it (`refusals/enumerate_item.rs`) — because a pair is what a `HashMap` iterates
+    and the loop's destructuring is its own surface. `zip`, `flat_map`,
     `fold`, `any`, `all`, `find` and `position` are not implemented.
 - **`Option`'s adapters, and `iter::once`, answer with vectors.** `o.filter(f)`
   answers an `Option`, `o.into_iter()` the vector of nought or one, `iter::once(x)`
