@@ -128,6 +128,14 @@ PUBLISHED = {
 # the floor — and leaves `compiler/corpus/floor.tsv` and its page untouched.
 MEASURED = {"conformance/scoreboard.json", "README.md"}
 
+# Two of the five are pages, and a page is not generated end to end: it carries prose a
+# branch writes (the corpus page says what the corpus tests explain; the README states
+# what the instrument does) around one rendered region. Naming the whole file made a
+# landing that added a sentence to that prose beside its code a publisher's hand edit —
+# #354 was refused on master for exactly that, after its own branch rule allowed it,
+# while the rule below judges the other three as generated wholesale.
+PAGES = {"README.md", "compiler/corpus/README.md"}
+
 # The regions that have a writer on master: one job re-renders them, so a branch
 # never carries one and the gate allows them to move only with their renderer. Every
 # other region in the repository is rendered by whoever re-measures its data (the
@@ -242,6 +250,20 @@ def produced_here(changes, allowed):
     return False
 
 
+def moved_regions(change):
+    """The rendered regions of one page that this change set moved, in name order.
+
+    The unit the whole rule is about: a block is generated, the sentences around it are
+    written. A region that appeared or disappeared moved too — removing a rendering by
+    removing its marker is a change to the page either way.
+    """
+    before = regions_of((change or {}).get("base_text") or "")
+    after = regions_of((change or {}).get("head_text") or "")
+    names = [name for name in after if name not in before or before[name][2] != after[name][2]]
+    names.extend(name for name in before if name not in after)
+    return sorted(names)
+
+
 def judged(changes, publisher=False, master_push=False):
     """The violations in one change set. Pure, so `--mutate` can feed it fictions.
 
@@ -262,19 +284,36 @@ def judged(changes, publisher=False, master_push=False):
     change, and neither carries an identity the rule needs — and then `published_problems`
     asks whether each of the five is what its generator produces. One of the five, or
     five plus a line of code, is the hand-written artifact this gate exists to refuse.
+
+    The two pages are counted where a *rendered region* in them moved (`PAGES`,
+    `moved_regions`): a landing that adds a sentence to the corpus page's prose beside its
+    code is a branch's ordinary work, which its own branch rule allows, and naming the
+    whole file refused it on master (#354). A hunk inside a region is the opposite case
+    and is named by region, because that block is the publisher's output.
     """
     problems = []
     if master_push:
-        touched = sorted(path for path in changes if path in PUBLISHED)
+        # The three wholly generated files, and the two pages whose region moved. A page
+        # the push only wrote prose in is not the publisher's file: nothing regenerates a
+        # sentence, and the branch rule says the same (a region moves only with its
+        # renderer).
+        regions = {path: moved_regions(changes[path]) for path in PAGES if path in changes}
+        touched = sorted(path for path in changes
+                         if path in PUBLISHED and (path not in PAGES or regions[path]))
         if touched:
             extra = sorted(path for path in changes if path not in PUBLISHED)
             missing = sorted(MEASURED - set(touched))
             if extra:
+                hand_edit = ""
+                if any(regions.values()):
+                    hand_edit = ("; %s moved a rendered region (%s), and a region is what its renderer writes"
+                                 % (", ".join(path for path in sorted(regions) if regions[path]),
+                                    ", ".join("`%s`" % name for path in sorted(regions) for name in regions[path])))
                 problems.append(
-                    "this push touches %d of the publisher's five files and also %d other path(s) (%s). The five "
+                    "this push touches %d of the publisher's five files and also %d other path(s) (%s)%s. The five "
                     "are written by scripts/derive_publish.py from its own measurement; a landing that carries a "
                     "line of code beside them is the hand-edited artifact this gate exists to refuse"
-                    % (len(touched), len(extra), ", ".join(extra[:6])))
+                    % (len(touched), len(extra), ", ".join(extra[:6]), hand_edit))
             elif missing:
                 problems.append(
                     "this push touches %d of the publisher's five files (%s) and not %s. A measurement rewrites "
@@ -1303,6 +1342,16 @@ def mutate():
         ("a push touching all five plus one code file", True,
          dict(published, **{"compiler/driver/src/main.rs": {"base_text": "fn old() {}\n",
                                                             "head_text": "fn new() {}\n"}}), False, True),
+        ("a landing that documents a page's prose beside its code", False,
+         dict({"compiler/corpus/README.md": {"base_text": "intro\n" + corpus_region + "a sentence\n",
+                                            "head_text": "intro\n" + corpus_region + "a longer sentence\n"},
+               "compiler/driver/src/main.rs": {"base_text": "fn old() {}\n", "head_text": "fn new() {}\n"}}),
+         False, True),
+        ("a landing that hand-edits a page's rendered region", True,
+         dict({"compiler/corpus/README.md": {"base_text": corpus_region,
+                                            "head_text": corpus_region.replace("\nx\n", "\ny\n")},
+               "compiler/driver/src/main.rs": {"base_text": "fn old() {}\n", "head_text": "fn new() {}\n"}}),
+         False, True),
     ]
     results = []
     for name, expected, change, *rest in cases:
