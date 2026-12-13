@@ -92,7 +92,7 @@ pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
         // words, the way it builds the checked sibling's payload.
         Intrinsic::StrFromUtf8Unchecked => &[],
         Intrinsic::EnvVar => &["getenv", "strlen"],
-        Intrinsic::EnvVarOs => &["getenv", "strlen"],
+        Intrinsic::EnvVarOs => &["getenv", "strlen", "malloc", "llvm.memcpy"],
         Intrinsic::ArgsOs => &["malloc", "strlen"],
         Intrinsic::SplitNext | Intrinsic::SplitPredNext => &[],
         Intrinsic::StrEq | Intrinsic::StrCmp => &["memcmp"],
@@ -740,8 +740,13 @@ pub fn emit(
         Intrinsic::EnvVarOs => {
             // `env::var_os` answers rustc's `Option<OsString>`: the variable's
             // bytes as an `OsString` — a `String` of them — or the empty option
-            // when it is not set. Nothing is copied, so the answer points into the
-            // environment, which outlives every program that asks.
+            // when it is not set.
+            //
+            // The bytes are copied. rustc's `var_os` hands back an `OsString` it
+            // owns, and this build's `OsString` is a `String`: a header pointing
+            // into the environment would have the value's own release call `free`
+            // on the process's storage, which is an invalid free the first time a
+            // drop reached it.
             let Ty::Option { .. } = dest_ty else {
                 return Err(format!("`env::var_os` into a `{}`", dest_ty.name()));
             };
@@ -756,6 +761,7 @@ pub fn emit(
             ir.push_str(&format!("  %{measured} = call i64 @strlen(ptr %{start})\n"));
             let length = temps.next();
             ir.push_str(&format!("  %{length} = select i1 %{missing}, i64 0, i64 %{measured}\n"));
+            let owned = copy_cstr(ir, temps, &format!("%{start}"), &format!("%{length}"));
             let option = item.llvm(dest_ty);
             ir.push_str(&format!("  store {option} zeroinitializer, ptr %l{}\n", dest.0));
             let (set_bb, join) = (temps.label(), temps.label());
@@ -767,7 +773,7 @@ pub fn emit(
             ir.push_str(&format!("  store i1 1, ptr %l{}\n", dest.0));
             let payload = temps.next();
             ir.push_str(&format!("  %{payload} = getelementptr i8, ptr %l{}, i64 8\n", dest.0));
-            ir.push_str(&format!("  store ptr %{start}, ptr %{payload}\n"));
+            ir.push_str(&format!("  store ptr {owned}, ptr %{payload}\n"));
             let len_at = temps.next();
             ir.push_str(&format!("  %{len_at} = getelementptr i8, ptr %{payload}, i64 8\n"));
             ir.push_str(&format!("  store i64 %{length}, ptr %{len_at}\n"));

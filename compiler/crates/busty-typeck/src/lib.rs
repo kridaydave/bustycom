@@ -10244,6 +10244,16 @@ self.is_place(base)
                 }
             }
         }
+        // A field read whose base is a place (`self.args`, `pair.label`): the
+        // argument is borrowed, so the place is read where it sits and handed to
+        // `fmt` as its address. Checking it as a value would copy an owning field,
+        // and the copy would release what the value it copied still holds. A
+        // dereference, and a field of a temporary (`make().label`), stay on the
+        // value path: neither names storage this scope owns.
+        if self.is_place(expr) && matches!(expr.kind, ExprKind::Field(_)) {
+            let (place, ty) = self.check_place(expr)?;
+            return Ok(TExpr { ty, span: expr.span, kind: TExprKind::Read { place } });
+        }
         self.check_expr(expr, None)
     }
 
@@ -12813,7 +12823,11 @@ self.is_place(base)
         let Some(layout) = self.res.layout(def) else { return false };
         for member in layout.members() {
             match member {
-                Ty::Vec { .. } | Ty::Option { .. } => return true,
+                // A `String`'s text is a buffer a struct's drop has to give back,
+                // and the map runtimes walk neither an element's nor a value's
+                // glue — so a value holding one is refused by name exactly where a
+                // value holding a `Vec` already is.
+                Ty::Vec { .. } | Ty::Option { .. } | Ty::String => return true,
                 Ty::Adt(inner) if self.adt_owns_a_buffer_at(inner, depth + 1) => return true,
                 _ => {}
             }
@@ -16282,7 +16296,32 @@ self.is_place(base)
         layout
             .variants
             .iter()
-            .any(|variant| variant.fields.iter().any(|field| self.owns_a_droppable(*field)))
+            .any(|variant| variant.fields.iter().any(|field| self.owns_a_droppable(*field) || self.holds_a_buffer(*field)))
+    }
+
+    /// Whether a value of this type holds an allocation a copy of it would name
+    /// twice: the buffer of a `String` or a `Vec`, a map's table, a box, and any
+    /// aggregate that holds one of them.
+    ///
+    /// This is the question a *copy* asks, and it is not [`Self::owns_a_droppable`]:
+    /// a `String` and a `Vec` are moved by this build where a binding gives one up
+    /// (`Statement::MoveVec` empties the place it came from), so reading one out of
+    /// a field or an element is a move and stays accepted. An aggregate holding one
+    /// is copied, because the move of a struct's field is BUST-273's cut and not
+    /// something this build lowers yet — so a read of one is refused by name
+    /// instead of lowered into a second owner of the same buffer.
+    fn holds_a_buffer(&self, ty: Ty) -> bool {
+        match self.representative(ty) {
+            Ty::String | Ty::Vec { .. } | Ty::Box(_) | Ty::Dyn { owned: true, .. } => true,
+            Ty::Adt(def) => self.adt_owns_a_buffer(def),
+            Ty::Tuple(index) => self
+                .store
+                .tuple_of(index)
+                .is_some_and(|elements| elements.iter().copied().any(|element| self.holds_a_buffer(element))),
+            Ty::Array { elem, .. } => self.holds_a_buffer(elem.ty()),
+            Ty::Option { elem } => self.holds_a_buffer(elem.ty()),
+            _ => false,
+        }
     }
 
     fn is_copy_ty(&self, ty: Ty) -> bool {
@@ -21703,6 +21742,25 @@ self.function_item_of(segments)
                 self.check_place_can_write(&base, span, true)?;
                 let index = self.check_expr(index, Some(Ty::Int(IntTy::Usize)))?;
                 let value = self.check_expr(value, Some(elem.ty()))?;
+                // The value is written into the slot and the binding it came from
+                // still owns it: this build copies where rustc moves, so a value
+                // that holds a buffer would be released twice — once by the slot's
+                // release and once by the temporary's own drop. A `String` and a
+                // `Vec` are given up properly by this build's move, so only an
+                // aggregate holding one is refused by name.
+                if matches!(self.representative(value.ty), Ty::Adt(_) | Ty::Tuple(_) | Ty::Array { .. })
+                    && self.holds_a_buffer(value.ty)
+                {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!(
+                            "writing a `{}` that owns a buffer into an index (`a[i] = …`): the value is copied into the slot and its own drop would release the same buffer",
+                            self.shown(value.ty)
+                        ),
+                    );
+                    return Err(());
+                }
                 (Ty::Unit, TExprKind::IndexAssign { base, index: Box::new(index), value: Box::new(value) })
             }
             ExprKind::StructLit(payload) => {

@@ -5449,6 +5449,12 @@ fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
         // elements are; the live elements' own glue is asked for inside the
         // release, one element at a time.
         Ty::Vec { .. } => true,
+        // A `String` owns the text buffer its first word names. A binding of one
+        // is released by `Statement::DropVec`, whose own path frees it; held as a
+        // field, a tuple's element or an array's element there is no binding to
+        // free it at, so its glue is this free and the end of the owner's scope is
+        // what runs it.
+        Ty::String => true,
         // A tuple releases the elements that own something, in order.
         Ty::Tuple(index) => item
             .tuples
@@ -5537,6 +5543,16 @@ fn adt_frees(item: &CodegenItem<'_>, def: DefId, seen: &mut Vec<DefId>) -> bool 
                 Ty::Box(_) => true,
                 Ty::Adt(inner) => adt_frees(item, inner, seen),
                 Ty::Vec { .. } => true,
+                // The text buffer a `String` owns is freed from this module's glue,
+                // so the module has to declare `free` even when its body allocates
+                // nothing and frees nothing of its own.
+                Ty::String => true,
+                Ty::Array { elem, len } => len > 0 && container_frees(item, elem.ty(), seen),
+                Ty::Option { elem } => container_frees(item, elem.ty(), seen),
+                Ty::Tuple(row) => item
+                    .tuples
+                    .get(row as usize)
+                    .is_some_and(|elements| elements.iter().copied().any(|element| container_frees(item, element, seen))),
                 _ => false,
             };
             if frees {
@@ -5545,6 +5561,22 @@ fn adt_frees(item: &CodegenItem<'_>, def: DefId, seen: &mut Vec<DefId>) -> bool 
         }
     }
     false
+}
+
+/// Whether a type held inside another one reaches a `free` of its own: the same
+/// walk as [`adt_frees`], over the types the store names rather than a layout.
+fn container_frees(item: &CodegenItem<'_>, ty: Ty, seen: &mut Vec<DefId>) -> bool {
+    match ty {
+        Ty::Box(_) | Ty::Vec { .. } | Ty::String => true,
+        Ty::Adt(inner) => adt_frees(item, inner, seen),
+        Ty::Array { elem, len } => len > 0 && container_frees(item, elem.ty(), seen),
+        Ty::Option { elem } => container_frees(item, elem.ty(), seen),
+        Ty::Tuple(row) => item
+            .tuples
+            .get(row as usize)
+            .is_some_and(|elements| elements.iter().copied().any(|element| container_frees(item, element, seen))),
+        _ => false,
+    }
 }
 
 /// Run a value's drop glue, given a pointer to it. A type with no glue emits
@@ -5635,6 +5667,20 @@ fn emit_drop(
                 "  call void @{}(ptr noundef {pointer})\n",
                 glues.shapes[at].symbol(item.prefix, at)
             ));
+        }
+        // A `String` held by something else: its first word is the text buffer, and
+        // the buffer goes back to the allocator where it sits. The header is then
+        // zeroed — the same empty state `emit_free` leaves — so a second release of
+        // this slot (a frame's unwind walk over a value whose glue already ran, a
+        // `Drop` statement and a cleanup agreeing) finds nothing rather than a
+        // buffer somebody else now owns.
+        Ty::String => {
+            let data_at = temps.next();
+            ir.push_str(&format!("  %{data_at} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {pointer}, i32 0, i32 0\n"));
+            let data = temps.next();
+            ir.push_str(&format!("  %{data} = load ptr, ptr %{data_at}\n"));
+            ir.push_str(&format!("  call void @free(ptr noundef %{data})\n"));
+            ir.push_str(&format!("  store {{ ptr, i64, i64 }} zeroinitializer, ptr {pointer}\n"));
         }
         // A struct or an enum: its glue is a function of its own, so a type that
         // contains a box of itself is a call and not a loop.
