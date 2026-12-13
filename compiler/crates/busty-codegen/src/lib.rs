@@ -9500,13 +9500,14 @@ fn fmt_runtime(used: &[Intrinsic], wide_int: bool) -> String {
     }
     // The spec leaves: one C function per value kind, each answering a heap block
     // holding the value laid out at the placeholder's flags, which its helper
-    // appends and frees. `busty_fmt_str_spec` is declared once for the three
+    // appends and frees. `busty_fmt_str_spec` is *declared* once here for the three
     // callers that reach it (`{:?}` of a string, a `String`'s debug form, and a
-    // spec'd `&str`); two declarations of one function in a module are not a
-    // redefinition, but one line is easier to read than three.
+    // spec'd `&str`), and its debug helper is *defined* once, in the debug block
+    // below — two `define`s of one symbol in a module is a redefinition the LLVM
+    // assembler rejects as an internal error, which the native parser had been
+    // quietly accepting.
     if has(Intrinsic::WriteStrDebug) || has(Intrinsic::WriteStringDebug) || has(Intrinsic::WriteStrSpec) {
         out.push_str("declare ptr @busty_fmt_str_spec(ptr, i64, ptr, ptr)\n");
-        out.push_str(FMT_WRITE_STR_DEBUG);
     }
     if has(Intrinsic::WriteIntSpec) {
         out.push_str("declare ptr @busty_fmt_i64_spec(i64, ptr, ptr)\n");
