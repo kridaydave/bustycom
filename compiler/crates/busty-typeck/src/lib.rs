@@ -17691,6 +17691,19 @@ self.is_place(base)
         }
     }
 
+
+/// Whether an expression reads a place rooted at the binding `name`: `s`,
+/// `s.field`, `s.field.other` are all reads of `s`, and a call, a literal or a
+/// temporary is not. It is the syntax-level question a field write asks before it
+/// releases the slot it is about to fill.
+    fn reads_local_named(&self, expr: &ExprTree, name: &str) -> bool {
+        match &expr.kind {
+            ExprKind::Path(payload) => payload.segments.len() == 1 && payload.segments[0] == name,
+            ExprKind::Field(payload) => self.reads_local_named(&payload.base, name),
+            _ => false,
+        }
+    }
+
     fn check_place(&mut self, expr: &ExprTree) -> Result<(TPlace, Ty), ()> {
         if let ExprKind::Path(payload) = &expr.kind {
             let segments = &payload.segments;
@@ -23452,9 +23465,30 @@ self.function_item_of(segments)
                         )
                     }
                     None => {
+                        let value_tree = value;
+                        let target_name = place.base.clone();
                         let (place, place_ty) = self.check_place_target(place)?;
                         let place_ty = self.representative(place_ty);
                         let value = self.check_expr(value, Some(place_ty))?;
+                        // `s.name = s.other` (and `s.name = s.name`): the write
+                        // copies a value out of the very holder it writes into, so
+                        // the old slot's release would free a buffer the new value
+                        // names, and a sibling field is left owning what the written
+                        // one now holds. rustc moves the value through a temporary
+                        // and forgets the source; this build has no per-field move
+                        // state, so the shape is refused by name rather than
+                        // lowered into a double free.
+                        if !place.projections.is_empty()
+                            && self.holds_a_buffer(place_ty)
+                            && self.reads_local_named(value_tree, &target_name)
+                        {
+                            refusal(
+                                self.diags,
+                                span,
+                                "a field write whose value is read from the same value (`s.name = s.other`, `s.name = s.name`)",
+                            );
+                            return Err(());
+                        }
                         if place.projections.is_empty() {
                             // A fresh value: the binding is no longer moved-out, and
                             // it holds one from here on. The reuse count a `Copy`-less

@@ -779,12 +779,16 @@ pub fn emit(
             ir.push_str(&format!("  %{measured} = call i64 @strlen(ptr %{start})\n"));
             let length = temps.next();
             ir.push_str(&format!("  %{length} = select i1 %{missing}, i64 0, i64 %{measured}\n"));
-            let owned = copy_cstr(ir, temps, &format!("%{start}"), &format!("%{length}"));
             let option = item.llvm(dest_ty);
             ir.push_str(&format!("  store {option} zeroinitializer, ptr %l{}\n", dest.0));
             let (set_bb, join) = (temps.label(), temps.label());
             ir.push_str(&format!("  br i1 %{missing}, label %{join}, label %{set_bb}\n"));
             ir.push_str(&format!("{set_bb}:\n"));
+            // The copy is made here and not before the branch: a variable that is
+            // not set answers `None`, and a buffer allocated for it would be the
+            // one byte per miss that a program polling an optional variable leaks
+            // forever.
+            let owned = copy_cstr(ir, temps, &format!("%{start}"), &format!("%{length}"));
             // The tag, then the payload at the offset its alignment puts it at: one
             // byte for the tag, then the eight-byte boundary a `String`'s first
             // word needs. `size_of` and LLVM's own layout agree on that offset.
