@@ -167,4 +167,5 @@ p_ref_mut_string	a `&mut String` borrowed with no expected type, passed to a `&m
 p_ref_container_for_loop	a `for` loop over `&Vec<T>`, walking the vector's slice
 generic_ref_builtin	`&U` at `String`, `Vec<u8>` and a struct by turbofish — a reference to a builtin argument
 p_ref_mut_str	a `&mut str` parameter reached from a `&mut String`, the bytes written through `str::as_bytes_mut`
+sync_atomic_widths	the six atomic widths below eight bytes: their layout, a store/load at each, and fetch_add/fetch_sub/compare_exchange at both signs
 p42_into_through_generic	the caller's expectation settling a call's own generic parameter — `id("x".into())`, a bounded `T: From<u8>`, a struct field, a `Result` payload and an `Option` payload, each converted at the type the position names

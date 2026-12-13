@@ -21,5 +21,6 @@ conformance/corpus/fmt/char_width_refused.rs	now_passes
 conformance/corpus/fmt/debug_hex_refused.rs	now_passes
 conformance/corpus/items/include_bytes_const_array_refused/src/main.rs	now_passes
 conformance/corpus/items/include_bytes_static_slice_refused/src/main.rs	now_passes
+conformance/corpus/expr/enumerate_item.rs	now_passes
 conformance/corpus/str/impl_receiver_mut_str.rs	now_passes
 conformance/corpus/string/ref_mut_str_call.rs	now_passes
