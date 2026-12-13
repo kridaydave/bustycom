@@ -276,6 +276,10 @@ impl<'a> Parser<'a> {
             let start = self.pos;
             let expr = self.expr()?;
             let is_macro = matches!(expr.kind, ExprKind::Macro(_));
+            // `m! { … }` is a statement on its own; `m!(…)` is not.
+            let brace_macro = is_macro
+                && self.pos > 0
+                && matches!(self.tokens[self.pos - 1].kind, Kind::Close(Delim::Brace));
             if self.eat_punct(";") {
                 let span = self.span_from(start);
                 // A statement whose expression is a macro carries the statement's
@@ -284,8 +288,15 @@ impl<'a> Parser<'a> {
                 stmts.push(StmtTree { span, form: StmtForm::Expr(expr) });
             } else if self.at_close(Delim::Brace) || self.at_eof() {
                 return Ok(BodyTree { stmts, tail: Some(Box::new(expr)) });
-            } else {
+            } else if ends_statement_bare(&expr.kind) || brace_macro {
+                // Rust's block expressions and a brace-delimited macro are
+                // statements without a `;`. Everything else needs one, and no
+                // newline supplies it: `let x = 1` on one line and `println!(…)`
+                // on the next is the source's own error, so the body is refused
+                // here and the `syn` front end names the token.
                 stmts.push(StmtTree { span: expr.span, form: StmtForm::Expr(expr) });
+            } else {
+                return Err(Refusal { span: self.tok_span(self.cur()), message: "expected `;`".to_owned() });
             }
         }
         Ok(BodyTree { stmts, tail: None })
@@ -415,7 +426,11 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
-            self.eat_punct(";");
+            // A `let` is always terminated: the binding's scope starts where the
+            // statement ends, and no newline ends it.
+            if !self.eat_punct(";") {
+                return Err(Refusal { span: self.tok_span(self.cur()), message: "expected `;`".to_owned() });
+            }
             let span = self.span_from(start);
             if single.is_some() && otherwise.is_none() && !pat_is_pattern(&pat) {
                 let (name, name_span, mutable) = single.unwrap();
@@ -433,7 +448,9 @@ impl<'a> Parser<'a> {
             }
             Ok(StmtTree { span, form: StmtForm::LetPat(Box::new(LetPatStmt { pattern: pat, init, otherwise })) })
         } else {
-            self.eat_punct(";");
+            if !self.eat_punct(";") {
+                return Err(Refusal { span: self.tok_span(self.cur()), message: "expected `;`".to_owned() });
+            }
             let span = self.span_from(start);
             match single {
                 Some((name, name_span, mutable)) if !pat_is_pattern(&pat) => Ok(StmtTree {
@@ -2518,5 +2535,18 @@ fn const_arg_from_tree(expr: &ExprTree) -> Option<ConstArgExpr> {
         )),
         ExprKind::Block(body) if body.stmts.is_empty() => body.tail.as_deref().and_then(const_arg_from_tree),
         _ => None,
+    }
+}
+
+/// Whether a statement-position expression ends without a `;` because it is a
+/// block expression: `if`, `match`, `while`, `loop`, `for`, a bare block, and an
+/// `unsafe` block. Rust accepts these as statements with no semicolon, and
+/// nothing else.
+fn ends_statement_bare(kind: &ExprKind) -> bool {
+    match kind {
+        ExprKind::If(_) | ExprKind::Match(_) | ExprKind::While(_) | ExprKind::Loop(_) | ExprKind::For(_) => true,
+        ExprKind::Block(_) => true,
+        ExprKind::Unsafe(inner) => matches!(inner.kind, ExprKind::Block(_)),
+        _ => false,
     }
 }
