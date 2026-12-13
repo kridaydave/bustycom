@@ -10,10 +10,33 @@
 
 use busty_span::{BytePos, FileId, Footprint, Span};
 
-/// What a standard library type is, for the phases that have to treat one as more
-/// than a struct: a dereference to look through, an allocation to release.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum BuiltinKind {
+/// One list defines the kinds and [`BuiltinKind::ALL`] together.
+///
+/// `ALL` exists so a test can ask every kind its business instead of walking a
+/// second hand-kept list: the two leaks this was written after — a `Mutex` and a
+/// `OnceLock`, each owning a block no release reclaimed — were both invisible for
+/// exactly as long as nothing enumerated the kinds. A variant added here is in
+/// `ALL` by construction, and the exhaustive matches built on `BuiltinKind`
+/// (`owns_storage` here, the release register in `busty-codegen`) then refuse to
+/// compile until its author says what its storage does.
+macro_rules! builtin_kinds {
+    ($($(#[$meta:meta])* $variant:ident,)*) => {
+        /// What a standard library type is, for the phases that have to treat one
+        /// as more than a struct: a dereference to look through, an allocation to
+        /// release.
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        pub enum BuiltinKind {
+            $($(#[$meta])* $variant,)*
+        }
+
+        impl BuiltinKind {
+            /// Every kind, in declaration order.
+            pub const ALL: &'static [BuiltinKind] = &[$(BuiltinKind::$variant),*];
+        }
+    };
+}
+
+builtin_kinds! {
     Ordering,
     Arc,
     /// `std::rc::Rc`: one allocation, a strong count and a weak count, and the
@@ -22,8 +45,13 @@ pub enum BuiltinKind {
     /// `std::rc::Weak`: a handle counted in the weak count, with no value of its
     /// own, and a null block for `Weak::new`.
     Weak,
+    /// `std::sync::Mutex`: one block holding the value, at the address the
+    /// handle names.
     Mutex,
+    /// The guard a `Mutex` hands out: one pointer to the value inside the lock's
+    /// block, and no storage of its own to give back.
     MutexGuard,
+    /// `std::sync::OnceLock`: one block holding the value, null until `set`.
     OnceLock,
     PoisonError,
     Result,
@@ -50,6 +78,40 @@ pub enum BuiltinKind {
     /// whole contract, so the ring's wrap is the runtime's business and this
     /// build's business is that every method reads it in logical order.
     VecDeque,
+}
+
+impl BuiltinKind {
+    /// Whether this kind's own constructor allocates storage the drop glue has to
+    /// give back, over and above whatever its *fields* own.
+    ///
+    /// The distinction is the whole of the defect this answers: a `Result` or an
+    /// `Option` can own a `String` payload, but that payload is a field the layout
+    /// walk already releases, so the kind adds no allocation of its own. A `Mutex`
+    /// declared one pointer field and owned a block, and nothing said so.
+    ///
+    /// Exhaustive on purpose: a new kind does not compile until its author answers,
+    /// and the answer is checked against `busty-codegen`'s release register by a
+    /// test that names any kind the two disagree about.
+    pub const fn owns_storage(self) -> bool {
+        match self {
+            BuiltinKind::Arc
+            | BuiltinKind::Rc
+            | BuiltinKind::Weak
+            | BuiltinKind::Mutex
+            | BuiltinKind::OnceLock
+            | BuiltinKind::HashMap
+            | BuiltinKind::BTreeMap
+            | BuiltinKind::BTreeSet
+            | BuiltinKind::LinkedList
+            | BuiltinKind::VecDeque => true,
+            BuiltinKind::Ordering
+            | BuiltinKind::MutexGuard
+            | BuiltinKind::PoisonError
+            | BuiltinKind::Result
+            | BuiltinKind::Option
+            | BuiltinKind::MapEntry => false,
+        }
+    }
 }
 
 /// One standard library type, template or instantiation. An instance carries the
@@ -501,6 +563,15 @@ pub enum Intrinsic {
     /// there is no placeholder to carry a spec record. Appended last so no
     /// existing id moves.
     WriteCharDebug,
+    /// The index a bound's key would be inserted at — the first entry that is
+    /// not less than the key, or, with the flag set, the first that is greater
+    /// than it. `BTreeSet::range`'s two ends are this call twice on one table.
+    /// Appended after `WriteCharDebug` so no existing id moves.
+    BTreeBound,
+    /// A bound key of a range that has finished walking: the walk moved the key
+    /// in, so the call that ends it owes the key back. A no-op on a table that
+    /// owns nothing. Appended last so no existing id moves.
+    BTreeReleaseBound,
 }
 
 impl Intrinsic {
@@ -521,6 +592,8 @@ impl Intrinsic {
                 | Intrinsic::BTreeSetContains
                 | Intrinsic::BTreeSetRemove
                 | Intrinsic::BTreeClear
+                | Intrinsic::BTreeBound
+                | Intrinsic::BTreeReleaseBound
         )
     }
 
@@ -1805,8 +1878,8 @@ pub struct AdtLayout {
     /// Whether the type's body has no size: rustc's `core::ffi::CStr` is the one,
     /// and a reference to it is a wide pointer.
     ///
-    /// The front end cannot spell an unsized struct (a slice field is `E0106`), so
-    /// the prelude's `CStr` is marked here by the driver once the prelude is
+    /// The front end cannot declare a struct whose body is unsized, so the
+    /// prelude's `CStr` is marked here by the driver once the prelude is
     /// classified. What it changes is the width of a pointer to it: rustc's `&CStr`
     /// is data and length, 16 bytes, where `&T` of a sized type is 8.
     pub no_size: bool,

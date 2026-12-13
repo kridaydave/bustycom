@@ -461,9 +461,9 @@ pub mod core {
     ///
     /// `CStr` is a nominal type and resolves, so a signature that names `&CStr`
     /// reads exactly as rustc's does. It is a name and not a value: rustc's is an
-    /// unsized slice of bytes behind a reference, and a slice field is refused by
-    /// name here ("a slice field needs a lifetime and a length this build does not
-    /// store"), so nothing in this build can hold a `CStr`'s body. Its operations
+    /// unsized slice of bytes behind a reference, and a struct whose last field is
+    /// an unsized slice is not a declaration this build can spell, so nothing in it
+    /// can hold a `CStr`'s body. Its operations
     /// — `to_bytes`, `from_bytes_with_nul`, `from_ptr` — are absent, and the one
     /// surface that could produce a value, the `c"…"` literal and the pointer
     /// constructor, is absent too, so nothing can reach an operation on one.
@@ -489,9 +489,12 @@ pub mod core {
             Err(Error),
         }
 
-        pub struct Error {
-            pub code: i64,
-        }
+        /// `core::fmt::Error`: rustc's unit struct, the value `fmt::Result`'s `Err`
+        /// carries and the one a program writes as `fmt::Error`. It was declared
+        /// here with a `code` field no program and no part of the runtime read,
+        /// which left `fmt::Error` unspellable as a value — serde's `custom` for it
+        /// returns exactly that.
+        pub struct Error;
 
         pub struct Formatter {
             pub handle: i64,
@@ -543,6 +546,30 @@ pub mod core {
         impl Display for char {
             fn fmt(&self, f: &mut Formatter) -> Result {
                 f.write_char(*self)
+            }
+        }
+
+        // `fmt::Error` is an error type a program carries around: rustc derives
+        // `Debug`, writes `Display` and implements `std::error::Error` for it, so a
+        // trait whose supertrait is `Error` — every data format's own error trait is
+        // one — can be implemented for it. Its `Display` is rustc's sentence.
+        impl Debug for Error {
+            fn fmt(&self, f: &mut Formatter) -> Result {
+                f.write_str("Error");
+                Result::Ok(())
+            }
+        }
+
+        impl Display for Error {
+            fn fmt(&self, f: &mut Formatter) -> Result {
+                f.write_str("an error occurred when formatting an argument");
+                Result::Ok(())
+            }
+        }
+
+        impl crate::core::error::Error for Error {
+            fn description(&self) -> &str {
+                "an error occurred when formatting an argument"
             }
         }
 
@@ -1801,13 +1828,18 @@ pub mod core {
         pub use crate::std::option::Option;
     }
 
-    /// `core::sync::atomic`: rustc's defining module for the atomics, of which
-    /// this build models five plus `Ordering` — declared here under `std` for the
-    /// same reason `Result` is. The widths that are not here are named in
-    /// `compiler/corpus/README.md`.
+    /// `core::sync::atomic`: rustc's defining module for the atomics, which this
+    /// build models at every width it has — declared here under `std` for the same
+    /// reason `Result` is. The re-export names each item rather than globbing, so a
+    /// width added under `std` is invisible here until it is written out: the six
+    /// sub-word widths landed without this line and `core::sync::atomic::AtomicU32`
+    /// stayed refused while `std::sync::atomic::AtomicU32` compiled.
     pub mod sync {
         pub mod atomic {
-            pub use crate::std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
+            pub use crate::std::sync::atomic::{
+                AtomicBool, AtomicI16, AtomicI32, AtomicI64, AtomicI8, AtomicIsize, AtomicU16, AtomicU32, AtomicU64,
+                AtomicU8, AtomicUsize, Ordering,
+            };
         }
     }
 
@@ -1877,6 +1909,16 @@ const ALLOC_CRATE_SYNC: &str = r#"
 const ALLOC_CRATE_COLLECTIONS: &str = r#"
     pub mod collections {
         pub use crate::std::collections::{BTreeMap, BTreeSet, LinkedList, VecDeque};
+
+        /// `alloc::collections::btree_map`: the submodule `BTreeMap`'s entry lives in.
+        /// serde_json imports the path itself — `use alloc::collections::{btree_map,
+        /// BTreeMap};`, `src/map.rs:29` — and the four re-exports above do not make
+        /// the module reachable. `btree_map::Entry` and the iterators are still not
+        /// built, so a program naming one is refused by name rather than answered
+        /// with a type that is not the one it asked for.
+        pub mod btree_map {
+            pub use crate::std::collections::btree_map::BTreeEntry;
+        }
     }
 
 "#;
@@ -1961,6 +2003,27 @@ const CORE_PRELUDE_TAIL: &str = r#"
             }
         }
 
+        /// `alloc::borrow::Borrow`: rustc declares the trait in `core::borrow` and
+        /// re-exports it here and at `std::borrow`, so `std::borrow::Borrow` is
+        /// the path a crate reads. Its parameter is `Borrowed: ?Sized` there; this
+        /// build has no `?Sized` relaxation, so the parameter is written plain and
+        /// the impls below are the sized ones it can lay out.
+        pub trait Borrow<Borrowed> {
+            fn borrow(&self) -> &Borrowed;
+        }
+
+        /// The slice half — rustc's `impl<T> Borrow<[T]> for Vec<T>`, written for
+        /// the byte vector: `&self[..]` is the buffer's own view, which is the
+        /// source `fn borrow(&self) -> &[u8]` needs and now has. The general
+        /// `impl<T>` form is not spellable here because an `impl` header cannot
+        /// name a generic element's slice, and the `str` half
+        /// (`impl Borrow<str> for String`) is refused at its header for the same
+        /// reason rustc's needs `?Sized` on the parameter.
+        impl Borrow<[u8]> for Vec<u8> {
+            fn borrow(&self) -> &[u8] {
+                &self[..]
+            }
+        }
     }
 
     /// `alloc::alloc`: the raw allocator a crate that manages its own bytes calls.
@@ -3134,6 +3197,16 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         Some(externs) => externs,
         None => return finish(s, inv, None),
     };
+    // A dependency's `#[macro_export]` macros, handed to expansion before the walk:
+    // `use dep::name;` binds one and the arms of one of `dep`'s macros may invoke
+    // another of its own. This is the crate's whole macro surface, and it is read
+    // from the image rather than from the dependency again.
+    for (krate, index) in &externs.crates {
+        let macros: Vec<(String, String)> = index.macros.iter().map(|mac| (mac.name.clone(), mac.body.clone())).collect();
+        if !macros.is_empty() {
+            s.expansion.import_macros(krate, &macros);
+        }
+    }
     if inv.codegen.incremental.is_some() {
         s.diags.push(busty_diag::Diagnostic::warning(
             None,
@@ -4160,7 +4233,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // 8. Artifacts: metadata, dep-info, and the link.
     if inv.emit.metadata {
         let preludes = s.preludes();
-        let index = metadata_image(inv, &mut s.store, &mut resolution, &preludes, &mut s.diags);
+        let index = metadata_image(inv, &mut s.store, &mut resolution, &preludes, &*s.expansion, &mut s.diags);
         let bytes = busty_meta::write_meta(&index);
         // `lib{stem}.rmeta`, for a binary as much as for a library — that is the
         // name rustc actually writes, and `--print=file-names` does not print it for
@@ -4492,6 +4565,7 @@ fn metadata_image(
     store: &mut Store,
     res: &mut busty_resolve::Resolution,
     preludes: &[FileId],
+    expansion: &dyn busty_syntax::Expand,
     diags: &mut Diags,
 ) -> busty_meta::MetaIndex {
     let prefix = symbol_prefix(inv);
@@ -4834,14 +4908,31 @@ fn metadata_image(
             }
         }
     }
-    // The macros `#[macro_export]` put at the crate root. Only the name: a macro's
-    // tokens are not a type or an item, and nothing here expands another crate's
-    // macro — the record is what lets a dependent's `use dep::m;` be refused as a
-    // macro rather than as a name that does not exist.
+    // The macros `#[macro_export]` put at the crate root, with the arms they expand
+    // with. The body comes from the expander rather than from `res`, which carries
+    // the name and not the tokens, and it is asked for after the whole walk: a
+    // definition written below its use in this file is still one a dependent may
+    // invoke, so the image cannot depend on the order the defining file wrote them
+    // in. A name `res` recorded as exported that the expander has no arms for is
+    // published by name only — a dependent's `use` is then refused with the shape
+    // that stopped it instead of "cannot find", which would claim the crate does
+    // not export a name it does.
+    let bodies: Vec<(String, String)> = expansion.exported_macros();
     for (name, _, exported) in &res.macros {
-        if *exported {
-            index.macros.push(name.clone());
+        if !exported {
+            continue;
         }
+        let body = bodies.iter().find(|(recorded, _)| recorded == name).map(|(_, body)| body.clone());
+        if body.is_none() {
+            diags.push(busty_diag::Diagnostic::warning(
+                None,
+                Span::DUMMY,
+                format!(
+                    "the macro `{name}` is `#[macro_export]`ed and this build could not read its arms, so this crate's metadata image names it without its tokens: a dependent cannot invoke it"
+                ),
+            ));
+        }
+        index.macros.push(busty_meta::MetaMacro { name: name.clone(), body: body.unwrap_or_default() });
     }
     // The public re-exports: an item the crate re-exported answers to the path the
     // `pub use` gave it as well as the module it was written in, and the image lists

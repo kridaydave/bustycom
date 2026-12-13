@@ -922,8 +922,9 @@ signature, a receiver and a borrow expression, which is the far end of recursion
 this build can carry: a type that contains itself with no indirection has no size
 and is `E0072`. A reference *field* is accepted, and the lifetime rustc wants
 written on it is erased rather than checked — the borrow checker is the feature
-above this layer, and `&'a T` and `&T` are one type here. A slice *field* is still
-`E0106` by name, because a slice is a fat pointer with no storage in this layer.
+above this layer, and `&'a T` and `&T` are one type here. A slice *field* is the
+same two words a `&str` field is: `{ptr, i64}`, 16 bytes, the length in the second
+slot a place reads.
 
 A **pattern** may also be a slice — `[]`, `[a, b]`, `[a, b, ..]` with the rest
 trailing — which is one length test, a test the pattern's own type already answers

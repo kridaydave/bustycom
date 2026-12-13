@@ -1058,8 +1058,12 @@ impl Builder<'_> {
                 // the held value — a `Result` argument is borrowed, so the
                 // value is materialised once into the same local both arms read.
                 TFmtPart::ResultDbg { expr: value, ok_ty, err_ty } => {
-                    let operand = self.lower_expr(value)?;
-                    let held = self.materialise(operand, value.ty);
+                    // A `{:?}` borrows its argument: a binding keeps the value
+                    // it holds, and a temporary the statement built is released
+                    // once the bytes are out. Reading it through the move path
+                    // emptied the vector it printed — `{:?}` of a `Vec` left the
+                    // binding with length 0.
+                    let held = self.fmt_argument(value, &mut pending)?;
                     let place = Place { local: held, projections: Vec::new() };
                     let prelude = self.store.prelude.ok_or(())?;
                     let ok_slot = self.payload_slot(value.ty, prelude.ok)?;
@@ -1099,14 +1103,22 @@ impl Builder<'_> {
                     // locals (a back-edge in this IR is a Goto to the head,
                     // and locals carry the state across it, as a `for` loop's
                     // counter does).
-                    let operand = self.lower_expr(value)?;
-                    let held = self.materialise(operand, value.ty);
+                    // A `{:?}` borrows its argument: a binding keeps the value
+                    // it holds, and a temporary the statement built is released
+                    // once the bytes are out. Reading it through the move path
+                    // emptied the vector it printed — `{:?}` of a `Vec` left the
+                    // binding with length 0.
+                    let held = self.fmt_argument(value, &mut pending)?;
                     let place = Place { local: held, projections: Vec::new() };
                     self.write_slice_debug(formatter, place, *elem)?;
                 }
                 TFmtPart::OptionDbg { expr: value, elem } => {
-                    let operand = self.lower_expr(value)?;
-                    let held = self.materialise(operand, value.ty);
+                    // A `{:?}` borrows its argument: a binding keeps the value
+                    // it holds, and a temporary the statement built is released
+                    // once the bytes are out. Reading it through the move path
+                    // emptied the vector it printed — `{:?}` of a `Vec` left the
+                    // binding with length 0.
+                    let held = self.fmt_argument(value, &mut pending)?;
                     let set = self.temp(Ty::Bool);
                     self.assign(set, Rvalue::OptionTag { value: Operand::Copy(held), negated: false });
                     let some_bb = self.new_block();
@@ -1117,28 +1129,39 @@ impl Builder<'_> {
                     self.append_lit(formatter, "Some(");
                     // An `OptRef` is `{ i1, ptr }`: its payload is the address of
                     // the element, so the slot that receives it is a reference's
-                    // and the value printed is read through it. Storing the
+                    // and the value printed is the one it names. Storing the
                     // address into an element-sized slot sized the *read* by the
                     // element, so `{:?}` of an `Option<&u8>` was an eight-byte
                     // store into one byte (a hard `BUSTY001`) and `{:?}` of an
                     // `Option<&i64>` passed only because the element happened to be
                     // pointer-wide.
-                    let (payload_ty, read_through) = match value.ty {
+                    let (payload_ty, borrowed) = match value.ty {
                         Ty::OptRef { elem: ElemTy::Adt(def), mutable } => (Ty::Ref { def, mutable }, true),
                         Ty::OptRef { elem, mutable } => (Ty::PrimRef { elem, mutable }, true),
                         _ => (elem.ty(), false),
                     };
                     let payload = self.temp(payload_ty);
                     self.assign(payload, Rvalue::OptionPayload(Operand::Copy(held)));
-                    let payload = match read_through {
-                        true => {
-                            let read = self.temp(elem.ty());
-                            self.assign(read, Rvalue::Deref(Operand::Copy(payload)));
-                            read
+                    match (borrowed, elem) {
+                        // A struct's Debug is a `fmt` call that borrows the value,
+                        // and the payload *is* the address that names it, so the
+                        // reference is the argument: nothing is copied, and a
+                        // struct holding heap memory is formatted where it lives.
+                        (true, ElemTy::Adt(def)) => {
+                            self.write_adt_debug(formatter, Operand::Copy(payload), *def)?
                         }
-                        false => payload,
-                    };
-                    self.write_debug_payload(formatter, Operand::Copy(payload), elem.ty())?;
+                        _ => {
+                            let payload = match borrowed {
+                                true => {
+                                    let read = self.temp(elem.ty());
+                                    self.assign(read, Rvalue::Deref(Operand::Copy(payload)));
+                                    read
+                                }
+                                false => payload,
+                            };
+                            self.write_debug_payload(formatter, Operand::Copy(payload), elem.ty())?;
+                        }
+                    }
                     self.append_lit(formatter, ")");
                     self.terminate(Terminator::Goto(join));
                     self.switch_to(none_bb);
@@ -1282,6 +1305,17 @@ impl Builder<'_> {
     /// The value one `{}` of a type's own `Display`/`Debug` is handed: a binding
     /// or a place is read without moving it, and anything else is built into a
     /// temporary the caller releases once the formatter has written.
+    /// The value a `{:?}` prints, in a local the formatting loop can read: a
+    /// binding is copied rather than moved, and a value the statement built is
+    /// registered for release once its bytes have gone out.
+    fn fmt_argument(&mut self, expr: &TExpr, pending: &mut Vec<PendingDrop>) -> Result<Local, ()> {
+        let (operand, holder) = self.lower_fmt_argument(expr)?;
+        if let Some(local) = holder {
+            pending.push(PendingDrop::Value(local));
+        }
+        Ok(self.materialise(operand, expr.ty))
+    }
+
     fn lower_fmt_argument(&mut self, expr: &TExpr) -> Result<(Operand, Option<Local>), ()> {
         match &expr.kind {
             TExprKind::Local(local) => Ok((Operand::Copy(Local(*local)), None)),
@@ -1422,6 +1456,23 @@ impl Builder<'_> {
         Ok(())
     }
 
+    /// A struct's own Debug at a `{:?}` this build lowers itself: rustc's
+    /// `Debug::fmt` takes `&self`, so the reference handed in is the argument —
+    /// the struct is formatted where it lives rather than through a copy of it.
+    fn write_adt_debug(&mut self, formatter: Operand, reference: Operand, def: DefId) -> Result<(), ()> {
+        let Some(debug) = self.res.builtins.debug else { return Err(()) };
+        let Some((callee, _)) = self.res.impl_method(Ty::Adt(def), debug, "fmt") else { return Err(()) };
+        let ret = self
+            .res
+            .trait_of(debug)
+            .and_then(|decl| decl.methods.iter().find(|method| method.name == "fmt"))
+            .map(|method| method.ret)
+            .unwrap_or(Ty::Unit);
+        let result = self.temp(ret);
+        self.assign(result, Rvalue::Call { callee: Callee::Func(callee), args: vec![reference, formatter] });
+        Ok(())
+    }
+
     fn write_debug_payload(&mut self, formatter: Operand, operand: Operand, ty: Ty) -> Result<(), ()> {
         match ty {
             Ty::Bool => self.intrinsic(Intrinsic::WriteBool, vec![formatter, operand]),
@@ -1453,6 +1504,17 @@ impl Builder<'_> {
             Ty::Unit => {
                 let lit = self.lit_operand("()");
                 self.intrinsic(Intrinsic::Append, vec![formatter, lit]);
+            }
+            // A struct payload by value: its Debug is a `fmt` call that borrows
+            // the value, so the operand gets a local and the reference names
+            // that. The copy is read-only here — it is never handed to a drop,
+            // so a struct that owns heap memory still prints the buffer it
+            // shares with the value it came from.
+            Ty::Adt(def) => {
+                let held = self.temp(ty);
+                self.assign(held, Rvalue::Use(operand));
+                let reference = self.borrow_adt(Operand::Copy(held), ty)?;
+                self.write_adt_debug(formatter, reference, def)?;
             }
             Ty::Tuple(index) => {
                 // A tuple payload's Debug: `(a, b, c)` with each element read
@@ -2913,9 +2975,9 @@ impl Builder<'_> {
                 self.assign(dest, Rvalue::BTreeOrInsert { entry, value });
                 Ok(Operand::Copy(dest))
             }
-            TExprKind::BTreeIter { map, map_ty, .. } | TExprKind::BTreeSetIter { set: map, set_ty: map_ty } => {
-                Ok(self.map_block(map, *map_ty))
-            }
+            TExprKind::BTreeIter { map, map_ty, .. }
+            | TExprKind::BTreeSetIter { set: map, set_ty: map_ty }
+            | TExprKind::BTreeSetRange { set: map, set_ty: map_ty, .. } => Ok(self.map_block(map, *map_ty)),
             TExprKind::BTreeSetInsert { set, elem, .. } => {
                 let elem = self.lower_expr(elem)?;
                 let dest = self.temp(expr.ty);
@@ -4750,7 +4812,9 @@ impl Builder<'_> {
     fn map_block_expr(&mut self, expr: &TExpr) -> Result<Operand, ()> {
         match &expr.kind {
             TExprKind::MapIter { map, map_ty: ty } | TExprKind::BTreeIter { map, map_ty: ty, .. } => Ok(self.map_block(map, *ty)),
-            TExprKind::BTreeSetIter { set, set_ty } => Ok(self.map_block(set, *set_ty)),
+            TExprKind::BTreeSetIter { set, set_ty } | TExprKind::BTreeSetRange { set, set_ty, .. } => {
+                Ok(self.map_block(set, *set_ty))
+            }
             TExprKind::Read { place } => {
                 let ty = self.mir.locals.get(place.local as usize).copied().unwrap_or(Ty::Unit);
                 Ok(self.map_block(place, ty))
@@ -4933,23 +4997,50 @@ impl Builder<'_> {
         Ok(Operand::Unit)
     }
 
-    /// `for v in &set`: one turn per value in key order, which for a set is its
-    /// iteration order. The walk is the map's, with the value column dropped.
+    /// `for v in &set` / `for v in set.range(a..b)`: one turn per value in key
+    /// order, which for a set is its iteration order. The walk is the map's,
+    /// with the value column dropped; a range's two ends are the index each
+    /// bound's key would be inserted at, so the walk is the table's own binary
+    /// search twice and then the same `key_at` steps.
     fn lower_for_btree_set(&mut self, var: u32, set: &TExpr, body: &TBlock) -> Result<Operand, ()> {
         let block = self.map_block_expr(set)?;
         let usize_ty = Ty::Int(IntTy::Usize);
+        let (from, to, inclusive) = match &set.kind {
+            TExprKind::BTreeSetRange { from, to, inclusive, .. } => (from.as_deref(), to.as_deref(), *inclusive),
+            _ => (None, None, false),
+        };
+        // The bound keys, kept so the walk can give them back: a `String` bound
+        // was moved into the range, so the call that ends the walk owes it, and
+        // a `&str` bound is a borrow the table never owned (the release is a
+        // no-op off the table's own ownership flag).
         let index = self.temp(usize_ty);
-        self.assign(index, Rvalue::Use(Operand::Int(0, usize_ty)));
+        let mut bounds: Vec<Operand> = Vec::new();
+        match from {
+            Some(from) => {
+                let key = self.lower_expr(from)?;
+                self.assign(index, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::BTreeBound), args: vec![block.clone(), key.clone(), Operand::Int(0, usize_ty)] });
+                bounds.push(key);
+            }
+            None => self.assign(index, Rvalue::Use(Operand::Int(0, usize_ty))),
+        }
+        let stop = self.temp(usize_ty);
+        match to {
+            Some(to) => {
+                let key = self.lower_expr(to)?;
+                let after = if inclusive { 1 } else { 0 };
+                self.assign(stop, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::BTreeBound), args: vec![block.clone(), key.clone(), Operand::Int(after, usize_ty)] });
+                bounds.push(key);
+            }
+            None => self.assign(stop, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::BTreeLen), args: vec![block.clone()] }),
+        }
         let head = self.new_block();
         let body_bb = self.new_block();
         let step = self.new_block();
         let exit = self.new_block();
         self.terminate(Terminator::Goto(head));
         self.switch_to(head);
-        let len = self.temp(usize_ty);
-        self.assign(len, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::BTreeLen), args: vec![block.clone()] });
         let more = self.temp(Ty::Bool);
-        self.assign(more, Rvalue::Binary(BinOp::Lt, Operand::Copy(index), Operand::Copy(len)));
+        self.assign(more, Rvalue::Binary(BinOp::Lt, Operand::Copy(index), Operand::Copy(stop)));
         self.terminate(Terminator::Switch { cond: Operand::Copy(more), then_bb: body_bb, else_bb: exit });
         self.switch_to(body_bb);
         let elem_ty = self.mir.locals.get(var as usize).copied().unwrap_or(Ty::Unit);
@@ -4971,6 +5062,13 @@ impl Builder<'_> {
         self.assign(index, Rvalue::Binary(BinOp::Add, Operand::Copy(index), Operand::Int(1, usize_ty)));
         self.terminate(Terminator::Goto(head));
         self.switch_to(exit);
+        // The walk has ended, so the bounds it took come back: a `String` bound
+        // was moved into the range, and the release is a no-op on a table that
+        // owns nothing (a `&str` bound is a borrow).
+        for key in bounds {
+            let unit = self.temp(Ty::Unit);
+            self.assign(unit, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::BTreeReleaseBound), args: vec![block.clone(), key] });
+        }
         Ok(Operand::Unit)
     }
 

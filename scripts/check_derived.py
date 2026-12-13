@@ -122,6 +122,15 @@ PUBLISHED = {
     "compiler/corpus/README.md",
 }
 
+# What the writer may publish is the five plus the promotions record. The record says why
+# a case's expectation moved, and a branch cannot write it without every other branch that
+# promoted a row conflicting over the same last line -- `merge=union` does not help, because
+# GitHub computes a pull request's mergeability without running a custom merge driver (a
+# branch appending to `refusals.tsv`, which is attributed, merges cleanly in git and reads
+# CONFLICTING on GitHub). So a branch flips the case's header and says why in its commit,
+# and the writer appends the row on master beside the rung it raises.
+PUBLISHED_BY_WRITER = PUBLISHED | {PROMOTED}
+
 # The two of those five that a measurement always rewrites together: the record and the
 # block rendered from it. `scripts/conformance.py --write` writes both or neither, so a
 # landing that carries one of the other three without them is a hand edit, while a
@@ -324,9 +333,9 @@ def judged(changes, publisher=False, master_push=False):
         # renderer).
         regions = {path: moved_regions(changes[path]) for path in PAGES if path in changes}
         touched = sorted(path for path in changes
-                         if path in PUBLISHED and (path not in PAGES or regions[path]))
+                         if path in PUBLISHED_BY_WRITER and (path not in PAGES or regions[path]))
         if touched:
-            extra = sorted(path for path in changes if path not in PUBLISHED)
+            extra = sorted(path for path in changes if path not in PUBLISHED_BY_WRITER)
             missing = sorted(MEASURED - set(touched))
             if extra:
                 hand_edit = ""
@@ -348,11 +357,18 @@ def judged(changes, publisher=False, master_push=False):
             return problems
     for path in sorted(changes):
         if publisher:
-            if path in PUBLISHED:
+            if path in PUBLISHED_BY_WRITER:
                 continue
             problems.append("%s: the writer may publish only its own five files (%s), and this one is not among "
                             "them. `--writer` is the publisher's exemption, not a branch's licence to skip the "
                             "gate" % (path, ", ".join(sorted(PUBLISHED))))
+            continue
+        if path == PROMOTED:
+            problems.append("%s is the writer's record: a branch promotes a case by flipping its header "
+                            "(`kind = \"pass\"`, `stdout` and `exit` from rustc, no `code`) and the writer appends "
+                            "the row on master in the same commit that raises `min_passed`. A branch that edits this "
+                            "table is a table every other open branch conflicts over, and `merge=union` does not "
+                            "save it: GitHub computes mergeability without running custom merge drivers" % PROMOTED)
             continue
         if path in MASTER_ONLY:
             problems.append("%s is written on master, by %s from its own run's artifact: a branch that changes it "

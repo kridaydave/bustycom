@@ -1408,6 +1408,17 @@ def render(payload):
                         huge.get("enabled") or "unexposed", huge.get("defrag") or "unexposed",
                         host.get("page_probe_kb") if host.get("page_probe_kb") is not None
                         else "-"))
+    # The number discipline half of the 10x block, printed with the row rather than
+    # argued beside it: two hosts measured `hello` at 9.77x and 10.70x on the same
+    # tree within an hour, and neither was wrong -- they were different claims. A
+    # row that does not say which class it belongs to invites the comparison that
+    # produces a false P0, in either direction.
+    lines.append("")
+    lines.append("**a ratio is a claim about this host class, this reference and this "
+                 "binary** -- %s threads of %s, and the rustc peak printed beside it in the "
+                 "table is the other half of every ratio here. A ratio from another host "
+                 "class is a different claim, not a competing measurement of this one."
+                 % (host.get("threads") or "unrecorded", host.get("cpu") or "an unrecorded CPU"))
     bustc_arm = payload.get("bustc") or {}
     if bustc_arm.get("md5") or bustc_arm.get("path"):
         lines.append("")
