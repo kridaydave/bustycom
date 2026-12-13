@@ -638,6 +638,27 @@ pub fn build(store: &Store, res: &Resolution, checked: &CheckedBody, body: BodyI
     let temp_releases = builder.temp_releases.clone();
     let release_cursors = builder.release_cursors.clone();
     let mut mir = builder.mir;
+    // A `main` returning `Result<(), E>` hands that value to the report that ends
+    // the program — rustc's `Termination` — so every path out of the body leaves
+    // through it, the explicit `return`s and the `?`s as well as the end. The
+    // rewrite happens on the built body rather than in the checker because a
+    // `return` and a `?` are terminators here and expressions there.
+    if let Some(report) = checked.report {
+        let dest = Local(mir.locals.len() as u32);
+        mir.locals.push(Ty::Unit);
+        for block in &mut mir.blocks {
+            match block.terminator.take() {
+                Some(Terminator::Return(Some(value))) => {
+                    block.statements.push(Statement::Assign(
+                        dest,
+                        Rvalue::Call { callee: Callee::Func(report), args: vec![value] },
+                    ));
+                    block.terminator = Some(Terminator::Return(None));
+                }
+                other => block.terminator = other,
+            }
+        }
+    }
     // The cursor a vector binding's release advances, when it has one: a release
     // that a panicking destructor interrupted left it past the element whose glue
     // ran, which is what keeps the unwind walk from giving the same elements back.
@@ -5392,6 +5413,7 @@ mod tests {
             generic: Vec::new(),
             closures: Vec::new(),
             opaque_needed: false,
+            report: None,
         }
     }
 

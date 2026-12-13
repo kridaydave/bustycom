@@ -839,6 +839,34 @@ pub mod std {
         }
     }
 
+    // `main` returning `Result<(), E>`: rustc ends such a program through
+    // `impl<E: Debug> Termination for Result<(), E>`, which prints `Error: {e:?}`
+    // on stderr and exits 1. The checker wraps the body of the crate's `main` in a
+    // call to `report` below, so the report is checked Rust rather than a shape the
+    // backend writes — and everything it needs (`{:?}`, the exit status) is the
+    // surface a program's own code already uses.
+    pub mod termination {
+        use crate::core::fmt::Debug;
+        use crate::std::result::Result;
+
+        // The same intrinsic `std::process::exit` is: a crate whose `main` returns
+        // a `Result` may never name `process`, and its module is spliced only when
+        // the crate's own text demands it.
+        fn __busty_exit(code: i32) {
+            loop {}
+        }
+
+        pub fn report<E: Debug>(result: Result<(), E>) {
+            match result {
+                Result::Ok(_) => (),
+                Result::Err(error) => {
+                    eprintln!("Error: {:?}", error);
+                    __busty_exit(1)
+                }
+            }
+        }
+    }
+
 "#),
     // collections
     ("collections", r#"    pub mod collections {
@@ -3172,6 +3200,11 @@ pub fn classify(
     let path_is_dir = item(path_mod, "__busty_path_is_dir", false);
     let path_is_file = item(path_mod, "__busty_path_is_file", false);
     let process_exit = item(process_mod, "__busty_process_exit", false);
+    // The exit `main`'s `Err` reports through, beside the rest of the always
+    // surface: a crate that returns a `Result` from `main` need never name
+    // `process`, which is only spliced when the crate's text asks for it.
+    let termination = spliced("termination").ok().flatten();
+    let termination_exit = item(termination, "__busty_exit", false);
     // The `alloc` crate's raw leaves: a module the driver splices, not part of
     // `std`, so it is looked up from the crate root. Absent when the build used a
     // hand-written prelude (a unit test), and the three are then simply not
@@ -3257,6 +3290,7 @@ pub fn classify(
         (env_args_os, Intrinsic::ArgsOs.code()),
         (str_eq, Intrinsic::StrEq.code()),
         (process_exit, Intrinsic::ProcessExit.code()),
+        (termination_exit, Intrinsic::ProcessExit.code()),
         (path_exists, Intrinsic::PathExists.code()),
         (path_is_dir, Intrinsic::PathIsDir.code()),
         (path_is_file, Intrinsic::PathIsFile.code()),
