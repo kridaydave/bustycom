@@ -31,6 +31,12 @@ use std::path::{Path, PathBuf};
 use busty_diag::{Code, Diags, ErrorFormat};
 use busty_span::{Span, FileId};
 
+/// The C sources the runtime objects embedded in this binary were built from,
+/// written by `build.rs` and reported by `-vV`.
+mod runtime_provenance {
+    include!(concat!(env!("OUT_DIR"), "/runtime_provenance.rs"));
+}
+
 /// What the crate being compiled is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CrateType {
@@ -80,18 +86,44 @@ impl Edition {
 
 /// `--emit`: which artifacts this invocation must produce. Cargo asks for
 /// `dep-info,metadata,link` on a build and `dep-info,metadata` on `cargo check`.
+///
+/// Only the kinds this build writes are represented, so a request for any other
+/// kind is refused where it is parsed and cannot reach a phase that would have to
+/// remember to notice it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct EmitSet {
     pub link: bool,
     pub metadata: bool,
     pub dep_info: bool,
     pub obj: bool,
-    pub llvm_ir: bool,
-    pub asm: bool,
+}
+
+/// A kind this build does not write. `NotProduced` is a kind rustc plans and this
+/// compiler does not; `Unknown` is a kind rustc has never had.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum EmitProblem {
+    NotProduced(String),
+    Unknown(String),
+}
+
+impl EmitProblem {
+    pub fn message(&self) -> String {
+        match self {
+            EmitProblem::NotProduced(kind) => format!(
+                "`--emit={kind}` is an artifact this build does not produce: it writes objects \
+(`--emit=obj`), metadata, dep-info and linked binaries. rustc also plans `asm`, `llvm-ir`, \
+`llvm-bc`, `mir` and `thin-link-bitcode`, and none of them is written here"
+            ),
+            EmitProblem::Unknown(kind) => format!(
+                "unknown emit kind: `{kind}` — this build produces `obj`, `metadata`, `link` and \
+`dep-info`"
+            ),
+        }
+    }
 }
 
 impl EmitSet {
-    pub fn parse(spec: &str) -> Option<EmitSet> {
+    pub fn parse(spec: &str) -> Result<EmitSet, EmitProblem> {
         let mut set = EmitSet::default();
         for kind in spec.split(',') {
             match kind {
@@ -99,13 +131,16 @@ impl EmitSet {
                 "metadata" => set.metadata = true,
                 "dep-info" => set.dep_info = true,
                 "obj" => set.obj = true,
-                "llvm-ir" => set.llvm_ir = true,
-                "asm" => set.asm = true,
-                "" => {}
-                _ => return None,
+                "asm" | "llvm-ir" | "llvm-bc" | "mir" | "thin-link-bitcode" => {
+                    return Err(EmitProblem::NotProduced(kind.to_owned()))
+                }
+                // rustc refuses a spec naming no kind; treating it as "emit the
+                // default" would build an artifact nobody asked for.
+                "" => return Err(EmitProblem::Unknown(String::new())),
+                _ => return Err(EmitProblem::Unknown(kind.to_owned())),
             }
         }
-        Some(set)
+        Ok(set)
     }
 }
 
@@ -311,12 +346,22 @@ impl Invocation {
 
     /// `-vV`. Cargo reads `host:` and `release:`; the first line is the version
     /// it prints and the `LLVM version:` line is what `-Zunpretty` users grep.
+    ///
+    /// The two `runtime:` lines name the C each runtime object *inside this
+    /// binary* was built from. This compiler links binaries for its callers, and
+    /// cargo decides whether that C is rebuilt by mtime, so a compiler built once
+    /// while `std_runtime.c` carried an experiment and then kept past the revert
+    /// reports the digest of the mutated text. That is a fact about the binary
+    /// nothing else could state: it prints the right value everywhere the runtime
+    /// is buggy (BUST-271).
     pub fn verbose_version(&self) -> String {
         format!(
             "rustc {RUSTC_COMPAT} (busty compiler {version})\n\
              binary: rustc\n\
              commit-hash: busty\n\
              commit-date: 2026-12-06\n\
+             runtime: hashmap_runtime.c sha256={hashmap}\n\
+             runtime: std_runtime.c sha256={std}\n\
              host: {HOST}\n\
              release: {RUSTC_COMPAT}\n\
              LLVM version: {llvm}\n",
@@ -325,6 +370,8 @@ impl Invocation {
             // the assembler that lowers its modules, which is the only LLVM in
             // the build.
             llvm = busty_codegen::assembler_llvm_version(),
+            hashmap = runtime_provenance::HASHMAP_RUNTIME_SOURCE_SHA256,
+            std = runtime_provenance::STD_RUNTIME_SOURCE_SHA256,
         )
     }
 
@@ -472,7 +519,7 @@ pub fn parse_args<I: IntoIterator<Item = OsString>>(args: I) -> Result<Invocatio
                 saw_emit = true;
                 let v = value("--emit")?;
                 inv.emit = EmitSet::parse(&v)
-                    .ok_or_else(|| usage(format!("unknown emit kind in `{v}`")))?;
+                    .map_err(|problem| usage(problem.message()))?;
             }
             "--out-dir" => inv.out_dir = PathBuf::from(value("--out-dir")?),
             "-o" => inv.output = Some(PathBuf::from(value("-o")?)),

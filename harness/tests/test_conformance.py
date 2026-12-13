@@ -2227,5 +2227,339 @@ class FloorTest(unittest.TestCase):
                              "the floor exempts a different reason than the row fails for")
 
 
+class ShardTest(unittest.TestCase):
+    """A shard is a work split; the floor is the union's.
+
+    The corpus is measured by N processes when a single one is the long pole of the
+    merge bar, so two things have to be true of the split and one of the merge. The
+    split has to be a partition — every case in exactly one shard, the same one in
+    every process — and it has to be a *work* split: a shard reads no rung, because
+    a third of a corpus against a minimum the whole corpus set is a number about
+    nothing. The union is where the corpus becomes whole and where the floors, the
+    exemptions and the per-case rows are decided.
+    """
+
+    def split(self, count):
+        cases, _ = conformance.load_corpus(CORPUS)
+        holdings = [conformance.shard_of(cases, index, count) for index in range(count)]
+        return cases, holdings
+
+    def test_every_case_lands_in_exactly_one_shard(self):
+        cases, holdings = self.split(3)
+        seen = {}
+        for index, (held, _) in enumerate(holdings):
+            for case in held:
+                self.assertNotIn(case["path"], seen,
+                                 "%s is in shard %s and shard %d" % (case["path"], seen.get(case["path"]), index))
+                seen[case["path"]] = index
+        self.assertEqual(sorted(seen), sorted(case["path"] for case in cases),
+                         "a case in no shard is a case nobody measures")
+
+    def test_a_shard_holds_whole_categories(self):
+        cases, holdings = self.split(3)
+        by_category = {}
+        for held, categories in holdings:
+            self.assertEqual(sorted({case["category"] for case in held}), categories)
+            for case in held:
+                by_category.setdefault(case["category"], set()).add(id(held))
+        for category, holdings_seen in by_category.items():
+            self.assertEqual(len(holdings_seen), 1, "%s is measured by two shards" % category)
+
+    def test_the_split_is_the_same_in_every_process(self):
+        first = [held for held, _ in self.split(3)[1]]
+        second = [held for held, _ in self.split(3)[1]]
+        self.assertEqual([[case["path"] for case in held] for held in first],
+                         [[case["path"] for case in held] for held in second],
+                         "two processes split the same corpus differently, so a union would see a gap and a "
+                         "duplicate and could not tell either from a real one")
+
+    def test_the_shards_of_a_split_carry_similar_work(self):
+        _, holdings = self.split(3)
+        sizes = [len(held) for held, _ in holdings]
+        self.assertLessEqual(max(sizes) - min(sizes), 60,
+                             "the split starves a shard: %s cases against %s" % (sizes, sizes))
+
+    def shard_corpus(self, work):
+        """A corpus of two categories, each one real case, for the union's refusals."""
+        corpus = os.path.join(work, "corpus")
+        for category in ("path", "str"):
+            source = os.path.join(CORPUS, category)
+            name = sorted(entry for entry in os.listdir(source) if entry.endswith(".rs"))[0]
+            os.makedirs(os.path.join(corpus, category))
+            shutil.copy(os.path.join(source, name), os.path.join(corpus, category, name))
+        cases, digest = conformance.load_corpus(corpus)
+        return corpus, cases, digest
+
+    def record(self, path, cases, index, count, bustc="aaaa", categories=None):
+        rows = [{"case": case["path"], "category": case["category"], "kind": case["kind"],
+                 "verdict": "passed"} for case in cases]
+        record = {
+            "tool": "scripts/conformance.py",
+            "interface": "cargo build with RUSTC naming bustc, then run both binaries",
+            "subject": {"corpus": self.corpus, "cases": len(rows), "sha256": self.digest},
+            "compilers": {"rustc": "rustc 1.99.0", "cargo": "cargo 1.99.0", "bustc": "bustc 0.1",
+                          "bustc_sha256": bustc},
+            "host": "test", "measured_at": "2026-12-13T00:00:00Z", "run_s": 1.0,
+            "totals": conformance.derive_totals(rows), "categories": conformance.derive_categories(rows),
+            "cases": rows, "notes": conformance.NOTES,
+            "shard": {"index": index, "count": count, "cases": len(rows),
+                      "categories": categories if categories is not None
+                      else sorted({row["category"] for row in rows})},
+        }
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(record, f)
+        return path
+
+    def setUp(self):
+        self.work = tempfile.mkdtemp(prefix="shards-")
+        self.addCleanup(shutil.rmtree, self.work, ignore_errors=True)
+        self.corpus, self.cases, self.digest = self.shard_corpus(self.work)
+
+    def union(self, paths):
+        return conformance.union_of(paths, self.corpus)
+
+    def test_a_union_of_shards_is_the_corpus(self):
+        records = [self.record(os.path.join(self.work, "0.json"), [case for case in self.cases
+                                                                  if case["category"] == "path"], 0, 2),
+                   self.record(os.path.join(self.work, "1.json"), [case for case in self.cases
+                                                                  if case["category"] == "str"], 1, 2)]
+        merged = self.union(records)
+        self.assertEqual(merged["subject"]["cases"], len(self.cases))
+        self.assertEqual(merged["totals"]["cases"], len(self.cases))
+        self.assertEqual(sorted(row["case"] for row in merged["cases"]),
+                         sorted(case["path"] for case in self.cases))
+        self.assertEqual([block["index"] for block in merged["shards"]], [0, 1],
+                         "the union does not say which shard measured what")
+
+    def test_a_union_that_lost_a_case_is_refused(self):
+        lost = [case for case in self.cases if case["category"] == "path"]
+        records = [self.record(os.path.join(self.work, "0.json"), lost, 0, 2),
+                   self.record(os.path.join(self.work, "1.json"), [], 1, 2, categories=["str"])]
+        with self.assertRaises(conformance.NoSubject) as refused:
+            self.union(records)
+        self.assertIn("in no shard", str(refused.exception))
+        self.assertIn("cannot be counted as passed", str(refused.exception))
+
+    def test_a_case_measured_twice_is_refused(self):
+        both = [case for case in self.cases]
+        records = [self.record(os.path.join(self.work, "0.json"), both, 0, 2),
+                   self.record(os.path.join(self.work, "1.json"), both, 1, 2)]
+        with self.assertRaises(conformance.NoSubject) as refused:
+            self.union(records)
+        self.assertIn("measured by two shards", str(refused.exception))
+
+    def test_a_missing_shard_is_refused(self):
+        records = [self.record(os.path.join(self.work, "0.json"),
+                               [case for case in self.cases if case["category"] == "path"], 0, 3)]
+        with self.assertRaises(conformance.NoSubject) as refused:
+            self.union(records)
+        self.assertIn("every shard must report", str(refused.exception))
+
+    def test_shards_that_measured_different_compilers_are_refused(self):
+        records = [self.record(os.path.join(self.work, "0.json"),
+                               [case for case in self.cases if case["category"] == "path"], 0, 2,
+                               bustc="aaaa"),
+                   self.record(os.path.join(self.work, "1.json"),
+                               [case for case in self.cases if case["category"] == "str"], 1, 2,
+                               bustc="bbbb")]
+        with self.assertRaises(conformance.NoSubject) as refused:
+            self.union(records)
+        self.assertIn("different compilers", str(refused.exception))
+
+    def test_records_from_different_splits_are_refused(self):
+        records = [self.record(os.path.join(self.work, "0.json"),
+                               [case for case in self.cases if case["category"] == "path"], 0, 2),
+                   self.record(os.path.join(self.work, "1.json"),
+                               [case for case in self.cases if case["category"] == "str"], 1, 3)]
+        with self.assertRaises(conformance.NoSubject) as refused:
+            self.union(records)
+        self.assertIn("different splits", str(refused.exception))
+
+    def test_a_whole_run_is_not_a_shard_record(self):
+        path = self.record(os.path.join(self.work, "0.json"), self.cases, 0, 1)
+        with open(path) as f:
+            record = json.load(f)
+        del record["shard"]
+        with open(path, "w") as f:
+            json.dump(record, f)
+        with self.assertRaises(conformance.NoSubject) as refused:
+            self.union([path])
+        self.assertIn("carries no `shard` block", str(refused.exception))
+
+    def test_a_shard_reads_no_floor_and_loses_no_case_outside_its_slice(self):
+        """`--gate --shard` holds rows, not rungs: the three flags that say so."""
+        cases, _ = conformance.load_corpus(CORPUS)
+        held, _ = conformance.shard_of(cases, 0, 3)
+        artifact = {"cases": [{"case": case["path"], "verdict": "passed"} for case in held]}
+        reference = {"cases": [{"case": case["path"], "verdict": "passed"} for case in cases]}
+        floor = {"min_cases": len(cases), "min_passed": len(cases)}
+        problems = conformance.regressions(artifact, reference, floor, totals=False, missing=False)
+        self.assertEqual(problems, [], "a shard was held to the union's cases and the union's rungs")
+
+
+class MergeFlagTest(unittest.TestCase):
+    """`--run --merge` makes a split whole without deciding it against a floor.
+
+    The LLVM backend's two arms are a split whose verdict is
+    `scripts/llvm_arm_verdicts.py`'s and not `conformance/floor.json`'s: the floor
+    is a claim about the native backend's corpus, and an arm's record is a set of
+    rows another script reads. So the merge has to be the same honest union — a
+    case in no shard, a case in two, records of different splits or compilers are
+    refusals — and it has to read no rung and no `origin/master`, because there is
+    no floor here to read.
+    """
+
+    def setUp(self):
+        self.work = tempfile.mkdtemp(prefix="merge-")
+        self.addCleanup(shutil.rmtree, self.work, ignore_errors=True)
+        # The union's own refusals are ShardTest's, so the records come from there
+        # rather than from a second copy of the same fixture.
+        helper = ShardTest("test_a_union_of_shards_is_the_corpus")
+        self.corpus, self.cases, digest = helper.shard_corpus(self.work)
+        helper.corpus, helper.digest = self.corpus, digest
+        self.helper = helper
+
+    def records(self, drop=None):
+        """The two shard records of this fixture, optionally one row short."""
+        held = {category: [case for case in self.cases if case["category"] == category]
+                for category in ("path", "str")}
+        if drop is not None:
+            held[drop["category"]] = [case for case in held[drop["category"]] if case["path"] != drop["path"]]
+        return [self.helper.record(os.path.join(self.work, "0.json"), held["path"], 0, 2),
+                self.helper.record(os.path.join(self.work, "1.json"), held["str"], 1, 2)]
+
+    def run_merge(self, argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = conformance.main(argv)
+        return code, out.getvalue()
+
+    def test_a_merge_is_the_whole_record_and_reads_no_floor(self):
+        # No `--floor` and no `origin/master`: the merge decides nothing, so the
+        # record it prints must not depend on either.
+        code, text = self.run_merge(["--run", "--merge"] + self.records() + ["--corpus", self.corpus])
+        self.assertEqual(code, 0, text)
+        merged = json.loads(text)
+        self.assertNotIn("gate", merged, "a merge that carried a gate block would be a verdict it did not make")
+        self.assertEqual(sorted(row["case"] for row in merged["cases"]),
+                         sorted(case["path"] for case in self.cases))
+        self.assertEqual([block["index"] for block in merged["shards"]], [0, 1],
+                         "the merged record does not say which shard measured what")
+
+    def test_a_merge_that_lost_a_case_is_refused(self):
+        code, text = self.run_merge(["--run", "--merge"] + self.records(drop=self.cases[0])
+                                    + ["--corpus", self.corpus])
+        self.assertEqual(code, 2, "a case in no shard merged as if the corpus were whole")
+        self.assertIn(self.cases[0]["path"], json.loads(text)["problems"][0])
+        self.assertIn("in no shard", json.loads(text)["problems"][0])
+
+    def test_a_merge_without_run_is_refused(self):
+        code, text = self.run_merge(["--merge"] + self.records() + ["--corpus", self.corpus])
+        self.assertEqual(code, 2)
+        self.assertIn("it is a `--run`", json.loads(text)["problems"][0])
+        self.assertIn("--gate --union", json.loads(text)["problems"][0],
+                      "a reader sent from `--merge` to `--gate` is not sent to the union they want")
+
+    def test_a_merge_cannot_also_be_a_shard_or_a_union(self):
+        records = self.records()
+        # The records come before the flag under test: `--merge` takes a list, and an
+        # option in its place is argparse's refusal rather than this one's.
+        code, text = self.run_merge(["--run", "--merge"] + records + ["--shard", "0/2",
+                                                                      "--corpus", self.corpus])
+        self.assertEqual(code, 2)
+        self.assertIn("cannot also be a shard", json.loads(text)["problems"][0])
+        code, text = self.run_merge(["--run", "--merge"] + records + ["--union"] + records
+                                    + ["--corpus", self.corpus])
+        self.assertEqual(code, 2)
+        self.assertIn("`--merge` and `--union` both merge shard records", json.loads(text)["problems"][0])
+
+    def test_a_run_union_points_at_merge(self):
+        code, text = self.run_merge(["--run", "--union"] + self.records() + ["--corpus", self.corpus])
+        self.assertEqual(code, 2)
+        self.assertIn("that is `--merge`", json.loads(text)["problems"][0],
+                      "`--run --union` is refused and the refusal does not name the flag that does this")
+
+    def test_a_page_check_refuses_a_split(self):
+        code, text = self.run_merge(["--check", "--merge"] + self.records() + ["--corpus", self.corpus])
+        self.assertEqual(code, 2)
+        self.assertIn("splits of a measured run", json.loads(text)["problems"][0])
+
+
 if __name__ == "__main__":
     unittest.main()
+
+class PromotionTest(unittest.TestCase):
+    """The writer repairs a `refuse` row it found outgrown, instead of refusing the write.
+
+    A `refuse` row the compiler has outgrown is debt: the corpus says the surface is
+    missing and the run says it is there, byte for byte. `--write` used to exit 2 over it,
+    which left the state only a person could clear -- three mornings running. The writer
+    found the row, holds the observation, and is the only actor that raises `min_passed` in
+    the same commit, so it promotes here.
+    """
+
+    CASE = (
+        '// kind = "refuse"\n'
+        '// code = "BUSTY002"\n'
+        '// stdout = "old\\n"\n'
+        '// exit = 0\n'
+        '//\n'
+        '// A prose sentence that survives the promotion.\n'
+        '// ---\n'
+        'fn main() { println!("x"); }\n'
+    )
+
+    def setUp(self):
+        self.tree = tempfile.mkdtemp(prefix="promote-")
+        self.path = os.path.join(self.tree, "conformance", "corpus", "crate", "c.rs")
+        os.makedirs(os.path.dirname(self.path))
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write(self.CASE)
+        self.row = {"case": "conformance/corpus/crate/c.rs", "category": "crate", "kind": "refuse",
+                    "verdict": "passed", "promote": True,
+                    "rustc": {"status": "ran", "stdout": "  x|x  | x |\n", "exit": 0}}
+        self.artifact = {"cases": [dict(self.row)],
+                         "totals": {"cases": 1, "passed": 1, "passed_promoted": 1,
+                                    "passed_behaviour": 0, "passed_diagnostic": 0,
+                                    "refused": 0, "failed": 0},
+                         "categories": []}
+
+    def tearDown(self):
+        shutil.rmtree(self.tree, ignore_errors=True)
+
+    def header(self):
+        with open(self.path, encoding="utf-8") as f:
+            return [line for line in f.read().splitlines() if line.startswith("// ") or line == "//"]
+
+    def test_the_row_becomes_the_pass_row_it_now_is(self):
+        promoted = conformance.promote_outgrown(self.artifact, root=self.tree)
+        self.assertEqual(promoted, ["conformance/corpus/crate/c.rs"])
+        header = self.header()
+        self.assertIn('// kind = "pass"', header)
+        self.assertNotIn('// code = "BUSTY002"', header, "a pass row kept the refusal's code")
+        self.assertIn('// stdout = "  x|x  | x |\\n"', header,
+                      "the promoted row does not carry what rustc printed")
+        self.assertIn("// A prose sentence that survives the promotion.", header,
+                      "the promotion rewrote the prose")
+        with open(self.path, encoding="utf-8") as f:
+            self.assertIn('fn main() { println!("x"); }', f.read(), "the promotion rewrote the source")
+
+    def test_the_row_and_the_totals_agree_with_the_file(self):
+        conformance.promote_outgrown(self.artifact, root=self.tree)
+        row = self.artifact["cases"][0]
+        self.assertEqual(row["kind"], "pass")
+        self.assertNotIn("promote", row)
+        self.assertEqual(self.artifact["totals"]["passed_promoted"], 0)
+        self.assertEqual(self.artifact["totals"]["passed_behaviour"], 1)
+
+    def test_a_row_that_stopped_matching_rustc_is_left_to_a_person(self):
+        self.artifact["cases"][0] = {"case": "conformance/corpus/crate/c.rs", "category": "crate",
+                                     "kind": "refuse", "verdict": "failed", "reason": "mismatch",
+                                     "rustc": {"status": "ran", "stdout": "other\\n", "exit": 0}}
+        self.assertEqual(conformance.promote_outgrown(self.artifact, root=self.tree), [])
+        self.assertIn('// kind = "refuse"', self.header(), "a failing row was promoted")
+
+    def test_a_row_whose_rustc_arm_did_not_run_is_not_promoted(self):
+        self.artifact["cases"][0]["rustc"] = {"status": "missing"}
+        self.assertEqual(conformance.promote_outgrown(self.artifact, root=self.tree), [])
+        self.assertIn('// kind = "refuse"', self.header())

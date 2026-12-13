@@ -57,6 +57,9 @@ impl Span {
 pub struct SourceFile {
     pub name: String,
     pub src: String,
+    /// Set by [`SourceMap::drop_text`]. An empty `src` a scan reads then means the
+    /// file's text is gone, which is not the same answer as a file that was empty.
+    pub dropped: bool,
 }
 
 impl SourceFile {
@@ -83,7 +86,7 @@ impl SourceMap {
         if self.files.len() >= u16::MAX as usize {
             return None;
         }
-        self.files.push(SourceFile { name: name.into(), src: src.into() });
+        self.files.push(SourceFile { name: name.into(), src: src.into(), dropped: false });
         Some(FileId((self.files.len() - 1) as u16))
     }
 
@@ -115,12 +118,20 @@ impl SourceMap {
         if let Some(f) = self.files.get_mut(file.0 as usize) {
             f.src.clear();
             f.src.shrink_to_fit();
+            f.dropped = true;
         }
     }
 
     /// Whether a file's text is still held. See [`SourceMap::drop_text`].
     pub fn has_text(&self, file: FileId) -> bool {
         self.files.get(file.0 as usize).is_some_and(|f| !f.src.is_empty())
+    }
+
+    /// Whether [`SourceMap::drop_text`] freed this file's text. A scan that asks
+    /// what the file wrote cannot answer from an empty string: the file may have
+    /// been empty, or its text may be gone.
+    pub fn text_dropped(&self, file: FileId) -> bool {
+        self.files.get(file.0 as usize).is_none_or(|f| f.dropped)
     }
 
     pub fn spans(&self) -> SpanMap<'_> {

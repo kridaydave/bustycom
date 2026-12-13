@@ -10,12 +10,20 @@
 //! thing a metadata reader has to be is readable when it goes wrong: a crate that
 //! cannot read its dependency says which record it stopped at, and a byte dump
 //! says nothing. It carries the public surface a dependent crate can name — the
-//! `pub fn`s with their registered signatures and their linker symbols, and the
-//! `pub struct` shapes those signatures mention, and the public constants
-//! whose initialisers folded to scalars with their folded values — and
-//! nothing else. Methods, impls, traits and generics are not in it: a
-//! dependent cannot call a method through this image, and that is a stated
-//! limit, not a silent drop.
+//! `pub fn`s with their registered signatures and their linker symbols, the
+//! `pub struct`/`pub enum` shapes those signatures mention, the public constants
+//! whose initialisers folded to scalars with their folded values, the public
+//! modules a path passes through, the public traits by name and method, the
+//! `#[macro_export]` names, and the public re-exports under both spellings — and
+//! nothing else.
+//!
+//! What it cannot carry is carried as a *name* instead, so a dependent that
+//! reaches for it is told why: a `withheld` record names a public item the image
+//! could not spell and the shape that stopped it (a generic, an unspellable
+//! signature, a `type` alias), and a `macro` record names a macro whose tokens
+//! are not a type or an item. Methods, impls and generic parameters are not in it
+//! at all: a dependent cannot call a method through this image, and that is a
+//! stated limit, not a silent drop.
 //!
 //! The memory rule is the measured one. A decoded image is **not** a fixed share
 //! of its file: `libcore.rmeta` is 63.2 MB and costs +8.5 MB resident when
@@ -102,9 +110,8 @@ fn decode_ty(text: &str) -> Option<MetaTy> {
         "bool" => Some(MetaTy::Bool),
         "char" => Some(MetaTy::Char),
         "str" => Some(MetaTy::Str),
-        "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64" | "usize" | "f32" | "f64" => {
-            Some(MetaTy::Primitive(text.to_owned()))
-        }
+        "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize"
+        | "f32" | "f64" => Some(MetaTy::Primitive(text.to_owned())),
         _ => {
             if let Some(rest) = text.strip_prefix("&mut ") {
                 return Some(MetaTy::Ref { path: rest.to_owned(), mutable: true });
@@ -227,6 +234,118 @@ pub struct MetaVariant {
     pub fields: Vec<MetaField>,
 }
 
+/// One public module: a path segment a dependent's `use` passes through. It
+/// carries no items of its own — what a dependent can name inside it is what the
+/// other records name — but without it `use dep::inner;` is a name that does not
+/// exist, however public the module is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetaModule {
+    /// `module::path`, no leading `crate`, and never the crate root itself.
+    pub path: String,
+}
+
+/// The shape a public item has that stopped the image from carrying it.
+///
+/// The dependent's own diagnostic quotes this: an item the image withholds is
+/// refused by the shape that withheld it, because saying "no such item" would
+/// claim the dependency does not export a name it does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetaShape {
+    /// A function, type or constant with its own type parameters: the image
+    /// carries no generics.
+    Generic,
+    /// A signature or field naming a type the image has no spelling for.
+    Unspellable,
+    /// A `type` alias: a name in the type namespace this image has no record for.
+    TypeAlias,
+    /// A `static`: a *place* rather than a value, so the constant record — which
+    /// carries a folded value — is the wrong shape for it.
+    Static,
+    /// A module a `pub use` re-exported out of a private module: the module is a
+    /// name a dependent may reach, and this image publishes modules only where the
+    /// declaration itself is public.
+    Module,
+    /// An item another crate declares and this one re-exports: the declaration is
+    /// not in this crate, so this image has no record of it to publish.
+    Foreign,
+}
+
+impl MetaShape {
+    /// The wire spelling, and the words a refused import quotes.
+    pub fn encode(self) -> &'static str {
+        match self {
+            MetaShape::Generic => "generic",
+            MetaShape::Unspellable => "unspellable",
+            MetaShape::TypeAlias => "alias",
+            MetaShape::Static => "static",
+            MetaShape::Module => "module",
+            MetaShape::Foreign => "foreign",
+        }
+    }
+
+    pub fn decode(text: &str) -> Option<MetaShape> {
+        match text {
+            "generic" => Some(MetaShape::Generic),
+            "unspellable" => Some(MetaShape::Unspellable),
+            "alias" => Some(MetaShape::TypeAlias),
+            "static" => Some(MetaShape::Static),
+            "module" => Some(MetaShape::Module),
+            "foreign" => Some(MetaShape::Foreign),
+            _ => None,
+        }
+    }
+
+    /// What a dependent that names this item is told: the shape, in the words a
+    /// reader of the diagnostic is looking for.
+    pub fn description(self) -> &'static str {
+        match self {
+            MetaShape::Generic => "generic, and this build's metadata carries no generic items",
+            MetaShape::Unspellable => {
+                "of a shape this build's metadata image has no spelling for (a field or a signature names a type only its own crate can name)"
+            }
+            MetaShape::TypeAlias => "a `type` alias, and this build's metadata image carries no aliases",
+            MetaShape::Static => {
+                "a `static`, and this build's metadata image carries no statics: a dependent would have to read the storage the other crate owns"
+            }
+            MetaShape::Module => {
+                "a module a `pub use` re-exported out of a private module, and this build's metadata image publishes modules only where the declaration itself is public"
+            }
+            MetaShape::Foreign => {
+                "an item another crate declares and this one re-exports, and this build's metadata image carries no other crate's items"
+            }
+        }
+    }
+}
+
+/// A public item a crate exports and the image cannot carry, with the shape that
+/// stopped it. `path` is the path a dependent would spell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetaOpaque {
+    pub path: String,
+    pub shape: MetaShape,
+}
+
+/// One public trait: the path a dependent spells and the names of the methods
+/// the declaration writes.
+///
+/// The names are carried and the signatures are not, and that is a stated limit:
+/// a dependent can import the trait and name it in a bound, and a *call* to one
+/// of its methods is refused by name. The method a call runs is an impl's, an
+/// impl lives in the crate that wrote it, and its symbol is not in this image.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetaTrait {
+    pub path: String,
+    pub methods: Vec<String>,
+}
+
+/// A public re-export: the second path is what the crate itself calls the item,
+/// and the first is the path `pub use` gave it. A dependent may spell either.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetaReexport {
+    pub path: String,
+    pub target: String,
+}
+
 /// One dependency's decoded index: the items, types and impls a crate may refer
 /// to, resolved lazily by name path.
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -237,6 +356,16 @@ pub struct MetaIndex {
     pub fns: Vec<MetaFn>,
     pub consts: Vec<MetaConst>,
     pub structs: Vec<MetaStruct>,
+    pub modules: Vec<MetaModule>,
+    pub traits: Vec<MetaTrait>,
+    /// The public items this image withholds, by path, with the shape that
+    /// withheld them: a dependent that names one is told which shape, not that
+    /// the item is missing.
+    pub opaque: Vec<MetaOpaque>,
+    /// The names `#[macro_export]` put at the crate root. Nothing is carried
+    /// beyond the name: a macro's tokens are not a type or an item.
+    pub macros: Vec<String>,
+    pub reexports: Vec<MetaReexport>,
     /// The file names of the archives *this* crate was linked against, by base
     /// name. A dependent's link line needs them: cargo passes only the direct
     /// dependencies as `--extern`, and rustc gets the rest from the image.
@@ -254,6 +383,23 @@ impl MetaIndex {
 
     pub fn structure(&self, path: &str) -> Option<&MetaStruct> {
         self.structs.iter().find(|structure| structure.path == path)
+    }
+
+    pub fn module(&self, path: &str) -> Option<&MetaModule> {
+        self.modules.iter().find(|module| module.path == path)
+    }
+
+    pub fn trait_item(&self, path: &str) -> Option<&MetaTrait> {
+        self.traits.iter().find(|trait_item| trait_item.path == path)
+    }
+
+    /// The shape that kept `path` out of the image, if the crate exports it.
+    pub fn withheld(&self, path: &str) -> Option<MetaShape> {
+        self.opaque.iter().find(|item| item.path == path).map(|item| item.shape)
+    }
+
+    pub fn exports_macro(&self, name: &str) -> bool {
+        self.macros.iter().any(|mac| mac == name)
     }
 }
 
@@ -273,6 +419,19 @@ impl Footprint for MetaIndex {
                 .structs
                 .iter()
                 .map(|structure| 64 + structure.path.len() as u64)
+                .sum::<u64>()
+            + self.modules.iter().map(|module| 64 + module.path.len() as u64).sum::<u64>()
+            + self
+                .traits
+                .iter()
+                .map(|trait_item| 80 + trait_item.path.len() as u64 + trait_item.methods.iter().map(|name| 32 + name.len() as u64).sum::<u64>())
+                .sum::<u64>()
+            + self.opaque.iter().map(|item| 72 + item.path.len() as u64).sum::<u64>()
+            + self.macros.iter().map(|name| 32 + name.len() as u64).sum::<u64>()
+            + self
+                .reexports
+                .iter()
+                .map(|item| 64 + item.path.len() as u64 + item.target.len() as u64)
                 .sum::<u64>();
         (self.name.len() as u64 + 64 + self.touched_items as u64 * 48 + rows) as u64
     }
@@ -358,6 +517,41 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
         }
         out.push('\n');
     }
+    // The paths a dependent can pass *through*, before the items that live at
+    // them: a reader may build its module tree from these alone.
+    for module in &index.modules {
+        out.push_str("mod\t");
+        out.push_str(&module.path);
+        out.push('\n');
+    }
+    for trait_item in &index.traits {
+        out.push_str("trait\t");
+        out.push_str(&trait_item.path);
+        // `name|name`: a method name is an identifier, so `|` cannot appear in
+        // one. An empty list is written as an empty field, not as a trailing one.
+        out.push('\t');
+        out.push_str(&trait_item.methods.join("|"));
+        out.push('\n');
+    }
+    for item in &index.opaque {
+        out.push_str("withheld\t");
+        out.push_str(&item.path);
+        out.push('\t');
+        out.push_str(item.shape.encode());
+        out.push('\n');
+    }
+    for name in &index.macros {
+        out.push_str("macro\t");
+        out.push_str(name);
+        out.push('\n');
+    }
+    for item in &index.reexports {
+        out.push_str("reexport\t");
+        out.push_str(&item.path);
+        out.push('\t');
+        out.push_str(&item.target);
+        out.push('\n');
+    }
     out.into_bytes()
 }
 
@@ -426,6 +620,41 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
             }
             Some("link") => {
                 index.deps.push(parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?.to_owned());
+            }
+            Some("mod") => {
+                let path = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                index.modules.push(MetaModule { path: path.to_owned() });
+            }
+            Some("trait") => {
+                let path = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                // A trait with no methods writes the field empty, and the line's
+                // trailing tab is trimmed with the newline — so an absent field and
+                // an empty one are the same record.
+                let methods = parts.next().unwrap_or("");
+                let methods = match methods.is_empty() {
+                    true => Vec::new(),
+                    false => methods.split('|').map(str::to_owned).collect(),
+                };
+                index.traits.push(MetaTrait { path: path.to_owned(), methods });
+            }
+            Some("withheld") => {
+                let path = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let shape = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                index.opaque.push(MetaOpaque {
+                    path: path.to_owned(),
+                    // An unknown shape is a record this reader cannot answer for:
+                    // the dependent's refusal has to name the shape, so guessing
+                    // one would be a sentence about something else.
+                    shape: MetaShape::decode(shape).ok_or_else(|| MetaError::Record(line.to_owned()))?,
+                });
+            }
+            Some("macro") => {
+                index.macros.push(parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?.to_owned());
+            }
+            Some("reexport") => {
+                let path = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let target = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                index.reexports.push(MetaReexport { path: path.to_owned(), target: target.to_owned() });
             }
             Some(kind @ ("struct" | "enum")) => {
                 let path = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
@@ -508,7 +737,7 @@ mod tests {
 
     #[test]
     fn our_own_format_round_trips() {
-        let mut index = MetaIndex { name: "dep".to_owned(), touched_items: 0, fns: Vec::new(), consts: Vec::new(), structs: Vec::new(), deps: vec!["libleaf-1a.rlib".to_owned()] };
+        let mut index = MetaIndex { name: "dep".to_owned(), touched_items: 0, deps: vec!["libleaf-1a.rlib".to_owned()], ..MetaIndex::default() };
         index.fns.push(function("add"));
         index.consts.push(MetaConst { path: "LIMIT".to_owned(), ty: MetaTy::Primitive("u32".to_owned()), value: MetaConstVal::Int(1000) });
         index.consts.push(MetaConst { path: "FLAG".to_owned(), ty: MetaTy::Bool, value: MetaConstVal::Bool(true) });
@@ -533,7 +762,7 @@ mod tests {
     /// `[i64;4]` has a `;` and `a::B` has `:`. The encoding keeps them apart.
     #[test]
     fn a_field_type_cannot_be_split_inside_itself() {
-        let mut index = MetaIndex { name: "dep".to_owned(), touched_items: 0, fns: Vec::new(), consts: Vec::new(), structs: Vec::new(), deps: Vec::new() };
+        let mut index = MetaIndex { name: "dep".to_owned(), ..MetaIndex::default() };
         index.structs.push(MetaStruct {
             path: "Quad".to_owned(),
             kind: MetaKind::Struct,
@@ -560,12 +789,28 @@ mod tests {
         assert_eq!(read_meta(&bytes).unwrap(), index);
     }
 
+    /// Every primitive the writer can spell is one the reader resolves. `u128` and
+    /// `i128` were written by the writer and refused by the reader, so one public
+    /// item mentioning either failed the *whole image* — the dependency became
+    /// unusable, not merely that item. The list is written out rather than derived
+    /// so a name added to one end and not the other fails here.
+    #[test]
+    fn every_primitive_the_writer_spells_is_one_the_reader_resolves() {
+        let names = [
+            "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64",
+        ];
+        for name in names {
+            assert!(MetaTy::decode(name).is_some(), "the reader resolves `{name}`");
+        }
+    }
+
     #[test]
     fn every_type_token_round_trips() {
         let types = vec![
             MetaTy::Unit,
             MetaTy::Bool,
             MetaTy::Char,
+            MetaTy::Primitive("u128".to_owned()),
             MetaTy::Primitive("usize".to_owned()),
             MetaTy::Str,
             MetaTy::Slice { elem: Box::new(MetaTy::Primitive("u8".to_owned())), mutable: false },
@@ -578,6 +823,44 @@ mod tests {
         for ty in types {
             assert_eq!(MetaTy::decode(&ty.encode()), Some(ty.clone()), "encoding {}", ty.encode());
         }
+    }
+
+    /// The records a dependent needs to tell a name it may spell from a name the
+    /// image withheld, and from a macro it exports but cannot carry.
+    #[test]
+    fn the_surface_records_round_trip() {
+        let mut index = MetaIndex { name: "dep".to_owned(), ..MetaIndex::default() };
+        index.modules.push(MetaModule { path: "inner".to_owned() });
+        index.modules.push(MetaModule { path: "a::b".to_owned() });
+        index.traits.push(MetaTrait { path: "Named".to_owned(), methods: vec!["name".to_owned(), "title".to_owned()] });
+        index.traits.push(MetaTrait { path: "de::Reader".to_owned(), methods: Vec::new() });
+        index.opaque.push(MetaOpaque { path: "id".to_owned(), shape: MetaShape::Generic });
+        index.opaque.push(MetaOpaque { path: "Holder".to_owned(), shape: MetaShape::Unspellable });
+        index.opaque.push(MetaOpaque { path: "Id".to_owned(), shape: MetaShape::TypeAlias });
+        index.macros.push("twice".to_owned());
+        index.reexports.push(MetaReexport { path: "Point".to_owned(), target: "geo::Point".to_owned() });
+        let bytes = write_meta(&index);
+        let read = read_meta(&bytes).unwrap();
+        assert_eq!(read, index);
+        assert_eq!(read.withheld("id"), Some(MetaShape::Generic));
+        assert_eq!(read.withheld("Holder"), Some(MetaShape::Unspellable));
+        assert_eq!(read.withheld("Id"), Some(MetaShape::TypeAlias));
+        assert_eq!(read.withheld("Point"), None);
+        assert!(read.exports_macro("twice"));
+        assert!(!read.exports_macro("thrice"));
+        assert_eq!(read.trait_item("Named").map(|item| item.methods.len()), Some(2));
+        assert!(read.module("a::b").is_some());
+    }
+
+    /// A shape name this reader does not know is a record it cannot answer for:
+    /// the refusal a dependent gets quotes the shape, so an unknown one must not
+    /// be guessed at.
+    #[test]
+    fn an_unknown_withheld_shape_is_refused() {
+        assert!(matches!(
+            read_meta(b"BUSTYMETA3\nwithheld\tid\thigher-ranked\n"),
+            Err(MetaError::Record(_))
+        ));
     }
 
     #[test]
