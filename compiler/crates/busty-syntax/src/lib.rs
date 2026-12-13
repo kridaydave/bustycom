@@ -8449,10 +8449,27 @@ pub struct BuiltinExpansion {
     /// relative `include!` written in the root resolves beside it as it does in
     /// any other file. `None` when the caller never named the file.
     root: Option<std::path::PathBuf>,
+    /// Every item name the walk has seen a `use` item bring in, with the path it
+    /// wrote and the module chain the import stands in. A macro name can arrive
+    /// that way and reach no definition here — the expander resolves a macro from a
+    /// `macro_rules!` this file writes and nothing else — so the refusal must say
+    /// it arrived through an import rather than blame definition order, which is a
+    /// different program (serde_json's `use serde::forward_to_deserialize_any;`).
+    imported_items: Vec<ImportedItem>,
     /// The directory of the file the item whose body is being expanded was read
     /// from, when that is not the directory of its span's file: the driver sets it
     /// from [`ItemTree::dir`] for each item it hands over.
     item_dir: Option<std::sync::Arc<std::path::PathBuf>>,
+}
+
+/// One name a `use` item brings into scope: the name it binds, the path as
+/// written, and the module chain the import was written in.
+#[cfg(feature = "syn-frontend")]
+#[derive(Clone)]
+struct ImportedItem {
+    name: String,
+    path: String,
+    modules: Vec<String>,
 }
 
 /// The most invocations one *crate* may expand. One engine serves the whole item
@@ -8929,6 +8946,43 @@ impl BuiltinExpansion {
     /// A call whose name no definition before it declares. The message tells the
     /// two cases apart — a macro written later in the file is a different
     /// mistake from a macro that does not exist here at all.
+    /// The module chain an import or a call stands in: the scope of the item being
+    /// expanded when there is one, the walk's own module otherwise.
+    fn import_modules(&self) -> Vec<String> {
+        match &self.context {
+            Some(scope) => scope.modules.as_ref().clone(),
+            None => self.module.clone(),
+        }
+    }
+
+    /// Remember the names one `use` item brings into scope, so a call whose name
+    /// arrives that way is refused as an import.
+    fn record_imports(&mut self, tree: &UseTree) {
+        let modules = self.import_modules();
+        let mut made: Vec<ImportedItem> = Vec::new();
+        for leaf in &tree.leaves {
+            // A glob or a single-segment leaf binds no one name: `use serde::*;`
+            // and `use serde;` are the two spellings this record cannot answer.
+            if leaf.glob || leaf.segments.len() < 2 {
+                continue;
+            }
+            let Some(last) = leaf.segments.last().cloned() else { continue };
+            made.push(ImportedItem { name: leaf.alias.clone().unwrap_or(last), path: leaf.describe(), modules: modules.clone() });
+        }
+        self.imported_items.extend(made);
+    }
+
+    /// The `use` item that binds `name` in a module the caller is in, deepest
+    /// first. `None` when the name arrived any other way, which leaves the
+    /// definition-order explanation as the one the program earns.
+    fn imported_name(&self, name: &str) -> Option<&ImportedItem> {
+        let caller = self.import_modules();
+        self.imported_items
+            .iter()
+            .filter(|import| import.name == name && caller.starts_with(&import.modules))
+            .max_by_key(|import| import.modules.len())
+    }
+
     fn no_definition(&self, name: &str, span: Span, diags: &mut Diags, at: &str) {
         let elsewhere = self.definitions.iter().any(|def| def.name == name && def.span.file != span.file);
         // A definition of that name the caller cannot see, and whether it is one of
@@ -8971,9 +9025,23 @@ impl BuiltinExpansion {
             // and a `macro_rules!` is in scope only after the definition that
             // writes it, which is the rule the missing arm broke in the first
             // place.
-            (false, true, _) => format!(
-                "the {at}-level macro `{name}!` is not in scope where it is used: this build expands a `macro_rules!` macro only after the definition that writes it"
-            ),
+            // No definition the walk has reached is in scope: either none is
+            // written where the call can see it, or one is written below it — and a
+            // `macro_rules!` is in scope only after the definition that writes it.
+            // A name that arrived through a `use` is neither: the file is not
+            // missing a definition written before the call, it is reaching for one
+            // this build does not read, and saying "out of scope" sends the crate
+            // looking for a definition that was never going to be there
+            // (serde_json's `use serde::forward_to_deserialize_any;`).
+            (false, true, _) => match self.imported_name(name) {
+                Some(import) => format!(
+                    "the {at}-level macro `{name}!` arrives through `use {};`, and this build expands a `macro_rules!` only in the file that writes it: a name a `use` brings in is not resolved to a macro",
+                    import.path
+                ),
+                None => format!(
+                    "the {at}-level macro `{name}!` is not in scope where it is used: this build expands a `macro_rules!` macro only after the definition that writes it"
+                ),
+            },
         };
         diags.error(busty_diag::Code::UNSUPPORTED, span, message);
     }
@@ -9899,6 +9967,12 @@ impl BuiltinExpansion {
                     // writes items of that block, so they are spliced in where
                     // the invocation stood, in the walk's own order.
                     self.expand_impl_macros(&mut items[at], diags, depth);
+                    at += 1;
+                }
+                ItemKind::Use => {
+                    if let ItemData::Use(tree) = &items[at].data {
+                        self.record_imports(tree);
+                    }
                     at += 1;
                 }
                 _ => at += 1,
@@ -12556,6 +12630,39 @@ mod tests {
             panic!("the impl block")
         };
         assert!(tree.methods.is_empty(), "an invocation out of scope writes nothing");
+    }
+
+    /// A macro name that arrives through a `use` is not a definition written later
+    /// in the file, and the refusal has to say so: a crate told "expands only after
+    /// the definition" looks for a definition that was never going to be there.
+    /// serde_json is the program this sentence met — `use
+    /// serde::forward_to_deserialize_any;` at `src/de.rs:17` beside seven
+    /// `forward_to_deserialize_any! { … }` calls in the same file — and no
+    /// single-file corpus case can carry a dependency, so the expander's own test
+    /// is where the sentence is pinned.
+    #[test]
+    fn a_macro_name_brought_in_by_a_use_is_refused_as_an_import() {
+        let src = "use serde::forward_to_deserialize_any;\n\
+                   struct S;\n\
+                   impl S { forward_to_deserialize_any! { bool i64 } }\n";
+        let (items, diags) = expand_all(src);
+        let written: Vec<String> = diags.items().iter().map(|diag| diag.message.clone()).collect();
+        assert!(
+            written
+                .iter()
+                .any(|m| m.contains("arrives through `use serde::forward_to_deserialize_any;`")),
+            "{written:?}"
+        );
+        assert!(
+            written.iter().all(|m| !m.contains("only after the definition")),
+            "an imported name is not a definition-order mistake: {written:?}"
+        );
+        assert_eq!(diags.items()[0].code, Some(busty_diag::Code::UNSUPPORTED));
+        let Some(ItemData::Impl(tree)) = items.iter().map(|item| &item.data).find(|data| matches!(data, ItemData::Impl(_)))
+        else {
+            panic!("the impl block")
+        };
+        assert!(tree.methods.is_empty(), "an unresolved macro writes nothing");
     }
 
     #[test]
