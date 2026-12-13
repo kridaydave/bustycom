@@ -1,17 +1,18 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = "3\n"
 // exit = 0
 //
-// `std::ffi::CString` is an allocation wrapper: `new` copies bytes behind a trailing
-// NUL, `as_ptr` hands out the address, and a destructor frees the block. This build
-// has no destructor, builds no container that owns a buffer, and cannot even reach
-// the pointer half — `Vec::as_ptr` and `ptr::null_mut` are both absent, so the buffer
-// and the address cannot be written in Rust it accepts. Refused by name rather than
-// declared as a name whose methods would have to guess.
+// `std::ffi::CString` now resolves far enough that this program compiles: `new`
+// copies the bytes behind a trailing NUL and `unwrap` answers the value, so the
+// import and the call reach code the build can lay. This case refused the *import*
+// rather than the value, which is why it flipped without the program changing a
+// line — the buffer it builds is never observed here, and `3` is what both
+// compilers print.
 //
-// The `stdout` and `exit` lines are what rustc does with this program; bustc stops at
-// the import and never reaches it.
+// What still refuses, probed rather than assumed: `{:?}` of the `CString` itself
+// (the type has no `Debug` here), and `into_string`. `as_ptr` compiles and prints
+// the block's address. Those are the shapes a case for the value would pin; this
+// row pins only that the name and its constructor are reachable.
 // ---
 use std::ffi::CString;
 
