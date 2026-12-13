@@ -1705,6 +1705,9 @@ pub mod std {
             Other,
             /// `ENOTEMPTY`: `rmdir` on a directory that still holds entries.
             DirectoryNotEmpty,
+            /// `WriteZero`: `Write::write_all` answered by a writer that takes no
+            /// bytes, which is rustc's own error for one that cannot progress.
+            WriteZero,
         }
 
         impl PartialEq for ErrorKind {
@@ -1728,6 +1731,7 @@ pub mod std {
                     ErrorKind::InvalidInput => 5,
                     ErrorKind::Other => 6,
                     ErrorKind::DirectoryNotEmpty => 7,
+                    ErrorKind::WriteZero => 8,
                 }
             }
         }
@@ -1741,6 +1745,12 @@ pub mod std {
         }
 
         impl Error {
+            /// The error a writer that accepts no bytes answers: rustc's
+            /// `ErrorKind::WriteZero`, with no `errno` behind it.
+            pub fn write_zero() -> Error {
+                Error { code: ErrorKind::WriteZero.code(), raw: 0 }
+            }
+
             pub fn kind(&self) -> ErrorKind {
                 loop {}
             }
@@ -1784,6 +1794,7 @@ pub mod std {
                 ErrorKind::InvalidInput => "invalid input parameter",
                 ErrorKind::Other => "uncategorized error",
                 ErrorKind::DirectoryNotEmpty => "directory not empty",
+                ErrorKind::WriteZero => "failed to write whole buffer",
             }
         }
 
@@ -1813,6 +1824,66 @@ pub mod std {
 
         pub trait Write {
             fn write(&mut self, buf: &[u8]) -> Result<usize>;
+
+            /// rustc's trait declares `flush` and every impl must answer it; the
+            /// build's `write_all`, which rustc provides from `write`, is the
+            /// method this trait carries beyond them.
+            fn flush(&mut self) -> Result<()>;
+        }
+
+        /// `Write::write_all`, which rustc provides from `write`: the buffer is
+        /// taken a run at a time until it is empty, and a writer that accepts
+        /// nothing is `WriteZero`. This build has no provided methods, so the
+        /// checker lowers `write_all` on a `dyn Write` receiver to this call.
+        pub fn write_all(w: &mut dyn Write, buf: &[u8]) -> Result<()> {
+            let mut rest: &[u8] = buf;
+            let mut out = Ok(());
+            loop {
+                if rest.len() == 0 {
+                    break;
+                }
+                match w.write(rest) {
+                    Ok(n) => {
+                        if n == 0 {
+                            out = Err(Error::write_zero());
+                            break;
+                        }
+                        rest = &rest[n..];
+                    }
+                    Err(error) => {
+                        out = Err(error);
+                        break;
+                    }
+                }
+            }
+            out
+        }
+
+        /// The same walk for a concrete writer: `write_all` on a type with its own
+        /// `impl Write`, where the call is the impl's own `write` and no table is
+        /// built.
+        pub fn write_all_of<W: Write>(w: &mut W, buf: &[u8]) -> Result<()> {
+            let mut rest: &[u8] = buf;
+            let mut out = Ok(());
+            loop {
+                if rest.len() == 0 {
+                    break;
+                }
+                match w.write(rest) {
+                    Ok(n) => {
+                        if n == 0 {
+                            out = Err(Error::write_zero());
+                            break;
+                        }
+                        rest = &rest[n..];
+                    }
+                    Err(error) => {
+                        out = Err(error);
+                        break;
+                    }
+                }
+            }
+            out
         }
 
         pub trait Seek {
@@ -1854,6 +1925,10 @@ pub mod std {
 
         impl Write for File {
             pub fn write(&mut self, buf: &[u8]) -> Result<usize, Error> {
+                loop {}
+            }
+
+            pub fn flush(&mut self) -> Result<(), Error> {
                 loop {}
             }
         }
