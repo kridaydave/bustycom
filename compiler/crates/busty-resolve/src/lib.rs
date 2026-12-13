@@ -4684,7 +4684,16 @@ impl Resolution {
             // is the container's own, and the view is shared unless the receiver
             // is a `&mut` — rustc's `&mut self` may hand out either.
             (Ty::RefTo { pointee, mutable: from_mut }, Ty::Slice { elem: to, mutable: to_mut }) => {
-                (from_mut || !to_mut) && store.pointee_of(pointee) == Some(Ty::Vec { elem: to })
+                (from_mut || !to_mut)
+                    && match store.pointee_of(pointee) {
+                        Some(Ty::Vec { elem }) => elem == to,
+                        // A boxed slice behind a reference supplies a slice of its
+                        // own element, the same way a vector does: `fn view(b: &Box<[u8]>)
+                        // -> &[u8]` and the `as_slice(&self)` an owning variant writes
+                        // both read the block the box owns.
+                        Some(Ty::BoxSlice { elem }) => elem == to,
+                        _ => false,
+                    }
             }
             _ => false,
         }
