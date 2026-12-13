@@ -278,11 +278,23 @@ impl Asm {
     pub fn lock_xchg_r64_mem(&mut self, m: Mem, s: u32) { self.b(0xF0); self.op_rm(&[], 0x87, true, s, m); }
     pub fn lock_xadd_r32_mem(&mut self, m: Mem, s: u32) { self.b(0xF0); self.rex(false, ((s>>3)&1)==1, false, match &m { Mem::Base(b)|Mem::BaseDisp(b,_)|Mem::BaseIdxDisp(b,_,_) => ((b>>3)&1)==1, _ => false }); self.raw(&[0x0F, 0xC1]); self.modrm_mem_pub(s, m); }
     pub fn lock_xadd_r8_mem(&mut self, m: Mem, s: u32) { self.b(0xF0); self.rex_opt(false, ((s>>3)&1)==1, false, match &m { Mem::Base(b)|Mem::BaseDisp(b,_)|Mem::BaseIdxDisp(b,_,_) => ((b>>3)&1)==1, _ => false }, Self::byte_needs_rex(s)); self.raw(&[0x0F, 0xC0]); self.modrm_mem_pub(s, m); }
+    /// `lock xadd r/m16, r16` and `lock xchg r/m16, r16`: the 32-bit forms with the
+    /// `0x66` operand-size prefix. Like the exchange, a 16-bit read-modify-write that
+    /// fell through to the 64-bit form carried into the two bytes beside the cell: a
+    /// `fetch_add(1)` on a `u16` at 0xFFFF incremented its neighbour from 7 to 8.
+    pub fn lock_xadd_r16_mem(&mut self, m: Mem, s: u32) { self.b(0xF0); self.b(0x66); self.rex(false, ((s>>3)&1)==1, false, match &m { Mem::Base(b)|Mem::BaseDisp(b,_)|Mem::BaseIdxDisp(b,_,_) => ((b>>3)&1)==1, _ => false }); self.raw(&[0x0F, 0xC1]); self.modrm_mem_pub(s, m); }
+    pub fn lock_xchg_r16_mem(&mut self, m: Mem, s: u32) { self.b(0xF0); self.b(0x66); self.rex(false, ((s>>3)&1)==1, false, match &m { Mem::Base(b)|Mem::BaseDisp(b,_)|Mem::BaseIdxDisp(b,_,_) => ((b>>3)&1)==1, _ => false }); self.b(0x87); self.modrm_mem_pub(s, m); }
     pub fn lock_xchg_r32_mem(&mut self, m: Mem, s: u32) { self.b(0xF0); self.op_rm(&[], 0x87, false, s, m); }
     pub fn lock_xchg_r8_mem(&mut self, m: Mem, s: u32) { self.b(0xF0); self.op_rm_b(&[], 0x86, false, s, m, true); }
     pub fn cmpxchg_r64_mem(&mut self, m: Mem, s: u32) { self.b(0xF0); self.rex(true, ((s>>3)&1)==1, false, match &m { Mem::Base(b)|Mem::BaseDisp(b,_)|Mem::BaseIdxDisp(b,_,_) => ((b>>3)&1)==1, _ => false }); self.raw(&[0x0F, 0xB1]); self.modrm_mem_pub(s, m); }
     pub fn cmpxchg_r8_mem(&mut self, m: Mem, s: u32) { self.b(0xF0); self.rex_opt(false, ((s>>3)&1)==1, false, match &m { Mem::Base(b)|Mem::BaseDisp(b,_)|Mem::BaseIdxDisp(b,_,_) => ((b>>3)&1)==1, _ => false }, Self::byte_needs_rex(s)); self.raw(&[0x0F, 0xB0]); self.modrm_mem_pub(s, m); }
     pub fn cmpxchg_r32_mem(&mut self, m: Mem, s: u32) { self.b(0xF0); self.rex(false, ((s>>3)&1)==1, false, match &m { Mem::Base(b)|Mem::BaseDisp(b,_)|Mem::BaseIdxDisp(b,_,_) => ((b>>3)&1)==1, _ => false }); self.raw(&[0x0F, 0xB1]); self.modrm_mem_pub(s, m); }
+    /// `lock cmpxchg r/m16, r16`: the same opcode as the 32- and 64-bit forms with
+    /// the `0x66` operand-size prefix, which is what makes it touch two bytes and
+    /// not four. Without it a 16-bit exchange reads and writes the cell's eight
+    /// neighbours as well, so it can fail on bytes the program never wrote — the
+    /// defect that made `AtomicU16::compare_exchange` report `Ok` and store nothing.
+    pub fn cmpxchg_r16_mem(&mut self, m: Mem, s: u32) { self.b(0xF0); self.b(0x66); self.rex(false, ((s>>3)&1)==1, false, match &m { Mem::Base(b)|Mem::BaseDisp(b,_)|Mem::BaseIdxDisp(b,_,_) => ((b>>3)&1)==1, _ => false }); self.raw(&[0x0F, 0xB1]); self.modrm_mem_pub(s, m); }
     pub fn mock_xor_sign64(&mut self) { self.raw(&[0x49,0xBB]); self.code.extend_from_slice(&0x8000000000000000u64.to_le_bytes()); self.xor_r64_r64(RAX,R11); }
     pub fn rcl_r64_cl(&mut self, d: u32) { self.rex(true,false,false,(d>>3)&1==1); self.b(0xD3); self.reg_reg(2,d); }
     pub fn rcr_r64_cl(&mut self, d: u32) { self.rex(true,false,false,(d>>3)&1==1); self.b(0xD3); self.reg_reg(3,d); }
