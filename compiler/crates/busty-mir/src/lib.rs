@@ -322,6 +322,10 @@ pub enum Rvalue {
     /// end the flag names and writes the value into a slot, and the answer is the
     /// `Option<T>` that slot and the call's status build.
     ListPop { list: Place, elem: Ty, from_front: bool },
+    /// `list.clear()`: a pop per node, each element released out of the slot it
+    /// landed in. It is the caller's body and not a runtime call because the
+    /// element's destructor is code only this module can emit.
+    ListClear { list: Place, elem: Ty },
     /// One turn of `for item in &list`: the node the cursor names becomes the
     /// loop's reference, and the cursor is moved to the next node — the node
     /// address itself, as a `usize` local, `0` at the end. The walk reads a
@@ -461,7 +465,7 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         Rvalue::BTreeClear(_) => Vec::new(),
         Rvalue::BTreeOrInsert { entry, value } => vec![entry, value],
         Rvalue::BTreeNext { map, .. } => vec![map],
-        Rvalue::ListStep { .. } | Rvalue::ListPop { .. } => Vec::new(),
+        Rvalue::ListStep { .. } | Rvalue::ListPop { .. } | Rvalue::ListClear { .. } => Vec::new(),
         Rvalue::CatchUnwind { callee, .. } => vec![callee],
         Rvalue::Read(_)
         | Rvalue::Borrow(_)
@@ -1349,6 +1353,9 @@ impl Builder<'_> {
                 self.intrinsic(which, vec![formatter, operand]);
             }
             Ty::Float(_) => self.intrinsic(Intrinsic::WriteFloatDebug, vec![formatter, operand]),
+            // A `char` payload is the scalar's own quoted form, which rustc's
+            // `Debug for char` writes itself: `Some('\'')` in a `{:?}`.
+            Ty::Char => self.intrinsic(Intrinsic::WriteCharDebug, vec![formatter, operand]),
             Ty::Str => self.intrinsic(Intrinsic::WriteStrDebug, vec![formatter, operand]),
             // A `&[u8]` payload prints as the list rustc prints, through the same
             // loop a slice's own Debug uses.
@@ -2355,6 +2362,11 @@ impl Builder<'_> {
                 Ok(block)
             }
             TExprKind::ForDeque { var, deque, body } => self.lower_for_deque(*var, deque, body),
+            TExprKind::ListClear { list, elem } => {
+                let unit = self.temp(Ty::Unit);
+                self.assign(unit, Rvalue::ListClear { list: self.place(list), elem: *elem });
+                Ok(Operand::Copy(unit))
+            }
             TExprKind::Len(receiver) => {
                 let place = match &receiver.kind {
                     TExprKind::Local(local) => Place { local: Local(*local), projections: Vec::new() },
@@ -5503,7 +5515,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                         }
                         Rvalue::BTreeClear(place) => read.push(place.local),
                         Rvalue::ListStep { cursor } => read.push(*cursor),
-                        Rvalue::ListPop { list, .. } => read.push(list.local),
+                        Rvalue::ListPop { list, .. } | Rvalue::ListClear { list, .. } => read.push(list.local),
                         Rvalue::CatchUnwind { callee, value } => {
                             read.extend(operand_local(callee));
                             read.push(*value);
