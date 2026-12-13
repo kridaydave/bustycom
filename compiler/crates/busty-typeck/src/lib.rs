@@ -4131,7 +4131,12 @@ impl<'a> Checker<'a> {
     fn unsettled_element(&self, ty: Ty) -> bool {
         match self.representative(ty) {
             Ty::Vec { elem } | Ty::Slice { elem, .. } | Ty::Array { elem, .. } | Ty::Option { elem } => {
-                matches!(elem, ElemTy::Param(_))
+                // `GenVar` joins `Param`: a signature's generic element reaching a
+                // call unsettled can be either, and both are the same wall — a
+                // shape this build does not infer. **Stopgap:** the arm goes when
+                // the PR that makes `first(&v)` compile lands, because then there
+                // is no unsettled element to name.
+                matches!(elem, ElemTy::Param(_) | ElemTy::GenVar(_))
             }
             Ty::RefTo { pointee, .. } => {
                 self.store.pointee_of(pointee).is_some_and(|inner| self.unsettled_element(inner))
