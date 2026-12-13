@@ -1648,7 +1648,17 @@ class MergeQueueTest(unittest.TestCase):
         expression = condition
         for job, outputs in (needs or {}).items():
             for key, value in outputs.items():
-                expression = expression.replace("needs.%s.outputs.%s" % (job, key), repr(value))
+                if key == "result":
+                    expression = expression.replace("needs.%s.result" % job, repr(value))
+                else:
+                    expression = expression.replace("needs.%s.outputs.%s" % (job, key), repr(value))
+        # A lane that reads `needs.<job>.result` is asking GitHub whether the job it needs
+        # succeeded. Supplying `success` unless the caller says otherwise keeps every
+        # evaluation the case it is about — the lane's own condition — and lets a caller
+        # that *is* about a red build pass `{"build": {"result": "failure"}}`.
+        for job in set(re.findall(r"needs\.(\w+)\.result", expression)):
+            if job not in (needs or {}):
+                expression = expression.replace("needs.%s.result" % job, repr("success"))
         expression = (expression.replace("github.event.pull_request.labels.*.name", "labels")
                                .replace("github.event_name", "event")
                                .replace("github.event.action", "action")
@@ -1669,6 +1679,44 @@ class MergeQueueTest(unittest.TestCase):
         self.assertRegex(self.trigger(self.read("busty.yml")), r"(?m)^  merge_group:$",
                          "a required check that runs on `pull_request` and not on `merge_group` reports "
                          "nothing for a queued entry, and the queue waits on it until it times out")
+
+    def test_a_required_lane_cannot_be_skipped_by_a_gate_above_it(self):
+        """A skipped *ancestor* skips a job whose own `if` is true, and that reads as green.
+
+        `settle` is push-only. `build` survives its skip with `always()`, and on every pull
+        request after that landed, `selftest` and `memory` came back `completed/skipped`
+        with `steps: []` — their conditions were true and GitHub skipped them anyway,
+        because the rule is over the whole `needs` chain, not the immediate parent. A
+        skipped required check is not a failed one: the rollup went green and a merge was
+        nearly taken on a tree whose corpus gate never ran.
+
+        Proven on #608 rather than argued: a leaf needing an `always()`-rescued middle job
+        skipped with `if: github.event_name != 'push'` and ran with
+        `if: always() && github.event_name != 'push'`. So the invariant is mechanical —
+        every job here with a `needs` carries `always()` — and this test holds it.
+        """
+        jobs = self.jobs(self.read("busty.yml"))
+        lanes = self.REQUIRED + ("build", "in-process", "refuse-freshness")
+        for name in lanes:
+            self.assertIn(name, jobs, "the workflow no longer has a `%s` job" % name)
+            job = jobs[name]
+            condition = self.condition(job, name)
+            if not self.needs(job):
+                continue
+            self.assertIn(
+                "always()", condition or "",
+                "`%s` needs another job and its `if` has no `always()`, so a skipped ancestor "
+                "(a push-only gate two levels up) skips it while its own condition is true — "
+                "silently, and a skipped required check reads as passing" % name)
+            answer = {"build": {"result": "success"}, "settle": {"verify": ""}}
+            self.assertTrue(self.runs(condition, "pull_request", action="synchronize", needs=answer),
+                             "`%s` does not start on a pull request even with a green build" % name)
+            if "build" not in self.needs(job):
+                continue
+            failed = {"build": {"result": "failure"}, "settle": {"verify": ""}}
+            self.assertFalse(self.runs(condition, "pull_request", action="synchronize", needs=failed),
+                             "`%s` starts on a pull request whose build failed, so it reads an "
+                             "artifact that was never made" % name)
 
     def test_every_required_check_starts_on_a_merge_queue_entry(self):
         jobs = self.jobs(self.read("busty.yml"))

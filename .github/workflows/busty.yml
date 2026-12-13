@@ -982,7 +982,17 @@ jobs:
     # and nothing here reads a label. With `cancel-in-progress`, a label toggle
     # cancels this run and starts it again, so a pull request labelled mid-review
     # loses the verdict it had and pays for a second one.
-    if: github.event.action != 'labeled' && github.event.action != 'unlabeled'
+    # `always()` here is load-bearing and it is not about this job's own condition. GitHub
+    # skips a job whose *transitive* `needs` was skipped, even when the job it directly
+    # needs ran and succeeded: `settle` is push-only, `build` survives that with `always()`,
+    # and this lane and `memory` were then skipped on every pull request with `steps: []`.
+    # A skipped required check reads as green, so the lane disappeared silently. Proven on
+    # #608: a leaf needing an `always()`-rescued middle job skips when its own `if` has no
+    # `always()` and runs when it does.
+    #
+    # `needs.build.result == 'success'` is what the condition was always meant to say: run
+    # when the build built, never on a red or skipped one.
+    if: always() && needs.build.result == 'success' && github.event.action != 'labeled' && github.event.action != 'unlabeled'
     runs-on: ubuntu-24.04
     needs: build
     timeout-minutes: 30
@@ -1517,7 +1527,9 @@ jobs:
     # reports — the stall this trigger exists to avoid. What it costs there is the
     # pull request's ladder (`TIERS`), measured once for a batch of up to five
     # entries rather than once per entry.
-    if: github.event_name != 'push'
+    # `always()` for the same reason as `selftest`: `settle` is skipped on everything but a
+    # push, and a skipped need two levels up skips this job whatever its own `if` says.
+    if: always() && needs.build.result == 'success' && github.event_name != 'push'
     # `needs: build` since the two profiles this job measures stopped being built
     # here: the shipped `--release` driver and the `--debug` one both arrive in the
     # run's handoff (see `Compile the driver, the test binaries and the shipped
