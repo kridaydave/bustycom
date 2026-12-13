@@ -1,15 +1,13 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = "0\n"
 // exit = 0
 //
-// The `String` here is behind a raw `__ptr<T>` field of a shipped type: the prelude
-// declares `pub struct Mutex<T> { p: __ptr<T> }`, so the payload is one indirection
-// deeper than a `Box` and invisible to anything that only walks fields as values.
-// Measured before the fix, 100 elements: 304 allocs / 104 frees, 2,400 direct plus
-// 700 indirect bytes lost, one block per element. Refused rather than answered —
-// this build's release frees the pointer and never runs the payload's destructor.
-// The stdout is what rustc prints for the day that release learns to.
+// `Mutex<T>` is a payload behind a raw `__ptr<T>` field (`pub struct Mutex<T> { p:
+// __ptr<T> }`), and this row was written as a refusal when that payload leaked: 100
+// elements measured 304 allocs / 104 frees, 2,400 direct plus 700 indirect bytes lost.
+// Master's release now reaches the payload — measured at `f8513c66` and on this head,
+// `0 bytes in use at exit` — so the row is promoted here with rustc's bytes, which is
+// what an outgrown refusal gets instead of a quieter home.
 // ---
 use std::collections::LinkedList;
 use std::sync::Mutex;

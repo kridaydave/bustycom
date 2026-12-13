@@ -15825,12 +15825,12 @@ self.is_place(base)
     /// - a `Box<T>` — recurse into the pointee: a `Box` the release can free, but a
     ///   `String` behind one it cannot;
     /// - a raw `__ptr<T>` field — the release frees the address and never runs the
-    ///   payload's destructor, which is what `Mutex<String>` and `OnceLock<String>`
-    ///   are: 100 elements measured 304 allocs / 104 frees, 2,400 direct plus 700
-    ///   indirect bytes lost. A shipped handle whose own glue *does* release its
-    ///   payload (`Arc`, `Rc`: the glue decrements and, at zero, releases what it
-    ///   points at) answers `false` here, which is why `LinkedList<Arc<String>>` is
-    ///   admitted and `LinkedList<Mutex<String>>` is not;
+    ///   payload's destructor, which is what `OnceLock<String>` is: with a set
+    ///   payload it leaks 560 bytes (480 direct, 80 indirect) in 20 blocks. A
+    ///   shipped handle whose own glue *does* release its payload (`Arc`, `Rc`,
+    ///   `Mutex`: the glue reaches the payload and releases it) answers `false` here,
+    ///   which is why `LinkedList<Arc<String>>` and `LinkedList<Mutex<String>>` are
+    ///   admitted and `LinkedList<OnceLock<String>>` is not;
     /// - an `Adt` field, an `Option`, a `Vec`, an array, a slice, a tuple — all
     ///   delegate to this same function rather than deciding for themselves.
     ///
@@ -15876,13 +15876,18 @@ self.is_place(base)
     }
 
     /// The shipped handles whose release runs the payload's own destructor and frees
-    /// the block. A reference count is exactly the mechanism that makes `Mutex` and
-    /// `OnceLock` different from `Arc`: they are a `__ptr` block whose release frees
-    /// the address and nothing inside it, so they are not here.
+    /// the block: the two reference counts and the lock. `Mutex` belongs with them —
+    /// measured on `f8513c66`, `LinkedList<Mutex<String>>` and
+    /// `LinkedList<Mutex<Vec<u8>>>` both release everything (`0 bytes in use at
+    /// exit`). `OnceLock` is the one that does not: with a set payload it leaks 560
+    /// bytes (480 direct, 80 indirect) in 20 blocks, so it stays out of this set and
+    /// an element of one is refused.
     fn release_runs_the_payload(&self, def: busty_store::DefId) -> bool {
         matches!(
             self.res.builtin_kind(def).map(|(kind, _)| kind),
-            Some(busty_store::BuiltinKind::Arc | busty_store::BuiltinKind::Rc)
+            Some(
+                busty_store::BuiltinKind::Arc | busty_store::BuiltinKind::Rc | busty_store::BuiltinKind::Mutex
+            )
         )
     }
 

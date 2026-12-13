@@ -8,7 +8,9 @@
 // payload's destructor, and what that destructor *cannot* do is free a `String` field
 // — the gap `BUST-282` owns. Measured on this head with 20 elements of a 4-byte
 // payload: `80 bytes in 20 blocks definitely lost`, one block per element, and the
-// same spelling with `Rc` loses the same. Before the recursive predicate the whole
+// same spelling with `Rc` loses the same. `Mutex<Holder{s: String}>` loses the same
+// 80 bytes, so the residual is "a struct payload holding a `String`, behind any owning
+// handle", not a property of `Arc`. Before the recursive predicate the whole
 // payload block was also released late; the reviewer measured their two-element
 // spelling at 42 bytes lost with `Arc` and 49 with `Rc`, now 10 and 9.
 //
