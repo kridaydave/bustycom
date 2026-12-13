@@ -1890,6 +1890,65 @@ def smp_module():
     return smp
 
 
+class TheBlocksEntered(unittest.TestCase):
+    """A text row is charged in 64 kB windows, so a row counts the windows it entered.
+
+    A file-backed fault maps up to 64 kB around itself (measured on this host: one page
+    touched takes the mapping's Rss up 64 kB, four runs out of four, and `MADV_RANDOM`
+    does not change it). `smaps` reports bytes per mapping and cannot say how many of
+    those windows the pages landed in, so the count comes from the process's own page
+    tables; the kernel's fault counter beside it is the number of *entries*, since the
+    pages a fault maps around itself do not each add one.
+    """
+
+    def test_faults_come_from_the_process_own_stat(self):
+        from harness.core import sampler as smp
+        got = smp.proc_stat_faults(os.getpid())
+        with open("/proc/self/stat") as f:
+            fields = f.read()
+        tail = fields[fields.rfind(")") + 2:].split()
+        self.assertEqual(got["minflt"], int(tail[7]))
+        self.assertEqual(got["majflt"], int(tail[9]))
+        self.assertEqual(smp.proc_stat_faults(2 ** 22), {}, "a process that is not there is null")
+
+    def test_the_image_is_counted_in_pages_and_windows(self):
+        from harness.core import sampler as smp
+        img = smp.image_pages(os.getpid())
+        self.assertEqual(img["block_kb"], smp.BLOCK_KB)
+        self.assertGreater(img["own_image_pages"], 0, "this process has its image mapped")
+        self.assertGreater(img["own_text_pages"], 0, "and some of it is executable")
+        self.assertLessEqual(img["own_image_blocks"], img["own_image_pages"],
+                             "a window holds at least one page")
+        self.assertLessEqual(img["own_text_blocks"], img["own_text_pages"])
+        per_block = smp.BLOCK_KB // img["page_kb"]
+        self.assertGreaterEqual(img["own_image_blocks"],
+                               -(-img["own_image_pages"] // per_block) // 2,
+                               "pages cannot be in half as many windows as a packed run")
+
+    def test_blocks_are_read_at_each_new_resident_peak(self):
+        from harness.core import sampler as smp
+        import time
+        sampler = smp.HwmSampler(os.getpid())
+        sampler.opened = True
+        sampler.opened_at = time.perf_counter() - 1.0
+        hwms = iter([100, 200, 200, 300])
+        sampler.read = lambda pid: next(hwms)
+        rss = iter([90, 180, 175, 290])
+        sampler.read_rss = lambda pid: next(rss)
+        rolls = iter([{"Rss": 90}, {"Rss": 180}, {"Rss": 290}])
+        sampler.read_rollup = lambda pid: next(rolls)
+        sampler.read_classes = lambda pid: {}
+        reads = []
+        sampler.read_blocks = lambda pid: reads.append(pid) or {"own_text_blocks": len(reads)}
+        faults = iter([{"minflt": 10}, {"minflt": 20}, {"minflt": 30}])
+        sampler.read_faults = lambda pid: next(faults)
+        for _ in range(4):
+            sampler.sample()
+        self.assertEqual(len(reads), 3, "one window count per new resident maximum")
+        self.assertEqual(sampler.blocks["own_text_blocks"], 3)
+        self.assertEqual(sampler.faults["minflt"], 30, "the last freeze carries the count")
+
+
 class ThePageTablePeak(unittest.TestCase):
     """The bar's basis: `smaps_rollup`'s Rss at its highest, not the water mark.
 
