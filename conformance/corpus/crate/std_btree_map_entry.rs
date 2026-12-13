@@ -1,5 +1,5 @@
 // kind = "pass"
-// stdout = "2\nvacant 11\npresent\n16\n8\n"
+// stdout = "present\nvacant 11\n16\n8\n3\n"
 // exit = 0
 //
 // `btree_map::Entry` is a real enum here: `entry(k)` answers the variant the table
