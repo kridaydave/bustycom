@@ -2080,24 +2080,28 @@ impl<'a> Parser<'a> {
         }
         let start = self.pos;
         // A bare name, or a two-segment associated-constant path, or a longer
-        // constant expression.
+        // constant expression. A length written as an `if` (`[u64; if C { 0 } else
+        // { 4 }]`) or a block is an expression, and `if` is lexed as an identifier, so
+        // reading it as a path first leaves the parser at its condition.
         let save = self.pos;
-        let (segments, leading, _span) = self.pattern_path()?;
-        if segments.len() == 1 && !leading {
-            return Ok(ArrayLen::Param(segments[0].clone()));
-        }
-        if segments.len() == 2 && !leading {
-            let head = segments[0].clone();
-            let name = segments[1].clone();
-            if matches!(head.as_str(), "crate" | "self" | "super") {
-                let span = self.span_from(start);
-                return Ok(ArrayLen::Expr(Box::new(ExprTree {
-                    span,
-                    kind: ExprKind::Path(Box::new(PathExpr { segments, span })),
-                })));
+        if self.cur().kind == Kind::Ident && !self.at_kw("if") {
+            let (segments, leading, _span) = self.pattern_path()?;
+            if segments.len() == 1 && !leading {
+                return Ok(ArrayLen::Param(segments[0].clone()));
             }
-            let self_ty = if head == "Self" { TySrc::Named("Self".to_owned()) } else { named_ty(&head) };
-            return Ok(ArrayLen::Assoc { self_ty: Box::new(self_ty), trait_path: None, name });
+            if segments.len() == 2 && !leading {
+                let head = segments[0].clone();
+                let name = segments[1].clone();
+                if matches!(head.as_str(), "crate" | "self" | "super") {
+                    let span = self.span_from(start);
+                    return Ok(ArrayLen::Expr(Box::new(ExprTree {
+                        span,
+                        kind: ExprKind::Path(Box::new(PathExpr { segments, span })),
+                    })));
+                }
+                let self_ty = if head == "Self" { TySrc::Named("Self".to_owned()) } else { named_ty(&head) };
+                return Ok(ArrayLen::Assoc { self_ty: Box::new(self_ty), trait_path: None, name });
+            }
         }
         // Rewind and parse a full constant expression.
         self.pos = save;
@@ -2254,7 +2258,37 @@ fn dummy_spans(e: &mut ExprTree) {
         }
         ExprKind::Cast(c) => dummy_spans(&mut c.value),
         ExprKind::Path(p) => p.span = Span::DUMMY,
+        ExprKind::If(i) => {
+            dummy_spans(&mut i.cond);
+            dummy_body_spans(&mut i.then);
+            if let Some(otherwise) = &mut i.otherwise {
+                dummy_spans(otherwise);
+            }
+        }
+        ExprKind::Block(body) => dummy_body_spans(body),
         _ => {}
+    }
+}
+
+/// The same blanking for a body an expression carries (`if c { … } else { … }` in an
+/// array length): the statements and the tail, since the syn front end builds those
+/// with no spans at all.
+fn dummy_body_spans(body: &mut BodyTree) {
+    for stmt in &mut body.stmts {
+        stmt.span = Span::DUMMY;
+        match &mut stmt.form {
+            StmtForm::Expr(e) => dummy_spans(e),
+            StmtForm::Let(l) => {
+                l.name_span = Span::DUMMY;
+                if let Some(init) = &mut l.init {
+                    dummy_spans(init);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(tail) = &mut body.tail {
+        dummy_spans(tail);
     }
 }
 
