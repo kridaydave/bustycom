@@ -292,6 +292,10 @@ pub enum Rvalue {
     SliceDataPtr(Operand),
     /// The length of an array or a slice, as a `usize`.
     Len(Place),
+    /// The length of the vector an element address names, as a `usize`: `v[i].len()`
+    /// on a `Vec<Vec<T>>` reads the second word of the element it borrowed, which
+    /// is what makes a nested read work without copying the inner header out.
+    ElementLen { base: Place, index: Operand },
     /// `&str` from the bytes of a slice: the same two words, read as text.
     MakeStr(Place),
     /// `for c in s.chars()`'s decode step: the Unicode scalar value at byte offset
@@ -560,6 +564,7 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         | Rvalue::Discriminant(_)
         | Rvalue::MakeSlice { .. }
         | Rvalue::Len(_)
+        | Rvalue::ElementLen { .. }
         | Rvalue::StrLit { .. }
         | Rvalue::BytesLit { .. }
         | Rvalue::StrCharStep { .. }
@@ -839,6 +844,17 @@ struct LoopTarget {
 /// that puts a `Drop` where one might be needed.
 /// Whether a value of `ty` owns anything a drop releases. The tuple table is the
 /// store's because a tuple has no def to look its elements up by.
+impl<'a> Builder<'a> {
+    /// The element a type is, interning a container's row through the store this
+    /// body was built with.
+    fn elem_of(&self, ty: Ty) -> Option<ElemTy> {
+        match ty {
+            Ty::Vec { .. } => self.store.pointee_row(ty).map(ElemTy::Vec),
+            other => ElemTy::inline_of(other),
+        }
+    }
+}
+
 fn owns_something(store: &Store, ty: Ty) -> bool {
     match ty {
         Ty::Box(_) | Ty::BoxSlice { .. } | Ty::Adt(_) | Ty::Array { .. } | Ty::Dyn { owned: true, .. } => true,
@@ -873,7 +889,7 @@ fn owns_buffer(ty: Ty) -> bool {
 fn option_owns(store: &Store, ty: Ty) -> bool {
     match ty {
         Ty::Option { elem } => {
-            let payload = elem.ty();
+            let payload = elem.inline_ty().unwrap_or(Ty::Unit);
             owns_something(store, payload) || owns_buffer(payload)
         }
         _ => false,
@@ -1163,7 +1179,7 @@ impl Builder<'_> {
                     let (payload_ty, borrowed) = match value.ty {
                         Ty::OptRef { elem: ElemTy::Adt(def), mutable } => (Ty::Ref { def, mutable }, true),
                         Ty::OptRef { elem, mutable } => (Ty::PrimRef { elem, mutable }, true),
-                        _ => (elem.ty(), false),
+                        _ => (elem.ty(self.store), false),
                     };
                     let payload = self.temp(payload_ty);
                     self.assign(payload, Rvalue::OptionPayload(Operand::Copy(held)));
@@ -1178,13 +1194,13 @@ impl Builder<'_> {
                         _ => {
                             let payload = match borrowed {
                                 true => {
-                                    let read = self.temp(elem.ty());
+                                    let read = self.temp(elem.ty(self.store));
                                     self.assign(read, Rvalue::Deref(Operand::Copy(payload)));
                                     read
                                 }
                                 false => payload,
                             };
-                            self.write_debug_payload(formatter, Operand::Copy(payload), elem.ty())?;
+                            self.write_debug_payload(formatter, Operand::Copy(payload), elem.ty(self.store))?;
                         }
                     }
                     self.append_lit(formatter, ")");
@@ -1505,9 +1521,9 @@ impl Builder<'_> {
                     self.append_lit(formatter, ", ");
                     self.terminate(Terminator::Goto(write_bb));
                     self.switch_to(write_bb);
-                    let element = self.temp(elem.ty());
+                    let element = self.temp(elem.ty(self.store));
                     self.assign(element, Rvalue::Index { base: place.clone(), index: Operand::Copy(idx) });
-                    self.write_debug_payload(formatter, Operand::Copy(element), elem.ty())?;
+                    self.write_debug_payload(formatter, Operand::Copy(element), elem.ty(self.store))?;
                     let next = self.temp(Ty::Int(IntTy::Usize));
                     self.assign(next, Rvalue::Binary(BinOp::Add, Operand::Copy(idx), Operand::Int(1, Ty::Int(IntTy::Usize))));
                     self.assign(idx, Rvalue::Use(Operand::Copy(next)));
@@ -1978,7 +1994,7 @@ impl Builder<'_> {
         // there for the tag that says so: the drop is the payload's, taken out
         // from behind the tag rather than the option's own (it has no glue).
         if let Ty::Option { elem } = ty {
-            let payload = elem.ty();
+            let payload = elem.ty(self.store);
             if !owns_something(self.store, payload) && !owns_buffer(payload) {
                 return;
             }
@@ -2001,7 +2017,7 @@ impl Builder<'_> {
         if !self.open {
             return;
         }
-        let payload_ty = elem.ty();
+        let payload_ty = elem.ty(self.store);
         let some_bb = self.new_block();
         let join_bb = self.new_block();
         self.terminate(Terminator::Switch { cond: Operand::Copy(flag), then_bb: some_bb, else_bb: join_bb });
@@ -2077,7 +2093,10 @@ impl Builder<'_> {
             TExprKind::Index { base, index } => {
                 let place = self.place(base);
                 let index = self.lower_expr(index)?;
-                let elem = match ElemTy::of(expr.ty) {
+                // The element of an indexed place, read out of the store's row: a
+                // container element is that row, so `v[0]` on a `Vec<Vec<T>>` is a
+                // reference to the inner vector.
+                let elem = match self.elem_of(expr.ty) {
                     Some(elem) if !elem.is_open() => elem,
                     _ => return Err(()),
                 };
@@ -2665,6 +2684,14 @@ impl Builder<'_> {
                 self.assign(unit, Rvalue::ListClear { list: self.place(list), elem: *elem });
                 Ok(Operand::Copy(unit))
             }
+            TExprKind::Len(receiver) if matches!(receiver.kind, TExprKind::IndexRef { .. }) => {
+                let TExprKind::IndexRef { base, index, .. } = &receiver.kind else { unreachable!() };
+                let base = self.place(base);
+                let index = self.lower_expr(index)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::ElementLen { base, index });
+                Ok(Operand::Copy(temp))
+            }
             TExprKind::Len(receiver) => {
                 let place = match &receiver.kind {
                     TExprKind::Local(local) => Place { local: Local(*local), projections: Vec::new() },
@@ -3069,7 +3096,7 @@ impl Builder<'_> {
                 self.assign(tag, Rvalue::OptionTag { value: Operand::Copy(held), negated: false });
                 self.terminate(Terminator::Switch { cond: Operand::Copy(tag), then_bb: some_bb, else_bb: none_bb });
                 self.switch_to(some_bb);
-                let payload = self.temp(elem.ty());
+                let payload = self.temp(elem.ty(self.store));
                 self.assign(payload, Rvalue::OptionPayload(Operand::Copy(held)));
                 let borrowed_ty = match elem {
                     busty_store::ElemTy::Adt(def) => Ty::Ref { def, mutable: false },
@@ -3269,7 +3296,7 @@ impl Builder<'_> {
                 self.assign(tag, Rvalue::OptionTag { value: Operand::Copy(held), negated: false });
                 self.terminate(Terminator::Switch { cond: Operand::Copy(tag), then_bb: some_bb, else_bb: join });
                 self.switch_to(some_bb);
-                let payload = self.temp(elem.ty());
+                let payload = self.temp(elem.ty(self.store));
                 self.assign(payload, Rvalue::OptionPayload(Operand::Copy(held)));
                 self.emit(Statement::Push { base: Place { local: dest, projections: Vec::new() }, value: Operand::Copy(payload) });
                 self.terminate(Terminator::Goto(join));
@@ -3564,7 +3591,7 @@ impl Builder<'_> {
                                 }
                                 _ => return Err(()),
                             },
-                            other => match ElemTy::of(other) {
+                            other => match self.elem_of(other) {
                                 Some(elem) if !elem.is_open() => Ty::PrimRef { elem, mutable },
                                 // `impl Mk for String` with `fn mk(&self)`: the
                                 // borrow of a container is the `RefTo` row the
@@ -3963,7 +3990,7 @@ impl Builder<'_> {
 
         self.switch_to(some_bb);
         let Ty::Option { elem } = expr.ty else { return Err(()) };
-        let payload = self.temp(elem.ty());
+        let payload = self.temp(elem.ty(self.store));
         self.assign(payload, Rvalue::Read(Place { local, projections: vec![Projection::Field(slot)] }));
         self.assign(dest, Rvalue::OptionSome(Operand::Copy(payload)));
         self.terminate(Terminator::Goto(join));
@@ -4105,7 +4132,7 @@ impl Builder<'_> {
         self.terminate(Terminator::Goto(join));
 
         self.switch_to(payload_bb);
-        let payload_ty = elem.ty();
+        let payload_ty = elem.ty(self.store);
         let left_payload = self.temp(payload_ty);
         self.assign(left_payload, Rvalue::OptionPayload(Operand::Copy(left_local)));
         let right_payload = self.temp(payload_ty);
@@ -4168,7 +4195,7 @@ impl Builder<'_> {
         self.assign(tag, Rvalue::OptionTag { value: Operand::Copy(held), negated: false });
         self.terminate(Terminator::Switch { cond: Operand::Copy(tag), then_bb: some_bb, else_bb: none_bb });
         self.switch_to(some_bb);
-        let payload = self.temp(elem.ty());
+        let payload = self.temp(elem.ty(self.store));
         self.assign(payload, Rvalue::OptionPayload(Operand::Copy(held)));
         let callee_kind = self.callable_callee(callee, callee_ty)?;
         self.assign(dest, Rvalue::Call { callee: callee_kind, args: vec![Operand::Copy(payload)] });
@@ -4194,7 +4221,7 @@ impl Builder<'_> {
         self.assign(tag, Rvalue::OptionTag { value: Operand::Copy(held), negated: false });
         self.terminate(Terminator::Switch { cond: Operand::Copy(tag), then_bb: ok_bb, else_bb: err_bb });
         self.switch_to(ok_bb);
-        let payload = self.temp(elem.ty());
+        let payload = self.temp(elem.ty(self.store));
         self.assign(payload, Rvalue::OptionPayload(Operand::Copy(held)));
         self.assign(dest, Rvalue::Aggregate { variant: Some(prelude.ok), fields: vec![Operand::Copy(payload)] });
         self.terminate(Terminator::Goto(join));
@@ -4344,13 +4371,13 @@ impl Builder<'_> {
             other => Ty::PrimRef { elem: other, mutable },
         };
         let (elem, payload_ty) = match option.ty {
-            Ty::Option { elem } => (elem, elem.ty()),
+            Ty::Option { elem } => (elem, elem.ty(self.store)),
             Ty::OptRef { elem, mutable } => (elem, ref_ty(elem, mutable)),
             _ => return Err(()),
         };
         let _ = elem;
         let (out_elem, mapped_ty) = match expr.ty {
-            Ty::Option { elem } => (elem, elem.ty()),
+            Ty::Option { elem } => (elem, elem.ty(self.store)),
             Ty::OptRef { elem, mutable } => (elem, ref_ty(elem, mutable)),
             _ => return Err(()),
         };
@@ -4984,7 +5011,7 @@ impl Builder<'_> {
             self.assign(cond, Rvalue::Binary(BinOp::Lt, Operand::Copy(index), Operand::Copy(len)));
             self.terminate(Terminator::Switch { cond: Operand::Copy(cond), then_bb: body, else_bb: exit });
             self.switch_to(body);
-            let element = self.temp(elem.ty());
+            let element = self.temp(elem.ty(self.store));
             self.assign(element, Rvalue::Index { base: source, index: Operand::Copy(index) });
             self.emit(Statement::Push { base: dest_place.clone(), value: Operand::Copy(element) });
             self.terminate(Terminator::Goto(step));
@@ -5877,6 +5904,10 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                             }
                         }
                         Rvalue::SliceDataPtr(operand) => read.extend(operand_local(operand)),
+                        Rvalue::ElementLen { base, index } => {
+                            read.push(base.local);
+                            read.extend(operand_local(index));
+                        }
                         Rvalue::OptionSome(operand) | Rvalue::OptionPayload(operand) => {
                             read.extend(operand_local(operand))
                         }

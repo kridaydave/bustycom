@@ -243,7 +243,7 @@ impl<'a> CodegenItem<'a> {
             // pair rustc's fat pointer is: a data pointer and a length. LLVM's
             // pointers are opaque here, so every slice of every element is one
             // type.
-            Ty::Array { elem, len } => format!("[{} x {}]", len, self.llvm(elem.ty())),
+            Ty::Array { elem, len } => format!("[{} x {}]", len, self.llvm(elem_ty(self, elem))),
             // A boxed slice is the same pair with the allocation's address in
             // place of the borrowed one: rustc's `Box<[T]>` is `(ptr, len)`.
             Ty::Slice { .. } | Ty::Str | Ty::BoxSlice { .. } => "{ ptr, i64 }".to_owned(),
@@ -255,7 +255,7 @@ impl<'a> CodegenItem<'a> {
             // A `String` is the same three words in the same order: the buffer,
             // the live length and the capacity.
             Ty::String => "{ ptr, i64, i64 }".to_owned(),
-            Ty::Option { elem } => format!("{{ i1, {} }}", self.value_llvm(elem.ty())),
+            Ty::Option { elem } => format!("{{ i1, {} }}", self.value_llvm(elem_ty(self, elem))),
             // A function pointer and a function item are one word; a captured
             // address is too.
             Ty::FnPtr(_) | Ty::FnItem(_) | Ty::Ptr(_) | Ty::Box(_) => "ptr".to_owned(),
@@ -406,7 +406,7 @@ impl<'a> CodegenItem<'a> {
                         all
                     }
                     Rvalue::Aggregate { fields, .. } => fields.iter().collect(),
-                    Rvalue::Index { index, .. } | Rvalue::ElementRef { index, .. } => vec![index],
+                    Rvalue::Index { index, .. } | Rvalue::ElementRef { index, .. } | Rvalue::ElementLen { index, .. } => vec![index],
                     Rvalue::SliceRange { start, end, .. } => vec![start, end],
                     Rvalue::SliceDataPtr(operand) => vec![operand],
                     Rvalue::ArrayLiteral(elements) => elements.iter().collect(),
@@ -1059,7 +1059,7 @@ fn release_can_panic(item: &CodegenItem<'_>, ty: Ty, seen: &mut Vec<DefId>) -> b
         // can panic can interrupt this one. A `Vec` element is never a `Vec`
         // itself: a vector of vectors is refused.
         Ty::Vec { elem } => {
-            let elem = elem.ty();
+            let elem = elem_ty(item, elem);
             needs_glue(item, elem) && release_can_panic(item, elem, seen)
         }
         Ty::Box(pointee) => item
@@ -1070,9 +1070,9 @@ fn release_can_panic(item: &CodegenItem<'_>, ty: Ty, seen: &mut Vec<DefId>) -> b
         // A boxed slice's block is one `free`; only an element whose own release
         // could unwind makes the release of the block interruptible, and no
         // construction in this build makes one.
-        Ty::BoxSlice { elem } => needs_glue(item, elem.ty()) && release_can_panic(item, elem.ty(), seen),
-        Ty::Array { elem, len } => len > 0 && release_can_panic(item, elem.ty(), seen),
-        Ty::Option { elem } => release_can_panic(item, elem.ty(), seen),
+        Ty::BoxSlice { elem } => needs_glue(item, elem_ty(item, elem)) && release_can_panic(item, elem_ty(item, elem), seen),
+        Ty::Array { elem, len } => len > 0 && release_can_panic(item, elem_ty(item, elem), seen),
+        Ty::Option { elem } => release_can_panic(item, elem_ty(item, elem), seen),
         Ty::Tuple(row) => item
             .tuples
             .get(row as usize)
@@ -1843,6 +1843,7 @@ impl LlvmBackend {
                 match statement {
                     Statement::Assign(_, Rvalue::Index { .. })
                     | Statement::Assign(_, Rvalue::ElementRef { .. })
+                    | Statement::Assign(_, Rvalue::ElementLen { .. })
                     | Statement::StoreIndex { .. }
                     | Statement::Swap { .. } => panics.push("index"),
                     Statement::Assign(_, Rvalue::SliceRange { .. }) => {
@@ -2148,6 +2149,7 @@ impl LlvmBackend {
                 match statement {
                     Statement::Assign(_, Rvalue::Index { .. })
                     | Statement::Assign(_, Rvalue::ElementRef { .. })
+                    | Statement::Assign(_, Rvalue::ElementLen { .. })
                     | Statement::StoreIndex { .. }
                     | Statement::Swap { .. } => panics.push("index"),
                     Statement::Assign(_, Rvalue::SliceRange { .. }) => {
@@ -2539,7 +2541,7 @@ impl LlvmBackend {
                             return Err(format!("a clear of a `{}`, which holds no vector", ty.name()));
                         };
                         let cursor = format!("%l{}", from.0);
-                        emit_vec_element_drops(item, elem.ty(), &pointer, Some(&cursor), &mut temps, &mut ir, &mut glues)?;
+                        emit_vec_element_drops(item, elem_ty(item, elem), &pointer, Some(&cursor), &mut temps, &mut ir, &mut glues)?;
                         let (_, len_slot, _) = vec_words_at(&pointer, &mut temps, &mut ir);
                         ir.push_str(&format!("  store i64 0, ptr {len_slot}\n"));
                         continue;
@@ -2988,7 +2990,7 @@ impl LlvmBackend {
                         let Ty::Option { elem } = dest_ty else {
                             return Err("a first element read into a value that is not an option".to_owned());
                         };
-                        let elem_ty = item.llvm(elem.ty());
+                        let elem_ty = item.llvm(elem_ty(item, elem));
                         let len = temps.next();
                         ir.push_str(&format!("  %{len} = load i64, ptr {len_slot}\n"));
                         let empty = temps.next();
@@ -3040,7 +3042,7 @@ impl LlvmBackend {
                         let data = temps.next();
                         ir.push_str(&format!("  %{data} = load ptr, ptr {ptr_slot}\n"));
                         let elem_ty = match dest_ty {
-                            Ty::Option { elem } => item.llvm(elem.ty()),
+                            Ty::Option { elem } => item.llvm(elem_ty(item, elem)),
                             _ => return Err("a pop into a value that is not an option".to_owned()),
                         };
                         let at = temps.next();
@@ -3073,7 +3075,7 @@ impl LlvmBackend {
                             other => (other, false),
                         };
                         let option_ty = match pointee {
-                            Ty::Option { elem } => format!("{{ i1, {} }}", item.value_llvm(elem.ty())),
+                            Ty::Option { elem } => format!("{{ i1, {} }}", item.value_llvm(elem_ty(item, elem))),
                             Ty::OptRef { .. } => "{ i1, ptr }".to_owned(),
                             other => {
                                 return Err(format!("a tag read from a `{}`, which is not an option", other.name()));
@@ -3105,7 +3107,7 @@ impl LlvmBackend {
                         let Ty::Array { elem, .. } = dest_ty else {
                             return Err("an array literal into a value that is not an array".to_owned());
                         };
-                        let elem_ty = item.llvm(elem.ty());
+                        let elem_ty = item.llvm(elem_ty(item, elem));
                         let base = temps.next();
                         ir.push_str(&format!(
                             "  %{base} = getelementptr inbounds {}, ptr %l{}, i64 0, i64 0\n",
@@ -3139,7 +3141,7 @@ impl LlvmBackend {
                         let Ty::Array { elem, .. } = dest_ty else {
                             return Err("a repeat into a value that is not an array".to_owned());
                         };
-                        let elem_ty = item.llvm(elem.ty());
+                        let elem_ty = item.llvm(elem_ty(item, elem));
                         let (value, _) = value_of(item, value, &mut temps, &mut ir)?;
                         let base = temps.next();
                         ir.push_str(&format!(
@@ -3285,6 +3287,19 @@ impl LlvmBackend {
                         let (element, _) = checked_element(item, base, index, &mut temps, &mut ir)?;
                         ir.push_str(&format!("  store ptr {element}, ptr %l{}\n", dest.0));
                     }
+                    // `v[i].len()` on a sequence of vectors: the element's second
+                    // word, read through the address the bounds check made.
+                    Rvalue::ElementLen { base, index } => {
+                        let (element, elem_ty) = checked_element(item, base, index, &mut temps, &mut ir)?;
+                        let slot = temps.next();
+                        ir.push_str(&format!(
+                            "  %{slot} = getelementptr inbounds {}, ptr {element}, i32 0, i32 1\n",
+                            item.llvm(elem_ty)
+                        ));
+                        let len = temps.next();
+                        ir.push_str(&format!("  %{len} = load i64, ptr %{slot}\n"));
+                        ir.push_str(&format!("  store i64 %{len}, ptr %l{}\n", dest.0));
+                    }
                     Rvalue::Index { base, index } => {
                         let (element, elem) = checked_element(item, base, index, &mut temps, &mut ir)?;
                         if item.llvm(elem) != "void" {
@@ -3417,7 +3432,7 @@ impl LlvmBackend {
                         let advanced = temps.next();
                         ir.push_str(&format!(
                             "  %{advanced} = getelementptr inbounds {}, ptr {base}, i64 {widened}\n",
-                            item.llvm(elem.ty())
+                            item.llvm(elem_ty(item, elem))
                         ));
                         ir.push_str(&format!("  store ptr %{advanced}, ptr %l{}\n", dest.0));
                     }
@@ -3473,7 +3488,7 @@ impl LlvmBackend {
                         ir.push_str(&format!("  %{tagged} = insertvalue {option} undef, i1 1, 0\n"));
                         let filled = temps.next();
                         let filled_operand = match dest_ty {
-                            Ty::Option { elem } => item.operand_llvm(elem.ty(), &payload),
+                            Ty::Option { elem } => item.operand_llvm(elem_ty(item, elem), &payload),
                             // An `OptRef` is `{ i1, ptr }`: its payload is the address.
                             Ty::OptRef { .. } => format!("ptr {payload}"),
                             _ => return Err(format!("`Some` into a `{}`", dest_ty.name())),
@@ -3509,7 +3524,7 @@ impl LlvmBackend {
                             Ty::OptRef { elem, .. } => (elem, true),
                             other => return Err(format!("a payload read from a `{}`", other.name())),
                         };
-                        let payload_ty = if pointee_is_optref { "ptr".to_owned() } else { item.value_llvm(elem.ty()) };
+                        let payload_ty = if pointee_is_optref { "ptr".to_owned() } else { item.value_llvm(elem_ty(item, elem)) };
                         let temp = temps.next();
                         if through {
                             let at = temps.next();
@@ -3533,7 +3548,7 @@ impl LlvmBackend {
                         let Ty::Option { elem } = ty else {
                             return Err(format!("`unwrap_or` on a `{}`", ty.name()));
                         };
-                        let payload_ty = item.llvm(elem.ty());
+                        let payload_ty = item.llvm(elem_ty(item, elem));
                         // The payload slot of an `{ i1, T }` is field 1.
                         let tag = temps.next();
                         ir.push_str(&format!("  %{tag} = extractvalue {} {value}, 0\n", item.llvm(ty)));
@@ -4453,6 +4468,10 @@ fn scan_rvalue_uses(rvalue: &Rvalue, site: u32, uses: &mut Vec<Vec<u32>>) -> boo
             note(start, site, uses);
             note(end, site, uses);
         }
+        Rvalue::ElementLen { base, index } => {
+            note_place(base, site, uses);
+            note(index, site, uses);
+        }
         Rvalue::Read(place) | Rvalue::Borrow(place) | Rvalue::Discriminant(place) | Rvalue::Len(place)
         | Rvalue::MakeStr(place) | Rvalue::StringView(place) | Rvalue::Capacity(place) | Rvalue::Pop(place)
         | Rvalue::PopFront(place) => note_place(place, site, uses),
@@ -4605,7 +4624,7 @@ fn encode_const(item: &CodegenItem<'_>, ty: Ty, value: &ConstVal, out: &mut Vec<
                 return None;
             }
             for element in elements {
-                encode_const(item, elem.ty(), element, out)?;
+                encode_const(item, elem_ty(item, elem), element, out)?;
             }
             Some(())
         }
@@ -4931,7 +4950,7 @@ fn arc_value_ty(item: &CodegenItem<'_>, ty: Ty) -> Ty {
 fn pointee_of(item: &CodegenItem<'_>, ty: Ty) -> Option<Ty> {
     match ty {
         Ty::Ref { def, .. } => Some(Ty::Adt(def)),
-        Ty::PrimRef { elem, .. } | Ty::RawPtr { elem, .. } | Ty::OptRef { elem, .. } => Some(elem.ty()),
+        Ty::PrimRef { elem, .. } | Ty::RawPtr { elem, .. } | Ty::OptRef { elem, .. } => Some(elem_ty(item, elem)),
         Ty::Ptr(row) => item.pointees.get(row as usize).copied(),
         Ty::Box(row) => item.pointees.get(row as usize).copied(),
         _ => None,
@@ -5438,7 +5457,7 @@ fn intrinsic_call(
                 Adt { some: u32, none: u32, slot: u32 },
             }
             let (option_ty, payload_ty, shape) = match item.mir.ret {
-                Ty::Option { elem } => (item.llvm(item.mir.ret), elem.ty(), Shape::Builtin),
+                Ty::Option { elem } => (item.llvm(item.mir.ret), elem_ty(item, elem), Shape::Builtin),
                 Ty::Adt(def) => {
                     let Some(layout) = item.layout(def).cloned() else {
                         return Err(format!("no layout for the `Option` `Weak::upgrade` returns ({def})"));
@@ -5793,6 +5812,25 @@ fn drop_method(item: &CodegenItem<'_>, def: DefId) -> Option<DefId> {
 
 /// Whether a value of this type owns anything a drop has to release: a box, or a
 /// struct or enum with a `Drop` impl or a field that has one.
+/// The type a container element is, read out of the item's own pointee table: the
+/// checker interned the row when it made the element, and every item carries the
+/// same table by slice.
+fn elem_ty(item: &CodegenItem<'_>, elem: ElemTy) -> Ty {
+    match elem {
+        ElemTy::Vec(id) => item.pointees.get(id as usize).copied().unwrap_or(Ty::Unit),
+        other => other.inline_ty().unwrap_or(Ty::Unit),
+    }
+}
+
+/// The element a type is, on the same rule: a container is the row the item's
+/// pointee table already holds, and anything else carries its type.
+fn elem_for(item: &CodegenItem<'_>, ty: Ty) -> Option<ElemTy> {
+    match ty {
+        Ty::Vec { .. } => item.pointees.iter().position(|row| *row == ty).map(|index| ElemTy::Vec(index as u32)),
+        other => ElemTy::inline_of(other),
+    }
+}
+
 pub(crate) fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
     match ty {
         Ty::Box(_) => true,
@@ -5806,11 +5844,11 @@ pub(crate) fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
         Ty::Dyn { owned: true, .. } => true,
         // An array releases every element that owns something, and a `String`
         // element owns the buffer its first word names.
-        Ty::Array { elem, len } => len > 0 && sequence_element_glue(item, elem.ty()),
+        Ty::Array { elem, len } => len > 0 && sequence_element_glue(item, elem_ty(item, elem)),
         // An `Option` releases the payload its tag says it holds, so it owns what
         // the payload owns — inside a struct, a tuple or a variant, where the
         // payload has no binding of its own to be dropped at the end of.
-        Ty::Option { elem } => sequence_element_glue(item, elem.ty()),
+        Ty::Option { elem } => sequence_element_glue(item, elem_ty(item, elem)),
         // A vector always owns a buffer the allocator has to get back, whatever its
         // elements are; the live elements' own glue is asked for inside the
         // release, one element at a time.
@@ -5928,8 +5966,8 @@ fn adt_frees(item: &CodegenItem<'_>, def: DefId, seen: &mut Vec<DefId>) -> bool 
                 // so the module has to declare `free` even when its body allocates
                 // nothing and frees nothing of its own.
                 Ty::String => true,
-                Ty::Array { elem, len } => len > 0 && container_frees(item, elem.ty(), seen),
-                Ty::Option { elem } => container_frees(item, elem.ty(), seen),
+                Ty::Array { elem, len } => len > 0 && container_frees(item, elem_ty(item, elem), seen),
+                Ty::Option { elem } => container_frees(item, elem_ty(item, elem), seen),
                 Ty::Tuple(row) => item
                     .tuples
                     .get(row as usize)
@@ -5950,8 +5988,8 @@ fn container_frees(item: &CodegenItem<'_>, ty: Ty, seen: &mut Vec<DefId>) -> boo
     match ty {
         Ty::Box(_) | Ty::Vec { .. } | Ty::String => true,
         Ty::Adt(inner) => adt_frees(item, inner, seen),
-        Ty::Array { elem, len } => len > 0 && container_frees(item, elem.ty(), seen),
-        Ty::Option { elem } => container_frees(item, elem.ty(), seen),
+        Ty::Array { elem, len } => len > 0 && container_frees(item, elem_ty(item, elem), seen),
+        Ty::Option { elem } => container_frees(item, elem_ty(item, elem), seen),
         Ty::Tuple(row) => item
             .tuples
             .get(row as usize)
@@ -5988,7 +6026,7 @@ pub(crate) fn emit_drop(
         // written — and one nothing constructs, because `Box::from(&[T])` copies a
         // borrowed slice and refuses an element whose bytes are not its to copy.
         Ty::BoxSlice { elem } => {
-            if needs_glue(item, elem.ty()) {
+            if needs_glue(item, elem_ty(item, elem)) {
                 return Err(format!(
                     "{CODEGEN_REFUSAL}a `Box` of a slice whose element owns storage (`Box<[{}]>`): this build frees the block but has no release for its elements",
                     elem.name()
@@ -6039,7 +6077,7 @@ pub(crate) fn emit_drop(
         // `None`'s payload slot holds nothing, and dropping it would release
         // whatever the slot happens to contain.
         Ty::Option { elem } => {
-            let element = elem.ty();
+            let element = elem_ty(item, elem);
             if sequence_element_glue(item, element) {
                 let shape = item.llvm(ty);
                 let tag_at = temps.next();
@@ -6189,7 +6227,7 @@ fn emit_shape_glue(
                         None => temps.slot("i64"),
                     };
                     body.push_str(&format!("  store i64 0, ptr %{cursor}\n"));
-                    emit_array_element_drops(item, elem.ty(), len, "%p", Some(&format!("%{cursor}")), &mut temps, &mut body, glues)?;
+                    emit_array_element_drops(item, elem_ty(item, elem), len, "%p", Some(&format!("%{cursor}")), &mut temps, &mut body, glues)?;
                 }
                 other => return Err(format!("a loop shape of a `{}`", other.name())),
             }
@@ -6528,7 +6566,7 @@ fn emit_field_release(
         (Ty::Array { elem, len }, Some(entry)) => {
             let cursor = entry.cursor.as_deref().ok_or("an array entry with no cursor")?;
             ir.push_str(&format!("  store i64 0, ptr %{cursor}\n"));
-            emit_array_element_drops(item, elem.ty(), len, address, Some(&format!("%{cursor}")), temps, ir, glues)?;
+            emit_array_element_drops(item, elem_ty(item, elem), len, address, Some(&format!("%{cursor}")), temps, ir, glues)?;
             Some(&entry.flag)
         }
         (_, Some(entry)) => {
@@ -6911,7 +6949,7 @@ fn emit_record_release(
         // already gave back.
         RecordRelease::Value(Ty::Vec { elem }) => {
             let cursor = cursor.flatten();
-            emit_vec_element_drops(item, elem.ty(), address, cursor.as_deref(), temps, ir, glues)?;
+            emit_vec_element_drops(item, elem_ty(item, elem), address, cursor.as_deref(), temps, ir, glues)?;
             emit_unwind_free(address, temps, ir);
         }
         // An array's elements are one loop with a cursor of their own, for the same
@@ -6919,7 +6957,7 @@ fn emit_record_release(
         // slots.
         RecordRelease::Value(Ty::Array { elem, len }) => {
             let cursor = cursor.flatten();
-            emit_array_element_drops(item, elem.ty(), len, address, cursor.as_deref(), temps, ir, glues)?;
+            emit_array_element_drops(item, elem_ty(item, elem), len, address, cursor.as_deref(), temps, ir, glues)?;
         }
         // The handle's tail, read from the handle's own address: the weak count, and
         // the block when it was the last. A block freed twice is memory corruption,
@@ -7045,13 +7083,13 @@ fn sequence_parts(
                 "  %{data} = getelementptr inbounds {}, ptr {pointer}, i64 0, i64 0\n",
                 item.llvm(ty)
             ));
-            Ok((format!("%{data}"), len.to_string(), elem.ty()))
+            Ok((format!("%{data}"), len.to_string(), elem_ty(item, elem)))
         }
         // A `str` is the same two words a slice is: a pointer to the bytes and
         // their count.
         Ty::Slice { elem: _, .. } | Ty::Str => {
             let elem = match ty {
-                Ty::Slice { elem, .. } => elem.ty(),
+                Ty::Slice { elem, .. } => elem_ty(item, elem),
                 _ => Ty::Int(busty_store::IntTy::U8),
             };
             let slot = temps.next();
@@ -7080,7 +7118,7 @@ fn sequence_parts(
             ));
             let length = temps.next();
             ir.push_str(&format!("  %{length} = load i64, ptr %{length_slot}\n"));
-            Ok((format!("%{data}"), format!("%{length}"), elem.ty()))
+            Ok((format!("%{data}"), format!("%{length}"), elem_ty(item, elem)))
         }
         // A vector's buffer and its live length are the same pair a slice's fat
         // pointer is, so an index, a subslice and a `for` over one are the array's
@@ -7091,7 +7129,7 @@ fn sequence_parts(
             ir.push_str(&format!("  %{data} = load ptr, ptr {ptr_slot}\n"));
             let length = temps.next();
             ir.push_str(&format!("  %{length} = load i64, ptr {len_slot}\n"));
-            Ok((format!("%{data}"), format!("%{length}"), elem.ty()))
+            Ok((format!("%{data}"), format!("%{length}"), elem_ty(item, elem)))
         }
         // A place that is itself an address — `&v[i]`, `for x in &v`, a method
         // receiver taken of an element — names its bytes one step away: the
@@ -7119,7 +7157,7 @@ fn sequence_parts(
             Some(Ty::Array { elem, len }) => {
                 let data = temps.next();
                 ir.push_str(&format!("  %{data} = load ptr, ptr {pointer}\n"));
-                Ok((format!("%{data}"), len.to_string(), elem.ty()))
+                Ok((format!("%{data}"), len.to_string(), elem_ty(item, elem)))
             }
             _ => Err(format!("a `{}` indexed or sliced: only an array, a slice and a vector are one", ty.name())),
         },
@@ -7181,7 +7219,7 @@ fn emit_vec_release(
     ir: &mut String,
     glues: &mut Glues,
 ) -> Result<(), String> {
-    emit_vec_element_drops(item, elem.ty(), pointer, cursor, temps, ir, glues)?;
+    emit_vec_element_drops(item, elem_ty(item, elem), pointer, cursor, temps, ir, glues)?;
     let (data_slot, len_slot, cap_slot) = vec_words_at(pointer, temps, ir);
     let data = temps.next();
     ir.push_str(&format!("  %{data} = load ptr, ptr {data_slot}\n"));
@@ -7379,16 +7417,16 @@ fn emit_push(
     ir: &mut String,
 ) -> Result<(), String> {
     let (written, ty) = value_of(item, value, temps, ir)?;
-    let elem = match ty {
-        Ty::Vec { .. } => return Err("pushing a vector into a vector".to_owned()),
-        other => other,
-    };
+    // A container element is pushed as its three words: the inner vector's block
+    // moves into the slot, and the binding it came from is emptied by the move that
+    // lowered it, so one block has one owner either way.
+    let elem = ty;
     let (_, len_slot, _, _) = vec_words(item, base, temps, ir)?;
     let len = temps.next();
     ir.push_str(&format!("  %{len} = load i64, ptr {len_slot}\n"));
     let needed = temps.next();
     ir.push_str(&format!("  %{needed} = add i64 %{len}, 1\n"));
-    emit_vec_ensure(item, base, &format!("%{needed}"), ElemTy::of(elem).expect("a vector element"), temps, ir)?;
+    emit_vec_ensure(item, base, &format!("%{needed}"), elem_for(item, elem).expect("a vector element"), temps, ir)?;
     let (_, _, _, ptr_slot) = vec_words(item, base, temps, ir)?;
     let data = temps.next();
     ir.push_str(&format!("  %{data} = load ptr, ptr {ptr_slot}\n"));
@@ -7413,9 +7451,9 @@ fn emit_vec_extend(
 ) -> Result<(), String> {
     let elem_ty = {
         let (_, ty) = place_address(item, base, temps, ir)?;
-        match ty { Ty::Vec { elem } => elem.ty(), other => return Err(format!("`extend` on a `{}`", other.name())) }
+        match ty { Ty::Vec { elem } => elem_ty(item, elem), other => return Err(format!("`extend` on a `{}`", other.name())) }
     };
-    let elem = ElemTy::of(elem_ty).ok_or("an `extend` element with no layout")?;
+    let elem = elem_for(item, elem_ty).ok_or("an `extend` element with no layout")?;
     let (_, _, _, base_ptr) = vec_words(item, base, temps, ir)?;
     let olen_slot = {
         let pointer = place_address(item, other, temps, ir)?.0;
@@ -7522,7 +7560,7 @@ fn emit_vec_sort(
     temps: &mut TempCounter,
     ir: &mut String,
 ) -> Result<(), String> {
-    let elem_ty = elem.ty();
+    let elem_ty = elem_ty(item, elem);
     let (_, len_slot, _, ptr_slot) = vec_words(item, base, temps, ir)?;
     let len0 = temps.next();
     ir.push_str(&format!("  %{len0} = load i64, ptr {len_slot}\n"));
@@ -8428,7 +8466,7 @@ fn min_non_zero_cap(elem_bytes: u64) -> u64 {
 
 /// One element's size in bytes, as this backend lays it out.
 fn elem_bytes(item: &CodegenItem<'_>, elem: ElemTy) -> u64 {
-    ty_shape(item, elem.ty()).0
+    ty_shape(item, elem_ty(item, elem)).0
 }
 
 /// The size and alignment of a type as this backend lays it out: the non-packed
@@ -8511,7 +8549,7 @@ fn place_address(
                 }
                 let pointee = match ty {
                     Ty::Ref { def, .. } => Ty::Adt(def),
-                    Ty::PrimRef { elem, .. } | Ty::RawPtr { elem, .. } => elem.ty(),
+                    Ty::PrimRef { elem, .. } | Ty::RawPtr { elem, .. } => elem_ty(item, elem),
                     // A captured address is the environment's own type.
                     Ty::Ptr(id) => item.pointees.get(id as usize).copied().unwrap_or(Ty::Unit),
                     other => return Err(format!("a dereference of a `{}`", other.name())),
@@ -8531,7 +8569,7 @@ fn place_address(
                     let temp = temps.next();
                     ir.push_str(&format!("  %{temp} = load ptr, ptr {pointer}\n"));
                     pointer = format!("%{temp}");
-                    ty = elem.ty();
+                    ty = elem_ty(item, elem);
                 }
                 // A tuple's field is its position in the tuple's own LLVM struct.
                 if let Ty::Tuple(row) = ty {

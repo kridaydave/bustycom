@@ -5244,6 +5244,10 @@ fn ty_to_meta(ty: Ty, adt_name: &impl Fn(DefId) -> Option<String>) -> Option<bus
             // Nor for an associated type or a parameter: a declaration that names
             // one in an option is a template, and templates are not spelled here.
             ElemTy::Assoc(_) | ElemTy::Param(_) => None,
+            // A container element is its row in the store's table, which this
+            // writer does not hold: a signature that names one is kept out of the
+            // image rather than written down wrong.
+            ElemTy::Vec(_) => None,
         }
     };
     match ty {
