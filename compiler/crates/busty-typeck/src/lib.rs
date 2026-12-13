@@ -6546,6 +6546,36 @@ self.is_place(base)
         self.operator_impl_target(trait_name, method, subject)
     }
 
+    /// Whether the operator's own trait has more than one impl for `subject`, and
+    /// so is chosen by the right operand's type rather than by the receiver alone.
+    ///
+    /// `impl Add<u8> for M` beside `impl Add<i64> for M` is two impls of `Add` for
+    /// `M`, and only the operand says which answers — rustc's `Add<Rhs>`, where this
+    /// build's operator traits already declare `Rhs`. Reading the receiver alone
+    /// answered the first impl for both and refused the second operand with an
+    /// `E0308` against the wrong parameter, on a program rustc compiles.
+    fn operator_operand_decides(&self, op: BinOp, subject: Ty) -> bool {
+        let Some((trait_name, _)) = Self::operator_trait_of(op) else { return false };
+        let Some(trait_def) = self.res.builtin_trait_def(trait_name) else { return false };
+        self.res.impl_count(self.representative(subject), trait_def) > 1
+    }
+
+    /// The operator's impl chosen by both operands: the impl whose trait arguments
+    /// are the right operand's type.
+    fn operator_dispatch_by_operand(
+        &mut self,
+        op: BinOp,
+        subject: Ty,
+        operand: Ty,
+    ) -> Option<(DefId, Vec<Ty>, FnSig, busty_resolve::Method)> {
+        let (trait_name, method) = Self::operator_trait_of(op)?;
+        let trait_def = self.res.builtin_trait_def(trait_name)?;
+        let (callee, inst) = self.res.impl_method_for_operand(self.representative(subject), trait_def, method, operand)?;
+        let found = self.res.methods.iter().find(|found| found.def == callee).cloned()?;
+        let shape = self.shape_of_sig(&found.sig, &inst);
+        Some((callee, inst, shape, found))
+    }
+
     /// The same question for `-` and `!`, whose traits are `Neg` and `Not`.
     fn unary_dispatch_target(&mut self, op: UnOp, subject: Ty) -> Option<(DefId, Vec<Ty>, FnSig, busty_resolve::Method)> {
         match op {
@@ -7697,9 +7727,17 @@ self.is_place(base)
         // read out of an integer's bytes.
         let dispatched = self.operator_dispatch_target(op, left_ty);
         let argument_ty = dispatched.as_ref().map(|(_, _, shape, _)| shape.params.get(1).copied());
+        // With more than one impl of the operator's trait for this receiver, the
+        // impl is chosen by the right operand's type and the receiver-only pick
+        // above is a guess: `impl Add<u8>` beside `impl Add<i64>` answers `2i64`
+        // with the `i64` impl's parameter, and asking the `u8` one's would refuse
+        // the operand as `E0308` on a program rustc compiles. So the operand is
+        // read without that hint, and the impl is picked once its type is known.
+        let by_operand = dispatched.is_some() && self.operator_operand_decides(op, left_ty);
         // An `Option` on the left names the right-hand side's payload: `next() !=
         // Some("rustc 1")` has nothing else to take the `Some`'s type from.
         let right = match (&dispatched, left_ty) {
+            (Some(_), _) if by_operand => self.check_expr(right, None)?,
             (Some(_), _) => self.check_expr(right, argument_ty.flatten())?,
             (None, Ty::Option { .. }) => self.check_expr(right, Some(left_ty))?,
             // A settled integer on the left names what the right one is: `n < 1 <<
@@ -7720,6 +7758,14 @@ self.is_place(base)
             _ => self.check_expr(right, None)?,
         };
         let right_ty = self.representative(right.ty);
+        // The operand is known now, so the impl is: `m + 2i64` on a type with an
+        // `Add<u8>` and an `Add<i64>` answers the second one's method and `Output`,
+        // in either declaration order.
+        let dispatched = if by_operand {
+            self.operator_dispatch_by_operand(op, left_ty, right_ty).or(dispatched)
+        } else {
+            dispatched
+        };
         // A comparison of two values of one type this crate declares is that
         // type's own `PartialEq`/`PartialOrd` impl — the one a `#[derive]` wrote or
         // a program did — and a `&str` compares byte for byte. Both are decided
