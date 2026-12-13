@@ -1860,8 +1860,10 @@ impl<'a> Parser<'a> {
         }
         // `ref x` / `ref mut x`: the binding takes the place apart by reference
         // rather than taking the value out of it. The flag is read after the
-        // optional `mut`, so `ref mut x` binds a mutable reference and `mut ref x`
-        // is the same binding rustc accepts.
+        // optional `mut`, so `ref mut x` binds a mutable reference. The other
+        // spelling, `mut ref x`, is read as the same binding here and refused by
+        // the checker with the rest of `ref mut`; rustc refuses it earlier and by
+        // name, `E0658`, because a mutable by-reference binding is experimental.
         let mut by_ref: Option<bool> = None;
         if self.at_kw("ref") {
             self.bump();

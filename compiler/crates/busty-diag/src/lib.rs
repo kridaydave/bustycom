@@ -495,6 +495,13 @@ impl Code {
     /// tokens that are not items, or the host that was running it died. Distinct
     /// from `BUSTY002`, which is this compiler not implementing what was asked.
     pub const MACRO_FAILED: Code = Code("BUSTY004");
+    /// A feature rustc gates behind an unstable one: `mut ref x`'s mutable
+    /// by-reference binding, which rustc refuses with "mutable by-reference
+    /// bindings are experimental" and the code `E0658`. The code is rustc's
+    /// rather than this build's because there is no surface here to implement —
+    /// the spelling is not a shape that is missing, it is one rustc declines —
+    /// and a case comparing the two compilers compares this code.
+    pub const EXPERIMENTAL: Code = Code("E0658");
 }
 
 /// One annotated region of source.

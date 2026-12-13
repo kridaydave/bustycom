@@ -20082,7 +20082,7 @@ self.is_place(base)
     /// shapes a borrow already takes; a payload with no such shape (a `String`,
     /// a `Vec`, a fat `&[T; N]`) keeps the refusal by name. Off a reference, and
     /// for every copied type, the binding is the payload by value, as before.
-    fn pattern_binding_ty(&mut self, ty: Ty, deref: bool, explicit: Option<bool>, span: Span) -> Option<(Ty, bool)> {
+    fn pattern_binding_ty(&mut self, ty: Ty, deref: bool, explicit: Option<bool>, mutable: bool, span: Span) -> Option<(Ty, bool)> {
         match explicit {
             // `ref mut x`: the binding is a `&mut` to the matched place, which is a
             // write through a pattern this build does not give out.
@@ -20091,7 +20091,18 @@ self.is_place(base)
                 return None;
             }
             // `ref x`: a borrow whatever the payload is, including a payload this
-            // build copies — `ref n` on a `u8` is `&u8` in rustc.
+            // build copies — `ref n` on a `u8` is `&u8` in rustc. The `mut` before
+            // the `ref` is not that binding: rustc refuses the spelling outright
+            // (`E0658`, a mutable by-reference binding is experimental), and
+            // reading it as the shared borrow would accept a program rustc rejects
+            // while dropping the `mut` the author wrote.
+            Some(false) if mutable => {
+                // rustc's own code and sentence: the spelling is experimental
+                // there, not missing here, and a row comparing the two compilers
+                // compares the code.
+                self.diags.error(Code::EXPERIMENTAL, span, "mutable by-reference bindings are experimental (`mut ref x`)");
+                return None;
+            }
             Some(false) => return self.borrowed_payload_ty(ty, span),
             None => {}
         }
@@ -20753,7 +20764,7 @@ self.is_place(base)
                             // payload binds as `&payload` where a borrow of it
                             // has a shape here (see `pattern_binding_ty`). A written
                             // `ref x` asks for that borrow whatever the payload is.
-                            let (bind_ty, by_ref) = self.pattern_binding_ty(ty, deref, *written, *span).ok_or(())?;
+                            let (bind_ty, by_ref) = self.pattern_binding_ty(ty, deref, *written, *mutable, *span).ok_or(())?;
                             self.locals.push(LocalDecl {
                                 name: name.clone(),
                                 ty: bind_ty,
@@ -20866,7 +20877,7 @@ self.is_place(base)
                     match subpattern {
                         PatTree::Wild => {}
                         PatTree::Binding { name, mutable, by_ref: written, span } => {
-                            let (bind_ty, by_ref) = self.pattern_binding_ty(ty, deref, *written, *span).ok_or(())?;
+                            let (bind_ty, by_ref) = self.pattern_binding_ty(ty, deref, *written, *mutable, *span).ok_or(())?;
                             self.locals.push(LocalDecl {
                                 name: name.clone(),
                                 ty: bind_ty,
@@ -20945,7 +20956,7 @@ self.is_place(base)
                     match element {
                         PatTree::Wild => {}
                         PatTree::Binding { name, mutable, by_ref: written, span } => {
-                            let (bind_ty, by_ref) = self.pattern_binding_ty(ty, deref, *written, *span).ok_or(())?;
+                            let (bind_ty, by_ref) = self.pattern_binding_ty(ty, deref, *written, *mutable, *span).ok_or(())?;
                             self.locals.push(LocalDecl {
                                 name: name.clone(),
                                 ty: bind_ty,
