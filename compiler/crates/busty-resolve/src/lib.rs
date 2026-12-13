@@ -8058,6 +8058,13 @@ pub fn register(
                     continue;
                 }
             };
+            // `trait Sub: Sup` where `trait Sup<A>` asks for `Sup<A>`: the path
+            // wrote no argument the declaration requires, which is rustc's E0107.
+            // A supertrait whose parameters all declare defaults is the legal
+            // shape it fills in below (`trait UInt: Add<Output = Self>`).
+            if trait_arity(&res, found, written.len(), t.name_span, diags).is_none() {
+                continue;
+            }
             let mut concrete: Vec<Ty> = Vec::with_capacity(written.len());
             let mut read = true;
             for arg in written {
@@ -8080,30 +8087,14 @@ pub fn register(
             // already been reported.
             let args = if !read {
                 None
-            } else if concrete.len() > trait_param_count(&res, found) {
-                let expected = trait_param_count(&res, found);
-                diags.error(
-                    Code::GENERIC_ARGS,
-                    t.name_span,
-                    format!(
-                        "trait `{name}` takes {expected} generic argument{} but {} generic argument{} supplied",
-                        if expected == 1 { "" } else { "s" },
-                        concrete.len(),
-                        if concrete.len() == 1 { "" } else { "s" }
-                    ),
-                );
-                None
             } else {
                 match fill_trait_args(&mut res, store, found, concrete, Ty::Param(0)) {
                     Some(filled) => Some(filled),
                     None => {
-                        let expected = trait_param_count(&res, found);
                         diags.error(
                             Code::GENERIC_ARGS,
                             t.name_span,
-                            format!(
-                                "trait `{name}` takes {expected} generic arguments but its default for the missing one does not name a type this build can fill"
-                            ),
+                            format!("the default for a parameter of the trait `{name}` names no type this build can fill"),
                         );
                         None
                     }
@@ -9214,6 +9205,57 @@ fn trait_param_count(res: &Resolution, def: DefId) -> usize {
     res.params(def).len().saturating_sub(1)
 }
 
+/// The positions of a trait's parameters a use has to write: every one before the
+/// first that declares a default. rustc's E0107 is about this number rather than
+/// about defaults in general — `trait Add<Rhs = Self>` may be written bare, and
+/// `trait Foo<A, B = u8>` has to write `A` while `B` may be left out — so a rule
+/// that counted parameters would refuse `impl Add for S` and one that asked for a
+/// default in every omitted position would accept `T: Foo`.
+fn trait_required(res: &Resolution, def: DefId) -> usize {
+    let params = res.params(def);
+    params
+        .iter()
+        .skip(1)
+        .position(|param| param.default.is_some())
+        .unwrap_or_else(|| params.len().saturating_sub(1))
+}
+
+/// Check the arguments a trait path wrote against the arity its declaration
+/// requires, in rustc's sentence for the mistake. Every position that names a
+/// trait comes through here — a parameter list, a `where` clause, the bound on an
+/// associated type, a supertrait list and an `impl` header — so the five agree on
+/// what `T: core::ops::RangeBounds` means, and no position reads the path as the
+/// bare trait.
+///
+/// `supplied` counts the written type arguments only; the associated-type
+/// bindings beside them (`T: Iterator<Item = u8>`) are not arguments. A path that
+/// wrote none where the declaration requires some is "missing generics for trait
+/// `X`", and a wrong count either way is the takes/supplied sentence. `None`
+/// after reporting, so the caller stops at the first complaint.
+fn trait_arity(res: &Resolution, def: DefId, supplied: usize, span: Span, diags: &mut Diags) -> Option<()> {
+    let total = trait_param_count(res, def);
+    let required = trait_required(res, def);
+    if supplied >= required && supplied <= total {
+        return Some(());
+    }
+    if supplied == 0 {
+        diags.error(Code::GENERIC_ARGS, span, format!("missing generics for trait `{}`", res.trait_name_of(def)));
+        return None;
+    }
+    let noun = |count: usize| if count == 1 { "argument" } else { "arguments" };
+    let verb = if supplied == 1 { "was" } else { "were" };
+    diags.error(
+        Code::GENERIC_ARGS,
+        span,
+        format!(
+            "trait takes {total} generic {} but {supplied} generic {} {verb} supplied",
+            noun(total),
+            noun(supplied)
+        ),
+    );
+    None
+}
+
 /// Whether a trait declaration promises `Sized` of its own `Self`: the one
 /// promise that makes a supertrait applied to `Self` by value well formed.
 ///
@@ -9556,15 +9598,23 @@ fn apply_bound(
         }
         BoundTree::Trait(name) => match bound_trait(store, res, module, name) {
             Some(def) => {
-                bounds.push(def);
-                // `T: Add` where the trait writes `trait Add<Rhs = Self>` is
-                // `T: Add<T>`: a bare name takes the parameter defaults, with the
-                // bounded type standing for `Self`. A trait whose parameters have
-                // no default is left bare, as before.
-                if trait_param_count(res, def) > 0 {
-                    if let Some(args) = subject.and_then(|subject| fill_trait_args(res, store, def, Vec::new(), subject)) {
-                        if !args.is_empty() {
-                            applied.push((def, args));
+                // A bare path to a trait whose declaration needs arguments is
+                // rustc's E0107 here as in every other position: `T: Foo` under
+                // `trait Foo<A>` asks for `Foo<A>`, not for the trait itself. The
+                // parameter is still registered without this bound, so the mistake
+                // is one complaint rather than a second about a type the source
+                // did declare.
+                if trait_arity(res, def, 0, span, diags).is_some() {
+                    bounds.push(def);
+                    // `T: Add` where the trait writes `trait Add<Rhs = Self>` is
+                    // `T: Add<T>`: a bare name takes the parameter defaults, with the
+                    // bounded type standing for `Self`. A trait whose parameters have
+                    // no default is left bare, as before.
+                    if trait_param_count(res, def) > 0 {
+                        if let Some(args) = subject.and_then(|subject| fill_trait_args(res, store, def, Vec::new(), subject)) {
+                            if !args.is_empty() {
+                                applied.push((def, args));
+                            }
                         }
                     }
                 }
@@ -9636,28 +9686,33 @@ fn apply_bound(
                 return apply_bound(store, res, module, all, self_ty, subject, span, bound, bounds, markers, call, assoc, applied, higher_ranked, diags);
             }
             Some(def) => {
-                bounds.push(def);
-                // `T: Add<Output = Self>` names no positional argument, so the
-                // trait's default supplies one: the bound is `Add<Self, Output = Self>`.
-                if trait_param_count(res, def) > 0 {
-                    if let Some(args) = subject.and_then(|subject| fill_trait_args(res, store, def, Vec::new(), subject)) {
-                        if !args.is_empty() {
-                            applied.push((def, args));
+                // `T: Foo<Item = u8>` under `trait Foo<A>` binds an associated type
+                // of an instantiation the bound never picked: rustc's E0107, from
+                // the same arity rule the bare and applied arms read.
+                if trait_arity(res, def, 0, span, diags).is_some() {
+                    bounds.push(def);
+                    // `T: Add<Output = Self>` names no positional argument, so the
+                    // trait's default supplies one: the bound is `Add<Self, Output = Self>`.
+                    if trait_param_count(res, def) > 0 {
+                        if let Some(args) = subject.and_then(|subject| fill_trait_args(res, store, def, Vec::new(), subject)) {
+                            if !args.is_empty() {
+                                applied.push((def, args));
+                            }
                         }
                     }
-                }
-                let scope = Scope::plain(all, self_ty);
-                for (assoc_name, src) in bindings {
-                    // As in the applied arm: a bare `str` binding names the
-                    // `&str` view type.
-                    let Some(ty) = (if matches!(src, TySrc::Str) {
-                        Some(Ty::Str)
-                    } else {
-                        ty_of(store, res, module, src, &scope, "an associated-type binding in a bound", span, diags)
-                    }) else {
-                        return None;
-                    };
-                    assoc.push(AssocBound { trait_def: def, name: assoc_name.clone(), ty });
+                    let scope = Scope::plain(all, self_ty);
+                    for (assoc_name, src) in bindings {
+                        // As in the applied arm: a bare `str` binding names the
+                        // `&str` view type.
+                        let Some(ty) = (if matches!(src, TySrc::Str) {
+                            Some(Ty::Str)
+                        } else {
+                            ty_of(store, res, module, src, &scope, "an associated-type binding in a bound", span, diags)
+                        }) else {
+                            return None;
+                        };
+                        assoc.push(AssocBound { trait_def: def, name: assoc_name.clone(), ty });
+                    }
                 }
             }
             None => {
@@ -9680,11 +9735,17 @@ fn apply_bound(
                 return apply_bound(store, res, module, all, self_ty, subject, span, bound, bounds, markers, call, assoc, applied, higher_ranked, diags);
             }
             Some(def) => {
+                // `T: Foo<u8>` under `trait Foo<A, B>` wrote one argument where two
+                // are required: rustc's E0107. Registration continues without this
+                // bound, so the parameter the bound was written on keeps its row and
+                // the mistake is reported once.
+                if trait_arity(res, def, args.len(), span, diags).is_none() {
+                    return Some(());
+                }
                 let expected = trait_param_count(res, def);
-                let too_many = args.len() > expected;
                 let scope = Scope::plain(all, self_ty);
                 let mut concrete = Vec::with_capacity(args.len().max(expected));
-                let mut read = !too_many;
+                let mut read = true;
                 for arg in args {
                     // A bare `str` as a bound argument (`T: AsRef<str>`) is the
                     // `&str` view this build spells `Ty::Str`: unsized as a
@@ -9718,6 +9779,8 @@ fn apply_bound(
                 let concrete = if read && concrete.len() < expected {
                     // The positions the use did not write take the trait's
                     // defaults (`Add<i64>` under `trait Add<Rhs = Self, Out = …>`).
+                    // A default the declaration wrote but this build cannot read
+                    // into a type is refused by name rather than filled.
                     match subject.and_then(|subject| fill_trait_args(res, store, def, concrete, subject)) {
                         Some(filled) => filled,
                         None => {
@@ -9725,10 +9788,7 @@ fn apply_bound(
                                 Code::GENERIC_ARGS,
                                 span,
                                 format!(
-                                    "trait `{name}` takes {expected} generic argument{} but {} generic argument{} supplied",
-                                    if expected == 1 { "" } else { "s" },
-                                    args.len(),
-                                    if args.len() == 1 { "" } else { "s" }
+                                    "the default for a parameter of the trait `{name}` names no type this build can fill"
                                 ),
                             );
                             return None;
@@ -9737,19 +9797,6 @@ fn apply_bound(
                 } else {
                     concrete
                 };
-                if too_many {
-                    diags.error(
-                        Code::GENERIC_ARGS,
-                        span,
-                        format!(
-                            "trait `{name}` takes {expected} generic argument{} but {} generic argument{} supplied",
-                            if expected == 1 { "" } else { "s" },
-                            args.len(),
-                            if args.len() == 1 { "" } else { "s" }
-                        ),
-                    );
-                    return None;
-                }
                 if !read {
                     return None;
                 }
@@ -13027,7 +13074,15 @@ fn register_trait(
                 // `type Buffer: for<'a> Tr<'a>`: the binder is erased with the
                 // lifetime it binds, and the trait is the promise that is left.
                 BoundTree::Trait(name) | BoundTree::HigherRanked { name, .. } => match bound_trait(store, res, module, name) {
-                    Some(def) => bounds.push(def),
+                    Some(def) => {
+                        // `type Buffer: Show;` under `trait Show<T>` names a trait
+                        // without the argument its declaration requires: rustc's
+                        // E0107, and the declaration keeps its row without the
+                        // bound so the mistake is reported once.
+                        if trait_arity(res, def, 0, assoc.span, diags).is_some() {
+                            bounds.push(def);
+                        }
+                    }
                     None if marker_bound(name) => {}
                     None => {
                         diags.error(
@@ -13495,17 +13550,12 @@ fn register_impl(
         if !materialised {
             let expected = trait_param_count(res, def);
             let name = res.trait_name(store, def);
-            if tree.trait_args.len() > expected {
-                diags.error(
-                    Code::GENERIC_ARGS,
-                    tree.self_ty_span,
-                    format!(
-                        "trait `{name}` takes {expected} generic argument{} but {} generic argument{} supplied",
-                        if expected == 1 { "" } else { "s" },
-                        tree.trait_args.len(),
-                        if tree.trait_args.len() == 1 { "" } else { "s" }
-                    ),
-                );
+            // `impl core::ops::RangeBounds for Meters` under `trait
+            // RangeBounds<T>` is rustc's E0107, in the same sentence as a bound
+            // that wrote no argument. `impl Add for Meters` is legal because
+            // `Add`'s one parameter declares a default, and that distinction is
+            // the arity's, not this header's.
+            if trait_arity(res, def, tree.trait_args.len(), tree.self_ty_span, diags).is_none() {
                 return;
             }
             for arg in &tree.trait_args {
@@ -13517,8 +13567,10 @@ fn register_impl(
             }
             // The positions the header did not write take the trait's parameter
             // defaults, with the impl's own type standing for `Self`: `impl Add
-            // for N` under `trait Add<Rhs = Self>` is `impl Add<N> for N`, and a
-            // trait whose missing parameter declares no default is rustc's E0107.
+            // for N` under `trait Add<Rhs = Self>` is `impl Add<N> for N`. A
+            // default the declaration wrote but this build cannot read into a
+            // type is refused by name rather than filled with a type nobody
+            // wrote.
             if trait_args.len() < expected {
                 match fill_trait_args(res, store, def, trait_args, self_ty) {
                     Some(filled) => trait_args = filled,
@@ -13526,12 +13578,7 @@ fn register_impl(
                         diags.error(
                             Code::GENERIC_ARGS,
                             tree.self_ty_span,
-                            format!(
-                                "trait `{name}` takes {expected} generic argument{} but {} generic argument{} supplied",
-                                if expected == 1 { "" } else { "s" },
-                                tree.trait_args.len(),
-                                if tree.trait_args.len() == 1 { "" } else { "s" }
-                            ),
+                            format!("the default for a parameter of the trait `{name}` names no type this build can fill"),
                         );
                         return;
                     }
