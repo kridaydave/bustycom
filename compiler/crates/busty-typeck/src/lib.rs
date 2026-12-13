@@ -8428,12 +8428,12 @@ self.is_place(base)
                 let identity: Vec<Ty> = (0..open.len() as u32).map(Ty::Param).collect();
                 let mut forced: Vec<Vec<Ty>> = Vec::new();
                 for header in self.res.impls.iter().filter(|header| header.trait_def == Some(bound)) {
-                    if header.trait_args != identity {
+                    if header.trait_args() != identity {
                         continue;
                     }
                     let Some((head, self_args)) = self.decompose(header.self_ty) else { continue };
                     if head == template && self_args == identity {
-                        forced.push(header.trait_args.clone());
+                        forced.push(header.trait_args().to_vec());
                     }
                 }
                 if forced.len() != 1 {
@@ -10202,7 +10202,7 @@ self.is_place(base)
             let saved_generic = self.generic.clone();
             let saved_vars = self.vars.clone();
             let saved_locals = self.locals.clone();
-            let vars: Vec<Ty> = method.impl_params.iter().map(|_| self.fresh_generic(span)).collect();
+            let vars: Vec<Ty> = method.impl_params().iter().map(|_| self.fresh_generic(span)).collect();
             let shape = self.shape_of_sig(&method.sig, &vars);
             let mut ok = shape.params.len() == args.len();
             if ok {
@@ -10272,13 +10272,13 @@ self.is_place(base)
     /// Whether a candidate applies to `ty`: its self type unifies with the receiver
     /// and its own parameters' bounds hold for the types they took.
     fn candidate_fits(&mut self, method: &busty_resolve::Method, ty: Ty, span: Span) -> bool {
-        if method.impl_params.is_empty() {
+        if method.impl_params().is_empty() {
             // An impl with no parameters is one type, and it applies to that type
             // and no other: `impl Show for Wrap<bool>` is not a candidate for a
             // `Wrap<i64>` receiver.
             return self.unify(ty, method.self_ty).is_some();
         }
-        let vars: Vec<Ty> = method.impl_params.iter().map(|_| self.fresh_generic(span)).collect();
+        let vars: Vec<Ty> = method.impl_params().iter().map(|_| self.fresh_generic(span)).collect();
         let expected = self.res.subst_shape(&mut *self.store, method.self_ty, &vars);
         if self.unify(ty, expected).is_none() {
             return false;
@@ -10289,31 +10289,31 @@ self.is_place(base)
         // `impl<T: Has> H<T> where T::Item: Pair` is not a block a `H<u32>` whose
         // item is no `Pair` can reach, which rustc answers by saying the method
         // exists and its bounds do not hold.
-        if let Some((subject, bound, bound_args)) = self.res.broken_subject_bounds(self.store, &method.impl_params, &resolved).into_iter().next() {
+        if let Some((subject, bound, bound_args)) = self.res.broken_subject_bounds(self.store, &method.impl_params(), &resolved).into_iter().next() {
             if self.bound_failure.is_none() {
                 self.bound_failure = Some((
                     method.name.clone(),
                     self.res.ty_name(subject),
-                    self.res.bound_name(bound, &bound_args, &method.impl_params),
+                    self.res.bound_name(bound, &bound_args, &method.impl_params()),
                 ));
             }
             return false;
         }
-        if self.res.bounds_hold(&method.impl_params, &resolved) {
+        if self.res.bounds_hold(&method.impl_params(), &resolved) {
             return true;
         }
         // The receiver is one this impl's own self type is for — the method
         // exists and the bounds are what do not hold. Which one, and for which
         // argument, is the sentence the call reports.
         if self.bound_failure.is_none() {
-            'params: for (index, param) in method.impl_params.iter().enumerate() {
+            'params: for (index, param) in method.impl_params().iter().enumerate() {
                 let arg = resolved.get(index).copied().unwrap_or(Ty::Unit);
                 for (bound, bound_args) in self.res.param_bounds(param) {
                     if !self.res.bound_holds_in(arg, bound, bound_args, &resolved) {
                         self.bound_failure = Some((
                             method.name.clone(),
                             self.res.ty_name(arg),
-                            self.res.bound_name(bound, bound_args, &method.impl_params),
+                            self.res.bound_name(bound, bound_args, &method.impl_params()),
                         ));
                         break 'params;
                     }
@@ -10381,11 +10381,11 @@ self.is_place(base)
                 // are the trait's own either way, so which list they fill is the
                 // one that has a slot for `Self`.
                 let mut inst = Vec::with_capacity(args.len() + 1);
-                if args.len() + 1 == method.impl_params.len() {
+                if args.len() + 1 == method.impl_params().len() {
                     inst.push(self.representative(self_ty));
                 }
                 inst.extend(args);
-                inst.extend((0..method.own_params.len()).map(|_| self.fresh_generic(span)));
+                inst.extend((0..method.own_params().len()).map(|_| self.fresh_generic(span)));
                 return inst;
             }
         }
@@ -10393,11 +10393,11 @@ self.is_place(base)
         // until the written arguments are checked against the shape built from
         // them: `self.format(7u8)` settles `I` from the argument, the way a free
         // function's parameters are settled.
-        let own = method.own_params.len();
-        if method.impl_params.is_empty() && own == 0 {
+        let own = method.own_params().len();
+        if method.impl_params().is_empty() && own == 0 {
             return Vec::new();
         }
-        let mut vars: Vec<Ty> = method.impl_params.iter().map(|_| self.fresh_generic(span)).collect();
+        let mut vars: Vec<Ty> = method.impl_params().iter().map(|_| self.fresh_generic(span)).collect();
         // No early return for a bare template: the method's own parameters are
         // open whatever the receiver is.
         if !self.is_bare_template(self_ty) {
@@ -10422,7 +10422,7 @@ self.is_place(base)
         if written.is_empty() {
             return Ok(());
         }
-        let own = method.own_params.len();
+        let own = method.own_params().len();
         if written.len() != own {
             self.diags.error(
                 Code::GENERIC_ARGS,
@@ -10438,7 +10438,7 @@ self.is_place(base)
         }
         let start = inst.len() - own;
         for (slot, src) in (start..).zip(written.iter()) {
-            let param = &method.own_params[slot - start];
+            let param = &method.own_params()[slot - start];
             match self.arg_of(src, param, "this method", span) {
                 Some(ty) => inst[slot] = ty,
                 None => return Err(()),
@@ -10452,15 +10452,15 @@ self.is_place(base)
     /// body is checked per instantiation, and an instantiation still open has no
     /// answer yet.
     fn check_own_bounds(&mut self, method: &busty_resolve::Method, inst: &[Ty], span: Span) -> Result<(), ()> {
-        if method.own_params.is_empty() {
+        if method.own_params().is_empty() {
             return Ok(());
         }
-        let Some(start) = inst.len().checked_sub(method.own_params.len()) else { return Ok(()) };
-        self.settle_assoc_params(&method.own_params, &inst[start..]);
+        let Some(start) = inst.len().checked_sub(method.own_params().len()) else { return Ok(()) };
+        self.settle_assoc_params(&method.own_params(), &inst[start..]);
         let settled: Vec<Ty> = inst[start..].iter().map(|ty| self.settled(*ty)).collect();
         // The method's own bindings are checked over its own parameters, which is
         // where a `where I: IntoIterator<Item = …>` on the method lands.
-        let own_broken = self.res.broken_assoc_bounds(self.store, &method.own_params, &settled);
+        let own_broken = self.res.broken_assoc_bounds(self.store, &method.own_params(), &settled);
         if let Some((arg, trait_def, name, want, found)) = own_broken.into_iter().next() {
             self.res.reported_assoc = Some((arg, trait_def, name.clone()));
             let (code, message) = self.assoc_bound_error(arg, trait_def, &name, want, found);
@@ -10469,13 +10469,13 @@ self.is_place(base)
         }
         // `where &'a T: IntoIterator` on the method: the reference the call's
         // argument names is judged here, beside the bounds on the parameter.
-        if !self.report_subject_bounds_in(&method.own_params, &settled, span) {
+        if !self.report_subject_bounds_in(&method.own_params(), &settled, span) {
             return Err(());
         }
-        if self.res.bounds_hold(&method.own_params, &settled) {
+        if self.res.bounds_hold(&method.own_params(), &settled) {
             return Ok(());
         }
-        for (param, arg) in method.own_params.iter().zip(settled.iter()) {
+        for (param, arg) in method.own_params().iter().zip(settled.iter()) {
             for bound in &param.bounds {
                 if !self.res.bounds_hold(std::slice::from_ref(param), &[*arg]) {
                     let trait_name = self.res.trait_name(self.store, *bound);
@@ -14314,10 +14314,10 @@ self.is_place(base)
     ) -> Option<(busty_resolve::Method, Vec<Ty>)> {
         let headers: Vec<busty_resolve::ImplHeader> = self.res.implementers_of(self_ty, trait_def).cloned().collect();
         for header in &headers {
-            if header.trait_args.len() != trait_args.len() {
+            if header.trait_args().len() != trait_args.len() {
                 continue;
             }
-            let fits = header.trait_args.iter().zip(trait_args).all(|(wrote, asked)| match wrote {
+            let fits = header.trait_args().iter().zip(trait_args).all(|(wrote, asked)| match wrote {
                 Ty::Param(_) | Ty::ParamRef { .. } => true,
                 other => self.representative(*other) == self.representative(*asked),
             });
@@ -22265,7 +22265,7 @@ self.function_item_of(segments)
                                 .collect();
                             if candidates.len() == 1 {
                                 let method = &candidates[0];
-                                if method.impl_params.is_empty()
+                                if method.impl_params().is_empty()
                                     && self.res.params(method.def).is_empty()
                                     && self.res.method_visible(method, self.module)
                                 {
