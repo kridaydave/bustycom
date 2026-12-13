@@ -23987,6 +23987,27 @@ mod tests {
     }
 }
 
+/// One bound's arguments with the item's own parameters settled, which is how rustc
+/// writes them: `C: Carrier<K>` at `put::<u64, Slot>` is `Carrier<u64>` and not
+/// `Carrier<K>`, because the parameter is the declaration's name for something the
+/// call has already said.
+///
+/// An argument still open here keeps the parameter's name: the instantiation did
+/// not settle it, and a name is the whole of what there is to print.
+fn settled_bound_args(res: &busty_resolve::Resolution, bound_args: &[Ty], subst: &[Ty]) -> Vec<Ty> {
+    bound_args
+        .iter()
+        .map(|arg| match arg {
+            Ty::Param(open) => subst
+                .get(*open as usize)
+                .copied()
+                .filter(|settled| res.is_closed(*settled))
+                .unwrap_or(*arg),
+            other => *other,
+        })
+        .collect()
+}
+
 /// One unmet bound, as the diagnostic rustc's `E0277` carries: the trait
 /// declaration's own `#[diagnostic::on_unimplemented(…)]` text when it wrote one,
 /// and the generic sentence when it did not.
@@ -24011,7 +24032,7 @@ fn report_unmet_bound(
     let generic = || {
         format!(
             "the trait bound `{arg_name}: {}` is not satisfied",
-            res.bound_name(bound, bound_args, params)
+            res.bound_name(bound, &settled_bound_args(res, bound_args, subst), params)
         )
     };
     let Some(text) = res.unimplemented_text(bound, &arg_name, bound_args, subst) else {

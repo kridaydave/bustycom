@@ -7628,6 +7628,24 @@ mod tests {
         assert_eq!(first.labels.first().map(|label| label.message.as_str()), Some("`Slot` is not a carrier for `u64`"));
         assert_eq!(first.notes, vec!["a `{literal}` brace survives, and `Slot` is filled".to_owned()]);
 
+        // A trait *without* the attribute prints this build's own sentence, and its
+        // parameters are settled the way rustc settles them: `put::<u64, Slot>`
+        // breaks `C: Carrier<K>` at `K = u64`, so the sentence names `Carrier<u64>`
+        // and not the declaration's `Carrier<K>`.
+        let plain = concat!(
+            "pub trait Carrier<K> { fn carry(&self) -> u8; }\n",
+            "pub struct Slot { pub n: u64 }\n",
+            "fn put<K, C: Carrier<K>>(c: C) -> u8 { c.carry() }\n",
+            "fn main() { println!(\"{}\", put::<u64, Slot>(Slot { n: 1 })); }\n",
+        );
+        let path = write_crate(plain);
+        let inv = inv_for(&path, "");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Failure, "{:?}", s.diags.items());
+        let first = first_error(&s);
+        assert_eq!(first.code, Some(Code::TRAIT_NOT_IMPLEMENTED), "{:?}", s.diags.items());
+        assert_eq!(first.message, "the trait bound `Slot: Carrier<u64>` is not satisfied", "{:?}", s.diags.items());
+
         // A trait with the attribute and a bound that holds prints nothing at all:
         // the payload is text, and text decides no program.
         let satisfied = concat!(
