@@ -1790,7 +1790,9 @@ pub mod std {
         impl Display for Error {
             pub fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
                 match self.raw == 0 {
-                    true => f.write_str(kind_name(self.kind())),
+                    true => {
+                        f.write_str(kind_name(self.kind()));
+                    }
                     false => {
                         f.write_str(__busty_strerror(self.raw));
                         f.write_str(" (os error ");
@@ -2049,8 +2051,12 @@ pub mod std {
         impl Debug for VarError {
             pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
                 match self.missing() {
-                    true => f.write_str("NotPresent"),
-                    false => f.write_str("NotUnicode(..)"),
+                    true => {
+                        f.write_str("NotPresent");
+                    }
+                    false => {
+                        f.write_str("NotUnicode(..)");
+                    }
                 }
                 fmt::Result::Ok(())
             }
@@ -2059,8 +2065,12 @@ pub mod std {
         impl Display for VarError {
             pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
                 match self.missing() {
-                    true => f.write_str("environment variable not found"),
-                    false => f.write_str("environment variable was not valid unicode: .."),
+                    true => {
+                        f.write_str("environment variable not found");
+                    }
+                    false => {
+                        f.write_str("environment variable was not valid unicode: ..");
+                    }
                 }
                 fmt::Result::Ok(())
             }
