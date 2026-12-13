@@ -439,6 +439,12 @@ pub struct TraitDef {
     /// carried and never checked here. Only a `trait` item has one: the rows
     /// synthesised for the prelude's markers are not declarations anyone wrote.
     pub on_unimplemented: Option<busty_syntax::OnUnimplemented>,
+    /// The crate that *declared* this trait, when it is one a dependency's
+    /// metadata image carried rather than one this crate wrote. A foreign
+    /// declaration is a name a dependent can import and put in a bound; the
+    /// methods it lists are names only, because the impl a call would run lives in
+    /// the crate that wrote it, and its symbol is not in this image.
+    pub foreign: Option<String>,
 }
 
 /// One `impl` block's header: the type it is for (a template), the trait it
@@ -1001,6 +1007,44 @@ pub struct AliasDef {
     pub rhs: Ty,
 }
 
+/// One dependency's decoded metadata image, indexed by the module that roots it
+/// in this crate's tree.
+///
+/// It exists so a path a crate wrote into a dependency is answered from what the
+/// image *has*: a name the crate exports and the image cannot spell is refused by
+/// the shape that withheld it, a macro is named as a macro, and only a name the
+/// crate does not export at all is left as an unresolved import — the one answer
+/// rustc gives too.
+#[derive(Clone, Debug, Default)]
+pub struct ExternImage {
+    /// The crate's own name, as its image spells it: `--extern other=libdep.rlib`
+    /// renames the crate in this one's scope, and a refusal names the crate.
+    pub krate: String,
+    /// The module the image roots this crate at in this crate's tree.
+    pub root: ModuleId,
+    /// The public items the image could not carry, with the shape that withheld
+    /// them, by the path *inside* that dependency (`inner::Holder`, `Named`).
+    pub withheld: Vec<(String, busty_meta::MetaShape)>,
+    /// The `#[macro_export]` names the dependency put at its crate root.
+    pub macros: Vec<String>,
+}
+
+impl ExternImage {
+    /// The shape that kept `path` (a path inside the dependency) out of its image.
+    pub fn withheld(&self, path: &str) -> Option<busty_meta::MetaShape> {
+        self.withheld.iter().find(|(item, _)| item == path).map(|(_, shape)| *shape)
+    }
+}
+
+/// One name a crate re-exported with `pub use`: what the name bound, and the
+/// module when the leaf named one (`pub use crate::ser as codec;`).
+#[derive(Clone, Debug, Default)]
+pub struct Reexport {
+    pub name: String,
+    pub module: Option<ModuleId>,
+    pub defs: Vec<DefId>,
+}
+
 pub struct Resolution {
     pub modules: ModuleTree,
     /// The `core`/`std` modules this compiler ships, by id: the roots the driver
@@ -1035,6 +1079,19 @@ pub struct Resolution {
     /// own def ids — so the image carries it and this table is the only place
     /// codegen may read it.
     pub extern_symbols: Vec<(DefId, String)>,
+    /// The macros a crate compiled by this compiler exported, by name, each with
+    /// the module it was written in and whether `#[macro_export]` put it at the
+    /// crate root. Only the exported ones are reachable from another crate, and
+    /// only by name: a macro's tokens are not an item a metadata image carries.
+    pub macros: Vec<(String, ModuleId, bool)>,
+    /// What a dependency's metadata image holds, by the module that roots it, so a
+    /// path a dependent wrote into a crate this build *did* read is answered with
+    /// the shape that withheld the item rather than as a name that does not exist.
+    pub extern_images: Vec<ExternImage>,
+    /// The methods a dependency's traits declare, by trait def, method name and
+    /// crate: a call to one is refused by name, because the method it would run
+    /// belongs to an impl in the crate that wrote it.
+    pub foreign_methods: Vec<(DefId, String, String)>,
     /// The items of the shipped `core::fmt` floor, for the formatting dispatch.
     pub builtins: Builtins,
     /// The crate's `fn main`, when it has one.
@@ -1258,6 +1315,28 @@ impl Resolution {
         &self.modules.modules[id as usize]
     }
 
+    /// The names one module re-exported with `pub use`, each with what the path
+    /// bound — the items, and the module when the leaf named one: what a metadata
+    /// image records so a dependent can spell the path the crate's re-export made.
+    ///
+    /// A leaf that does not resolve is left out: the crate's own build already
+    /// reported it, and an image cannot record a path to nothing.
+    pub fn public_reexports(&self, store: &Store, module: ModuleId) -> Vec<Reexport> {
+        let mut out: Vec<Reexport> = Vec::new();
+        for import in &self.modules.modules[module as usize].imports {
+            if !matches!(import.vis, Vis::Public) || import.leaf.glob {
+                continue;
+            }
+            let Some(last) = import.leaf.segments.last() else { continue };
+            let name = import.leaf.alias.clone().unwrap_or_else(|| last.clone());
+            let Ok((target, _)) = resolve_leaf(self, store, module, &import.vis, &import.leaf) else {
+                continue;
+            };
+            out.push(Reexport { name, module: target.module, defs: target.defs });
+        }
+        out
+    }
+
     /// The shipped `core`/`std` root a first path segment names. The crate's own
     /// module of that name wins, which is why this is only consulted after a
     /// lookup in the crate has failed.
@@ -1286,6 +1365,64 @@ impl Resolution {
     /// yet, not a typo in the crate.
     pub fn is_floor(&self, module: ModuleId) -> bool {
         self.floor.contains(&module)
+    }
+
+    /// What a dependency's image holds, and how far the queried module sits below
+    /// the module the image roots, when `module` is inside a crate this build read
+    /// metadata for. `None` is a module this crate declares, or one of the
+    /// shipped floor's.
+    pub fn extern_image_of(&self, module: ModuleId) -> Option<(&ExternImage, Vec<String>)> {
+        let mut path: Vec<String> = Vec::new();
+        let mut at = module;
+        loop {
+            if let Some(image) = self.extern_images.iter().find(|image| image.root == at) {
+                path.reverse();
+                return Some((image, path));
+            }
+            let row = self.module(at);
+            let parent = row.parent?;
+            path.push(row.name.clone());
+            at = parent;
+        }
+    }
+
+    /// Why a name inside a dependency's image is not one this crate can spell,
+    /// when the image says the dependency *does* export it: the shape that
+    /// withheld it, or the macro it is. `None` when the dependency does not export
+    /// the name at all — the one case where "cannot find" is the true answer,
+    /// because rustc says it too.
+    pub fn extern_reason(&self, module: ModuleId, last: &str) -> Option<String> {
+        let (image, mut inside) = self.extern_image_of(module)?;
+        let at_root = inside.is_empty();
+        inside.push(last.to_owned());
+        let path = inside.join("::");
+        if let Some(shape) = image.withheld(&path) {
+            return Some(format!(
+                "`{}` exports `{path}`, which is {}, so a dependent cannot name it yet",
+                image.krate,
+                shape.description()
+            ));
+        }
+        // `#[macro_export]` puts a macro at the dependency's crate root and nowhere
+        // else: a path naming one is a macro, and a macro's tokens are not an item
+        // any image carries.
+        if at_root && image.macros.iter().any(|mac| mac == last) {
+            return Some(format!(
+                "`{last}` is a macro `{}` exports, and this build's metadata image carries no macros: a macro's tokens are not an item, so a dependent cannot invoke one",
+                image.krate
+            ));
+        }
+        None
+    }
+
+    /// The trait a method call could be answered by when the trait is one a
+    /// dependency declared, and the crate it came from. The impl such a call would
+    /// run is in that crate, so the call is refused by name rather than left as
+    /// "no method named", which would claim the method does not exist.
+    pub fn foreign_method(&self, store: &Store, name: &str, from: ModuleId) -> Option<(DefId, &str)> {
+        self.foreign_methods.iter().find_map(|(trait_def, method, krate)| {
+            (method == name && self.trait_in_scope(store, *trait_def, from)).then_some((*trait_def, krate.as_str()))
+        })
     }
 
     /// Record that this crate's spliced surface left `omitted` out: each entry is a
@@ -1816,6 +1953,12 @@ impl Resolution {
             return Err(PathError { code: Code::AMBIGUOUS_GLOB, message: format!("`{last}` is ambiguous") });
         }
         let Some(entry) = self.binding(store, module, last, ns) else {
+            // A name a dependency exports and its image cannot carry is the one
+            // case where "cannot find" is false: the shape that withheld it is
+            // named instead, exactly as an import of it is.
+            if let Some(reason) = self.extern_reason(module, last) {
+                return Err(PathError { code: Code::UNSUPPORTED, message: reason });
+            }
             // A missing type is `E0425`, the same code as a missing value: rustc
             // reports both from one resolution error (probed on 1.96 for a field
             // type, a parameter, a return type and a qualified field type).
@@ -4809,6 +4952,7 @@ fn register_items<'a>(
                         builtin: false,
                         auto: false,
                         on_unimplemented: on_unimplemented_of(&t.attrs),
+                        foreign: None,
                     });
                     pending.push((def, PendingItem::Trait(t), module));
                 }
@@ -4882,6 +5026,17 @@ fn register_items<'a>(
                 judge_attrs(&tree.attrs, Shape::Use, item.span, "use", res, diags);
             }
             _ => {
+                // A `macro_rules!` definition is a name a *dependent* can reach
+                // only when `#[macro_export]` put it at the crate root, and only by
+                // name: nothing here expands another crate's macro. It is recorded
+                // so this crate's metadata image can say "that name is a macro"
+                // rather than leave a dependent with "no such item".
+                if item.kind == busty_syntax::ItemKind::MacroDef {
+                    if let ItemData::Macro(name) = &item.data {
+                        let exported = item.attrs.has("macro_export");
+                        res.macros.push((name.clone(), module, exported));
+                    }
+                }
                 // An item of a shape this build does not register is refused
                 // elsewhere by name; its *attributes* are judged here, so an
                 // attribute that decides something (`#[global_allocator]` on a
@@ -5171,6 +5326,21 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             vis: Vis::Public,
             imported: false,
         });
+        // The modules the dependency publishes, before the items inside them: a
+        // `use dep::inner;` imports a module and not an item, so a module with
+        // nothing the image carries at its top level would otherwise be a name
+        // that does not exist however public it is.
+        for module in &krate.modules {
+            let Some(path) = path_segments(&module.path) else {
+                diags.error(
+                    Code::UNSUPPORTED,
+                    Span::DUMMY,
+                    format!("the metadata of `{}` names a module path with an empty segment: `{}`", krate.name, module.path),
+                );
+                continue;
+            };
+            ensure_extern_modules(store, res, root, &path);
+        }
         // The ADTs first, as defs, because a function's signature may name one and
         // a field's type may name another. The rows are filled in after every def
         // exists, so the order the image lists them in does not matter.
@@ -5401,6 +5571,126 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 span: Span::DUMMY,
             });
         }
+        // A public trait: a name in the type namespace a dependent can import and
+        // write in a bound. Its methods are carried as names, so a call to one is
+        // refused as the cross-crate call it is rather than as a method that does
+        // not exist. The declaration's signatures are not carried, so an `impl` of
+        // this trait is registered on the member names its own block writes.
+        for trait_item in &krate.traits {
+            let Some((module_path, name)) = split_item_path(&trait_item.path) else {
+                diags.error(
+                    Code::UNSUPPORTED,
+                    Span::DUMMY,
+                    format!("the metadata of `{}` names a trait path with no name: `{}`", krate.name, trait_item.path),
+                );
+                continue;
+            };
+            let module = ensure_extern_modules(store, res, root, &module_path);
+            let name: &str = name;
+            let def = push_extern_def(store, name, def_kind::TRAIT);
+            res.places.push((def, module));
+            res.modules.modules[module as usize].types.push(Name {
+                name: store.intern_str(name),
+                def,
+                vis: Vis::Public,
+                imported: false,
+                owner: None,
+            });
+            res.traits.push(TraitDef {
+                def,
+                name: name.to_owned(),
+                methods: Vec::new(),
+                consts: Vec::new(),
+                assoc_types: Vec::new(),
+                supertraits: Vec::new(),
+                prelude: false,
+                builtin: false,
+                auto: false,
+                on_unimplemented: None,
+                foreign: Some(krate.name.clone()),
+            });
+            for method in &trait_item.methods {
+                res.foreign_methods.push((def, method.clone(), krate.name.clone()));
+            }
+        }
+        // The names the dependency re-exported under a second path. They are bound
+        // after the items they name exist, in a fixpoint because one re-export may
+        // name another's path.
+        bind_extern_reexports(store, res, root, &krate.reexports);
+        res.extern_images.push(ExternImage {
+            krate: krate.name.clone(),
+            root,
+            withheld: krate.opaque.iter().map(|item| (item.path.clone(), item.shape)).collect(),
+            macros: krate.macros.clone(),
+        });
+    }
+}
+
+/// Bind one dependency's public re-exports: `pub use crate::ser::Serialize` in
+/// `serde_core` is the path `serde` imports, and the image lists the item under
+/// the module it was *written* in, so without this a re-exported name is one the
+/// dependent cannot spell.
+fn bind_extern_reexports(store: &mut Store, res: &mut Resolution, root: ModuleId, reexports: &[busty_meta::MetaReexport]) {
+    // A fixpoint over the list: an image lists its re-exports in the order the
+    // crate wrote them, and one may name another's path.
+    for _ in 0..reexports.len() {
+        let mut progress = false;
+        for item in reexports {
+            let Some((module_path, name)) = split_item_path(&item.path) else { continue };
+            let target = ensure_extern_modules(store, res, root, &module_path);
+            if res.child(store, target, name).is_some()
+                || res.modules.modules[target as usize].types.iter().any(|entry| store.get_str(entry.name) == Some(name))
+                || res.modules.modules[target as usize].values.iter().any(|entry| store.get_str(entry.name) == Some(name))
+            {
+                continue;
+            }
+            let Some((source_path, source_name)) = split_item_path(&item.target) else { continue };
+            let source = ensure_extern_modules(store, res, root, &source_path);
+            // A module, a type or a value: whichever the crate itself put there.
+            if let Some(child) = res.child(store, source, source_name) {
+                let (module, vis) = (child.module, child.vis.clone());
+                res.modules.modules[target as usize].children.push(Child {
+                    name: store.intern_str(name),
+                    module,
+                    vis,
+                    imported: true,
+                });
+                progress = true;
+                continue;
+            }
+            let type_def = res.lookup_type(store, source, source_name);
+            let value_def = res.modules.modules[source as usize]
+                .values
+                .iter()
+                .find(|entry| store.get_str(entry.name) == Some(source_name))
+                .map(|entry| entry.def);
+            match (type_def, value_def) {
+                (None, None) => {}
+                (type_def, value_def) => {
+                    for def in type_def.into_iter().chain(value_def) {
+                        let kind = store.defs[def as usize].kind;
+                        let entry = Name {
+                            name: store.intern_str(name),
+                            def,
+                            vis: Vis::Public,
+                            imported: true,
+                            owner: None,
+                        };
+                        if kind == def_kind::TRAIT {
+                            res.modules.modules[target as usize].types.push(entry);
+                        } else if kind == def_kind::FN || kind == def_kind::CONST {
+                            res.modules.modules[target as usize].values.push(entry);
+                        } else {
+                            res.modules.modules[target as usize].types.push(entry);
+                        }
+                    }
+                    progress = true;
+                }
+            }
+        }
+        if !progress {
+            break;
+        }
     }
 }
 
@@ -5416,6 +5706,18 @@ fn split_item_path(path: &str) -> Option<(Vec<String>, &str)> {
         return None;
     }
     Some((modules.iter().map(|segment| (*segment).to_owned()).collect(), name))
+}
+
+/// The segments of a module path from an image, or `None` when one is empty.
+fn path_segments(path: &str) -> Option<Vec<String>> {
+    if path.is_empty() {
+        return None;
+    }
+    let segments: Vec<String> = path.split("::").map(str::to_owned).collect();
+    match segments.iter().any(|segment| segment.is_empty()) {
+        true => None,
+        false => Some(segments),
+    }
 }
 
 /// Walk (and create) the module chain `segments` under `root`.
@@ -5998,6 +6300,7 @@ fn ensure_builtin_trait(store: &mut Store, res: &mut Resolution, name: &str) -> 
         builtin: true,
         auto: false,
         on_unimplemented: None,
+        foreign: None,
     });
     // The trait's own parameters, `Self` first — then the one type argument
     // `From`/`Into`/`AsRef`… carry, so an applied bound (`T: Into<U>`) counts
@@ -6310,6 +6613,14 @@ pub fn resolve_leaf(
     // vector op keeps the message that names it rather than the module's.
     if let Some(intrinsic) = arch_intrinsic(&written) {
         return Err(PathError { code: Code::UNSUPPORTED, message: arch_intrinsic_message(intrinsic) });
+    }
+    // A path into a crate this build *did* read metadata for: the item may be one
+    // the dependency exports and the image cannot carry, and that is the one case
+    // where "unresolved import" is a false statement — rustc accepts the program.
+    // The shape that withheld it is named, and a name the dependency does not
+    // export at all stays rustc's E0432.
+    if let Some(reason) = res.extern_reason(module, last) {
+        return Err(PathError { code: Code::UNSUPPORTED, message: reason });
     }
     if res.is_floor(module) {
         // The module is one this compiler ships and the item is one it has not
@@ -7336,6 +7647,9 @@ pub fn register(
         stuck_projection: None,
         builtin: Builtins::default(),
         extern_symbols: Vec::new(),
+        macros: Vec::new(),
+        extern_images: Vec::new(),
+        foreign_methods: Vec::new(),
         ambiguous: Vec::new(),
         glob_variants: Vec::new(),
     };
@@ -12063,6 +12377,7 @@ fn operator_trait(store: &mut Store, res: &mut Resolution, name: &str) -> Option
         builtin: true,
         auto: false,
         on_unimplemented: None,
+        foreign: None,
     });
     let param = |pname: &str, default: Option<Ty>| GenericParam {
         name: pname.to_owned(),
@@ -12149,6 +12464,7 @@ fn prelude_trait(store: &mut Store, res: &mut Resolution, path: &str) -> Option<
         builtin: false,
         auto: false,
         on_unimplemented: None,
+        foreign: None,
     });
     res.generics.push(def, Vec::new());
     Some(def)
@@ -12259,6 +12575,7 @@ fn register_trait(
             builtin: false,
             auto: false,
             on_unimplemented: on_unimplemented_of(&tree.attrs),
+            foreign: None,
         }),
     }
 
@@ -12376,6 +12693,7 @@ fn register_trait(
             builtin: false,
             auto: false,
             on_unimplemented: on_unimplemented_of(&tree.attrs),
+            foreign: None,
         }),
     }
 }
@@ -13794,12 +14112,19 @@ fn register_const(
         return;
     }
     // The trait's declaration says what this constant promises: whether it exists
-    // at all, and what type it has.
-    let declared = trait_def
-        .and_then(|def| res.trait_of(def))
-        .and_then(|decl| decl.consts.iter().find(|(name, _, _)| name == &constant.name).cloned());
+    // at all, and what type it has. A trait a dependency declares carries neither
+    // here — its image has names and no signatures — so an impl of one is
+    // registered on its own terms rather than judged against a declaration this
+    // build cannot read.
+    let foreign_declaration = trait_def.and_then(|def| res.trait_of(def)).is_some_and(|decl| decl.foreign.is_some());
+    let declared = match foreign_declaration {
+        true => None,
+        false => trait_def
+            .and_then(|def| res.trait_of(def))
+            .and_then(|decl| decl.consts.iter().find(|(name, _, _)| name == &constant.name).cloned()),
+    };
     if let Some(trait_def) = trait_def {
-        if declared.is_none() {
+        if declared.is_none() && !foreign_declaration {
             diags.error(
                 Code::CONST_NOT_MEMBER,
                 constant.name_span,

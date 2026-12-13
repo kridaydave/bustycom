@@ -12123,6 +12123,21 @@ self.is_place(base)
                         );
                         return Err(());
                     }
+                    // A method of a trait a dependency declared: the impl the call
+                    // would run is in that crate and the image carries no impls, so
+                    // E0599 would name a method rustc finds. Refused by name instead,
+                    // with the trait and the crate it came from.
+                    if let Some((trait_def, krate)) = self.res.foreign_method(self.store, name, self.module) {
+                        let declared = self.res.trait_name(self.store, trait_def);
+                        refusal(
+                            self.diags,
+                            name_span,
+                            &format!(
+                                "a call to `{name}`, a method of the trait `{declared}` that `{krate}` declares and implements: the impl such a call runs is that crate's own, so a trait method called across a crate boundary"
+                            ),
+                        );
+                        return Err(());
+                    }
                     let out_of_scope = self.res.out_of_scope_trait(self.store, base_ty, name, self.module);
                     let hint = match out_of_scope {
                         Some(trait_def) => format!(
