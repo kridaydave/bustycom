@@ -3203,13 +3203,17 @@ impl Resolution {
     /// The self type of the body being checked: the impl's type for a method, with
     /// `args` substituted, and `None` for a free function.
     pub fn self_ty_of_method(&self, method_def: DefId) -> Option<Ty> {
-        if let Some(method) = self.methods.by_def(method_def) {
-            return Some(method.self_ty);
+        // A provided method's body belongs to the trait, not to any one impl: it is
+        // a template of its own whose first parameter is `Self`, and the
+        // instantiation that asked for this body supplies the implementing type
+        // there. Asked *before* the rows: a row names the impl it was written for,
+        // and every impl that omits the method has one — reading that would check
+        // the body, and every `Self` inside it, at whichever impl was registered
+        // first.
+        if self.provided_bodies.contains_key(&method_def) {
+            return Some(Ty::Param(0));
         }
-        // A provided method's body is a template of its own: `Self` is its first
-        // parameter, and the instantiation that asked for this body supplies the
-        // implementing type there.
-        self.provided_bodies.get(&method_def).map(|_| Ty::Param(0))
+        self.methods.by_def(method_def).map(|method| method.self_ty)
     }
 
     /// The impl method `<ty as trait_def>::name`, with the impl's instantiation
