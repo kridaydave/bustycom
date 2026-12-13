@@ -6,7 +6,7 @@
 // struct, and every operation here would touch it if the instruction ran at the wrong
 // width. `b` is 65535 before the exchange and 7 before the adds, so a 64-bit
 // `cmpxchg` compares bytes the program never wrote (and refuses to store while still
-// reporting the old value), and a 64-bit `xadd` of 1 on `a = 0xFFFF` carries into `b`.
+// reporting the old value), and a 64-bit `xadd` of 1 on a cell holding 0xFFFF carries into `b`.
 // The lone-width rows beside this one passed on a broken build because the bytes after
 // the cell happened to be zero; this row cannot.
 // ---
