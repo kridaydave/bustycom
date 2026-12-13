@@ -1617,6 +1617,29 @@ class SelfHostedLaneTest(unittest.TestCase):
         self.assertNotIn("preflight", ("selftest", "memory"),
                          "making `preflight` required would block every merge on a diagnostic")
 
+    def test_a_tool_the_box_may_lack_is_named_rather_than_apt_failing(self):
+        """`selftest` installs valgrind for one test, and on a box without sudo that fails.
+
+        The first worker run died with `sudo: a terminal is required to read the password;
+        … a password is required`, which names neither the tool nor the cause. A lane that
+        needs a package installs it only when it is absent, and when it cannot, says which
+        package and why in one sentence.
+        """
+        jobs = self.jobs()
+        selftest = jobs["selftest"]
+        step = selftest[selftest.index("Install valgrind"):]
+        step = step[:step.index("- name:", 10)]
+        self.assertIn("command -v valgrind", step,
+                      "the step runs apt unconditionally, so a box that already has valgrind "
+                      "still needs sudo and a network for nothing")
+        self.assertIn("sudo -n true", step,
+                      "the step does not probe sudo, so a box without it fails with `a terminal is "
+                      "required to read the password` instead of naming valgrind")
+        self.assertLess(step.index("command -v valgrind"), step.index("apt-get"),
+                        "the step installs before it checks")
+        self.assertIn("::error::valgrind is not on this runner", step,
+                      "the failure does not name the tool the lane needs")
+
     def test_the_toolchain_step_installs_rustup_when_the_box_has_none(self):
         composite = self.read(".github/actions/rust-env/action.yml")
         step = composite[composite.index("Install rustup itself when the box has none"):]
