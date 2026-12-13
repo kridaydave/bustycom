@@ -1040,16 +1040,28 @@ impl Builder<'_> {
                     self.terminate(Terminator::Switch { cond: Operand::Copy(set), then_bb: some_bb, else_bb: none_bb });
                     self.switch_to(some_bb);
                     self.append_lit(formatter, "Some(");
-                    let payload = self.temp(elem.ty());
+                    // An `OptRef` is `{ i1, ptr }`: its payload is the address of
+                    // the element, so the slot that receives it is a reference's
+                    // and the value printed is read through it. Storing the
+                    // address into an element-sized slot sized the *read* by the
+                    // element, so `{:?}` of an `Option<&u8>` was an eight-byte
+                    // store into one byte (a hard `BUSTY001`) and `{:?}` of an
+                    // `Option<&i64>` passed only because the element happened to be
+                    // pointer-wide.
+                    let (payload_ty, read_through) = match value.ty {
+                        Ty::OptRef { elem: ElemTy::Adt(def), mutable } => (Ty::Ref { def, mutable }, true),
+                        Ty::OptRef { elem, mutable } => (Ty::PrimRef { elem, mutable }, true),
+                        _ => (elem.ty(), false),
+                    };
+                    let payload = self.temp(payload_ty);
                     self.assign(payload, Rvalue::OptionPayload(Operand::Copy(held)));
-                    // An `OptRef` payload is the address itself: read through it.
-                    let payload = match value.ty {
-                        Ty::OptRef { .. } => {
+                    let payload = match read_through {
+                        true => {
                             let read = self.temp(elem.ty());
                             self.assign(read, Rvalue::Deref(Operand::Copy(payload)));
                             read
                         }
-                        _ => payload,
+                        false => payload,
                     };
                     self.write_debug_payload(formatter, Operand::Copy(payload), elem.ty())?;
                     self.append_lit(formatter, ")");

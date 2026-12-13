@@ -6865,7 +6865,15 @@ self.is_place(base)
         }
         Ty::RawPtr { .. } if debug => TFmtPart::Ptr(Box::new(arg)),
         // `Option<&T>` — what `get` answers: `Some(&v)`'s Debug is the
-        // payload's own, read through the pointer.
+        // payload's own, read through the pointer. A struct payload's own Debug
+        // is a `fmt` call on the value the pointer names, which this lowering has
+        // no dispatch for; refusing by name keeps an ordinary program from
+        // reaching MIR with an expression it cannot lower (a `BUSTY001`).
+        Ty::OptRef { elem: ElemTy::Adt(def), .. } if debug => {
+            let name = self.res.adt_name(def).unwrap_or("a struct").to_owned();
+            refusal(self.diags, span, &format!("a `{{:?}}` of an `Option<&{name}>` (formatting a struct behind a reference this build does not do)"));
+            return Err(());
+        }
         Ty::OptRef { elem, .. } if debug => {
             return Ok(vec![TFmtPart::OptionDbg { expr: Box::new(arg), elem }]);
         }
