@@ -94,12 +94,13 @@ fn reading(frontend: &SynFrontend, path: &Path, text: &str, whole: bool) -> (Str
             // Every shipped source is a case for the one contract `drop_tokens`
             // and `token_bytes` share: a field of the *item* tree that holds a
             // token stream is counted by the instrument and released after
-            // expansion, so the two must agree once the release has run. A body
-            // is outside that contract on purpose — a macro invocation written in
-            // one keeps its tokens, stamped at the call site, for the phases that
-            // read them back — which is why this reading is the instrument and the
-            // tree's printed form is not: it cannot tell a released item field from
-            // a retained body.
+            // expansion, so the two must agree once the release has run. That is the
+            // whole claim — a body is outside it on purpose, a macro invocation
+            // written in one keeping its tokens, stamped at the call site, for the
+            // phases that read them back — which is also why the reading below is
+            // the instrument and not the tree's printed form: the print cannot tell a
+            // released item field from a retained body. The printed form is read in
+            // `busty-syntax`'s own test, whose rows hold no body at all.
             assert_eq!(
                 busty_syntax::token_bytes(&file.items),
                 0,

@@ -12274,12 +12274,15 @@ mod tests {
         assert_eq!(diags.items()[0].code, Some(busty_diag::Code::UNSUPPORTED));
     }
 
-    /// `token_bytes` and `drop_tokens` are two halves of one contract: every field
-    /// of the tree that holds a token stream is counted by one and released by the
-    /// other. A field taught to only one of them leaks the crate's source for the
-    /// rest of the compile, which is what `ImplTree::macro_items` did until the
-    /// piece-parse differential caught it — so the pair is held together here, one
-    /// holder per row, rather than by the comment above.
+    /// `token_bytes` and `drop_tokens` are two halves of one contract, and the
+    /// contract is about the **item** tree: every field of it that holds a token
+    /// stream is counted by one and released by the other. A body is outside it —
+    /// a macro invocation written in one keeps its tokens, stamped at the call site,
+    /// for the phases that read them back — so this asserts that an item-level
+    /// holder is counted and then released, not that the finished tree holds no
+    /// token stream at all. A field taught to only one of the two leaks the parse's
+    /// copy of the source for the rest of the compile, which is what
+    /// `ImplTree::macro_items` did until the piece-parse differential caught it.
     #[test]
     fn every_field_that_holds_tokens_is_counted_and_then_released() {
         for (what, src) in [
@@ -12295,9 +12298,10 @@ mod tests {
             assert_eq!(token_bytes(&parsed.items), 0, "{what}: `drop_tokens` left a token stream behind, so `token_bytes` and it disagree about a field");
             // The instrument is one reading of the contract and the printed tree is
             // the other: a field taught to neither would keep the parse's copy of the
-            // source with the instrument reporting nothing. These rows hold no body,
-            // so a stream that survives here is an item field and nothing else — a
-            // released one prints as `TokenStream []`, one line.
+            // source with the instrument reporting nothing. No body in these rows
+            // invokes a macro, so no retained body stream can show up here and a
+            // stream that survives is an item field — a released one prints as
+            // `TokenStream []`, one line.
             let printed = format!("{:#?}", parsed.items);
             assert!(
                 !printed.contains("TokenStream [\n"),
