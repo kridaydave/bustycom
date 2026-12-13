@@ -435,6 +435,11 @@ pub enum TExprKind {
     /// `base[index]`, bounds-checked at run time. `base` is a place and `index` an
     /// integer; the element type is this expression's own type.
     Index { base: TPlace, index: Box<TExpr> },
+    /// `base[index]` where the base is a value the statement built — `vec![1, 2][0]`,
+    /// `[1, 2][0]` — rather than a place. The value takes a temporary place for the
+    /// length of the statement, which is the same slot `Len` materialises its
+    /// receiver into, and the statement releases it where it ends.
+    IndexTemporary { base: Box<TExpr>, index: Box<TExpr> },
     /// `base[index] = value`: the same bounds check, then the write.
     IndexAssign { base: TPlace, index: Box<TExpr>, value: Box<TExpr> },
     /// `arr.len()` / `slice.len()`: the length as a `usize`, of the receiver's
@@ -1519,6 +1524,10 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(value);
         }
         TExprKind::ReadField { base, .. } | TExprKind::DerefRead { base, .. } => shift_expr(base),
+        TExprKind::IndexTemporary { base, index } => {
+            shift_expr(base);
+            shift_expr(index);
+        }
         TExprKind::Binary(_, left, right) => {
             shift_expr(left);
             shift_expr(right);
@@ -14658,6 +14667,47 @@ self.is_place(base)
         Ok((place, ty))
     }
 
+    /// `base[index]` where `base` is a value rather than a place: the value becomes a
+    /// temporary place for the statement, and the read is the same `Rvalue::Index` over
+    /// it. An element that owns an allocation is still refused — rustc's E0508 for an
+    /// array and E0507 for a vector or a slice — because this read copies the element.
+    fn check_index_of_temporary(&mut self, base: &ExprTree, index: &ExprTree, span: Span) -> Result<TExpr, ()> {
+        let receiver = self.check_expr(base, None)?;
+        let sequence = self.representative(receiver.ty);
+        let elem = match sequence {
+            Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Vec { elem } => elem,
+            other => {
+                refusal(
+                    self.diags,
+                    span,
+                    &format!("an index into a temporary `{}` (a vector, a slice and an array are the temporaries this build indexes)", self.shown(other)),
+                );
+                return Err(());
+            }
+        };
+        if self.owns_a_read_value(elem.ty()) {
+            match sequence {
+                Ty::Array { .. } => self.diags.error(
+                    Code::MOVE_OUT_OF_ARRAY,
+                    span,
+                    format!("cannot move out of type `{}`, a non-copy array", self.shown(sequence)),
+                ),
+                other => self.diags.error(
+                    Code::MOVE_OUT_OF_REF,
+                    span,
+                    format!("cannot move out of index of `{}`", self.shown(other)),
+                ),
+            }
+            return Err(());
+        }
+        let index = self.check_expr(index, Some(Ty::Int(IntTy::Usize)))?;
+        Ok(TExpr {
+            ty: elem.ty(),
+            span,
+            kind: TExprKind::IndexTemporary { base: Box::new(receiver), index: Box::new(index) },
+        })
+    }
+
     /// The place an index reads and the element type it produces.
     fn check_index_base(&mut self, base: &ExprTree, span: Span) -> Result<(TPlace, ElemTy, Ty), ()> {
         if !self.is_place(base) {
@@ -24755,6 +24805,9 @@ self.function_item_of(segments)
                     );
                     return Err(());
                 }
+                if !self.is_place(base) {
+                    return self.check_index_of_temporary(base, index, span);
+                }
                 let (base, elem, sequence) = self.check_index_base(base, span)?;
                 // An index reads *through* the sequence, so an element that owns
                 // an allocation is not this read's to take: rustc refuses it, with
@@ -26649,6 +26702,10 @@ impl Finalize<'_> {
         }
         match &mut expr.kind {
             TExprKind::Str(_) | TExprKind::Unit => {}
+            TExprKind::IndexTemporary { base, index } => {
+                self.expr(base, false);
+                self.expr(index, false);
+            }
             TExprKind::Try { operand, .. } => self.expr(operand, false),
             TExprKind::Int(value) => {
                 if negated_literal {
