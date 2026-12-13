@@ -10811,6 +10811,27 @@ self.is_place(base)
                 return inst;
             }
         }
+        // A trait method the implementing type's impl left out runs the
+        // declaration's body, with `Self` bound to the receiver: the arguments the
+        // body is instantiated with are the implementing type and the arguments the
+        // impl header wrote, each substituted with whatever this call settled the
+        // impl's own parameters to. The method's own parameters are open like any
+        // other's, and the written arguments settle them.
+        if let Some(provided) = method.provided.as_deref() {
+            let own = method.own_params().len();
+            let mut vars: Vec<Ty> = method.impl_params().iter().map(|_| self.fresh_generic(span)).collect();
+            if !self.is_bare_template(self_ty) {
+                let expected = self.res.subst_shape(&mut *self.store, method.self_ty, &vars);
+                let _ = self.unify(self_ty, expected);
+            }
+            let settled: Vec<Ty> = vars.iter().map(|var| self.settled(*var)).collect();
+            let mut inst: Vec<Ty> = provided
+                .iter()
+                .map(|arg| self.res.subst_shape(&mut *self.store, *arg, &settled))
+                .collect();
+            inst.extend((0..own).map(|_| self.fresh_generic(span)));
+            return inst;
+        }
         // A method's own parameters come after the impl's, and nothing settles them
         // until the written arguments are checked against the shape built from
         // them: `self.format(7u8)` settles `I` from the argument, the way a free
@@ -25064,7 +25085,7 @@ impl Finalize<'_> {
         let mut methods = Vec::new();
         for (declaring, index) in self.res.vtable_methods(trait_def) {
             let Some(method) = self.res.trait_method(declaring, index).cloned() else { continue };
-            let Some((method_def, inst)) = self.res.impl_method(concrete, declaring, &method.name) else {
+            let Some((method_def, inst)) = self.res.impl_method_args(self.store, concrete, declaring, &method.name) else {
                 let trait_name = self.res.trait_name(self.store, declaring);
                 let ty_name = self.res.ty_name(concrete);
                 self.diags.error(
