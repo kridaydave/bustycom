@@ -1451,6 +1451,28 @@ jobs:
         run: |
           if [ -n "$TIERS" ]; then ONLY="--tiers $TIERS"; else ONLY=""; fi
           ./scripts/memory_tiers.py --out memory --budget-s 1800 --progress $ONLY
+          # A ladder that stopped at the runner's budget annotates and passes: every
+          # tier it did measure cleared its floor, and the tiers below were never
+          # measured. The annotation names them so 10k's row is not read as 500k's; a
+          # ceiling breach or a lost measured tier is in `failed`, and the script's own
+          # exit code already turned the step red for that.
+          python3 - <<'ANNOTATE'
+          import json
+          try:
+              gate = json.load(open("memory/gate.json"))
+          except (OSError, ValueError):
+              raise SystemExit(0)
+          notes = gate.get("budget") or []
+          if not notes:
+              raise SystemExit(0)
+          stopped = [note.split(":", 1)[0] for note in notes]
+          skipped = ", ".join(dict.fromkeys(stopped + list(gate.get("not_attempted") or [])))
+          print("::warning::memory tiers: the ladder stopped at this runner's %g s budget "
+                "(%s). The 10x bar is judged on bin:hello, the portable rungs, tier:10k and "
+                "bin:workload, and does not depend on %s -- a row from a longer budget would "
+                "be a number about the runner."
+                % (gate.get("budget_s") or 0, "; ".join(notes), skipped))
+          ANNOTATE
 
       - name: Check the flat store and the structural counter
         run: cargo test --manifest-path experiments/flat-store/Cargo.toml

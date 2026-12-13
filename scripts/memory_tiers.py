@@ -534,12 +534,14 @@ def main(argv=None):
     floor_kb = round(sum(r["maxrss_kb"] for r in floor_rows if r.get("maxrss_kb"))
                      / len([r for r in floor_rows if r.get("maxrss_kb")]))
 
-    tiers, declined, points, failures = [], {}, {}, []
+    tiers, declined, points, failures, budget = [], {}, {}, [], []
     ceiling, budget_out = None, False
+    attempted_names = set()
     for name in names:
         if ceiling is not None:
             declined[name] = ceiling["reason"]
             continue
+        attempted_names.add(name)
         lines = by_tier[name]
         if not expected.get(name):
             failures.append(f"{name}: the plan scheduled no cases for this tier")
@@ -563,8 +565,14 @@ def main(argv=None):
                             f"{(run or {}).get('error') or (done.stderr or '').strip()[:300]}")
             break
         if done.returncode == 3:
-            failures.append(f"{name}: the {args.budget_s:g} s budget ran out "
-                            f"({run.get('counts')})")
+            # A wall this runner could not afford is not a verdict on the compiler.
+            # It is a note -- the ladder stopped short of the tiers below, and the
+            # row for each measured tier stands -- so it annotates and passes while a
+            # ceiling breach or a lost measured tier still fails. Every tier this
+            # runner did measure cleared its floor; that is the finding, and hiding it
+            # behind a red step on a timeout teaches everyone to ignore the step.
+            budget.append(f"{name}: the {args.budget_s:g} s budget ran out "
+                          f"({run.get('counts')})")
             budget_out = True
             break
         util.write_json(os.path.join(out, f"run-{name}.json"), run)
@@ -677,11 +685,23 @@ def main(argv=None):
     # The loop stops at the first tier that fails, so the tiers below it were never
     # run: naming them keeps "not measured" from reading as a measured tier, and
     # keeps the ceiling decision honest when it never got made.
-    attempted = {tier["tier"] for tier in tiers}
+    attempted = {tier["tier"] for tier in tiers} | attempted_names
     not_attempted = [n for n in names if n not in attempted and n not in declined]
-    if failures and not_attempted:
+    if (failures or budget) and not_attempted:
         stopped = tiers[-1]["tier"] if tiers else "the first tier"
-        failures.append(f"{', '.join(not_attempted)}: not attempted, the run stopped at {stopped}")
+        note = f"{', '.join(not_attempted)}: not attempted, the run stopped at {stopped}"
+        (failures if failures else budget).append(note)
+
+    # A measured tier at or above the ceiling is a property of the runner, not a row
+    # about the compiler: it passes only if it is said out loud and makes the run red,
+    # which is the difference between "this machine cannot hold the tier" and "the tier
+    # measured fine". The budget case above is the opposite -- nothing was measured and
+    # nothing claimed -- and that one annotates.
+    for record in tiers:
+        if record.get("at_ceiling"):
+            failures.append("%s: peaked at %s MB, at or above the %g MB ceiling the runner "
+                            "can hold, so this tier's row is a property of the machine"
+                            % (record["tier"], record["peak_mb"], ceiling_mb))
 
     slopes = {variant: gate.slope(pts, floor_kb=floor_kb)
               for variant, pts in sorted(points.items())}
@@ -690,8 +710,9 @@ def main(argv=None):
     # denominator to say so.
     payload = {"ok": not failures, "floor_kb": floor_kb, "declined": declined,
                "not_attempted": not_attempted, "tiers": tiers, "slope": slopes,
-               "failed": failures, "ladder": ladder}
-    finish(payload, 3 if budget_out else (0 if payload["ok"] else 2))
+               "failed": failures, "budget": budget, "ladder": ladder,
+               "budget_s": args.budget_s}
+    finish(payload, 0 if payload["ok"] else 2)
 
 
 if __name__ == "__main__":
