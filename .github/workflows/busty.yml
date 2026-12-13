@@ -9,6 +9,9 @@ on:
     # started no run at all — the full ladder was reachable by dispatch only.
     types: [opened, synchronize, reopened, labeled, unlabeled]
   schedule:
+    # 20:30 UTC is 02:00 IST: the ladder takes 11-30 minutes and asks for every
+    # rung, so it runs when the fleet is quiet and no landing can cancel it.
+    - cron: '30 20 * * *'
     - cron: '0 4 * * 1'
   workflow_dispatch:
     inputs:
@@ -26,8 +29,12 @@ on:
         required: false
 
 # One comparison per branch: two runs of the same commit must never share a box.
+# A scheduled run is the exception and takes a group of its own: it is the only
+# run that climbs the whole memory ladder, which needs 11-30 minutes, and a
+# landing every 6-8 minutes cancelled every one of them while they shared
+# master's group (14 of 14 push runs, 88-1,772 s of ladder each).
 concurrency:
-  group: busty-${{ github.ref }}
+  group: ${{ github.event_name == 'schedule' && format('busty-nightly-{0}', github.run_id) || format('busty-{0}', github.ref) }}
   cancel-in-progress: true
 
 permissions:
@@ -127,6 +134,27 @@ jobs:
         env:
           CARGO_INCREMENTAL: '0'
         run: (cd compiler && cargo build -p busty-driver --bin bustc && cargo test --no-run)
+
+      - name: Refuse to package a binary older than the checkout
+        # `compiler/target` is restored from a cache keyed on the lockfile, not on the
+        # source, so the one hazard this job can introduce is packaging a `bustc` that
+        # cargo restored instead of produced -- every lane downstream then tests a tree
+        # nobody shipped. A source newer than the binary is exactly what that looks like:
+        # a compile the job actually ran leaves the binary newer than every source it
+        # read. Build-script output under `compiler/target` is excluded because the same
+        # job writes it after the link; a hit anywhere else names the file and fails here.
+        #
+        # It cannot see the other half, and no check here can: a lane's conclusion is
+        # about the merge ref it started on, so two pull requests that are each green
+        # against their own ref can be jointly red, and the master push run is the first
+        # thing that sees the pair (`docs/derived-artifacts.md`).
+        run: |
+          stale="$(find compiler -name '*.rs' -not -path 'compiler/target/*' \
+                     -newer compiler/target/debug/bustc -print -quit)"
+          if [ -n "$stale" ]; then
+            echo "::error::$stale is newer than compiler/target/debug/bustc, so the packaged build is a restore and not this checkout"
+            exit 2
+          fi
 
       - name: Package this run's build for the gate
         # A tar, not the directory: a tree left for the next job to pick up lost
@@ -1081,15 +1109,25 @@ jobs:
     # ladder on master needs a memory ceiling the box does not have either.
     runs-on: ubuntu-24.04
     env:
-      # A dispatch may narrow the sweep to the tiers a question needs. A pull
-      # request runs the two cheapest rungs: the ladder is what a fold spends most
-      # of its wall on, and the larger rungs measure the same slope at a size the
-      # runner can only just hold. Master, a scheduled sweep and a dispatch (or a
-      # pull request labelled `heavy`) run every rung, so the published numbers
-      # still come from a full ladder. A narrow ladder says so — `memory_tiers.py`
-      # records the requested tiers against the full set and prints the fraction
-      # in the job summary, and the artifact carries it.
-      TIERS: ${{ github.event.inputs.tiers || ((github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'heavy')) && '10k' || '') }}
+      # A pull request and a push to master measure `tier:10k` and nothing above
+      # it; the nightly schedule and a dispatch climb every rung. The bar is
+      # judged on `bin:hello`, the portable rungs, `tier:10k` and `bin:workload`,
+      # so no merge is blocked by a rung a branch did not climb, and a landing
+      # still publishes its own row on the tree we ship.
+      #
+      # The rungs above 10k went to the schedule because on a push they never
+      # finished: landings arrive every 6-8 minutes and a full ladder needs 11-30,
+      # so `cancel-in-progress` killed 14 of 14 push ladders with 88-1,772 s
+      # spent each — a measurement that never completes is not a measurement.
+      # The nightly run holds its own concurrency group (see `concurrency`), and
+      # its row names the date and the sha it measured so a stale ladder is
+      # visible as one. `-f tiers=` asks for the full ladder deliberately after a
+      # change that could move the big rungs.
+      #
+      # The rungs a run skipped are in the job summary and in a step annotation
+      # naming them, and the artifact carries the fraction, so a 10k row is never
+      # read as a 500k one.
+      TIERS: ${{ github.event.inputs.tiers || ((github.event_name == 'pull_request' || github.event_name == 'push') && '10k' || '') }}
     # Above the sum of the budgets the driver hands out: 4 tiers x 1800 s + the
     # 120 s floor is 122 min, and a job cancelled by its own timeout writes no
     # gate.json, so the exit-3 contract would never be reachable.
@@ -1453,25 +1491,55 @@ jobs:
           ./scripts/memory_tiers.py --out memory --budget-s 1800 --progress $ONLY
           # A ladder that stopped at the runner's budget annotates and passes: every
           # tier it did measure cleared its floor, and the tiers below were never
-          # measured. The annotation names them so 10k's row is not read as 500k's; a
-          # ceiling breach or a lost measured tier is in `failed`, and the script's own
-          # exit code already turned the step red for that.
+          # measured. A pull request's ladder is short by design (see `TIERS`), so the
+          # same annotation covers both and names the rungs this run did not climb, so
+          # a 10k row is never read as a 500k one. A ceiling breach or a lost measured
+          # tier is in `failed`, and the script's own exit code already turned the step
+          # red for that.
           python3 - <<'ANNOTATE'
           import json
           try:
               gate = json.load(open("memory/gate.json"))
           except (OSError, ValueError):
               raise SystemExit(0)
+          import datetime
+          import os
+
           notes = gate.get("budget") or []
-          if not notes:
-              raise SystemExit(0)
-          stopped = [note.split(":", 1)[0] for note in notes]
-          skipped = ", ".join(dict.fromkeys(stopped + list(gate.get("not_attempted") or [])))
-          print("::warning::memory tiers: the ladder stopped at this runner's %g s budget "
-                "(%s). The 10x bar is judged on bin:hello, the portable rungs, tier:10k and "
-                "bin:workload, and does not depend on %s -- a row from a longer budget would "
-                "be a number about the runner."
-                % (gate.get("budget_s") or 0, "; ".join(notes), skipped))
+          ladder = gate.get("ladder") or {}
+          measured = ladder.get("requested") or []
+          unmeasured = [name for name in (ladder.get("of") or []) if name not in measured]
+          event = os.environ.get("GITHUB_EVENT_NAME") or "this run"
+          where = {"push": "this push to master", "pull_request": "this pull request",
+                   "schedule": "the nightly ladder", "workflow_dispatch": "this dispatch",
+                   "workflow_call": "this call"}.get(event, "this run")
+          stamp = datetime.datetime.now(datetime.timezone.utc)
+          provenance = "%s, measured %s UTC, sha %s" % (
+              where, stamp.strftime("%Y-%m-%d %H:%M"), (os.environ.get("GITHUB_SHA") or "unknown")[:8])
+          bar = ("The 10x bar is judged on bin:hello, the portable rungs, tier:10k and "
+                 "bin:workload, and does not depend on")
+          if notes:
+              stopped = [note.split(":", 1)[0] for note in notes]
+              rungs = ", ".join(dict.fromkeys(stopped + list(gate.get("not_attempted") or [])))
+              level = "warning"
+              line = ("memory tiers: %s stopped at this runner's %g s budget (%s). %s %s -- "
+                      "a row from a longer budget would be a number about the runner."
+                      % (where, gate.get("budget_s") or 0, "; ".join(notes), bar, rungs))
+          elif unmeasured:
+              level = "warning"
+              line = ("memory tiers: %s measures %s only. %s %s -- the whole ladder runs on "
+                      "the nightly schedule (20:30 UTC) and on a dispatch."
+                      % (where, ", ".join("tier:" + n for n in measured), bar,
+                         ", ".join("tier:" + n for n in unmeasured)))
+          else:
+              level = "notice"
+              line = ("memory tiers: %s measured every rung (%s) and each cleared its floor."
+                      % (where, ", ".join("tier:" + n for n in measured)))
+          print("::%s::%s [%s]" % (level, line, provenance))
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              with open(summary, "a") as handle:
+                  handle.write("- memory tiers [%s]: %s\n" % (provenance, line))
           ANNOTATE
 
       - name: Check the flat store and the structural counter
