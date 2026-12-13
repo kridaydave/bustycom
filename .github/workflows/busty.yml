@@ -2381,6 +2381,20 @@ jobs:
               cargo build --release -p busty-driver --bin bustc
           )
 
+      - name: Build this head's own compiler
+        if: steps.rows.outputs.rows != ''
+        # The second arm. Master's behaviour decides the verdict; the head's is
+        # printed beside it so a reader can tell "the branch still refuses it" from
+        # "neither compiler refuses it, so this row cannot be satisfied here". One
+        # extra cold build, paid only by a pull request that touches a `refuse` row.
+        run: |
+          (
+            cd compiler
+            CARGO_TARGET_DIR="$RUNNER_TEMP/head-target" \
+              cargo build --release -p busty-driver --bin bustc
+          )
+          echo "HEAD_BUSTC=$RUNNER_TEMP/head-target/release/bustc" >> "$GITHUB_ENV"
+
       - name: Install the leak oracle
         if: steps.rows.outputs.rows != ''
         # A program that compiles and leaks is why the refusal was written. Without
@@ -2399,6 +2413,7 @@ jobs:
           set -o pipefail
           ./scripts/refuse_freshness.py \
             --master-bustc "$GITHUB_WORKSPACE/compiler/target/release/bustc" \
-            --base "${{ steps.rows.outputs.base }}" --leak-oracle require --text 2>&1 \
+            --base "${{ steps.rows.outputs.base }}" --leak-oracle require \
+            --head-bustc "$HEAD_BUSTC" --text 2>&1 \
             | tee refuse-freshness.txt
           cat refuse-freshness.txt >> "$GITHUB_STEP_SUMMARY"

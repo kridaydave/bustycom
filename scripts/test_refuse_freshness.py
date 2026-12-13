@@ -162,6 +162,12 @@ class Verdict(unittest.TestCase):
         self.assertEqual(out["verdict"], "stands")
         self.assertIn("invalid access", out["why"])
 
+    def test_the_head_arm_is_reported_beside_masters_verdict(self):
+        """A row neither compiler refuses is a different message, not a different verdict."""
+        out = self.judge(head_builds=True, head_compiler="def")
+        self.assertEqual(out["verdict"], "stale")
+        self.assertIn("this head's own compiler (def) builds it too", out["why"])
+
     def test_no_oracle_is_undecided_not_stale(self):
         """Without valgrind a program that looks right and leaks cannot be told apart."""
         out = self.judge(oracle_ran=False, leaks=None)

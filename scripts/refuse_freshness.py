@@ -86,6 +86,16 @@ def selected(rows, repo):
     return [row for row in rows if declared_refuse(os.path.join(repo, row))]
 
 
+def md5_of(path):
+    """The binary's md5, because a number about a compiler has to name the compiler."""
+    try:
+        import hashlib
+        with open(path, "rb") as handle:
+            return hashlib.md5(handle.read()).hexdigest()
+    except OSError:
+        return None
+
+
 def valgrind():
     return shutil.which("valgrind")
 
@@ -120,19 +130,34 @@ def leaked_bytes(executable, cwd, timeout=120):
     return proc.returncode, lost
 
 
-def probe(path, master_bustc, oracle, work):
-    """What master's own binary does with this row's program."""
+def probe(path, master_bustc, oracle, work, head_bustc=None):
+    """What master's own binary does with this row's program — and, if asked, the head's.
+
+    Master's behaviour decides the verdict. The head's is reported beside it because
+    a row whose own branch does not refuse it either is a different message to a
+    reader: the row cannot be satisfied by this pull request, whatever master does.
+    """
     case = conformance.parse_case(path)
     crate_dir = conformance.stage(case, work)
     built = conformance.build(crate_dir, conformance.crate_name(case), rustc=master_bustc)
     out = {"refused": built.get("status") == "refused", "builds": built.get("status") == "built",
            "build_status": built.get("status"), "code": built.get("code"),
-           "stdout": None, "exit": None, "leaks": None, "oracle": oracle}
+           "stdout": None, "exit": None, "leaks": None, "oracle": oracle,
+           "compiler": md5_of(master_bustc)}
     if not out["builds"]:
         return out
     ran = conformance.run_executable(built["executable"], crate_dir)
     out["stdout"] = (ran.get("stdout_bytes") or b"").decode("utf-8", "replace")
     out["exit"] = ran.get("exit")
+    if head_bustc:
+        head_built = conformance.build(crate_dir, conformance.crate_name(case), rustc=head_bustc)
+        out["head_builds"] = head_built.get("status") == "built"
+        out["head_status"] = head_built.get("status")
+        out["head_compiler"] = md5_of(head_bustc)
+        if out["head_builds"]:
+            head_ran = conformance.run_executable(head_built["executable"], crate_dir)
+            out["head_stdout"] = (head_ran.get("stdout_bytes") or b"").decode("utf-8", "replace")
+            out["head_exit"] = head_ran.get("exit")
     if oracle != "off":
         code, lost = leaked_bytes(built["executable"], crate_dir)
         out["oracle_exit"] = code
@@ -176,10 +201,14 @@ def judge(case, probed, oracle):
         return {"case": name, "verdict": "stands",
                 "why": "master builds it, prints the right bytes, and loses %d bytes under "
                        "valgrind: the refusal is right until that is fixed" % probed["leaks"]}
-    return {"case": name, "verdict": "stale",
-            "why": "master's own compiler builds the program, prints what the case demands, and "
-                   "loses nothing: promote the row to `pass` (same stdout and exit) or land it "
-                   "before the surface"}
+    why = ("master's own compiler (%s) builds the program, prints %r with exit %r -- what the "
+           "case demands -- and valgrind reports no definite loss: promote the row to `pass` "
+           "(same stdout and exit) or land it before the surface"
+           % (probed.get("compiler") or "md5 unrecorded", probed.get("stdout"), exit_))
+    if probed.get("head_builds"):
+        why += (" Note this head's own compiler (%s) builds it too, so the row is not refused "
+                "here either." % (probed.get("head_compiler") or "md5 unrecorded"))
+    return {"case": name, "verdict": "stale", "why": why}
 
 
 def payload(args):
@@ -197,7 +226,8 @@ def payload(args):
         for row in refuse:
             case = conformance.parse_case(os.path.join(args.repo, row))
             case["path"] = row
-            probed = probe(os.path.join(args.repo, row), args.master_bustc, args.leak_oracle, work)
+            probed = probe(os.path.join(args.repo, row), args.master_bustc, args.leak_oracle, work,
+                           head_bustc=getattr(args, "head_bustc", None))
             out["rows"].append(judge(case, probed, args.leak_oracle))
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -234,6 +264,9 @@ def main(argv=None):
     parser.add_argument("--repo", default=ROOT)
     parser.add_argument("--base", default="origin/master")
     parser.add_argument("--head", default="HEAD")
+    parser.add_argument("--head-bustc", default=None,
+                        help="this head's own `bustc`, if it is built: its behaviour is reported "
+                             "beside master's so a row neither refusals can show")
     parser.add_argument("--leak-oracle", choices=("auto", "require", "off"), default="auto",
                         help="`auto` uses valgrind when it is on PATH, `require` fails without it "
                              "(CI), `off` says so in the output instead of checking")
