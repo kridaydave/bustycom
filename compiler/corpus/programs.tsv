@@ -170,4 +170,5 @@ generic_ref_builtin	`&U` at `String`, `Vec<u8>` and a struct by turbofish — a 
 p_vec_of_strings	`Vec<String>` — the reader, the writer, `join`, vector equality, `pop`/`clear`/`extend`, an array of `String`s, and a vector in a struct, with every element buffer released
 sync_atomic_widths	the six atomic widths below eight bytes: their layout, a store/load at each, and fetch_add/fetch_sub/compare_exchange at both signs
 p42_into_through_generic	the caller's expectation settling a call's own generic parameter — `id("x".into())`, a bounded `T: From<u8>`, a struct field, a `Result` payload and an `Option` payload, each converted at the type the position names
+p_system_time_shape	`SystemTime`'s shape with no clock reading: its width, `UNIX_EPOCH` at zero, five seconds added and read back, and both directions of a distance
 p_vec_len_temporary	a vector temporary answering `len`/`is_empty`, released where the statement ends
