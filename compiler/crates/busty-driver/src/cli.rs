@@ -31,6 +31,12 @@ use std::path::{Path, PathBuf};
 use busty_diag::{Code, Diags, ErrorFormat};
 use busty_span::{Span, FileId};
 
+/// The C sources the runtime objects embedded in this binary were built from,
+/// written by `build.rs` and reported by `-vV`.
+mod runtime_provenance {
+    include!(concat!(env!("OUT_DIR"), "/runtime_provenance.rs"));
+}
+
 /// What the crate being compiled is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CrateType {
@@ -340,12 +346,22 @@ impl Invocation {
 
     /// `-vV`. Cargo reads `host:` and `release:`; the first line is the version
     /// it prints and the `LLVM version:` line is what `-Zunpretty` users grep.
+    ///
+    /// The two `runtime:` lines name the C each runtime object *inside this
+    /// binary* was built from. This compiler links binaries for its callers, and
+    /// cargo decides whether that C is rebuilt by mtime, so a compiler built once
+    /// while `std_runtime.c` carried an experiment and then kept past the revert
+    /// reports the digest of the mutated text. That is a fact about the binary
+    /// nothing else could state: it prints the right value everywhere the runtime
+    /// is buggy (BUST-271).
     pub fn verbose_version(&self) -> String {
         format!(
             "rustc {RUSTC_COMPAT} (busty compiler {version})\n\
              binary: rustc\n\
              commit-hash: busty\n\
              commit-date: 2026-12-06\n\
+             runtime: hashmap_runtime.c sha256={hashmap}\n\
+             runtime: std_runtime.c sha256={std}\n\
              host: {HOST}\n\
              release: {RUSTC_COMPAT}\n\
              LLVM version: {llvm}\n",
@@ -354,6 +370,8 @@ impl Invocation {
             // the assembler that lowers its modules, which is the only LLVM in
             // the build.
             llvm = busty_codegen::assembler_llvm_version(),
+            hashmap = runtime_provenance::HASHMAP_RUNTIME_SOURCE_SHA256,
+            std = runtime_provenance::STD_RUNTIME_SOURCE_SHA256,
         )
     }
 

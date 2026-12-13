@@ -26,6 +26,11 @@ fn	origin	busty_dep_<hash>_55		Point
 fn	add	busty_dep_<hash>_58	i64,i64	i64
 link	libleaf-1a2b3c4d.rlib
 struct	Point	Point{+x=i64|+y=i64}
+mod	geo
+trait	Named	name|title
+reexport	Token	geo::Token
+macro	twice
+withheld	pair	unspellable
 ```
 
 A field is `+name=type` for a public field and `-name=type` for a private one,
@@ -49,32 +54,83 @@ walk follows the records transitively, resolving each name in the `-L` search
 paths and the archive's own directory, which is how rustc's metadata carries the
 same fact.
 
-### What the image does not carry
+A `mod` record is a public module path a dependent's `use` may pass *through* — it
+carries no items of its own, and without it `use dep::geo;` is a name that does not
+exist however public the module is. A `trait` record is a public trait's path and
+the names of the methods it declares: enough to import the trait and name it in a
+bound. A `reexport` record is a path a `pub use` created, with the path the crate
+itself knows the item by — a dependent may spell either, and the writer emits one
+only when the thing it names is carried. A `macro` record is a `#[macro_export]`
+name and nothing else, because a macro's tokens are not a type or an item.
 
-Methods, traits, impls, generics and consts. A public function whose signature
-mentions one of those is left out of the image rather than written down wrong, so
-a dependent that calls it gets "cannot find" from resolution instead of a call the
-dependency's API does not have. This is the limit that keeps the image honest; it
-is not a silent drop, because the alternative — encoding a type the reader cannot
-build — would miscompile.
+A `withheld` record is the opposite of a carried item: a public name the crate
+**does** export and the image could not spell, with the shape that stopped it —
+`generic`, `unspellable` (a signature or a field names a type only its own crate
+can name), `alias` (a `type` alias), `static` (a place rather than a value),
+`module` (a module a `pub use` reached through a private one) or `foreign` (an
+item another crate declares and this one re-exports). It exists so the
+dependent's diagnostic can name the shape. Silence here would read as "no such
+item", which is the worst answer available: it claims the dependency does not
+export a name it does. Every walk that can skip a **public** name writes one of
+these; a name inside a private module is not part of the surface and is not
+recorded, because rustc gives `E0603` for it too.
 
-A public item inside a **private module** is not in the image either, and a
-dependent that writes the path gets the same "cannot find" rustc gives as `E0603`.
+A `pub use` is also part of the surface: when the item it names sits in a private
+module of this crate, the re-export path is the only public path there is, so the
+item is published **under that path** (with the symbol the dependency emitted)
+rather than recorded as an alias to a path the image does not carry.
+
+Two shapes are refused where rustc resolves them, and both are truthful refusals
+rather than silent ones:
+
+- **A module a `pub use` reached through a private module** (`mod internal { pub
+  mod sub { … } } pub use internal::sub;`) — `withheld … module`. Publishing it
+  would mean publishing the private module's tree; the image publishes modules
+  where the declaration itself is public.
+- **An item another crate declares and this crate re-exports** (`pub use
+  leaf::make;`) — `withheld … foreign`. The declaration is not in this crate, so
+  this image has no record of it to carry.
+
+So a path a dependent wrote into a dependency is answered from what the image
+*has*, in this order:
+
+| the dependency | the dependent gets |
+|---|---|
+| carries the item | the item |
+| exports it, image withholds it | `BUSTY002`, naming the shape that withheld it |
+| exports a macro of that name | `BUSTY002`, naming it as a macro |
+| does not export it at all | `E0432`/`E0425`, the codes rustc gives |
+
+One more shape is named rather than mis-answered: **a call to a method of a
+dependency's trait.** The impl the call would run is the dependency's own, and its
+symbol is not in this image, so the call is refused by name — naming the trait and
+the crate — instead of rustc's `E0599`, which would claim no such method exists.
+
+An `impl` of a dependency's trait for a type **in this crate** is registered on its
+own terms: the methods and constants it declares are taken as written, because the
+image carries the declaration's method names and not the signatures an impl would
+have to match. Method membership is not checked against a declaration at all in
+this build — a local trait's `impl` may declare a method the trait does not, where
+rustc reports `E0407` — and a foreign trait's declared constants are not paired for
+the same reason. Both are stated limits, not silent ones.
+
+A public item inside a **private module** is not in the image, and a dependent that
+writes the path gets the same `E0603` rustc gives.
 
 A published type is carried only if every type its fields name is carried too: a
 private field type, a type from another crate, or one already left out makes the
 whole type unrepresentable, and a public function whose signature names such a
-type is left out with it. The crate's own build warns for each public type or
-function it withholds **for that reason**; a `pub const`, an impl method or an
-item in a private module is withheld without a warning (and is named separately
-above).
+type is withheld with it. The crate's own build warns for each public type or
+function it withholds **for that reason**, and the name is in the image as a
+`withheld` record so a dependent is told the shape rather than "cannot find".
 
 rustc carries a `pub struct Pub { helper: Helper }` in full even when `Helper`
 is private — a private *field* type is not a `private_interfaces` lint — so a
 dependent may name `Pub`; where rustc does lint (`pub fn worse() -> Helper`), the
 dependent gets a hard "type is private" error. This image carries neither shape:
-it omits the type and any function whose signature names one, so a dependent gets
-"cannot find". That divergence is stated here rather than papered over.
+it withholds the type and any function whose signature names one, and a dependent
+that names one is told which shape withheld it. That divergence is stated here
+rather than papered over.
 
 ## The rlib
 

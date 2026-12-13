@@ -25,6 +25,10 @@ experiments/ast-window/rep/raw/
 
 # The gate's own artifact, written into the checkout by the CI step and by a local --gate
 conformance-run.json
+# ... and one record per shard of it: the corpus is measured by N processes and
+# decided once, on their union
+conformance-shard-*.json
+conformance-shard-*.log
 
 # a bare `bustc file.rs` writes its binary here
 busty_out
