@@ -1267,6 +1267,10 @@ jobs:
       contents: read
       # The link-path row is posted on the pull request from this job now.
       pull-requests: write
+      # Kept from the workflow's own grant: the nightly row this repository reads
+      # out of its own runs is `memory-ladder-row`'s, and a job that names its
+      # permissions replaces the whole set rather than adding to it.
+      actions: read
     env:
       # A pull request measures `tier:10k` and nothing above it; the nightly
       # schedule and a dispatch climb every rung. The bar is judged on
