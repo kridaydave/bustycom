@@ -1,18 +1,19 @@
-// kind = "refuse"
-// stdout = "16\n"
+// kind = "pass"
+// stdout = "16 4 30\n2 20\n"
 // exit = 0
-// code = "BUSTY002"
-// phrase = "a `Box` of a slice (`Box<[T]>`"
 // ---
-// A refusal rustc does NOT make. A boxed slice is two words in rustc — the data
-// beside its length, so `Sink` is 16 bytes — and this build's `Box<T>` is one word
-// with no allocator of its own: `size_of::<Sink>()` is **8** here, which is why the
-// shape is refused where it is written rather than laid out wrong. `into_boxed_slice`,
-// which is how a `Vec` becomes one, is absent for the same reason, and `memchr`'s
-// `Imp::Owned(alloc::boxed::Box<[u8]>)` is the field that asks for the type.
+// The row that was the refusal. `Box<[T]>` was refused by name at `8a02694`
+// (`BUSTY002`) because this build's `Box<T>` was one word where rustc's boxed slice
+// is two — the block's address beside its length — so `Sink` was laid out at 8 on
+// the tree that refused nothing. It is now `Ty::BoxSlice`, laid out at rustc's 16,
+// built from a borrowed slice by one `Box::from`, and released exactly once.
 //
-// The `stdout` and `exit` lines are what rustc does with this program, and the
-// printed number is the reason the refusal exists: this build prints 8.
+// Both halves of the type are read here rather than inferred: `size_of::<Sink>()`
+// is the width, and the length is a `len()` read out of the second word of the
+// value it holds — a program that touched only the first word would print the
+// right answer over a wrong layout. The subslice exercise the same two words
+// through a borrow of the box's contents, which must not free anything: the box
+// owns the block and the borrow does not.
 use core::mem::size_of;
 
 struct Sink {
@@ -20,5 +21,9 @@ struct Sink {
 }
 
 fn main() {
-    println!("{}", size_of::<Sink>());
+    let bytes: &[u8] = &[10u8, 20, 30, 40];
+    let sink = Sink { bytes: Box::from(bytes) };
+    println!("{} {} {}", size_of::<Sink>(), sink.bytes.len(), sink.bytes[2]);
+    let view: &[u8] = &sink.bytes[1..3];
+    println!("{} {}", view.len(), view[0]);
 }
