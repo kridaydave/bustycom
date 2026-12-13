@@ -1944,9 +1944,12 @@ jobs:
           md5sum compiler/target/release/bustc
 
       - name: Measure the link path, bustc against rustc
-        # Five reps of a three-line program: the whole sweep is a few seconds, and
-        # a `hello` peak moves between reps, so the extra pair buys a tighter
-        # floor than the three a tier rung would take.
+        # Five reps of each entry point in `bench/`: a three-line program and the
+        # workload crate. Both sweeps are seconds, and a bin peak moves between
+        # reps, so the extra pair buys a tighter floor than the three a tier rung
+        # would take. The workload row is why the loop exists: `hello` alone prices
+        # the link path on a body whose codegen is three lines, and a round trip or
+        # a builder can be invisible there.
         #
         # The exit code is kept, not felt: the comment renders from the artifact
         # when there is one and from this code when there is not, so a harness that
@@ -1957,7 +1960,7 @@ jobs:
           set -o pipefail
           mkdir -p memory/pr-head-to-head
           set +e
-          ./scripts/head_to_head.py --bins hello --tiers '' --portable '' \
+          ./scripts/head_to_head.py --bins hello,workload --tiers '' --portable '' \
             --bustc "$PWD/compiler/target/release/bustc" \
             --reps 5 --warmup 1 --budget-s 240 --input-timeout 120 \
             --out memory/pr-head-to-head --text 2>&1 | tee memory/pr-head-to-head/measure.txt

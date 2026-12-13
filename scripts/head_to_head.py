@@ -168,7 +168,13 @@ DEFAULT_PORTABLE = "2k,20k"
 DEFAULT_BINS = ""
 # The binary rungs this script knows by name. `hello` is the smallest program the
 # link path can be measured on: one call, one relocatable, one linker run.
-BIN_SOURCES = {"hello": os.path.join(ROOT, "bench", "hello", "main.rs")}
+# `workload` is the other entry point in `bench/`: a hot loop and a `println!`, so
+# the link path is measured on a crate whose codegen is not three lines. It is a
+# rung by name because `check_bar.py` prices it by path and the two must agree.
+BIN_SOURCES = {
+    "hello": os.path.join(ROOT, "bench", "hello", "main.rs"),
+    "workload": os.path.join(ROOT, "bench", "workload", "main.rs"),
+}
 # The bar: bustc at a tenth of rustc's peak on the same input.
 BAR = 10.0
 # 10 ms, the interval every tree series in this repository is sampled at.
