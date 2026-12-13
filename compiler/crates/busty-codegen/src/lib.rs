@@ -3682,6 +3682,58 @@ impl LlvmBackend {
                                         let llvm_ty = item.llvm(ty);
                                         ir.push_str(&format!("  call void @{symbol}(ptr {f}, {llvm_ty} {value})\n"));
                                     }
+                                    Intrinsic::WriteIntSpec | Intrinsic::WriteUintSpec => {
+                                        let (f, _) = value_of(item, &args[0], &mut temps, &mut ir)?;
+                                        let (value, ty) = value_of(item, &args[1], &mut temps, &mut ir)?;
+                                        let bits = match ty {
+                                            Ty::Int(int) if int.bits() < 64 => int.bits() as i32,
+                                            _ => 0,
+                                        };
+                                        let spec = spec_record(&args[2..], bits, &mut temps, &mut ir)?;
+                                        let widened = widen64(&mut ir, &mut temps, value, ty);
+                                        let symbol = if matches!(id, Intrinsic::WriteIntSpec) {
+                                            "busty_fmt_write_i64_spec"
+                                        } else {
+                                            "busty_fmt_write_u64_spec"
+                                        };
+                                        ir.push_str(&format!(
+                                            "  call void @{symbol}(ptr {f}, i64 {widened}, ptr {spec})\n"
+                                        ));
+                                    }
+                                    Intrinsic::WriteFloatSpec => {
+                                        let (f, _) = value_of(item, &args[0], &mut temps, &mut ir)?;
+                                        let (value, ty) = value_of(item, &args[1], &mut temps, &mut ir)?;
+                                        let spec = spec_record(&args[2..], 0, &mut temps, &mut ir)?;
+                                        // The format string does not name a float's width, so
+                                        // the value's own type picks the leaf — the same rule
+                                        // the unspec'd write follows.
+                                        let symbol = if matches!(ty, Ty::Float(busty_store::FloatTy::F32)) {
+                                            "busty_fmt_write_f32_spec"
+                                        } else {
+                                            "busty_fmt_write_f64_spec"
+                                        };
+                                        let llvm_ty = item.llvm(ty);
+                                        ir.push_str(&format!(
+                                            "  call void @{symbol}(ptr {f}, {llvm_ty} {value}, ptr {spec})\n"
+                                        ));
+                                    }
+                                    Intrinsic::WriteStrSpec => {
+                                        let (f, _) = value_of(item, &args[0], &mut temps, &mut ir)?;
+                                        let (s, sty) = value_of(item, &args[1], &mut temps, &mut ir)?;
+                                        let spec = spec_record(&args[2..], 0, &mut temps, &mut ir)?;
+                                        ir.push_str(&format!(
+                                            "  call void @busty_fmt_write_str_spec(ptr {f}, {} {s}, ptr {spec})\n",
+                                            item.llvm(sty)
+                                        ));
+                                    }
+                                    Intrinsic::WriteBoolSpec => {
+                                        let (f, _) = value_of(item, &args[0], &mut temps, &mut ir)?;
+                                        let (value, _) = value_of(item, &args[1], &mut temps, &mut ir)?;
+                                        let spec = spec_record(&args[2..], 0, &mut temps, &mut ir)?;
+                                        ir.push_str(&format!(
+                                            "  call void @busty_fmt_write_bool_spec(ptr {f}, i1 {value}, ptr {spec})\n"
+                                        ));
+                                    }
                                     Intrinsic::Exit => {
                                         ir.push_str("  call void @busty_fmt_exit()\n");
                                     }
@@ -8975,6 +9027,56 @@ fn widen64(ir: &mut String, temps: &mut TempCounter, value: String, ty: Ty) -> S
     value
 }
 
+/// The runtime's `busty_spec` record for one placeholder, laid in the frame.
+///
+/// The twelve `i32`s arrive from MIR as immediates in the order
+/// `FmtSpec::record` documents, and the C runtime reads the same twelve in the
+/// same order (`std_runtime.c`'s `busty_spec`). `bits` — the value's own width —
+/// is the last word and is known here rather than there, because it is a property
+/// of the operand's type: a radix other than ten prints a signed integer's two's
+/// complement at its type's width, so the leaf has to be told where the sign bit
+/// is. `0` and `64` are the same request, an `i64`.
+///
+/// The record is laid per call rather than interned in a constant: a placeholder
+/// is evaluated once per execution of the statement, the twelve stores are
+/// immediates, and a constant would need the module to know every spec it has not
+/// emitted yet.
+fn spec_record(
+    args: &[Operand],
+    bits: i32,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<String, String> {
+    if args.len() != 12 {
+        return Err(format!(
+            "a format spec arrived with {} words where its record holds 12",
+            args.len()
+        ));
+    }
+    let mut words = [0i32; 12];
+    for (slot, arg) in words.iter_mut().zip(args) {
+        match arg {
+            Operand::Int(value, _) => *slot = *value as i32,
+            other => {
+                return Err(format!(
+                    "a format spec word arrived as {other:?} rather than an integer: the record is a compile-time constant"
+                ))
+            }
+        }
+    }
+    words[11] = bits;
+    let record = temps.next();
+    ir.push_str(&format!("  %{record} = alloca [12 x i32]\n"));
+    for (index, word) in words.iter().enumerate() {
+        let cell = temps.next();
+        ir.push_str(&format!(
+            "  %{cell} = getelementptr inbounds [12 x i32], ptr %{record}, i64 0, i64 {index}\n"
+        ));
+        ir.push_str(&format!("  store i32 {word}, ptr %{cell}\n"));
+    }
+    Ok(format!("%{record}"))
+}
+
 /// Widen an integer to the width `printf` reads from its varargs list: the C
 /// calling convention passes `int` and `long`, so a narrow argument is extended
 /// before the call and never passed at its own width.
@@ -9396,7 +9498,39 @@ fn fmt_runtime(used: &[Intrinsic], wide_int: bool) -> String {
         out.push_str("@.fmt.true = private unnamed_addr constant [5 x i8] c\"true\\00\"\n");
         out.push_str("@.fmt.false = private unnamed_addr constant [6 x i8] c\"false\\00\"\n");
     }
-    if has(Intrinsic::WriteStrDebug) || has(Intrinsic::WriteStringDebug) {
+    // The spec leaves: one C function per value kind, each answering a heap block
+    // holding the value laid out at the placeholder's flags, which its helper
+    // appends and frees. `busty_fmt_str_spec` is *declared* once here for the three
+    // callers that reach it (`{:?}` of a string, a `String`'s debug form, and a
+    // spec'd `&str`), and its debug helper is *defined* once, in the debug block
+    // below — two `define`s of one symbol in a module is a redefinition the LLVM
+    // assembler rejects as an internal error, which the native parser had been
+    // quietly accepting.
+    if has(Intrinsic::WriteStrDebug) || has(Intrinsic::WriteStringDebug) || has(Intrinsic::WriteStrSpec) {
+        out.push_str("declare ptr @busty_fmt_str_spec(ptr, i64, ptr, ptr)\n");
+    }
+    if has(Intrinsic::WriteIntSpec) {
+        out.push_str("declare ptr @busty_fmt_i64_spec(i64, ptr, ptr)\n");
+        out.push_str(FMT_WRITE_I64_SPEC);
+    }
+    if has(Intrinsic::WriteUintSpec) {
+        out.push_str("declare ptr @busty_fmt_u64_spec(i64, ptr, ptr)\n");
+        out.push_str(FMT_WRITE_U64_SPEC);
+    }
+    if has(Intrinsic::WriteFloatSpec) {
+        out.push_str("declare ptr @busty_fmt_f64_spec(ptr, ptr, ptr)\n");
+        out.push_str("declare ptr @busty_fmt_f32_spec(ptr, ptr, ptr)\n");
+        out.push_str(FMT_WRITE_F64_SPEC);
+        out.push_str(FMT_WRITE_F32_SPEC);
+    }
+    if has(Intrinsic::WriteStrSpec) {
+        out.push_str(FMT_WRITE_STR_SPEC);
+    }
+    if has(Intrinsic::WriteBoolSpec) {
+        out.push_str("declare ptr @busty_fmt_bool_spec(i32, ptr, ptr)\n");
+        out.push_str(FMT_WRITE_BOOL_SPEC);
+    }
+    if has(Intrinsic::WriteStrDebug) || has(Intrinsic::WriteStringDebug) || has(Intrinsic::WriteStrSpec) {
         // One `busty_spec` record for `{:?}` of a string: no width, no precision,
         // a space fill, radix ten and `debug` set, the rest zero. Twelve
         // `int32_t` and nothing between them, so the leaf reads it as it stands —
@@ -9411,7 +9545,6 @@ fn fmt_runtime(used: &[Intrinsic], wide_int: bool) -> String {
         out.push_str(&format!(
             "@.fmt.spec.str_debug = private unnamed_addr constant [48 x i8] c\"{spec}\", align 4\n"
         ));
-        out.push_str("declare ptr @busty_fmt_str_spec(ptr, i64, ptr, ptr)\n");
     }
     out.push_str(FMT_APPEND_RAW);
     if has(Intrinsic::Open) {
@@ -9948,6 +10081,84 @@ entry:
   %len = extractvalue { ptr, i64 } %s, 1
   %outlen = alloca i64
   %text = call ptr @busty_fmt_str_spec(ptr %data, i64 %len, ptr %outlen, ptr @.fmt.spec.str_debug)
+  %n = load i64, ptr %outlen
+  call void @busty_fmt_append_raw(ptr %f, ptr %text, i64 %n)
+  call void @free(ptr %text)
+  ret void
+}
+"#;
+
+/// The spec leaves' helpers: each calls one C function that answers a heap block
+/// holding the value at the placeholder's flags, appends it to the sink, and frees
+/// it. The record's address arrives from the call site, which laid it from the
+/// format string's own words — nothing about width, fill, radix or precision is
+/// decided here.
+const FMT_WRITE_I64_SPEC: &str = r#"define internal void @busty_fmt_write_i64_spec(ptr %f, i64 %v, ptr %spec) {
+entry:
+  %outlen = alloca i64
+  %text = call ptr @busty_fmt_i64_spec(i64 %v, ptr %outlen, ptr %spec)
+  %n = load i64, ptr %outlen
+  call void @busty_fmt_append_raw(ptr %f, ptr %text, i64 %n)
+  call void @free(ptr %text)
+  ret void
+}
+"#;
+
+const FMT_WRITE_U64_SPEC: &str = r#"define internal void @busty_fmt_write_u64_spec(ptr %f, i64 %v, ptr %spec) {
+entry:
+  %outlen = alloca i64
+  %text = call ptr @busty_fmt_u64_spec(i64 %v, ptr %outlen, ptr %spec)
+  %n = load i64, ptr %outlen
+  call void @busty_fmt_append_raw(ptr %f, ptr %text, i64 %n)
+  call void @free(ptr %text)
+  ret void
+}
+"#;
+
+const FMT_WRITE_F64_SPEC: &str = r#"define internal void @busty_fmt_write_f64_spec(ptr %f, double %v, ptr %spec) {
+entry:
+  %slot = alloca double
+  store double %v, ptr %slot
+  %outlen = alloca i64
+  %text = call ptr @busty_fmt_f64_spec(ptr %slot, ptr %outlen, ptr %spec)
+  %n = load i64, ptr %outlen
+  call void @busty_fmt_append_raw(ptr %f, ptr %text, i64 %n)
+  call void @free(ptr %text)
+  ret void
+}
+"#;
+
+const FMT_WRITE_F32_SPEC: &str = r#"define internal void @busty_fmt_write_f32_spec(ptr %f, float %v, ptr %spec) {
+entry:
+  %slot = alloca float
+  store float %v, ptr %slot
+  %outlen = alloca i64
+  %text = call ptr @busty_fmt_f32_spec(ptr %slot, ptr %outlen, ptr %spec)
+  %n = load i64, ptr %outlen
+  call void @busty_fmt_append_raw(ptr %f, ptr %text, i64 %n)
+  call void @free(ptr %text)
+  ret void
+}
+"#;
+
+const FMT_WRITE_STR_SPEC: &str = r#"define internal void @busty_fmt_write_str_spec(ptr %f, { ptr, i64 } %s, ptr %spec) {
+entry:
+  %data = extractvalue { ptr, i64 } %s, 0
+  %len = extractvalue { ptr, i64 } %s, 1
+  %outlen = alloca i64
+  %text = call ptr @busty_fmt_str_spec(ptr %data, i64 %len, ptr %outlen, ptr %spec)
+  %n = load i64, ptr %outlen
+  call void @busty_fmt_append_raw(ptr %f, ptr %text, i64 %n)
+  call void @free(ptr %text)
+  ret void
+}
+"#;
+
+const FMT_WRITE_BOOL_SPEC: &str = r#"define internal void @busty_fmt_write_bool_spec(ptr %f, i1 %v, ptr %spec) {
+entry:
+  %iv = zext i1 %v to i32
+  %outlen = alloca i64
+  %text = call ptr @busty_fmt_bool_spec(i32 %iv, ptr %outlen, ptr %spec)
   %n = load i64, ptr %outlen
   call void @busty_fmt_append_raw(ptr %f, ptr %text, i64 %n)
   call void @free(ptr %text)

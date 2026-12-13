@@ -13,3 +13,5 @@
 # and the gate refuses it.
 #
 # case	now_passes
+conformance/corpus/fmt/hex_refused.rs	now_passes
+conformance/corpus/fmt/inline_arg_width.rs	now_passes

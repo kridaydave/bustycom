@@ -713,10 +713,19 @@ because they are runtime behaviour this layer deliberately does not implement:
   build declares is its own nominal enum, `Ok(()) | Err(Error)`, not the generic
   `core::result::Result`: a `std::io::Result` is a differently-declared type with
   a different `DefId`, and `conformance/corpus/fmt/result_nominal.rs` pins that a
-  same-shaped user type is `E0308` rather than accepted. Only `{}` and `{:?}` are
-  format specs here; every other flag (width, fill, precision, `{:x}`) is refused
-  by name (`BUSTY002`, `conformance/corpus/fmt/hex_refused.rs`) rather than
-  printed in the default form, and a float argument is still refused.
+  same-shaped user type is `E0308` rather than accepted. A placeholder's flags
+  reach the runtime's leaves for the values this build prints itself — an
+  integer's radix, sign, `#` prefix and zero padding; a width with a fill and an
+  alignment; a float's precision and exponent form; a string's width and
+  truncation — and `conformance/corpus/fmt/spec_surface.rs` pins that matrix
+  against rustc. The flags stop at the leaf, and every other shape is refused by
+  name (`BUSTY002`) rather than printed unpadded: rustc pads *through* a value's
+  own `fmt`, so `{:>3?}` of `Some(1)` is `Some(  1)` and `{:>8?}` of a derived
+  struct pads its field, and this build cannot carry a spec into an impl. A
+  `char` is refused for the same reason (`refusals/char_width.rs`): rustc's
+  `Display for char` pads the scalar through the formatter. `{:?}` of a `&str` or
+  a `String` accepts a width and ignores it, which is what rustc does — its `Debug`
+  for text writes its own quotes and never pads.
 - **A `const fn` body is compiled, not checked for const-callability.** The
   qualifier no longer refuses at all: a `const fn` body is checked and codegen'd
   like any other function's, and what `const` decides is where that body can be

@@ -123,7 +123,6 @@ enum_variant_too_long.rs	BUSTY002	a constructed instance holding
 instance_temporary_too_long.rs	BUSTY002	a constructed instance holding
 nested_instance_too_long.rs	BUSTY002	a constructed instance holding
 nested_instance_total_too_long.rs	BUSTY002	160000 elements in total
-format_spec.rs	BUSTY002	format spec
 vec_without_annotation.rs	E0282	type annotations needed
 vec_of_vec.rs	BUSTY002	a vector of `Vec<i32>`
 vec_push_immutable.rs	E0596	cannot borrow `v` as mutable
@@ -235,3 +234,4 @@ refcell_into_inner_refused.rs	BUSTY002	a call to `RefCell::into_inner`
 guard_deref_refused.rs	BUSTY002	a dereference of a `RefCell` guard
 asm_options_refused.rs	BUSTY002	an `asm!` with `options(…)`
 duration_checked_add_refused.rs	BUSTY002	a call to `Duration::checked_add`
+char_width.rs	BUSTY002	a width or precision on a `char`

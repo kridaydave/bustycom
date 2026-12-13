@@ -1,12 +1,14 @@
-// kind = "refuse"
-// code = "BUSTY002"
-// stdout = "ff\n"
+// kind = "pass"
+// stdout = "ff\n255\n"
 // exit = 0
 //
-// A format spec this build does not implement (`{:x}`) is refused by name rather
-// than printed in the default form: the placeholder's flag changes the bytes, and
-// `compiler/corpus/README.md` names the divergence.
+// `{:x}` on an integer: the digits of the value in radix sixteen, which this
+// build refused by name until the placeholder's spec reached the runtime leaf
+// that prints it. The case stayed at this path — a corpus case is compared as a
+// path, so a promotion is the same file changing its verdict, never a rename —
+// and it now pins rustc's bytes for the radix and for the plain form beside it.
 // ---
 fn main() {
     println!("{:x}", 255);
+    println!("{}", 255);
 }

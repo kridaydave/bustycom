@@ -441,6 +441,12 @@ pub enum Intrinsic {
     /// `Cell::set(&self, value)` — a store through a shared reference, which is the
     /// one thing a source body cannot write and this backend can.
     CellSet,
+    /// `busty_fmt_f32_spec` or `busty_fmt_f64_spec`, chosen by the value's own
+    /// type: an `f32`/`f64` at a placeholder's flags, by pointer. One intrinsic
+    /// because the format string does not name a float's width and the lowering
+    /// that reads it does not either — the backend holds the operand's type, and
+    /// it picks the leaf. Appended last so no existing id moves.
+    WriteFloatSpec,
 }
 
 impl Intrinsic {
@@ -595,6 +601,12 @@ impl Intrinsic {
             98 => Intrinsic::WriteF64Spec,
             99 => Intrinsic::WriteStrSpec,
             100 => Intrinsic::WriteBoolSpec,
+            // `101` and `102` are `CellGet` and `CellSet`'s enum positions, and no
+            // code maps them: `from_code` answers `None` there, as it did before
+            // the spec leaves were appended, because a `Cell` call is lowered from
+            // the method the checker found rather than decoded from a registered
+            // code. An arm here for a newly appended variant would hand those two
+            // positions to it, which is how a `Cell::get` became a float write.
             _ => return None,
         })
     }
