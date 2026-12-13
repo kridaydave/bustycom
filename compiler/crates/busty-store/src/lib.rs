@@ -506,6 +506,10 @@ pub enum Intrinsic {
     /// than it. `BTreeSet::range`'s two ends are this call twice on one table.
     /// Appended after `WriteCharDebug` so no existing id moves.
     BTreeBound,
+    /// A bound key of a range that has finished walking: the walk moved the key
+    /// in, so the call that ends it owes the key back. A no-op on a table that
+    /// owns nothing. Appended last so no existing id moves.
+    BTreeReleaseBound,
 }
 
 impl Intrinsic {
@@ -527,6 +531,7 @@ impl Intrinsic {
                 | Intrinsic::BTreeSetRemove
                 | Intrinsic::BTreeClear
                 | Intrinsic::BTreeBound
+                | Intrinsic::BTreeReleaseBound
         )
     }
 

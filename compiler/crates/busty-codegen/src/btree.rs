@@ -21,7 +21,7 @@ use crate::{align_of, size_of, value_of, CodegenItem, TempCounter};
 
 /// The runtime functions a module that names a `BTreeMap` or a `BTreeSet`
 /// declares.
-pub const DECLARATIONS: [&'static str; 11] = [
+pub const DECLARATIONS: [&'static str; 12] = [
     "declare ptr @busty_btree_new(i64 noundef, i64 noundef, i64 noundef, i64 noundef)",
     "declare i32 @busty_btree_insert(ptr noundef, ptr noundef, ptr noundef, ptr noundef)",
     "declare ptr @busty_btree_get(ptr noundef, ptr noundef)",
@@ -33,6 +33,7 @@ pub const DECLARATIONS: [&'static str; 11] = [
     "declare void @busty_btree_free(ptr noundef)",
     "declare void @busty_btree_clear(ptr noundef)",
     "declare i64 @busty_btree_bound(ptr noundef, ptr noundef, i64 noundef)",
+    "declare void @busty_btree_release_bound(ptr noundef, ptr noundef)",
 ];
 
 pub fn is_btree(intrinsic: Intrinsic) -> bool {
@@ -188,7 +189,7 @@ pub fn emit(
             | Intrinsic::BTreeSetRemove
             | Intrinsic::BTreeClear
     );
-    let value_shaped = matches!(intrinsic, Intrinsic::BTreeBound);
+    let value_shaped = matches!(intrinsic, Intrinsic::BTreeBound | Intrinsic::BTreeReleaseBound);
     let (map_ty, block) = if value_shaped {
         let (map_value, ty) = value_of(item, &args[0], temps, ir)?;
         let block = block_of(item, ty, &map_value, temps, ir)?;
@@ -344,6 +345,10 @@ pub fn emit(
         // `key` is the bound's key by value, and `after` is 1 for the exclusive
         // end (`a..b`) and 0 for the inclusive one (`a..=b`) of an upper bound;
         // a lower bound always passes 0.
+        Intrinsic::BTreeReleaseBound => {
+            let key_addr = key_address(item, &args[1], temps, ir)?;
+            ir.push_str(&format!("  call void @busty_btree_release_bound(ptr noundef %{block}, ptr noundef {key_addr})\n"));
+        }
         Intrinsic::BTreeBound => {
             let key_addr = key_address(item, &args[1], temps, ir)?;
             let (after, _) = value_of(item, &args[2], temps, ir)?;

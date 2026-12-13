@@ -1619,6 +1619,18 @@ int busty_btree_remove(void *mp, const void *key, void *old) {
 }
 
 
+/* A range's bound key, once the walk that took it has ended: a `String` bound
+ * was moved into the range, so the key's buffer is the range's to give back and
+ * a `&str` bound is a borrow the table never owned. `busty_btree_release_key`
+ * already answers exactly that, off the table's own ownership flag. */
+void busty_btree_release_bound(void *mp, const void *key) {
+    busty_btree *m = (busty_btree *)mp;
+    if (m == NULL) {
+        return;
+    }
+    busty_btree_release_key(m, key);
+}
+
 /* `BTreeSet::clear`: the table forgets its length and keeps its buffer, which
  * is rustc's `clear` — it drops the values and retains the capacity. A set has
  * no value column and this table's keys are scalars or borrowed text, so there

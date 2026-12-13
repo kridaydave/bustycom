@@ -4829,11 +4829,17 @@ impl Builder<'_> {
             TExprKind::BTreeSetRange { from, to, inclusive, .. } => (from.as_deref(), to.as_deref(), *inclusive),
             _ => (None, None, false),
         };
+        // The bound keys, kept so the walk can give them back: a `String` bound
+        // was moved into the range, so the call that ends the walk owes it, and
+        // a `&str` bound is a borrow the table never owned (the release is a
+        // no-op off the table's own ownership flag).
         let index = self.temp(usize_ty);
+        let mut bounds: Vec<Operand> = Vec::new();
         match from {
             Some(from) => {
                 let key = self.lower_expr(from)?;
-                self.assign(index, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::BTreeBound), args: vec![block.clone(), key, Operand::Int(0, usize_ty)] });
+                self.assign(index, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::BTreeBound), args: vec![block.clone(), key.clone(), Operand::Int(0, usize_ty)] });
+                bounds.push(key);
             }
             None => self.assign(index, Rvalue::Use(Operand::Int(0, usize_ty))),
         }
@@ -4842,7 +4848,8 @@ impl Builder<'_> {
             Some(to) => {
                 let key = self.lower_expr(to)?;
                 let after = if inclusive { 1 } else { 0 };
-                self.assign(stop, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::BTreeBound), args: vec![block.clone(), key, Operand::Int(after, usize_ty)] });
+                self.assign(stop, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::BTreeBound), args: vec![block.clone(), key.clone(), Operand::Int(after, usize_ty)] });
+                bounds.push(key);
             }
             None => self.assign(stop, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::BTreeLen), args: vec![block.clone()] }),
         }
@@ -4875,6 +4882,13 @@ impl Builder<'_> {
         self.assign(index, Rvalue::Binary(BinOp::Add, Operand::Copy(index), Operand::Int(1, usize_ty)));
         self.terminate(Terminator::Goto(head));
         self.switch_to(exit);
+        // The walk has ended, so the bounds it took come back: a `String` bound
+        // was moved into the range, and the release is a no-op on a table that
+        // owns nothing (a `&str` bound is a borrow).
+        for key in bounds {
+            let unit = self.temp(Ty::Unit);
+            self.assign(unit, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::BTreeReleaseBound), args: vec![block.clone(), key] });
+        }
         Ok(Operand::Unit)
     }
 
