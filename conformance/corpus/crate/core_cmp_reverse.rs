@@ -1,15 +1,12 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = "1\n"
 // exit = 0
 //
-// `core::cmp::Reverse` is an item this build has not built, in a module it does
-// ship. The answer names the item rather than reporting an unresolved import: a
-// name inside a shipped module is a surface the compiler owes, not a name the
-// crate mistyped. (Before the floor covered the prelude's own modules, this was
-// `E0432 unresolved import`. Another thread builds the item.)
-// The `stdout` and `exit` lines are what rustc does with this program; bustc stops at
-// the import and never reaches it, which is what a `refuse` case records.
+// `core::cmp::Reverse` is built now: a transparent newtype whose ordering is the
+// **opposite** of its payload's. It was a `refuse` case — "an item this build has
+// not built, in a module it does ship" — and the item exists, so the claim moves
+// with it. The inversion itself is pinned by `items/cmp_reverse_order`, because a
+// derived order would compile and compare forwards.
 // ---
 use core::cmp::Reverse;
 

@@ -92,7 +92,6 @@ macro_hygiene.rs	BUSTY002	no macro hygiene
 macro_repeat_binding.rs	BUSTY002	a repetition whose transcriber binds `x`
 macro_brace_body.rs	BUSTY002	a macro call in a transcriber whose braces name `n`
 array_of_array.rs	BUSTY002	an array of
-for_over_array_value.rs	BUSTY002	a `for` loop over `[{integer}; 3]`
 for_over_mut_slice.rs	BUSTY002	a `for` loop over a `&mut [T]`
 slice_not_borrowed.rs	BUSTY002	a slice that is not borrowed
 indexed_field_assign.rs	BUSTY002	an assignment to a field of an indexed value
@@ -133,7 +132,6 @@ vec_write_in_borrowed_loop.rs	E0502	cannot borrow `v` as mutable because it is a
 vec_capture_write.rs	BUSTY002	a vector reached through a closure's environment
 vec_annotation_not_a_vector.rs	E0308	mismatched types
 vec_zero_sized_element.rs	BUSTY002	a vector of the zero-sized type
-vec_element_owns_a_buffer.rs	BUSTY002	a vector of a type that owns a buffer
 vec_unimplemented_method.rs	BUSTY002	a `Vec` method this build does not implement
 attribute_no_mangle.rs	BUSTY002	#[no_mangle]
 attribute_repr_packed.rs	BUSTY002	#[repr(packed)]
@@ -154,7 +152,6 @@ hashmap_wrong_key.rs	E0308	mismatched types
 hashmap_array_move.rs	BUSTY002	reading an element that owns something out of an array
 hashmap_frozen_walk.rs	E0502	cannot borrow `m` as mutable
 hashmap_struct_key.rs	BUSTY002	keyed by `Point`
-hashmap_in_vec.rs	BUSTY002	a vector of a type that owns a buffer
 hashmap_owned_value.rs	BUSTY002	a value that owns a buffer
 iter_mut_item.rs	BUSTY002	`iter_mut`
 enumerate_item.rs	BUSTY002	`enumerate`

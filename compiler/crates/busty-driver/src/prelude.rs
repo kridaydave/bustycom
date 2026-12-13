@@ -38,6 +38,11 @@ pub mod std {
     // through `std::fmt` exactly as it reaches rustc's.
     pub use crate::core::fmt;
     pub use crate::core::cmp;
+    // `std::ops` is rustc's re-export of `core::ops`, and the range surface and
+    // `Bound` live there: without it `std::ops::Range` resolved to a floor module
+    // with nothing in it while `core::ops::Range` worked, which is a wall no
+    // crate can see the shape of (`serde_core` asks for `Bound` through it).
+    pub use crate::core::ops;
     pub use crate::core::hash;
     pub use crate::core::marker;
     pub use crate::core::iter;
