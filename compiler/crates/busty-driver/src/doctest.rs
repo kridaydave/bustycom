@@ -67,6 +67,14 @@
 //! search for that declaration skips comments and string literals, so prose that
 //! mentions `fn main` does not put the snippet's statements at item level.
 //!
+//! A snippet's leading `#![…]` lines are hoisted above the program rustdoc
+//! generates, as rustdoc hoists them: they are the *crate's* attributes, so
+//! `#![allow(unused_variables)]` at the top of a fence applies to the wrapper and
+//! `#![no_std]` makes the doctest crate `no_std`. The run of them ends at the first
+//! line that is not blank and not `#![…]` — an inner attribute after a statement is
+//! `error: an inner attribute is not permitted in this context` to rustc, and this
+//! stage leaves it where it was written so the compiler refuses it there.
+//!
 //! What it does not collect, stated because a doc test that silently does not run is
 //! worse than one that fails: doc tests reached through `include!`, `#[doc =
 //! include_str!(..)]`, or a macro's expansion.
@@ -1070,6 +1078,33 @@ fn wrap(code: &str) -> String {
     }
 }
 
+/// rustdoc's `partition_source`: the leading run of blank and `#![…]` lines is
+/// the snippet's *crate* attributes, and rustdoc hoists them above the program it
+/// generates. So `#![allow(unused_variables)]` written at the top of a fence
+/// applies to the wrapper, `#![no_std]` makes the whole doctest crate `no_std`,
+/// and an attribute a block cannot hold still lands where rustc reads it. The run
+/// ends at the first line that is neither: from there the text is code, which is
+/// why an inner attribute *after a statement* is rustc's "an inner attribute is
+/// not permitted in this context" rather than an attribute at all.
+fn partition_source(code: &str) -> (String, String) {
+    let mut attributes = String::new();
+    let mut body = String::new();
+    let mut ended = false;
+    for line in code.split('\n') {
+        let trimmed = line.trim();
+        let header = !ended && (trimmed.is_empty() || trimmed.starts_with("#!["));
+        if header {
+            attributes.push_str(line);
+            attributes.push('\n');
+        } else {
+            ended = true;
+            body.push_str(line);
+            body.push('\n');
+        }
+    }
+    (attributes, body)
+}
+
 fn has_main(code: &str) -> bool {
     let blanked = code_only(code);
     let haystack = String::from_utf8_lossy(&blanked);
@@ -1205,7 +1240,11 @@ fn compile(work: &Path, snippet: &Snippet, flags: &Flags, index: usize) -> Optio
     let harness = snippet.attributes.test_harness;
     // `test_harness` is a harness build: the snippet holds its own `#[test]`s and
     // its entry point comes from the harness, so it is not wrapped.
-    let text = if harness { snippet.code.clone() } else { wrap(&snippet.code) };
+    let (attributes, code) = partition_source(&snippet.code);
+    let text = match harness {
+        true => format!("{attributes}{code}"),
+        false => format!("{attributes}{}", wrap(&code)),
+    };
     std::fs::write(&source, text).ok()?;
     let edition = snippet.edition.as_deref().unwrap_or(&flags.edition);
     let mut command = Command::new(crate::compiler_exe());
