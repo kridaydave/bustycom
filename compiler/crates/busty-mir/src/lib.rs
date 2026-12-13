@@ -2674,6 +2674,36 @@ impl Builder<'_> {
                 self.assign(temp, Rvalue::Index { base: self.place(base), index });
                 Ok(Operand::Copy(temp))
             }
+            // `vec![1, 2][0]`: the base is a value, so it takes a temporary place for
+            // the statement — the same slot `Len` materialises its receiver into — and
+            // the read is the one an index of a place already is.
+            TExprKind::IndexTemporary { base, index } => {
+                let value = self.lower_expr(base)?;
+                let held = self.temp(base.ty);
+                self.assign(held, Rvalue::Use(value));
+                // Only a value the statement built is released here: a read of storage is
+                // a copy of that storage's words, and releasing a copy frees what the
+                // storage still owns.
+                let from_storage = matches!(
+                    base.kind,
+                    TExprKind::Local(_)
+                        | TExprKind::Read { .. }
+                        | TExprKind::ReadField { .. }
+                        | TExprKind::DerefRead { .. }
+                        | TExprKind::BoxTake { .. }
+                );
+                if !from_storage && (owns_something(self.store, base.ty) || owns_buffer(base.ty) || option_owns(self.store, base.ty)) {
+                    self.set_flag(held, true);
+                    self.temps.push(held);
+                }
+                let index = self.lower_expr(index)?;
+                let temp = self.temp(expr.ty);
+                self.assign(
+                    temp,
+                    Rvalue::Index { base: Place { local: held, projections: Vec::new() }, index },
+                );
+                Ok(Operand::Copy(temp))
+            }
             TExprKind::IndexAssign { base, index, value } => {
                 // An assignment evaluates its value before the place it writes,
                 // so an index with an effect runs after the value's, as rustc's

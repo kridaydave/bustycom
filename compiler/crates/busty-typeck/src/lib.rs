@@ -435,6 +435,11 @@ pub enum TExprKind {
     /// `base[index]`, bounds-checked at run time. `base` is a place and `index` an
     /// integer; the element type is this expression's own type.
     Index { base: TPlace, index: Box<TExpr> },
+    /// `base[index]` where the base is a value the statement built — `vec![1, 2][0]`,
+    /// `[1, 2][0]` — rather than a place. The value takes a temporary place for the
+    /// length of the statement, which is the same slot `Len` materialises its
+    /// receiver into, and the statement releases it where it ends.
+    IndexTemporary { base: Box<TExpr>, index: Box<TExpr> },
     /// `base[index] = value`: the same bounds check, then the write.
     IndexAssign { base: TPlace, index: Box<TExpr>, value: Box<TExpr> },
     /// `arr.len()` / `slice.len()`: the length as a `usize`, of the receiver's
@@ -1532,6 +1537,10 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(value);
         }
         TExprKind::ReadField { base, .. } | TExprKind::DerefRead { base, .. } => shift_expr(base),
+        TExprKind::IndexTemporary { base, index } => {
+            shift_expr(base);
+            shift_expr(index);
+        }
         TExprKind::Binary(_, left, right) => {
             shift_expr(left);
             shift_expr(right);
@@ -12503,6 +12512,24 @@ self.is_place(base)
                     }
                     "push" => {
                         writer(self)?;
+                        // A receiver whose element is still the signature's parameter
+                        // settles it from the value it is handed: `&mut Vec<T>` is a
+                        // reference to the *declaration's* row, so the by-value
+                        // receiver's substitution never reached this `elem` and a
+                        // generic `fn f<T>(v: &mut Vec<T>, a: T) { v.push(a) }` was
+                        // `E0308` against `{type parameter}` at the instantiation
+                        // that made the argument concrete. The value is checked
+                        // without an expectation first, and binding the element to
+                        // what arrived is what makes the receiver's row and the
+                        // argument one type.
+                        if elem.is_open() {
+                            let value = self.check_expr(&args[0], None)?;
+                            let settled = ElemTy::of(self.representative(value.ty))
+                                .and_then(|argument| self.unify_elem(elem, argument))
+                                .unwrap_or(elem);
+                            let value = self.coerce(span, settled.ty(), value)?;
+                            return Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::VecPush { base: place, value: Box::new(value) } });
+                        }
                         let value = self.check_expr(&args[0], Some(elem.ty()))?;
                         let value = self.coerce(span, elem.ty(), value)?;
                         return Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::VecPush { base: place, value: Box::new(value) } });
@@ -13518,13 +13545,18 @@ self.is_place(base)
         // - the walk binds `&T` and a pop answers `Option<T>`, so an element that is
         //   neither (`Option`, `Vec`, an array, a slice) is a list nobody can read;
         // - a node's value is released where the list empties, through the emitter's
-        //   own release, so an element whose layout holds a `String` is refused —
-        //   this build's struct release does not free a `String` field anywhere yet,
-        //   and a list would be the one place that leak was quietly reachable.
+        //   own release, so an element that owns a `String` anywhere behind its
+        //   layout is refused — this build's release does not free a `String` field
+        //   anywhere yet (`BUST-282`), and a list would be one place that leak was
+        //   quietly reachable. "Anywhere" is `layout_holds_a_string`'s question and
+        //   it recurses: a field, a field's field, an array element, a tuple
+        //   element, or anything behind a `Box`.
         //
-        // An element that owns a `Box`, a `Vec`, an `Rc` or a `Drop` of its own is
-        // **not** refused: the drain pops a node and releases the value out of the
-        // slot, which is that glue, so the destructor runs and nothing leaks.
+        // An element that owns a `Box` of something releasable, a `Vec` of scalars
+        // or a `Drop` of its own is **not** refused: the drain pops a node and
+        // releases the value out of the slot, which is that glue, so the destructor
+        // runs and nothing leaks — `Box<Counted>` prints `Counted`'s lines and
+        // `Box<Vec<i64>>` frees both the box and the buffer.
         if let Some(elem) = self.list_element_of(receiver_expr.ty) {
             if let Some(held) = self.settled_element(elem) {
                 if ElemTy::of(held).is_none() {
@@ -13543,7 +13575,7 @@ self.is_place(base)
                         self.diags,
                         span,
                         &format!(
-                            "a `LinkedList` of `{}` elements (a node's value is released when the list empties, and this build's struct release does not free a `String` field yet — the element would leak it)"
+                            "a `LinkedList` of `{}` elements (a node's value is released when the list empties, and this build's release does not free everything that value owns yet — a `String` field, one behind a `Box`, or a payload behind a raw pointer (`Mutex`, `OnceLock`) — so the element would leak it)"
                             , self.shown(elem)
                         ),
                     );
@@ -14678,6 +14710,47 @@ self.is_place(base)
             return Ok((place, Ty::Slice { elem, mutable: false }));
         }
         Ok((place, ty))
+    }
+
+    /// `base[index]` where `base` is a value rather than a place: the value becomes a
+    /// temporary place for the statement, and the read is the same `Rvalue::Index` over
+    /// it. An element that owns an allocation is still refused — rustc's E0508 for an
+    /// array and E0507 for a vector or a slice — because this read copies the element.
+    fn check_index_of_temporary(&mut self, base: &ExprTree, index: &ExprTree, span: Span) -> Result<TExpr, ()> {
+        let receiver = self.check_expr(base, None)?;
+        let sequence = self.representative(receiver.ty);
+        let elem = match sequence {
+            Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Vec { elem } => elem,
+            other => {
+                refusal(
+                    self.diags,
+                    span,
+                    &format!("an index into a temporary `{}` (a vector, a slice and an array are the temporaries this build indexes)", self.shown(other)),
+                );
+                return Err(());
+            }
+        };
+        if self.owns_a_read_value(elem.ty()) {
+            match sequence {
+                Ty::Array { .. } => self.diags.error(
+                    Code::MOVE_OUT_OF_ARRAY,
+                    span,
+                    format!("cannot move out of type `{}`, a non-copy array", self.shown(sequence)),
+                ),
+                other => self.diags.error(
+                    Code::MOVE_OUT_OF_REF,
+                    span,
+                    format!("cannot move out of index of `{}`", self.shown(other)),
+                ),
+            }
+            return Err(());
+        }
+        let index = self.check_expr(index, Some(Ty::Int(IntTy::Usize)))?;
+        Ok(TExpr {
+            ty: elem.ty(),
+            span,
+            kind: TExprKind::IndexTemporary { base: Box::new(receiver), index: Box::new(index) },
+        })
     }
 
     /// The place an index reads and the element type it produces.
@@ -16481,33 +16554,84 @@ self.is_place(base)
         }
     }
 
-    /// Whether a value of this type holds a `String` anywhere in its layout. Asked
-    /// of an element because this build's struct release has no `String` arm: the
-    /// question is about the layout, so a struct inside a struct inside a `String`
-    /// is the same answer as the `String` itself, and nothing here enumerates the
-    /// types that own buffers. A chain too deep to walk answers `true`: an element
-    /// this checker cannot see the bottom of is refused rather than trusted.
+    /// Whether a value of this type owns something the release path cannot give
+    /// back, so that a list holding one would leak it. Asked of an element, and
+    /// asked recursively, because the answer is a property of the whole value:
+    ///
+    /// - a `String` — this build's release has no `String` arm anywhere yet
+    ///   (`BUST-282`), so nothing frees its buffer;
+    /// - a `Box<T>` — recurse into the pointee: a `Box` the release can free, but a
+    ///   `String` behind one it cannot;
+    /// - a raw `__ptr<T>` field — a bare one is an owner nothing runs a destructor
+    ///   for, which is a `MutexGuard`'s borrow and a handle that has not been
+    ///   measured yet. The four shipped handles whose glue *does* reach the payload
+    ///   and release it (`Arc`, `Rc`, `Mutex`, `OnceLock`) answer `false` here
+    ///   instead, each measured at `0 bytes in use at exit`;
+    /// - an `Adt` field, an `Option`, a `Vec`, an array, a slice, a tuple — all
+    ///   delegate to this same function rather than deciding for themselves.
+    ///
+    /// A type this checker cannot see the bottom of — an unresolved layout, a
+    /// pointee with no row, a chain past sixteen levels — answers `true`: an element
+    /// whose contents are unknown is refused rather than trusted.
     fn layout_holds_a_string(&self, ty: Ty, depth: usize) -> bool {
         if depth > 16 {
             return true;
         }
         match self.representative(ty) {
             Ty::String => true,
-            Ty::Adt(def) => self.res.layout(def).is_none_or(|layout| {
-                layout
-                    .variants
-                    .iter()
-                    .any(|variant| variant.fields.iter().any(|field| self.layout_holds_a_string(*field, depth + 1)))
-            }),
-            Ty::Option { elem } => self.layout_holds_a_string(elem.ty(), depth + 1),
-            Ty::Array { elem, .. } => self.layout_holds_a_string(elem.ty(), depth + 1),
-            Ty::Vec { elem } => self.layout_holds_a_string(elem.ty(), depth + 1),
+            // One address the release frees, with no destructor for what it points
+            // at. Nothing here is a `String` and the answer is still "this value
+            // owns something nobody gives back".
+            Ty::Ptr(_) => true,
+            Ty::Box(index) => match self.store.pointee_of(index) {
+                Some(inner) => self.layout_holds_a_string(inner, depth + 1),
+                None => true,
+            },
+            Ty::Adt(def) => {
+                // A `Drop` of its own answers for its own payload, and a shipped
+                // handle whose glue releases what it points at needs no walk: the
+                // release it already has is the correct one.
+                if self.res.drop_method(Ty::Adt(def)).is_some() || self.release_runs_the_payload(def) {
+                    return false;
+                }
+                self.res.layout(def).is_none_or(|layout| {
+                    layout
+                        .variants
+                        .iter()
+                        .any(|variant| variant.fields.iter().any(|field| self.layout_holds_a_string(*field, depth + 1)))
+                })
+            }
+            Ty::Option { elem } | Ty::Vec { elem } => self.layout_holds_a_string(elem.ty(), depth + 1),
+            Ty::Array { elem, .. } | Ty::Slice { elem, .. } => self.layout_holds_a_string(elem.ty(), depth + 1),
             Ty::Tuple(index) => self
                 .store
                 .tuple_of(index)
                 .is_none_or(|elements| elements.iter().any(|element| self.layout_holds_a_string(*element, depth + 1))),
             _ => false,
         }
+    }
+
+    /// The shipped handles whose release runs the payload's own destructor and frees
+    /// the block. All four measured, and every one of them by a list that emptied:
+    /// `LinkedList<Mutex<String>>`, `LinkedList<Mutex<Vec<u8>>>`,
+    /// `LinkedList<OnceLock<String>>` with a set payload and `LinkedList<Arc<String>>`
+    /// each end at `0 bytes in use at exit` (valgrind, master `1ede64bd`). Two of them
+    /// have not always: `Mutex` leaked 2,400 bytes in 100 blocks and a set `OnceLock`
+    /// 560 bytes in 20 through these paths, which is why this is a measured set and
+    /// not a guess about what a handle's name implies.
+    ///
+    /// A kind outside it — `MutexGuard`, whose `__ptr` is a borrow — is walked like any
+    /// other aggregate, and its pointer field refuses.
+    fn release_runs_the_payload(&self, def: busty_store::DefId) -> bool {
+        matches!(
+            self.res.builtin_kind(def).map(|(kind, _)| kind),
+            Some(
+                busty_store::BuiltinKind::Arc
+                    | busty_store::BuiltinKind::Rc
+                    | busty_store::BuiltinKind::Mutex
+                    | busty_store::BuiltinKind::OnceLock
+            )
+        )
     }
 
     /// `for item in &list`: the one `LinkedList` walk this build has. The item is
@@ -24996,6 +25120,9 @@ self.function_item_of(segments)
                     );
                     return Err(());
                 }
+                if !self.is_place(base) {
+                    return self.check_index_of_temporary(base, index, span);
+                }
                 let (base, elem, sequence) = self.check_index_base(base, span)?;
                 // An index reads *through* the sequence, so an element that owns
                 // an allocation is not this read's to take: rustc refuses it, with
@@ -26890,6 +27017,10 @@ impl Finalize<'_> {
         }
         match &mut expr.kind {
             TExprKind::Str(_) | TExprKind::Unit => {}
+            TExprKind::IndexTemporary { base, index } => {
+                self.expr(base, false);
+                self.expr(index, false);
+            }
             TExprKind::Try { operand, .. } => self.expr(operand, false),
             TExprKind::Int(value) => {
                 if negated_literal {
