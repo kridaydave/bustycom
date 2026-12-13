@@ -23712,25 +23712,6 @@ self.function_item_of(segments)
                 self.check_place_can_write(&base, span, true)?;
                 let index = self.check_expr(index, Some(Ty::Int(IntTy::Usize)))?;
                 let value = self.check_expr(value, Some(elem.ty()))?;
-                // The value is written into the slot and the binding it came from
-                // still owns it: this build copies where rustc moves, so a value
-                // that holds a buffer would be released twice — once by the slot's
-                // release and once by the temporary's own drop. A `String` and a
-                // `Vec` are given up properly by this build's move, so only an
-                // aggregate holding one is refused by name.
-                if matches!(self.representative(value.ty), Ty::Adt(_) | Ty::Tuple(_) | Ty::Array { .. })
-                    && self.owns_a_read_value(value.ty)
-                {
-                    refusal(
-                        self.diags,
-                        span,
-                        &format!(
-                            "writing a `{}` that owns a buffer into an index (`a[i] = …`): the value is copied into the slot and its own drop would release the same buffer",
-                            self.shown(value.ty)
-                        ),
-                    );
-                    return Err(());
-                }
                 (Ty::Unit, TExprKind::IndexAssign { base, index: Box::new(index), value: Box::new(value) })
             }
             ExprKind::StructLit(payload) => {
