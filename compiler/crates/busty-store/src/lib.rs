@@ -986,6 +986,12 @@ pub enum ElemTy {
     /// payload type to hold, and so that `["-c", "exit 3"]` is an array a
     /// `Command::args` can be handed.
     Str,
+    /// `String`: an element that owns a buffer of its own. It is three words —
+    /// the buffer, its length and its capacity — exactly as `Vec<u8>` is, and
+    /// the vector that holds it releases every element's buffer where it gives
+    /// the element up, which is what makes a list of strings a list of
+    /// allocations rather than a list of leaked headers.
+    String,
     /// `&[u8]`: the pointer and length a byte slice is, the same two words a
     /// `&str` is. It exists so that a byte-walking API can answer the bytes it
     /// walked — `[u8]::strip_prefix` answers `Option<&[u8]>` in rustc, and with
@@ -1026,6 +1032,7 @@ impl ElemTy {
             Ty::Adt(def) => Some(ElemTy::Adt(def)),
             Ty::Tuple(index) => Some(ElemTy::Tuple(index)),
             Ty::Str => Some(ElemTy::Str),
+            Ty::String => Some(ElemTy::String),
             Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false } => Some(ElemTy::Bytes),
             Ty::IntVar(index) => Some(ElemTy::IntVar(index)),
             Ty::FloatVar(index) => Some(ElemTy::FloatVar(index)),
@@ -1044,6 +1051,7 @@ impl ElemTy {
             ElemTy::Adt(def) => Ty::Adt(def),
             ElemTy::Tuple(index) => Ty::Tuple(index),
             ElemTy::Str => Ty::Str,
+            ElemTy::String => Ty::String,
             ElemTy::Bytes => Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false },
             ElemTy::IntVar(index) => Ty::IntVar(index),
             ElemTy::FloatVar(index) => Ty::FloatVar(index),

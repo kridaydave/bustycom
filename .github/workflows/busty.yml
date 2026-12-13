@@ -425,11 +425,11 @@ jobs:
             | sudo tee /etc/apt/sources.list.d/llvm-23.list
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            llvm-23-dev libpolly-23-dev libzstd-dev zlib1g-dev
+            llvm-23-dev libpolly-23-dev libzstd-dev zlib1g-dev valgrind
           # `llvm-sys 231` looks for `llvm-config` on `PATH`, and the package
           # installs `llvm-config-23`, so the 23 binary is what the name resolves to.
           sudo ln -sfn /usr/lib/llvm-23/bin/llvm-config /usr/local/bin/llvm-config
-          dpkg-query -W -f='${Package} ${Version}\n' llvm-23-dev libpolly-23-dev
+          dpkg-query -W -f='${Package} ${Version}\n' llvm-23-dev libpolly-23-dev valgrind
           command -v llvm-config
           llvm-config --version
 

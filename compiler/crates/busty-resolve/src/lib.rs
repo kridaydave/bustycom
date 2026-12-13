@@ -2427,11 +2427,15 @@ impl Resolution {
                     // that can say what the element is. Answering an open element
                     // with the bare parameter instead leaves a `&{type parameter}`
                     // that nothing downstream recognises as a reference at all.
-                    Some(elem) => Ty::PrimRef { elem, mutable },
-                    // `&T` at `T = Vec<u8>`: a reference to a container this build
-                    // names but which has no reference variant of its own, which is
-                    // exactly the `RefTo` row a written `&Vec<u8>` resolves to.
-                    None if reference_pointee(other) => {
+                    // A `String` is a three-word value, not a scalar the borrow
+                    // points at word by word: `&T` at `T = String` is the `RefTo`
+                    // row below, the same one a written `&String` resolves to.
+                    Some(elem) if !matches!(elem, ElemTy::String) => Ty::PrimRef { elem, mutable },
+                    // `&T` at `T = Vec<u8>` or `T = String`: a reference to a
+                    // container this build names but which has no reference variant
+                    // of its own, which is exactly the `RefTo` row a written
+                    // `&Vec<u8>` resolves to.
+                    _ if reference_pointee(other) => {
                         Ty::RefTo { pointee: store.intern_pointee(other), mutable }
                     }
                     // A `&T` at a `T` no reference here can name (a `str`, a
@@ -3869,7 +3873,7 @@ impl Resolution {
                     // reference is to the number the binding named, which is what
                     // `&u8` is everywhere else.
                     other => match ElemTy::of(other) {
-                        Some(elem) if !elem.is_open() => Some(Ty::PrimRef { elem, mutable }),
+                        Some(elem) if !elem.is_open() && !matches!(elem, ElemTy::String) => Some(Ty::PrimRef { elem, mutable }),
                         // A binding that is not a reference's pointee makes this
                         // instantiation impossible rather than silently wrong.
                         _ => None,
@@ -5489,6 +5493,7 @@ fn resolve_meta_ty(ty: &busty_meta::MetaTy, adts: &HashMap<String, DefId>) -> Op
         MetaTy::Bool => Some(Ty::Bool),
         MetaTy::Char => Some(Ty::Char),
         MetaTy::Str => Some(Ty::Str),
+        MetaTy::String => Some(Ty::String),
         MetaTy::Primitive(name) => match IntTy::from_name(name) {
             Some(int) => Some(Ty::Int(int)),
             None => FloatTy::from_name(name).map(Ty::Float),
@@ -10900,7 +10905,7 @@ fn ty_of(
                         refusal(
                             diags,
                             span,
-                            &format!("a vector of `{}` (a vector element is a number, a bool, a struct or an enum)", res.ty_name(inner)),
+                            &format!("a vector of `{}` (a vector element is a number, a bool, a char, a `&str`, a `String`, a struct or an enum; a container element is carried without indirection, so a vector of vectors is its own change)", res.ty_name(inner)),
                         );
                         None
                     }
@@ -11027,7 +11032,7 @@ fn ty_of(
                 None
             }
             Some(other) => match ElemTy::of(other) {
-                Some(elem) if !elem.is_open() => Some(Ty::PrimRef { elem, mutable: *mutable }),
+                Some(elem) if !elem.is_open() && !matches!(elem, ElemTy::String) => Some(Ty::PrimRef { elem, mutable: *mutable }),
                 // `&Vec<T>`, `&String`, `&Option<T>`, `&[u8; 4]`: a reference to a
                 // type this build does name, but which has no reference variant of
                 // its own. The pointee goes in the interned table `Ty::Ptr` and
@@ -11056,7 +11061,7 @@ fn ty_of(
             // A pointer to an array is thin, its pointee the array itself.
             Some(array @ Ty::Array { .. }) => Some(Ty::Ptr(store.intern_pointee(array))),
             Some(other) => match ElemTy::of(other) {
-                Some(elem) if !elem.is_open() => Some(Ty::RawPtr { elem, mutable: *mutable }),
+                Some(elem) if !elem.is_open() && !matches!(elem, ElemTy::String) => Some(Ty::RawPtr { elem, mutable: *mutable }),
                 _ => {
                     refusal(
                         diags,
@@ -11215,9 +11220,13 @@ fn referenced(store: &mut Store, arg: Ty, mutable: bool) -> Option<Ty> {
         Ty::Param(index) => Ty::ParamRef { index, mutable },
         Ty::Str => Ty::Str,
         other => match ElemTy::of(other) {
-            Some(elem) => Ty::PrimRef { elem, mutable },
-            None if reference_pointee(other) => Ty::RefTo { pointee: store.intern_pointee(other), mutable },
-            None => return None,
+            // A `String` is a three-word value, not a scalar the borrow can point
+            // at word by word: `&self` on an `impl ... for String` is the
+            // pointee-carrying reference below, the same row a written `&String`
+            // resolves to.
+            Some(elem) if !matches!(elem, ElemTy::String) => Ty::PrimRef { elem, mutable },
+            _ if reference_pointee(other) => Ty::RefTo { pointee: store.intern_pointee(other), mutable },
+            _ => return None,
         },
     })
 }
@@ -13233,17 +13242,17 @@ fn register_impl(
                     // address of the value, which is what `&0` already is here
                     // ([`Ty::PrimRef`]) and what `*self` reads back through.
                     (ReceiverKind::Ref, other) => match ElemTy::of(other) {
-                        Some(elem) if !elem.is_open() => Ty::PrimRef { elem, mutable: false },
-                        Some(_) => {
-                            refusal(diags, f.name_span, "a `&self` receiver on a type the checker has not settled");
-                            return;
-                        }
+                        Some(elem) if !elem.is_open() && !matches!(elem, ElemTy::String) => Ty::PrimRef { elem, mutable: false },
                         // `impl ToOwned for String`, `impl Mk for Vec<u8>`: the
                         // borrow of a container is the `RefTo` row a written
                         // `&String` already resolves to, so the receiver is the
                         // type a parameter of that shape has.
-                        None if reference_pointee(other) => {
+                        _ if reference_pointee(other) => {
                             Ty::RefTo { pointee: store.intern_pointee(other), mutable: false }
+                        }
+                        Some(_) => {
+                            refusal(diags, f.name_span, "a `&self` receiver on a type the checker has not settled");
+                            return;
                         }
                         None => {
                             refusal(
@@ -13258,7 +13267,7 @@ fn register_impl(
                         }
                     },
                     (ReceiverKind::MutRef, other) => match ElemTy::of(other) {
-                        Some(elem) if !elem.is_open() => Ty::PrimRef { elem, mutable: true },
+                        Some(elem) if !elem.is_open() && !matches!(elem, ElemTy::String) => Ty::PrimRef { elem, mutable: true },
                         _ if reference_pointee(other) => {
                             Ty::RefTo { pointee: store.intern_pointee(other), mutable: true }
                         }

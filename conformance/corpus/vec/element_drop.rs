@@ -16,8 +16,11 @@
 // counts are as load-bearing as the order: a double release of any one of them
 // aborts the run under `MALLOC_CHECK_` set to 3.
 //
-// `truncate`, `remove`, a `Vec` of a zero-sized type and a `Vec<String>` are
-// refused by name rather than compiled, so no shape here can silently leak.
+// `truncate`, `remove` and a `Vec` of a zero-sized type are refused by name
+// rather than compiled, so no shape here can silently leak. (`Vec<String>` was
+// one of them until its element release landed; `items/vec_of_strings.rs` is that
+// container's case and `vec/element_drop_owned_field.rs` the destructor order of an
+// element that owns a buffer.)
 // ---
 struct D(u32);
 impl Drop for D {
