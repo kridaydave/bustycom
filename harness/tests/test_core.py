@@ -203,10 +203,16 @@ class PeaksTest(unittest.TestCase):
         ballast = bytearray(40 * 1024 * 1024)
         for offset in range(0, len(ballast), 4096):
             ballast[offset] = 1
-        rec = ex.run(["/bin/sh", "-c", "sleep 0.05"])
+        # A third of a second, not a twentieth: the sampler polls every 2 ms, so
+        # 50 ms is 25 chances and a loaded runner can lose most of them -- the same
+        # race that failed `test_a_live_stub_is_flagged...` on a busy box. The claim
+        # is about which process the peak belongs to, not about how fast this host
+        # schedules a child, so the child is given long enough that "must be
+        # sampled" is a property of the experiment.
+        rec = ex.run(["/bin/sh", "-c", "sleep 0.3"])
         self.assertEqual(rec["exit"], 0)
         hwm, maxrss = rec["process_hwm_kb"], rec["maxrss_kb"]
-        self.assertIsNotNone(hwm, "the child was alive for tens of ms; it must be sampled")
+        self.assertIsNotNone(hwm, "the child was alive for hundreds of ms; it must be sampled")
         self.assertGreater(rec["hwm_samples"], 3)
         # The parent-inclusive figure carries this process's own size, which the
         # ballast has just made large; the child's own peak does not.
