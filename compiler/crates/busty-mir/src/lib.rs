@@ -1068,8 +1068,12 @@ impl Builder<'_> {
                 // the held value — a `Result` argument is borrowed, so the
                 // value is materialised once into the same local both arms read.
                 TFmtPart::ResultDbg { expr: value, ok_ty, err_ty } => {
-                    let operand = self.lower_expr(value)?;
-                    let held = self.materialise(operand, value.ty);
+                    // A `{:?}` borrows its argument: a binding keeps the value
+                    // it holds, and a temporary the statement built is released
+                    // once the bytes are out. Reading it through the move path
+                    // emptied the vector it printed — `{:?}` of a `Vec` left the
+                    // binding with length 0.
+                    let held = self.fmt_argument(value, &mut pending)?;
                     let place = Place { local: held, projections: Vec::new() };
                     let prelude = self.store.prelude.ok_or(())?;
                     let ok_slot = self.payload_slot(value.ty, prelude.ok)?;
@@ -1109,24 +1113,22 @@ impl Builder<'_> {
                     // locals (a back-edge in this IR is a Goto to the head,
                     // and locals carry the state across it, as a `for` loop's
                     // counter does).
-                    // The value is *read*: rustc's `Debug` borrows its
-                    // argument, so a vector that is a place is walked where it
-                    // sits. Lowering it as a value would move it — emptying the
-                    // binding — and a program that prints a vector and then reads
-                    // it would index an empty one.
-                    let place = match self.owner_place(value) {
-                        Some(place) => place,
-                        None => {
-                            let operand = self.lower_expr(value)?;
-                            let held = self.materialise(operand, value.ty);
-                            Place { local: held, projections: Vec::new() }
-                        }
-                    };
+                    // A `{:?}` borrows its argument: a binding keeps the value
+                    // it holds, and a temporary the statement built is released
+                    // once the bytes are out. Reading it through the move path
+                    // emptied the vector it printed — `{:?}` of a `Vec` left the
+                    // binding with length 0.
+                    let held = self.fmt_argument(value, &mut pending)?;
+                    let place = Place { local: held, projections: Vec::new() };
                     self.write_slice_debug(formatter, place, *elem)?;
                 }
                 TFmtPart::OptionDbg { expr: value, elem } => {
-                    let operand = self.lower_expr(value)?;
-                    let held = self.materialise(operand, value.ty);
+                    // A `{:?}` borrows its argument: a binding keeps the value
+                    // it holds, and a temporary the statement built is released
+                    // once the bytes are out. Reading it through the move path
+                    // emptied the vector it printed — `{:?}` of a `Vec` left the
+                    // binding with length 0.
+                    let held = self.fmt_argument(value, &mut pending)?;
                     let set = self.temp(Ty::Bool);
                     self.assign(set, Rvalue::OptionTag { value: Operand::Copy(held), negated: false });
                     let some_bb = self.new_block();
@@ -1313,6 +1315,17 @@ impl Builder<'_> {
     /// The value one `{}` of a type's own `Display`/`Debug` is handed: a binding
     /// or a place is read without moving it, and anything else is built into a
     /// temporary the caller releases once the formatter has written.
+    /// The value a `{:?}` prints, in a local the formatting loop can read: a
+    /// binding is copied rather than moved, and a value the statement built is
+    /// registered for release once its bytes have gone out.
+    fn fmt_argument(&mut self, expr: &TExpr, pending: &mut Vec<PendingDrop>) -> Result<Local, ()> {
+        let (operand, holder) = self.lower_fmt_argument(expr)?;
+        if let Some(local) = holder {
+            pending.push(PendingDrop::Value(local));
+        }
+        Ok(self.materialise(operand, expr.ty))
+    }
+
     fn lower_fmt_argument(&mut self, expr: &TExpr) -> Result<(Operand, Option<Local>), ()> {
         match &expr.kind {
             TExprKind::Local(local) => Ok((Operand::Copy(Local(*local)), None)),
