@@ -8507,6 +8507,23 @@ impl BuiltinExpansion {
             .map(|((def, _), _)| def)
     }
 
+    /// The macro named `name` that `#[macro_export]` put in the crate root, for a
+    /// `crate::name!` path: a definition whose scope is the crate root (`modules`
+    /// empty) and written before this point. `crate::` is an absolute path, so a
+    /// local macro of the same name in a module the caller sits in does not answer
+    /// it — rustc reaches only the exported root one.
+    fn definition_at_root(&self, name: &str, at: Span) -> Option<&macro_rules::Definition> {
+        self.definitions.iter().zip(self.definition_scopes.iter())
+            .rev()
+            .find(|(def, scope)| {
+                def.name == name
+                    && scope.modules.is_empty()
+                    && scope.seq <= self.position
+                    && (def.span.file == at.file || self.definition_imported.iter().any(|_| true))
+            })
+            .map(|(def, _)| def)
+    }
+
     /// The place the next item the walk reaches holds.
     fn next_position(&mut self) -> u32 {
         self.position += 1;
@@ -9050,6 +9067,33 @@ impl BuiltinExpansion {
         match &expr.kind {
             ExprKind::Macro(payload) => {
                 let MacroExpr { path, leading_colon, format, first, args, tokens, arguments_error, from_expansion } = &**payload;
+                // `crate::name!` reaches the macro `#[macro_export]` put in the crate
+                // root; a path that does not name one is rustc's E0433, not a macro
+                // this build declines to read. `crate::a::b!` for a plain `macro_rules!`
+                // is E0433 in rustc too (only exported macros are path-addressable),
+                // so a middle segment never resolves here.
+                if !*leading_colon && path.len() >= 2 && path[0] == "crate" {
+                    let mname = path.last().cloned().unwrap_or_default();
+                    let root = if path.len() == 2 { self.definition_at_root(&mname, expr.span).cloned() } else { None };
+                    return match root {
+                        Some(definition) => match self.expand_expression(&mname, &definition, tokens.clone(), expr.span, diags, depth) {
+                            Some(expanded) => expanded,
+                            None => {
+                                *failed = true;
+                                keep(ExprKind::Unsupported(kind_name(&expr.kind)))
+                            }
+                        },
+                        None => {
+                            diags.error(
+                                busty_diag::Code::RESOLVE_FAILED,
+                                expr.span,
+                                format!("cannot find macro `{mname}!` in this scope"),
+                            );
+                            *failed = true;
+                            keep(ExprKind::Unsupported(kind_name(&expr.kind)))
+                        }
+                    };
+                }
                 if !*leading_colon && path.len() == 1 {
                     if let Some(definition) = self.definition(&path[0], expr.span).cloned() {
                         return match self.expand_expression(&path[0], &definition, tokens.clone(), expr.span, diags, depth) {
