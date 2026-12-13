@@ -1,13 +1,12 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = "3\n"
 // exit = 0
 //
 // A `static` whose initialiser is `include_bytes!` needs the bytes in read-only
-// data with one address for the process; this build builds the array in the frame,
-// so it refuses by name rather than publish a static that changes address. The
-// refusal is the same shape a plain `b"a\0b"` initialiser meets, and the
-// read-only-array unit is what retires both.
+// data with one address for the process, and this build now names that storage
+// for the slice form, so the row is what rustc prints. Like the array-typed case
+// beside it this promotion is inherited staleness rather than this change's: trunk
+// `c63b9610` already compiled both, which is what the `--gate` said.
 // ---
 static BLOB: &[u8] = include_bytes!("../docs/blob.rs");
 
