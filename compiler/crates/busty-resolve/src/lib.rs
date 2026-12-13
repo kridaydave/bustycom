@@ -629,6 +629,8 @@ pub struct Builtins {
     pub btreeset: Option<DefId>,
     /// `std::collections::LinkedList`.
     pub linkedlist: Option<DefId>,
+    /// `std::collections::VecDeque`.
+    pub vecdeque: Option<DefId>,
     /// `std::alloc::borrow::Cow`.
     pub cow: Option<DefId>,
     /// `std::result::Result`, `std::option::Option`, `std::sync::PoisonError`.
@@ -657,7 +659,7 @@ pub struct Builtins {
 
 impl Builtins {
     /// The template defs, paired with what each one is.
-    pub fn templates(&self) -> [(Option<DefId>, BuiltinKind); 15] {
+    pub fn templates(&self) -> [(Option<DefId>, BuiltinKind); 16] {
         [
             (self.ordering, BuiltinKind::Ordering),
             (self.arc, BuiltinKind::Arc),
@@ -674,6 +676,7 @@ impl Builtins {
             (self.btreemap, BuiltinKind::BTreeMap),
             (self.btreeset, BuiltinKind::BTreeSet),
             (self.linkedlist, BuiltinKind::LinkedList),
+            (self.vecdeque, BuiltinKind::VecDeque),
         ]
     }
 }
@@ -4606,6 +4609,71 @@ pub fn builtin_trait_required(name: &str) -> &'static [&'static str] {
         "FromStr" => &["from_str"],
         "FromIterator" => &["from_iter"],
         "IntoIterator" => &["into_iter"],
+        _ => &[],
+    }
+}
+
+/// Every name rustc accepts inside an `impl` of `name` that this build's own
+/// declaration of the trait does not list.
+///
+/// A trait's provided methods carry a body in rustc, and an `impl` may override
+/// one: it is a member of the trait even though this build declares only what an
+/// impl must write (it refuses a default body, so its spliced `Iterator` names
+/// `next` and nothing else). Without these names an override of `size_hint`, or
+/// `PartialEq`'s `ne`, reads as a method the trait does not have — which is
+/// rustc's `E0407` for a name that trait does not name at all.
+///
+/// The sets are rustc 1.99.0's member list for each trait, less the required
+/// members the declarations already carry, and each name was probed against
+/// rustc: an `impl` writing it is not `E0407` there. `Write` is both `core::fmt`
+/// and `std::io`'s trait, whose names are unioned here — a name either one
+/// declares is allowed rather than refusing a member rustc has.
+///
+/// Keyed by the trait's name, as the other builtin tables are, so a crate's own
+/// trait that happens to carry one of these names allows a little more than
+/// rustc would. The alternative — keying on the crate that declared the trait —
+/// would refuse a member rustc has, which is the failure worth avoiding.
+pub fn trait_provided_members(name: &str) -> &'static [&'static str] {
+    match name {
+        // `Clone::clone_from`, `PartialEq::ne`, `Ord`'s three, `PartialOrd`'s
+        // `partial_cmp`: rustc provides each from the required member.
+        "Clone" => &["clone_from"],
+        "PartialEq" => &["ne"],
+        "PartialOrd" => &["partial_cmp", "lt", "le", "gt", "ge"],
+        "Ord" => &["cmp", "max", "min", "clamp"],
+        "ToString" => &["to_string"],
+        "ToOwned" => &["to_owned", "clone_into"],
+        "Hash" => &["hash_slice"],
+        "BuildHasher" => &["hash_one"],
+        "Iterator" => &[
+            "advance_by", "all", "any", "array_chunks", "by_ref", "chain", "cloned", "cmp", "cmp_by",
+            "collect", "collect_into", "copied", "count", "cycle", "enumerate", "eq", "eq_by", "filter",
+            "filter_map", "find", "find_map", "flat_map", "flatten", "fold", "for_each", "fuse", "ge", "gt",
+            "inspect", "intersperse", "intersperse_with", "is_partitioned", "is_sorted", "is_sorted_by",
+            "is_sorted_by_key", "last", "le", "lt", "map", "map_while", "map_windows", "max", "max_by",
+            "max_by_key", "min", "min_by", "min_by_key", "ne", "next_chunk", "nth", "partial_cmp",
+            "partial_cmp_by", "partition", "partition_in_place", "peekable", "position", "product", "reduce",
+            "rev", "rposition", "scan", "size_hint", "skip", "skip_while", "step_by", "sum", "take",
+            "take_while", "try_collect", "try_find", "try_fold", "try_for_each", "try_reduce", "unzip",
+            "zip",
+        ],
+        "DoubleEndedIterator" => &["advance_back_by", "next_chunk_back", "nth_back", "rfind", "rfold", "try_rfold"],
+        "Hasher" => &[
+            "write_i128", "write_i16", "write_i32", "write_i64", "write_i8", "write_isize",
+            "write_length_prefix", "write_str", "write_u128", "write_u16", "write_u32", "write_u64",
+            "write_u8", "write_usize",
+        ],
+        "RangeBounds" => &["contains", "is_empty"],
+        "Error" => &["cause", "description", "provide", "source"],
+        "Read" => &[
+            "by_ref", "bytes", "chain", "is_read_vectored", "read", "read_array", "read_be", "read_buf",
+            "read_buf_exact", "read_exact", "read_le", "read_to_end", "read_to_string", "read_vectored",
+            "take",
+        ],
+        "Seek" => &["rewind", "seek_relative", "stream_len", "stream_position"],
+        "Write" => &[
+            "by_ref", "is_write_vectored", "write_all", "write_all_vectored", "write_fmt", "write_vectored",
+        ],
         _ => &[],
     }
 }
@@ -8560,6 +8628,7 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     let btreemap = lookup(res, &["std", "collections", "BTreeMap"]);
     let btreeset = lookup(res, &["std", "collections", "BTreeSet"]);
     let linkedlist = lookup(res, &["std", "collections", "LinkedList"]);
+    let vecdeque = lookup(res, &["std", "collections", "VecDeque"]);
     let cow = lookup(res, &["std", "alloc", "borrow", "Cow"]);
     let char_indices = lookup(res, &["core", "str", "CharIndices"]);
     let chars = lookup(res, &["core", "str", "Chars"]);
@@ -8583,6 +8652,7 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     res.builtins.btreemap = btreemap;
     res.builtins.btreeset = btreeset;
     res.builtins.linkedlist = linkedlist;
+    res.builtins.vecdeque = vecdeque;
     res.builtins.cow = cow;
     res.builtins.char_indices = char_indices;
     res.builtins.chars = chars;
@@ -13098,7 +13168,7 @@ fn register_impl(
                     diags.error(
                         Code::ASSOC_TYPE_NOT_MEMBER,
                         assoc.span,
-                        format!("associated type `{}` not found in trait `{}`", assoc.name, trait_decl.name),
+                        format!("type `{}` is not a member of trait `{}`", assoc.name, trait_decl.name),
                     );
                     return;
                 };
@@ -13181,7 +13251,7 @@ fn register_impl(
         diags.error(
             Code::ASSOC_TYPE_NOT_MEMBER,
             tree.assoc_types[0].span,
-            format!("associated type `{}` not found in trait `{name}`", tree.assoc_types[0].name),
+            format!("type `{}` is not a member of trait `{name}`", tree.assoc_types[0].name),
         );
         return;
     }
@@ -13245,7 +13315,7 @@ fn register_impl(
                 diags.error(
                     Code::ASSOC_TYPE_NOT_MEMBER,
                     tree.assoc_types[0].span,
-                    format!("associated type `{}` not found in trait `{other}`", tree.assoc_types[0].name),
+                    format!("type `{}` is not a member of trait `{other}`", tree.assoc_types[0].name),
                 );
                 return;
             }
@@ -13499,6 +13569,41 @@ fn register_impl(
                             "not all trait items implemented, missing: `{}` of trait `{}`",
                             required.name, trait_decl.name
                         ),
+                    );
+                }
+            }
+        }
+    }
+
+    // The other direction: a method whose name the trait does not name is rustc's
+    // `E0407`. An override of a provided method is a member, and the table says
+    // which names those are; a name no member carries resolves to nothing under
+    // rustc, so an impl that wrote one has to be refused here or the build grows a
+    // method the trait never promised. Asked of every trait impl, declared or
+    // synthesised: `Hasher`'s splice declares its members like any other trait, and
+    // a synthesised row's members are the same table the completeness check reads.
+    //
+    // A name the trait declares as a `const` or a `type` is a member too, and a
+    // method of that name here is a clash between two items rather than a name the
+    // trait never had: rustc reads `type A` and `fn A` in one block as E0201, so
+    // this check leaves it alone rather than claiming the member does not exist.
+    if let Some(trait_def) = trait_def {
+        if let Some(trait_decl) = res.trait_of(trait_def).cloned() {
+            let mut seen: Vec<&str> = Vec::new();
+            for method in &tree.methods {
+                if seen.contains(&method.name.as_str()) {
+                    continue;
+                }
+                seen.push(&method.name);
+                let member = trait_decl.methods.iter().any(|declared| declared.name == method.name)
+                    || trait_decl.consts.iter().any(|(name, _, _)| name == &method.name)
+                    || trait_decl.assoc_types.iter().any(|assoc| assoc.name == method.name)
+                    || trait_provided_members(&trait_decl.name).iter().any(|provided| *provided == method.name);
+                if !member {
+                    diags.error(
+                        Code::METHOD_NOT_MEMBER,
+                        method.name_span,
+                        format!("method `{}` is not a member of trait `{}`", method.name, trait_decl.name),
                     );
                 }
             }

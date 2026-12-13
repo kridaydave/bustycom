@@ -409,8 +409,12 @@ decision and appears in a pull request's diff as exactly that. `failed_exempt` n
 different failure of the same file still fails, and an exemption that stops failing
 — or starts failing for another reason — fails the gate until it is retired. A
 `refuse` case the compiler has outgrown is the same kind of debt: the scoreboard
-marks it `promote`, and the gate fails until the case is flipped to `pass` — the
-promotion is the branch's, the rung is the writer's. `refused_exempt` is the mirror image of
+marks it `promote`, and the gate fails until the case is flipped to `pass`. A branch
+that outgrows a row promotes it in the same pull request — authoring a `refuse` row for a
+surface the same change implements is how three masters went red in one morning — and
+the writer promotes any row it finds outgrown at measure time, in the same commit that
+raises `min_passed` over it: it holds the observation, and it is the only actor able to
+raise the rung. `refused_exempt` is the mirror image of
 that budget: a case the corpus declares `pass` that this build refuses lands in the
 refused tally, which no floor counts, so without a rule it would be born dead and
 the gate would stay green. Each entry names the case, the code and the phrase it refuses with,

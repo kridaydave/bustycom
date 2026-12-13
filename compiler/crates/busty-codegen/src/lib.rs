@@ -56,6 +56,7 @@ mod btree;
 mod hashmap;
 mod list;
 mod os;
+mod vecdeque;
 pub mod native;
 pub use native::NativeBackend;
 
@@ -1924,6 +1925,14 @@ impl LlvmBackend {
                 declares.push('\n');
             }
         }
+        if used_intrinsics.iter().copied().any(vecdeque::is_deque)
+            || glue_defs.iter().any(|def| vecdeque::is_deque_adt(item, *def))
+        {
+            for declaration in vecdeque::DECLARATIONS {
+                declares.push_str(declaration);
+                declares.push('\n');
+            }
+        }
         if uses_vec_eq {
             declares.push_str("declare i32 @busty_vec_eq(ptr noundef, i64 noundef, ptr noundef, i64 noundef, i64 noundef, i64 noundef)\n");
         }
@@ -3481,6 +3490,12 @@ impl LlvmBackend {
                             }
                             Callee::Intrinsic(intrinsic) if btree::is_btree(*intrinsic) => {
                                 btree::emit(item, *intrinsic, None, args, *dest, dest_ty, &mut temps, &mut ir)?;
+                            }
+                            // The `VecDeque` ring's calls: the runtime owns the
+                            // slots, and what the backend decides is the
+                            // element's width from the instantiation.
+                            Callee::Intrinsic(intrinsic) if vecdeque::is_deque(*intrinsic) => {
+                                vecdeque::emit(item, *intrinsic, args, *dest, dest_ty, &mut temps, &mut ir)?;
                             }
                             // A dispatch through a trait object. The receiver's own
                             // two words are the first argument: the value's address
@@ -5517,11 +5532,22 @@ fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
                 return true;
             }
             // A map owns the block its table lives in, so the end of the binding's
-            // scope releases it.
+            // scope releases it. A deque is the same case and the one that showed
+            // the cost of forgetting it: its only declared field is the pointer to
+            // the ring, so the layout walk below calls it inert and every ring
+            // leaks whole. Nothing a conformance gate looks at can see that; a
+            // valgrind run on one program can.
             if item.builtin_row(def).is_some_and(|row| row.kind == busty_store::BuiltinKind::HashMap) {
                 return true;
             }
-            if matches!(item.builtin_kind(def), Some(busty_store::BuiltinKind::BTreeMap | busty_store::BuiltinKind::BTreeSet)) {
+            if matches!(
+                item.builtin_kind(def),
+                Some(
+                    busty_store::BuiltinKind::BTreeMap
+                        | busty_store::BuiltinKind::BTreeSet
+                        | busty_store::BuiltinKind::VecDeque
+                )
+            ) {
                 return true;
             }
             // A list owns every node it holds, whatever they contain: the three
@@ -6224,6 +6250,14 @@ fn emit_adt_glue(
     // program's own value, and `clear` empties them.
     if item.builtin_kind(def) == Some(busty_store::BuiltinKind::LinkedList) {
         list::emit_glue(item, def, pointer, ir);
+    }
+    // A deque's glue gives the ring back. The elements are bytes the ring owns,
+    // and the checker admits only elements that own nothing, so the block is the
+    // whole of what goes.
+    if item.builtin_kind(def) == Some(busty_store::BuiltinKind::VecDeque) {
+        let block = temps.next();
+        ir.push_str(&format!("  %{block} = load ptr, ptr {pointer}\n"));
+        ir.push_str(&format!("  call void @busty_deque_free(ptr noundef %{block})\n"));
     }
     // An `Rc` and a `Weak` are one counted handle: the block they name is the
     // allocation, and the count that comes off here is the handle's.

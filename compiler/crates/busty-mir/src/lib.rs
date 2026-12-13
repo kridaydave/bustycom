@@ -2326,6 +2326,60 @@ impl Builder<'_> {
                 self.assign(temp, Rvalue::ListPop { list: self.place(list), elem: *elem, from_front: *from_front });
                 Ok(Operand::Copy(temp))
             }
+            TExprKind::DequeNew { capacity, .. } => {
+                let cap = match capacity {
+                    Some(cap) => self.lower_expr(cap)?,
+                    None => Operand::Int(0, Ty::Int(IntTy::Usize)),
+                };
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::DequeNew), args: vec![cap] });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::DequePush { deque, deque_ty, value, front, .. } => {
+                let block = self.map_block(deque, *deque_ty);
+                let value = self.lower_expr(value)?;
+                let callee = match front {
+                    true => Intrinsic::DequePushFront,
+                    false => Intrinsic::DequePushBack,
+                };
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Call { callee: Callee::Intrinsic(callee), args: vec![block, value] });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::DequePop { deque, front, .. } => {
+                let block = self.deque_block_expr(deque)?;
+                let callee = match front {
+                    true => Intrinsic::DequePopFront,
+                    false => Intrinsic::DequePopBack,
+                };
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Call { callee: Callee::Intrinsic(callee), args: vec![block] });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::DequeClear { deque, deque_ty } => {
+                let block = self.map_block(deque, *deque_ty);
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::DequeClear), args: vec![block] });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::DequeReserve { deque, deque_ty, additional, .. } => {
+                let block = self.map_block(deque, *deque_ty);
+                let additional = self.lower_expr(additional)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::DequeReserve), args: vec![block, additional] });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::DequeLen(inner) => {
+                let block = self.deque_block_expr(inner)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::DequeLen), args: vec![block] });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::DequeIter { deque, deque_ty } => {
+                let block = self.map_block(deque, *deque_ty);
+                Ok(block)
+            }
+            TExprKind::ForDeque { var, deque, body } => self.lower_for_deque(*var, deque, body),
             TExprKind::Len(receiver) => {
                 let place = match &receiver.kind {
                     TExprKind::Local(local) => Place { local: Local(*local), projections: Vec::new() },
@@ -4824,6 +4878,64 @@ impl Builder<'_> {
             Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::BTreeKeyAt), args: vec![block, Operand::Copy(index)] },
         );
         self.assign(Local(var), Rvalue::Use(Operand::Copy(elem)));
+        let temps = self.temps.len();
+        self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() });
+        self.lower_block(body, None)?;
+        self.loops.pop();
+        if self.open {
+            self.flush_temps_since(temps);
+            self.terminate(Terminator::Goto(step));
+        }
+        self.switch_to(step);
+        self.assign(index, Rvalue::Binary(BinOp::Add, Operand::Copy(index), Operand::Int(1, usize_ty)));
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(exit);
+        Ok(Operand::Unit)
+    }
+
+    /// The ring's block out of an expression: the value behind the borrow a
+    /// `&VecDeque` receiver is, read at the deque's own type. A `Read` place
+    /// already carries the dereference the checker put there.
+    fn deque_block_expr(&mut self, expr: &TExpr) -> Result<Operand, ()> {
+        match (&expr.kind, expr.ty) {
+            (TExprKind::Read { place }, Ty::Adt(def)) => Ok(self.map_block(place, Ty::Adt(def))),
+            (TExprKind::Local(local), Ty::Adt(def)) => {
+                Ok(self.map_block(&busty_typeck::TPlace { local: *local, projections: Vec::new() }, Ty::Adt(def)))
+            }
+            _ => self.lower_expr(expr),
+        }
+    }
+
+    /// `for v in &deque`: one turn per element, front to back. The walk is the
+    /// runtime's logical index — `busty_deque_at` maps it through the ring's
+    /// head — so a wrapped ring is walked in order and nothing here knows the
+    /// capacity.
+    fn lower_for_deque(&mut self, var: u32, deque: &TExpr, body: &TBlock) -> Result<Operand, ()> {
+        let block = self.deque_block_expr(deque)?;
+        let usize_ty = Ty::Int(IntTy::Usize);
+        let index = self.temp(usize_ty);
+        self.assign(index, Rvalue::Use(Operand::Int(0, usize_ty)));
+        let head = self.new_block();
+        let body_bb = self.new_block();
+        let step = self.new_block();
+        let exit = self.new_block();
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(head);
+        let len = self.temp(usize_ty);
+        self.assign(len, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::DequeLen), args: vec![block.clone()] });
+        let more = self.temp(Ty::Bool);
+        self.assign(more, Rvalue::Binary(BinOp::Lt, Operand::Copy(index), Operand::Copy(len)));
+        self.terminate(Terminator::Switch { cond: Operand::Copy(more), then_bb: body_bb, else_bb: exit });
+        self.switch_to(body_bb);
+        let var_ty = self.mir.locals.get(var as usize).copied().unwrap_or(Ty::Unit);
+        let elem = self.temp(var_ty);
+        self.assign(
+            elem,
+            Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::DequeAt), args: vec![block, Operand::Copy(index)] },
+        );
+        self.assign(Local(var), Rvalue::Use(Operand::Copy(elem)));
+        // A loop body runs more than once: the temporaries its tail expression
+        // built are this turn's, and go before the next turn begins.
         let temps = self.temps.len();
         self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() });
         self.lower_block(body, None)?;

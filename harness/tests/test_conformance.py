@@ -2229,3 +2229,79 @@ class FloorTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class PromotionTest(unittest.TestCase):
+    """The writer repairs a `refuse` row it found outgrown, instead of refusing the write.
+
+    A `refuse` row the compiler has outgrown is debt: the corpus says the surface is
+    missing and the run says it is there, byte for byte. `--write` used to exit 2 over it,
+    which left the state only a person could clear -- three mornings running. The writer
+    found the row, holds the observation, and is the only actor that raises `min_passed` in
+    the same commit, so it promotes here.
+    """
+
+    CASE = (
+        '// kind = "refuse"\n'
+        '// code = "BUSTY002"\n'
+        '// stdout = "old\\n"\n'
+        '// exit = 0\n'
+        '//\n'
+        '// A prose sentence that survives the promotion.\n'
+        '// ---\n'
+        'fn main() { println!("x"); }\n'
+    )
+
+    def setUp(self):
+        self.tree = tempfile.mkdtemp(prefix="promote-")
+        self.path = os.path.join(self.tree, "conformance", "corpus", "crate", "c.rs")
+        os.makedirs(os.path.dirname(self.path))
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write(self.CASE)
+        self.row = {"case": "conformance/corpus/crate/c.rs", "category": "crate", "kind": "refuse",
+                    "verdict": "passed", "promote": True,
+                    "rustc": {"status": "ran", "stdout": "  x|x  | x |\n", "exit": 0}}
+        self.artifact = {"cases": [dict(self.row)],
+                         "totals": {"cases": 1, "passed": 1, "passed_promoted": 1,
+                                    "passed_behaviour": 0, "passed_diagnostic": 0,
+                                    "refused": 0, "failed": 0},
+                         "categories": []}
+
+    def tearDown(self):
+        shutil.rmtree(self.tree, ignore_errors=True)
+
+    def header(self):
+        with open(self.path, encoding="utf-8") as f:
+            return [line for line in f.read().splitlines() if line.startswith("// ") or line == "//"]
+
+    def test_the_row_becomes_the_pass_row_it_now_is(self):
+        promoted = conformance.promote_outgrown(self.artifact, root=self.tree)
+        self.assertEqual(promoted, ["conformance/corpus/crate/c.rs"])
+        header = self.header()
+        self.assertIn('// kind = "pass"', header)
+        self.assertNotIn('// code = "BUSTY002"', header, "a pass row kept the refusal's code")
+        self.assertIn('// stdout = "  x|x  | x |\\n"', header,
+                      "the promoted row does not carry what rustc printed")
+        self.assertIn("// A prose sentence that survives the promotion.", header,
+                      "the promotion rewrote the prose")
+        with open(self.path, encoding="utf-8") as f:
+            self.assertIn('fn main() { println!("x"); }', f.read(), "the promotion rewrote the source")
+
+    def test_the_row_and_the_totals_agree_with_the_file(self):
+        conformance.promote_outgrown(self.artifact, root=self.tree)
+        row = self.artifact["cases"][0]
+        self.assertEqual(row["kind"], "pass")
+        self.assertNotIn("promote", row)
+        self.assertEqual(self.artifact["totals"]["passed_promoted"], 0)
+        self.assertEqual(self.artifact["totals"]["passed_behaviour"], 1)
+
+    def test_a_row_that_stopped_matching_rustc_is_left_to_a_person(self):
+        self.artifact["cases"][0] = {"case": "conformance/corpus/crate/c.rs", "category": "crate",
+                                     "kind": "refuse", "verdict": "failed", "reason": "mismatch",
+                                     "rustc": {"status": "ran", "stdout": "other\\n", "exit": 0}}
+        self.assertEqual(conformance.promote_outgrown(self.artifact, root=self.tree), [])
+        self.assertIn('// kind = "refuse"', self.header(), "a failing row was promoted")
+
+    def test_a_row_whose_rustc_arm_did_not_run_is_not_promoted(self):
+        self.artifact["cases"][0]["rustc"] = {"status": "missing"}
+        self.assertEqual(conformance.promote_outgrown(self.artifact, root=self.tree), [])
+        self.assertIn('// kind = "refuse"', self.header())
