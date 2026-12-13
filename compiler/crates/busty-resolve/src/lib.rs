@@ -2327,6 +2327,16 @@ impl Resolution {
                     other => other,
                 };
             }
+            // A settled opaque stands for the type its own body answered, so a
+            // shape over one substitutes into that type: `fn wrap<T>(x: T) -> impl
+            // Debug { x }` settles to `T`, and a caller's `wrap::<i64>` shape is
+            // `i64` rather than a parameter. `subst_ty` reads a settled opaque the
+            // same way; an unsettled one has nothing to substitute yet.
+            Ty::Opaque(id) => {
+                if let Some(settled) = self.opaques.get(id as usize).and_then(|info| info.settled) {
+                    return self.subst_shape(store, settled, args);
+                }
+            }
             // An option's payload substitutes like any other type, and
             // `Option<Self::Item>` is how every iterator's `next` is declared:
             // a binding written `type Item = I::Item` normalises to the type the
@@ -2362,11 +2372,16 @@ impl Resolution {
             // same way they do in `subst_ty`: a literal builds its field types from
             // this path, so a length has to become a number here too.
             Ty::ConstParam(index) => args.get(index as usize).copied().unwrap_or(ty),
-            Ty::ArrayParam { elem, param } => match args.get(param as usize).copied() {
-                Some(Ty::Const(len)) => Ty::Array { elem, len },
-                Some(Ty::ConstParam(index)) => Ty::ArrayParam { elem, param: index },
-                _ => ty,
-            },
+            // An array whose length is a const parameter folds the same way, and
+            // its element substitutes like any other container's.
+            Ty::ArrayParam { elem, param } => {
+                let elem = self.subst_element(store, elem, args).unwrap_or(elem);
+                match args.get(param as usize).copied() {
+                    Some(Ty::Const(len)) => Ty::Array { elem, len },
+                    Some(Ty::ConstParam(index)) => Ty::ArrayParam { elem, param: index },
+                    _ => Ty::ArrayParam { elem, param },
+                }
+            }
             Ty::Adt(def) => match self.instance(def).cloned() {
                 Some(row) => {
                     let mapped: Vec<Ty> = row.args.iter().map(|arg| self.subst_shape(store, *arg, args)).collect();
@@ -2458,14 +2473,33 @@ impl Resolution {
             // `get` answers `Option<__ptr<T>>`, and at `OnceLock<Config>` that is
             // the one-word shape over `Config` — and over `i32`, `&str` and every
             // other element a pointee can be, not only a declared struct.
-            Ty::OptRef { elem: ElemTy::Param(index), mutable } => match args.get(index as usize).copied() {
-                Some(Ty::Adt(def)) => Ty::OptRef { elem: ElemTy::Adt(def), mutable },
-                Some(Ty::Param(index)) => Ty::OptRef { elem: ElemTy::Param(index), mutable },
-                Some(Ty::Assoc(id)) => Ty::OptRef { elem: ElemTy::Assoc(id), mutable },
-                Some(other) => match ElemTy::of(other) {
-                    Some(elem) => Ty::OptRef { elem, mutable },
-                    None => ty,
-                },
+            Ty::OptRef { elem, mutable } => match self.subst_element(store, elem, args) {
+                Some(elem) => Ty::OptRef { elem, mutable },
+                None => ty,
+            },
+            // A container's element is a parameter slot like any other, and it
+            // substitutes through [`Resolution::subst_element`] — the one place an
+            // `ElemTy` is rebuilt — so `Vec<T>` at `T = i64` is `Vec<i64>` and
+            // `Vec<Wrap<Vec<T>>>` reaches the parameter inside its own argument.
+            //
+            // These four were the gap this walk kept for as long as every arm was
+            // added by hand: nothing walked an element, so a legal
+            // `vec_len(vec![1i64, 2])` was refused as "expected `{type parameter}`,
+            // found `i64`", and the same for an array, a slice and a raw pointer.
+            Ty::Vec { elem } => match self.subst_element(store, elem, args) {
+                Some(elem) => Ty::Vec { elem },
+                None => ty,
+            },
+            Ty::Array { elem, len } => match self.subst_element(store, elem, args) {
+                Some(elem) => Ty::Array { elem, len },
+                None => ty,
+            },
+            Ty::Slice { elem, mutable } => match self.subst_element(store, elem, args) {
+                Some(elem) => Ty::Slice { elem, mutable },
+                None => ty,
+            },
+            Ty::RawPtr { elem, mutable } => match self.subst_element(store, elem, args) {
+                Some(elem) => Ty::RawPtr { elem, mutable },
                 None => ty,
             },
             // The address a standard library smart pointer holds: the pointee is
@@ -2494,8 +2528,62 @@ impl Resolution {
                 }
                 None => ty,
             },
-            other => other,
+            // A tuple is a row of `Ty`, so `fn first_of<T: Copy>(p: (T, u8)) -> T`
+            // is one tuple per `T` and the elements substitute in place.
+            Ty::Tuple(index) => match store.tuple_of(index).map(<[Ty]>::to_vec) {
+                Some(elements) => {
+                    let mapped: Vec<Ty> = elements.iter().map(|elem| self.subst_shape(store, *elem, args)).collect();
+                    Ty::Tuple(store.intern_tuple(&mapped))
+                }
+                None => ty,
+            },
+            // A projection this instantiation cannot normalise (`normalise_assoc`
+            // found no binding) and an option whose payload has no element shape
+            // are answered above and read as they stand. Every variant that cannot
+            // hold a type parameter is listed below rather than folded into a `_`
+            // arm, which is what makes this walk total by construction: a new `Ty`
+            // variant stops the match compiling until it is classified here, so no
+            // future variant can be silently left unsubstituted the way `Vec` was.
+            Ty::Assoc(_) | Ty::AssocRef { .. } | Ty::Option { .. } | Ty::Opaque(_) => ty,
+            // `Closure` is one row per closure expression and `Dyn` one trait at
+            // its declaration's parameters (`dyn` of a generic trait is refused
+            // where it is written); `GenVar`/`GenRef` are the checker's own open
+            // variables, settled by unification rather than by an argument's
+            // position. A parameter cannot sit inside any of them.
+            Ty::Bool
+            | Ty::Char
+            | Ty::Int(_)
+            | Ty::Float(_)
+            | Ty::Unit
+            | Ty::Never
+            | Ty::IntVar(_)
+            | Ty::FloatVar(_)
+            | Ty::PrimRef { .. }
+            | Ty::Str
+            | Ty::String
+            | Ty::Const(_)
+            | Ty::GenVar(_)
+            | Ty::GenRef { .. }
+            | Ty::Closure(_)
+            | Ty::FnItem(_)
+            | Ty::Dyn { .. } => ty,
         }
+    }
+
+    /// The element a container holds under an instantiation: `Vec<T>` at
+    /// `T = i64` is `ElemTy::Int(I64)` and `Vec<Wrap<T>>` at the same is the Adt
+    /// instance `Wrap<i64>`. This is the one place an `ElemTy` is rebuilt, and it
+    /// is what makes an element slot total — every container in [`Ty`] that holds
+    /// an element goes through it, so a parameter inside one is reached by the
+    /// same substitution wherever it sits.
+    ///
+    /// The element substitutes through `subst_ty` rather than `subst_shape`
+    /// because a `Wrap<i64>` a shape builds is a `Ty::App` (an open application),
+    /// and `ElemTy` has no element for one: the slot needs the settled instance
+    /// `instantiate` builds, which is the substitution an element already went
+    /// through before this arm existed.
+    fn subst_element(&mut self, store: &mut Store, elem: ElemTy, args: &[Ty]) -> Option<ElemTy> {
+        ElemTy::of(self.subst_ty(store, elem.ty(), args)?)
     }
 
     fn app_id(&mut self, def: DefId, args: Vec<Ty>) -> u32 {
@@ -3894,11 +3982,14 @@ impl Resolution {
             // whose length is still a parameter becomes a concrete array once the
             // value arrives: this is the one place a length becomes a number.
             Ty::ConstParam(index) => args.get(index as usize).copied(),
-            Ty::ArrayParam { elem, param } => match args.get(param as usize).copied() {
-                Some(Ty::Const(len)) => Some(Ty::Array { elem, len }),
-                Some(Ty::ConstParam(index)) => Some(Ty::ArrayParam { elem, param: index }),
-                _ => Some(ty),
-            },
+            Ty::ArrayParam { elem, param } => {
+                let elem = self.subst_element(store, elem, args)?;
+                match args.get(param as usize).copied() {
+                    Some(Ty::Const(len)) => Some(Ty::Array { elem, len }),
+                    Some(Ty::ConstParam(index)) => Some(Ty::ArrayParam { elem, param: index }),
+                    _ => Some(Ty::ArrayParam { elem, param }),
+                }
+            }
             Ty::Adt(def) => {
                 let row = self.instance(def).cloned();
                 match row {
@@ -3981,8 +4072,7 @@ impl Resolution {
             // An option substitutes its payload: `Option<Self::Item>` under
             // an instantiation is the option of the binding, and a binding
             // that is a reference makes it the `OptRef` shape (`&OsStr` has
-            // no element type). Other containers' elements are not
-            // substituted here; no signature names one yet.
+            // no element type).
             Ty::Option { elem } => {
                 let inner = self.subst_ty(store, elem.ty(), args)?;
                 match inner {
@@ -3995,12 +4085,16 @@ impl Resolution {
             // `Option<__ptr<T>>` is an `OptRef` whose pointee is the parameter:
             // instantiating the item substitutes the argument into the pointee
             // the same way, so a settled option-of-address names a settled type.
-            Ty::OptRef { elem: ElemTy::Param(index), mutable } => match self.subst_ty(store, Ty::Param(index), args)? {
-                Ty::Adt(def) => Some(Ty::OptRef { elem: ElemTy::Adt(def), mutable }),
-                Ty::Assoc(id) => Some(Ty::OptRef { elem: ElemTy::Assoc(id), mutable }),
-                Ty::Param(index) => Some(Ty::OptRef { elem: ElemTy::Param(index), mutable }),
-                other => ElemTy::of(other).map(|elem| Ty::OptRef { elem, mutable }),
-            },
+            Ty::OptRef { elem, mutable } => Some(Ty::OptRef { elem: self.subst_element(store, elem, args)?, mutable }),
+            // A container's element is substituted here for the same reason the
+            // shape walk substitutes it: `Vec<T>` at `T = i64` is `Vec<i64>`. This
+            // is also what lets that walk recurse — a `Vec<Wrap<Vec<T>>>` element
+            // is an Adt instance whose own argument is another `Vec`, and
+            // `instantiate` reads that field through this function.
+            Ty::Vec { elem } => Some(Ty::Vec { elem: self.subst_element(store, elem, args)? }),
+            Ty::Array { elem, len } => Some(Ty::Array { elem: self.subst_element(store, elem, args)?, len }),
+            Ty::Slice { elem, mutable } => Some(Ty::Slice { elem: self.subst_element(store, elem, args)?, mutable }),
+            Ty::RawPtr { elem, mutable } => Some(Ty::RawPtr { elem: self.subst_element(store, elem, args)?, mutable }),
             // A tuple substitutes element by element and re-interns, so
             // `fn first<T>(p: (T, u8)) -> T` is one signature per `T`.
             Ty::Tuple(index) => {

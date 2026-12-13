@@ -12796,6 +12796,18 @@ self.is_place(base)
                 self.vars[i as usize].bound = Some(Ty::Float(t));
                 Some(a)
             }
+            // An open generic argument in an element slot binds the way a bare one
+            // does: a callee's `Vec<T>` meets an argument's `Vec<i64>` and `T`
+            // settles on `i64`, which is what makes `fn vec_len<T>(v: Vec<T>)`
+            // called as `vec_len(vec![1i64, 2])` instantiate at `i64` rather than
+            // refuse its argument as `{type parameter}`.
+            (ElemTy::GenVar(i), other) | (other, ElemTy::GenVar(i)) => match self.generic[i as usize].0 {
+                Some(bound) => ElemTy::of(self.unify(bound, other.ty())?).or(Some(other)),
+                None => {
+                    self.generic[i as usize].0 = Some(other.ty());
+                    Some(other)
+                }
+            },
             // Two struct elements are one type when the types are: a call's
             // `Wrap<?0>` and a signature's `Wrap<T>` both stand for `Wrap`, and
             // unifying the arguments is what says so — an instantiation built from
@@ -23024,6 +23036,15 @@ impl Finalize<'_> {
     /// One element after inference: a bound variable's type, or rustc's fallback
     /// for a variable nothing settled.
     fn resolve_elem(&mut self, elem: ElemTy) -> ElemTy {
+        // An element that is still an open generic argument settles on what
+        // unification bound it to, and one nothing bound is E0282 through the
+        // same path a bare `T` takes — the diagnostic and its per-variable dedup
+        // live in `resolve`, so a `Vec<T>` with no argument to read `T` from is
+        // reported once and refused rather than compiled against a guess.
+        if let ElemTy::GenVar(var) = elem {
+            let settled = self.resolve(Ty::GenVar(var));
+            return ElemTy::of(settled).unwrap_or(elem);
+        }
         let fallback = match elem {
             ElemTy::FloatVar(_) => ElemTy::Float(FloatTy::F64),
             ElemTy::IntVar(_) => ElemTy::Int(IntTy::I32),

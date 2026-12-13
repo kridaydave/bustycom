@@ -1008,6 +1008,15 @@ pub enum ElemTy {
     /// exists only in templates; instantiation substitutes the argument, so a
     /// settled `Ty::Option` never carries one.
     Param(u32),
+    /// An open generic argument as an element: what `Vec<T>` becomes at a call
+    /// whose argument types have not been read yet, the same way [`Ty::Param`]
+    /// becomes [`Ty::GenVar`] outside a container. A container holds its element
+    /// by `ElemTy`, which had no open form, so a parameter in an element slot had
+    /// nowhere to go and the slot stayed unsubstituted — every generic call over
+    /// a `Vec`, an array, a slice or a `Option` refused its argument as
+    /// `{type parameter}`. The variable is the checker's (it indexes the same
+    /// `generic` table [`Ty::GenVar`] does) and unification binds it there.
+    GenVar(u32),
 }
 
 impl ElemTy {
@@ -1026,6 +1035,7 @@ impl ElemTy {
             Ty::FloatVar(index) => Some(ElemTy::FloatVar(index)),
             Ty::Assoc(index) => Some(ElemTy::Assoc(index)),
             Ty::Param(index) => Some(ElemTy::Param(index)),
+            Ty::GenVar(index) => Some(ElemTy::GenVar(index)),
             _ => None,
         }
     }
@@ -1044,12 +1054,13 @@ impl ElemTy {
             ElemTy::FloatVar(index) => Ty::FloatVar(index),
             ElemTy::Assoc(index) => Ty::Assoc(index),
             ElemTy::Param(index) => Ty::Param(index),
+            ElemTy::GenVar(index) => Ty::GenVar(index),
         }
     }
 
     /// Whether the checker still has to settle this element.
     pub fn is_open(self) -> bool {
-        matches!(self, ElemTy::IntVar(_) | ElemTy::FloatVar(_) | ElemTy::Param(_))
+        matches!(self, ElemTy::IntVar(_) | ElemTy::FloatVar(_) | ElemTy::Param(_) | ElemTy::GenVar(_))
     }
 
     /// How a diagnostic names the element. A struct's name is the caller's, as
