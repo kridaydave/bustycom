@@ -5060,7 +5060,7 @@ fn comparable_shape(store: &Store, res: &Resolution, ty: Ty) -> bool {
             .is_some_and(|parts| parts.iter().all(|part| comparable_shape(store, res, *part))),
         // `Option<Self::Item>` in a trait signature: the binding the impl supplies
         // is what makes it `Option<u8>`, and that selection is not done here.
-        ElemTy::Assoc(_) | ElemTy::Param(_) | ElemTy::IntVar(_) | ElemTy::FloatVar(_) => false,
+        ElemTy::Assoc(_) | ElemTy::Param(_) | ElemTy::GenVar(_) | ElemTy::IntVar(_) | ElemTy::FloatVar(_) => false,
     };
     match ty {
         Ty::Param(_) | Ty::ParamRef { .. } | Ty::GenVar(_) | Ty::GenRef { .. } => false,
@@ -7744,9 +7744,12 @@ fn classify(attr: &busty_syntax::Attr, shape: Shape<'_>) -> Verdict {
         "test" | "ignore" => Verdict::Honoured,
         "should_panic" => Verdict::Ignored("a panic ends the process and there is no `catch_unwind` to hold it"),
         "bench" => Verdict::Ignored("this build runs no benchmarks"),
-        // A crate-export annotation: one crate is compiled, and nothing outside it
-        // reads the attribute.
-        "macro_export" | "automatically_derived" | "non_exhaustive" | "doc"
+        // A crate-export annotation. `#[macro_export]` is honoured inside the crate:
+        // it puts the macro in the crate root's macro namespace, so a bare `name!()`
+        // reaches it from any module after its definition. The rest decide nothing
+        // outside the crate being compiled.
+        "macro_export" => Verdict::Honoured,
+        "automatically_derived" | "non_exhaustive" | "doc"
         | "allow_internal_unstable" | "rustc_std_internal_symbol" | "rustc_builtin_macro" => {
             Verdict::Ignored("it decides nothing when one crate is compiled on its own")
         }
