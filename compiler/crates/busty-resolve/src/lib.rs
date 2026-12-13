@@ -13445,6 +13445,11 @@ fn register_impl(
     // method the trait never promised. Asked of every trait impl, declared or
     // synthesised: `Hasher`'s splice declares its members like any other trait, and
     // a synthesised row's members are the same table the completeness check reads.
+    //
+    // A name the trait declares as a `const` or a `type` is a member too, and a
+    // method of that name here is a clash between two items rather than a name the
+    // trait never had: rustc reads `type A` and `fn A` in one block as E0201, so
+    // this check leaves it alone rather than claiming the member does not exist.
     if let Some(trait_def) = trait_def {
         if let Some(trait_decl) = res.trait_of(trait_def).cloned() {
             let mut seen: Vec<&str> = Vec::new();
@@ -13454,6 +13459,8 @@ fn register_impl(
                 }
                 seen.push(&method.name);
                 let member = trait_decl.methods.iter().any(|declared| declared.name == method.name)
+                    || trait_decl.consts.iter().any(|(name, _, _)| name == &method.name)
+                    || trait_decl.assoc_types.iter().any(|assoc| assoc.name == method.name)
                     || trait_provided_members(&trait_decl.name).iter().any(|provided| *provided == method.name);
                 if !member {
                     diags.error(
