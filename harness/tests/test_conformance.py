@@ -2397,6 +2397,94 @@ class ShardTest(unittest.TestCase):
         self.assertEqual(problems, [], "a shard was held to the union's cases and the union's rungs")
 
 
+class MergeFlagTest(unittest.TestCase):
+    """`--run --merge` makes a split whole without deciding it against a floor.
+
+    The LLVM backend's two arms are a split whose verdict is
+    `scripts/llvm_arm_verdicts.py`'s and not `conformance/floor.json`'s: the floor
+    is a claim about the native backend's corpus, and an arm's record is a set of
+    rows another script reads. So the merge has to be the same honest union — a
+    case in no shard, a case in two, records of different splits or compilers are
+    refusals — and it has to read no rung and no `origin/master`, because there is
+    no floor here to read.
+    """
+
+    def setUp(self):
+        self.work = tempfile.mkdtemp(prefix="merge-")
+        self.addCleanup(shutil.rmtree, self.work, ignore_errors=True)
+        # The union's own refusals are ShardTest's, so the records come from there
+        # rather than from a second copy of the same fixture.
+        helper = ShardTest("test_a_union_of_shards_is_the_corpus")
+        self.corpus, self.cases, digest = helper.shard_corpus(self.work)
+        helper.corpus, helper.digest = self.corpus, digest
+        self.helper = helper
+
+    def records(self, drop=None):
+        """The two shard records of this fixture, optionally one row short."""
+        held = {category: [case for case in self.cases if case["category"] == category]
+                for category in ("path", "str")}
+        if drop is not None:
+            held[drop["category"]] = [case for case in held[drop["category"]] if case["path"] != drop["path"]]
+        return [self.helper.record(os.path.join(self.work, "0.json"), held["path"], 0, 2),
+                self.helper.record(os.path.join(self.work, "1.json"), held["str"], 1, 2)]
+
+    def run_merge(self, argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = conformance.main(argv)
+        return code, out.getvalue()
+
+    def test_a_merge_is_the_whole_record_and_reads_no_floor(self):
+        # No `--floor` and no `origin/master`: the merge decides nothing, so the
+        # record it prints must not depend on either.
+        code, text = self.run_merge(["--run", "--merge"] + self.records() + ["--corpus", self.corpus])
+        self.assertEqual(code, 0, text)
+        merged = json.loads(text)
+        self.assertNotIn("gate", merged, "a merge that carried a gate block would be a verdict it did not make")
+        self.assertEqual(sorted(row["case"] for row in merged["cases"]),
+                         sorted(case["path"] for case in self.cases))
+        self.assertEqual([block["index"] for block in merged["shards"]], [0, 1],
+                         "the merged record does not say which shard measured what")
+
+    def test_a_merge_that_lost_a_case_is_refused(self):
+        code, text = self.run_merge(["--run", "--merge"] + self.records(drop=self.cases[0])
+                                    + ["--corpus", self.corpus])
+        self.assertEqual(code, 2, "a case in no shard merged as if the corpus were whole")
+        self.assertIn(self.cases[0]["path"], json.loads(text)["problems"][0])
+        self.assertIn("in no shard", json.loads(text)["problems"][0])
+
+    def test_a_merge_without_run_is_refused(self):
+        code, text = self.run_merge(["--merge"] + self.records() + ["--corpus", self.corpus])
+        self.assertEqual(code, 2)
+        self.assertIn("it is a `--run`", json.loads(text)["problems"][0])
+        self.assertIn("--gate --union", json.loads(text)["problems"][0],
+                      "a reader sent from `--merge` to `--gate` is not sent to the union they want")
+
+    def test_a_merge_cannot_also_be_a_shard_or_a_union(self):
+        records = self.records()
+        # The records come before the flag under test: `--merge` takes a list, and an
+        # option in its place is argparse's refusal rather than this one's.
+        code, text = self.run_merge(["--run", "--merge"] + records + ["--shard", "0/2",
+                                                                      "--corpus", self.corpus])
+        self.assertEqual(code, 2)
+        self.assertIn("cannot also be a shard", json.loads(text)["problems"][0])
+        code, text = self.run_merge(["--run", "--merge"] + records + ["--union"] + records
+                                    + ["--corpus", self.corpus])
+        self.assertEqual(code, 2)
+        self.assertIn("`--merge` and `--union` both merge shard records", json.loads(text)["problems"][0])
+
+    def test_a_run_union_points_at_merge(self):
+        code, text = self.run_merge(["--run", "--union"] + self.records() + ["--corpus", self.corpus])
+        self.assertEqual(code, 2)
+        self.assertIn("that is `--merge`", json.loads(text)["problems"][0],
+                      "`--run --union` is refused and the refusal does not name the flag that does this")
+
+    def test_a_page_check_refuses_a_split(self):
+        code, text = self.run_merge(["--check", "--merge"] + self.records() + ["--corpus", self.corpus])
+        self.assertEqual(code, 2)
+        self.assertIn("splits of a measured run", json.loads(text)["problems"][0])
+
+
 if __name__ == "__main__":
     unittest.main()
 
