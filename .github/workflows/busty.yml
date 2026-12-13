@@ -75,6 +75,21 @@ permissions:
   # repository's own workflow runs.
   actions: read
 
+env:
+  # Where a pull-request lane runs. ONE place by design: tonight showed that a worker lane
+  # is a lane the whole repository depends on — when `poopmachine`'s runner went offline,
+  # nothing could merge, because `build`, `in-process` and the required `memory` were all
+  # there and the repair could not get its last lane. So the box has to be a bonus and not a
+  # dependency, and turning it back on is one edit here rather than a re-derivation in four
+  # jobs. The worker form, restored verbatim when the box is trustworthy:
+  #
+  #   PR_LANE_RUNNER: &pr-lane-runner >-
+  #     ${{ github.event_name == 'pull_request' && fromJSON('["self-hosted","poopmachine"]') || 'ubuntu-24.04' }}
+  #
+  # `memory` is not a candidate for the box at all: it grades the 10x block, and a ratio
+  # measured on a laptop is a different claim from one measured on the graded class.
+  PR_LANE_RUNNER: &pr-lane-runner ubuntu-24.04
+
 jobs:
   settle:
     # A landing verifies the tip, not the push it happens to be: a merge queues a full
@@ -185,7 +200,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           WATCH_S: '240'
-          WATCHED: build in-process memory refuse-freshness
+          WATCHED: ''
         shell: bash
         run: |
           set -uo pipefail
@@ -203,6 +218,15 @@ jobs:
                                       or (.status=="completed" and (.conclusion//"")!="skipped"))|.name]|join(","))' \
                 2>/dev/null || echo "unreadable|"
           }
+          if [ -z "$WATCHED" ]; then
+            echo "no pull-request lane runs on the worker: every lane is on \`ubuntu-24.04\`, so an offline box blocks nothing and there is nothing to watch"
+            {
+              echo "### no worker lanes to watch"
+              echo ""
+              echo "Every pull-request lane runs on \`ubuntu-24.04\`. An offline worker cannot block a merge until a lane moves back onto it, and \`PR_LANE_RUNNER\` is that one place."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           started=$(date +%s)
           while :; do
             report=$(classify)
@@ -270,7 +294,7 @@ jobs:
     # for `== 'yes'` and got an empty string, and the E0063 break it should have caught
     # surfaced three minutes later on the next landing instead.
     if: always() && (github.event_name != 'push' || needs.settle.outputs.verify != 'no')
-    runs-on: ${{ github.event_name == 'pull_request' && fromJSON('["self-hosted","poopmachine"]') || 'ubuntu-24.04' }}
+    runs-on: *pr-lane-runner
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -576,6 +600,10 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
+          if [ "$LANE_BUILD" = "failure" ] || [ "$LANE_BUILD" = "cancelled" ]; then
+            echo "the build did not pass ($LANE_BUILD): the run is already red for a real reason, and the lanes behind a red build are skipped by design rather than by accident"
+            exit 0
+          fi
           bad=''
           case "$LANE_BUILD" in success|failure|cancelled) ;; *) bad="$bad build=$LANE_BUILD" ;; esac
           case "$LANE_SELFTEST" in success|failure|cancelled) ;; *) bad="$bad selftest=$LANE_SELFTEST" ;; esac
@@ -626,7 +654,7 @@ jobs:
     # A pull request runs on `poopmachine` for the same reason `build` does: a warm disk
     # and a runner nobody else is queued behind.
     if: github.event_name == 'pull_request' && github.event.action != 'labeled' && github.event.action != 'unlabeled'
-    runs-on: ${{ github.event_name == 'pull_request' && fromJSON('["self-hosted","poopmachine"]') || 'ubuntu-24.04' }}
+    runs-on: *pr-lane-runner
     # The cold `--features llvm` build links `libLLVM-23`, then one corpus run.
     timeout-minutes: 30
     # `direct` is the in-process assembler, no helper involved; `helper` is the same
@@ -1701,7 +1729,7 @@ jobs:
     # measurement, and the box is where it must not be debugged. The full four-rung
     # ladder on master needs a memory ceiling the box does not have either.
     needs: build
-    runs-on: ${{ github.event_name == 'pull_request' && fromJSON('["self-hosted","poopmachine"]') || 'ubuntu-24.04' }}
+    runs-on: *pr-lane-runner
     permissions:
       contents: read
       # The link-path row is posted on the pull request from this job now.
@@ -2666,7 +2694,7 @@ jobs:
     # touch the floor or the scoreboard: `scripts/conformance.py --gate` is still
     # the gate, and a row nobody declared is still the gate's business.
     if: github.event_name == 'pull_request'
-    runs-on: ${{ github.event_name == 'pull_request' && fromJSON('["self-hosted","poopmachine"]') || 'ubuntu-24.04' }}
+    runs-on: *pr-lane-runner
     # The build is the only slow part and it only happens when a `refuse` row is in
     # the diff. Generous, because a cold compiler build on a shared runner is not a
     # measurement and must not be a flake.
