@@ -15941,13 +15941,11 @@ self.is_place(base)
     ///   (`BUST-282`), so nothing frees its buffer;
     /// - a `Box<T>` — recurse into the pointee: a `Box` the release can free, but a
     ///   `String` behind one it cannot;
-    /// - a raw `__ptr<T>` field — the release frees the address and never runs the
-    ///   payload's destructor, which is what `OnceLock<String>` is: with a set
-    ///   payload it leaks 560 bytes (480 direct, 80 indirect) in 20 blocks. A
-    ///   shipped handle whose own glue *does* release its payload (`Arc`, `Rc`,
-    ///   `Mutex`: the glue reaches the payload and releases it) answers `false` here,
-    ///   which is why `LinkedList<Arc<String>>` and `LinkedList<Mutex<String>>` are
-    ///   admitted and `LinkedList<OnceLock<String>>` is not;
+    /// - a raw `__ptr<T>` field — a bare one is an owner nothing runs a destructor
+    ///   for, which is a `MutexGuard`'s borrow and a handle that has not been
+    ///   measured yet. The four shipped handles whose glue *does* reach the payload
+    ///   and release it (`Arc`, `Rc`, `Mutex`, `OnceLock`) answer `false` here
+    ///   instead, each measured at `0 bytes in use at exit`;
     /// - an `Adt` field, an `Option`, a `Vec`, an array, a slice, a tuple — all
     ///   delegate to this same function rather than deciding for themselves.
     ///
@@ -15993,17 +15991,24 @@ self.is_place(base)
     }
 
     /// The shipped handles whose release runs the payload's own destructor and frees
-    /// the block: the two reference counts and the lock. `Mutex` belongs with them —
-    /// measured on `f8513c66`, `LinkedList<Mutex<String>>` and
-    /// `LinkedList<Mutex<Vec<u8>>>` both release everything (`0 bytes in use at
-    /// exit`). `OnceLock` is the one that does not: with a set payload it leaks 560
-    /// bytes (480 direct, 80 indirect) in 20 blocks, so it stays out of this set and
-    /// an element of one is refused.
+    /// the block. All four measured, and every one of them by a list that emptied:
+    /// `LinkedList<Mutex<String>>`, `LinkedList<Mutex<Vec<u8>>>`,
+    /// `LinkedList<OnceLock<String>>` with a set payload and `LinkedList<Arc<String>>`
+    /// each end at `0 bytes in use at exit` (valgrind, master `1ede64bd`). Two of them
+    /// have not always: `Mutex` leaked 2,400 bytes in 100 blocks and a set `OnceLock`
+    /// 560 bytes in 20 through these paths, which is why this is a measured set and
+    /// not a guess about what a handle's name implies.
+    ///
+    /// A kind outside it — `MutexGuard`, whose `__ptr` is a borrow — is walked like any
+    /// other aggregate, and its pointer field refuses.
     fn release_runs_the_payload(&self, def: busty_store::DefId) -> bool {
         matches!(
             self.res.builtin_kind(def).map(|(kind, _)| kind),
             Some(
-                busty_store::BuiltinKind::Arc | busty_store::BuiltinKind::Rc | busty_store::BuiltinKind::Mutex
+                busty_store::BuiltinKind::Arc
+                    | busty_store::BuiltinKind::Rc
+                    | busty_store::BuiltinKind::Mutex
+                    | busty_store::BuiltinKind::OnceLock
             )
         )
     }

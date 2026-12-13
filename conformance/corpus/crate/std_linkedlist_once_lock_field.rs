@@ -1,15 +1,14 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = "0\n"
 // exit = 0
 //
-// `OnceLock<T>` is the same shape as `Mutex<T>` — a `__ptr<T>` field behind a struct —
-// and it is the one whose release does not reach the payload: with a set payload it
-// loses **560 bytes (480 direct, 80 indirect) in 20 blocks**, measured on this head.
-// So the pointer arm of the element predicate still has a live row: a handle is
-// admitted when *its own* release reaches the payload (`Arc`, `Rc`, `Mutex`) and
-// refused when it does not. The stdout is what rustc prints for the day that release
-// learns to.
+// `OnceLock<T>` is a `__ptr<T>` field like `Mutex<T>`, and it was the last handle
+// whose release did not reach its payload: with a set payload this row measured 560
+// bytes (480 direct, 80 indirect) lost in 20 blocks, and master `1ede64bd` releases it
+// — `0 bytes in use at exit` on master's own compiler and on this head. So the row is
+// promoted with rustc's bytes. Kept as a `pass` rather than deleted because it is the
+// spelling that says a handle's release is a measurement, not an assumption: `Mutex`
+// and `OnceLock` each leaked here before their release learned to reach the payload.
 // ---
 use std::collections::LinkedList;
 use std::sync::OnceLock;
