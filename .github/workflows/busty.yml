@@ -1324,7 +1324,8 @@ jobs:
           echo "head-to-head sweep: tiers \`$HEAD_TIERS\`, portable \`$PORTABLE_RUNGS\`, reps $REPS, warmup $WARMUP" \
             > memory/head-to-head/sweep.md
           cat memory/head-to-head/sweep.md >> "$GITHUB_STEP_SUMMARY"
-          ./scripts/head_to_head.py --tiers "$HEAD_TIERS" --portable "$PORTABLE_RUNGS" \
+          ./scripts/head_to_head.py --bustc "$PWD/compiler/target/release/bustc" \
+            --tiers "$HEAD_TIERS" --portable "$PORTABLE_RUNGS" \
             --reps "$REPS" --warmup "$WARMUP" --out memory/head-to-head --text \
             --budget-s 5400 --input-timeout 1800 \
             | tee memory/head-to-head/stdout.txt
@@ -1372,7 +1373,8 @@ jobs:
           # ladder itself measured every rung and wrote its JSON, which is a red
           # step on a good measurement.
           mkdir -p memory/scaling
-          ./scripts/head_to_head.py --tiers "" --portable "$SCALING_RUNGS" \
+          ./scripts/head_to_head.py --bustc "$PWD/compiler/target/release/bustc" \
+            --tiers "" --portable "$SCALING_RUNGS" \
             --reps 2 --warmup 1 --attribution --out memory/scaling --text \
             | tee memory/scaling/stdout.txt
           cat memory/scaling/summary.md >> "$GITHUB_STEP_SUMMARY"

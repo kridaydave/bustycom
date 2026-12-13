@@ -481,6 +481,30 @@ class TheRenderedRow(unittest.TestCase):
         self.assertIn("tree rustc, bustc", header)
 
 
+class TheCompilerIsNamed(unittest.TestCase):
+    """No silent default: a published sweep has to say which compiler it measured.
+
+    `--bustc` defaulted to `compiler/target/debug/bustc`, and two of the four CI calls
+    passed nothing, so the `memory/head-to-head` block -- the one a reader screenshots --
+    was a debug emitter: whole-tree 6.49x on `hello` where the gate, naming the release
+    binary, read 6.69x. A default that picks one silently is how that survived a year of
+    green runs; no default at all cannot.
+    """
+
+    def test_the_flag_is_required(self):
+        with self.assertRaises(SystemExit) as raised:
+            h2h.main(["--tiers", "10k"])
+        self.assertEqual(raised.exception.code, 2, "a missing compiler is a usage error")
+
+    def test_every_workflow_call_names_a_compiler(self):
+        with open(os.path.join(ROOT, ".github", "workflows", "busty.yml")) as f:
+            lines = f.read().replace("\\\n", " ").splitlines()
+        calls = [line.strip() for line in lines if "./scripts/head_to_head.py" in line]
+        self.assertTrue(calls, "the workflow no longer runs the sweep")
+        for call in calls:
+            self.assertIn("--bustc", call, "a published sweep without a named compiler: %r" % call[:120])
+
+
 class LaneWiring(unittest.TestCase):
     def test_the_gate_runs_in_the_lane_every_merge_waits_on(self):
         with open(LANES) as f:

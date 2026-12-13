@@ -126,10 +126,16 @@ named diagnostic, or was stopped at a named wall; 2 when an input produced
 neither (or rustc failed on it); 3 when the wall budget ran out; 4 when `bustc`
 is missing -- nothing measured.
 
-  ./scripts/head_to_head.py --tiers 10k,100k --text
-  ./scripts/head_to_head.py --portable 2k,20k --reps 5 --compact
-  ./scripts/head_to_head.py --bins hello --tiers 10k --reps 3 --text
-  ./scripts/head_to_head.py --tiers 10k --bustc compiler/target/debug/bustc
+  ./scripts/head_to_head.py --bustc compiler/target/release/bustc --tiers 10k,100k --text
+  ./scripts/head_to_head.py --bustc compiler/target/release/bustc --portable 2k,20k --reps 5
+  ./scripts/head_to_head.py --bustc compiler/target/release/bustc --bins hello --tiers 10k
+  ./scripts/head_to_head.py --bustc compiler/target/debug/bustc --tiers 10k
+
+`--bustc` is required and there is no default. It used to default to the debug build,
+and because two of the four CI calls passed nothing, the block published as the
+head-to-head sweep was a debug emitter -- whole-tree 6.49x where the gate, on the release
+binary, read 6.69x. A default that silently picks one is how that survived; an error that
+says `pass --bustc` cannot.
 """
 
 import argparse
@@ -148,7 +154,10 @@ sys.path.insert(0, ROOT)
 from harness.core import exec as ex  # noqa: E402
 from harness.core import fixture, host, util  # noqa: E402
 
-BUSTC = os.path.join(ROOT, "compiler", "target", "debug", "bustc")
+# The debug build, named rather than defaulted to. `head_to_head` has no default for
+# `--bustc`; the two instruments that import this (`shape_peak`, `phase_peak`) measure
+# the debug profile on purpose and say so at their own argument.
+DEBUG_BUSTC = os.path.join(ROOT, "compiler", "target", "debug", "bustc")
 # The cargo profile the measured binary was built with, read off its path: a
 # release build's peak is not a debug build's, and a payload that called both
 # "debug" would let two slopes be read as one number.
@@ -1409,7 +1418,9 @@ def main(argv=None):
                     help="comma-separated line counts for portable crates; empty to skip")
     ap.add_argument("--reps", type=int, default=3, help="measured reps per arm (default 3)")
     ap.add_argument("--warmup", type=int, default=1, help="warmup reps per arm (default 1)")
-    ap.add_argument("--bustc", default=BUSTC, help="the compiler under test")
+    ap.add_argument("--bustc", required=True,
+                    help="the compiler under test, by absolute path: there is no default, "
+                         "because a silent one published a debug build as the sweep")
     # Under `memory/`, which is gitignored: a local run never dirties the tree, and
     # it lands where the CI lane puts it.
     ap.add_argument("--out", default="memory/head-to-head")
