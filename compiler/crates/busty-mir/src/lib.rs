@@ -1665,6 +1665,12 @@ impl Builder<'_> {
         self.switch_to(drop_bb);
         let payload = self.temp(payload_ty);
         self.assign(payload, Rvalue::OptionPayload(Operand::Copy(local)));
+        // The option is given up from the moment its payload's release starts, so a
+        // panic inside that release unwinds past a flag that already says so. The
+        // payload has its own drop plan — the copy this reads carries the same
+        // pointer, and the release that panics is resumed from there, not re-entered
+        // by the frame's entry for the option.
+        self.assign(flag, Rvalue::Use(Operand::Bool(false)));
         self.drop_value(payload, payload_ty);
         self.terminate(Terminator::Goto(join_bb));
         self.switch_to(join_bb);
