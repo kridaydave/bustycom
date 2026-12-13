@@ -1259,3 +1259,41 @@ fn an_index_of_a_temporary_reads_the_element_and_releases_it() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A borrow of an array literal is a place: the literal takes a slot whether or not the
+/// position names a slice, so `(&[10, 20, 30])[1]` reads it inside the statement and a
+/// `let` binding keeps it for the block. The slot is never dropped, so an element that owns heap
+/// memory keeps the refusal it had — the gate is ownership, not depth.
+#[test]
+fn a_borrow_of_an_array_temporary_is_a_place() {
+    let dir = scratch("borrow-temp");
+    let build = |name: &str, source: &str| {
+        std::fs::write(dir.join(format!("{name}.rs")), source).expect("a source file");
+        let output = Command::new(bustc())
+            .current_dir(&dir)
+            .args(["--crate-name", name, "--edition=2024", "--crate-type", "bin", "--emit=link", "-o"])
+            .arg(name)
+            .arg(format!("{name}.rs"))
+            .output()
+            .expect("bustc runs");
+        (output.status.code(), String::from_utf8_lossy(&output.stderr).into_owned())
+    };
+
+    let (code, text) = build(
+        "places",
+        "fn main() {\n    let bound = &[10, 20, 30];\n    let annotated: &[i64; 3] = &[10, 20, 30];\n    let slice: &[i64] = &[10, 20, 30];\n    println!(\"{} {} {} {}\", bound[1], annotated[1], slice[2], (&[10, 20, 30])[1]);\n}\n",
+    );
+    assert_eq!(code, Some(0), "a borrow of an array temporary is a place: {text}");
+    let ran = Command::new(dir.join("places")).output().expect("the produced binary runs");
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), "20 20 30 20\n");
+
+    // The slot is never dropped, so the elements must own nothing.
+    let (code, text) = build(
+        "owning",
+        "fn main() {\n    let r = &[String::from(\"a\")];\n    println!(\"{}\", r.len());\n}\n",
+    );
+    assert_eq!(code, Some(1), "an owning element keeps the refusal: {text}");
+    assert!(text.contains("whose elements own heap memory"), "{text}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
