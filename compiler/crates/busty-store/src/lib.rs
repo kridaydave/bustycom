@@ -699,6 +699,10 @@ pub struct Prelude {
     pub os_str: DefId,
     pub path: DefId,
     pub path_buf: DefId,
+    /// `std::ffi::CString`: its `as_bytes`/`to_bytes` answer a `&[u8]`, which
+    /// no signature in the prelude can spell, so the checker reads them off the
+    /// value's own buffer the way it reads `OsStr::as_encoded_bytes`.
+    pub cstring: DefId,
     /// `core::mem::MaybeUninit`: its `as_ptr`/`as_mut_ptr` are read by the
     /// checker as the address of its one field, because a `*const T` over a
     /// type parameter is a shape no signature in the prelude can spell.

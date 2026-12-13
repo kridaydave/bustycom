@@ -3560,15 +3560,22 @@ impl<'a> Checker<'a> {
                 if left != right || left_args.len() != right_args.len() {
                     return None;
                 }
+                let mut joined = Vec::with_capacity(left_args.len());
                 for (one, other) in left_args.iter().zip(right_args.iter()) {
-                    self.unify(*one, *other)?;
+                    joined.push(self.unify(*one, *other)?);
                 }
                 // The specialised def is the spelling the rest of the checker
                 // substitutes through, so it is the answer: an applied row keeps
                 // its arguments too, but nothing rewrites through it, and
                 // answering it left `make::<T>`'s payload holding the parameter
-                // it was supposed to have replaced.
-                Some(Ty::Adt(a))
+                // it was supposed to have replaced. It is the def **at the joined
+                // arguments**, not the def as it was handed: the applied side may
+                // have settled arguments the specialised def was built before
+                // (`Wrap<?0>` beside `Wrap<i64>`), and answering `Wrap<?0>` is
+                // what made an `i64` literal be built into a four-byte field —
+                // a wrong value, since the enclosing type names `Wrap<i64>` while
+                // the value built into it names the open clone.
+                self.reinstantiate(left, a, &joined)
             }
             // Two tuples agree when their members do, and the joined tuple is a
             // row of the joined members: a member spelled two ways — `Result`
@@ -3832,7 +3839,9 @@ impl<'a> Checker<'a> {
                 // type it started as. `String: AsRef<[u8]>` too, and only that
                 // bound puts the view in reach.
                 if self.bytes_view_param
-                    && (self.representative(ty) == Ty::String || self.is_text_ty(ty))
+                    && (self.representative(ty) == Ty::String
+                        || self.is_text_ty(ty)
+                        || matches!(self.representative(ty), Ty::Vec { elem } if elem == ElemTy::Int(IntTy::U8)))
                     && matches!(
                         self.representative(expected),
                         Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false }
@@ -8427,6 +8436,35 @@ self.is_place(base)
                     return Ok(TExpr { ty: expected, ..view });
                 }
             }
+            // A `Vec<u8>` where rustc writes `Into<Vec<u8>>` — `CString::new`'s
+            // one parameter: the vector's own bytes for the length of the call,
+            // which is a view of the receiver's place, never a copy. `fs::write`'s
+            // `AsRef<[u8]>` never meets one, so the mark is per call and this arm
+            // is reached only where a caller may pass a buffer.
+            if matches!(self.representative(found.ty), Ty::Vec { elem } if elem == ElemTy::Int(IntTy::U8)) {
+                let place = match &found.kind {
+                    TExprKind::Local(local) => Some(TPlace { local: *local, projections: Vec::new() }),
+                    TExprKind::Read { place } => Some(place.clone()),
+                    _ => None,
+                };
+                match place {
+                    Some(base) => {
+                        return Ok(TExpr {
+                            ty: expected,
+                            span,
+                            kind: TExprKind::SliceRange { base, start: None, end: None, inclusive: false, elem: ElemTy::Int(IntTy::U8) },
+                        });
+                    }
+                    None => {
+                        refusal(
+                            self.diags,
+                            span,
+                            "a `Vec<u8>` passed where a byte view is wanted that is not a place (the view would outlive it)",
+                        );
+                        return Err(());
+                    }
+                }
+            }
         }
         if self.representative(expected) == Ty::Str {
             if let Some(view) = self.text_view(span, found.clone()) {
@@ -9414,7 +9452,10 @@ self.is_place(base)
         }
         let inst = self.instance_of(&method, self_ty, span);
         let sig = self.shape_of_sig(&method.sig, &inst);
-        let checked = self.check_args(&sig, args, span, &[], None)?;
+        // The def is known here, so a parameter marked as a byte view (`CString::new`'s
+        // `Into<Vec<u8>>`) is reachable: `None` would drop the mark for every
+        // associated function written through its type path.
+        let checked = self.check_args(&sig, args, span, &[], Some(method.def))?;
         self.check_own_bounds(&method, &inst, span)?;
         if let Some(id) = self.res.builtins.methods.get(&method.def).copied() {
             return Ok(TExpr { ty: sig.ret, span, kind: TExprKind::Intrinsic { id, receiver: None, args: checked } });
@@ -10708,6 +10749,62 @@ self.is_place(base)
                         let borrowed = Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false };
                         let ty = self.expect(span, borrowed, expected)?;
                         return Ok(TExpr { ty, span, kind: TExprKind::StringView { base, bytes: true } });
+                    }
+                }
+            }
+        }
+        // `CString::as_bytes` / `to_bytes`: the payload as a `&[u8]`, which no
+        // signature in the prelude can spell — a slice return is refused at
+        // registration beside a bare reference return — so the checker reads them
+        // off the value's own buffer, as it reads `OsStr::as_encoded_bytes`. The
+        // vector's live bytes are the payload (the payload's NUL sits in its spare
+        // capacity), so the view is the whole vector, taken of the receiver's
+        // place because a view of a temporary would outlive it.
+        if matches!(name, "as_bytes" | "to_bytes") && args.is_empty() {
+            if let Some(prelude) = self.store.prelude {
+                if prelude.cstring != 0 && matches!(base_ty, Ty::Adt(def) if def == prelude.cstring) {
+                    let view_place = match &receiver_expr.kind {
+                        TExprKind::Local(local) => {
+                            let mut place = TPlace { local: *local, projections: Vec::new() };
+                            if matches!(self.representative(receiver_expr.ty), Ty::Ref { .. }) {
+                                place.projections.push(TProjection::Deref);
+                            }
+                            place.projections.push(TProjection::Field(0));
+                            Some(place)
+                        }
+                        TExprKind::Read { place } => {
+                            let mut place = place.clone();
+                            if matches!(self.representative(receiver_expr.ty), Ty::Ref { .. }) {
+                                place.projections.push(TProjection::Deref);
+                            }
+                            place.projections.push(TProjection::Field(0));
+                            Some(place)
+                        }
+                        TExprKind::Borrow { place, .. } => {
+                            let mut place = place.clone();
+                            place.projections.push(TProjection::Field(0));
+                            Some(place)
+                        }
+                        _ => None,
+                    };
+                    match view_place {
+                        Some(base) => {
+                            let elem = ElemTy::Int(IntTy::U8);
+                            let ty = self.expect(span, Ty::Slice { elem, mutable: false }, expected)?;
+                            return Ok(TExpr {
+                                ty,
+                                span,
+                                kind: TExprKind::SliceRange { base, start: None, end: None, inclusive: false, elem },
+                            });
+                        }
+                        None => {
+                            refusal(
+                                self.diags,
+                                span,
+                                &format!("`{name}` on a `CString` that is not a place (the view would outlive it)"),
+                            );
+                            return Err(());
+                        }
                     }
                 }
             }
@@ -12658,6 +12755,33 @@ self.is_place(base)
             }
         }
         Some(elem)
+    }
+
+    /// The instance a template names at the arguments two sides of a unification
+    /// agreed on. `def` is an instance the checker already holds — a signature's
+    /// `Option<Wrap<T>>` at the arguments a call supplied, or a field type
+    /// substituted while those arguments were still open — and the arguments in
+    /// its row may be the inference variables they later settled from. Answering
+    /// with `def` as it stands leaves a body naming an instance that is still
+    /// open: the value built at the settled width is written into the field
+    /// laid out at the fallback width, and the program prints a different number.
+    ///
+    /// So the arguments are settled first and the answer is the interned instance
+    /// at the arguments the two sides now name — the same `def` when nothing
+    /// settled, since instantiations are interned by their template and arguments.
+    fn reinstantiate(&mut self, template: DefId, def: DefId, args: &[Ty]) -> Option<Ty> {
+        let settled: Vec<Ty> = args.iter().map(|arg| self.representative(*arg)).collect();
+        // The row's own argument list is what every later phase lays out, so an
+        // instance whose arguments have settled *into* other types still names the
+        // variables it was built with: it is a different instance, not this one.
+        let already = self
+            .res
+            .instance(def)
+            .is_some_and(|row: &busty_resolve::InstRow| row.template == template && row.args.iter().copied().eq(settled.iter().copied()));
+        if already {
+            return Some(Ty::Adt(def));
+        }
+        self.res.instantiate(self.store, template, &settled).map(Ty::Adt)
     }
 
     /// Unify two array or slice elements, binding an open one to what it meets.
@@ -16536,7 +16660,29 @@ self.is_place(base)
             return Err(());
         };
         let value = self.check_expr(&args[0], Some(elem.ty()))?;
+        // The payload is the value's own type. `elem` is the expected element,
+        // and an expected element can be an instance the enclosing type was
+        // substituted with before this value settled its arguments — `Wrap<?0>`
+        // for a field declared `Wrap<U>`. Recording that instance while the value
+        // is a `Wrap<i64>` builds one into the other.
+        let elem = self.payload_at_value(elem, value.ty);
         Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::Some(Box::new(value)) })
+    }
+
+    /// The option payload a checked value actually is: the expected element when
+    /// the two name different templates, and the instance at the value's own
+    /// arguments when they name the same one.
+    fn payload_at_value(&mut self, elem: ElemTy, value: Ty) -> ElemTy {
+        let ElemTy::Adt(def) = elem else { return elem };
+        let Some(template) = self.res.instance(def).map(|row| row.template) else { return elem };
+        let Some((named, args)) = self.res.decompose(self.representative(value)) else { return elem };
+        if named != template {
+            return elem;
+        }
+        match self.reinstantiate(template, def, &args) {
+            Some(Ty::Adt(clone)) => ElemTy::Adt(clone),
+            _ => elem,
+        }
     }
 
     /// `None`: its payload's type is the expected option's.
@@ -22969,16 +23115,30 @@ impl Finalize<'_> {
     /// the operation then wraps or traps at run time, which is what this build
     /// does with a value it cannot fold.
     fn lint(&mut self, level: busty_diag::LintLevel, code: Code, span: Span, message: String) {
-        match level {
+        self.lint_with_label(level, code, span, message, String::new())
+    }
+
+    /// [`Checker::lint`] carrying rustc's label as well as its sentence.
+    ///
+    /// rustc puts the file, line and column under the sentence and the operand that
+    /// decided the verdict in the label beside the snippet — `attempt to divide
+    /// `1_i64` by zero`. This build prints no snippet, so a label's text is printed
+    /// as `= label: …`, which is the only place the operand can appear once the
+    /// message itself is rustc's own sentence rather than that sentence plus an
+    /// explanation of it.
+    fn lint_with_label(&mut self, level: busty_diag::LintLevel, code: Code, span: Span, message: String, label: String) {
+        let mut diagnostic = match level {
             busty_diag::LintLevel::Deny | busty_diag::LintLevel::Forbid => {
-                self.diags.error(code, span, message);
                 self.ok = false;
+                busty_diag::Diagnostic::error(code, span, message)
             }
-            busty_diag::LintLevel::Warn => {
-                self.diags.push(busty_diag::Diagnostic::warning(Some(code), span, message))
-            }
-            busty_diag::LintLevel::Allow => {}
+            busty_diag::LintLevel::Warn => busty_diag::Diagnostic::warning(Some(code), span, message),
+            busty_diag::LintLevel::Allow => return,
+        };
+        if let Some(first) = diagnostic.labels.first_mut() {
+            first.message = label;
         }
+        self.diags.push(diagnostic);
     }
 
     /// Whether a block cannot complete: one of its statements cannot complete, or
@@ -23537,23 +23697,42 @@ impl Finalize<'_> {
                             }
                             BinOp::Div | BinOp::Rem => {
                                 let Ty::Int(int) = expr.ty else { unreachable!() };
+                                // rustc's sentence and rustc's label, measured on
+                                // 1.99: the message is the same for every operand and
+                                // the label is where the operand is named.
+                                let panic_sentence = "this operation will panic at runtime".to_owned();
                                 if rhs == 0 {
-                                    self.lint(
+                                    let label = match op {
+                                        BinOp::Rem => format!(
+                                            "attempt to calculate the remainder of `{lhs}_{}` with a divisor of zero",
+                                            int.name()
+                                        ),
+                                        _ => format!("attempt to divide `{lhs}_{}` by zero", int.name()),
+                                    };
+                                    self.lint_with_label(
                                         self.lints.unconditional_panic,
                                         Code::LITERAL_OUT_OF_RANGE,
                                         expr.span,
-                                        "this operation will panic at runtime: a constant is divided by zero".to_owned(),
+                                        panic_sentence,
+                                        label,
                                     );
                                 } else if lhs == int.min() && rhs == -1 {
                                     // The one quotient and remainder that do not
                                     // fit: rustc's `unconditional_panic`, and
                                     // here the CPU's SIGFPE at run time.
-                                    let message = format!(
-                                        "this operation will panic at runtime: `{}::MIN {} -1` overflows",
+                                    let label = format!(
+                                        "attempt to compute `{}::MIN {} -1_{}`, which would overflow",
                                         int.name(),
-                                        op.symbol()
+                                        op.symbol(),
+                                        int.name()
                                     );
-                                    self.lint(self.lints.unconditional_panic, Code::LITERAL_OUT_OF_RANGE, expr.span, message);
+                                    self.lint_with_label(
+                                        self.lints.unconditional_panic,
+                                        Code::LITERAL_OUT_OF_RANGE,
+                                        expr.span,
+                                        panic_sentence,
+                                        label,
+                                    );
                                 }
                             }
                             _ => {}

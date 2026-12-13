@@ -1177,8 +1177,21 @@ pub struct Resolution {
     pub infinite: Option<DefId>,
     /// An instantiation whose field is a projection over a parameter that its
     /// arguments left bound to nothing: the template has no size there, and the
-    /// layout is refused by name rather than laid out as zero bytes.
+    /// layout is refused by name rather than laid out at the width an unsettled
+    /// projection reads as.
     pub stuck_projection: Option<DefId>,
+    /// Instantiations built while reading declarations, before the impls that
+    /// bind their projections exist: their fields are substituted again once the
+    /// bindings are in, and the layouts follow from that answer.
+    pub pending_layouts: Vec<(DefId, DefId, Vec<Ty>)>,
+    /// Whether the impls that bind associated types have been read. A projection
+    /// that is still open before this point may yet be bound; after it, an
+    /// instantiation that still carries one is one nothing binds.
+    pub impls_read: bool,
+    /// Where a declaration-time instantiation was written: the field or the
+    /// signature that named it, so a refusal about it can point there once the
+    /// impls are in and the answer is known.
+    pub pending_sites: HashMap<DefId, Span>,
     /// The standard library items this build implements itself, by the path the
     /// prelude declares them at.
     pub builtin: Builtins,
@@ -3943,11 +3956,15 @@ impl Resolution {
             // load and a store of that scalar, so dropping this case made every
             // `&mut T` generic item unusable for the type a program is most likely
             // to pass it.
-            Ty::ParamRef { index, mutable } => match args.get(index as usize).copied()? {
-                Ty::Adt(def) => Some(Ty::Ref { def, mutable }),
-                Ty::App(id) => Some(Ty::AppRef { app: id, mutable }),
-                Ty::Param(index) => Some(Ty::ParamRef { index, mutable }),
-                other => ElemTy::of(other).map(|elem| Ty::PrimRef { elem, mutable }),
+            // `&U` at `U = String` or `U = Vec<u8>`: the reference is the `RefTo`
+            // row a written `&String` resolves to, which is what `register_impl`
+            // already builds for a `&self` receiver on a builtin. It used to answer
+            // `None` — the instantiation failed and the caller reported a definition
+            // that "is not a function or a type this build instantiates" about a
+            // call the program wrote correctly.
+            Ty::ParamRef { index, mutable } => {
+                let arg = args.get(index as usize).copied()?;
+                referenced(store, arg, mutable)
             },
             // `fn(T) -> T` under an instantiation is a different signature, so it
             // is substituted inside and interned as its own row. A closure and a
@@ -4195,13 +4212,23 @@ impl Resolution {
                 // template stays declared and the instantiation is refused where
                 // it was asked for.
                 let settled_args = args.iter().all(|arg| self.is_closed(*arg));
-                if settled_args && variants.iter().any(|variant| variant.fields.iter().any(|field| names_projection(store, self, field.ty))) {
+                let stuck = settled_args && variants.iter().any(|variant| variant.fields.iter().any(|field| names_projection(store, self, field.ty)));
+                // A field or a signature that names a closed instantiation is
+                // resolved in the declaration pass, before the impls that bind the
+                // projection are read: the instantiation is built now and its
+                // fields are substituted again once the bindings exist. A layout
+                // would be a guess until then, so none is pushed for it.
+                if stuck && self.impls_read {
                     self.stuck_projection = Some(template);
                     return None;
                 }
                 let def = store.add_def(DefRow { sig: 0, ..row });
                 let adt = AdtDef { variants, ..adt };
-                self.layouts.push(def, layout_from_adt(&adt));
+                if stuck {
+                    self.pending_layouts.push((def, template, args.to_vec()));
+                } else {
+                    self.layouts.push(def, layout_from_adt(&adt));
+                }
                 self.adts.push(def, adt);
                 def
             }
@@ -7334,6 +7361,9 @@ pub fn register(
         building: Vec::new(),
         infinite: None,
         stuck_projection: None,
+        pending_layouts: Vec::new(),
+        impls_read: false,
+        pending_sites: HashMap::new(),
         builtin: Builtins::default(),
         extern_symbols: Vec::new(),
         ambiguous: Vec::new(),
@@ -7920,6 +7950,80 @@ pub fn register(
     // Every type's layout, now that every field has one. Nothing before this point
     // needs it: an impl's self type and its methods' signatures name types, and only
     // a `Copy` check, the zero-sized-use check and the backend lay one out.
+    // The impls that bind associated types are read, so an instantiation built
+    // while the declarations were being read can be substituted again: a field
+    // that named `T::Buffer` while `T` stood for `u8` now names what the impl
+    // bound it to. A projection that survives this is one nothing binds, and it is
+    // refused by name rather than sized at the width of an open type.
+    res.impls_read = true;
+    for (clone, template, args) in std::mem::take(&mut res.pending_layouts) {
+        let Some(adt) = res.adt(template).cloned() else { continue };
+        let site = res.pending_sites.get(&clone).copied().unwrap_or(Span::DUMMY);
+        // The template's bounds are obligations here exactly as they are at a
+        // call: `Holder<u64>` written as a signature names an instantiation whose
+        // argument does not implement `Sealed`, and rustc answers `E0277` at the
+        // place it was written rather than at the projection that cannot settle.
+        let params = res.params(template).to_vec();
+        let broken = res.broken_bounds(template, &args).into_iter().find(|(arg, bound, _)| {
+            let copy = res.trait_of(*bound).is_some_and(|decl| decl.builtin && decl.name == "Copy");
+            !copy || !res.copy_holds(store, *arg)
+        });
+        if let Some((arg, bound, bound_args)) = broken {
+            let trait_name = res.bound_name(bound, &bound_args, &params);
+            let arg_name = res.ty_name(arg);
+            diags.error(
+                Code::TRAIT_NOT_IMPLEMENTED,
+                site,
+                format!("the trait bound `{arg_name}: {trait_name}` is not satisfied"),
+            );
+            continue;
+        }
+        let mut variants = Vec::with_capacity(adt.variants.len());
+        for variant in &adt.variants {
+            let mut fields = Vec::with_capacity(variant.fields.len());
+            for field in &variant.fields {
+                match res.subst_ty(store, field.ty, &args) {
+                    Some(ty) => fields.push(FieldDef { ty, ..field.clone() }),
+                    None => {
+                        diags.error(
+                            Code::UNSUPPORTED,
+                            field.span,
+                            format!(
+                                "an instantiation of `{}` whose field is an associated type nothing binds: its layout is only known once the projection is settled, and this build refuses rather than read an open type as its width",
+                                adt.name
+                            ),
+                        );
+                        continue;
+                    }
+                }
+            }
+            variants.push(VariantDef { fields, ..variant.clone() });
+        }
+        let repaired = AdtDef { variants, ..adt };
+        // The span is the field's, not the instantiation's: a refusal that cannot
+        // say where it happens sends a reader to the whole file.
+        if let Some(_unbound) = repaired
+            .variants
+            .iter()
+            .flat_map(|variant| variant.fields.iter())
+            .find(|field| names_projection(store, &res, field.ty))
+        {
+            diags.error(
+                Code::UNSUPPORTED,
+                site,
+                format!(
+                    "an instantiation of `{}` whose field is an associated type nothing binds: no impl in scope settles the projection, and this build refuses rather than read an open type as its width",
+                    repaired.name
+                ),
+            );
+            continue;
+        }
+        if let Some(row) = res.adts.get_mut(clone) {
+            *row = repaired.clone();
+        }
+        res.layouts.push(clone, layout_from_adt(&repaired));
+    }
+
     compute_layouts(&res.adts, &mut res.layouts, diags, &store.tuples);
 
     // `DerefMut` promises `Deref` as a supertrait: an impl of the mutable
@@ -8443,6 +8547,15 @@ enum PendingItem<'a> {
 /// an `Adt`, `Ty::PrimRef`, `Ty::ParamRef`, `Ty::AssocRef`, `Ty::Slice`,
 /// `Ty::Str`, `Ty::Dyn`) and except a type still holding an inference variable,
 /// whose size nothing has settled.
+/// Whether this build can form a reference to `ty` at all. A `&U` parameter of a
+/// generic item is instantiated at `U = arg` only when this answers `true`: a
+/// `String`, a `Vec<T>` or a tuple is the `RefTo` row a written `&String` already
+/// resolves to, a number is its own `PrimRef`, and a `str` is the value this build
+/// already spells for it.
+fn referenced_shape(ty: Ty) -> bool {
+    matches!(ty, Ty::Adt(_) | Ty::App(_) | Ty::Param(_) | Ty::Str) || ElemTy::of(ty).is_some() || reference_pointee(ty)
+}
+
 fn reference_pointee(ty: Ty) -> bool {
     !matches!(
         ty,
@@ -10227,11 +10340,59 @@ fn len_intrinsic(
     let Some(ty) = ty_of(store, res, module, ty_src, &scope, "a `size_of` in an array length", span, &mut scratch) else {
         return Err(LenMiss::Refused(format!("the size of `{}`, a type this build does not lay out here", ty_src.spelling())));
     };
+    // A length folded here runs while the declarations are being read, and a
+    // type's layout is laid out after them: a template and every instantiation of
+    // it have no row yet, and `size_of` answers an absent row with zero. Refused
+    // rather than folded, because `[u8; size_of::<Holder<u8>>()]` would then be a
+    // zero-length array this build accepted and rustc sized at eight.
+    if !layout_is_known(res, store, ty) {
+        // The length is foldable exactly when the type's layout is: one that names
+        // no projection can be laid out here, from its own fields, and one that
+        // names one is refused below rather than folded from the zero an absent
+        // row reads as.
+        if !names_projection(store, res, ty) {
+            let adts: Vec<(DefId, AdtDef)> = res.adts.iter().cloned().collect();
+            let mut done: Vec<(DefId, AdtLayout)> = Vec::new();
+            let mut state: HashMap<DefId, Visit> = HashMap::new();
+            let mut scratch = Diags::new();
+            if let Ty::Adt(def) = ty {
+                let _ = layout_of(def, &adts, &mut done, &mut state, &mut scratch, &store.tuples);
+            }
+            for (def, layout) in done {
+                if res.layouts.get(def).is_none() {
+                    res.layouts.push(def, layout);
+                }
+            }
+        }
+    }
+    if !layout_is_known(res, store, ty) {
+        return Err(LenMiss::Refused(format!(
+            "the size of `{}`, a type whose layout is not laid out before this length is folded",
+            ty_src.spelling()
+        )));
+    }
     let folded = match name {
         "align_of" => busty_store::align_of(ty, &res.layouts, &store.tuples),
         _ => busty_store::size_of(ty, &res.layouts, &store.tuples),
     };
     Ok(LenVal::Int(folded as i128))
+}
+
+/// Whether `ty`'s layout is in the table, so that a fold of it is an answer
+/// rather than the zero an absent row reads as. An open application has no row by
+/// construction, and an aggregate is only as known as its members.
+fn layout_is_known(res: &Resolution, store: &Store, ty: Ty) -> bool {
+    match ty {
+        Ty::Adt(def) => res.layouts.get(def).is_some(),
+        Ty::App(_) | Ty::Assoc(_) | Ty::AssocRef { .. } | Ty::Param(_) | Ty::ParamRef { .. } => false,
+        Ty::Array { elem, .. } => layout_is_known(res, store, elem.ty()),
+        Ty::Option { elem } => layout_is_known(res, store, elem.ty()),
+        Ty::Tuple(index) => match store.tuple_of(index) {
+            Some(members) => members.iter().all(|member| layout_is_known(res, store, *member)),
+            None => true,
+        },
+        _ => true,
+    }
 }
 
 /// A path in a length expression: a module-level `const` (`TAIL_BYTES`,
@@ -10766,6 +10927,10 @@ fn ty_of(
             }
             match res.instantiate(store, def, &concrete) {
                 Some(clone) => {
+                    // A declaration names an instantiation before the impls that
+                    // answer for it are read; the site is kept so the bound that
+                    // breaks can be reported there once they are.
+                    res.pending_sites.insert(clone, span);
                     // Substitution composes, so the bound is measured on the
                     // instance: `Pair<[i64; 40000]>` is 80000 elements although
                     // every length in the source is small.
@@ -11002,6 +11167,24 @@ fn shipped_result(store: &Store, res: &Resolution, module: ModuleId, span: Span)
     res.item_path(store, module, &path, false, Namespace::Type, span).ok()
 }
 
+/// The type a `&U` parameter becomes at `U = arg`: the row a written reference to
+/// `arg` resolves to, or `None` for an argument this build has no reference to at
+/// all — a `&U` at such an argument cannot be instantiated rather than silently
+/// wrong.
+fn referenced(store: &mut Store, arg: Ty, mutable: bool) -> Option<Ty> {
+    Some(match arg {
+        Ty::Adt(def) => Ty::Ref { def, mutable },
+        Ty::App(id) => Ty::AppRef { app: id, mutable },
+        Ty::Param(index) => Ty::ParamRef { index, mutable },
+        Ty::Str => Ty::Str,
+        other => match ElemTy::of(other) {
+            Some(elem) => Ty::PrimRef { elem, mutable },
+            None if reference_pointee(other) => Ty::RefTo { pointee: store.intern_pointee(other), mutable },
+            None => return None,
+        },
+    })
+}
+
 pub fn report_instantiation_failure(store: &Store, res: &mut Resolution, template: DefId, span: Span, diags: &mut Diags) {
     // One instantiation failure is one diagnostic: the same failing instantiation
     // is reached from a call and from the argument that made it, and both would
@@ -11016,7 +11199,7 @@ pub fn report_instantiation_failure(store: &Store, res: &mut Resolution, templat
             Code::UNSUPPORTED,
             span,
             format!(
-                "an instantiation of `{name}` whose field is an associated type nothing binds: its layout is only known once the projection is settled, and this build refuses rather than size it at zero"
+                "an instantiation of `{name}` whose field is an associated type nothing binds: its layout is only known once the projection is settled, and this build refuses rather than read an open type as its width"
             ),
         );
         return;
