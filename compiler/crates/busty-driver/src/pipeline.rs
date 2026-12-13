@@ -1801,13 +1801,18 @@ pub mod core {
         pub use crate::std::option::Option;
     }
 
-    /// `core::sync::atomic`: rustc's defining module for the atomics, of which
-    /// this build models five plus `Ordering` — declared here under `std` for the
-    /// same reason `Result` is. The widths that are not here are named in
-    /// `compiler/corpus/README.md`.
+    /// `core::sync::atomic`: rustc's defining module for the atomics, which this
+    /// build models at every width it has — declared here under `std` for the same
+    /// reason `Result` is. The re-export names each item rather than globbing, so a
+    /// width added under `std` is invisible here until it is written out: the six
+    /// sub-word widths landed without this line and `core::sync::atomic::AtomicU32`
+    /// stayed refused while `std::sync::atomic::AtomicU32` compiled.
     pub mod sync {
         pub mod atomic {
-            pub use crate::std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
+            pub use crate::std::sync::atomic::{
+                AtomicBool, AtomicI16, AtomicI32, AtomicI64, AtomicI8, AtomicIsize, AtomicU16, AtomicU32, AtomicU64,
+                AtomicU8, AtomicUsize, Ordering,
+            };
         }
     }
 
