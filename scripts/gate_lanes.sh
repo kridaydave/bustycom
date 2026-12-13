@@ -62,7 +62,13 @@ conformance() {
     i=0
     pids=""
     while [ "$i" -lt "$shards" ]; do
-        ./scripts/conformance.py --gate --shard "$i/$shards" --json \
+        # `nice`, because the harness lane beside this one holds tests that sample a
+        # 1 ms process and read its peak (`test_head_to_head`'s live-stub case clears a
+        # 1 MB floor), and a shard that outranks them turns that test into a coin flip:
+        # run 49105798314 failed it with three shards and the compiler lane on the same
+        # four cores. Nothing here is gated on wall — a case's verdict is the same
+        # bytes either way — so the corpus is the work that can yield.
+        nice -n 10 ./scripts/conformance.py --gate --shard "$i/$shards" --json \
             > "conformance-shard-$i.json" 2> "conformance-shard-$i.log" &
         pids="$pids $!"
         i=$((i + 1))

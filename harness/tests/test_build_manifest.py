@@ -13,6 +13,8 @@ content, and the questions are the ones a lane asks about it.
 Run with the other self-checks: ./busty selftest
 """
 
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -135,8 +137,14 @@ class ManifestTest(unittest.TestCase):
         self.assertIn("no `binaries` list", str(refused.exception))
 
     def test_a_lane_that_names_no_binary_is_refused(self):
-        self.assertEqual(build_manifest.main(["write", "--target", self.target, "--out", self.manifest]), 2,
-                         "a manifest that records no binary proves nothing about the one a lane runs")
+        # Its `::error::` line is the refusal under test; keep it out of the lane log,
+        # where the gate's failure grep reads every one of those as a problem.
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = build_manifest.main(["write", "--target", self.target, "--out", self.manifest])
+        self.assertEqual(code, 2, "a manifest that records no binary proves nothing about the one a lane runs")
+        self.assertIn("no `--binary` was named", out.getvalue())
+        self.assertFalse(os.path.exists(self.manifest), "a refused write left a manifest behind")
 
 
 if __name__ == "__main__":
