@@ -2442,6 +2442,17 @@ struct Checker<'a> {
     /// `Self`'s type for a method body, which is what `Self::K` and `Self { … }`
     /// resolve against. `None` in a free function.
     self_ty: Option<Ty>,
+    /// Whether this body is a trait declaration's own body whose method wrote no
+    /// `where Self: Sized`. rustc checks such a body with `Self: ?Sized`, so a use
+    /// of `Self` that needs a size is `E0277` — the body is one every impl inherits,
+    /// and the trait says nothing about the type it will be an impl for. This build
+    /// knows `Self` concretely at each instantiation, which is exactly why it has to
+    /// carry the rule as a fact rather than read it off a type.
+    self_unsized: bool,
+    /// How many references enclose the type being resolved: `&Self` is a reference
+    /// to an unsized type and legal inside one, so the bare-`Self` rule above is
+    /// not asked at depth.
+    self_ref_depth: u32,
     /// The clone def whose body this is, which is what names its parameters.
     owner: DefId,
     /// The item whose *block* this code is written in: this body's own item, or
@@ -2883,7 +2894,19 @@ pub fn check_body(
     }
 
     let module = res.module_of(row.owner);
+    // A body a trait declaration wrote is checked with `Self: ?Sized`: it is one
+    // body, inherited by every impl, and the declaration promised nothing about the
+    // type it will be an impl for. The one thing that lifts the rule is the clause
+    // that says otherwise, which the method's row records.
+    let self_unsized = match res.provided_bodies.get(&row.owner) {
+        Some(trait_def) => !res
+            .trait_of(*trait_def)
+            .and_then(|declared| declared.methods.iter().find(|method| method.default == Some(row.owner)))
+            .is_some_and(|method| method.sized_self),
+        None => false,
+    };
     let mut checker = Checker::new(store, res, diags, module, row.owner, owner_name, sig.ret, subst.to_vec(), self_ty, prelude.to_vec());
+    checker.self_unsized = self_unsized;
     // An `unsafe fn`'s body is an unsafe context of its own, as rustc reads
     // it: the operations an `unsafe` block admits need no block inside.
     if def.sig & def_sig::UNSAFE != 0 {
@@ -3153,6 +3176,8 @@ impl<'a> Checker<'a> {
             open_try_slots: Vec::new(),
             subst,
             self_ty,
+            self_unsized: false,
+            self_ref_depth: 0,
             owner,
             scope_owner: owner,
             owner_trait,
@@ -6132,6 +6157,21 @@ self.is_place(base)
             // pair, which is what `Cow`'s field holds.
             TySrc::Str => Some(Ty::Str),
             TySrc::Named(name) if name == "Self" => match self.self_ty {
+                // `Self` where a size is required, inside a declaration's body that
+                // did not write `where Self: Sized`. rustc's rule and rustc's
+                // sentence: the trait promises nothing about the type, so a value of
+                // it cannot be held. A `&Self` is not this — the reference is what
+                // the depth counter above tracks — and `Self::Item` is a projection,
+                // whose own binding is `Sized` by default and which this arm never
+                // sees.
+                Some(_) if self.self_unsized && self.self_ref_depth == 0 => {
+                    self.diags.error(
+                        Code::SIZED_REQUIRED,
+                        span,
+                        "the size for values of type `Self` cannot be known at compilation time: this body belongs to the trait, and a method that needs a sized `Self` writes `where Self: Sized`",
+                    );
+                    None
+                }
                 Some(self_ty) => Some(self_ty),
                 None => {
                     self.diags.error(
@@ -6442,7 +6482,16 @@ self.is_place(base)
             TySrc::Ref { mutable, of } if matches!(**of, TySrc::Str) => {
                 Some(Ty::Slice { elem: ElemTy::Int(busty_store::IntTy::U8), mutable: *mutable })
             }
-            TySrc::Ref { mutable, of } => match self.ty_of(of, span) {
+            // `&Self` inside a declaration's body is legal however `Self` is sized:
+            // the reference is what a trait object hands out. The pointee is
+            // resolved one depth in, so the bare-`Self` rule above does not fire
+            // for it, and the depth is restored before this arm reads the result.
+            TySrc::Ref { mutable, of } => match {
+                self.self_ref_depth += 1;
+                let pointee = self.ty_of(of, span);
+                self.self_ref_depth -= 1;
+                pointee
+            } {
                 Some(Ty::Adt(def)) => Some(Ty::Ref { def, mutable: *mutable }),
                 // A reference to a number, a `bool` or a `char`: the pointee's own
                 // layout sizes it. It is what a slice's `get` hands back and what
@@ -17848,6 +17897,10 @@ self.is_place(base)
             // the item's parameter, and the shim's own parameter list has no `T`.
             subst: self.subst.clone(),
             self_ty: self.self_ty,
+            // A closure written inside a declaration's body is in the same
+            // `?Sized` scope as the body it was written in.
+            self_unsized: self.self_unsized,
+            self_ref_depth: 0,
             owner: shim,
             scope_owner: self.scope_owner,
             prelude: self.prelude.clone(),
