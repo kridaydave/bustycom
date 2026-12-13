@@ -4055,6 +4055,19 @@ impl<'a> Checker<'a> {
             (Ty::RawPtr { elem: a, mutable: false }, Ty::RawPtr { elem: b, mutable: true }) => {
                 self.unify_elem(a, b).map(|elem| Ty::RawPtr { elem, mutable: false })
             }
+            // Two references to interned pointees agree when the pointees do. That
+            // is what settles the callee's own parameter in `fn take<T>(v: &Vec<T>)`
+            // called as `take(&v)` with a `Vec<u8>`: the argument is `&Vec<u8>`
+            // against an expected `&Vec<{generic}>`, and the element position is
+            // where the open argument meets the one the program wrote. Without this
+            // the pair had no rule and was reported as a type the program never
+            // wrote, `expected &Vec<{generic}>, found &Vec<u8>`.
+            (Ty::RefTo { pointee: a, mutable: m }, Ty::RefTo { pointee: b, mutable: n }) if m == n => {
+                let one = self.store.pointee_of(a)?;
+                let other = self.store.pointee_of(b)?;
+                let joined = self.unify(one, other)?;
+                Some(Ty::RefTo { pointee: self.store.intern_pointee(joined), mutable: m })
+            }
             // A reference to an instantiation that is still an application (`&w`
             // before the body is finalised) and a reference to the clone it names
             // are one type: the pointee is what has to agree, and it agrees under
