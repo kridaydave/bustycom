@@ -6728,8 +6728,9 @@ self.is_place(base)
                     Code::BINARY_ASSIGN_ON_TYPE,
                     span,
                     format!(
-                        "binary assignment operation `{}` cannot be applied to type `{}`: it has no `{assign_trait}` impl",
+                        "binary assignment operation `{}={}` cannot be applied to type `{}`: it has no `{assign_trait}` impl",
                         op.symbol(),
+                        "",
                         self.shown(place_ty),
                     ),
                 );
@@ -6765,8 +6766,9 @@ self.is_place(base)
                         Code::BAD_OPERATOR_OPERAND,
                         span,
                         format!(
-                            "compound assignment `{}` cannot be applied to `{}`: an unsuffixed integer operand falls back to `i32`, and `{}` has no `{assign_trait}<i32>` impl (write the operand's type, e.g. `2i64`)",
+                            "binary assignment operation `{}={}` cannot be applied to `{}`: an unsuffixed integer operand falls back to `i32`, and `{}` has no `{assign_trait}<i32>` impl (write the operand's type, e.g. `2i64`)",
                             op.symbol(),
+                            "",
                             self.shown(place_ty),
                             self.shown(place_ty),
                         ),
