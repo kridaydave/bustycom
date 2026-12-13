@@ -314,6 +314,29 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+      - name: Say where master's memory row comes from
+        # On a landing this job's summary is where a reader looks first, so the sentence
+        # that says "this push published no ratio" belongs here rather than in a job of
+        # its own: `memory-ladder-row` was a whole runner slot per landing to print one
+        # ::notice::, and a slot per landing is what the pool is short of.
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -o pipefail
+          row=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/busty.yml/runs?event=schedule&status=success&per_page=1" \
+                  --jq '.workflow_runs[0] | "\(.head_sha[0:8]) at \(.updated_at[0:10]) \(.updated_at[11:16]) UTC"' 2>/dev/null || true)
+          case "$row" in
+            ""|"null at null") row="none yet: the nightly runs at 20:30 UTC" ;;
+          esac
+          echo "::notice::memory: this push publishes no ratio. Master's memory row comes from the nightly ladder, and the last one that completed measured $row. A dispatch with -f tiers= asks for the full ladder on the current tip."
+          {
+            echo "### memory"
+            echo ""
+            echo "This push measured no ratio. Master's row comes from the nightly ladder; the last completed one measured $row."
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Remove this job's scratch
         # Two workers share one 237 GB disk, so a job that walks away from its
         # object files and staged crates fills it. `always()` because a red job
@@ -1779,11 +1802,18 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Keep the measurement
+        # Both of this job's uploads go through `keep-artifact`, because neither one is
+        # what a merge waits on: the bar is `Assert the 10x bar` above, and an upload is
+        # how a reviewer reads the numbers afterwards. On #582 the peaks upload stalled at
+        # 58 MB after every measuring step had passed and `check_bar` had printed `hello`
+        # 10.21x, `workload` 11.51x and `tier:10k` 14.51x — a red required check refusing a
+        # verdict its own log already contained. A stalled network is not a measurement, so
+        # it may cost the artifact and not the PR; the action retries once and says in the
+        # summary when nothing was kept.
         if: github.event_name == 'pull_request'
-        uses: actions/upload-artifact@v4
+        uses: ./.github/actions/keep-artifact
         with:
           name: busty-pr-memory-${{ github.run_id }}
-          overwrite: true
           path: memory/pr-head-to-head/
           retention-days: 30
 
@@ -2069,15 +2099,15 @@ jobs:
 
       - name: Keep the peaks
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: ./.github/actions/keep-artifact
         with:
           name: busty-memory-${{ github.sha }}
-          overwrite: true
           path: |
             memory/
             runs/
             doctor.json
           retention-days: 90
+          why: every rung this job gated was measured, gated and printed above, and the summary already carries the row
 
       - name: Summarize
         if: always()
@@ -2302,9 +2332,15 @@ jobs:
     # On a pull request it runs only when the pull request asked for `heavy`, which is
     # the label `memory`'s ladder already reads: a lane no merge depends on must not
     # take a runner from a lane a merge blocks on, and at ~60 s and one job this was
-    # the fifth runner a default pull request held. It still runs on every landing,
-    # nightly and dispatch — the series it keeps is from every head master has.
-    if: github.event_name != 'merge_group' && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'heavy'))
+    # the fifth runner a default pull request held.
+    #
+    # Not on a push: a landing's verification is `build` and the corpus gate, and this
+    # measurement is advisory wherever it runs. It keeps its place in the nightly and on
+    # a `heavy` pull request, which is where a reviewer asks for it, and a landing pays
+    # no runner slot for a row nothing is gated on. What that leaves is the nightly and
+    # the dispatches, which is where the series gets its points: `docs/tree-distance.md`
+    # says so, so a reader of the page knows which heads it measured.
+    if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'heavy'))
     runs-on: ubuntu-24.04
     needs: build
     timeout-minutes: 30
@@ -2342,31 +2378,6 @@ jobs:
             distance-run.json
             distance.txt
           retention-days: 90
-
-  memory-ladder-row:
-    # A landing publishes no ratio, and says so where a reader of the run looks
-    # first. Silence would read as a green row that happens not to be printed; the
-    # nightly's sha and date are the row, and naming the last one that completed is
-    # the difference between "not measured here" and "not measured".
-    if: github.event_name == 'push'
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Say where master's memory row comes from
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -o pipefail
-          row=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/busty.yml/runs?event=schedule&status=success&per_page=1" \
-                  --jq '.workflow_runs[0] | "\(.head_sha[0:8]) at \(.updated_at[0:10]) \(.updated_at[11:16]) UTC"' 2>/dev/null || true)
-          case "$row" in
-            ""|"null at null") row="none yet: the nightly runs at 20:30 UTC" ;;
-          esac
-          echo "::notice::memory: this push publishes no ratio. Master's memory row comes from the nightly ladder, and the last one that completed measured $row. A dispatch with -f tiers= asks for the full ladder on the current tip."
-          {
-            echo "### memory"
-            echo ""
-            echo "This push measured no ratio. Master's row comes from the nightly ladder; the last completed one measured $row."
-          } >> "$GITHUB_STEP_SUMMARY"
 
   refuse-freshness:
     # A `refuse` row is a claim about the build that is on master *now*: "this
