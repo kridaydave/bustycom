@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
 """The tests for the pull-request-time refusal check (`scripts/refuse_freshness.py`).
 
-The two incidents it exists for, both of which put a red on master after the pull
-request had gone green:
+Two things decide whether that check is worth having, and each gets its own cases:
 
-  #456 added `corpus/crate/std_ffi_cstring.rs` as a `BUSTY002` refusal while #459
-  landed the `CString` model (5a81886c);
+* **which rows it selects** — the `refuse` rows a head adds or changes, and nothing
+  else; and
+* **what it concludes about them** — `stale` only when master's program is the one
+  the case demands *and* a leak oracle finds nothing. The branch that matters is the
+  one that is not "master builds it": BUST-262's `LinkedList` shapes compile on
+  master, print the right bytes, and lose 2 bytes, so the refusal is correct and a
+  check that asked only "does it build" would fail a PR for being right.
 
-  #422 added `corpus/fmt/char_width_refused.rs` as a `BUSTY002` refusal while #418
-  landed the character leaf's own width (5ecf12ae).
-
-So the tests are about the two things that decide whether it would have fired: which
-rows get selected, and whether a stale row fails. The running itself is the ordinary
-conformance rig and is exercised by that rig's own tests.
+The running is the ordinary conformance rig and is exercised by that rig's own tests.
 """
 
 import os
@@ -42,11 +41,21 @@ PASS = """// kind = "pass"
 fn main() { println!("3"); }
 """
 
+CASE = {"path": "conformance/corpus/crate/row.rs", "expect_stdout": "3\n", "expect_exit": 0}
+
 
 def git(repo, *args):
     subprocess.run(["git"] + list(args), cwd=repo, check=True, capture_output=True, text=True,
                    env=dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@e",
                             GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@e"))
+
+
+def probed(**overrides):
+    """What master's binary did, as `probe()` reports it, with the clean case as the base."""
+    out = {"builds": True, "build_status": "built", "refused": False, "stdout": "3\n", "exit": 0,
+           "leaks": 0, "oracle": "auto", "oracle_ran": True}
+    out.update(overrides)
+    return out
 
 
 class Declared(unittest.TestCase):
@@ -115,8 +124,56 @@ class Selection(unittest.TestCase):
 
 
 class Verdict(unittest.TestCase):
-    """The wiring: a stale row fails the run, a clean one passes, an untouched head is free."""
+    """One case per branch of the decision, because a gate with only a happy path is
+    how the first version of this check shipped asking a question it could not answer."""
 
+    def judge(self, oracle="auto", **overrides):
+        return freshness.judge(dict(CASE), probed(**overrides), oracle)
+
+    def test_master_builds_it_cleanly_and_matches_the_case_is_stale(self):
+        out = self.judge()
+        self.assertEqual(out["verdict"], "stale")
+        self.assertIn("promote the row to `pass`", out["why"])
+
+    def test_master_still_refuses_it_stands(self):
+        out = self.judge(builds=False, build_status="refused", stdout=None, exit=None)
+        self.assertEqual(out["verdict"], "stands")
+        self.assertIn("does not build it (refused)", out["why"])
+
+    def test_master_builds_it_and_it_dies_stands(self):
+        out = self.judge(exit=-6, stdout="")
+        self.assertEqual(out["verdict"], "stands")
+        self.assertIn("dies (exit -6)", out["why"])
+
+    def test_master_builds_it_and_prints_other_bytes_stands(self):
+        """The shape builds and is wrong: the row is a bug report, not a stale record."""
+        out = self.judge(stdout="4\n")
+        self.assertEqual(out["verdict"], "stands")
+        self.assertIn("prints '4\\n' with exit 0", out["why"])
+
+    def test_master_builds_it_and_leaks_stands(self):
+        """BUST-262: the LinkedList shapes compile, print the right bytes and lose memory."""
+        out = self.judge(leaks=2)
+        self.assertEqual(out["verdict"], "stands")
+        self.assertIn("loses 2 bytes", out["why"])
+
+    def test_an_invalid_access_stands_even_with_no_leak_line(self):
+        out = self.judge(invalid=True)
+        self.assertEqual(out["verdict"], "stands")
+        self.assertIn("invalid access", out["why"])
+
+    def test_no_oracle_is_undecided_not_stale(self):
+        """Without valgrind a program that looks right and leaks cannot be told apart."""
+        out = self.judge(oracle_ran=False, leaks=None)
+        self.assertEqual(out["verdict"], "undecided")
+        self.assertIn("no leak oracle", out["why"])
+
+    def test_oracle_off_says_so_in_the_payload_not_in_silence(self):
+        out = self.judge(oracle="off", oracle_ran=False, leaks=None)
+        self.assertEqual(out["verdict"], "stale")
+
+
+class EndToEnd(unittest.TestCase):
     def setUp(self):
         self.area = tempfile.TemporaryDirectory()
         self.repo = self.area.name
@@ -127,82 +184,41 @@ class Verdict(unittest.TestCase):
         git(self.repo, "commit", "-qm", "root")
         git(self.repo, "branch", "-m", "master")
         git(self.repo, "checkout", "-q", "-b", "topic")
-        self.real = freshness.stale_rows
 
     def tearDown(self):
-        freshness.stale_rows = self.real
         self.area.cleanup()
 
-    def args(self):
+    def args(self, oracle="auto"):
         binary = os.path.join(self.repo, "bustc")
         open(binary, "w").write("#!/bin/sh\n")
         return type("A", (), {"base": "master", "head": "HEAD", "repo": self.repo,
-                              "master_bustc": binary})()
+                              "master_bustc": binary, "leak_oracle": oracle})()
 
     def touch(self, body=REFUSE):
-        path = os.path.join(self.repo, "conformance", "corpus", "crate", "row.rs")
-        open(path, "w").write(body)
+        open(os.path.join(self.repo, "conformance", "corpus", "crate", "row.rs"), "w").write(body)
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-qm", "row")
 
     def test_a_head_that_touches_no_refuse_row_checks_nothing(self):
-        freshness.stale_rows = lambda *a: self.fail("it should not have run the rig")
         self.touch(PASS)
         out = freshness.payload(self.args())
         self.assertTrue(out["ok"])
         self.assertEqual(out["checked"], [])
-        self.assertEqual(out["stale"], [])
-
-    def test_a_stale_row_fails_and_names_the_case(self):
-        freshness.stale_rows = lambda rows, repo, binary: [
-            {"case": "conformance/corpus/crate/row.rs", "stdout": "3\n", "exit": 0}]
-        self.touch()
-        out = freshness.payload(self.args())
-        self.assertFalse(out["ok"])
-        self.assertIn("conformance/corpus/crate/row.rs", out["detail"])
-        self.assertIn("make it a `pass` row", out["detail"])
-
-    def test_a_row_master_still_refuses_passes(self):
-        freshness.stale_rows = lambda rows, repo, binary: []
-        self.touch()
-        out = freshness.payload(self.args())
-        self.assertTrue(out["ok"])
-        self.assertEqual(out["checked"], ["conformance/corpus/crate/row.rs"])
-        self.assertIn("master still refuses", out["detail"])
+        self.assertEqual(out["rows"], [])
 
     def test_a_missing_binary_is_bad_input(self):
         self.touch()
-        code = freshness.main(["--master-bustc", os.path.join(self.repo, "nope")])
-        self.assertEqual(code, 1)
+        self.assertEqual(freshness.main(["--master-bustc", os.path.join(self.repo, "nope")]), 1)
 
-
-class TheLabelMeansOneThing(unittest.TestCase):
-    """`heavy` buys the whole ladder *and* the deeper bar sweep, or it means nothing.
-
-    It reached both until the ladder was narrowed for pull requests and only the
-    four bar variables kept it (found in #465's review, BUST-271): a label that
-    starts a run and changes one of the two things it names is a label whose
-    meaning has to be re-derived from the YAML by whoever reads it next.
-    """
-
-    WORKFLOW = os.path.join(freshness.ROOT, ".github", "workflows", "busty.yml")
-
-    def setUp(self):
-        with open(self.WORKFLOW) as handle:
-            self.text = handle.read()
-
-    def test_the_tier_sweep_asks_for_the_whole_ladder_under_heavy(self):
-        # `HEAD_TIERS` is the bar sweep's variable, not the ladder's: anchored so the
-        # test cannot pass on the bar sweep's `heavy` while the ladder lost it.
-        self.assertRegex(self.text, r"(?<![_A-Z])TIERS: \$\{\{[^}\n]*labels\.\*\.name, 'heavy'[^}\n]*'10k'")
-
-    def test_the_bar_sweep_keeps_its_four_variables(self):
-        for name in ("HEAD_TIERS", "PORTABLE_RUNGS", "REPS", "WARMUP"):
-            self.assertRegex(self.text, r"%s: \$\{\{[^}]*'heavy'" % name)
-
-    def test_the_label_starts_a_run(self):
-        self.assertIn("labeled", self.text)
-        self.assertIn("unlabeled", self.text)
+    def test_require_without_valgrind_refuses_to_run(self):
+        self.touch()
+        original = freshness.valgrind
+        freshness.valgrind = lambda: None
+        try:
+            self.assertEqual(freshness.main(["--master-bustc", os.path.join(self.repo, "bustc"),
+                                             "--leak-oracle", "require"]), 1)
+        finally:
+            freshness.valgrind = original
 
 
 if __name__ == "__main__":

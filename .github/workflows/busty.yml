@@ -2323,6 +2323,15 @@ jobs:
     # pull request's binary cannot see a concurrent landing, which is the whole
     # point — and red here, on the pull request, instead of red on the tree later.
     #
+    # It compares **behaviour, not refusal status**, because "master builds it" and
+    # "master is right" are different facts. A shape that compiles and loses memory
+    # is exactly why the refusal exists: BUST-262's `LinkedList` rows build on
+    # master, print the right bytes and lose 2 bytes, so those refusals are correct
+    # and this check passes them. A row is stale only when master's program matches
+    # the case *and* `valgrind` finds no definite loss — hence the install below, and
+    # `--leak-oracle require`, so a missing oracle fails this job rather than passing
+    # it quietly.
+    #
     # This is a *pull-request-time* check and nothing more. It selects at most the
     # handful of rows a head touches, it does not run the corpus, and it does not
     # touch the floor or the scoreboard: `scripts/conformance.py --gate` is still
@@ -2372,11 +2381,24 @@ jobs:
               cargo build --release -p busty-driver --bin bustc
           )
 
+      - name: Install the leak oracle
+        if: steps.rows.outputs.rows != ''
+        # A program that compiles and leaks is why the refusal was written. Without
+        # an oracle this check cannot tell it from a correct implementation, so the
+        # oracle is not optional here: `--leak-oracle require` fails rather than pass.
+        run: |
+          if ! command -v valgrind >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq valgrind
+          fi
+          valgrind --version
+
       - name: Fail if master already builds a refusal this head declares
         if: steps.rows.outputs.rows != ''
         run: |
           set -o pipefail
           ./scripts/refuse_freshness.py \
             --master-bustc "$GITHUB_WORKSPACE/compiler/target/release/bustc" \
-            --base "${{ steps.rows.outputs.base }}" --text 2>&1 | tee refuse-freshness.txt
+            --base "${{ steps.rows.outputs.base }}" --leak-oracle require --text 2>&1 \
+            | tee refuse-freshness.txt
           cat refuse-freshness.txt >> "$GITHUB_STEP_SUMMARY"

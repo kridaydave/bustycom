@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Does master already compile the refusal a pull request is adding?
+"""Is the refusal a pull request is adding still true on master — and still safe?
 
 A `refuse` row is a claim about the build that is on master *now*: "this surface is
 not implemented, and the same sentence both arms emit is what a build system reads".
-A fast train can falsify that claim between the moment the row is written and the
-moment it merges, and the conformance gate only notices later, when the landing has
-already turned master red:
+A fast train can falsify that claim between writing the row and merging it, and the
+conformance gate only notices later, when the landing has already turned master red:
 
   #456 wrote `corpus/crate/std_ffi_cstring.rs` as a `BUSTY002` refusal while #459
   landed the `CString` model (5a81886c);
@@ -13,23 +12,33 @@ already turned master red:
   #422 wrote `corpus/fmt/char_width_refused.rs` as a `BUSTY002` refusal while #418
   landed the character leaf's own width (5ecf12ae).
 
-In both cases the row was already false on the merge ref it was about to land onto,
-and one cheap run of those rows with **master's own binary** says so on the pull
-request instead of on the tree. That is this script: it takes the `refuse` rows the
-pull request adds or changes, runs them through the ordinary conformance rig with the
-binary built from `origin/master`, and fails when a row that claims "not implemented"
-is one master already compiles and matches rustc.
+So this check runs the rows a pull request adds or changes with **master's own
+binary**, on the pull request, before the landing. It asks about *behaviour*, not
+about refusal status, because "master builds it" and "master is right" are different
+facts:
 
-It is a *pull-request-time* check and nothing more: the gate is still the thing that
-holds the corpus, the floor and the scoreboard, and this neither replaces it nor
-strengthens it. A row it does not select, or a surface nobody declared yet, is still
-the gate's business.
+  the shape is supported and behaves correctly  -> the row is stale, remove it;
+  the shape builds but loses memory, dies, or
+  prints other bytes than the case declares     -> the refusal is the safe behaviour
+                                                   and the row is a bug report.
+
+BUST-262's `LinkedList` shapes are the second kind: they compile on master and lose
+2,400 bytes because the element's glue is never released. A check that asked only
+"does it build" would fail that pull request for being right, and the response was
+to move the rows out of the gate's reach — which is a gate quietly weakened rather
+than one that asks the harder question. So a row is called stale only when master's
+program matches what the case demands *and* a leak oracle finds nothing. `valgrind`
+is that oracle; without it the run says so and refuses to call anything stale.
+
+It is a *pull-request-time* check and nothing more: it runs the handful of rows a
+head touches, does not run the corpus, and neither reads nor writes the floor or the
+scoreboard. `conformance.py --gate` is still the gate.
 
   ./scripts/refuse_freshness.py --master-bustc <absolute path>   # JSON on stdout
   ./scripts/refuse_freshness.py --master-bustc ... --text        # for humans
 
-Exit 0 when every selected row is still refused by master (or when the pull request
-touches no `refuse` row at all), 2 when one of them is already stale, 1 on bad input.
+Exit 0 when every selected row still stands (or when the head touches no `refuse`
+row), 2 when one is stale, 1 on bad input or a missing oracle.
 """
 
 import argparse
@@ -43,6 +52,9 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CORPUS = os.path.join("conformance", "corpus")
 KIND = "// kind = \"refuse\""
+
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+import conformance  # noqa: E402  (the rig's own build and run, not a second copy)
 
 
 def changed_rows(base, head, repo):
@@ -74,39 +86,100 @@ def selected(rows, repo):
     return [row for row in rows if declared_refuse(os.path.join(repo, row))]
 
 
-def stage(rows, repo, area):
-    """A corpus of just these rows, laid out by category because the rig names cases by it."""
-    for row in rows:
-        relative = os.path.relpath(row, CORPUS)
-        destination = os.path.join(area, relative)
-        os.makedirs(os.path.dirname(destination), exist_ok=True)
-        shutil.copy(os.path.join(repo, row), destination)
-    return area
+def valgrind():
+    return shutil.which("valgrind")
 
 
-def stale_rows(rows, repo, master_bustc):
-    """The rows master's own compiler already builds and matches — the refusal is outgrown."""
-    area = tempfile.mkdtemp(prefix="refuse-freshness-")
-    try:
-        stage(rows, repo, area)
-        proc = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "conformance.py"),
-                               "--run", "--corpus", area, "--bustc", master_bustc, "--json"],
-                              cwd=repo, capture_output=True, text=True)
-        try:
-            artifact = json.loads(proc.stdout)
-        except ValueError:
-            raise SystemExit(json.dumps({"error": "the rig returned no artifact: %s"
-                                                  % (proc.stderr.strip() or proc.stdout.strip())[-400:]}))
-        stale = []
-        for row in artifact.get("cases") or []:
-            if not row.get("promote"):
-                continue
-            stale.append({"case": os.path.join(CORPUS, os.path.relpath(row["case"], area)),
-                          "stdout": (row.get("busty") or {}).get("stdout"),
-                          "exit": (row.get("busty") or {}).get("exit")})
-        return stale
-    finally:
-        shutil.rmtree(area, ignore_errors=True)
+def leaked_bytes(executable, cwd, timeout=120):
+    """What `valgrind` says about this program: `(exit, definitely_lost_bytes)`.
+
+    `None` for the count means the oracle could not be read, which the caller must
+    treat as "not proved clean" rather than as "clean" — the one direction a leak
+    check may not err in.
+    """
+    tool = valgrind()
+    if not tool:
+        return None, None
+    # Not `--quiet`: it suppresses the `definitely lost:` summary these lines are
+    # read from, which made every leak look like an invalid access instead.
+    proc = subprocess.run([tool, "--error-exitcode=99", "--leak-check=full",
+                           "--errors-for-leak-kinds=definite,indirect", "--error-limit=no",
+                           executable],
+                          cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    lost = None
+    for line in (proc.stderr or "").splitlines():
+        # valgrind prefixes every line with `==<pid>==`, so the marker is found
+        # inside the line, never at its start -- a `startswith` here read every
+        # leak as "no leak line" and turned a definite loss into an invalid access.
+        marker = "definitely lost:"
+        if marker in line:
+            try:
+                lost = int(line.split(marker, 1)[1].strip().split()[0].replace(",", ""))
+            except (IndexError, ValueError):
+                lost = None
+    return proc.returncode, lost
+
+
+def probe(path, master_bustc, oracle, work):
+    """What master's own binary does with this row's program."""
+    case = conformance.parse_case(path)
+    crate_dir = conformance.stage(case, work)
+    built = conformance.build(crate_dir, conformance.crate_name(case), rustc=master_bustc)
+    out = {"refused": built.get("status") == "refused", "builds": built.get("status") == "built",
+           "build_status": built.get("status"), "code": built.get("code"),
+           "stdout": None, "exit": None, "leaks": None, "oracle": oracle}
+    if not out["builds"]:
+        return out
+    ran = conformance.run_executable(built["executable"], crate_dir)
+    out["stdout"] = (ran.get("stdout_bytes") or b"").decode("utf-8", "replace")
+    out["exit"] = ran.get("exit")
+    if oracle != "off":
+        code, lost = leaked_bytes(built["executable"], crate_dir)
+        out["oracle_exit"] = code
+        out["leaks"] = lost
+        out["oracle_ran"] = code is not None
+        if code is not None and code == 99 and lost is None:
+            # An invalid access with no leak line: still not a program to promote.
+            out["leaks"] = 0
+            out["invalid"] = True
+    return out
+
+
+def judge(case, probed, oracle):
+    """`stale` only when master's program is the one the case asks for, and is clean."""
+    name = case["path"]
+    if not probed.get("builds"):
+        return {"case": name, "verdict": "stands",
+                "why": "master's own compiler does not build it (%s), so the refusal is still "
+                       "true" % probed.get("build_status")}
+    exit_ = probed.get("exit")
+    if exit_ is None or (exit_ or 0) < 0:
+        return {"case": name, "verdict": "stands",
+                "why": "master builds it and it dies (exit %r): the refusal is the safe behaviour"
+                       % exit_}
+    if probed.get("invalid"):
+        return {"case": name, "verdict": "stands",
+                "why": "master builds it and valgrind reports an invalid access: the refusal is "
+                       "the safe behaviour"}
+    if probed.get("stdout") != case.get("expect_stdout") or exit_ != case.get("expect_exit"):
+        return {"case": name, "verdict": "stands",
+                "why": "master builds it and prints %r with exit %r where the case demands %r / %r: "
+                       "the refusal is a bug report, not a stale record"
+                       % (probed.get("stdout"), exit_, case.get("expect_stdout"),
+                          case.get("expect_exit"))}
+    if oracle != "off" and not probed.get("oracle_ran"):
+        return {"case": name, "verdict": "undecided",
+                "why": "master's program matches the case, but no leak oracle was available, so "
+                       "this run cannot tell a correct implementation from one that only looks "
+                       "right (install valgrind, or pass --leak-oracle off and say so)"}
+    if probed.get("leaks"):
+        return {"case": name, "verdict": "stands",
+                "why": "master builds it, prints the right bytes, and loses %d bytes under "
+                       "valgrind: the refusal is right until that is fixed" % probed["leaks"]}
+    return {"case": name, "verdict": "stale",
+            "why": "master's own compiler builds the program, prints what the case demands, and "
+                   "loses nothing: promote the row to `pass` (same stdout and exit) or land it "
+                   "before the surface"}
 
 
 def payload(args):
@@ -114,32 +187,41 @@ def payload(args):
     rows = changed_rows(base, args.head, args.repo)
     refuse = selected(rows, args.repo)
     out = {"ok": True, "base": base, "head": args.head, "master_bustc": args.master_bustc,
-           "changed_cases": len(rows), "checked": refuse, "stale": []}
+           "changed_cases": len(rows), "checked": refuse, "rows": [], "stale": []}
     if not refuse:
         out["detail"] = ("this head adds or changes no `refuse` row, so there is no claim about "
                          "master's build to check")
         return out
-    out["stale"] = stale_rows(refuse, args.repo, args.master_bustc)
+    work = tempfile.mkdtemp(prefix="refuse-freshness-")
+    try:
+        for row in refuse:
+            case = conformance.parse_case(os.path.join(args.repo, row))
+            case["path"] = row
+            probed = probe(os.path.join(args.repo, row), args.master_bustc, args.leak_oracle, work)
+            out["rows"].append(judge(case, probed, args.leak_oracle))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    out["stale"] = [r for r in out["rows"] if r["verdict"] == "stale"]
+    undecided = [r for r in out["rows"] if r["verdict"] == "undecided"]
+    out["ok"] = not out["stale"] and not undecided
     if out["stale"]:
-        out["ok"] = False
-        out["detail"] = ("%s: master's own compiler already builds and matches this row, so the "
-                         "refusal it declares is outgrown — make it a `pass` row (with the same "
-                         "stdout and exit) or land it before the model"
-                         % ", ".join(item["case"] for item in out["stale"]))
+        out["detail"] = "; ".join("%s: %s" % (r["case"], r["why"]) for r in out["stale"])
+    elif undecided:
+        out["detail"] = "; ".join("%s: %s" % (r["case"], r["why"]) for r in undecided)
     else:
-        out["detail"] = ("master still refuses every row this head adds or changes: %s"
-                         % ", ".join(refuse))
+        out["detail"] = ("master still refuses, or still misbehaves on, every row this head adds "
+                         "or changes: %s" % ", ".join(refuse))
     return out
 
 
 def text(out):
     if "error" in out:
         return "ERROR — %s" % out["error"]
-    lines = ["%s — %s" % ("OK" if out["ok"] else "STALE", out["detail"]),
-             "base %s, head %s, master binary %s" % (out["base"], out["head"], out["master_bustc"])]
-    for item in out["stale"]:
-        lines.append("  %s prints %r and exits %r on master"
-                     % (item["case"], item["stdout"], item["exit"]))
+    lines = ["%s — %s" % ("OK" if out["ok"] else "NOT OK", out["detail"]),
+             "base %s, head %s, master binary %s, leak oracle %s"
+             % (out["base"], out["head"], out["master_bustc"], out.get("leak_oracle", "-"))]
+    for row in out.get("rows") or []:
+        lines.append("  %-10s %s — %s" % (row["verdict"].upper(), row["case"], row["why"]))
     return "\n".join(lines)
 
 
@@ -152,17 +234,27 @@ def main(argv=None):
     parser.add_argument("--repo", default=ROOT)
     parser.add_argument("--base", default="origin/master")
     parser.add_argument("--head", default="HEAD")
+    parser.add_argument("--leak-oracle", choices=("auto", "require", "off"), default="auto",
+                        help="`auto` uses valgrind when it is on PATH, `require` fails without it "
+                             "(CI), `off` says so in the output instead of checking")
     parser.add_argument("--text", action="store_true")
     args = parser.parse_args(argv)
     if not os.path.isfile(args.master_bustc):
         print(json.dumps({"error": "no binary at %s" % args.master_bustc}))
         return 1
+    if args.leak_oracle == "require" and not valgrind():
+        print(json.dumps({"error": "--leak-oracle require, but no valgrind on PATH: without it a "
+                                   "program that looks right and leaks cannot be told apart"}))
+        return 1
     args.master_bustc = os.path.abspath(args.master_bustc)
+    if args.leak_oracle == "auto" and not valgrind():
+        args.leak_oracle = "off"
     try:
         out = payload(args)
     except SystemExit as exit_:
         print(str(exit_.code))
         return 1
+    out["leak_oracle"] = args.leak_oracle
     print(text(out) if args.text else json.dumps(out, indent=2, sort_keys=True))
     return 0 if out.get("ok") else 2
 
