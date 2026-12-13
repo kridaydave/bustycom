@@ -17,3 +17,4 @@
 compiler/corpus/refusals/for_over_range_value.rs	compiler/corpus/src/bin/p41_range_value_for.rs
 compiler/corpus/refusals/vec_element_owns_a_buffer.rs	compiler/corpus/src/bin/p_vec_element_owns_a_buffer.rs
 compiler/corpus/refusals/hashmap_in_vec.rs	compiler/corpus/src/bin/p_vec_of_hashtables.rs
+compiler/corpus/refusals/format_spec.rs	compiler/corpus/src/bin/format_spec.rs

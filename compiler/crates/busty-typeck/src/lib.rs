@@ -764,6 +764,17 @@ pub enum TFmtPart {
     /// is rustc's `Ptr` debug shape — the leaf a derived `Debug` over a
     /// `*const T` field writes through.
     Ptr(Box<TExpr>),
+    /// A part whose placeholder asked for more than `{}`/`{:?}` — a width, a
+    /// fill, a radix, a precision — over a value this build prints itself.
+    ///
+    /// The spec is a compile-time record: the backend lays the twelve words
+    /// [`FmtSpec::record`] describes beside the value and calls the runtime leaf
+    /// that reads them, so the value's own rendering and its field are decided in
+    /// one place rather than in the format string's text. Only the kinds above it
+    /// that this build's runtime has a leaf for are wrapped; a spec on a type whose
+    /// own `fmt` writes the bytes is dropped, because rustc's user impls and
+    /// derives pad only when their body asks and this build's leaves match that.
+    Spec { spec: FmtSpec, inner: Box<TFmtPart> },
 }
 
 /// The integer methods this build lowers, named rather than carried as text so a
@@ -1335,6 +1346,15 @@ fn shift_expr(expr: &mut TExpr) {
                     | TFmtPart::OptionDbg { expr, .. } | TFmtPart::VecDbg { expr, .. }
                     | TFmtPart::SliceDbg { expr, .. }
                     | TFmtPart::Call { expr, .. } | TFmtPart::Ptr(expr) => shift_expr(expr),
+                    TFmtPart::Spec { inner, .. } => match &mut **inner {
+                        TFmtPart::Int { expr, .. }
+                        | TFmtPart::Bool(expr)
+                        | TFmtPart::Str(expr)
+                        | TFmtPart::StrDebug(expr)
+                        | TFmtPart::OwnedStr { expr, .. }
+                        | TFmtPart::Float { expr, .. } => shift_expr(expr),
+                        _ => {}
+                    },
                 }
             }
         }
@@ -6150,6 +6170,47 @@ self.is_place(base)
     }
 
 
+    /// Carry a placeholder's spec on the part that prints its value.
+    ///
+    /// The parts this build's runtime has a leaf for — an integer, a `bool`, a
+    /// float, a `&str`, a `String` — take the spec; the backend then lays the
+    /// record beside the value. A spec on anything else is **dropped**, not
+    /// refused, because rustc hands those values to their own `fmt` and that body
+    /// pads only if it asks to: a derived `Debug` over a struct ignores a width,
+    /// and a `Vec`'s `Debug` does too, so refusing here would be stricter than
+    /// rustc on a program that prints the same bytes either way.
+    ///
+    /// A `char` is the exception, and it is refused by name: rustc's
+    /// `impl Display for char` pads through the formatter, so dropping a width
+    /// there would print `a` where rustc prints `    a` — a wrong value rather
+    /// than a stricter refusal.
+    fn spec_parts(&mut self, spec: &FmtSpec, made: Vec<TFmtPart>, ty: Ty, span: Span) -> Result<Vec<TFmtPart>, ()> {
+        if spec.is_plain() || made.len() != 1 {
+            return Ok(made);
+        }
+        let mut made = made;
+        let part = made.remove(0);
+        let wrapped = match &part {
+            TFmtPart::Int { .. }
+            | TFmtPart::Bool(_)
+            | TFmtPart::Float { .. }
+            | TFmtPart::Str(_)
+            | TFmtPart::StrDebug(_)
+            | TFmtPart::OwnedStr { .. } => TFmtPart::Spec { spec: *spec, inner: Box::new(part) },
+            TFmtPart::Call { .. } | TFmtPart::Dyn { .. } if matches!(self.representative(ty), Ty::Char) => {
+                let asked = match (spec.width, spec.precision) {
+                    (-1, -1) => "a fill, alignment or sign on a `char`".to_owned(),
+                    _ => "a width or precision on a `char`".to_owned(),
+                };
+                refusal(self.diags, span, &asked);
+                return Err(());
+            }
+            _ => part,
+        };
+        made.push(wrapped);
+        Ok(made)
+    }
+
     /// The parts one formatting argument becomes. A tuple is several: its
     /// parentheses and one part per element, which is what rustc's builtin
     /// `Debug` for a tuple writes.
@@ -9945,9 +10006,8 @@ self.is_place(base)
 
     /// Check one placeholder's spec against the type its argument has: which
     /// rendering the format string's type character asked for, and whether that
-    /// type has it. A spec this build reads but cannot print yet is refused by
-    /// name afterwards, so a program that asks for one is told what it asked for
-    /// rather than printed in the default form.
+    /// type has it. What is left — a width, a fill, a radix, a precision — is the
+    /// part's to carry, and [`Self::spec_parts`] wraps it.
     fn check_format_spec(&mut self, spec: &FmtSpec, ty: &Ty, span: Span) -> Result<(), ()> {
         let required = required_trait(spec);
         if spec_applies(required, ty) == Some(false) {
@@ -9974,17 +10034,6 @@ self.is_place(base)
                     }
                 },
             );
-            return Err(());
-        }
-        // The spec is read and checked, and no phase lays its record or calls the
-        // runtime's leaf yet: it is refused by name, never printed in the default
-        // form. The phase that prints specs deletes this.
-        if !spec.is_plain() {
-            let asked = match (spec.width, spec.precision) {
-                (-1, -1) => "a format spec that asks for more than `{}` or `{:?}`".to_owned(),
-                _ => "a width or precision in a format spec".to_owned(),
-            };
-            refusal(self.diags, span, &asked);
             return Err(());
         }
         Ok(())
@@ -21554,6 +21603,7 @@ self.function_item_of(segments)
                             let ty = self.representative(arg.ty);
                             self.check_format_spec(spec, &ty, span)?;
                             let made = self.fmt_parts(arg, ty, *debug, span)?;
+                            let made = self.spec_parts(spec, made, ty, span)?;
                             parts.extend(made);
                         }
                     }
@@ -23215,6 +23265,15 @@ impl Finalize<'_> {
                             *ret = self.concrete(*ret, span);
                             self.expr(arg, false);
                         }
+                        TFmtPart::Spec { inner, .. } => match &mut **inner {
+                            TFmtPart::Int { expr, .. }
+                            | TFmtPart::Bool(expr)
+                            | TFmtPart::Str(expr)
+                            | TFmtPart::StrDebug(expr)
+                            | TFmtPart::OwnedStr { expr, .. }
+                            | TFmtPart::Float { expr, .. } => self.expr(expr, false),
+                            _ => {}
+                        },
                     }
                 }
             }

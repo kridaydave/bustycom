@@ -708,9 +708,12 @@ pub mod core {
                 loop {}
             }
 
-            /// The minimum field width the format string asked for. Every format
-            /// spec this build's `write!`/`format!` accepts is bare, so no sink
-            /// carries one: `None` is what rustc answers for the same program.
+            /// The minimum field width the format string asked for, as a `fmt`
+            /// body reads it. A placeholder's width reaches the leaf that prints
+            /// the value — the runtime pads at it — but it does not reach the sink,
+            /// so an impl that asks here gets `None` and writes its bytes
+            /// unpadded where rustc would have padded a body that asked. The
+            /// divergence is named in `compiler/corpus/README.md`.
             pub fn width(&self) -> Option<usize> {
                 None
             }

@@ -713,10 +713,18 @@ because they are runtime behaviour this layer deliberately does not implement:
   build declares is its own nominal enum, `Ok(()) | Err(Error)`, not the generic
   `core::result::Result`: a `std::io::Result` is a differently-declared type with
   a different `DefId`, and `conformance/corpus/fmt/result_nominal.rs` pins that a
-  same-shaped user type is `E0308` rather than accepted. Only `{}` and `{:?}` are
-  format specs here; every other flag (width, fill, precision, `{:x}`) is refused
-  by name (`BUSTY002`, `conformance/corpus/fmt/hex_refused.rs`) rather than
-  printed in the default form, and a float argument is still refused.
+  same-shaped user type is `E0308` rather than accepted. A placeholder's flags
+  reach the runtime's leaves for the values this build prints itself — an
+  integer's radix, sign, `#` prefix and zero padding; a width with a fill and an
+  alignment; a float's precision and exponent form; a string's width and
+  truncation — and `conformance/corpus/fmt/spec_surface.rs` pins that matrix
+  against rustc. Two limits: a spec on a `char` is refused by name (`BUSTY002`,
+  `refusals/char_width.rs`), because rustc's `Display for char` pads through the
+  formatter and dropping the width there would print a wrong value; and a spec on a type whose own `fmt`
+  writes the bytes is dropped, which matches every impl that pads nothing —
+  rustc's derives and this corpus's `fmt` bodies included — but not an impl that
+  asks `Formatter::width()`, which answers `None` here because the record lives
+  at the call site and not in the sink.
 - **A `const fn` body is compiled, not checked for const-callability.** The
   qualifier no longer refuses at all: a `const fn` body is checked and codegen'd
   like any other function's, and what `const` decides is where that body can be

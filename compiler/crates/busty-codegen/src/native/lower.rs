@@ -2469,6 +2469,10 @@ const RUNTIME_LEAVES: &[&str] = &[
     "busty_btree_free", "busty_str_replace", "busty_str_trim", "busty_str_test",
     "busty_catch_longjmp", "busty_fmt_f32", "busty_fmt_f64",
     "busty_fmt_f32_debug", "busty_fmt_f64_debug", "busty_fmt_str_spec",
+    // The spec leaves beside it: each answers a heap block laid out at the
+    // placeholder's flags, which the module's own helper appends and frees.
+    "busty_fmt_i64_spec", "busty_fmt_u64_spec", "busty_fmt_f32_spec",
+    "busty_fmt_f64_spec", "busty_fmt_bool_spec",
 ];
 
 fn is_libc_name(name: &str) -> bool {

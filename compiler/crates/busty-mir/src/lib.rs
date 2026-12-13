@@ -25,7 +25,7 @@ use busty_diag::Diags;
 use busty_resolve::Resolution;
 use busty_span::Footprint;
 use busty_store::{BodyId, DefId, ElemTy, IntTy, Intrinsic, Prelude, Store, Ty};
-use busty_syntax::{BinOp, UnOp};
+use busty_syntax::{BinOp, FmtSpec, UnOp};
 use busty_typeck::{CheckedBody, SliceTest, TArm, TBlock, TFmtPart, TFmtTarget, TExpr, TExprKind, TPat, TPlace, TProjection, TStmt};
 pub use busty_typeck::FloatMethod;
 pub use busty_typeck::IntMethod;
@@ -898,6 +898,9 @@ impl Builder<'_> {
         };
         for part in parts {
             match part {
+                TFmtPart::Spec { spec, inner } => {
+                    self.lower_spec_part(formatter, spec, inner, &mut pending)?;
+                }
                 TFmtPart::Lit(text) => {
                     let index = self.mir.literals.len() as u32;
                     self.mir.literals.push(text.clone());
@@ -1151,6 +1154,66 @@ impl Builder<'_> {
 
     /// A literal segment operand for an `Append`, the same temp the `Lit`
     /// part builds.
+    /// One placeholder at its spec: the leaf that prints the value, told what the
+    /// format string asked for beyond `{}`.
+    ///
+    /// The spec travels as the twelve `i32`s [`FmtSpec::record`] lays out — the C
+    /// runtime's `busty_spec`, in its order — as immediates after the value, and the
+    /// backend writes them into a constant record beside the call. The last word is
+    /// the value's own width, which only the backend can say (it holds the operand's
+    /// type), so it is laid here as `0` and filled in there: a radix other than ten
+    /// prints a signed integer's two's complement at the type's width — `ff` for an
+    /// `i8` -1, sixteen `f`s for an `i64` -1 — and that is a property of the type,
+    /// not of the format string.
+    fn lower_spec_part(
+        &mut self,
+        formatter: Operand,
+        spec: &FmtSpec,
+        inner: &TFmtPart,
+        pending: &mut Vec<PendingDrop>,
+    ) -> Result<(), ()> {
+        let (leaf, value) = match inner {
+            TFmtPart::Int { expr, unsigned } => {
+                let which = if *unsigned { Intrinsic::WriteUintSpec } else { Intrinsic::WriteIntSpec };
+                (which, self.lower_expr(expr)?)
+            }
+            TFmtPart::Bool(expr) => (Intrinsic::WriteBoolSpec, self.lower_expr(expr)?),
+            TFmtPart::Float { expr, .. } => (Intrinsic::WriteFloatSpec, self.lower_expr(expr)?),
+            TFmtPart::Str(expr) | TFmtPart::StrDebug(expr) => {
+                (Intrinsic::WriteStrSpec, self.lower_expr(expr)?)
+            }
+            // A `String` is read through the same two words a `&str` is, and a
+            // value the statement built is released once its bytes are out — the
+            // same arrangement the unspec'd arm makes.
+            TFmtPart::OwnedStr { expr, .. } => {
+                let (place, owned) = match self.owner_place(expr) {
+                    Some(place) => (place, false),
+                    None => {
+                        let operand = self.lower_expr(expr)?;
+                        let temp = self.temp(Ty::String);
+                        self.assign(temp, Rvalue::Use(operand));
+                        (Place { local: temp, projections: Vec::new() }, true)
+                    }
+                };
+                let view = self.temp(Ty::Str);
+                self.assign(view, Rvalue::StringView(place.clone()));
+                if owned {
+                    pending.push(PendingDrop::Vec(place));
+                }
+                (Intrinsic::WriteStrSpec, Operand::Copy(view))
+            }
+            // `spec_parts` wraps only the kinds above; anything else would be the
+            // checker and lowering disagreeing about what a spec can reach.
+            _ => return Err(()),
+        };
+        let mut args = vec![formatter, value];
+        for word in spec.record(0) {
+            args.push(Operand::Int(i128::from(word), Ty::Int(IntTy::I32)));
+        }
+        self.intrinsic(leaf, args);
+        Ok(())
+    }
+
     fn append_lit(&mut self, formatter: Operand, text: &str) {
         let lit = self.lit_operand(text);
         self.intrinsic(Intrinsic::Append, vec![formatter, lit]);
