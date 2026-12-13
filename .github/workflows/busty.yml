@@ -600,6 +600,10 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
+          if [ "$LANE_BUILD" = "failure" ] || [ "$LANE_BUILD" = "cancelled" ]; then
+            echo "the build did not pass ($LANE_BUILD): the run is already red for a real reason, and the lanes behind a red build are skipped by design rather than by accident"
+            exit 0
+          fi
           bad=''
           case "$LANE_BUILD" in success|failure|cancelled) ;; *) bad="$bad build=$LANE_BUILD" ;; esac
           case "$LANE_SELFTEST" in success|failure|cancelled) ;; *) bad="$bad selftest=$LANE_SELFTEST" ;; esac

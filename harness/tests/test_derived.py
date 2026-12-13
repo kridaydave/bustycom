@@ -2021,7 +2021,8 @@ class MergeQueueTest(unittest.TestCase):
         next `if` someone writes. The script is executed here with the four results GitHub
         would pass it, so the cases are the ones that bit us: a pull request whose `selftest`
         skipped, a pull request whose `memory` skipped, a landing that stood down, and a
-        landing that skipped its build without standing down.
+        landing that skipped its build without standing down, and a red build whose dependents are
+        skipped by design rather than by a gate.
         """
         jobs = self.jobs(self.read("busty.yml"))
         self.assertIn("verdict", jobs, "no verdict job: a skipped required lane is still a pass")
@@ -2049,6 +2050,9 @@ class MergeQueueTest(unittest.TestCase):
             "a pull request whose build skipped": (
                 {"EVENT_NAME": "pull_request", "SETTLE_VERIFY": "",
                  "LANE_BUILD": "skipped", "LANE_SELFTEST": "skipped", "LANE_MEMORY": "skipped"}, 1),
+            "a pull request whose build failed": (
+                {"EVENT_NAME": "pull_request", "SETTLE_VERIFY": "",
+                 "LANE_BUILD": "failure", "LANE_SELFTEST": "skipped", "LANE_MEMORY": "skipped"}, 0),
             "a landing that stood down": (
                 {"EVENT_NAME": "push", "SETTLE_VERIFY": "no",
                  "LANE_BUILD": "skipped", "LANE_SELFTEST": "skipped", "LANE_MEMORY": "skipped"}, 0),
