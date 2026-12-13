@@ -16356,20 +16356,19 @@ self.is_place(base)
             .all(|variant| variant.fields.iter().all(|field| self.cut_from_place(*field)))
     }
 
-    /// The reference or shared handle a place is reached *through*, if any: a
-    /// `Deref` step whose holder borrows rather than owns. It is rustc's E0507 —
-    /// a move out of what a reference only borrows — and three derefs are not one
-    /// of them: a box owns its pointee and hands the value over, a raw pointer is
-    /// the `unsafe` block's own promise, and a closure's environment holds the
-    /// capture the closure was built with.
+    /// The reference a place is reached *through*, if any: a `Deref` step whose
+    /// holder borrows rather than owns. A cut may not land there — zeroing through
+    /// a `&T` writes memory the borrow promised to leave alone — so such a read
+    /// keeps the copy it has always taken. Three derefs are not references: a box
+    /// owns its pointee and hands the value over, a raw pointer is the `unsafe`
+    /// block's own promise, and a closure's environment holds the capture.
     fn place_behind_ref(&self, place: &TPlace) -> Option<Ty> {
         let mut ty = self.locals.get(place.local as usize)?.ty;
         for projection in &place.projections {
-            let holder = self.representative(ty);
             if matches!(projection, TProjection::Deref) {
-                match holder {
-                    Ty::Box(_) | Ty::RawPtr { .. } | Ty::Ptr(_) => {}
-                    other => return Some(other),
+                let holder = self.representative(ty);
+                if !matches!(holder, Ty::Box(_) | Ty::RawPtr { .. } | Ty::Ptr(_)) {
+                    return Some(holder);
                 }
             }
             ty = self.project_type(ty, projection.clone())?;
@@ -21229,25 +21228,16 @@ self.function_item_of(segments)
                     // would still follow a pointer the zeroes leave null, or run
                     // a destructor that reads those fields, is refused by name
                     // rather than cut.
-                    if !place.projections.is_empty() && self.owns_a_read_value(ty) {
+                    if !place.projections.is_empty()
+                        && self.owns_a_read_value(ty)
+                        && self.place_behind_ref(&place).is_none()
+                    {
                         let written = field_text(base, field);
                         if self.place_through_env(&place) {
                             refusal(
                                 self.diags,
                                 span,
                                 &format!("moving a field out of a value a closure captured (`{written}`)"),
-                            );
-                            return Err(());
-                        }
-                        if let Some(behind) = self.place_behind_ref(&place) {
-                            self.diags.error(
-                                Code::MOVE_OUT_OF_REF,
-                                span,
-                                format!(
-                                    "cannot move out of `{written}` which is behind a `{}`: the value is borrowed, \
-                                     and a move would take it from an owner that still holds it",
-                                    self.shown(behind)
-                                ),
                             );
                             return Err(());
                         }

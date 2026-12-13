@@ -5300,6 +5300,7 @@ mod tests {
             span: Span::DUMMY,
             scope: 0,
             moved: false,
+            moved_paths: Vec::new(),
             init: true,
             assigned: true,
             untyped: false,
