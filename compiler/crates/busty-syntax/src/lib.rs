@@ -8493,6 +8493,26 @@ impl BuiltinExpansion {
         };
         match syn::parse2::<syn::ItemMacro>(item.tokens.clone()) {
             Ok(parsed) => {
+                // `#[macro_export]` puts the macro in the crate root's macro
+                // namespace. Two exported macros of one name claim the same root
+                // slot, which rustc refuses (`E0428`) rather than letting the later
+                // definition win silently. A non-exported macro of the same name in
+                // another module is module-scoped and does not collide.
+                let exported = item.attrs.has("macro_export");
+                if exported
+                    && self
+                        .definitions
+                        .iter()
+                        .zip(self.definition_scopes.iter())
+                        .any(|(def, scope)| def.name == *name && scope.modules.is_empty())
+                {
+                    diags.error(
+                        busty_diag::Code::DUPLICATE_DEFINITION,
+                        item.span,
+                        format!("the name `{name}` is defined multiple times"),
+                    );
+                    return;
+                }
                 self.definitions.push(macro_rules::Definition::read(name, item.span, parsed.mac.tokens));
                 // A definition written directly in a `#[macro_use]` module is
                 // imported into the parent module at the `mod` item's place —
@@ -8502,12 +8522,6 @@ impl BuiltinExpansion {
                     .macro_use
                     .as_ref()
                     .is_some_and(|(path, _)| self.module == *path);
-                // `#[macro_export]` puts the macro in the crate root's macro
-                // namespace: `crate::name!` reaches it and a bare `name!()` reaches
-                // it from any module written after the definition — the textual
-                // bound `visible_in` already carries in `seq`. A crate-root scope
-                // (`modules` empty) is visible to every caller under `starts_with`.
-                let exported = item.attrs.has("macro_export");
                 let scope = if exported {
                     MacroScope { modules: std::sync::Arc::new(Vec::new()), seq: self.position }
                 } else {
