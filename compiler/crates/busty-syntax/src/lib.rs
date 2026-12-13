@@ -10705,8 +10705,20 @@ fn expand_macro(
             }
             first_argument.extend([tree]);
         }
-        match fold_value(&first_argument) {
-            LiteralMacro::Value(value) => Some(value),
+        // Only an *invocation* folds here. A bare literal first argument is the
+        // caller's own refusal to make — `println!(1)` is not a format string, and
+        // folding it to `"1"` would print the argument instead of refusing it.
+        let trees: Vec<proc_macro2::TokenTree> = first_argument.clone().into_iter().collect();
+        let invocation = matches!(
+            trees.as_slice(),
+            [
+                proc_macro2::TokenTree::Ident(_),
+                proc_macro2::TokenTree::Punct(punct),
+                proc_macro2::TokenTree::Group(_)
+            ] if punct.as_char() == '!'
+        );
+        match invocation.then(|| fold_value(&first_argument)) {
+            Some(LiteralMacro::Value(value)) => Some(value),
             _ => None,
         }
     } else {
