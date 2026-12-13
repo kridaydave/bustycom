@@ -244,7 +244,9 @@ impl<'a> CodegenItem<'a> {
             // pointers are opaque here, so every slice of every element is one
             // type.
             Ty::Array { elem, len } => format!("[{} x {}]", len, self.llvm(elem.ty())),
-            Ty::Slice { .. } | Ty::Str => "{ ptr, i64 }".to_owned(),
+            // A boxed slice is the same pair with the allocation's address in
+            // place of the borrowed one: rustc's `Box<[T]>` is `(ptr, len)`.
+            Ty::Slice { .. } | Ty::Str | Ty::BoxSlice { .. } => "{ ptr, i64 }".to_owned(),
             // A `Vec` is three words — the buffer, the live length and the
             // capacity — and an `Option` is its tag beside its payload. Both are
             // written here rather than as a `%adtN`: they are built in, so no
@@ -371,6 +373,7 @@ impl<'a> CodegenItem<'a> {
                     | Rvalue::ClosureFnPtr(operand)
                     | Rvalue::Unary(_, operand)
                     | Rvalue::Heap(operand)
+                    | Rvalue::BoxSliceFrom(operand)
                     | Rvalue::MakeDyn { value: operand, .. } => vec![operand],
                     Rvalue::Binary(_, left, right) => vec![left, right],
                     // An address can also be a call's argument, which is how a
@@ -562,6 +565,7 @@ impl<'a> CodegenItem<'a> {
             | Ty::Slice { elem, .. }
             | Ty::Vec { elem }
             | Ty::Option { elem }
+            | Ty::BoxSlice { elem }
             | Ty::OptRef { elem, .. }
             | Ty::PrimRef { elem, .. } => match elem.adt() {
                 Some(def) => Ty::Adt(def),
@@ -618,7 +622,9 @@ fn is_open(ty: Ty, pointees: &[Ty]) -> bool {
         | Ty::ConstParam(_) => true,
         // An array whose element the checker left open has no length-by-element
         // to emit: it would be an `[4 x i32]` the array's own type never named.
-        Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Vec { elem } | Ty::Option { elem } => elem.is_open(),
+        Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Vec { elem } | Ty::Option { elem } | Ty::BoxSlice { elem } => {
+            elem.is_open()
+        }
         // A `Box` or an address of an open pointee is a word pointing at a type
         // nothing replaced: the pointee is what has to be settled, not the word.
         Ty::Box(pointee) | Ty::Ptr(pointee) => pointees
@@ -1046,6 +1052,10 @@ fn release_can_panic(item: &CodegenItem<'_>, ty: Ty, seen: &mut Vec<DefId>) -> b
             .get(pointee as usize)
             .copied()
             .is_some_and(|pointee| release_can_panic(item, pointee, seen)),
+        // A boxed slice's block is one `free`; only an element whose own release
+        // could unwind makes the release of the block interruptible, and no
+        // construction in this build makes one.
+        Ty::BoxSlice { elem } => needs_glue(item, elem.ty()) && release_can_panic(item, elem.ty(), seen),
         Ty::Array { elem, len } => len > 0 && release_can_panic(item, elem.ty(), seen),
         Ty::Option { elem } => release_can_panic(item, elem.ty(), seen),
         Ty::Tuple(row) => item
@@ -1614,7 +1624,7 @@ impl LlvmBackend {
                 ) {
                     needs_allocator = true;
                 }
-                if matches!(rvalue, Rvalue::PopFront(_)) && !needed_libc.contains(&"llvm.memcpy") {
+                if matches!(rvalue, Rvalue::PopFront(_) | Rvalue::BoxSliceFrom(_)) && !needed_libc.contains(&"llvm.memcpy") {
                     needed_libc.push("llvm.memcpy");
                 }
                 if matches!(rvalue, Rvalue::StrJoin { .. }) {
@@ -1939,7 +1949,7 @@ impl LlvmBackend {
                     let ty = item.mir.locals.get(place.local.0 as usize).copied();
                     ty.is_some_and(|ty| needs_glue(item, ty))
                 }
-                Statement::Assign(_, Rvalue::Heap(_)) | Statement::FreeBox(_) => true,
+                Statement::Assign(_, Rvalue::Heap(_) | Rvalue::BoxSliceFrom(_)) | Statement::FreeBox(_) => true,
                 _ => false,
             })
         });
@@ -2640,6 +2650,43 @@ impl LlvmBackend {
                         ir.push_str(&format!("  %{allocation} = call ptr @malloc(i64 {size})\n"));
                         ir.push_str(&format!("  store {} {value}, ptr %{allocation}\n", item.llvm(ty)));
                         ir.push_str(&format!("  store ptr %{allocation}, ptr %l{}\n", dest.0));
+                    }
+                    // `Box::from(&[T])`: one block sized for the slice's elements,
+                    // a copy of their bytes into it, and the pair the box holds. An
+                    // empty slice is the pair a boxed slice of nothing has — a null
+                    // data word and a length of zero — with no block to free, which
+                    // is why the copy is guarded rather than sized zero.
+                    Rvalue::BoxSliceFrom(operand) => {
+                        let (value, _) = value_of(item, operand, &mut temps, &mut ir)?;
+                        let elem = match dest_ty {
+                            Ty::BoxSlice { elem } => elem,
+                            other => return Err(format!("a `Box` of a slice into a `{}`", other.name())),
+                        };
+                        let data = temps.next();
+                        ir.push_str(&format!("  %{data} = extractvalue {{ ptr, i64 }} {value}, 0\n"));
+                        let len = temps.next();
+                        ir.push_str(&format!("  %{len} = extractvalue {{ ptr, i64 }} {value}, 1\n"));
+                        let bytes = temps.next();
+                        ir.push_str(&format!("  %{bytes} = mul i64 %{len}, {}\n", elem_bytes(item, elem)));
+                        let filled = temps.label();
+                        let absent = temps.label();
+                        let done = temps.label();
+                        let none = temps.next();
+                        ir.push_str(&format!("  %{none} = icmp eq i64 %{bytes}, 0\n"));
+                        ir.push_str(&format!("  br i1 %{none}, label %{absent}, label %{filled}\n{filled}:\n"));
+                        let block = temps.next();
+                        ir.push_str(&format!("  %{block} = call ptr @malloc(i64 %{bytes})\n"));
+                        ir.push_str(&format!(
+                            "  call void @llvm.memcpy.p0.p0.i64(ptr %{block}, ptr %{data}, i64 %{bytes}, i1 false)\n"
+                        ));
+                        let first = temps.next();
+                        ir.push_str(&format!("  %{first} = insertvalue {{ ptr, i64 }} zeroinitializer, ptr %{block}, 0\n"));
+                        let pair = temps.next();
+                        ir.push_str(&format!("  %{pair} = insertvalue {{ ptr, i64 }} %{first}, i64 %{len}, 1\n"));
+                        ir.push_str(&format!("  store {{ ptr, i64 }} %{pair}, ptr %l{}\n", dest.0));
+                        ir.push_str(&format!("  br label %{done}\n{absent}:\n"));
+                        ir.push_str(&format!("  store {{ ptr, i64 }} zeroinitializer, ptr %l{}\n", dest.0));
+                        ir.push_str(&format!("  br label %{done}\n{done}:\n"));
                     }
                     // `value as dyn Trait`: the value's one word beside the
                     // address of its table. Nothing is allocated and nothing moves;
@@ -5673,6 +5720,10 @@ fn drop_method(item: &CodegenItem<'_>, def: DefId) -> Option<DefId> {
 pub(crate) fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
     match ty {
         Ty::Box(_) => true,
+        // A boxed slice owns its block whatever its elements are: the release is a
+        // `free` of the data word, and an element that itself owns storage is a
+        // release this build has not written (and one nothing constructs).
+        Ty::BoxSlice { .. } => true,
         // An object that owns its value is released through the vtable's own drop
         // slot: the site does not know the concrete type, so the question "is there
         // anything to do" is answered by the table and not here.
@@ -5737,7 +5788,7 @@ fn sequence_element_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
 /// elements' glue through a call, and this language refuses an array whose element
 /// is a box.
 fn frees_heap_directly(ty: Ty) -> bool {
-    matches!(ty, Ty::Box(_))
+    matches!(ty, Ty::Box(_) | Ty::BoxSlice { .. })
 }
 
 /// The vtable rows this module's body builds, in the order it builds them and
@@ -5788,7 +5839,7 @@ fn adt_frees(item: &CodegenItem<'_>, def: DefId, seen: &mut Vec<DefId>) -> bool 
     for variant in &layout.variants {
         for field in &variant.fields {
             let frees = match *field {
-                Ty::Box(_) => true,
+                Ty::Box(_) | Ty::BoxSlice { .. } => true,
                 Ty::Adt(inner) => adt_frees(item, inner, seen),
                 Ty::Vec { .. } => true,
                 _ => false,
@@ -5822,6 +5873,24 @@ pub(crate) fn emit_drop(
                 emit_drop(item, pointee, format!("%{loaded}"), temps, ir, glues)?;
             }
             ir.push_str(&format!("  call void @free(ptr %{loaded})\n"));
+        }
+        // A boxed slice owns one block: the data word is what `free` takes, and
+        // the length is not an allocation. An element that owns storage of its own
+        // would need a release per element, which is a surface this build has not
+        // written — and one nothing constructs, because `Box::from(&[T])` copies a
+        // borrowed slice and refuses an element whose bytes are not its to copy.
+        Ty::BoxSlice { elem } => {
+            if needs_glue(item, elem.ty()) {
+                return Err(format!(
+                    "{CODEGEN_REFUSAL}a `Box` of a slice whose element owns storage (`Box<[{}]>`): this build frees the block but has no release for its elements",
+                    elem.name()
+                ));
+            }
+            let pair = temps.next();
+            ir.push_str(&format!("  %{pair} = load {{ ptr, i64 }}, ptr {pointer}\n"));
+            let data = temps.next();
+            ir.push_str(&format!("  %{data} = extractvalue {{ ptr, i64 }} %{pair}, 0\n"));
+            ir.push_str(&format!("  call void @free(ptr %{data})\n"));
         }
         // An array and a tuple release their fields through a function of their
         // own, like a struct: a frame that inlined the release would have no
@@ -6874,6 +6943,22 @@ fn sequence_parts(
             let length = temps.next();
             ir.push_str(&format!("  %{length} = load i64, ptr %{length_slot}\n"));
             Ok((format!("%{data}"), format!("%{length}"), elem))
+        }
+        // A boxed slice is the same two words again, with the block's address in
+        // the first: `boxed.len()`, `boxed[i]` and a subslice of it read them
+        // exactly as a slice's fat pointer is read.
+        Ty::BoxSlice { elem } => {
+            let slot = temps.next();
+            ir.push_str(&format!("  %{slot} = getelementptr inbounds {{ ptr, i64 }}, ptr {pointer}, i32 0, i32 0\n"));
+            let data = temps.next();
+            ir.push_str(&format!("  %{data} = load ptr, ptr %{slot}\n"));
+            let length_slot = temps.next();
+            ir.push_str(&format!(
+                "  %{length_slot} = getelementptr inbounds {{ ptr, i64 }}, ptr {pointer}, i32 0, i32 1\n"
+            ));
+            let length = temps.next();
+            ir.push_str(&format!("  %{length} = load i64, ptr %{length_slot}\n"));
+            Ok((format!("%{data}"), format!("%{length}"), elem.ty()))
         }
         // A vector's buffer and its live length are the same pair a slice's fat
         // pointer is, so an index, a subslice and a `for` over one are the array's
@@ -8243,6 +8328,14 @@ fn place_address(
     for projection in &place.projections {
         match projection {
             Projection::Deref => {
+                // A boxed slice: the pair *is* the pointee — the data word and the
+                // length sit where the box sits, exactly as a `&[T]`'s two words sit
+                // in a slice — so the deref is a retype and moves no byte. Every
+                // reader below reads it as the slice the box owns.
+                if let Ty::BoxSlice { elem } = ty {
+                    ty = Ty::Slice { elem, mutable: false };
+                    continue;
+                }
                 // A box: the local holds the allocation's address, and the value
                 // lives there.
                 if let Ty::Box(id) = ty {
