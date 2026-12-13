@@ -1,0 +1,151 @@
+"""The manifest one build publishes, and the check every lane reads it with.
+
+One job compiles the compiler and every other lane takes that job's artifact, so
+the trust a lane used to get from building the binary itself has to come from the
+manifest: the commit, a digest over the source bytes the build read, and each
+binary's own digest. These tests hold both halves — `write` refusing a binary older
+than a source it read, and `verify` refusing a manifest whose HEAD, sources or
+binary is not this tree's.
+
+Nothing here builds the compiler: the artifact is a file with a known mtime and
+content, and the questions are the ones a lane asks about it.
+
+Run with the other self-checks: ./busty selftest
+"""
+
+import contextlib
+import io
+import json
+import os
+import shutil
+import tempfile
+import time
+import unittest
+
+import harness.tests  # noqa: F401  (the package import keeps unittest discovery symmetric)
+from scripts import build_manifest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+class ManifestTest(unittest.TestCase):
+    def setUp(self):
+        self.work = tempfile.mkdtemp(prefix="manifest-")
+        self.addCleanup(shutil.rmtree, self.work, ignore_errors=True)
+        self.target = os.path.join(self.work, "target")
+        os.makedirs(os.path.join(self.target, "debug"))
+        self.binary = os.path.join(self.target, "debug", "bustc")
+        with open(self.binary, "wb") as f:
+            f.write(b"\x7fELF this is a compiler, standing in for one\n")
+        # Newer than every source the build read, which is what a compile that ran
+        # leaves behind. A checkout writes its sources now, so the stand-in binary
+        # has to be written ahead of them rather than beside them.
+        stamp = time.time() + 60
+        os.utime(self.binary, (stamp, stamp))
+        self.manifest = os.path.join(self.target, "build-manifest.json")
+
+    def write(self):
+        return build_manifest.write(self.target, self.manifest, ["debug/bustc"])
+
+    def rewrite(self):
+        with open(self.manifest) as f:
+            return json.load(f)
+
+    def verify(self):
+        return build_manifest.verify(self.manifest, self.target, ["debug/bustc"])
+
+    def test_a_written_manifest_verifies_in_the_tree_it_describes(self):
+        written = self.write()
+        self.assertEqual(written["head_sha"], build_manifest.head())
+        self.assertEqual(len(written["binaries"]), 1)
+        self.assertEqual(written["binaries"][0]["path"], "debug/bustc")
+        with open(self.binary, "rb") as f:
+            body = f.read()
+        self.assertEqual(written["binaries"][0]["sha256"], build_manifest.hashlib.sha256(body).hexdigest())
+        self.verify()
+
+    def test_the_sources_digest_is_over_the_build_inputs_and_not_the_tree(self):
+        written = self.write()
+        names = [name for name, _ in build_manifest.sources()]
+        self.assertTrue(names, "the compiler workspace contributes no build input, so the digest is over nothing")
+        self.assertFalse([name for name in names if "/target/" in name],
+                         "a digest that moves with build output fails a lane for a file the build wrote")
+        self.assertFalse([name for name in names if not name.endswith(build_manifest.SUFFIXES)],
+                         "a corpus case or a page edit is not a build input")
+
+    def test_a_binary_older_than_a_source_is_refused_at_write(self):
+        old = time.time() - 3600
+        os.utime(self.binary, (old, old))
+        with self.assertRaises(build_manifest.ManifestError) as refused:
+            self.write()
+        self.assertIn("restore and not this checkout", str(refused.exception))
+        self.assertFalse(os.path.exists(self.manifest), "a refused build wrote a manifest anyway")
+
+    def test_a_tampered_binary_is_refused(self):
+        self.write()
+        with open(self.binary, "ab") as f:
+            f.write(b"trailing bytes from a partial download\n")
+        with self.assertRaises(build_manifest.ManifestError) as refused:
+            self.verify()
+        self.assertIn("not the file that was built", str(refused.exception))
+
+    def test_a_manifest_from_another_commit_is_refused(self):
+        written = self.write()
+        written["head_sha"] = "0" * 40
+        with open(self.manifest, "w") as f:
+            json.dump(written, f)
+        with self.assertRaises(build_manifest.ManifestError) as refused:
+            self.verify()
+        self.assertIn("another tree's", str(refused.exception))
+
+    def test_a_manifest_over_other_source_bytes_is_refused(self):
+        written = self.write()
+        written["sources"]["sha256"] = "0" * 64
+        with open(self.manifest, "w") as f:
+            json.dump(written, f)
+        with self.assertRaises(build_manifest.ManifestError) as refused:
+            self.verify()
+        self.assertIn("other source bytes", str(refused.exception))
+
+    def test_a_binary_older_than_the_newest_source_it_claims_is_refused(self):
+        written = self.write()
+        written["sources"]["newest"]["mtime"] = written["binaries"][0]["mtime"] + 60
+        with open(self.manifest, "w") as f:
+            json.dump(written, f)
+        with self.assertRaises(build_manifest.ManifestError) as refused:
+            self.verify()
+        self.assertIn("newest source the build read", str(refused.exception))
+
+    def test_a_binary_the_manifest_does_not_name_is_refused(self):
+        self.write()
+        with self.assertRaises(build_manifest.ManifestError) as refused:
+            build_manifest.verify(self.manifest, self.target, ["release/bustc"])
+        self.assertIn("the build did not publish", str(refused.exception))
+
+    def test_a_missing_binary_is_refused(self):
+        self.write()
+        os.unlink(self.binary)
+        with self.assertRaises(build_manifest.ManifestError) as refused:
+            self.verify()
+        self.assertIn("the artifact is incomplete", str(refused.exception))
+
+    def test_a_file_that_is_not_a_manifest_is_exit_4(self):
+        with open(self.manifest, "w") as f:
+            f.write("[]\n")
+        with self.assertRaises(build_manifest.ManifestError) as refused:
+            self.verify()
+        self.assertIn("no `binaries` list", str(refused.exception))
+
+    def test_a_lane_that_names_no_binary_is_refused(self):
+        # Its `::error::` line is the refusal under test; keep it out of the lane log,
+        # where the gate's failure grep reads every one of those as a problem.
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = build_manifest.main(["write", "--target", self.target, "--out", self.manifest])
+        self.assertEqual(code, 2, "a manifest that records no binary proves nothing about the one a lane runs")
+        self.assertIn("no `--binary` was named", out.getvalue())
+        self.assertFalse(os.path.exists(self.manifest), "a refused write left a manifest behind")
+
+
+if __name__ == "__main__":
+    unittest.main()
