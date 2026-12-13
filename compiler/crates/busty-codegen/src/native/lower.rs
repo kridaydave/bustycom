@@ -768,7 +768,14 @@ pub fn find_matching(s: &str, open: usize) -> Result<usize, String> {
     }
     Err("unbalanced".into())
 }
-pub fn split_top(s: &str, sep: char) -> Vec<String> {
+/// The top-level pieces of `s` between `sep`, as slices of `s`.
+///
+/// Slices, not fresh `String`s: every caller trims a piece and parses it, and
+/// nothing keeps one, so the per-field allocation this used to make was a copy
+/// of the input for no reader — on the hottest path in the compiler, where the
+/// IR text is read back line by line (`tier:10k` spends ~22% of its
+/// instructions in `malloc`/`free`).
+pub fn split_top(s: &str, sep: char) -> Vec<&str> {
     let Some(sep) = (sep.is_ascii()).then_some(sep as u8) else { return split_top_unicode(s, sep) };
     // Every separator the IR uses is ASCII, so walk bytes and slice the input
     // instead of decoding chars into a fresh String one at a time.
@@ -788,25 +795,25 @@ pub fn split_top(s: &str, sep: char) -> Vec<String> {
             b'"' => inq = true,
             b'{' | b'[' | b'(' => depth += 1,
             b'}' | b']' | b')' => depth -= 1,
-            _ if c == sep && depth == 0 => { out.push(s[start..i].to_string()); start = i + 1; }
+            _ if c == sep && depth == 0 => { out.push(&s[start..i]); start = i + 1; }
             _ => {}
         }
     }
-    out.push(s[start..].to_string());
+    out.push(&s[start..]);
     out
 }
-fn split_top_unicode(s: &str, sep: char) -> Vec<String> {
-    let mut out=Vec::new(); let mut depth=0i32; let mut cur=String::new(); let mut inq=false; let mut esc=false;
-    for c in s.chars() {
-        if esc { cur.push(c); esc=false; continue; }
-        if c=='\\' && inq { cur.push(c); esc=true; continue; }
-        if c=='"' { inq=!inq; cur.push(c); continue; }
+fn split_top_unicode(s: &str, sep: char) -> Vec<&str> {
+    let mut out=Vec::new(); let mut depth=0i32; let mut start=0usize; let mut inq=false; let mut esc=false;
+    for (i, c) in s.char_indices() {
+        if esc { esc=false; continue; }
+        if c=='\\' && inq { esc=true; continue; }
+        if c=='"' { inq=!inq; continue; }
         if !inq { match c { '{'|'['|'(' => depth+=1, '}'|']'|')' => depth-=1, _=>{} } }
-        if c==sep && depth==0 && !inq { out.push(std::mem::take(&mut cur)); } else { cur.push(c); }
+        if c==sep && depth==0 && !inq { out.push(&s[start..i]); start = i + c.len_utf8(); }
     }
-    out.push(cur); out
+    out.push(&s[start..]); out
 }
-fn split_top_comma(s: &str) -> Vec<String> { split_top(s, ',') }
+fn split_top_comma(s: &str) -> Vec<&str> { split_top(s, ',') }
 // parse "<ty> <value> [rest]" where value may be: %var, @glob, number, true/false/null/undef/poison/zeroinitializer,
 //   float literal, struct literal "{...}", constexpr "ptrtoint (...)" / "getelementptr (...)"
 fn parse_typed_value(s: &str) -> Result<(Ty, Operand, String), String> {
@@ -899,8 +906,11 @@ fn parse_value_str(s: &str, ty: &Ty) -> Result<Operand, String> {
     if matches!(ty, Ty::Float|Ty::Double) {
         if let Some(hex) = tok.strip_prefix("0x") {
             if let Ok(bits) = u64::from_str_radix(hex, 16) {
-                // LLVM hex float is the bit pattern of the double
-                let v = if *ty==Ty::Float { f32::from_bits(bits as u32) as f64 } else { f64::from_bits(bits) };
+                // LLVM's hex float is the bit pattern of the *double* the constant
+                // was written as, whatever the destination type: narrowing it to
+                // `f32` here is what makes `1.5f32` come out as `1.5f32` instead of
+                // as the low half of its double.
+                let v = if *ty==Ty::Float { (f64::from_bits(bits) as f32) as f64 } else { f64::from_bits(bits) };
                 return Ok(Operand::Float(v));
             }
         }

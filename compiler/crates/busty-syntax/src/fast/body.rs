@@ -276,6 +276,10 @@ impl<'a> Parser<'a> {
             let start = self.pos;
             let expr = self.expr()?;
             let is_macro = matches!(expr.kind, ExprKind::Macro(_));
+            // `m! { … }` is a statement on its own; `m!(…)` is not.
+            let brace_macro = is_macro
+                && self.pos > 0
+                && matches!(self.tokens[self.pos - 1].kind, Kind::Close(Delim::Brace));
             if self.eat_punct(";") {
                 let span = self.span_from(start);
                 // A statement whose expression is a macro carries the statement's
@@ -284,8 +288,15 @@ impl<'a> Parser<'a> {
                 stmts.push(StmtTree { span, form: StmtForm::Expr(expr) });
             } else if self.at_close(Delim::Brace) || self.at_eof() {
                 return Ok(BodyTree { stmts, tail: Some(Box::new(expr)) });
-            } else {
+            } else if ends_statement_bare(&expr.kind) || brace_macro {
+                // Rust's block expressions and a brace-delimited macro are
+                // statements without a `;`. Everything else needs one, and no
+                // newline supplies it: `let x = 1` on one line and `println!(…)`
+                // on the next is the source's own error, so the body is refused
+                // here and the `syn` front end names the token.
                 stmts.push(StmtTree { span: expr.span, form: StmtForm::Expr(expr) });
+            } else {
+                return Err(Refusal { span: self.tok_span(self.cur()), message: "expected `;`".to_owned() });
             }
         }
         Ok(BodyTree { stmts, tail: None })
@@ -415,7 +426,11 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
-            self.eat_punct(";");
+            // A `let` is always terminated: the binding's scope starts where the
+            // statement ends, and no newline ends it.
+            if !self.eat_punct(";") {
+                return Err(Refusal { span: self.tok_span(self.cur()), message: "expected `;`".to_owned() });
+            }
             let span = self.span_from(start);
             if single.is_some() && otherwise.is_none() && !pat_is_pattern(&pat) {
                 let (name, name_span, mutable) = single.unwrap();
@@ -433,7 +448,9 @@ impl<'a> Parser<'a> {
             }
             Ok(StmtTree { span, form: StmtForm::LetPat(Box::new(LetPatStmt { pattern: pat, init, otherwise })) })
         } else {
-            self.eat_punct(";");
+            if !self.eat_punct(";") {
+                return Err(Refusal { span: self.tok_span(self.cur()), message: "expected `;`".to_owned() });
+            }
             let span = self.span_from(start);
             match single {
                 Some((name, name_span, mutable)) if !pat_is_pattern(&pat) => Ok(StmtTree {
@@ -1222,8 +1239,17 @@ impl<'a> Parser<'a> {
         }
         // A struct literal: `path { … }`, unless a struct here would be the head of
         // a block (`if x {`, `match x {`).
-        if self.at_open(Delim::Brace) && !self.no_struct && leading_arg_lists.is_empty() && last_args.is_empty() {
-            return self.struct_literal(segments, start);
+        // A turbofish on the template is the instantiation the literal builds
+        // (`Wrap::<i64> { v: 0 }`); more than one list is the same shape a call
+        // refuses, so it is read as the last one and the others ignored — there is
+        // only ever one segment that can carry them on a struct literal's path.
+        if self.at_open(Delim::Brace) && !self.no_struct {
+            let mut type_args: Vec<TySrc> = Vec::new();
+            for list in &leading_arg_lists {
+                type_args.extend(list.iter().cloned());
+            }
+            type_args.extend(last_args.iter().cloned());
+            return self.struct_literal(segments, type_args, start);
         }
         // A call: `path (…)`, with the turbofish as its type arguments.
         if self.at_open(Delim::Paren) {
@@ -1637,7 +1663,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn struct_literal(&mut self, path: Vec<String>, start: usize) -> Result<ExprTree, Refusal> {
+    fn struct_literal(&mut self, path: Vec<String>, type_args: Vec<TySrc>, start: usize) -> Result<ExprTree, Refusal> {
         self.expect_open(Delim::Brace)?;
         let mut fields: Vec<(FieldName, ExprTree, Span)> = Vec::new();
         while !self.at_close(Delim::Brace) {
@@ -1672,7 +1698,7 @@ impl<'a> Parser<'a> {
         self.expect_close(Delim::Brace)?;
         // The `syn` front end stores the whole literal's span as the path span.
         let span = self.span_from(start);
-        Ok(ExprTree { span, kind: ExprKind::StructLit(Box::new(StructLitExpr { path, path_span: span, fields })) })
+        Ok(ExprTree { span, kind: ExprKind::StructLit(Box::new(StructLitExpr { path, path_span: span, type_args, fields })) })
     }
 
     fn macro_after_path(&mut self, path: Vec<String>, leading_colon: bool, start: usize) -> Result<ExprTree, Refusal> {
@@ -2518,5 +2544,18 @@ fn const_arg_from_tree(expr: &ExprTree) -> Option<ConstArgExpr> {
         )),
         ExprKind::Block(body) if body.stmts.is_empty() => body.tail.as_deref().and_then(const_arg_from_tree),
         _ => None,
+    }
+}
+
+/// Whether a statement-position expression ends without a `;` because it is a
+/// block expression: `if`, `match`, `while`, `loop`, `for`, a bare block, and an
+/// `unsafe` block. Rust accepts these as statements with no semicolon, and
+/// nothing else.
+fn ends_statement_bare(kind: &ExprKind) -> bool {
+    match kind {
+        ExprKind::If(_) | ExprKind::Match(_) | ExprKind::While(_) | ExprKind::Loop(_) | ExprKind::For(_) => true,
+        ExprKind::Block(_) => true,
+        ExprKind::Unsafe(inner) => matches!(inner.kind, ExprKind::Block(_)),
+        _ => false,
     }
 }

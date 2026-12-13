@@ -21006,7 +21006,7 @@ self.function_item_of(segments)
                 (Ty::Unit, TExprKind::IndexAssign { base, index: Box::new(index), value: Box::new(value) })
             }
             ExprKind::StructLit(payload) => {
-                let StructLitExpr { path, fields, .. } = &**payload;
+                let StructLitExpr { path, fields, type_args, .. } = &**payload;
 {
                 let (def, variant) = self.struct_lit_target(path, span)?;
                 let Some(adt) = self.res.adt(def).cloned() else { return Err(()) };
@@ -21021,6 +21021,25 @@ self.function_item_of(segments)
                 };
                 if inst.len() != param_count {
                     inst = (0..param_count).map(|_| self.fresh_generic(span)).collect();
+                }
+                // `Wrap::<i64> { v: 0 }`: a written turbofish names the
+                // instantiation outright, and rustc builds the literal at the
+                // arguments written rather than at what the fields and the
+                // expected type would settle between them. A wrong count is
+                // `E0107` and a broken bound `E0277`, both reported where written.
+                if !type_args.is_empty() {
+                    let Some(written) = self.written_type_args(def, &adt.name, type_args, span) else { return Err(()) };
+                    match self.res.decompose(written) {
+                        Some((want, args)) if want == def && args.len() == param_count => inst = args,
+                        _ => {
+                            self.diags.error(
+                                Code::GENERIC_ARGS,
+                                span,
+                                format!("the type arguments on `{}` do not name an instantiation of it", adt.name),
+                            );
+                            return Err(());
+                        }
+                    }
                 }
                 let mut variant_def = variant_def;
                 for field in &mut variant_def.fields {
