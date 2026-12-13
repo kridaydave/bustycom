@@ -6631,7 +6631,7 @@ fn builtin_release(kind: busty_store::BuiltinKind) -> BuiltinRelease {
         | BuiltinKind::Result
         | BuiltinKind::Option
         | BuiltinKind::MapEntry => BuiltinRelease::Nothing,
-        BuiltinKind::HashMap => BuiltinRelease::Map,
+        BuiltinKind::HashMap | BuiltinKind::HashSet => BuiltinRelease::Map,
         BuiltinKind::BTreeMap | BuiltinKind::BTreeSet => BuiltinRelease::BTree,
         BuiltinKind::LinkedList => BuiltinRelease::List,
         BuiltinKind::VecDeque => BuiltinRelease::Deque,

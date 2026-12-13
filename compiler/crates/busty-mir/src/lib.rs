@@ -2588,6 +2588,46 @@ impl Builder<'_> {
                 let block = self.map_block(map, *map_ty);
                 Ok(block)
             }
+            // A set is the map's table at value width 0, so every one of these is
+            // the table's own call with the element as the key and no value.
+            TExprKind::HashSetNew { .. } => {
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::SetNew), args: Vec::new() });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::HashSetInsert { set, set_ty, elem } => {
+                let block = self.map_block(set, *set_ty);
+                let elem = self.lower_expr(elem)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::SetInsert), args: vec![block, elem] });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::HashSetContains { set, set_ty, elem } => {
+                let block = self.map_block(set, *set_ty);
+                let elem = self.lower_expr(elem)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::SetContains), args: vec![block, elem] });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::HashSetRemove { set, set_ty, elem } => {
+                let block = self.map_block(set, *set_ty);
+                let elem = self.lower_expr(elem)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::SetRemove), args: vec![block, elem] });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::HashSetLen { set, set_ty } => {
+                let block = self.map_block(set, *set_ty);
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::SetLen), args: vec![block] });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::HashSetClear { set, set_ty } => {
+                let block = self.map_block(set, *set_ty);
+                let unit = self.temp(Ty::Unit);
+                self.assign(unit, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::SetClear), args: vec![block] });
+                Ok(Operand::Copy(unit))
+            }
             TExprKind::MapEntryNew { map, map_ty, key, .. } => {
                 // An entry is a value the program holds between the two calls: the
                 // block and the key it was asked about. The slot is the runtime's to

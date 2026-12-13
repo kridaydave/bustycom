@@ -2604,7 +2604,7 @@ pub fn sig_of(ctx: &FnCtx, callee: &Callee, args: &[(Ty,Operand)]) -> SigInfo {
 const RUNTIME_LEAVES: &[&str] = &[
     "busty_map_new", "busty_map_insert", "busty_map_get", "busty_map_contains",
     "busty_map_remove", "busty_map_len", "busty_map_or_insert", "busty_map_next",
-    "busty_map_key_at", "busty_map_val_at", "busty_map_free",
+    "busty_map_key_at", "busty_map_val_at", "busty_map_free", "busty_map_clear",
     "busty_btree_new", "busty_btree_insert", "busty_btree_get", "busty_btree_contains",
     "busty_btree_remove", "busty_btree_len", "busty_btree_key_at", "busty_btree_val_at",
     "busty_btree_free", "busty_str_replace", "busty_str_trim", "busty_str_test",

@@ -667,6 +667,19 @@ pub enum TExprKind {
     BTreeSetRange { set: TPlace, set_ty: Ty, from: Option<Box<TExpr>>, to: Option<Box<TExpr>>, inclusive: bool },
     /// `for v in &set` / `set.iter()`: one turn per value, in key order.
     ForBTreeSet { var: LocalId, set: Box<TExpr>, body: TBlock },
+    /// `HashSet::new()`: the element type comes from the annotation, and the
+    /// table is `HashMap`'s runtime at value width 0.
+    HashSetNew { elem: Ty },
+    /// `s.insert(v)`: `true` when the value was not there.
+    HashSetInsert { set: TPlace, set_ty: Ty, elem: Box<TExpr> },
+    /// `s.contains(&v)`.
+    HashSetContains { set: TPlace, set_ty: Ty, elem: Box<TExpr> },
+    /// `s.remove(&v)`: `true` when the value was there.
+    HashSetRemove { set: TPlace, set_ty: Ty, elem: Box<TExpr> },
+    /// `s.len()`: the table's own count, read through a borrow of it.
+    HashSetLen { set: TPlace, set_ty: Ty },
+    /// `s.clear()`: the keys given back, the buffers kept.
+    HashSetClear { set: TPlace, set_ty: Ty },
     /// A `Cow` view (`as_ref`): the borrowed text, or the owned text's view.
     CowView { value: Box<TExpr> },
     /// `o.into_iter()`: the payload as a one-item `Vec`, or an empty one.
@@ -1908,6 +1921,12 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(elem);
         }
         TExprKind::BTreeClear(set) => shift_place(set),
+        TExprKind::HashSetInsert { set, elem, .. } | TExprKind::HashSetContains { set, elem, .. } | TExprKind::HashSetRemove { set, elem, .. } => {
+            shift_place(set);
+            shift_expr(elem);
+        }
+        TExprKind::HashSetLen { set, .. } | TExprKind::HashSetClear { set, .. } => shift_place(set),
+        TExprKind::HashSetNew { .. } => {}
         TExprKind::BTreeSetIter { set, .. } => shift_place(set),
         TExprKind::BTreeSetRange { set, from, to, .. } => {
             shift_place(set);
@@ -13898,6 +13917,9 @@ self.is_place(base)
         if let Some(checked) = self.check_btreeset_method(receiver_expr.clone(), name, args, span) {
             return checked;
         }
+        if let Some(checked) = self.check_hashset_method(receiver_expr.clone(), name, args, span) {
+            return checked;
+        }
         if let Some(checked) = self.check_deque_method(receiver_expr.clone(), name, args, span) {
             return checked;
         }
@@ -19076,13 +19098,16 @@ self.is_place(base)
     }
 
     /// A struct or enum holds a buffer when it has a drop of its own (its `drop`
-    /// reads one), when it is a map (its table lives behind a field, so a layout
-    /// walk alone would call it inert), or when any field of any variant does.
+    /// reads one), when it is one of the shipped types that allocated a block (its
+    /// storage lives behind a field, so a layout walk alone would call it inert),
+    /// or when any field of any variant does. The middle answer is
+    /// `BuiltinKind::owns_storage` — the one place that says which kinds allocate —
+    /// rather than a list of the kinds this happened to know.
     fn adt_holds_buffer(&self, def: DefId) -> bool {
         if self.res.drop_method(Ty::Adt(def)).is_some() {
             return true;
         }
-        if matches!(self.res.builtin_kind(def), Some((busty_store::BuiltinKind::HashMap, _))) {
+        if self.res.builtin_kind(def).is_some_and(|(kind, _)| kind.owns_storage()) {
             return true;
         }
         let Some(layout) = self.res.layout(def) else { return false };
@@ -19140,6 +19165,7 @@ self.is_place(base)
                     | busty_store::BuiltinKind::Rc
                     | busty_store::BuiltinKind::Weak
                     | busty_store::BuiltinKind::HashMap
+                    | busty_store::BuiltinKind::HashSet
                     | busty_store::BuiltinKind::BTreeMap
                     | busty_store::BuiltinKind::BTreeSet
                     | busty_store::BuiltinKind::MapEntry,
@@ -22595,6 +22621,68 @@ self.is_place(base)
         Some(Ok(TExpr { ty, span, kind: TExprKind::BTreeNew { key: elem, value: Ty::Unit } }))
     }
 
+    /// `HashSet::new()`, beside `check_btreeset_ctor`: the element comes from the
+    /// annotation, and an element this build cannot hash is refused here rather
+    /// than compiled into a table that would hash its padding. The table is
+    /// `HashMap`'s runtime at value width 0, so the element gate is the key
+    /// gate — an integer, a `bool`, a `char`, a `&str` or a `String` — and a
+    /// `S: BuildHasher` parameter is the generic spelling this build does not
+    /// carry.
+    fn check_hashset_ctor(
+        &mut self,
+        callee: &[String],
+        args: &[ExprTree],
+        expected: Option<Ty>,
+        span: Span,
+    ) -> Option<Result<TExpr, ()>> {
+        let [head, item] = callee else { return None };
+        if head != "HashSet" {
+            return None;
+        }
+        let def = self.try_type_path(&callee[..1], span)?;
+        if !matches!(self.res.builtin_kind(def), Some((busty_store::BuiltinKind::HashSet, _))) {
+            return None;
+        }
+        match item.as_str() {
+            "new" => {}
+            other => {
+                refusal(self.diags, span, &format!("a `HashSet` constructor this build does not implement (`{other}`)"));
+                return Some(Err(()));
+            }
+        }
+        if !args.is_empty() {
+            self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this function takes 0 arguments but {} were supplied", args.len()));
+            return Some(Err(()));
+        }
+        let Some(ty) = expected.map(|expected| self.representative(expected)) else {
+            self.diags.error(Code::TYPE_ANNOTATION_NEEDED, span, "type annotations needed".to_owned());
+            return Some(Err(()));
+        };
+        let Some((busty_store::BuiltinKind::HashSet, params)) = self.res.builtin_kind(match ty {
+            Ty::Adt(def) => def,
+            _ => 0,
+        }) else {
+            self.diags.error(Code::TYPE_MISMATCH, span, format!("mismatched types: expected `{}`, found `HashSet<_>`", self.shown(ty)));
+            return Some(Err(()));
+        };
+        let Some(&elem) = params.first() else {
+            self.diags.error(Code::TYPE_ANNOTATION_NEEDED, span, "type annotations needed".to_owned());
+            return Some(Err(()));
+        };
+        if self.map_key_width(elem).is_none() {
+            refusal(
+                self.diags,
+                span,
+                &format!(
+                    "a `HashSet` of `{}` (this build hashes an integer, a `bool`, a `char`, a `&str` or a `String`; a `Hash` and `Eq` implementation is not a bound it can check, and hashing a struct's padding would be a wrong table rather than a missing one)",
+                    self.shown(elem)
+                ),
+            );
+            return Some(Err(()));
+        }
+        Some(Ok(TExpr { ty, span, kind: TExprKind::HashSetNew { elem } }))
+    }
+
     /// `Cow<str>::as_ref`: the borrowed text, or the owned text's view.
     /// Beside `check_btree_method`, for the same reason: the view is the
     /// checker's own `CowView`, which no declared method body can write
@@ -23066,6 +23154,156 @@ self.is_place(base)
             }
             other => {
                 refusal(self.diags, span, &format!("a `BTreeSet` method this build does not implement (`{other}`)"));
+                Some(Err(()))
+            }
+        }
+    }
+
+    /// A `HashSet`'s methods, beside `check_btreeset_method` — the same six
+    /// answers, on `HashMap`'s table at value width 0.
+    ///
+    /// `insert` takes the element by value and answers whether it was new, which
+    /// is rustc's `bool` and the runtime's "already present" inverted; the
+    /// runtime gives a duplicate's buffer back, so dedup costs no allocation. The
+    /// element is the key, so `contains`/`remove` take it by reference and a
+    /// `String` element arrives as the `&str` the table hashes. `clear` releases
+    /// every key it held and keeps the table's buffers, as rustc's keeps its
+    /// allocation.
+    ///
+    /// Everything else is refused by name, `iter` included: iteration is its own
+    /// unit, and a walk in this table's layout order is not rustc's order.
+    fn check_hashset_method(
+        &mut self,
+        receiver_expr: TExpr,
+        name: &str,
+        args: &[ExprTree],
+        span: Span,
+    ) -> Option<Result<TExpr, ()>> {
+        let base_ty = match &receiver_expr.kind {
+            TExprKind::Local(local) => match receiver_expr.ty {
+                Ty::Adt(def) => (TPlace { local: *local, projections: Vec::new() }, def),
+                Ty::Ref { def, .. } => (TPlace { local: *local, projections: vec![TProjection::Deref] }, def),
+                Ty::Box(_) => match self.representative(receiver_expr.ty) {
+                    Ty::Adt(def) => (TPlace { local: *local, projections: vec![TProjection::Deref] }, def),
+                    _ => return None,
+                },
+                _ => return None,
+            },
+            TExprKind::Read { place } => match receiver_expr.ty {
+                Ty::Adt(def) => (place.clone(), def),
+                Ty::Ref { def, .. } => {
+                    let mut place = place.clone();
+                    place.projections.push(TProjection::Deref);
+                    (place, def)
+                }
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let (place, def) = base_ty;
+        let (kind, params) = self.res.builtin_kind(def)?;
+        if !matches!(kind, busty_store::BuiltinKind::HashSet) {
+            return None;
+        }
+        let Some(&elem) = params.first() else {
+            refusal(self.diags, span, "a `HashSet` instantiation with no element");
+            return Some(Err(()));
+        };
+        if self.map_key_width(elem).is_none() {
+            refusal(
+                self.diags,
+                span,
+                &format!(
+                    "a `HashSet` of `{}` (this build hashes an integer, a `bool`, a `char`, a `&str` or a `String`; a `Hash` and `Eq` implementation is not a bound it can check, and hashing a struct's padding would be a wrong table rather than a missing one)",
+                    self.shown(elem)
+                ),
+            );
+            return Some(Err(()));
+        }
+        let arity = |expected: usize, checker: &mut Self| -> bool {
+            if args.len() == expected {
+                return true;
+            }
+            checker.diags.error(Code::WRONG_ARG_COUNT, span, format!("this method takes {expected} argument{} but {} were supplied", if expected == 1 { "" } else { "s" }, args.len()));
+            false
+        };
+        match name {
+            "insert" => {
+                if !arity(1, self) {
+                    return Some(Err(()));
+                }
+                if let Err(()) = self.check_place_can_write(&place, span, false) {
+                    return Some(Err(()));
+                }
+                let checked = match self.check_expr(&args[0], Some(elem)) {
+                    Ok(checked) => checked,
+                    Err(()) => return Some(Err(())),
+                };
+                let elem_expr = match self.coerce(span, elem, checked) {
+                    Ok(elem_expr) => elem_expr,
+                    Err(()) => return Some(Err(())),
+                };
+                Some(Ok(TExpr {
+                    ty: Ty::Bool,
+                    span,
+                    kind: TExprKind::HashSetInsert { set: place, set_ty: Ty::Adt(def), elem: Box::new(elem_expr) },
+                }))
+            }
+            "contains" | "remove" => {
+                if !arity(1, self) {
+                    return Some(Err(()));
+                }
+                if name == "remove" {
+                    if let Err(()) = self.check_place_can_write(&place, span, false) {
+                        return Some(Err(()));
+                    }
+                }
+                // A lookup takes `&T`, as `HashMap::contains_key` does: a scalar
+                // arrives as its borrow, a `String` element as the `&str` the
+                // table compares.
+                let Some(arg_ty) = self.map_key_arg(elem) else {
+                    refusal(self.diags, span, &format!("a set lookup by `{}`", self.shown(elem)));
+                    return Some(Err(()));
+                };
+                let checked = match self.check_expr_temp_ok(&args[0], Some(arg_ty)) {
+                    Ok(checked) => checked,
+                    Err(()) => return Some(Err(())),
+                };
+                let elem_expr = match self.coerce(span, arg_ty, checked) {
+                    Ok(elem_expr) => elem_expr,
+                    Err(()) => return Some(Err(())),
+                };
+                let kind = match name {
+                    "contains" => TExprKind::HashSetContains { set: place, set_ty: Ty::Adt(def), elem: Box::new(elem_expr) },
+                    _ => TExprKind::HashSetRemove { set: place, set_ty: Ty::Adt(def), elem: Box::new(elem_expr) },
+                };
+                Some(Ok(TExpr { ty: Ty::Bool, span, kind }))
+            }
+            "len" => {
+                if !arity(0, self) {
+                    return Some(Err(()));
+                }
+                Some(Ok(TExpr {
+                    ty: Ty::Int(IntTy::Usize),
+                    span,
+                    kind: TExprKind::HashSetLen { set: place, set_ty: Ty::Adt(def) },
+                }))
+            }
+            "clear" => {
+                if !arity(0, self) {
+                    return Some(Err(()));
+                }
+                if let Err(()) = self.check_place_can_write(&place, span, false) {
+                    return Some(Err(()));
+                }
+                Some(Ok(TExpr {
+                    ty: Ty::Unit,
+                    span,
+                    kind: TExprKind::HashSetClear { set: place, set_ty: Ty::Adt(def) },
+                }))
+            }
+            other => {
+                refusal(self.diags, span, &format!("a `HashSet` method this build does not implement (`{other}`)"));
                 Some(Err(()))
             }
         }
@@ -23957,6 +24195,9 @@ self.is_place(base)
                 return made;
             }
             if let Some(made) = self.check_btreeset_ctor(callee, args, expected, span) {
+                return made;
+            }
+            if let Some(made) = self.check_hashset_ctor(callee, args, expected, span) {
                 return made;
             }
             // `VecDeque::new()` and `VecDeque::with_capacity(n)`.
@@ -28053,6 +28294,10 @@ impl Finalize<'_> {
                 self.expr(elem, false);
             }
             TExprKind::BTreeClear(_) | TExprKind::BTreeSetIter { .. } => {}
+            TExprKind::HashSetInsert { elem, .. } | TExprKind::HashSetContains { elem, .. } | TExprKind::HashSetRemove { elem, .. } => {
+                self.expr(elem, false);
+            }
+            TExprKind::HashSetLen { .. } | TExprKind::HashSetClear { .. } | TExprKind::HashSetNew { .. } => {}
             TExprKind::BTreeSetRange { from, to, .. } => {
                 for end in [from, to].into_iter().flatten() {
                     self.expr(end, false);

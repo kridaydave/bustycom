@@ -171,7 +171,13 @@ pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
         | Intrinsic::MapOrInsert
         | Intrinsic::MapNext
         | Intrinsic::MapKeyAt
-        | Intrinsic::MapValAt => &[],
+        | Intrinsic::MapValAt
+        | Intrinsic::SetNew
+        | Intrinsic::SetInsert
+        | Intrinsic::SetContains
+        | Intrinsic::SetRemove
+        | Intrinsic::SetLen
+        | Intrinsic::SetClear => &[],
     }
 }
 
@@ -271,7 +277,13 @@ pub fn emit(
         | Intrinsic::MapOrInsert
         | Intrinsic::MapNext
         | Intrinsic::MapKeyAt
-        | Intrinsic::MapValAt => Err(format!("{intrinsic:?}, which is a map operation and not a kernel call")),
+        | Intrinsic::MapValAt
+        | Intrinsic::SetNew
+        | Intrinsic::SetInsert
+        | Intrinsic::SetContains
+        | Intrinsic::SetRemove
+        | Intrinsic::SetLen
+        | Intrinsic::SetClear => Err(format!("{intrinsic:?}, which is a map operation and not a kernel call")),
         Intrinsic::FsMetadata => {
             let (path, _) = c_path(item, args, 0, temps, ir)?;
             let out = pointer_arg(item, args, 1, temps, ir)?;

@@ -1,18 +1,23 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = "1\n"
 // exit = 0
 //
-// `std::collections` ships with `HashMap`, `Entry`, `BTreeMap` and `BTreeEntry`;
-// `HashSet` is not among them. The refusal names the item and the module it is
-// missing from, which is what tells the next crate which container to build.
-// The `stdout` and `exit` lines are what rustc does with this program; bustc stops at
-// the import and never reaches it, which is what a `refuse` case records.
+// `std::collections::HashSet` was a `refuse` case — "`std::collections` ships as
+// a module and `HashSet` is not built in it" — and the item exists now, so the
+// claim moves with it. A set is `HashMap`'s table at value width 0: the same
+// open-addressing runtime, the same FNV-1a hash, and the element in the key
+// column with nothing beside it.
+//
+// The binding is annotated because `HashSet::new()` names neither its element nor
+// its hasher; rustc infers the element from the later `insert` and this build's
+// inference does not, which is the same `E0282` `HashMap::new()` and
+// `BTreeSet::new()` already answer. `std_hashset` is the case this one is the
+// smallest form of.
 // ---
 use std::collections::HashSet;
 
 fn main() {
-    let mut seen = HashSet::new();
+    let mut seen: HashSet<i32> = HashSet::new();
     seen.insert(1i32);
     println!("{}", seen.len());
 }

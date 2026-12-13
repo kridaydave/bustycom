@@ -68,6 +68,11 @@ builtin_kinds! {
     /// `std::collections::BTreeSet`: the same sorted table with no value
     /// column, so its iteration order is its key order by construction.
     BTreeSet,
+    /// `std::collections::HashSet`: `HashMap`'s table at value width 0 — the
+    /// same open-addressing runtime and the same FNV-1a hash, so a set's order
+    /// is its table's layout and not a contract. The kind exists because a set
+    /// owns its table and, for a `String` element, each element's buffer.
+    HashSet,
     /// `std::collections::LinkedList`: the list is a value of three words — the
     /// head node, the tail node and the length — and every node past it is a
     /// separate allocation the std runtime makes. The value owns those nodes,
@@ -102,6 +107,7 @@ impl BuiltinKind {
             | BuiltinKind::HashMap
             | BuiltinKind::BTreeMap
             | BuiltinKind::BTreeSet
+            | BuiltinKind::HashSet
             | BuiltinKind::LinkedList
             | BuiltinKind::VecDeque => true,
             BuiltinKind::Ordering
@@ -572,6 +578,21 @@ pub enum Intrinsic {
     /// in, so the call that ends it owes the key back. A no-op on a table that
     /// owns nothing. Appended last so no existing id moves.
     BTreeReleaseBound,
+    /// `HashSet::new()`: `HashMap`'s runtime at value width 0, created with the
+    /// element's width and hash kind and with its key ownership. Appended last
+    /// so no existing id moves.
+    SetNew,
+    /// `s.insert(v)`: 1 when the value was new, which is the table's "was it
+    /// already here" inverted. A duplicate's key is released by the runtime.
+    SetInsert,
+    /// `s.contains(&v)`.
+    SetContains,
+    /// `s.remove(&v)`: 1 when the value was there.
+    SetRemove,
+    /// `s.len()`.
+    SetLen,
+    /// `s.clear()`: the keys given back, the table's buffers kept.
+    SetClear,
 }
 
 impl Intrinsic {
@@ -626,8 +647,9 @@ impl Intrinsic {
         self as u8
     }
 
-    /// Whether this is one of the `HashMap` runtime's entry points, which is what
-    /// the link step reads to decide whether a program needs that runtime.
+    /// Whether this is one of the `HashMap` runtime's entry points — a map's or a
+    /// set's, since a set is the same table at value width 0 — which is what the
+    /// link step reads to decide whether a program needs that runtime.
     pub fn is_map(self) -> bool {
         matches!(
             self,
@@ -643,6 +665,14 @@ impl Intrinsic {
                 | Intrinsic::MapNext
                 | Intrinsic::MapKeyAt
                 | Intrinsic::MapValAt
+                // A set is this table at value width 0, so a program that names
+                // one needs the same runtime object a map does.
+                | Intrinsic::SetNew
+                | Intrinsic::SetInsert
+                | Intrinsic::SetContains
+                | Intrinsic::SetRemove
+                | Intrinsic::SetLen
+                | Intrinsic::SetClear
         )
     }
 
