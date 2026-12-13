@@ -6389,6 +6389,42 @@ fn apply_inner_attrs(s: &mut Session, file: FileId, attrs: &[String], site: &str
     accepted
 }
 
+/// Decide a body's inner attributes, one at a time.
+///
+/// The same table a file's header is judged by, because rustc's rule is the same
+/// rule one scope in: a lint level is accepted and said out loud — this build has no
+/// lint levels to move — and an attribute that decides what the code means is refused
+/// by name. `#![cfg(…)]` is in the second group: at block scope rustc answers it by
+/// removing the enclosing item, so accepting it here would compile a function the
+/// program does not have.
+fn apply_block_inner_attrs(diags: &mut Diags, attrs: &[busty_syntax::BlockAttr]) -> bool {
+    let mut accepted = true;
+    for attr in attrs {
+        let subject = format!("the `#![{}]` in a block", attr.path);
+        match classify_inner_attr(&attr.path) {
+            // No span on the warning, as its crate-level twin has none: a
+            // successful build frees every crate file's text before diagnostics are
+            // emitted (`SourceMap::drop_text`), so a span here would resolve to line
+            // 1 column 1 — a wrong place, which is worse than none. The refusal below
+            // keeps its span because an error stops the build before that point.
+            InnerAttr::Ignored(why) => diags.push(busty_diag::Diagnostic::warning(
+                None,
+                Span::DUMMY,
+                format!("{subject} is accepted and not emitted: {why}"),
+            )),
+            InnerAttr::Refused => {
+                diags.error(
+                    Code::UNSUPPORTED,
+                    attr.span,
+                    format!("{subject} is not implemented in this build: it decides what the code means"),
+                );
+                accepted = false;
+            }
+        }
+    }
+    accepted
+}
+
 /// Whether this crate can name anything the two synthesised preludes declare.
 ///
 /// The preludes are 84 kB of Rust read through the same front end as the crate,
@@ -6827,6 +6863,17 @@ fn lower_body(
 /// and `syn` is consulted only when the fast parser refuses, in which case its
 /// relative spans are rebased by `base` exactly as before.
 fn parse_deferred_body(file: FileId, slice: &str, base: u32, cfgs: &busty_syntax::CfgSet, diags: &mut Diags) -> Option<BodyTree> {
+    // A body may open with inner attributes — `fn main() { #![allow(unused_variables)] … }`,
+    // which is what a doc fence's wrapper is when the fence opens with one — and
+    // neither front end's block can hold one (`syn::Block` has no field for it). They
+    // are taken off the text before either parser reads it and decided here, as a
+    // file header's are; the text keeps its length, so every span in the tree is
+    // still the source's own.
+    let stripped = busty_syntax::strip_block_inner_attrs(slice, file, base);
+    if !apply_block_inner_attrs(diags, &stripped.1) {
+        return None;
+    }
+    let slice = stripped.0.as_str();
     static FORCE_SYN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let force_syn = *FORCE_SYN.get_or_init(|| std::env::var("BUSTY_BODY_PARSER").as_deref() == Ok("syn"));
     if !force_syn {

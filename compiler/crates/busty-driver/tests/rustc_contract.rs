@@ -972,3 +972,45 @@ fn a_callers_expectation_settles_the_callee_parameter() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A function body may open with inner attributes. rustc takes them at the start of
+/// a body (and of a statement-position block) and refuses one anywhere else, so the
+/// attribute is read there and reported — not silently dropped, and not a parse
+/// failure: a doc fence that opens with `#![allow(unused_variables)]` is a fence
+/// rustdoc runs, and the wrapper it runs in is exactly this body.
+#[test]
+fn a_body_inner_attribute_builds_and_any_other_place_is_still_refused() {
+    let dir = scratch("block-attr");
+    let build = |name: &str, source: &str| {
+        std::fs::write(dir.join(format!("{name}.rs")), source).expect("a source file");
+        let output = Command::new(bustc())
+            .current_dir(&dir)
+            .args(["--crate-name", name, "--edition=2024", "--crate-type", "bin", "--emit=link", "-o"])
+            .arg(name)
+            .arg(format!("{name}.rs"))
+            .output()
+            .expect("bustc runs");
+        (output.status.code(), String::from_utf8_lossy(&output.stderr).into_owned())
+    };
+
+    let (code, text) = build("body_attr", "fn main() {\n    #![allow(unused_variables)]\n    let unread = 1;\n    println!(\"{}\", unread);\n}\n");
+    assert_eq!(code, Some(0), "rustc builds this: {text}");
+    assert!(
+        text.contains("the `#![allow]` in a block is accepted and not emitted"),
+        "the attribute is reported rather than dropped: {text}"
+    );
+
+    // Not at the start of a body: rustc's "an inner attribute is not permitted in
+    // this context", which this build leaves to the parser.
+    let (code, text) = build("late_attr", "fn main() {\n    let x = 1;\n    #![allow(unused_variables)]\n    println!(\"{}\", x);\n}\n");
+    assert_eq!(code, Some(1), "a misplaced attribute is refused: {text}");
+
+    // An attribute that decides what the code means is refused by name: at block
+    // scope rustc's `#![cfg(..)]` removes the enclosing item, and a build that
+    // accepted it would compile a function the program does not have.
+    let (code, text) = build("cfg_attr", "fn main() {\n    #![cfg(feature = \"x\")]\n    println!(\"hi\");\n}\n");
+    assert_eq!(code, Some(1), "a meaning-deciding attribute is refused: {text}");
+    assert!(text.contains("the `#![cfg]` in a block is not implemented"), "{text}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
