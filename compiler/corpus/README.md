@@ -179,6 +179,9 @@ comparison. Neither is a discovery.
 | `p_supertrait_prelude_traits_resolve` | a trait whose supertraits are prelude names the crate never imports (`From`, `PartialOrd`) resolves its rows, where before the declaration stopped at `E0405` |
 | `p_prelude_from_partialord_rows` | the prelude impl rows for the primitives an impl must discharge: `u32: From<u8>`, `u32: Into<u64>`, `u32: PartialOrd` |
 | `p43_user_into_iterator` | a `for` over a container whose walk is its own `impl IntoIterator`, with no `use` in the file: the loop desugars to the container's `into_iter` and steps the iterator that call answers |
+| `format_spec` | a placeholder's flags reach the runtime leaf: `{:x}`, `{:#06x}` and the three alignments of a width, which this program pinned as a refusal until the record was laid |
+| `p_struct_literal_turbofish` | a struct literal with a turbofish on its template (`Wrap::<i64> { v: 5 }`), which both front ends used to fold into the type name |
+| `char_spec` | a `char` at a placeholder's flags: a width with a fill and each alignment, and a precision that truncates the scalar — the program that took the question `refusals/char_width.rs` used to answer |
 
 <!-- /corpus:programs -->
 
