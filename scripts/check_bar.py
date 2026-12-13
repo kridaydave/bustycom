@@ -121,6 +121,18 @@ def _median(values):
 
 
 def _own_kb(row, arm):
+    """The arm's own peak, on the basis the verdict uses: the page-table resident peak.
+
+    `process_rss_kb` is `smaps_rollup`'s Rss at its highest; `process_peak_kb` is
+    `VmHWM`. An artifact measured before the page basis existed has no Rss series and
+    falls back to the water mark rather than publishing a ratio over an absence.
+    """
+    arm_facts = (row.get("arms") or {}).get(arm) or {}
+    return _median(arm_facts.get("process_rss_kb") or arm_facts.get("process_peak_kb") or [])
+
+
+def _hwm_kb(row, arm):
+    """The same arm's `VmHWM`, printed beside the page peak and never judged."""
     return _median(((row.get("arms") or {}).get(arm) or {}).get("process_peak_kb") or [])
 
 
@@ -138,18 +150,44 @@ def _row_line(row):
     # The reference compiler and its peak belong beside the ratio: a runner carries
     # rustc 1.96.1 at ~84 MB where a quiet box carries 1.99.0 at ~116 MB, and the same
     # tree reads ~10.1x against the first and ~12.5x against the second.
-    return ("%s: own %s%s (%s MB / %s MB) against %s, whole tree %s (%s MB / %s MB), "
-            "%s reps, judged on `%s`"
+    gap = _basis_gap(row)
+    return ("%s: own %s%s (%s MB page / %s MB VmHWM, against %s MB / %s MB) against %s, "
+            "whole tree %s (%s MB / %s MB), %s reps, judged on `%s`%s"
             % (row.get("input"),
                "—" if own.get("value") is None else "%.2fx" % own["value"], spread,
-               _mb(_own_kb(row, "rustc")), _mb(_own_kb(row, "bustc")),
+               _mb(_own_kb(row, "bustc")), _mb(_hwm_kb(row, "bustc")),
+               _mb(_own_kb(row, "rustc")), _mb(_hwm_kb(row, "rustc")),
                row.get("_reference") or "an unrecorded rustc",
                "—" if tree.get("value") is None else "%.2fx" % tree["value"],
                _mb(((row.get("arms") or {}).get("rustc") or {}).get("median_kb")),
                _mb(((row.get("arms") or {}).get("bustc") or {}).get("median_kb")),
                own.get("paired_reps")
                or (row.get("arms") or {}).get("bustc", {}).get("reps") or "?",
-               BASIS))
+               BASIS, gap))
+
+
+def _basis_gap(row):
+    """How far the page basis and the water mark sit apart, when they sit apart at all.
+
+    The judgement stays on the page figure whichever way the gap runs. This sentence
+    exists so a row cannot be read as though the two agreed when a host made them differ
+    by megabytes -- measured on a quiet 6.1 box, bustc reads 7.8 MB of pages against a
+    6.3 MB `VmHWM` (its own mapped text is resident) while rustc reads 80.9 against 80.2.
+    """
+    def pair(arm):
+        page = _own_kb(row, arm)
+        hwm = _hwm_kb(row, arm)
+        return None if page is None or hwm is None else (page - hwm) / 1024.0
+
+    parts = []
+    for arm in ("bustc", "rustc"):
+        delta = pair(arm)
+        if delta is not None and abs(delta) >= 1.0:
+            parts.append("%s %.1f MB %s on VmHWM" % (arm, abs(delta), "above" if delta > 0 else "below"))
+    if not parts:
+        return ""
+    return (" -- the two bases differ: %s (host %s), and the verdict uses the page figure"
+            % (", ".join(parts), row.get("_host") or "unrecorded"))
 
 
 def _skip_reason(row):
@@ -274,6 +312,29 @@ def entry_for(name, root=None):
     return None
 
 
+def _provenance_problems(payload):
+    """What a row has to name before it can be published at all.
+
+    A ratio is a claim against a reference, measured on a host, over a sample. The three
+    of them plus the binary are what make two rows comparable, and tonight each was
+    missing from at least one artifact that a person then read as a verdict: two hosts
+    read the same tree 1.5 MB apart with nothing saying which was which, and a job
+    published a debug emitter whose rows said "the sweep". A row that cannot say these
+    is not a decision, so the gate refuses to publish it rather than reading it.
+    """
+    payload = payload or {}
+    missing = []
+    if not (((payload.get("rustc") or {}).get("vV") or "").strip()):
+        missing.append("its reference compiler (no `rustc.vV`)")
+    if not ((payload.get("bustc") or {}).get("md5")):
+        missing.append("the binary it measured (no `bustc.md5`)")
+    if not payload.get("reps"):
+        missing.append("its sample size (`reps` is 0 or absent)")
+    if not ((payload.get("host") or {}).get("hostname")):
+        missing.append("the host it was taken on (no `host.hostname`)")
+    return ["not publishable: the row does not name %s" % ", ".join(missing)] if missing else []
+
+
 def judge(payload, recorded=None, exempt=None, bar=BAR, against=None):
     """The verdict on one artifact. Pure: no measurement, no filesystem.
 
@@ -318,12 +379,14 @@ def judge(payload, recorded=None, exempt=None, bar=BAR, against=None):
 
     reference = (((payload or {}).get("rustc") or {}).get("vV") or "").splitlines()
     reference = reference[0].strip() if reference else "an unrecorded rustc"
+    host = ((payload or {}).get("host") or {}).get("hostname") or "an unrecorded host"
     out_rows = []
     pairable = []
     for row in priced:
         own = row["own_ratio"]
         name = row.get("input")
         row["_reference"] = reference
+        row["_host"] = host
         verdict = "pass"
         rule = "exempt" if name in exempt else "unread"
         low, high = _spread(own)
@@ -455,6 +518,7 @@ def judge(payload, recorded=None, exempt=None, bar=BAR, against=None):
     # statement is how a reason stops being true.
     problems += _record_problems(priced, recorded)
 
+    problems = _provenance_problems(payload) + problems
     return {"ok": not problems, "bar": bar, "basis": BASIS, "priced": len(priced),
             "skipped": skipped, "problems": problems, "rows": out_rows,
             "not_covered": not_covered, "undecided": undecided,
@@ -693,6 +757,11 @@ def _report(ok, problems, text, extra, undecided=()):
         return 0
     if any("nothing was priced" in p for p in problems):
         return 3
+    # A row the gate will not publish is not a violation of the bar and not a reading
+    # either: 5 is the code for "not decision-grade", and the 3|4|5 case in the memory
+    # job reports it as skipped-not-passed rather than red.
+    if any(p.startswith("not publishable:") for p in problems):
+        return 5
     # 5 is "not decision-grade", not a violation: a reading that straddles the bar and
     # was never paired says nothing about the change, so a caller can tell it apart from
     # a measured shortfall (2) without parsing the message.

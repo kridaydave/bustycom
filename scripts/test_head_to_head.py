@@ -421,8 +421,10 @@ class TheRenderedRow(unittest.TestCase):
 
     def _payload(self):
         row = {"input": "bin:hello", "lines": 3, "status": "measured",
-               "arms": {"rustc": {"median_mb": 120.0, "process_median_mb": 84.4},
-                        "bustc": {"median_mb": 17.0, "process_median_mb": 7.1}},
+               "arms": {"rustc": {"median_mb": 120.0, "process_median_mb": 84.4,
+                                  "process_rss_median_mb": 83.9},
+                        "bustc": {"median_mb": 17.0, "process_median_mb": 7.1,
+                                  "process_rss_median_mb": 6.9}},
                "own_ratio": {"value": 11.88, "range": [11.7, 12.0], "claimable": True,
                              "resolved": True},
                "ratio": {"value": 7.04, "claimable": True, "resolved": True}}
@@ -432,8 +434,9 @@ class TheRenderedRow(unittest.TestCase):
         text = h2h.render(self._payload())
         line = [row for row in text.splitlines() if row.startswith("| bin:hello")][0]
         cells = [cell.strip() for cell in line.strip("|").split("|")]
-        self.assertEqual(cells[2], "84.4 MB", "the rustc cell is the tree median, not its own peak")
-        self.assertEqual(cells[3], "7.1 MB", "the bustc cell is the tree median, not its own peak")
+        self.assertEqual(cells[2], "83.9 MB / 84.4 MB",
+                         "the own cells are the page peak with the water mark beside it")
+        self.assertEqual(cells[3], "6.9 MB / 7.1 MB")
         self.assertEqual(cells[4], "11.88x")
         self.assertEqual(cells[5], "11.70-12.00", "the spread has to bracket the ratio beside it")
         self.assertEqual(cells[6], "7.04x")
@@ -475,7 +478,7 @@ class TheRenderedRow(unittest.TestCase):
     def test_the_header_names_the_basis_each_cell_carries(self):
         header = [row for row in h2h.render(self._payload()).splitlines()
                   if row.startswith("| input")][0]
-        self.assertIn("rustc own", header)
+        self.assertIn("rustc own (page, VmHWM)", header)
         self.assertIn("bustc own", header)
         self.assertIn("spread of paired ratios", header)
         self.assertIn("tree rustc, bustc", header)

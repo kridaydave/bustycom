@@ -29,6 +29,7 @@ Four numbers come out, and they are not the same number:
 
 import os
 import re
+import signal
 import threading
 import time
 
@@ -90,6 +91,131 @@ def hwm_kb(pid: int) -> int:
     return _vm_kb(pid, _HWM, "status")
 
 
+_ROLLUP = re.compile(r"^(Rss|Pss|Anonymous|AnonHugePages|Private_Dirty|Private_Clean|"
+                     r"Shared_Clean|Shared_Dirty|Swap):\s+(\d+) kB", re.MULTILINE)
+
+
+def rollup_kb(pid: int) -> dict:
+    """One process's page-table resident set, from a single `smaps_rollup` read.
+
+    `smaps_rollup` aggregates the process's mappings inside the kernel and reports
+    the same resident set `VmRSS` counts, in one read; summing 35 separate mapping
+    reads is a different number because the compiler keeps faulting pages in while
+    they are read. `Rss` here is the basis the 10x bar is judged on: it is the pages
+    the process actually has resident, not the kernel's water mark, so it can be
+    split (anonymous against file-backed) and it moves when a build changes the
+    binary's mapped text, which `VmHWM` only shows once everything is counted.
+    """
+    fields = ["Rss", "Pss", "Anonymous", "AnonHugePages", "Private_Dirty",
+              "Private_Clean", "Shared_Clean", "Shared_Dirty", "Swap"]
+    try:
+        with open(f"/proc/{pid}/smaps_rollup") as f:
+            found = {k: int(v) for k, v in _ROLLUP.findall(f.read())}
+    except OSError:
+        return {}
+    return {name: found[name] for name in fields if name in found}
+
+
+_LIBC_LIKE = ("libc", "ld-linux", "ld.so", "libgcc", "libm.so", "libpthread", "libdl",
+              "librt", "libresolv", "libutil")
+
+
+def smaps_classes_kb(pid: int, exe: str = None) -> dict:
+    """The resident set by mapping class, from one full `/proc/<pid>/smaps` walk.
+
+    A page-table sum is only comparable if it says what it counts. This splits the
+    pages a stopped process holds into the classes that decide what a fix can move:
+
+      own_text     the compiler's own file-backed image -- text, rodata, data: the
+                   column the footprint work moves and `VmHWM` hides while the pages
+                   are shared-clean
+      own_anon     its heap, stack and anonymous mappings
+      libc_ld      libc, the loader and the other system libraries it maps
+      vdso         vdso, vvar, vsyscall
+      other        anything else it maps by path
+      shared_clean the part of all of the above that is shared-clean, so a reader can
+                   see how much of the sum is not private to the process
+
+    Taken while the process is stopped, so the walk and the sum describe one instant.
+    """
+    exe = exe or exe_link(pid)
+    classes = {"own_text": 0, "own_anon": 0, "libc_ld": 0, "vdso": 0, "other": 0,
+               "shared_clean": 0, "mappings": 0}
+    try:
+        with open(f"/proc/{pid}/smaps") as f:
+            name, rss, shared = None, 0, 0
+            for line in f:
+                if line[:1].isdigit() or (line[:1] in "abcdef" and "-" in line.split()[0]):
+                    if name is not None:
+                        classes[name_class(name, exe)] += rss
+                        classes["shared_clean"] += shared
+                        classes["mappings"] += 1
+                    fields = line.split()
+                    name = fields[-1] if len(fields) > 5 else ""
+                    rss, shared = 0, 0
+                elif line.startswith("Rss:"):
+                    rss = int(line.split()[1])
+                elif line.startswith("Shared_Clean:"):
+                    shared = int(line.split()[1])
+            if name is not None:
+                classes[name_class(name, exe)] += rss
+                classes["shared_clean"] += shared
+                classes["mappings"] += 1
+    except (OSError, ValueError, IndexError):
+        return {}
+    return classes
+
+
+def name_class(name: str, exe: str) -> str:
+    if not name or name.startswith("[heap") or name.startswith("[stack") or name == "[anon]":
+        return "own_anon"
+    if name.startswith("[vdso") or name == "[vvar]" or name == "[vsyscall]":
+        return "vdso"
+    if exe and (name == exe or name.endswith(" (deleted)") and name[:-10] == exe):
+        return "own_text"
+    base = os.path.basename(name)
+    return "libc_ld" if any(base.startswith(p) for p in _LIBC_LIKE) else "other"
+
+
+def frozen(pid: int, fn):
+    """Run one reader against a stopped child, then let it run again.
+
+    Never the harness's own pid: a reader that stops its caller deadlocks the run that
+    is measuring, and a test that injects no class reader would otherwise stop itself.
+    """
+    if pid == os.getpid():
+        return {}
+    try:
+        os.kill(pid, signal.SIGSTOP)
+    except (ProcessLookupError, PermissionError):
+        return {}
+    try:
+        return fn(pid)
+    finally:
+        try:
+            os.kill(pid, signal.SIGCONT)
+        except ProcessLookupError:
+            pass
+
+
+def frozen_rollup(pid: int, reader=None) -> dict:
+    """The rollup of a process held still, so its resident set cannot move under the read.
+
+    A sampled rollup is an undercount of the peak, and the undercount is asymmetric:
+    measured on `bench/hello` against `rustc 1.96.1`, a 1 ms sampler reads **69.7 MB**
+    where a stopped read reads **80.9 MB** -- rustc's peak is brief, so the poller
+    misses it, while bustc's long plateau is caught exactly. A ratio of a caught peak
+    to a missed one is a number about the poller, not about the compilers, and it read
+    9.52x on a row that is really 10.18x.
+
+    So when `VmRSS` reaches a new maximum the child is stopped, one `smaps_rollup` is
+    read while it cannot fault another page in, and it is resumed: about fifteen of
+    these per rep, each holding the compiler for ~0.2 ms. Do not optimise the stops
+    away -- they are what makes the reference measurable.
+    """
+    return frozen(pid, reader or rollup_kb)
+
+
 def exe_link(pid: int) -> str:
     try:
         return os.readlink(f"/proc/{pid}/exe")
@@ -138,13 +264,33 @@ class HwmSampler(threading.Thread):
     daemon = True
 
     def __init__(self, pid: int, expect: str = None, argv0_expected: str = None,
-                 interval_s: float = HWM_INTERVAL_S, read=None):
+                 interval_s: float = HWM_INTERVAL_S, read=None, read_rollup=None,
+                 read_rss=None, read_classes=None):
         super().__init__()
         self.pid = pid
         self.expect = expect
         self.argv0_expected = argv0_expected
         self.interval_s = interval_s
         self.read = read or hwm_kb
+        # The page-table resident peak, read only while `VmHWM` is climbing: each
+        # `smaps_rollup` is a kernel walk of the process's mappings (~0.1-0.3 ms),
+        # and taking one on every 1 ms tick would cost more than the compile it
+        # measures. A new high-water mark is exactly when new pages are being
+        # faulted in, which is where the peak of `Rss` is set too.
+        self.read_rollup = read_rollup or frozen_rollup
+        self.read_rss = read_rss or rss_kb
+        # The mapping classes at the peak, from one full smaps walk taken while the
+        # child is stopped. Re-walked only when the resident peak has risen by 256 kB,
+        # which keeps it to a handful of walks per rep while still describing the peak
+        # that the verdict uses.
+        self.read_classes = read_classes or (lambda pid: frozen(pid, smaps_classes_kb))
+        self.classes = {}
+        self.classified_kb = 0
+        self.vm_rss_peak = 0
+        self.rss_peak = 0
+        self.rss_detail = {}
+        self.rss_at_s = 0.0
+        self.rss_samples = 0
         self.peak = 0
         self.peak_at_s = 0.0
         self.samples = 0
@@ -194,6 +340,25 @@ class HwmSampler(threading.Thread):
             if value > self.peak:
                 self.peak = value
                 self.peak_at_s = at
+        # The page peak is keyed on `VmRSS`, not on `VmHWM`: the water mark is updated
+        # on the kernel's own schedule and lags the resident set, and the rollup has to
+        # be read while the set is at its largest.
+        resident = self.read_rss(self.pid)
+        if resident and resident > self.vm_rss_peak:
+            self.vm_rss_peak = resident
+            rollup = self.read_rollup(self.pid)
+            if rollup:
+                self.rss_samples += 1
+                rss = rollup.get("Rss") or 0
+                if rss > self.rss_peak:
+                    self.rss_peak = rss
+                    self.rss_detail = rollup
+                    self.rss_at_s = round(time.perf_counter() - self._t0, 4)
+                    if rss - self.classified_kb >= 256:
+                        split = self.read_classes(self.pid)
+                        if split:
+                            self.classes = split
+                            self.classified_kb = rss
 
     # A 1 ms cadence for the first 20 ms, like the tree sampler: a 1-3 ms
     # `/bin/true` is inside one 10 ms interval, and the window is the only chance

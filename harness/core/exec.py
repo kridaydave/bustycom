@@ -153,7 +153,12 @@ def run(cmd, cwd=".", env=None, timeout=900, monitor_tree=False, stdin_text="",
 
     # The compiler's own peak costs one /proc read every 2 ms and is the number a
     # memory row quotes; it is always taken, tree monitor or not.
-    hwm = _HwmSampler(pid, expect or None, os.path.basename(cmd[0]), read=_hwm_kb)
+    # The cadence the page basis needs: `VmRSS` is what decides when the child is frozen
+    # and its rollup read, and rustc's peak lasts a few tens of milliseconds. At 10 ms
+    # the sampler misses it and the reference is undercounted by 13% -- 69.7 MB against
+    # 80.9 MB on `bench/hello` -- which fails rows that the frozen read clears.
+    hwm = _HwmSampler(pid, expect or None, os.path.basename(cmd[0]), read=_hwm_kb,
+                      interval_s=(rss_interval_s or 0.002))
     hwm.start()
     sampler = None
     if monitor_tree:
@@ -222,6 +227,20 @@ def run(cmd, cwd=".", env=None, timeout=900, monitor_tree=False, stdin_text="",
         # quote for "how much memory did this process use"; null when the process
         # exited before the exec gate opened, never zero.
         "process_hwm_kb": hwm.peak if hwm.samples else None,
+        # The page-table resident peak: `smaps_rollup`'s `Rss` at the moment it was
+        # highest, which is the basis the 10x bar is judged on. `process_hwm_kb` is
+        # published beside it -- the kernel's water mark and the summed mapping read
+        # disagree by ~1.5 MB on a quiet 6.1 host and by almost nothing on a host
+        # that counts shared pages in both, and the row says both rather than
+        # letting a reader pick.
+        "process_rss_peak_kb": hwm.rss_peak if hwm.rss_samples else None,
+        "process_rss_detail": hwm.rss_detail or None,
+        # The mapping classes the page sum covers, taken at the peak while the child was
+        # stopped: own text/rodata, own anonymous, libc and the loader, vdso, other, and
+        # how much of all of it is shared-clean. A sum that does not say this is a
+        # census without a timestamp.
+        "process_rss_classes": hwm.classes or None,
+        "process_rss_samples": hwm.rss_samples,
         "hwm_samples": hwm.samples,
         "hwm_peak_at_s": hwm.peak_at_s if hwm.samples else None,
         # `wait4`'s figure. Its floor is the *parent's* resident set at fork

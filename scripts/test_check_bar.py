@@ -44,6 +44,7 @@ def _row(name="bin:hello", own=13.26, tree=7.04, own_reps=5, status="measured",
 
 def _payload(rows):
     return {"ok": True, "reps": 5, "warmup": 1, "rows": rows,
+            "host": {"hostname": "here", "kernel": "6.1.0"},
             "bustc": {"path": "/nonexistent/bustc", "md5": "06c927c578a39408938571d341f72e52"},
             "rustc": {"vV": "rustc 1.96.1 (31fca3adb 2026-06-26)\n"}}
 
@@ -410,6 +411,44 @@ class TheRowUnderOnEveryRep(unittest.TestCase):
         self.assertFalse(verdict["ok"])
         self.assertEqual(verdict["rows"][0]["rule"],
                          "under the bar, paired, and still short of it in the paired window")
+
+
+class TheRowHasToNameItsProvenance(unittest.TestCase):
+    """A row that cannot say what it measured is not a verdict.
+
+    Two hosts read the same tree 1.5 MB apart tonight with nothing in either artifact
+    saying which was which, and a job published a debug emitter under the name of the
+    sweep. The four things that make two rows comparable are the reference compiler,
+    the binary md5, the sample size and the host.
+    """
+
+    def test_a_row_without_a_reference_compiler_is_not_published(self):
+        payload = _payload([_row(own=9.95)])
+        payload.pop("rustc")
+        verdict = check_bar.judge(payload)
+        self.assertFalse(verdict["ok"])
+        self.assertTrue(any("does not name its reference compiler" in p
+                            for p in verdict["problems"]), verdict["problems"])
+        self.assertEqual(check_bar._report(False, verdict["problems"], False, {}), 5,
+                         "not publishable is 5, not a bar violation")
+
+    def test_a_row_without_a_binary_or_a_host_is_not_published(self):
+        payload = _payload([_row(own=9.95)])
+        payload["bustc"].pop("md5")
+        payload.pop("host")
+        message = " ".join(check_bar.judge(payload)["problems"])
+        self.assertIn("bustc.md5", message)
+        self.assertIn("host.hostname", message)
+
+    def test_a_row_without_a_sample_size_is_not_published(self):
+        payload = _payload([_row(own=12.0)])
+        payload["reps"] = 0
+        message = " ".join(check_bar.judge(payload)["problems"])
+        self.assertIn("sample size", message)
+
+    def test_a_complete_row_is_published(self):
+        verdict = check_bar.judge(_payload([_row(own=12.0)]))
+        self.assertTrue(verdict["ok"], verdict["problems"])
 
 
 class TheSampleSizeIsPartOfTheVerdict(unittest.TestCase):
