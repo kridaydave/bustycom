@@ -221,7 +221,7 @@ impl<'a> Checker<'a> {
             refusal(self.diags, span, &format!("an iterator over a range of `{}`", self.shown(var_ty)));
             return Err(());
         }
-        let Some(elem) = ElemTy::of(var_ty) else {
+        let Some(elem) = ElemTy::of(self.store, var_ty) else {
             refusal(self.diags, span, &format!("an iterator over a range of `{}`", self.shown(var_ty)));
             return Err(());
         };
@@ -473,7 +473,7 @@ match name.as_str() {
 
     /// One adapter, checked against the item type the chain hands it.
     fn push_step(&mut self, chain: &mut Chain, name: &str, args: &[ExprTree], span: Span) -> Result<(), ()> {
-        let item = chain.elem().ty();
+        let item = chain.elem().ty(self.store);
         if name == "enumerate" {
             if !args.is_empty() {
                 self.diags.error(Code::WRONG_ARG_COUNT, span, "this method takes 0 arguments");
@@ -516,7 +516,7 @@ match name.as_str() {
                 };
                 let to = match by_ref {
                     Some(Ty::Ref { def, .. }) => ElemTy::Adt(def),
-                    Some(Ty::AppRef { app, .. }) => match ElemTy::of(Ty::App(app)) {
+                    Some(Ty::AppRef { app, .. }) => match ElemTy::of(self.store, Ty::App(app)) {
                         Some(elem) => elem,
                         None => {
                             refusal(self.diags, span, "a `map` whose closure answers a reference to an instantiated type");
@@ -524,7 +524,7 @@ match name.as_str() {
                         }
                     },
                     Some(Ty::PrimRef { elem, .. }) => elem,
-                    Some(Ty::RefTo { .. }) | None => match ElemTy::of(answered) {
+                    Some(Ty::RefTo { .. }) | None => match ElemTy::of(self.store, answered) {
                         Some(elem) => elem,
                         None => {
                             refusal(
@@ -649,7 +649,7 @@ match name.as_str() {
         if !elem.is_open() {
             return elem;
         }
-        match ElemTy::of(self.representative(elem.ty())) {
+        match ElemTy::of(self.store, self.representative(elem.ty(self.store))) {
             Some(settled) if !settled.is_open() => settled,
             _ => match elem {
                 ElemTy::FloatVar(_) => ElemTy::Float(FloatTy::F64),
@@ -689,7 +689,7 @@ match name.as_str() {
             refusal(self.diags, span, reason);
             return Err(());
         }
-        let elem = chain.elem().ty();
+        let elem = chain.elem().ty(self.store);
         if is_adapter(name) {
             self.push_step(&mut chain, name, args, span)?;
             return self.chain_block(chain, Ask::Collect, span, expected);
@@ -811,9 +811,9 @@ match name.as_str() {
         // `let v: Vec<i64> = xs.iter().map(|x| x * 2).collect();` reads the `Vec<i64>`
         // the way rustc's `collect` does, through the elements.
         if let Some(want) = expected.map(|ty| self.representative(ty)) {
-            let item = chain.elem().ty();
+            let item = chain.elem().ty(self.store);
             let target = match (want, &ask) {
-                (Ty::Vec { elem }, Ask::Collect) => Some(elem.ty()),
+                (Ty::Vec { elem }, Ask::Collect) => Some(elem.ty(self.store)),
                 (Ty::Int(_) | Ty::Float(_), Ask::Sum) => Some(want),
                 _ => None,
             };
@@ -835,7 +835,7 @@ match name.as_str() {
                     let members: Vec<Ty> = self.store.tuple_of(tuple).map(<[Ty]>::to_vec).unwrap_or_default();
                     let mut settled_members: Vec<Ty> = Vec::with_capacity(members.len());
                     for member in &members {
-                        settled_members.push(ElemTy::of(self.representative(*member)).map(|elem| self.settle_elem(elem).ty()).unwrap_or(*member));
+                        settled_members.push(ElemTy::of(self.store, self.representative(*member)).map(|elem| self.settle_elem(elem).ty(self.store)).unwrap_or(*member));
                     }
                     let tuple = match settled_members == members {
                         true => tuple,
@@ -864,12 +864,12 @@ match name.as_str() {
                         let answer = self.representative(*answer);
                         let pointee = match answer {
                             Ty::Ref { def, .. } => Some(Ty::Adt(def)),
-                            Ty::PrimRef { elem, .. } => Some(elem.ty()),
+                            Ty::PrimRef { elem, .. } => Some(elem.ty(self.store)),
                             Ty::AppRef { app, .. } => Some(Ty::App(app)),
                             Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee),
                             _ => None,
                         };
-                        if pointee.is_some_and(|pointee| self.representative(pointee) == self.representative(elem.ty())) {
+                        if pointee.is_some_and(|pointee| self.representative(pointee) == self.representative(elem.ty(self.store))) {
                             self.diags.error(
                                 Code::TRAIT_NOT_IMPLEMENTED,
                                 span,
@@ -896,9 +896,9 @@ match name.as_str() {
                 (Terminal::Count { n }, usize_ty())
             }
             Ask::Sum => {
-                let acc = self.mint(item.ty(), true, span);
-                block.push(TStmt::Let { local: acc, init: Some(zero(item.ty(), span)) });
-                (Terminal::Sum { acc }, item.ty())
+                let acc = self.mint(item.ty(self.store), true, span);
+                block.push(TStmt::Let { local: acc, init: Some(zero(item.ty(self.store), span)) });
+                (Terminal::Sum { acc }, item.ty(self.store))
             }
             Ask::ForEach(f) => {
                 let f_ty = f.ty;
@@ -1022,7 +1022,7 @@ match name.as_str() {
         out: &mut Vec<TStmt>,
     ) -> Result<(), ()> {
         let first = elems.first().copied().unwrap_or(item);
-        let var = self.mint(first.ty(), false, span);
+        let var = self.mint(first.ty(self.store), false, span);
         let mut body: Vec<TStmt> = Vec::new();
         // A `take` stops the loop *before* the steps upstream of it run for another
         // item: rustc's `Take::next` asks whether there is room and returns `None`
@@ -1044,23 +1044,23 @@ match name.as_str() {
             }
         }
         let mut cur = var;
-        let mut cur_ty = first.ty();
+        let mut cur_ty = first.ty(self.store);
         for (step, next) in steps.iter().zip(elems.iter().skip(1)) {
             match step {
                 Prepared::Map { f, f_ty, .. } => {
                     // A closure answering a reference is copied through it
                     // into the element (see `push_step`): the call keeps the
                     // reference as its answer and this step dereferences it.
-                    let ret_ty = self.callable_sig(*f_ty).map(|sig| sig.ret).unwrap_or_else(|| next.ty());
+                    let ret_ty = self.callable_sig(*f_ty).map(|sig| sig.ret).unwrap_or_else(|| next.ty(self.store));
                     let called = if matches!(self.representative(ret_ty), Ty::Ref { .. } | Ty::PrimRef { .. }) {
-                        TExpr { ty: next.ty(), span, kind: TExprKind::Deref(Box::new(call(read(*f, *f_ty, span), read(cur, cur_ty, span), ret_ty, span))) }
+                        TExpr { ty: next.ty(self.store), span, kind: TExprKind::Deref(Box::new(call(read(*f, *f_ty, span), read(cur, cur_ty, span), ret_ty, span))) }
                     } else {
-                        call(read(*f, *f_ty, span), read(cur, cur_ty, span), next.ty(), span)
+                        call(read(*f, *f_ty, span), read(cur, cur_ty, span), next.ty(self.store), span)
                     };
-                    let y = self.mint(next.ty(), false, span);
+                    let y = self.mint(next.ty(self.store), false, span);
                     body.push(TStmt::Let { local: y, init: Some(called) });
                     cur = y;
-                    cur_ty = next.ty();
+                    cur_ty = next.ty(self.store);
                 }
                 Prepared::Filter { f, f_ty } => {
                     // `if !f(x) { continue; }` — written as an `if` whose *else*
@@ -1106,12 +1106,12 @@ match name.as_str() {
                     // place, so reading it after the assignment would pair the item
                     // with the *next* index and number the items from one.
                     let index = read(*count, usize_ty(), span);
-                    let pair = TExpr { ty: next.ty(), span, kind: TExprKind::Tuple(vec![index.clone(), read(cur, cur_ty, span)]) };
-                    let y = self.mint(next.ty(), false, span);
+                    let pair = TExpr { ty: next.ty(self.store), span, kind: TExprKind::Tuple(vec![index.clone(), read(cur, cur_ty, span)]) };
+                    let y = self.mint(next.ty(self.store), false, span);
                     body.push(TStmt::Let { local: y, init: Some(pair) });
                     body.push(assign(*count, add(index, int(1, usize_ty(), span), span), span));
                     cur = y;
-                    cur_ty = next.ty();
+                    cur_ty = next.ty(self.store);
                 }
                 Prepared::Rev => unreachable!("`run` splits the chain at every `rev`"),
             }
@@ -1219,7 +1219,7 @@ match name.as_str() {
         let last = sub(len, int(1, usize_ty(), span), span);
         let index = sub(last, read(i, usize_ty(), span), span);
         let value = TExpr {
-            ty: elem.ty(),
+            ty: elem.ty(self.store),
             span,
             kind: TExprKind::Index { base: place(from), index: Box::new(index) },
         };

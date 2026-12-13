@@ -51,9 +51,9 @@ pub fn is_list_adt(item: &CodegenItem<'_>, def: busty_store::DefId) -> bool {
 
 /// The element a `for` loop's binding refers to: `&T` is the loop's item, so the
 /// node walk needs the width of what the reference points at.
-fn pointee_ty(ty: Ty) -> Result<Ty, String> {
+fn pointee_ty(item: &CodegenItem<'_>, ty: Ty) -> Result<Ty, String> {
     match ty {
-        Ty::PrimRef { elem, .. } | Ty::RawPtr { elem, .. } => Ok(elem.ty()),
+        Ty::PrimRef { elem, .. } | Ty::RawPtr { elem, .. } => Ok(crate::elem_ty(item, elem)),
         Ty::Ref { def, .. } | Ty::Adt(def) => Ok(Ty::Adt(def)),
         other => Err(format!("a `LinkedList` iteration yielding `{}`", other.name())),
     }
@@ -262,7 +262,7 @@ pub fn emit_step(
     temps: &mut TempCounter,
     ir: &mut String,
 ) -> Result<(), String> {
-    let elem = pointee_ty(dest_ty)?;
+    let elem = pointee_ty(item, dest_ty)?;
     let held = temps.next();
     ir.push_str(&format!("  %{held} = load i64, ptr %l{}\n", cursor.0));
     let node = temps.next();
