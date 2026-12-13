@@ -521,6 +521,36 @@ pub mod std {
             p: __ptr<T>,
         }
 
+        pub struct RwLock<T> {
+            value: T,
+        }
+
+        impl<T> RwLock<T> {
+            pub fn new(value: T) -> Self {
+                RwLock { value }
+            }
+
+            pub fn read(&self) -> Result<RwLockReadGuard<T>, PoisonError> {
+                __busty_rwlock_not_built()
+            }
+
+            pub fn write(&self) -> Result<RwLockWriteGuard<T>, PoisonError> {
+                __busty_rwlock_not_built()
+            }
+        }
+
+        pub struct RwLockReadGuard<T> {
+            p: __ptr<T>,
+        }
+
+        pub struct RwLockWriteGuard<T> {
+            p: __ptr<T>,
+        }
+
+        fn __busty_rwlock_not_built<T>() -> T {
+            loop {}
+        }
+
         pub struct OnceLock<T> {
             p: __ptr<T>,
             ready: bool,
@@ -940,9 +970,15 @@ pub mod std {
         /// answer is an `Option<T>` and an `Option` of a type parameter is not a
         /// type this build can name in a declaration.
         ///
-        /// `insert`, `append` and `split_off` refuse by name: they answer with a
-        /// value this build cannot match rustc on, and a refusal says so where an
-        /// invented answer would not. The rest of rustc's surface is absent and
+        /// An element's destructor runs: a node owns its value, so `clear` and the
+        /// end of a binding both drain the list through a pop per node and release
+        /// the value out of it — a `String`, a `Box`, a struct holding either, and a
+        /// struct with its own `impl Drop` are one path, because whether a value
+        /// needs releasing is the emitter's question and not a list of types here.
+        ///
+        /// `insert`, `append` and `split_off` refuse by name — each names its own
+        /// method — rather than answering with a value this build cannot match rustc
+        /// on. The rest of rustc's surface is absent and
         /// named here so the absence is a decision rather than an oversight:
         /// `front`, `back`, `front_mut`, `back_mut` (`this build cannot spell a
         /// return type that borrows a type parameter` — the wall `Rc::get_mut`
@@ -985,15 +1021,15 @@ pub mod std {
             }
 
             pub fn insert(&mut self, index: usize, value: T) {
-                __busty_list_not_built()
+                __busty_list_insert_not_built()
             }
 
             pub fn append(&mut self, other: &mut LinkedList<T>) {
-                __busty_list_not_built()
+                __busty_list_append_not_built()
             }
 
             pub fn split_off(&mut self, at: usize) -> LinkedList<T> {
-                __busty_list_not_built()
+                __busty_list_split_off_not_built()
             }
 
         }
@@ -1014,7 +1050,15 @@ pub mod std {
             loop {}
         }
 
-        fn __busty_list_not_built<T>() -> T {
+        fn __busty_list_insert_not_built<T>() -> T {
+            loop {}
+        }
+
+        fn __busty_list_append_not_built<T>() -> T {
+            loop {}
+        }
+
+        fn __busty_list_split_off_not_built<T>() -> T {
             loop {}
         }
 
@@ -3261,6 +3305,25 @@ pub fn classify(
         ] {
             if let Some(def) = res.method(ref_cell, name).map(|method| method.def) {
                 not_built.push((def, "RefCell", name, why));
+            }
+        }
+    }
+    // `RwLock`'s two sides. The type is here so that an import of the name resolves
+    // — `serde_core`'s facade names it beside `Mutex` and never locks — and the two
+    // calls that would take the lock are refused with the method's own name. What is
+    // missing is not the atomic: this build emits `seq_cst` loads, stores and
+    // `atomicrmw` for the eight-byte widths. What is missing is anything to contend
+    // with (`std::thread` is a floor module with no items, and a foreign item is not
+    // an item this front end names) and anything to wait on (no futex), so a guard
+    // from either call would be a borrow taken while taking nothing.
+    let rwlock = spliced("sync").ok().flatten().map(|sync| item(Some(sync), "RwLock", true)).unwrap_or(0);
+    if rwlock != 0 {
+        for (name, why) in [
+            ("read", "a reader's guard, and nothing in this build can contend for one: `std::thread` has no items here and nothing waits on a futex"),
+            ("write", "a writer's guard, and nothing in this build can contend for one: `std::thread` has no items here and nothing waits on a futex"),
+        ] {
+            if let Some(def) = res.method(rwlock, name).map(|method| method.def) {
+                not_built.push((def, "RwLock", name, why));
             }
         }
     }
