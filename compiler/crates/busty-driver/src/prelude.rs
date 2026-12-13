@@ -895,6 +895,100 @@ pub mod std {
         pub mod btree_map {
             pub use crate::std::collections::BTreeEntry;
         }
+
+        /// `std::collections::LinkedList`: order is the type's definition, so the
+        /// model is the structure rustc's is — a doubly linked list whose nodes are
+        /// separate allocations, with the head, the tail and the length on the value
+        /// itself (three words, which is rustc's size for it too).
+        ///
+        /// A node is `{ value, next, prev }` with the value first, so a node's
+        /// address is its value's and an iterator's one reference is that address.
+        /// `std_runtime.c` makes and frees the nodes; `busty-codegen`'s `list`
+        /// module is what passes it the width and the alignment a node needs.
+        ///
+        /// What a program can do with one here: `new`, `push_front`, `push_back`,
+        /// `len`, `is_empty`, `clear`, `for item in &list`, and the two pops —
+        /// which the checker answers rather than a body here, because their
+        /// answer is an `Option<T>` and an `Option` of a type parameter is not a
+        /// type this build can name in a declaration.
+        ///
+        /// `insert`, `append` and `split_off` refuse by name: they answer with a
+        /// value this build cannot match rustc on, and a refusal says so where an
+        /// invented answer would not. The rest of rustc's surface is absent and
+        /// named here so the absence is a decision rather than an oversight:
+        /// `front`, `back`, `front_mut`, `back_mut` (`this build cannot spell a
+        /// return type that borrows a type parameter` — the wall `Rc::get_mut`
+        /// meets), `remove` (`Option<T>` again), `retain`/`drain`/`iter_mut` and
+        /// `iter` (a walk this build only writes as `for item in &list`).
+        pub struct LinkedList<T> {
+            head: usize,
+            tail: usize,
+            len: usize,
+        }
+
+        impl<T> LinkedList<T> {
+            /// An empty list: three zero words and no allocation, so `new` is a
+            /// value rather than a call into the runtime.
+            pub fn new() -> Self {
+                LinkedList { head: 0, tail: 0, len: 0 }
+            }
+
+            pub fn push_back(&mut self, value: T) {
+                __busty_list_push_back(self, value)
+            }
+
+            pub fn push_front(&mut self, value: T) {
+                __busty_list_push_front(self, value)
+            }
+
+            pub fn len(&self) -> usize {
+                __busty_list_len(self)
+            }
+
+            pub fn is_empty(&self) -> bool {
+                __busty_list_len(self) == 0
+            }
+
+            /// Every node goes back to the allocator and the list is empty again.
+            /// A second `clear` finds nothing to free, which is what makes reuse
+            /// after one ordinary.
+            pub fn clear(&mut self) {
+                __busty_list_clear(self)
+            }
+
+            pub fn insert(&mut self, index: usize, value: T) {
+                __busty_list_not_built()
+            }
+
+            pub fn append(&mut self, other: &mut LinkedList<T>) {
+                __busty_list_not_built()
+            }
+
+            pub fn split_off(&mut self, at: usize) -> LinkedList<T> {
+                __busty_list_not_built()
+            }
+
+        }
+
+        fn __busty_list_push_back<T>(this: &mut LinkedList<T>, value: T) {
+            loop {}
+        }
+
+        fn __busty_list_push_front<T>(this: &mut LinkedList<T>, value: T) {
+            loop {}
+        }
+
+        fn __busty_list_len<T>(this: &LinkedList<T>) -> usize {
+            loop {}
+        }
+
+        fn __busty_list_clear<T>(this: &mut LinkedList<T>) {
+            loop {}
+        }
+
+        fn __busty_list_not_built<T>() -> T {
+            loop {}
+        }
     }
 
 "#),
