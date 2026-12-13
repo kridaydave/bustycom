@@ -1901,6 +1901,16 @@ const CORE_PRELUDE_TAIL: &str = r#"
             }
         }
 
+        /// `impl ToOwned for String`: rustc's answer is `Self`, and the value it
+        /// writes is this build's `String` copy — which is what a `String` already
+        /// is, one owned buffer.
+        impl ToOwned for String {
+            type Owned = String;
+            fn to_owned(&self) -> String {
+                self.clone()
+            }
+        }
+
     }
 
     /// `alloc::alloc`: the raw allocator a crate that manages its own bytes calls.
@@ -5629,7 +5639,8 @@ fn compact_bounds(bounds: &mut Vec<busty_syntax::BoundTree>) {
                     compact_ty(ty);
                 }
             }
-            busty_syntax::BoundTree::Applied { name, args, bindings } => {
+            busty_syntax::BoundTree::Applied { name, args, bindings }
+            | busty_syntax::BoundTree::HigherRanked { name, args, bindings } => {
                 name.shrink_to_fit();
                 args.shrink_to_fit();
                 for argument in args.iter_mut() {

@@ -1017,6 +1017,18 @@ pub mod std {
         fn __busty_list_not_built<T>() -> T {
             loop {}
         }
+
+        // `VecDeque`: a ring a runtime owns (`std_runtime.c`), reached through
+        // the compiler's own methods — `new`, `with_capacity`, `push_back`,
+        // `push_front`, `pop_back`, `pop_front`, `clear`, `reserve`, `len`,
+        // `is_empty` — so no body here is reached. The block rides as one
+        // pointer, exactly as the two maps' do. The element is the
+        // instantiation's argument and its width is what the runtime is told;
+        // order, front to back, is the contract every one of those methods
+        // keeps, wrap or no wrap.
+        pub struct VecDeque<T> {
+            p: __ptr<u8>,
+        }
     }
 
 "#),
@@ -1063,6 +1075,12 @@ pub mod std {
 
     pub mod borrow {
         pub use crate::std::alloc::borrow::Cow;
+        /// `std::borrow::ToOwned`: rustc's trait lives in `alloc::borrow` and is
+        /// re-exported here, which is where a crate that writes
+        /// `use std::borrow::ToOwned;` — serde_core does, at `de/impls.rs:1982` —
+        /// reaches it. The trait is declared once, in `alloc::borrow`, so
+        /// `std::borrow::ToOwned` and `alloc::borrow::ToOwned` are one trait.
+        pub use crate::__busty_alloc_crate::borrow::ToOwned;
     }
 
     /// `std::num`: rustc re-exports `core::num` here, and a crate reaches the

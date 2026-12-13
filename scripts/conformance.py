@@ -1730,6 +1730,77 @@ def write_floor(floor, path):
     return None
 
 
+def rewrite_promoted_case(path, stdout, exit_code):
+    """Flip a case's header from the `refuse` row it is to the `pass` row it now is.
+
+    Only the four keys that describe the demand move: `kind` becomes `pass`, `code` goes
+    (a pass row has none), and `stdout`/`exit` become what `rustc` actually printed and
+    returned in this run. Everything else -- the prose above the header and the source
+    below `// ---` -- is left byte for byte, because a promotion is a statement about the
+    compiler and not a licence to rewrite the case.
+    """
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    lines = text.splitlines(keepends=True)
+    end = next((i for i, line in enumerate(lines) if line.strip() == "// ---"), None)
+    if end is None:
+        raise CaseError("%s: no `// ---` line, so there is no header to promote" % path)
+    wanted = {"kind": 'kind = "pass"', "stdout": "stdout = " + json.dumps(stdout),
+              "exit": "exit = %d" % exit_code}
+    seen = set()
+    out = []
+    for line in lines[:end]:
+        stripped = line.strip()
+        content = stripped[2:].strip() if stripped.startswith("//") else ""
+        key = content.partition("=")[0].strip() if "=" in content else ""
+        if key == "code":
+            continue
+        if key in wanted:
+            seen.add(key)
+            out.append("// %s\n" % wanted[key])
+            continue
+        out.append(line)
+    for key in ("kind", "stdout", "exit"):
+        if key not in seen:
+            raise CaseError("%s has no `%s` line to promote: a `refuse` row states one" % (path, key))
+    out.extend(lines[end:])
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("".join(out))
+
+
+def promote_outgrown(artifact, root=ROOT):
+    """Promote every `refuse` row this run found compiling and matching rustc.
+
+    A `refuse` row the compiler outgrew is debt, not a result: the corpus says the surface
+    is missing and the run says it is there, byte for byte. `--write` used to refuse the
+    whole artifact over it, which meant that on a master whose compiler had just outgrown
+    a row nothing but a person could leave that state -- three times in one morning. The
+    writer is the process that found the row, holds the observation, and is the only one
+    that raises `min_passed` in the same commit, so it performs the promotion here and the
+    case file joins the change set.
+
+    A row that stopped *matching* rustc is not promoted: `verdict()` only marks `promote`
+    when the two arms agree, and everything else stays a failure for a person to resolve.
+    """
+    promoted = []
+    for row in artifact.get("cases") or []:
+        if not row.get("promote"):
+            continue
+        observation = row.get("rustc") or {}
+        if observation.get("status") != "ran":
+            continue
+        path = os.path.join(root, row["case"])
+        rewrite_promoted_case(path, observation.get("stdout") or "", observation.get("exit") or 0)
+        row["kind"] = "pass"
+        row.pop("promote", None)
+        promoted.append(row["case"])
+    if promoted:
+        artifact["promoted"] = promoted
+        artifact["totals"] = derive_totals(artifact["cases"])
+        artifact["categories"] = derive_categories(artifact["cases"])
+    return promoted
+
+
 def persist(artifact, page_path, artifact_path, corpus=CORPUS, floor=None):
     """Write the artifact and the block, and only once the page is proved to re-derive.
 
@@ -2523,6 +2594,10 @@ def main(argv=None):
             artifact = (union_of(union, args.corpus) if union
                         else measure(args.corpus, args.bustc) if shard is None
                         else measure(args.corpus, args.bustc, shard=shard))
+            # Before the rungs are raised and before the gate is asked: a row the compiler
+            # outgrew is a `pass` row now, and the promotion is the writer's because it is
+            # the only actor that can raise `min_passed` in the same commit.
+            promoted = promote_outgrown(artifact) if args.write and args.as_writer else []
             # The floor a branch is held to is master's: a branch that re-states a
             # rung has invented a bound it did not measure, and one that falls behind
             # master's rises would otherwise be judged against an older, weaker bound.
@@ -2580,7 +2655,7 @@ def main(argv=None):
                 # gate, not the whole artifact: a key set on the artifact alone never
                 # reaches the workflow that reads it.
                 return report(artifact["gate"]["ok"], artifact["gate"]["reasons"], artifact, text=args.text,
-                              extra={"changed": changed})
+                              extra={"changed": changed, "promoted": promoted})
             if args.gate:
                 # The artifact this job uploads is the record the gate decided on: the
                 # rows, the subject digest and the compiler block, not only the verdict.

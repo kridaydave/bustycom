@@ -72,7 +72,7 @@ def shell_runner(cwd=None):
 
 
 def publish(run, note, subject=SUBJECT, branch=BRANCH, moved=None, run_url=None, root=None,
-            built="artifact", verdict="success"):
+            built="artifact", verdict="success", promoted=()):
     """Land the derived files and say which door they went through.
 
     `run(argv)` returns `(returncode, output)`; `note(line)` writes one line to the
@@ -95,10 +95,16 @@ def publish(run, note, subject=SUBJECT, branch=BRANCH, moved=None, run_url=None,
     for paths, changed in moved:
         if not changed:
             run(["git", "checkout", "--"] + paths)
-    # Scoped to the five files: a working tree carrying someone else's untracked
-    # scratch is not a measurement that moved, and asking about all of it would make
-    # this commit an empty change or, worse, treat scratch as the writer's work.
-    code, out = run(["git", "status", "--porcelain", "--"] + list(FILES))
+    # The five, plus every corpus case this run promoted: a `refuse` row the compiler
+    # outgrew is a `pass` row now, and the commit that raises `min_passed` over it is the
+    # same commit that says so in the case's header.
+    files = list(FILES) + [path for path in promoted if path not in FILES]
+    if promoted:
+        note("promoted %d row(s) the compiler outgrew: %s" % (len(promoted), ", ".join(promoted)))
+    # Scoped to that set: a working tree carrying someone else's untracked scratch is not a
+    # measurement that moved, and asking about all of it would make this commit an empty
+    # change or, worse, treat scratch as the writer's work.
+    code, out = run(["git", "status", "--porcelain", "--"] + files)
     if code != 0:
         note("::error::git status failed: " + out.strip()[:400])
         return 2
@@ -111,7 +117,7 @@ def publish(run, note, subject=SUBJECT, branch=BRANCH, moved=None, run_url=None,
 
     run(["git", "config", "user.name", "github-actions[bot]"])
     run(["git", "config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com"])
-    code, out = run(["git", "add"] + list(FILES))
+    code, out = run(["git", "add"] + files)
     if code != 0:
         note("::error::git add failed: " + out.strip()[:400])
         return 2
@@ -185,9 +191,11 @@ def publish(run, note, subject=SUBJECT, branch=BRANCH, moved=None, run_url=None,
         run(["git", "checkout", "-B", branch, head])
         for path in FILES:
             shutil.copyfile(os.path.join(keep, path), os.path.join(root, path))
-        code, out = run(["git", "status", "--porcelain", "--"] + list(FILES))
+        # A promoted case is already in this working tree from the measurement; the five
+        # are copied from the commit for the same reason they always were.
+        code, out = run(["git", "status", "--porcelain", "--"] + files)
         if out.strip():
-            run(["git", "add"] + list(FILES))
+            run(["git", "add"] + files)
             code, out = run(["git", "commit", "-m", subject])
             if code != 0:
                 note("::error::cannot add this run's files to %s: %s" % (branch, out.strip()[:300]))
@@ -207,7 +215,7 @@ def publish(run, note, subject=SUBJECT, branch=BRANCH, moved=None, run_url=None,
                      "--json", "number", "--jq", ".[0].number // empty"])
     number = out.strip().splitlines()[-1] if out.strip() else ""
     if code == 0 and number:
-        code, out = run(["gh", "pr", "comment", number, "--body", body_of(run_url, head, measured, built=built, verdict=verdict)])
+        code, out = run(["gh", "pr", "comment", number, "--body", body_of(run_url, head, measured, built=built, verdict=verdict, promoted=promoted)])
         if code != 0:
             note("::error::cannot comment on PR #%s: %s" % (number, out.strip()[:300]))
             return 2
@@ -233,7 +241,7 @@ def publish(run, note, subject=SUBJECT, branch=BRANCH, moved=None, run_url=None,
     return 0
 
 
-def body_of(run_url, head, measured=None, built="artifact", verdict="success"):
+def body_of(run_url, head, measured=None, built="artifact", verdict="success", promoted=()):
     """What a reader of this pull request is owed about where the numbers came from.
 
     `built` is `artifact` when the writer measured with a build a `busty` run handed it,
@@ -256,6 +264,12 @@ def body_of(run_url, head, measured=None, built="artifact", verdict="success"):
     else:
         provenance = ("The build is that run's artifact, the one whose `selftest` passed, so the "
                       "tree these numbers describe is a tree the gate accepted.")
+    grew = ""
+    if promoted:
+        grew = (" It also promoted %d row(s) the compiler outgrew -- %s -- in the same commit "
+                "that raised `min_passed` over them: the corpus said the surface was missing and "
+                "the run said it was there, byte for byte."
+                % (len(promoted), ", ".join("`%s`" % path for path in promoted)))
     return ("The `derive` workflow wrote these five files%s and master refused the push: a "
             "`GITHUB_TOKEN` push cannot satisfy the required checks. The numbers are the run's, "
             "not typed; the commit is `%s`.%s %s\n\n"
@@ -266,7 +280,7 @@ def body_of(run_url, head, measured=None, built="artifact", verdict="success"):
             "measurement waits here rather than forcing its way in. And **a floor that must "
             "fall**: `--raise-floors` lowers a rung only by what `compiler/corpus/retirements.tsv` "
             "records, so a corpus that genuinely shrank is a diff somebody writes, not a number "
-            "this job quietly moves." % (where, head[:9], tree, provenance))
+            "this job quietly moves.%s" % (where, head[:9], tree, provenance, grew))
 
 
 def main(argv=None):
@@ -294,7 +308,8 @@ def main(argv=None):
 
     code = publish(shell_runner(), note, branch=args.branch, run_url=args.run_url,
                    moved=groups(args.write, args.corpus, args.floors),
-                   built=args.built, verdict=args.verdict)
+                   built=args.built, verdict=args.verdict,
+                   promoted=said(args.write, "promoted") or [])
     return code
 
 
