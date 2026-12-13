@@ -3143,7 +3143,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // which is what this conditional takes away. What the conditional must not do
         // is decide from a file's name — the stdin root is `<stdin>`, and a scan that
         // filtered names read no text at all for a crate piped in.
-        let floor = core_prelude(crate::prelude::names_rc(crate_texts(s).into_iter()));
+        let floor = core_prelude(crate_texts(s).map_or(true, |texts| crate::prelude::names_rc(texts.into_iter())));
         if let Some(prelude_file) = s.sources.add("<core>".to_owned(), floor.clone()) {
             s.core_file = Some(prelude_file);
             let before_prelude = crate::accounting::live();
@@ -3178,11 +3178,14 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // by the same front end, so a program's `use std::fs::File` resolves like any
         // other path. It goes in front of the crate root's items, because a program
         // that named a `mod std` of its own would otherwise shadow it.
+        // The crate's files, by id, travel with the map: the splice's demand scan
+        // reads them, and its ids say which files are the crate where a name cannot.
+        let crate_files = s.crate_files.clone();
         let Session { sources, frontend, diags, .. } = s;
         // The standard surface is this compiler's source too, so it is outside the
         // census for the same reason the prelude is: the rows are about the crate.
         busty_syntax::census::pause();
-        let spliced = crate::prelude::splice(sources, &**frontend, diags, &mut parsed.items, &floor);
+        let spliced = crate::prelude::splice(sources, &crate_files, &**frontend, diags, &mut parsed.items, &floor);
         busty_syntax::census::resume();
         match spliced {
             Some((file, asked)) => {
@@ -5946,12 +5949,19 @@ fn apply_inner_attrs(s: &mut Session, file: FileId, attrs: &[String], site: &str
 /// which is what `crate_files` names. Asked of the session rather than of the source
 /// map, because the map holds `sources` no crate wrote — and because a crate has no
 /// name to filter by: the stdin root is `<stdin>`.
-fn crate_texts(s: &Session) -> Vec<&str> {
-    s.crate_files.iter().filter_map(|file| s.sources.get(*file)).map(|file| file.src.as_str()).collect()
+///
+/// `None` when one of those texts is no longer held: a question about what the
+/// crate wrote cannot be answered from a subset of it, and every caller that asks
+/// one takes the superset answer rather than a refusal.
+fn crate_texts(s: &Session) -> Option<Vec<&str>> {
+    s.crate_files
+        .iter()
+        .map(|file| s.sources.get(*file).filter(|_| !s.sources.text_dropped(*file)).map(|file| file.src.as_str()))
+        .collect()
 }
 
 fn names_the_prelude(s: &Session) -> bool {
-    let files = crate_texts(s);
+    let Some(files) = crate_texts(s) else { return true };
     // The shapes are asked first because they cost nothing and the word list is a
     // few hundred kB of its own: a crate that writes a method call or a macro is
     // answered without building it.
@@ -7947,7 +7957,7 @@ mod tests {
         let file = s.sources.add("probe.rs".to_owned(), source.to_owned()).expect("one source");
         let mut parsed = s.frontend.parse_file(file, source, &mut s.diags).expect("the crate parses");
         let (_, demanded) =
-            crate::prelude::splice(&mut s.sources, &*s.frontend, &mut s.diags, &mut parsed.items, CORE_PRELUDE)
+            crate::prelude::splice(&mut s.sources, &[file], &*s.frontend, &mut s.diags, &mut parsed.items, CORE_PRELUDE)
                 .expect("the prelude splices");
         lower(s, &mut parsed.items);
         let mut res = busty_resolve::register(
