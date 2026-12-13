@@ -66,9 +66,18 @@ name and nothing else, because a macro's tokens are not a type or an item.
 A `withheld` record is the opposite of a carried item: a public name the crate
 **does** export and the image could not spell, with the shape that stopped it —
 `generic`, `unspellable` (a signature or a field names a type only its own crate
-can name) or `alias` (a `type` alias). It exists so the dependent's diagnostic can
-name the shape. Silence here would read as "no such item", which is the worst
-answer available: it claims the dependency does not export a name it does.
+can name), `alias` (a `type` alias), `static` (a place rather than a value) or
+`module` (a module a `pub use` reached through a private one). It exists so the
+dependent's diagnostic can name the shape. Silence here would read as "no such
+item", which is the worst answer available: it claims the dependency does not
+export a name it does. Every walk that can skip a **public** name writes one of
+these; a name inside a private module is not part of the surface and is not
+recorded, because rustc gives `E0603` for it too.
+
+A `pub use` is also part of the surface: when the item it names sits in a private
+module, the re-export path is the only public path there is, so the item is
+published **under that path** (with the symbol the dependency emitted) rather than
+recorded as an alias to a path the image does not carry.
 
 So a path a dependent wrote into a dependency is answered from what the image
 *has*, in this order:

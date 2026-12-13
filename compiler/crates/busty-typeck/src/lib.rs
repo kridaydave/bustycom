@@ -20700,8 +20700,34 @@ self.function_item_of(segments)
                             refusal(self.diags, span, &format!("using `{written}` as a value (a function pointer)"));
                             return Err(());
                         }
-                        // Nothing at all: the qualifier's own error is the one to
-                        // print, with the code the resolver gave it.
+                        // Nothing at all under a *module*: the name that does not
+                        // exist is the last segment, and rustc names it — `cannot
+                        // find value `NOPE` in crate `dep``. Printing the
+                        // qualifier's own error instead reported a type named
+                        // `dep`, which is a module.
+                        if let Ok(module) =
+                            self.res.module_path(self.store, self.module, qualifier, false, span)
+                        {
+                            if let Some(reason) = self.res.extern_reason(module, &name) {
+                                self.diags.error(Code::UNSUPPORTED, span, reason);
+                                return Err(());
+                            }
+                            // rustc names the enclosing crate or module: a
+                            // dependency's root is a crate, a `mod` is a module.
+                            let outer = self.res.module_name(module);
+                            let what = match self.res.extern_image_of(module) {
+                                Some((..)) => format!("crate `{outer}`"),
+                                None => format!("module `{outer}`"),
+                            };
+                            self.diags.error(
+                                Code::NAME_NOT_FOUND,
+                                span,
+                                format!("cannot find value `{name}` in {what}"),
+                            );
+                            return Err(());
+                        }
+                        // Otherwise the qualifier's own error is the one to print,
+                        // with the code the resolver gave it.
                         self.type_path_of(qualifier, span);
                         return Err(());
                     }

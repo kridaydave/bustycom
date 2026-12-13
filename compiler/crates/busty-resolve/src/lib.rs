@@ -1875,6 +1875,13 @@ impl Resolution {
                 return Err(PathError { code: Code::AMBIGUOUS_GLOB, message: format!("`{segment}` is ambiguous") });
             }
             let Some(child) = self.child(store, module, segment) else {
+                // A name a dependency exports and its image withholds — a module a
+                // `pub use` reached through a private one — is not a module this
+                // crate may walk through, and the refusal names the shape rather
+                // than claiming the name does not exist.
+                if let Some(reason) = self.extern_reason(module, segment) {
+                    return Err(PathError { code: Code::UNSUPPORTED, message: reason });
+                }
                 return Err(PathError {
                     code: Code::RESOLVE_FAILED,
                     message: format!(

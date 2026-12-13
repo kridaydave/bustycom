@@ -1171,3 +1171,100 @@ fn a_trait_method_of_a_dependency_is_refused_by_name() {
     assert!(!stderr.contains("no method named"), "and not rustc's E0599, which would be false:\n{stderr}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A `pub static` is a *place*, not a value: the image has no record that could
+/// hand a dependent another crate's storage. It is withheld by name, so the call
+/// site is told the shape instead of reading as a name that does not exist.
+#[test]
+fn a_static_from_a_dependency_is_refused_by_name() {
+    let dir = scratch("static");
+    compile_dependency(&dir, "pub static LEVEL: i64 = 5;\npub fn ok() -> i64 { 1 }\n");
+    for source in [
+        "use dep::LEVEL;\nfn main() { let _ = LEVEL; }\n",
+        "fn main() { let x = dep::LEVEL; let _ = x; }\n",
+    ] {
+        let (code, stderr) = compile_dependent(&dir, source);
+        assert_ne!(code, Some(0), "a static cannot cross the image:\n{stderr}");
+        assert!(
+            stderr.contains("`dep` exports `LEVEL`, which is a `static`"),
+            "the refusal names the static and the crate ({source:?}):\n{stderr}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A name the dependency does not export at all stays rustc's error, and names the
+/// item that is missing rather than the module the path starts with.
+#[test]
+fn a_missing_name_under_a_dependency_names_the_item() {
+    let dir = scratch("missing-name");
+    compile_dependency(&dir, "pub fn ok() -> i64 { 1 }\n");
+    let (code, stderr) = compile_dependent(&dir, "fn main() { let x = dep::NOPE; let _ = x; }\n");
+    assert_ne!(code, Some(0), "the name does not exist:\n{stderr}");
+    assert!(
+        stderr.contains("cannot find value `NOPE` in crate `dep`"),
+        "the message names the missing item, as rustc does:\n{stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `pub use` is the only public path an item inside a private module has: the
+/// image publishes it *under that path*, because a re-export record pointing at a
+/// path the image does not carry hands a dependent a name that resolves to nothing.
+#[test]
+fn a_reexport_out_of_a_private_module_carries_its_item() {
+    let dir = scratch("reexport-private");
+    compile_dependency(
+        &dir,
+        "mod internal {\n\
+             pub fn hidden() -> i64 { 11 }\n\
+             pub struct Hidden { pub v: i64 }\n\
+             pub const DEEP: i64 = 13;\n\
+         }\n\
+         pub use internal::{hidden, Hidden, DEEP};\n",
+    );
+    let (code, stderr) = compile_dependent(
+        &dir,
+        "fn main() {\n\
+             println!(\"{}\", dep::hidden());\n\
+             println!(\"{}\", dep::Hidden { v: 3 }.v);\n\
+             println!(\"{}\", dep::DEEP);\n\
+         }\n",
+    );
+    assert_eq!(code, Some(0), "a re-exported function, type and constant are the item's public path:\n{stderr}");
+    let output = Command::new(dir.join("out").join("app")).output().expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "11\n3\n13\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A module a `pub use` reached through a private module is not a module the image
+/// publishes: refused by name, rather than left as a path that resolves to nothing.
+#[test]
+fn a_module_reexported_through_a_private_module_is_refused_by_name() {
+    let dir = scratch("module-private");
+    compile_dependency(
+        &dir,
+        "mod internal {\n    pub mod sub {\n        pub fn deep() -> i64 { 17 }\n    }\n}\npub use internal::sub;\n",
+    );
+    let (code, stderr) = compile_dependent(&dir, "fn main() { println!(\"{}\", dep::sub::deep()); }\n");
+    assert_ne!(code, Some(0), "the module is not in the image:\n{stderr}");
+    assert!(
+        stderr.contains("`dep` exports `sub`, which is a module a `pub use` re-exported out of a private module"),
+        "the refusal names the module and the shape:\n{stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `u128` in a public signature is one the reader resolves: it was written by the
+/// writer and refused by the reader, and that refusal failed the **whole image**, so
+/// one unrelated item made the crate unusable.
+#[test]
+fn a_128_bit_integer_crosses_the_image() {
+    let dir = scratch("u128");
+    compile_dependency(&dir, "pub fn ok() -> i64 { 1 }\npub fn big(x: u128) -> i64 { x as i64 }\n");
+    let (code, stderr) = compile_dependent(&dir, "fn main() { println!(\"{}\", dep::ok()); println!(\"{}\", dep::big(7)); }\n");
+    assert_eq!(code, Some(0), "a u128 signature does not fail the image:\n{stderr}");
+    let output = Command::new(dir.join("out").join("app")).output().expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "1\n7\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}

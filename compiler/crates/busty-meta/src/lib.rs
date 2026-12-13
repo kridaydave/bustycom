@@ -110,9 +110,8 @@ fn decode_ty(text: &str) -> Option<MetaTy> {
         "bool" => Some(MetaTy::Bool),
         "char" => Some(MetaTy::Char),
         "str" => Some(MetaTy::Str),
-        "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64" | "usize" | "f32" | "f64" => {
-            Some(MetaTy::Primitive(text.to_owned()))
-        }
+        "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize"
+        | "f32" | "f64" => Some(MetaTy::Primitive(text.to_owned())),
         _ => {
             if let Some(rest) = text.strip_prefix("&mut ") {
                 return Some(MetaTy::Ref { path: rest.to_owned(), mutable: true });
@@ -259,6 +258,13 @@ pub enum MetaShape {
     Unspellable,
     /// A `type` alias: a name in the type namespace this image has no record for.
     TypeAlias,
+    /// A `static`: a *place* rather than a value, so the constant record — which
+    /// carries a folded value — is the wrong shape for it.
+    Static,
+    /// A module a `pub use` re-exported out of a private module: the module is a
+    /// name a dependent may reach, and this image publishes modules only where the
+    /// declaration itself is public.
+    Module,
 }
 
 impl MetaShape {
@@ -268,6 +274,8 @@ impl MetaShape {
             MetaShape::Generic => "generic",
             MetaShape::Unspellable => "unspellable",
             MetaShape::TypeAlias => "alias",
+            MetaShape::Static => "static",
+            MetaShape::Module => "module",
         }
     }
 
@@ -276,6 +284,8 @@ impl MetaShape {
             "generic" => Some(MetaShape::Generic),
             "unspellable" => Some(MetaShape::Unspellable),
             "alias" => Some(MetaShape::TypeAlias),
+            "static" => Some(MetaShape::Static),
+            "module" => Some(MetaShape::Module),
             _ => None,
         }
     }
@@ -289,6 +299,12 @@ impl MetaShape {
                 "of a shape this build's metadata image has no spelling for (a field or a signature names a type only its own crate can name)"
             }
             MetaShape::TypeAlias => "a `type` alias, and this build's metadata image carries no aliases",
+            MetaShape::Static => {
+                "a `static`, and this build's metadata image carries no statics: a dependent would have to read the storage the other crate owns"
+            }
+            MetaShape::Module => {
+                "a module a `pub use` re-exported out of a private module, and this build's metadata image publishes modules only where the declaration itself is public"
+            }
         }
     }
 }
@@ -765,12 +781,28 @@ mod tests {
         assert_eq!(read_meta(&bytes).unwrap(), index);
     }
 
+    /// Every primitive the writer can spell is one the reader resolves. `u128` and
+    /// `i128` were written by the writer and refused by the reader, so one public
+    /// item mentioning either failed the *whole image* — the dependency became
+    /// unusable, not merely that item. The list is written out rather than derived
+    /// so a name added to one end and not the other fails here.
+    #[test]
+    fn every_primitive_the_writer_spells_is_one_the_reader_resolves() {
+        let names = [
+            "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64",
+        ];
+        for name in names {
+            assert!(MetaTy::decode(name).is_some(), "the reader resolves `{name}`");
+        }
+    }
+
     #[test]
     fn every_type_token_round_trips() {
         let types = vec![
             MetaTy::Unit,
             MetaTy::Bool,
             MetaTy::Char,
+            MetaTy::Primitive("u128".to_owned()),
             MetaTy::Primitive("usize".to_owned()),
             MetaTy::Str,
             MetaTy::Slice { elem: Box::new(MetaTy::Primitive("u8".to_owned())), mutable: false },

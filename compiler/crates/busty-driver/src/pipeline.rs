@@ -4455,42 +4455,7 @@ fn metadata_image(
     }
     // Structs first: a function's signature is encoded against this list.
     for (def, path) in &kept {
-        let Some(adt) = res.adt(*def) else { continue };
-        let mut structure = busty_meta::MetaStruct {
-            path: path.clone(),
-            kind: match adt.kind {
-                busty_store::AdtKind::Struct => busty_meta::MetaKind::Struct,
-                busty_store::AdtKind::Enum => busty_meta::MetaKind::Enum,
-            },
-            variants: Vec::new(),
-        };
-        let mut ok = true;
-        for variant in &adt.variants {
-            let mut fields = Vec::new();
-            for field in &variant.fields {
-                match ty_to_meta(field.ty, &adt_name) {
-                    Some(ty) => fields.push(busty_meta::MetaField {
-                        name: field.name.clone().unwrap_or_default(),
-                        ty,
-                        public: matches!(field.vis, busty_store::FieldVis::Public),
-                    }),
-                    None => {
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-            if !ok {
-                break;
-            }
-            structure.variants.push(busty_meta::MetaVariant {
-                name: variant.name.clone(),
-                tuple: variant.tuple,
-                named: variant.named,
-                fields,
-            });
-        }
-        if ok {
+        if let Some(structure) = meta_struct_of(res, *def, path, &adt_name) {
             index.structs.push(structure);
         }
     }
@@ -4575,13 +4540,19 @@ fn metadata_image(
                 continue;
             }
             let Some(item) = res.value_item(def).cloned() else { continue };
-            if item.is_static {
-                continue;
-            }
             let Some(name) = store.get_str(entry.name) else { continue };
             let mut item_path = module_path.clone();
             item_path.push(name.to_owned());
-            const_candidates.push((item_path.join("::"), item));
+            let path = item_path.join("::");
+            // A `static` is a place, not a value: the constant record carries a
+            // folded value, so a dependent could not read the storage the other
+            // crate owns. Withheld by name rather than skipped, because the crate
+            // does export it.
+            if item.is_static {
+                index.opaque.push(busty_meta::MetaOpaque { path, shape: busty_meta::MetaShape::Static });
+                continue;
+            }
+            const_candidates.push((path, item));
         }
     }
     for (path, item) in &const_candidates {
@@ -4686,77 +4657,253 @@ fn metadata_image(
     }
     // The public re-exports: an item the crate re-exported answers to the path the
     // `pub use` gave it as well as the module it was written in, and the image lists
-    // it under the latter.
-    index.reexports = exported_reexports(store, res, &modules, &module_paths, &public_module, preludes);
+    // it under the latter. A re-export out of a **private** module is the case the
+    // canonical path cannot answer: the item is published under the public path
+    // instead, because a `reexport` record pointing at a path the image does not
+    // carry would hand a dependent a name that resolves to nothing.
+    publish_reexports(&mut index, store, res, &module_paths, &public_module, preludes, &prefix);
     index.touched_items = index.fns.len() + index.consts.len() + index.structs.len();
     index
 }
 
-/// The `pub use` paths a dependent can spell, each with the path the crate itself
-/// knows the item by.
+/// Bind one crate's public re-exports into its own image.
 ///
-/// A re-export is only carried when the thing it names is carried: an image that
-/// listed `Point -> geo::Point` while withholding `geo::Point` would hand a
-/// dependent a path that resolves to nothing, which is the silent failure the
-/// image's own withheld records exist to prevent.
-fn exported_reexports(
-    store: &Store,
-    res: &busty_resolve::Resolution,
-    modules: &[busty_resolve::Module],
+/// A re-export answers to two paths: the one the `pub use` wrote, and the module
+/// the item was *declared* in. When the declaration is public both exist and the
+/// image records the alias; when the declaration is inside a private module the
+/// alias is the only public path there is, so the item is written **under it** —
+/// a `reexport` record pointing at a path the image does not carry would give a
+/// dependent a name that resolves to nothing, which is the failure this section
+/// exists to prevent. An item that cannot be spelled is withheld by name at the
+/// public path, with the shape that stopped it.
+#[allow(clippy::too_many_arguments)]
+fn publish_reexports(
+    index: &mut busty_meta::MetaIndex,
+    store: &mut Store,
+    res: &mut busty_resolve::Resolution,
     module_paths: &[Option<Vec<String>>],
     public_module: &[bool],
     preludes: &[FileId],
-) -> Vec<busty_meta::MetaReexport> {
-    let carried = |def: busty_store::DefId| -> Option<String> {
-        let module = res.module_of(def);
-        let mut path = module_paths.get(module as usize).cloned().flatten()?;
-        path.push(store.get_str(store.defs.get(def as usize)?.name)?.to_owned());
-        Some(path.join("::"))
-    };
-    let mut out = Vec::new();
-    for (id, module) in modules.iter().enumerate() {
-        let Some(module_path) = module_paths.get(id).cloned().flatten() else { continue };
-        // A re-export written in the compiler's own splice (`std` re-exporting
-        // `core::fmt`) is not this crate's surface: the dependent has its own.
-        let spliced = match module.def {
-            Some(def) => shipped_def(store, preludes, def),
-            None => id != 0,
-        };
-        if !public_module[id] || spliced {
-            continue;
+    prefix: &str,
+) {
+    // Collected before anything is written: resolving a re-export borrows the
+    // resolver, and publishing to it borrows the store mutably.
+    let mut written: Vec<(Vec<String>, busty_resolve::Reexport)> = Vec::new();
+    {
+        let modules = &res.modules.modules;
+        for (id, module) in modules.iter().enumerate() {
+            let Some(module_path) = module_paths.get(id).cloned().flatten() else { continue };
+            // A re-export written in the compiler's own splice (`std` re-exporting
+            // `core::fmt`) is not this crate's surface: the dependent has its own.
+            let spliced = match module.def {
+                Some(def) => shipped_def(store, preludes, def),
+                None => id != 0,
+            };
+            if !public_module[id] || spliced {
+                continue;
+            }
+            for reexport in res.public_reexports(store, id as busty_resolve::ModuleId) {
+                written.push((module_path.clone(), reexport));
+            }
         }
-        for reexport in res.public_reexports(store, id as busty_resolve::ModuleId) {
-            let mut written = module_path.clone();
-            written.push(reexport.name);
-            let written = written.join("::");
-            // A re-exported module: the path the `pub use` gave it walks to the
-            // same module, so a dependent's `use dep::codec::…` reaches it.
+    }
+    // The paths this image already answers to, and the ones published here. A
+    // function's signature is encoded against the types the image carries, so the
+    // types go first in a pass of their own.
+    let mut published: Vec<(busty_store::DefId, String)> = Vec::new();
+    let mut new_structs: Vec<busty_meta::MetaStruct> = Vec::new();
+    let mut new_traits: Vec<busty_meta::MetaTrait> = Vec::new();
+    let mut new_fns: Vec<busty_meta::MetaFn> = Vec::new();
+    let mut new_consts: Vec<busty_meta::MetaConst> = Vec::new();
+    for kind_first in [true, false] {
+        for (module_path, reexport) in &written {
+            let mut path = module_path.clone();
+            path.push(reexport.name.clone());
+            let path = path.join("::");
+            // A re-exported module: the path the `pub use` gave it walks to the same
+            // module, so a dependent's `use dep::sub::…` reaches it — when that
+            // module is itself published.
             if let Some(module) = reexport.module {
                 let inner = module_paths.get(module as usize).cloned().flatten();
-                if let Some(inner) = inner.filter(|inner| !inner.is_empty()) {
-                    out.push(busty_meta::MetaReexport { path: written.clone(), target: inner.join("::") });
+                match inner.filter(|inner| !inner.is_empty() && public_module[module as usize]) {
+                    Some(inner) => {
+                        index.reexports.push(busty_meta::MetaReexport { path: path.clone(), target: inner.join("::") })
+                    }
+                    None => index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: busty_meta::MetaShape::Module }),
                 }
+                continue;
             }
             for def in &reexport.defs {
                 if shipped_def(store, preludes, *def) {
                     continue;
                 }
-                // A trait, a function, a constant or a type: whichever the image
-                // carries under its own path. An item it withholds is not carried
-                // here either — the withheld record already answers for the name.
-                let Some(inner) = carried(*def) else { continue };
-                if res.trait_of(*def).is_none()
-                    && res.adt(*def).is_none()
-                    && res.sig(*def).is_none()
-                    && res.value_item(*def).is_none()
-                {
+                // One copy per item: a `use a::{B, C}` re-exports two names through
+                // one leaf, and each record below owns the path it writes.
+                let path = path.clone();
+                let kind = store.defs.get(*def as usize).map(|row| row.kind).unwrap_or(busty_store::def_kind::OTHER);
+                let is_type = matches!(
+                    kind,
+                    busty_store::def_kind::STRUCT | busty_store::def_kind::ENUM | busty_store::def_kind::TRAIT
+                );
+                if is_type != kind_first {
                     continue;
                 }
-                out.push(busty_meta::MetaReexport { path: written.clone(), target: inner });
+                // The path the crate itself knows the item by, when that path is
+                // part of the published surface.
+                let declaration = {
+                    let module = res.module_of(*def);
+                    let name = store.defs.get(*def as usize).and_then(|row| store.get_str(row.name));
+                    match (module_paths.get(module as usize).cloned().flatten(), name) {
+                        (Some(mut inner), Some(name)) if public_module[module as usize] => {
+                            inner.push(name.to_owned());
+                            Some(inner.join("::"))
+                        }
+                        _ => None,
+                    }
+                };
+                let carried_at_declaration = declaration.as_deref().is_some_and(|declaration| {
+                    index.fns.iter().any(|item| item.path == declaration)
+                        || index.consts.iter().any(|item| item.path == declaration)
+                        || index.structs.iter().any(|item| item.path == declaration)
+                        || index.traits.iter().any(|item| item.path == declaration)
+                });
+                if let Some(declaration) = declaration.filter(|_| carried_at_declaration) {
+                    index.reexports.push(busty_meta::MetaReexport { path: path.clone(), target: declaration });
+                    continue;
+                }
+                // Not reachable by its own path, so the re-export path is the one
+                // the item has to answer to.
+                let published_name = |def: busty_store::DefId| -> Option<String> {
+                    published.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone())
+                };
+                match kind {
+                    busty_store::def_kind::TRAIT => {
+                        let methods = res
+                            .trait_of(*def)
+                            .map(|trait_def| trait_def.methods.iter().map(|method| method.name.clone()).collect())
+                            .unwrap_or_default();
+                        new_traits.push(busty_meta::MetaTrait { path: path.clone(), methods });
+                        published.push((*def, path));
+                    }
+                    busty_store::def_kind::STRUCT | busty_store::def_kind::ENUM => {
+                        match meta_struct_of(res, *def, &path, &published_name) {
+                            Some(structure) => {
+                                published.push((*def, path));
+                                new_structs.push(structure);
+                            }
+                            None => index
+                                .opaque
+                                .push(busty_meta::MetaOpaque { path, shape: withheld_shape(res, *def) }),
+                        }
+                    }
+                    busty_store::def_kind::ALIAS => {
+                        index.opaque.push(busty_meta::MetaOpaque { path, shape: busty_meta::MetaShape::TypeAlias })
+                    }
+                    busty_store::def_kind::FN => match res.sig(*def) {
+                        Some(sig) => {
+                            let params = sig
+                                .params
+                                .iter()
+                                .map(|ty| ty_to_meta(*ty, &published_name))
+                                .collect::<Option<Vec<_>>>();
+                            let ret = ty_to_meta(sig.ret, &published_name);
+                            match (params, ret) {
+                                (Some(params), Some(ret)) => {
+                                    new_fns.push(busty_meta::MetaFn {
+                                        path,
+                                        symbol: busty_codegen::item_symbol(prefix, *def),
+                                        params,
+                                        ret,
+                                    });
+                                }
+                                _ => index.opaque.push(busty_meta::MetaOpaque {
+                                    path,
+                                    shape: withheld_shape(res, *def),
+                                }),
+                            }
+                        }
+                        None => index.opaque.push(busty_meta::MetaOpaque { path, shape: withheld_shape(res, *def) }),
+                    },
+                    busty_store::def_kind::CONST => match res.value_item(*def).cloned() {
+                        Some(item) if !item.is_static => {
+                            let ty = ty_to_meta(item.ty, &published_name);
+                            let value = busty_resolve::const_scalar_value(store, res, item.module, &item.value);
+                            match (ty, value) {
+                                (Some(ty), busty_resolve::ScalarFold::Int(value)) => {
+                                    new_consts.push(busty_meta::MetaConst {
+                                        path,
+                                        ty,
+                                        value: busty_meta::MetaConstVal::Int(value),
+                                    });
+                                }
+                                (Some(ty), busty_resolve::ScalarFold::Bool(value)) => {
+                                    new_consts.push(busty_meta::MetaConst {
+                                        path,
+                                        ty,
+                                        value: busty_meta::MetaConstVal::Bool(value),
+                                    });
+                                }
+                                (Some(ty), busty_resolve::ScalarFold::Unit) => {
+                                    new_consts.push(busty_meta::MetaConst {
+                                        path,
+                                        ty,
+                                        value: busty_meta::MetaConstVal::Unit,
+                                    });
+                                }
+                                _ => index
+                                    .opaque
+                                    .push(busty_meta::MetaOpaque { path, shape: busty_meta::MetaShape::Unspellable }),
+                            }
+                        }
+                        Some(_) => index.opaque.push(busty_meta::MetaOpaque { path, shape: busty_meta::MetaShape::Static }),
+                        None => index.opaque.push(busty_meta::MetaOpaque { path, shape: withheld_shape(res, *def) }),
+                    },
+                    _ => index.opaque.push(busty_meta::MetaOpaque { path, shape: busty_meta::MetaShape::Unspellable }),
+                }
             }
         }
     }
-    out
+    index.structs.extend(new_structs);
+    index.traits.extend(new_traits);
+    index.fns.extend(new_fns);
+    index.consts.extend(new_consts);
+}
+
+/// One struct or enum as the image spells it, under `path`. `None` is a type with
+/// a field the image cannot spell: the caller withholds it by name rather than
+/// writing down a shape the reader could not build.
+fn meta_struct_of<F: Fn(DefId) -> Option<String>>(
+    res: &busty_resolve::Resolution,
+    def: DefId,
+    path: &str,
+    adt_name: &F,
+) -> Option<busty_meta::MetaStruct> {
+    let adt = res.adt(def)?;
+    let mut structure = busty_meta::MetaStruct {
+        path: path.to_owned(),
+        kind: match adt.kind {
+            busty_store::AdtKind::Struct => busty_meta::MetaKind::Struct,
+            busty_store::AdtKind::Enum => busty_meta::MetaKind::Enum,
+        },
+        variants: Vec::new(),
+    };
+    for variant in &adt.variants {
+        let mut fields: Vec<busty_meta::MetaField> = Vec::new();
+        for field in &variant.fields {
+            fields.push(busty_meta::MetaField {
+                name: field.name.clone().unwrap_or_default(),
+                ty: ty_to_meta(field.ty, adt_name)?,
+                public: matches!(field.vis, busty_store::FieldVis::Public),
+            });
+        }
+        structure.variants.push(busty_meta::MetaVariant {
+            name: variant.name.clone(),
+            tuple: variant.tuple,
+            named: variant.named,
+            fields,
+        });
+    }
+    Some(structure)
 }
 
 /// One type as this compiler's metadata image spells it. `None` is a type the
