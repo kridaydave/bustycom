@@ -760,7 +760,7 @@ class WriterInputTest(unittest.TestCase):
                          "the floor the writer wrote is still not what --raise-floors derives")
 
     def test_a_branch_that_hand_edits_the_floor_is_still_refused_by_name(self):
-        """`--writer-input` is the derive job's question and no branch's: a branch that
+        """`--writer-input` is the writer's question and no branch's: a branch that
         moves the floor is refused by the branch rule, which is not reached that way."""
         changes = {"compiler/corpus/floor.tsv": {"base_text": "min_programs\t2\n",
                                                  "head_text": "min_programs\t1\n"}}
@@ -814,6 +814,75 @@ class WorkflowWriterGrantTest(unittest.TestCase):
             text = f.read()
         self.assertIn("--check --base \"$base\" --text $publisher", text,
                       "the grant is computed and not passed to --check")
+
+
+class WriterWorkflowTest(unittest.TestCase):
+    """The writer's trigger, its tree, and its concurrency group, walked from the YAML.
+
+    `selftest` cannot run a `workflow_run` workflow — nothing in this repository can raise
+    the event that starts one — so the properties that made the writer a job of the push
+    run's tail have to be asserted against the file GitHub reads. The two that earn the
+    move are both here: the tree it measures is the sha of the run whose `selftest` passed,
+    and a landing that arrives while it measures queues behind it instead of cancelling it.
+    """
+
+    def read(self, name):
+        with open(os.path.join(ROOT, ".github", "workflows", name), encoding="utf-8") as f:
+            return f.read()
+
+    def section(self, text, start, end):
+        self.assertIn(start, text, "the workflow no longer has %r" % start)
+        return text[text.index(start):text.index(end, text.index(start))]
+
+    def test_the_writer_is_started_by_a_completed_busty_run(self):
+        trigger = self.section(self.read("derive.yml"), "\non:\n", "\nconcurrency:")
+        self.assertIn("workflow_run:", trigger, "the writer is no longer a workflow_run")
+        self.assertIn("workflows: [busty]", trigger, "the writer is not watching the main workflow")
+        self.assertIn("types: [completed]", trigger, "the writer is not waiting for the run to finish")
+
+    def test_only_a_successful_master_push_reaches_it(self):
+        guard = self.section(self.read("derive.yml"), "    if: |", "    runs-on:")
+        for condition in ("workflow_run.conclusion == 'success'",
+                          "workflow_run.event == 'push'",
+                          "workflow_run.head_branch == 'master'"):
+            self.assertIn(condition, guard, "the writer no longer requires %s" % condition)
+        self.assertIn("github.event_name == 'workflow_dispatch'", guard,
+                      "the rehearsal door is not the one other way in")
+
+    def test_the_tree_it_measures_is_the_run_whose_gate_passed(self):
+        text = self.read("derive.yml")
+        self.assertIn("ref: ${{ github.event.workflow_run.head_sha", text,
+                      "the writer no longer checks out the sha of the run that triggered it")
+
+    def test_a_landing_queues_behind_the_measurement_instead_of_cancelling_it(self):
+        # The whole point of the move: `busty` is `busty-${{ github.ref }}` with
+        # `cancel-in-progress: true`, and the writer sat inside it. Keyed on the measured
+        # sha and never cancelling, a second landing waits rather than discards.
+        text = self.read("derive.yml")
+        group = self.section(text, "concurrency:", "\npermissions:")
+        self.assertIn("group: derive-${{ github.event.workflow_run.head_sha", group,
+                      "the group is not keyed on the tree being measured")
+        self.assertIn("cancel-in-progress: false", group,
+                      "a later landing can cancel a measurement again")
+        keys = [line.strip() for line in text.splitlines()
+                if line.strip().startswith("cancel-in-progress:")]
+        self.assertEqual(keys, ["cancel-in-progress: false"],
+                         "the file states a second concurrency key: %s" % keys)
+
+    def test_it_measures_with_the_build_that_run_made(self):
+        text = self.read("derive.yml")
+        self.assertIn("name: busty-build-${{ steps.source.outputs.run }}", text,
+                      "the build is not the triggered run's artifact")
+        self.assertIn("run-id: ${{ steps.source.outputs.run }}", text,
+                      "the build is not fetched from the run that made it")
+        self.assertNotIn("busty-build-${{ github.run_id }}", text,
+                      "the writer is looking for its own run's artifact, which does not exist")
+
+    def test_the_repository_has_exactly_one_writer(self):
+        busty = self.read("busty.yml")
+        self.assertNotIn("\n  derive:\n", busty, "the main workflow still defines a writer")
+        self.assertNotIn("inputs.derive", busty, "a rehearsal input survived the move")
+        self.assertIn("\n  derive:\n", self.read("derive.yml"), "nothing defines the writer")
 
 
 class CorpusCallerTest(unittest.TestCase):

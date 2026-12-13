@@ -78,9 +78,12 @@ slack (`--as-writer` is the only mode that demands an exact count, because it is
 only mode able to make one true). The slack in between is not silent: it is in the
 artifact (`gate.slack`) and in the sentence the README publishes.
 
-**The scoreboard, its block and the rungs have one writer, and it is the push job.**
-The `derive` job of `.github/workflows/busty.yml` runs only on a push to master, only
-after `selftest` is green: it builds `bustc` (the build `selftest` just used), runs the
+**The scoreboard, its block and the rungs have one writer, and a green master push
+starts it.** The `derive` workflow (`.github/workflows/derive.yml`) listens for the
+`completed` event of a `busty` run and runs only when that run was a push to master that
+concluded `success`. It checks out *that run's head sha* — never `master` as it stands
+when the job starts, because the numbers must describe the tree whose `selftest` passed —
+takes the build that run uploaded rather than compiling a second time, runs the
 corpus, raises both floors, writes `conformance/scoreboard.json`, re-renders the
 README block, renders the corpus page's table, and commits those five paths as
 `chore(derived):` — or does nothing when master is already what it measured. That
@@ -94,12 +97,24 @@ of the numbers. The hourly `derived-write.yml` this replaces is gone: a master n
 has pushed to has no new measurement to make, and a second writer was one more thing
 measuring a tree that had moved.
 
+**Why a workflow of its own, and not the push job's last job.** The writer used to be a
+job of `busty`, behind `build` and `selftest`, and `busty`'s concurrency group is
+`busty-${{ github.ref }}` with `cancel-in-progress: true`: a landing that arrived inside
+that window cancelled the measurement behind it. Seven master runs produced two writer
+completions in one night, and the workaround was the manual freeze-and-refresh cycle.
+`derive.yml` has a group keyed on the sha it measures —
+`derive-${{ github.event.workflow_run.head_sha }}` — with `cancel-in-progress: false`, so
+a later landing queues behind a measurement instead of discarding it and two events for
+one tree collapse into one run. `harness/tests/test_derived.py`'s `WriterWorkflowTest`
+walks both workflow files and holds that shape: nothing else can assert it, since no
+test in this repository can raise a `workflow_run`.
+
 **The tree the writer is handed is its input, not its claim.** A landing may add a corpus
 case and nothing else, so until the writer runs, master holds a corpus one over its floor
 and a page one row behind its corpus. Those are the two files the writer's own first steps
 write (`scripts/compiler_corpus.py --write`, `check_derived.py --raise-floors`), and they
 are the only two it is allowed to disagree with: `check_derived.py --writer-input` asks
-that question, and the `derive` job runs it as its first gate. `test_derived`'s whole-tree
+that question, and the `derive` workflow runs it as its first gate. `test_derived`'s whole-tree
 check used to ask such a tree for the publisher's answer instead, so `selftest` went red on
 exactly the masters whose floor needed raising, and `derive` (`needs: [build, selftest]`)
 cannot run on a red `selftest` — the writer that repairs a stale floor was gated behind the
