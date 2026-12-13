@@ -1759,6 +1759,23 @@ pub mod core {
         }
     }
 
+    // `core::panic`'s two unwind markers, and what they are here: names, not a
+    // model of unwinding. proc-macro2 gives its own zero-sized marker the
+    // auto-traits rustc's `proc_macro` types have (`impl UnwindSafe for …`), and
+    // an import or an empty impl is all this crate asks of them.
+    //
+    // There are no blanket impls. rustc's `UnwindSafe` is an auto trait satisfied
+    // by everything but `&mut T` and `UnsafeCell`, so `f::<&u8>` compiles there and
+    // is `E0277` here — a refusal by name where a program is legal, which is the
+    // direction to be wrong in. The opposite (a blanket `impl<T> UnwindSafe for T`)
+    // would compile `catch_unwind(&mut x)`, which rustc refuses; a bound this build
+    // cannot prove is refused rather than answered.
+    pub mod panic {
+        pub trait UnwindSafe {}
+
+        pub trait RefUnwindSafe {}
+    }
+
     // The names a crate reaches through `core` that this build declares elsewhere.
     //
     // rustc's `core` is where `Result` is *declared* and `std` is the re-export;
