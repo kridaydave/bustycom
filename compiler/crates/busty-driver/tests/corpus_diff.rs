@@ -285,30 +285,32 @@ fn first_error_code(output: &str) -> Option<(String, String)> {
     None
 }
 
-#[test]
-fn every_refusal_carries_its_code_and_names_what_it_met() {
-    let corpus = repo_corpus();
-    let entries = refusal_rows(&corpus);
-    // A floor, not an equal count, for the same reason as the program count. What
-    // keeps the table honest is the bijection in `the_refusal_table_names_every_
-    // refusal_once` below: every file in `refusals/` has exactly one row naming it,
-    // so a row cannot vanish with its coverage and a row cannot be stated twice.
-    let minimum = floor(&corpus, "min_refusals");
-    assert!(
-        entries.len() >= minimum,
-        "the refusal table has {} entries and the floor is {minimum}",
-        entries.len()
-    );
-
-    let out = scratch("refusals");
+/// Walk one refusal table and answer with a line per disagreement, each keyed to the
+/// case that earned it.
+///
+/// Every case compiles into its own output directory, and that is what keeps the
+/// answer keyed: with one shared directory a row that stopped refusing wrote its
+/// object, took the `exit` branch, and left the file behind — and every row after it
+/// was then reported as having written that object. One defect became sixteen lines,
+/// all naming the wrong case (BUST-229), and a real regression in one of those rows
+/// would have been invisible underneath. The directory is per case rather than
+/// cleared per case so that no early exit can skip the clearing: attribution has to
+/// survive every branch.
+fn refusal_failures(corpus: &Path, tag: &str) -> Vec<String> {
+    let entries = refusal_rows(corpus);
+    let out = scratch(&format!("refusals-{tag}"));
     let mut failures: Vec<String> = Vec::new();
     for (file, code, phrase) in &entries {
         let source = corpus.join("refusals").join(file);
         assert!(source.exists(), "the refusal table names {file}, which is not in refusals/");
+        // Named for the case, so what this row writes is only ever this row's.
+        let dir = out.join(file);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a scratch directory for this case");
         let output = Command::new(bustc())
             .args(["--crate-name", "refusal", "--edition=2024", "--crate-type", "bin", "--emit=link"])
             .args(["--error-format=json", "--out-dir"])
-            .arg(&out)
+            .arg(&dir)
             .arg(&source)
             .output()
             .expect("bustc runs");
@@ -360,26 +362,81 @@ fn every_refusal_carries_its_code_and_names_what_it_met() {
         // the object files are artifacts too: this build emits one object per item
         // before the link, so a refusal has to leave the output directory empty
         // rather than leave an object behind that a build could pick up.
-        let ours: Vec<String> = std::fs::read_dir(&out)
+        let ours: Vec<String> = std::fs::read_dir(&dir)
             .expect("the output directory")
             .map(|entry| entry.expect("an entry").file_name().to_string_lossy().into_owned())
             .collect();
         if !ours.is_empty() {
             failures.push(format!("{file}: refused and still wrote {ours:?}"));
         }
-        // The next case reads this directory again: clear it, or the artifact
-        // just reported above fails every case that follows it for the same
-        // reason, burying any distinct failure underneath. (This cleanup was
-        // missing: one stray binary — written by a run that linked despite
-        // refusing — made the whole table read as that one failure.)
-        for entry in std::fs::read_dir(&out).expect("the output directory") {
-            let entry = entry.expect("an entry");
-            let _ = std::fs::remove_file(entry.path());
-        }
     }
-    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
-
     let _ = std::fs::remove_dir_all(&out);
+    failures
+}
+
+#[test]
+fn every_refusal_carries_its_code_and_names_what_it_met() {
+    let corpus = repo_corpus();
+    // A floor, not an equal count, for the same reason as the program count. What
+    // keeps the table honest is the bijection in `the_refusal_table_names_every_
+    // refusal_once` below: every file in `refusals/` has exactly one row naming it,
+    // so a row cannot vanish with its coverage and a row cannot be stated twice.
+    let minimum = floor(&corpus, "min_refusals");
+    let entries = refusal_rows(&corpus);
+    assert!(
+        entries.len() >= minimum,
+        "the refusal table has {} entries and the floor is {minimum}",
+        entries.len()
+    );
+    let failures = refusal_failures(&corpus, "corpus");
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+/// A case that writes when it should refuse is reported once, and only as itself.
+///
+/// The fixture is the shape of BUST-229: a case which compiles and writes an object
+/// sits in the middle of sixteen that refuse. Under a shared output directory the
+/// passing row's object was reported against every row after it — sixteen lines, all
+/// naming a case that had done nothing wrong — so this asserts the count and the
+/// name, not just that something failed.
+#[test]
+fn a_case_that_writes_when_it_should_refuse_names_only_itself() {
+    let root = std::env::temp_dir().join("bustc-refusal-attribution");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("refusals")).expect("a fixture corpus");
+    let passes = "zz_passes.rs";
+    std::fs::write(root.join("refusals").join(passes), "fn main() {\n    println!(\"passes\");\n}\n")
+        .expect("a case");
+    let mut table = format!("{passes}\tBUSTY002\ta refusal this case does not meet\n");
+    for index in 0..16 {
+        let name = format!("zz_refuses_{index:02}.rs");
+        std::fs::write(
+            root.join("refusals").join(&name),
+            "fn main() {\n    let x: i32 = \"text\";\n    println!(\"{x}\");\n}\n",
+        )
+        .expect("a case");
+        table.push_str(&format!("{name}\tE0308\tmismatched types\n"));
+    }
+    std::fs::write(root.join("refusals.tsv"), table).expect("a table");
+    let failures = refusal_failures(&root, "attribution");
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(
+        failures.len(),
+        1,
+        "one case stopped refusing and {} lines were reported, so a defect was attributed to rows that did not earn it:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+    assert!(
+        failures[0].starts_with(passes),
+        "the single line names a case that did not earn it: {}",
+        failures[0]
+    );
+    assert!(
+        !failures.iter().any(|line| line.contains("still wrote")),
+        "the passing case's object was blamed on the rows after it:\n{}",
+        failures.join("\n")
+    );
 }
 
 /// Every `E…` code in the table is rustc's, so rustc has to refuse each of those

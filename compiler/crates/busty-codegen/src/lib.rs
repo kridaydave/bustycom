@@ -1622,7 +1622,7 @@ impl LlvmBackend {
         // What a panic unwinding through this frame releases, and the record the
         // walker finds it by. A local whose type has no glue has nothing to
         // release, and a zero-sized one has no storage to point at.
-        let unwind: Vec<(Local, Option<Local>)> = item
+        let unwind: Vec<(Local, Option<Local>, Option<Local>)> = item
             .mir
             .unwind
             .iter()
@@ -1634,14 +1634,14 @@ impl LlvmBackend {
                         None => matches!(ty, Ty::Vec { .. }),
                     }
             })
-            .map(|entry| (entry.local, entry.flag))
+            .map(|entry| (entry.local, entry.flag, entry.from))
             .collect();
         // A release the cleanup runs itself — a vector's `free`, or a box's, which
         // the cleanup calls directly rather than through a type's glue — needs the
         // allocator family declared even when the body never allocates or frees
         // anything: `fn take(b: Box<T>) { panic!("…") }` diverges before its own
         // drop, and the only `free` in that module is the unwind's.
-        let unwind_frees = unwind.iter().any(|(local, flag)| {
+        let unwind_frees = unwind.iter().any(|(local, flag, _)| {
             let ty = item.mir.locals[local.0 as usize];
             flag.is_none() || frees_heap_directly(ty)
         });
@@ -1797,7 +1797,7 @@ impl LlvmBackend {
         }
 
         for def in &glue_defs {
-            let mut glue_temps = TempCounter { next: 0, scratch: Vec::new() };
+            let mut glue_temps = TempCounter { next: 0, scratch: Vec::new(), stem: "g" };
             // Private to this module: one glue function per module that names the
             // type, so two modules emitting the same type never collide at link.
             ir.push_str(&format!(
@@ -1833,7 +1833,7 @@ impl LlvmBackend {
                 "define internal void @{}(ptr noundef %p) {{\n",
                 vtable_drop_symbol(item.prefix, row)
             ));
-            let mut drop_temps = TempCounter { next: 0, scratch: Vec::new() };
+            let mut drop_temps = TempCounter { next: 0, scratch: Vec::new(), stem: "v" };
             let mut body = String::new();
             // A type whose fields own nothing has no glue function to call; the
             // allocation is still the object's to release.
@@ -1905,7 +1905,8 @@ impl LlvmBackend {
                 // address of each droppable local and of the flag that says it is
                 // still there.
                 ir.push_str(&format!(
-                    "%uw.rec = type {{ ptr, ptr, [{} x ptr], [{} x ptr] }}\n",
+                    "%uw.rec = type {{ ptr, ptr, [{} x ptr], [{} x ptr], [{} x ptr] }}\n",
+                    unwind.len(),
                     unwind.len(),
                     unwind.len()
                 ));
@@ -1917,7 +1918,12 @@ impl LlvmBackend {
                 ir.push('\n');
             }
             if !unwind.is_empty() {
-                let mut cleanup = TempCounter::default();
+                // A stem of its own: this function is written into the same module as
+                // the body, and the store-width check cannot tell one function's
+                // `%t7` from another's. Not `u`, which is this function's own label
+                // prefix — a value and a label share one namespace in the text, and
+                // clang rejects `%u0` beside `u0:`.
+                let mut cleanup = TempCounter { next: 0, scratch: Vec::new(), stem: "cl" };
                 let mut body = String::new();
                 emit_unwind_cleanup(item, &unwind, &mut cleanup, &mut body)?;
                 // The record's shape is this module's, so its cleanup is internal
@@ -2044,7 +2050,7 @@ impl LlvmBackend {
         // frame shape.
         if !unwind.is_empty() {
             ir.push_str("  %uwrec = alloca %uw.rec\n");
-            for (index, (local, flag)) in unwind.iter().enumerate() {
+            for (index, (local, flag, from)) in unwind.iter().enumerate() {
                 ir.push_str(&format!(
                     "  %uwv{index} = getelementptr inbounds %uw.rec, ptr %uwrec, i32 0, i32 2, i32 {index}\n"
                 ));
@@ -2060,6 +2066,16 @@ impl LlvmBackend {
                         ir.push_str(&format!("  store i1 false, ptr %l{}\n", flag.0));
                     }
                     None => ir.push_str(&format!("  store ptr null, ptr %uwf{index}\n")),
+                }
+                // A vector a by-value `for` was walking down releases only the tail
+                // it never reached: the address of the count says where that tail
+                // begins, read at the panic rather than here.
+                ir.push_str(&format!(
+                    "  %uwc{index} = getelementptr inbounds %uw.rec, ptr %uwrec, i32 0, i32 4, i32 {index}\n"
+                ));
+                match from {
+                    Some(from) => ir.push_str(&format!("  store ptr %l{}, ptr %uwc{index}\n", from.0)),
+                    None => ir.push_str(&format!("  store ptr null, ptr %uwc{index}\n")),
                 }
             }
             ir.push_str("  %uwprev = load ptr, ptr @busty_unwind_top\n");
@@ -2155,13 +2171,26 @@ impl LlvmBackend {
                         emit_vec_sort(item, base, *elem, &mut temps, &mut ir)?;
                         continue;
                     }
-                    Statement::Clear { base } => {
-                        let (_, len_slot, _, _) = vec_words(item, base, &mut temps, &mut ir)?;
+                    // `v.clear()` releases the live elements and keeps the buffer:
+                    // the capacity is what a `clear`-then-`push` reuses, and only
+                    // the length says how much of the buffer is anyone's.
+                    Statement::Clear { base, from } => {
+                        let (pointer, ty) = place_address(item, base, &mut temps, &mut ir)?;
+                        let Ty::Vec { elem } = ty else {
+                            return Err(format!("a clear of a `{}`, which holds no vector", ty.name()));
+                        };
+                        let cursor = format!("%l{}", from.0);
+                        emit_vec_element_drops(item, elem.ty(), &pointer, Some(&cursor), &mut temps, &mut ir)?;
+                        let (_, len_slot, _) = vec_words_at(&pointer, &mut temps, &mut ir);
                         ir.push_str(&format!("  store i64 0, ptr {len_slot}\n"));
                         continue;
                     }
-                    Statement::DropVec { base } => {
-                        emit_free(item, base, &mut temps, &mut ir)?;
+                    // The end of a vector's life from the binding's cursor on: the
+                    // elements a by-value `for` already took are its binding's, and
+                    // a release a destructor interrupted resumes after itself.
+                    Statement::DropVec { base, from } => {
+                        let cursor = format!("%l{}", from.0);
+                        emit_vec_free_from(item, base, Some(&cursor), &mut temps, &mut ir)?;
                         continue;
                     }
                     Statement::ReleaseVec { base } => {
@@ -3695,8 +3724,12 @@ fn const_dead_locals(item: &CodegenItem<'_>, assigns: &[Option<&Rvalue>]) -> Vec
                     note_place(place, site, &mut uses);
                     note_operand(value, site, &mut uses);
                 }
-                Statement::Drop(place) | Statement::FreeBox(place) | Statement::Clear { base: place } | Statement::DropVec { base: place } | Statement::ReleaseVec { base: place } => {
+                Statement::Drop(place) | Statement::FreeBox(place) | Statement::ReleaseVec { base: place } => {
                     note_place(place, site, &mut uses);
+                }
+                Statement::Clear { base: place, from } | Statement::DropVec { base: place, from } => {
+                    note_place(place, site, &mut uses);
+                    note_operand(&Operand::Copy(*from), site, &mut uses);
                 }
                 Statement::StoreIndex { base, index, value } => {
                     note_place(base, site, &mut uses);
@@ -4076,25 +4109,36 @@ fn escape_c_bytes(bytes: &[u8]) -> String {
     out
 }
 
-#[derive(Default)]
 pub(crate) struct TempCounter {
     next: u32,
     /// Slots a statement needs for itself, emitted in the entry block beside the
     /// locals. A slot declared where it is used would be re-declared on every
     /// execution of an enclosing loop and grow the frame each turn.
     scratch: Vec<String>,
+    /// The stem these names take. A function body uses `t`, and a helper the
+    /// emitter writes beside it — the unwind cleanup — takes a stem of its own,
+    /// because the store-width check reads the module as text: two `%t7`s in one
+    /// module, one a field of a four-byte struct and one a pointer to a word, make
+    /// a legitimately wide store look like a store into the field.
+    stem: &'static str,
+}
+
+impl Default for TempCounter {
+    fn default() -> Self {
+        TempCounter { next: 0, scratch: Vec::new(), stem: "t" }
+    }
 }
 
 impl TempCounter {
     fn next(&mut self) -> String {
-        let name = format!("t{}", self.next);
+        let name = format!("{}{}", self.stem, self.next);
         self.next += 1;
         name
     }
 
     /// A block label: `d{n}`, apart from the MIR blocks' own `b{n}`.
     fn label(&mut self) -> String {
-        let name = format!("d{}", self.next);
+        let name = format!("d{}{}", self.stem, self.next);
         self.next += 1;
         name
     }
@@ -5126,6 +5170,10 @@ fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
         // the payload owns — inside a struct, a tuple or a variant, where the
         // payload has no binding of its own to be dropped at the end of.
         Ty::Option { elem } => needs_glue(item, elem.ty()),
+        // A vector always owns a buffer the allocator has to get back, whatever its
+        // elements are; the live elements' own glue is asked for inside the
+        // release, one element at a time.
+        Ty::Vec { .. } => true,
         // A tuple releases the elements that own something, in order.
         Ty::Tuple(index) => item
             .tuples
@@ -5213,6 +5261,7 @@ fn adt_frees(item: &CodegenItem<'_>, def: DefId, seen: &mut Vec<DefId>) -> bool 
             let frees = match *field {
                 Ty::Box(_) => true,
                 Ty::Adt(inner) => adt_frees(item, inner, seen),
+                Ty::Vec { .. } => true,
                 _ => false,
             };
             if frees {
@@ -5308,6 +5357,11 @@ fn emit_drop(
                 ir.push_str(&format!("  br label %{done}\n{done}:\n"));
             }
         }
+        // A vector held by something else — a struct's field, a tuple's element —
+        // releases its live elements and its buffer where it sits. It has no cursor
+        // of its own: this release is the one a struct's glue runs, and its
+        // progress lives only in this loop.
+        Ty::Vec { elem } => emit_vec_release(item, elem, &pointer, None, temps, ir)?,
         // A struct or an enum: its glue is a function of its own, so a type that
         // contains a box of itself is a call and not a loop.
         Ty::Adt(def) => {
@@ -5434,12 +5488,12 @@ fn emit_adt_glue(
 /// the glue runs, so a `Drop::drop` that panics releases its value once.
 fn emit_unwind_cleanup(
     item: &CodegenItem<'_>,
-    unwind: &[(Local, Option<Local>)],
+    unwind: &[(Local, Option<Local>, Option<Local>)],
     temps: &mut TempCounter,
     ir: &mut String,
 ) -> Result<(), String> {
     ir.push_str("  br label %u0\n");
-    for (index, (local, flag)) in unwind.iter().enumerate() {
+    for (index, (local, flag, from)) in unwind.iter().enumerate() {
         let ty = item.mir.locals[local.0 as usize];
         let next = format!("u{}", index + 1);
         ir.push_str(&format!("u{index}:\n"));
@@ -5462,7 +5516,17 @@ fn emit_unwind_cleanup(
                 ir.push_str(&format!("  br i1 %{held}, label %d{index}, label %{next}\n"));
                 ir.push_str(&format!("d{index}:\n"));
                 ir.push_str(&format!("  store i1 false, ptr %{flag_at}\n"));
-                emit_drop(item, ty, format!("%{address}"), temps, ir)?;
+                // A vector resumes at its own cursor even on the flagged path: the
+                // flag says the buffer is still this binding's, and the cursor says
+                // how much of it an interrupted release already gave back.
+                match ty {
+                    Ty::Vec { elem } => {
+                        let cursor = emit_unwind_cursor(index, from, temps, ir);
+                        emit_vec_element_drops(item, elem.ty(), &format!("%{address}"), cursor.as_deref(), temps, ir)?;
+                        emit_unwind_free(&format!("%{address}"), temps, ir);
+                    }
+                    _ => emit_drop(item, ty, format!("%{address}"), temps, ir)?,
+                }
                 ir.push_str(&format!("  br label %{next}\n"));
             }
             None => {
@@ -5470,20 +5534,64 @@ fn emit_unwind_cleanup(
                 // What keeps that safe is upstream: the plan holds a vector binding
                 // only while the checker's move record says it still owns its
                 // buffer. `free` of a null buffer releases nothing, which is what
-                // an emptied vector's words are.
-                let data_slot = temps.next();
-                ir.push_str(&format!(
-                    "  %{data_slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr %{address}, i32 0, i32 0\n"
-                ));
-                let data = temps.next();
-                ir.push_str(&format!("  %{data} = load ptr, ptr %{data_slot}\n"));
-                ir.push_str(&format!("  call void @free(ptr noundef %{data})\n"));
+                // an emptied vector's words are. The elements are still the
+                // vector's: a panic inside a scope releases the live ones before
+                // the buffer goes, as rustc's unwinder does.
+                let Ty::Vec { elem } = ty else {
+                    return Err(format!("an unwind release of a `{}`, which holds no vector", ty.name()));
+                };
+                let cursor = emit_unwind_cursor(index, from, temps, ir);
+                emit_vec_element_drops(item, elem.ty(), &format!("%{address}"), cursor.as_deref(), temps, ir)?;
+                emit_unwind_free(&format!("%{address}"), temps, ir);
                 ir.push_str(&format!("  br label %{next}\n"));
             }
         }
     }
     ir.push_str(&format!("u{}:\n  ret void\n", unwind.len()));
     Ok(())
+}
+
+/// Where an interrupted release resumes, read from the unwind record: the address
+/// of the release cursor the plan named for this entry, or nothing when the entry
+/// carries no cursor and the release starts at the first element.
+fn emit_unwind_cursor(
+    index: usize,
+    from: &Option<Local>,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Option<String> {
+    let from = (*from)?;
+    let _ = from;
+    let cursor_slot = temps.next();
+    ir.push_str(&format!(
+        "  %{cursor_slot} = getelementptr inbounds %uw.rec, ptr %record, i32 0, i32 4, i32 {index}\n"
+    ));
+    let cursor_at = temps.next();
+    ir.push_str(&format!("  %{cursor_at} = load ptr, ptr %{cursor_slot}\n"));
+    Some(format!("%{cursor_at}"))
+}
+
+/// The buffer of a vector whose elements unwinding has just released: back to the
+/// allocator, and the words with it so a later release finds nothing.
+fn emit_unwind_free(address: &str, temps: &mut TempCounter, ir: &mut String) {
+    let data_slot = temps.next();
+    ir.push_str(&format!(
+        "  %{data_slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {address}, i32 0, i32 0\n"
+    ));
+    let data = temps.next();
+    ir.push_str(&format!("  %{data} = load ptr, ptr %{data_slot}\n"));
+    ir.push_str(&format!("  call void @free(ptr noundef %{data})\n"));
+    ir.push_str(&format!("  store ptr null, ptr %{data_slot}\n"));
+    let len_slot = temps.next();
+    ir.push_str(&format!(
+        "  %{len_slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {address}, i32 0, i32 1\n"
+    ));
+    ir.push_str(&format!("  store i64 0, ptr %{len_slot}\n"));
+    let cap_slot = temps.next();
+    ir.push_str(&format!(
+        "  %{cap_slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {address}, i32 0, i32 2\n"
+    ));
+    ir.push_str(&format!("  store i64 0, ptr %{cap_slot}\n"));
 }
 
 /// One bounds-checked element address: `base[index]` after the check that the
@@ -5589,6 +5697,15 @@ fn vec_words(
     if !matches!(ty, Ty::Vec { .. } | Ty::String) {
         return Err(format!("the words of a `{}`, which is not a vector", ty.name()));
     }
+    let (data, len, cap) = vec_words_at(&pointer, temps, ir);
+    Ok((data.clone(), len, cap, data))
+}
+
+/// The three words of a vector whose header sits at `pointer`: the buffer, the
+/// length and the capacity, each as an address. Codegen reaches a vector by its
+/// place almost every time, and by a pointer alone when the header is a struct's
+/// field and there is no place to name.
+fn vec_words_at(pointer: &str, temps: &mut TempCounter, ir: &mut String) -> (String, String, String) {
     let mut slots = Vec::with_capacity(3);
     for word in 0..3 {
         let slot = temps.next();
@@ -5600,7 +5717,101 @@ fn vec_words(
     let cap = slots.pop().expect("three words");
     let len = slots.pop().expect("three words");
     let data = slots.pop().expect("three words");
-    Ok((data.clone(), len.clone(), cap, data))
+    (data, len, cap)
+}
+
+/// Release a vector whose header sits at `pointer`: the glue of every element from
+/// the release's cursor on, then the buffer back to the allocator.
+///
+/// `cursor` is the address of an i64 holding the first element still the vector's.
+/// It is what keeps a release from giving an element back twice: the elements
+/// before it are a by-value `for`'s bindings, which released them where they were
+/// dropped, and a destructor that panicked left it past itself. `None` starts a
+/// release of its own at the first element.
+fn emit_vec_release(
+    item: &CodegenItem<'_>,
+    elem: ElemTy,
+    pointer: &str,
+    cursor: Option<&str>,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    emit_vec_element_drops(item, elem.ty(), pointer, cursor, temps, ir)?;
+    let (data_slot, len_slot, cap_slot) = vec_words_at(pointer, temps, ir);
+    let data = temps.next();
+    ir.push_str(&format!("  %{data} = load ptr, ptr {data_slot}\n"));
+    ir.push_str(&format!("  call void @free(ptr noundef %{data})\n"));
+    // The words go with the buffer: a second release of this slot — the frame's
+    // unwind walk over a vector whose loop already released it, a drop flag that
+    // says empty — finds nothing to free rather than memory that is somebody else's.
+    // One word at a time, each into its own field: a whole-header store is 24 bytes
+    // through a name the store-width check reads as one field of it.
+    ir.push_str(&format!("  store ptr null, ptr {data_slot}\n"));
+    ir.push_str(&format!("  store i64 0, ptr {len_slot}\n"));
+    ir.push_str(&format!("  store i64 0, ptr {cap_slot}\n"));
+    Ok(())
+}
+
+/// The live elements' glue, from the release's cursor on, read at the vector's
+/// words. One IR loop: the element type is a struct or an enum with glue of its
+/// own, or a box, and the loop is the only place that knows how many there are.
+///
+/// The cursor is advanced **before** an element's glue runs, which is the whole
+/// reason it is a word in the frame and not a loop variable: a destructor that
+/// panics counts as having released its element, so the walk that resumes this
+/// release at the panic — the frame's unwind cleanup, which reads the same word —
+/// starts at the element after it. Advancing afterwards would give that element a
+/// second drop, and its payload a second `free`.
+fn emit_vec_element_drops(
+    item: &CodegenItem<'_>,
+    elem_ty: Ty,
+    pointer: &str,
+    cursor: Option<&str>,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    if !needs_glue(item, elem_ty) {
+        return Ok(());
+    }
+    let (data_slot, len_slot, _) = vec_words_at(pointer, temps, ir);
+    let len = temps.next();
+    ir.push_str(&format!("  %{len} = load i64, ptr {len_slot}\n"));
+    let data = temps.next();
+    ir.push_str(&format!("  %{data} = load ptr, ptr {data_slot}\n"));
+    let cursor = match cursor {
+        Some(cursor) => cursor.to_owned(),
+        None => {
+            let slot = temps.slot("i64");
+            ir.push_str(&format!("  store i64 0, ptr %{slot}\n"));
+            format!("%{slot}")
+        }
+    };
+    let head = temps.next();
+    let body = temps.next();
+    let done = temps.next();
+    ir.push_str(&format!("  br label %{head}\n{head}:\n"));
+    let at = temps.next();
+    ir.push_str(&format!("  %{at} = load i64, ptr {cursor}\n"));
+    let has = temps.next();
+    ir.push_str(&format!("  %{has} = icmp ult i64 %{at}, %{len}\n"));
+    ir.push_str(&format!("  br i1 %{has}, label %{body}, label %{done}\n{body}:\n"));
+    // A zero-sized element has no address of its own: every one of them sits at the
+    // buffer, and its glue never reads a field.
+    let element = match item.llvm(elem_ty).as_str() {
+        "void" => format!("%{data}"),
+        shape => {
+            let address = temps.next();
+            ir.push_str(&format!("  %{address} = getelementptr inbounds {shape}, ptr %{data}, i64 %{at}\n"));
+            format!("%{address}")
+        }
+    };
+    let next = temps.next();
+    ir.push_str(&format!("  %{next} = add i64 %{at}, 1\n"));
+    ir.push_str(&format!("  store i64 %{next}, ptr {cursor}\n"));
+    emit_drop(item, elem_ty, element, temps, ir)?;
+    ir.push_str(&format!("  br label %{head}\n"));
+    ir.push_str(&format!("{done}:\n"));
+    Ok(())
 }
 
 /// `v.push(x)`: the value goes at the length, and when the length has caught the
@@ -6472,6 +6683,23 @@ fn emit_free(
     ir.push_str(&format!("  call void @free(ptr noundef %{data})\n"));
     ir.push_str(&format!("  store {} zeroinitializer, ptr {pointer}\n", item.llvm(ty)));
     Ok(())
+}
+
+/// The end of a vector's life, from the release's cursor on. A `String` has no
+/// elements and is only a buffer, which the runtime frees.
+fn emit_vec_free_from(
+    item: &CodegenItem<'_>,
+    base: &Place,
+    cursor: Option<&str>,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let (pointer, ty) = place_address(item, base, temps, ir)?;
+    match ty {
+        Ty::Vec { elem } => emit_vec_release(item, elem, &pointer, cursor, temps, ir),
+        Ty::String => emit_free(item, base, temps, ir),
+        other => Err(format!("a free of a `{}`, which holds no vector", other.name())),
+    }
 }
 
 /// The byte count one allocation of `count` elements takes, with the check that it
@@ -9313,7 +9541,7 @@ mod tests {
         let mut mir = MirBody {
             owner: 0,
             ret: Ty::Unit,
-            locals: vec![Ty::Vec { elem }],
+            locals: vec![Ty::Vec { elem }, Ty::Int(IntTy::Usize)],
             params: 0,
             blocks: Vec::new(),
             literals: Vec::new(),
@@ -9325,7 +9553,13 @@ mod tests {
             base: Place { local: Local(0), projections: Vec::new() },
             value: Operand::Int(7, Ty::Int(IntTy::I64)),
         });
-        block.statements.push(Statement::DropVec { base: Place { local: Local(0), projections: Vec::new() } });
+        // The release's cursor: the first element still the vector's, which a
+        // release this test does not interrupt leaves at 0.
+        block.statements.push(Statement::Assign(Local(1), Rvalue::Use(Operand::Int(0, Ty::Int(IntTy::Usize)))));
+        block.statements.push(Statement::DropVec {
+            base: Place { local: Local(0), projections: Vec::new() },
+            from: Local(1),
+        });
         block.terminator = Some(Terminator::Return(None));
         mir.blocks.push(block);
         mir
