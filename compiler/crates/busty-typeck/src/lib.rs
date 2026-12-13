@@ -23149,6 +23149,17 @@ impl Finalize<'_> {
             Ty::RawPtr { elem, mutable } => Ty::RawPtr { elem: self.resolve_elem(elem), mutable },
             Ty::OptRef { elem, mutable } => Ty::OptRef { elem: self.resolve_elem(elem), mutable },
             Ty::Option { elem } => Ty::Option { elem: self.resolve_elem(elem) },
+            // An instantiation built while its arguments were still open is the
+            // settled one's twin: a call's `Rows<Vec<?0>>` and the `Rows<Vec<i64>>`
+            // the body holds are one type, and answering both left two defs for it —
+            // a value of one passed to a parameter of the other, which the LLVM
+            // assembler rejects (`%adt1013` beside `%adt1014`) while the native
+            // encoder, which types nothing, let through. The settled arguments name
+            // the instance a body finalised with actually holds.
+            Ty::Adt(def) => match self.settled_instance(def) {
+                Some(settled) => Ty::Adt(settled),
+                None => ty,
+            },
             Ty::IntVar(_) => Ty::Int(IntTy::I32),
             Ty::FloatVar(_) => Ty::Float(busty_store::FloatTy::F64),
             Ty::GenVar(index) => {
@@ -23334,15 +23345,30 @@ impl Finalize<'_> {
 
     /// One element after inference: a bound variable's type, or rustc's fallback
     /// for a variable nothing settled.
+    /// The instantiation a def names once its arguments are settled, when the row
+    /// it was built at still holds an open one. A def whose arguments are already
+    /// settled — or a template with no instance row — is answered unchanged.
+    fn settled_instance(&mut self, def: DefId) -> Option<DefId> {
+        let row = self.res.instance(def).cloned()?;
+        if row.args.is_empty() {
+            return Some(def);
+        }
+        let settled: Vec<Ty> = row.args.iter().map(|arg| self.resolve(*arg)).collect();
+        if settled.iter().copied().eq(row.args.iter().copied()) {
+            return Some(def);
+        }
+        self.res.instantiate(self.store, row.template, &settled)
+    }
+
     fn resolve_elem(&mut self, elem: ElemTy) -> ElemTy {
-        // An element that is still an open generic argument settles on what
-        // unification bound it to, and one nothing bound is E0282 through the
-        // same path a bare `T` takes — the diagnostic and its per-variable dedup
-        // live in `resolve`, so a `Vec<T>` with no argument to read `T` from is
-        // reported once and refused rather than compiled against a guess.
-        if let ElemTy::GenVar(var) = elem {
-            let settled = self.resolve(Ty::GenVar(var));
-            return ElemTy::of(settled).unwrap_or(elem);
+        // An element that is itself a type — a tuple row, an instantiation, an
+        // associated type, an open generic argument — settles through `resolve`, so
+        // the finalisation reaches inside a container: `Option<Wrap<?0>>` holds the
+        // settled `Wrap<i64>` rather than the twin built while `?0` was open. An
+        // open argument nothing bound is E0282 through the same path a bare `T`
+        // takes, because the diagnostic and its per-variable dedup live there.
+        if matches!(elem, ElemTy::Adt(_) | ElemTy::Tuple(_) | ElemTy::Assoc(_) | ElemTy::GenVar(_)) {
+            return ElemTy::of(self.resolve(elem.ty())).unwrap_or(elem);
         }
         let fallback = match elem {
             ElemTy::FloatVar(_) => ElemTy::Float(FloatTy::F64),
