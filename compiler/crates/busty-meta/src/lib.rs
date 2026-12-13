@@ -265,6 +265,9 @@ pub enum MetaShape {
     /// name a dependent may reach, and this image publishes modules only where the
     /// declaration itself is public.
     Module,
+    /// An item another crate declares and this one re-exports: the declaration is
+    /// not in this crate, so this image has no record of it to publish.
+    Foreign,
 }
 
 impl MetaShape {
@@ -276,6 +279,7 @@ impl MetaShape {
             MetaShape::TypeAlias => "alias",
             MetaShape::Static => "static",
             MetaShape::Module => "module",
+            MetaShape::Foreign => "foreign",
         }
     }
 
@@ -286,6 +290,7 @@ impl MetaShape {
             "alias" => Some(MetaShape::TypeAlias),
             "static" => Some(MetaShape::Static),
             "module" => Some(MetaShape::Module),
+            "foreign" => Some(MetaShape::Foreign),
             _ => None,
         }
     }
@@ -304,6 +309,9 @@ impl MetaShape {
             }
             MetaShape::Module => {
                 "a module a `pub use` re-exported out of a private module, and this build's metadata image publishes modules only where the declaration itself is public"
+            }
+            MetaShape::Foreign => {
+                "an item another crate declares and this one re-exports, and this build's metadata image carries no other crate's items"
             }
         }
     }

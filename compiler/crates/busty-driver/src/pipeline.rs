@@ -4722,10 +4722,18 @@ fn publish_reexports(
             let path = path.join("::");
             // A re-exported module: the path the `pub use` gave it walks to the same
             // module, so a dependent's `use dep::sub::…` reaches it — when that
-            // module is itself published.
+            // module is this crate's and published. A module of *another* crate's
+            // image has no path in this image (`leaf::sub` would name a module the
+            // emitted crate does not contain), and neither has one a `pub use`
+            // reached through a private module of this one; both are withheld.
             if let Some(module) = reexport.module {
+                // Once, not once per publishing pass.
+                if kind_first {
+                    continue;
+                }
                 let inner = module_paths.get(module as usize).cloned().flatten();
-                match inner.filter(|inner| !inner.is_empty() && public_module[module as usize]) {
+                let foreign = res.extern_image_of(module).is_some();
+                match inner.filter(|inner| !inner.is_empty() && public_module[module as usize] && !foreign) {
                     Some(inner) => {
                         index.reexports.push(busty_meta::MetaReexport { path: path.clone(), target: inner.join("::") })
                     }
@@ -4734,9 +4742,6 @@ fn publish_reexports(
                 continue;
             }
             for def in &reexport.defs {
-                if shipped_def(store, preludes, *def) {
-                    continue;
-                }
                 // One copy per item: a `use a::{B, C}` re-exports two names through
                 // one leaf, and each record below owns the path it writes.
                 let path = path.clone();
@@ -4746,6 +4751,15 @@ fn publish_reexports(
                     busty_store::def_kind::STRUCT | busty_store::def_kind::ENUM | busty_store::def_kind::TRAIT
                 );
                 if is_type != kind_first {
+                    continue;
+                }
+                if shipped_def(store, preludes, *def) {
+                    // A `pub use` of **another crate's** item (or of the compiler's own
+                    // surface): the def row is foreign, so there is no declaration in
+                    // this crate to publish and no record in this image to point at.
+                    // Withheld by name, because the crate does export it — dropping it
+                    // left a dependent with `E0432` for a name rustc resolves.
+                    index.opaque.push(busty_meta::MetaOpaque { path, shape: busty_meta::MetaShape::Foreign });
                     continue;
                 }
                 // The path the crate itself knows the item by, when that path is
