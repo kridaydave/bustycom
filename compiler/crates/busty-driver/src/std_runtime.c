@@ -511,7 +511,18 @@ static const char *busty_spec_digits(uint64_t magnitude, const busty_spec *spec,
  * A radix other than ten never reaches here: `{:x}` and `{:e}` cannot be written
  * together, and radix is ten for every exponent form rustc spells. */
 static const char *busty_spec_integer_exp(uint64_t magnitude, int negative, const busty_spec *spec, size_t *out_len) {
-    char digits[24];
+    /* The mantissa is the format's to size, not this function's. A precision
+     * names how many digits follow the point, rustc reads one up to `u16::MAX`,
+     * and `{:.22e}` of 7 is twenty-two zeros and the `e` — so the room comes
+     * from the spec, exactly as `busty_spec_float` sizes its body. Two arrays
+     * sized by a constant the caller could exceed are what made `{:.40e}` print
+     * `7.000…0007.0000000e0` from a smashed frame and `{:.22e}` abort: a wrong
+     * value and an out-of-bounds write in one, on the surface where a green gate
+     * cannot see either. */
+    size_t room = spec->precision > 0 ? (size_t)spec->precision + 48 : 64;
+    char *buffer = (char *)busty_std_alloc(room * 2);
+    char *digits = buffer;
+    char *body = buffer + room;
     size_t ndigits = 0;
     if (magnitude == 0) {
         digits[ndigits++] = '0';
@@ -584,7 +595,6 @@ static const char *busty_spec_integer_exp(uint64_t magnitude, int negative, cons
             ndigits--;
         }
     }
-    char body[40];
     size_t at = 0;
     body[at++] = digits[0];
     if (ndigits > 1) {
@@ -602,7 +612,9 @@ static const char *busty_spec_integer_exp(uint64_t magnitude, int negative, cons
     } else if (spec->sign == 1) {
         prefix[prefix_len++] = '+';
     }
-    return busty_spec_pad(prefix, prefix_len, body, at, prefix_len + at, spec, 1, 1, out_len);
+    const char *answer = busty_spec_pad(prefix, prefix_len, body, at, prefix_len + at, spec, 1, 1, out_len);
+    free(buffer);
+    return answer;
 }
 
 /* A whole number at the placeholder's flags: `magnitude` with `negative` its
