@@ -1,0 +1,10 @@
+[package]
+name = "include_expression"
+version = "0.0.0"
+edition = "2024"
+
+[[bin]]
+name = "include_expression"
+path = "src/main.rs"
+
+[workspace]

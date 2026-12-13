@@ -1,0 +1,10 @@
+[package]
+name = "include_bytes_positions"
+version = "0.0.0"
+edition = "2024"
+
+[[bin]]
+name = "include_bytes_positions"
+path = "src/main.rs"
+
+[workspace]

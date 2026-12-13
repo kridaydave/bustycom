@@ -1,0 +1,10 @@
+[package]
+name = "include_bytes_static_slice_refused"
+version = "0.0.0"
+edition = "2024"
+
+[[bin]]
+name = "include_bytes_static_slice_refused"
+path = "src/main.rs"
+
+[workspace]
