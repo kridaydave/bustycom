@@ -1171,6 +1171,10 @@ pub struct Resolution {
     /// that is still open before this point may yet be bound; after it, an
     /// instantiation that still carries one is one nothing binds.
     pub impls_read: bool,
+    /// Where a declaration-time instantiation was written: the field or the
+    /// signature that named it, so a refusal about it can point there once the
+    /// impls are in and the answer is known.
+    pub pending_sites: HashMap<DefId, Span>,
     /// The standard library items this build implements itself, by the path the
     /// prelude declares them at.
     pub builtin: Builtins,
@@ -7282,6 +7286,7 @@ pub fn register(
         stuck_projection: None,
         pending_layouts: Vec::new(),
         impls_read: false,
+        pending_sites: HashMap::new(),
         builtin: Builtins::default(),
         extern_symbols: Vec::new(),
         ambiguous: Vec::new(),
@@ -7876,6 +7881,26 @@ pub fn register(
     res.impls_read = true;
     for (clone, template, args) in std::mem::take(&mut res.pending_layouts) {
         let Some(adt) = res.adt(template).cloned() else { continue };
+        let site = res.pending_sites.get(&clone).copied().unwrap_or(Span::DUMMY);
+        // The template's bounds are obligations here exactly as they are at a
+        // call: `Holder<u64>` written as a signature names an instantiation whose
+        // argument does not implement `Sealed`, and rustc answers `E0277` at the
+        // place it was written rather than at the projection that cannot settle.
+        let params = res.params(template).to_vec();
+        let broken = res.broken_bounds(template, &args).into_iter().find(|(arg, bound, _)| {
+            let copy = res.trait_of(*bound).is_some_and(|decl| decl.builtin && decl.name == "Copy");
+            !copy || !res.copy_holds(store, *arg)
+        });
+        if let Some((arg, bound, bound_args)) = broken {
+            let trait_name = res.bound_name(bound, &bound_args, &params);
+            let arg_name = res.ty_name(arg);
+            diags.error(
+                Code::TRAIT_NOT_IMPLEMENTED,
+                site,
+                format!("the trait bound `{arg_name}: {trait_name}` is not satisfied"),
+            );
+            continue;
+        }
         let mut variants = Vec::with_capacity(adt.variants.len());
         for variant in &adt.variants {
             let mut fields = Vec::with_capacity(variant.fields.len());
@@ -7898,10 +7923,17 @@ pub fn register(
             variants.push(VariantDef { fields, ..variant.clone() });
         }
         let repaired = AdtDef { variants, ..adt };
-        if repaired.variants.iter().any(|variant| variant.fields.iter().any(|field| names_projection(store, &res, field.ty))) {
+        // The span is the field's, not the instantiation's: a refusal that cannot
+        // say where it happens sends a reader to the whole file.
+        if let Some(_unbound) = repaired
+            .variants
+            .iter()
+            .flat_map(|variant| variant.fields.iter())
+            .find(|field| names_projection(store, &res, field.ty))
+        {
             diags.error(
                 Code::UNSUPPORTED,
-                Span::DUMMY,
+                site,
                 format!(
                     "an instantiation of `{}` whose field is an associated type nothing binds: no impl in scope settles the projection, and this build refuses rather than read an open type as its width",
                     repaired.name
@@ -10220,11 +10252,59 @@ fn len_intrinsic(
     let Some(ty) = ty_of(store, res, module, ty_src, &scope, "a `size_of` in an array length", span, &mut scratch) else {
         return Err(LenMiss::Refused(format!("the size of `{}`, a type this build does not lay out here", ty_src.spelling())));
     };
+    // A length folded here runs while the declarations are being read, and a
+    // type's layout is laid out after them: a template and every instantiation of
+    // it have no row yet, and `size_of` answers an absent row with zero. Refused
+    // rather than folded, because `[u8; size_of::<Holder<u8>>()]` would then be a
+    // zero-length array this build accepted and rustc sized at eight.
+    if !layout_is_known(res, store, ty) {
+        // The length is foldable exactly when the type's layout is: one that names
+        // no projection can be laid out here, from its own fields, and one that
+        // names one is refused below rather than folded from the zero an absent
+        // row reads as.
+        if !names_projection(store, res, ty) {
+            let adts: Vec<(DefId, AdtDef)> = res.adts.iter().cloned().collect();
+            let mut done: Vec<(DefId, AdtLayout)> = Vec::new();
+            let mut state: HashMap<DefId, Visit> = HashMap::new();
+            let mut scratch = Diags::new();
+            if let Ty::Adt(def) = ty {
+                let _ = layout_of(def, &adts, &mut done, &mut state, &mut scratch, &store.tuples);
+            }
+            for (def, layout) in done {
+                if res.layouts.get(def).is_none() {
+                    res.layouts.push(def, layout);
+                }
+            }
+        }
+    }
+    if !layout_is_known(res, store, ty) {
+        return Err(LenMiss::Refused(format!(
+            "the size of `{}`, a type whose layout is not laid out before this length is folded",
+            ty_src.spelling()
+        )));
+    }
     let folded = match name {
         "align_of" => busty_store::align_of(ty, &res.layouts, &store.tuples),
         _ => busty_store::size_of(ty, &res.layouts, &store.tuples),
     };
     Ok(LenVal::Int(folded as i128))
+}
+
+/// Whether `ty`'s layout is in the table, so that a fold of it is an answer
+/// rather than the zero an absent row reads as. An open application has no row by
+/// construction, and an aggregate is only as known as its members.
+fn layout_is_known(res: &Resolution, store: &Store, ty: Ty) -> bool {
+    match ty {
+        Ty::Adt(def) => res.layouts.get(def).is_some(),
+        Ty::App(_) | Ty::Assoc(_) | Ty::AssocRef { .. } | Ty::Param(_) | Ty::ParamRef { .. } => false,
+        Ty::Array { elem, .. } => layout_is_known(res, store, elem.ty()),
+        Ty::Option { elem } => layout_is_known(res, store, elem.ty()),
+        Ty::Tuple(index) => match store.tuple_of(index) {
+            Some(members) => members.iter().all(|member| layout_is_known(res, store, *member)),
+            None => true,
+        },
+        _ => true,
+    }
 }
 
 /// A path in a length expression: a module-level `const` (`TAIL_BYTES`,
@@ -10759,6 +10839,10 @@ fn ty_of(
             }
             match res.instantiate(store, def, &concrete) {
                 Some(clone) => {
+                    // A declaration names an instantiation before the impls that
+                    // answer for it are read; the site is kept so the bound that
+                    // breaks can be reported there once they are.
+                    res.pending_sites.insert(clone, span);
                     // Substitution composes, so the bound is measured on the
                     // instance: `Pair<[i64; 40000]>` is 80000 elements although
                     // every length in the source is small.
