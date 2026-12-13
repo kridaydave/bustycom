@@ -1738,6 +1738,24 @@ int main(void) {
     long list[3] = { 0, 0, 0 };
     long size = (long)sizeof(long);
 
+    /* The node's shape, as numbers: the value's own bytes at the node's address,
+     * then the two links at the size rounded up to eight. These are the figures
+     * codegen agrees with — it passes the value's *size* and nothing else — so a
+     * stride rounded to sixteen, or a node allocated one link short, fails here
+     * before anything walks a chain and passes a stride test that only reads the
+     * public entry points. */
+    list_want((long)busty_list_next_at(1), 8, "the link offset of a one-byte value");
+    list_want((long)busty_list_node_bytes(1), 24, "the node size of a one-byte value");
+    list_want((long)busty_list_next_at(8), 8, "the link offset of an eight-byte value");
+    list_want((long)busty_list_node_bytes(8), 24, "the node size of an eight-byte value");
+    list_want((long)busty_list_next_at(9), 16, "the link offset of a nine-byte value");
+    list_want((long)busty_list_node_bytes(9), 32, "the node size of a nine-byte value");
+    list_want((long)busty_list_next_at(24), 24, "the link offset of a three-word value");
+    list_want((long)busty_list_node_bytes(24), 40, "the node size of a three-word value");
+    /* A value wider than a word is where a stride of `size` alone and a stride of
+     * `align8(size)` differ by nothing — both are 24 here — so the nine-byte case
+     * above is the one that pins the rounding. */
+
     /* push_back appends: the walk is the push order. */
     for (long i = 1; i <= 3; i++) {
         long value = i;
