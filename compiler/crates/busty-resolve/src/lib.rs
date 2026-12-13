@@ -5012,6 +5012,124 @@ pub fn builtin_trait_required(name: &str) -> &'static [&'static str] {
     }
 }
 
+/// Whether a shape reads a projection — `Self::Output`, `Self::Item`.
+///
+/// A projection is answered by the binding an instantiation supplies, and this
+/// build answers it without regard to the trait's own arguments: `impl Add2<u8>`
+/// and `impl Add2<i64>` both bind `Output`, and substituting `Self::Output` with
+/// either one resolves to whichever row was read first. Comparing an impl against
+/// that answer would refuse the impl that bound the other type, so a piece that
+/// reads a projection is not compared at all.
+fn mentions_projection(store: &Store, ty: Ty) -> bool {
+    let elem = |elem: ElemTy| match elem {
+        ElemTy::Assoc(_) => true,
+        ElemTy::Adt(def) => mentions_projection(store, Ty::Adt(def)),
+        ElemTy::Tuple(id) => store
+            .tuples
+            .get(id as usize)
+            .is_some_and(|parts| parts.iter().any(|part| mentions_projection(store, *part))),
+        _ => false,
+    };
+    match ty {
+        Ty::Assoc(_) | Ty::AssocRef { .. } => true,
+        Ty::Option { elem: inner } | Ty::Vec { elem: inner } => elem(inner),
+        Ty::Slice { elem: inner, .. } | Ty::Array { elem: inner, .. } | Ty::OptRef { elem: inner, .. } => elem(inner),
+        Ty::Tuple(id) => store
+            .tuples
+            .get(id as usize)
+            .is_some_and(|parts| parts.iter().any(|part| mentions_projection(store, *part))),
+        Ty::Ref { def, .. } => mentions_projection(store, Ty::Adt(def)),
+        _ => false,
+    }
+}
+
+/// Whether a shape names only types the trait's side and the impl's side spell the
+/// same way: no parameter, no projection, no still-open application.
+///
+/// `Iterator::next`'s return is `Option<Self::Item>` on the trait and
+/// `Option<u8>` in the impl, and the two are the same type only once the block's
+/// `type Item` resolves — which this comparison does not do, so the piece is
+/// skipped rather than refused on a spelling difference.
+fn comparable_shape(store: &Store, res: &Resolution, ty: Ty) -> bool {
+    let elem = |elem: ElemTy| match elem {
+        ElemTy::Bool | ElemTy::Char | ElemTy::Int(_) | ElemTy::Float(_) | ElemTy::Str | ElemTy::Bytes => true,
+        ElemTy::Adt(def) => comparable_shape(store, res, Ty::Adt(def)),
+        ElemTy::Tuple(id) => store
+            .tuples
+            .get(id as usize)
+            .is_some_and(|parts| parts.iter().all(|part| comparable_shape(store, res, *part))),
+        // `Option<Self::Item>` in a trait signature: the binding the impl supplies
+        // is what makes it `Option<u8>`, and that selection is not done here.
+        ElemTy::Assoc(_) | ElemTy::Param(_) | ElemTy::IntVar(_) | ElemTy::FloatVar(_) => false,
+    };
+    match ty {
+        Ty::Param(_) | Ty::ParamRef { .. } | Ty::GenVar(_) | Ty::GenRef { .. } => false,
+        Ty::App(_) | Ty::AppRef { .. } | Ty::Assoc(_) | Ty::AssocRef { .. } => false,
+        Ty::Ref { def, .. } => res.shape(Ty::Adt(def)).map(|(_, args)| args.iter().all(|arg| comparable_shape(store, res, *arg))).unwrap_or(true),
+        Ty::Option { elem: inner } | Ty::Vec { elem: inner } => elem(inner),
+        Ty::Slice { elem: inner, .. } | Ty::Array { elem: inner, .. } | Ty::OptRef { elem: inner, .. } => elem(inner),
+        Ty::Tuple(id) => store.tuples.get(id as usize).is_some_and(|parts| parts.iter().all(|part| comparable_shape(store, res, *part))),
+        _ => res.is_closed(ty),
+    }
+}
+
+/// The receiver a method asks for, in words, for a diagnostic that names what the
+/// impl should have written: `self`, `&self` or `&mut self`.
+fn receiver_word(kind: ReceiverKind) -> &'static str {
+    match kind {
+        ReceiverKind::Value => "self",
+        ReceiverKind::Ref => "&self",
+        ReceiverKind::MutRef => "&mut self",
+    }
+}
+
+/// The signature an impl of `decl` must give `method`: its receiver shape, its
+/// parameters (the receiver's own excluded, as [`TraitMethod`] carries them) and
+/// its return, in the trait's scope.
+///
+/// A required member's shape is the declaration's own, so nothing is guessed. A
+/// provided member's is rustc's, written out here for the ones whose types this
+/// build has — the rest answer `None`: an adapter whose return is `Map<Self, F>`,
+/// `hash_one`'s generic argument, `clone_into`'s `Self::Owned`, and the comparator
+/// shapes that take a closure are members whose signature this build cannot name,
+/// and comparing an override against a guess would refuse code rustc accepts.
+fn trait_member_signature(
+    store: &mut Store,
+    res: &mut Resolution,
+    decl: &TraitDef,
+    method: &str,
+) -> Option<(Option<ReceiverKind>, Vec<Ty>, Ty)> {
+    if let Some(declared) = decl.methods.iter().find(|declared| declared.name == method) {
+        return Some((declared.receiver, declared.params.clone(), declared.ret));
+    }
+    // `&self`/`&mut self`/`self` in the trait's own scope: parameter 0 is `Self`.
+    let self_ref = |mutable: bool| Ty::ParamRef { index: 0, mutable };
+    let self_ty = Ty::Param(0);
+    let shape = match (decl.name.as_str(), method) {
+        ("Clone", "clone_from") => (Some(ReceiverKind::MutRef), vec![self_ref(false)], Ty::Unit),
+        ("PartialEq", "ne") => (Some(ReceiverKind::Ref), vec![self_ref(false)], Ty::Bool),
+        ("Ord", "max" | "min") => (Some(ReceiverKind::Value), vec![self_ty], self_ty),
+        ("Ord", "clamp") => (Some(ReceiverKind::Value), vec![self_ty, self_ty], self_ty),
+        ("ToString", "to_string") => (Some(ReceiverKind::Ref), Vec::new(), Ty::String),
+        ("Iterator", "count") => (Some(ReceiverKind::Value), Vec::new(), Ty::Int(IntTy::Usize)),
+        ("Iterator", "size_hint") => {
+            let count = Ty::Int(IntTy::Usize);
+            let upper = Ty::Option { elem: ElemTy::Int(IntTy::Usize) };
+            let bounds = store.intern_tuple(&[count, upper]);
+            (Some(ReceiverKind::Ref), Vec::new(), Ty::Tuple(bounds))
+        }
+        ("Hasher", "write_u128") => (Some(ReceiverKind::MutRef), vec![Ty::Int(IntTy::U128)], Ty::Unit),
+        ("Hasher", "write_i128") => (Some(ReceiverKind::MutRef), vec![Ty::Int(IntTy::I128)], Ty::Unit),
+        ("PartialOrd", "partial_cmp") => {
+            let ordering = ["core".to_owned(), "cmp".to_owned(), "Ordering".to_owned()];
+            let def = res.item_path(store, CRATE_ROOT, &ordering, false, Namespace::Type, Span::DUMMY).ok()?;
+            (Some(ReceiverKind::Ref), vec![self_ref(false)], Ty::Option { elem: ElemTy::Adt(def) })
+        }
+        _ => return None,
+    };
+    Some(shape)
+}
+
 /// Every name rustc accepts inside an `impl` of `name` that this build's own
 /// declaration of the trait does not list.
 ///
@@ -8677,7 +8795,14 @@ pub fn register(
                 match res.subst_ty(store, field.ty, &args) {
                     Some(ty) => fields.push(FieldDef { ty, ..field.clone() }),
                     None => {
-                        diags.error(
+// Unreachable from a program, and kept as a guard. Every route to a
+                        // projection that survives substitution either fails the template's bound
+                        // first — `Holder<u64>` with no `Sealed` impl is `E0277` at the
+                        // instantiation — or has an impl that binds the name, which settles it.
+                        // A corpus row asserting this sentence would need a program that satisfies
+                        // the bound without binding the projection, and there is none; the guard is
+                        // what makes that a refusal rather than a size read from an open type.
+                                                diags.error(
                             Code::UNSUPPORTED,
                             field.span,
                             format!(
@@ -8700,7 +8825,14 @@ pub fn register(
             .flat_map(|variant| variant.fields.iter())
             .find(|field| names_projection(store, &res, field.ty))
         {
-            diags.error(
+// Unreachable from a program, and kept as a guard. Every route to a
+            // projection that survives substitution either fails the template's bound
+            // first — `Holder<u64>` with no `Sealed` impl is `E0277` at the
+            // instantiation — or has an impl that binds the name, which settles it.
+            // A corpus row asserting this sentence would need a program that satisfies
+            // the bound without binding the projection, and there is none; the guard is
+            // what makes that a refusal rather than a size read from an open type.
+                        diags.error(
                 Code::UNSUPPORTED,
                 site,
                 format!(
@@ -11413,6 +11545,12 @@ fn len_intrinsic(
             }
         }
     }
+    // Unreachable from a program, kept as a guard: the length is only folded for a
+    // type whose layout is laid out on demand above, and that path is taken unless
+    // the type names a projection — which needs either an impl that binds it (the
+    // layout is then real) or a bound that fails first (`E0277`). A `phrase` row
+    // has no program to assert it; the guard is what keeps the alternative from
+    // being the width an open type reads as.
     if !layout_is_known(res, store, ty) {
         return Err(LenMiss::Refused(format!(
             "the size of `{}`, a type whose layout is not laid out before this length is folded",
@@ -12265,6 +12403,13 @@ pub fn report_instantiation_failure(store: &Store, res: &mut Resolution, templat
     }
     res.reported_instantiation = Some(template);
     if let Some(stuck) = res.stuck_projection.take() {
+// Unreachable from a program, and kept as a guard. Every route to a
+// projection that survives substitution either fails the template's bound
+// first — `Holder<u64>` with no `Sealed` impl is `E0277` at the
+// instantiation — or has an impl that binds the name, which settles it.
+// A corpus row asserting this sentence would need a program that satisfies
+// the bound without binding the projection, and there is none; the guard is
+// what makes that a refusal rather than a size read from an open type.
         let name = res.adt_name(stuck).map(str::to_owned).unwrap_or_else(|| "this type".to_owned());
         diags.error(
             Code::UNSUPPORTED,
@@ -14033,12 +14178,47 @@ fn register_impl(
     }
 
 
+    // The other direction: a method whose name the trait does not name is rustc's
+    // `E0407`. An override of a provided method is a member, and the table says
+    // which names those are; a name no member carries resolves to nothing under
+    // rustc, so an impl that wrote one has to be refused here or the build grows a
+    // method the trait never promised. Asked of every trait impl, declared or
+    // synthesised: `Hasher`'s splice declares its members like any other trait, and
+    // a synthesised row's members are the same table the completeness check reads.
+    //
+    // A name the trait declares as a `const` or a `type` is a member too, and a
+    // method of that name here is a clash between two items rather than a name the
+    // trait never had: rustc reads `type A` and `fn A` in one block as E0201, so
+    // this check leaves it alone rather than claiming the member does not exist.
+    if let Some(trait_def) = trait_def {
+        if let Some(trait_decl) = res.trait_of(trait_def).cloned() {
+            let mut seen: Vec<&str> = Vec::new();
+            for method in &tree.methods {
+                if seen.contains(&method.name.as_str()) {
+                    continue;
+                }
+                seen.push(&method.name);
+                let member = trait_decl.methods.iter().any(|declared| declared.name == method.name)
+                    || trait_decl.consts.iter().any(|(name, _, _)| name == &method.name)
+                    || trait_decl.assoc_types.iter().any(|assoc| assoc.name == method.name)
+                    || trait_provided_members(&trait_decl.name).iter().any(|provided| *provided == method.name);
+                if !member {
+                    diags.error(
+                        Code::METHOD_NOT_MEMBER,
+                        method.name_span,
+                        format!("method `{}` is not a member of trait `{}`", method.name, trait_decl.name),
+                    );
+                }
+            }
+        }
+    }
+
     // The block's constants, evaluated before its bindings and methods: a constant
     // is an inlined value at its every use, and a length written as one —
     // `type Buffer = [u8; Self::N]`, `fn f(&self) -> [u8; Self::N]` — needs the
     // value here. Its initialiser is folded once, at registration.
     for constant in &tree.consts {
-        register_const(module, store, res, constant, self_ty, &params, trait_def, diags);
+        register_const(module, store, res, constant, self_ty, &params, trait_def, &tree.assoc_types, diags);
     }
 
     // `type Buffer = Count;`: the associated types the block binds. A trait this
@@ -14243,8 +14423,43 @@ fn register_impl(
         def: impl_def,
     });
 
+    // Two members of one block sharing a name is rustc's E0201, and it crosses the
+    // item kinds: `type A` beside `fn A` is one name twice, not a method the trait
+    // lacks. The diagnostic blames whichever was written second, so the later span
+    // is the one reported — rustc's note points at the first.
+    let later = |a: Span, b: Span| if a.lo >= b.lo { a } else { b };
+    for constant in &tree.consts {
+        for assoc in &tree.assoc_types {
+            if constant.name == assoc.name {
+                diags.error(
+                    Code::DUPLICATE_MEMBER,
+                    later(constant.name_span, assoc.span),
+                    format!("duplicate definitions with name `{}`", constant.name),
+                );
+            }
+        }
+    }
+
     let mut declared: Vec<String> = Vec::new();
     for f in &tree.methods {
+        // A `const` or a `type` of this block that carries the method's name: the
+        // later of the two is the duplicate, and a method that lost the race is not
+        // registered against the trait's members (the block is already refused).
+        let clash = tree
+            .consts
+            .iter()
+            .map(|constant| (constant.name.as_str(), constant.name_span))
+            .chain(tree.assoc_types.iter().map(|assoc| (assoc.name.as_str(), assoc.span)))
+            .find(|(name, _)| *name == f.name.as_str());
+        if let Some((_, other)) = clash {
+            diags.error(
+                Code::DUPLICATE_MEMBER,
+                later(other, f.name_span),
+                format!("duplicate definitions with name `{}`", f.name),
+            );
+            declared.push(f.name.clone());
+            continue;
+        }
         // A name is taken by a method of this type, in this block or in one
         // written above it: rustc's E0592 is about the type, not the block.
         // A name is taken by an inherent method of a type that can be *this*
@@ -14402,6 +14617,101 @@ fn register_impl(
             owner: res.nested.get(&def).copied(),
         };
         let Some(sig) = signature_of(store, res, module, def, f, receiver_ty, &method_scope, span, diags) else { continue };
+        // What the trait asks for is a signature, not just a name: rustc's E0050
+        // for a parameter count that differs, E0053 for a receiver or a type that
+        // does. Only what this build can name is compared — the trait's shapes are
+        // substituted into the impl's scope, and a piece that still holds a
+        // parameter afterwards (a method-generic like `hash<H>`, a projection the
+        // instantiation settles) has no shared spelling on the two sides, so it is
+        // skipped rather than guessed at.
+        if let Some(trait_def) = trait_def {
+            // The glue traits and the operator rows are compared elsewhere: a
+            // `Deref` row's return is the placeholder its `Target` binding answers,
+            // and an operator's is checked against the `Output` the block bound.
+            let skipped = res
+                .trait_of(trait_def)
+                .is_some_and(|decl| decl.prelude || is_operator_trait(&decl.name));
+            if let Some(trait_decl) = res.trait_of(trait_def).cloned().filter(|_| !skipped) {
+                if let Some((expected_receiver, expected_params, expected_ret)) =
+                    trait_member_signature(store, res, &trait_decl, &f.name)
+                {
+                    let mut subst: Vec<Ty> = Vec::with_capacity(1 + trait_args.len());
+                    subst.push(self_ty);
+                    subst.extend(trait_args.iter().copied());
+                    let mut wrong = String::new();
+                    if let (Some(expected), Some(written)) = (expected_receiver, f.receiver.as_ref().map(|r| r.kind)) {
+                        if expected != written {
+                            wrong = format!("expected `{}`", receiver_word(expected));
+                        }
+                    }
+                    // The receiver occupies `params[0]` of the impl's signature and
+                    // is carried beside the parameters by the trait's, so the count
+                    // the trait asks for is its parameters plus that one. rustc
+                    // counts it too: `fn clone_from(&mut self, &Self)` in a block
+                    // that wrote only the receiver is "has 1 parameter ... has 2".
+                    let skip = usize::from(f.receiver.is_some());
+                    let written_params = sig.params.len();
+                    let expected_params_count = expected_params.len() + usize::from(expected_receiver.is_some());
+                    if wrong.is_empty() && written_params != expected_params_count {
+                        diags.error(
+                            Code::METHOD_PARAM_COUNT,
+                            f.name_span,
+                            format!(
+                                "method `{}` has {} parameters but the declaration in trait `{}::{}` has {}",
+                                f.name, written_params, trait_decl.name, f.name, expected_params_count
+                            ),
+                        );
+                        continue;
+                    }
+                    if wrong.is_empty() {
+                        // Which pieces read a projection, read before the
+                        // substitution below takes the store mutably.
+                        let projected: Vec<bool> =
+                            expected_params.iter().map(|param| mentions_projection(store, *param)).collect();
+                        let projected_ret = mentions_projection(store, expected_ret);
+                        let resolved: Vec<Ty> = expected_params
+                            .iter()
+                            .map(|param| res.subst_shape(store, *param, &subst))
+                            .collect();
+                        let resolved_ret = res.subst_shape(store, expected_ret, &subst);
+                        let names = |ty: Ty| res.ty_name(ty).to_owned();
+                        for ((expected, projected), written) in
+                            resolved.iter().zip(projected.iter()).zip(sig.params[skip..].iter())
+                        {
+                            if *projected
+                                || !comparable_shape(store, res, *expected)
+                                || !comparable_shape(store, res, *written)
+                            {
+                                continue;
+                            }
+                            if expected != written {
+                                wrong = format!("expected `{}`, found `{}`", names(*expected), names(*written));
+                                break;
+                            }
+                        }
+                        if wrong.is_empty()
+                            && !projected_ret
+                            && comparable_shape(store, res, resolved_ret)
+                            && comparable_shape(store, res, sig.ret)
+                            && resolved_ret != sig.ret
+                        {
+                            wrong = format!("expected `{}`, found `{}`", names(resolved_ret), names(sig.ret));
+                        }
+                    }
+                    if !wrong.is_empty() {
+                        diags.error(
+                            Code::IMPLEMENTED_METHOD_TYPE,
+                            f.name_span,
+                            format!(
+                                "method `{}` has an incompatible type for trait `{}`: {}",
+                                f.name, trait_decl.name, wrong
+                            ),
+                        );
+                        continue;
+                    }
+                }
+            }
+        }
         // rustc's E0053, for the rows that declare `Output`: the method returns
         // what the binding says or the impl does not implement the trait it
         // claims to.
@@ -14470,41 +14780,6 @@ fn register_impl(
                             "not all trait items implemented, missing: `{}` of trait `{}`",
                             required.name, trait_decl.name
                         ),
-                    );
-                }
-            }
-        }
-    }
-
-    // The other direction: a method whose name the trait does not name is rustc's
-    // `E0407`. An override of a provided method is a member, and the table says
-    // which names those are; a name no member carries resolves to nothing under
-    // rustc, so an impl that wrote one has to be refused here or the build grows a
-    // method the trait never promised. Asked of every trait impl, declared or
-    // synthesised: `Hasher`'s splice declares its members like any other trait, and
-    // a synthesised row's members are the same table the completeness check reads.
-    //
-    // A name the trait declares as a `const` or a `type` is a member too, and a
-    // method of that name here is a clash between two items rather than a name the
-    // trait never had: rustc reads `type A` and `fn A` in one block as E0201, so
-    // this check leaves it alone rather than claiming the member does not exist.
-    if let Some(trait_def) = trait_def {
-        if let Some(trait_decl) = res.trait_of(trait_def).cloned() {
-            let mut seen: Vec<&str> = Vec::new();
-            for method in &tree.methods {
-                if seen.contains(&method.name.as_str()) {
-                    continue;
-                }
-                seen.push(&method.name);
-                let member = trait_decl.methods.iter().any(|declared| declared.name == method.name)
-                    || trait_decl.consts.iter().any(|(name, _, _)| name == &method.name)
-                    || trait_decl.assoc_types.iter().any(|assoc| assoc.name == method.name)
-                    || trait_provided_members(&trait_decl.name).iter().any(|provided| *provided == method.name);
-                if !member {
-                    diags.error(
-                        Code::METHOD_NOT_MEMBER,
-                        method.name_span,
-                        format!("method `{}` is not a member of trait `{}`", method.name, trait_decl.name),
                     );
                 }
             }
@@ -15133,6 +15408,55 @@ fn check_coherence(store: &Store, res: &Resolution, diags: &mut Diags) {
 /// disagrees with is `E0326`, and a value that does not fit the type is `E0308` —
 /// because a constant is inlined at every use, and an unchecked one would put a
 /// `bool` where a length is read.
+/// A trait's declared type read through the impl block that is being registered:
+/// `const WIDTH: Self::T` with `type T = u32` beside it is `u32`. The block's
+/// bindings are declared after its constants, which is why the written
+/// `type T = …` is read here rather than looked up in a table that does not have
+/// it yet. `None` means the type names no projection this block binds.
+fn bound_by_the_block(
+    store: &mut Store,
+    res: &mut Resolution,
+    module: ModuleId,
+    ty: Ty,
+    block: &[busty_syntax::AssocTypeTree],
+    params: &[GenericParam],
+    self_ty: Ty,
+    diags: &mut Diags,
+) -> Option<Ty> {
+    match ty {
+        Ty::Assoc(id) => {
+            let row = res.projection_row(id)?;
+            let wanted = store.get_str(row.name)?;
+            let declared = block.iter().find(|binding| binding.name == wanted)?;
+            let scope = Scope::plain(params, Some(self_ty));
+            ty_of(store, res, module, &declared.ty, &scope, "the type of a binding", declared.span, diags)
+        }
+        Ty::AssocRef { assoc, mutable } => {
+            let inner = bound_by_the_block(store, res, module, Ty::Assoc(assoc), block, params, self_ty, diags)?;
+            match inner {
+                Ty::Adt(def) => Some(Ty::Ref { def, mutable }),
+                other => Some(other),
+            }
+        }
+        Ty::App(app) => {
+            let (def, args) = res.apps.get(app as usize).map(|(d, a)| (*d, a.to_vec()))?;
+            let mut out = Vec::with_capacity(args.len());
+            let mut changed = false;
+            for arg in args {
+                let read = bound_by_the_block(store, res, module, arg, block, params, self_ty, diags)?;
+                changed |= read != arg;
+                out.push(read);
+            }
+            if changed {
+                res.instantiate(store, def, &out).map(Ty::Adt)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 fn register_const(
     module: ModuleId,
     store: &mut Store,
@@ -15141,6 +15465,10 @@ fn register_const(
     self_ty: Ty,
     params: &[GenericParam],
     trait_def: Option<DefId>,
+    // The block's own `type T = u32` declarations. A constant is registered
+    // before them, because a binding's length may read one, so a declared type
+    // written as a projection is read through these rather than through the table.
+    block: &[busty_syntax::AssocTypeTree],
     diags: &mut Diags,
 ) {
     if res
@@ -15197,14 +15525,23 @@ fn register_const(
         return;
     };
     if let Some((_, declared_ty, _)) = &declared {
-        if *declared_ty != ty {
+        // The trait declares the constant's type in its own parameter space:
+        // `const WIDTH: Self::T` is a projection whose `Self` is the impl's type,
+        // so it is read through that type before the two are compared. Comparing
+        // the projection itself refused `impl Spec for S { type T = u32; const
+        // WIDTH: u32 = 4; }`, which rustc accepts.
+        let declared_ty = match bound_by_the_block(store, res, module, *declared_ty, block, params, self_ty, diags) {
+            Some(ty) => ty,
+            None => res.subst_ty(store, *declared_ty, &[self_ty]).unwrap_or(*declared_ty),
+        };
+        if declared_ty != ty {
             diags.error(
                 Code::IMPLEMENTED_CONST_TYPE,
                 constant.name_span,
                 format!(
                     "implemented const `{}` has an incompatible type for trait: expected `{}`, found `{}`",
                     constant.name,
-                    res.ty_name(*declared_ty),
+                    res.ty_name(declared_ty),
                     res.ty_name(ty)
                 ),
             );
