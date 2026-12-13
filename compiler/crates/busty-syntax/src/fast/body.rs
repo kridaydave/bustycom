@@ -1823,7 +1823,23 @@ impl<'a> Parser<'a> {
 
     // ---- patterns -----------------------------------------------------------
 
+    /// One pattern, or the `A | B` chain of alternatives a single pattern may be.
+    /// Every position that takes a pattern takes the chain, exactly as `syn`'s
+    /// `Pat::parse_multi` does.
     fn pattern(&mut self) -> Result<PatTree, Refusal> {
+        let start = self.pos;
+        let first = self.pattern_single()?;
+        if !self.at_punct("|") {
+            return Ok(first);
+        }
+        let mut alternatives = vec![first];
+        while self.eat_punct("|") {
+            alternatives.push(self.pattern_single()?);
+        }
+        Ok(PatTree::Or { alternatives, span: self.span_from(start) })
+    }
+
+    fn pattern_single(&mut self) -> Result<PatTree, Refusal> {
         // `_` is lexed as an identifier (it is an identifier in the Rust grammar),
         // so the wildcard is matched by text, not as punctuation.
         if self.cur().kind == Kind::Ident && self.cur_text() == "_" {
@@ -1841,9 +1857,13 @@ impl<'a> Parser<'a> {
             let _ = self.expect_ident()?;
             return Ok(PatTree::Unsupported { what: "a `ref` binding".to_owned(), span: self.tok_span(tok) });
         }
+        let literal_start = self.pos;
         let tok = self.cur();
         if matches!(tok.kind, Kind::Int | Kind::Char | Kind::Str) {
             self.bump();
+            if let Some(range) = self.range_tail(literal_start)? {
+                return Ok(range);
+            }
             return Ok(match tok.kind {
                 Kind::Int => match parse_int(self.text(tok)) {
                     Ok((value, suffix)) => {
@@ -1862,6 +1882,12 @@ impl<'a> Parser<'a> {
         if self.at_punct("-") {
             return Ok(PatTree::Unsupported { what: "a range pattern".to_owned(), span: self.tok_span(self.cur()) });
         }
+        if self.at_punct("..") || self.at_punct("..=") {
+            let start = self.pos;
+            if let Some(range) = self.range_tail(start)? {
+                return Ok(range);
+            }
+        }
         if self.at_open(Delim::Bracket) {
             return self.slice_pattern();
         }
@@ -1873,6 +1899,10 @@ impl<'a> Parser<'a> {
             let start = self.pos;
             self.bump();
             let mut elems = Vec::new();
+            // A comma is what makes the parentheses a tuple: `(x)` and `(A | B)`
+            // are the pattern inside them, which is how `syn` reads `Pat::Paren`
+            // and why rustc asks for the parentheses around a `let`'s or-pattern.
+            let mut comma = false;
             while !self.at_close(Delim::Paren) {
                 if self.at_punct("..") {
                     let tok = self.bump();
@@ -1880,13 +1910,24 @@ impl<'a> Parser<'a> {
                 } else {
                     elems.push(self.pattern()?);
                 }
+                comma = false;
                 if !self.eat_punct(",") { break; }
+                comma = true;
             }
             self.expect_close(Delim::Paren)?;
             let span = self.span_from(start);
+            if elems.len() == 1 && !comma {
+                if let Some(only) = elems.pop() {
+                    return Ok(only);
+                }
+            }
             return Ok(PatTree::Tuple { elems, span });
         }
+        let path_start = self.pos;
         let (segments, _leading, path_span) = self.pattern_path()?;
+        if let Some(range) = self.range_tail(path_start)? {
+            return Ok(range);
+        }
         if self.at_open(Delim::Paren) {
             self.bump();
             let mut args = Vec::new();
@@ -1945,6 +1986,24 @@ impl<'a> Parser<'a> {
             return Ok(PatTree::Binding { name, mutable, span: path_span });
         }
         Ok(PatTree::Variant { path: segments, path_span, args: Vec::new(), parens: false })
+    }
+
+    /// `lo ..= hi`: a range pattern, which this build refuses by name. The end of
+    /// the range is read and thrown away so that the refusal covers the whole
+    /// range, as `syn`'s `Pat::Range` span does.
+    fn range_tail(&mut self, start: usize) -> Result<Option<PatTree>, Refusal> {
+        if !self.at_punct("..") && !self.at_punct("..=") {
+            return Ok(None);
+        }
+        self.bump();
+        let tok = self.cur();
+        if matches!(tok.kind, Kind::Int | Kind::Char | Kind::Str) {
+            self.bump();
+        } else if tok.kind == Kind::Ident {
+            let _ = self.pattern_path()?;
+        }
+        let span = self.span_from(start);
+        Ok(Some(PatTree::Unsupported { what: "a range pattern".to_owned(), span }))
     }
 
     fn pattern_path(&mut self) -> Result<(Vec<String>, bool, Span), Refusal> {
