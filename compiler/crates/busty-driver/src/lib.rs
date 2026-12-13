@@ -27,6 +27,7 @@ pub mod doctest;
 pub mod macros;
 pub mod pipeline;
 pub mod prelude;
+pub mod sha256;
 
 pub use cli::{CrateType, Edition, EmitSet, Invocation, Print};
 pub use pipeline::{Phase, Session, PHASE_ORDER};

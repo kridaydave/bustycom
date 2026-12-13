@@ -194,8 +194,6 @@ let_uninit_no_type.rs	E0282	type annotations needed
 let_tuple_pattern.rs	BUSTY002	a binding pattern
 array_len_call.rs	BUSTY002	an array length that is not an integer this build folds
 array_len_associated_in_expr.rs	BUSTY002	is an associated constant, and this build folds one only where the whole length is that path
-ref_container_for_loop.rs	BUSTY002	a `for` loop over `&Vec<i64>`
-ref_string_mut_untyped.rs	BUSTY002	a `&mut String`
 if_let_or_chain.rs	BUSTY002	a `let` expression (a let-chain)
 generic_method_bound.rs	E0277	the trait bound `bool: Integer` is not satisfied
 generic_method_arg_count.rs	E0107	method takes 1 generic argument but 2 generic arguments were supplied
@@ -222,6 +220,10 @@ include_str_missing.rs	BUSTY002	couldn't read
 type_alias_value_slot.rs	E0423	cannot find value `P` in this scope
 const_in_type_position.rs	E0573	cannot find type `C` in this scope
 returned_borrow_of_local.rs	BUSTY002	a returned borrow of a place this function owns
+slice_mutable_return_from_shared.rs	BUSTY002	a function that returns a reference
+slice_return_without_source.rs	BUSTY002	a function that returns a reference
+slice_view_of_local.rs	BUSTY002	a returned borrow of a place this function owns
+slice_view_of_temporary.rs	BUSTY002	a returned borrow of a place this function owns
 ref_return_without_source.rs	BUSTY002	a function that returns a reference
 mutable_ref_from_shared.rs	BUSTY002	a function that returns a reference
 alias_default_names_param.rs	BUSTY002	a default on the type parameter `U` that names another parameter of the same item
@@ -234,6 +236,9 @@ refcell_into_inner_refused.rs	BUSTY002	a call to `RefCell::into_inner`
 guard_deref_refused.rs	BUSTY002	a dereference of a `RefCell` guard
 asm_options_refused.rs	BUSTY002	an `asm!` with `options(…)`
 duration_checked_add_refused.rs	BUSTY002	a call to `Duration::checked_add`
+ref_mut_str.rs	BUSTY002	a `&mut str`
+for_mut_ref_container.rs	BUSTY002	a `for` loop over a `&mut [T]`
 int128_spec.rs	BUSTY002	a placeholder's flags on a 128-bit integer
 float_f32_out_of_range.rs	BUSTY003	literal out of range for `f32`
 system_time_now_refused.rs	BUSTY002	a call to `SystemTime::now`
+higher_ranked_one_lifetime.rs	BUSTY002	higher-ranked bound whose type is implemented for one lifetime only
