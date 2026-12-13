@@ -11,8 +11,10 @@
 // rather than borrowing `E0507`, because rustc accepts this program: the verdict and
 // the code would disagree.
 //
-// Master accepted this case and freed the element's buffer twice (valgrind reported
-// an invalid free after `free(): double free detected`).
+// Master refused this program too, but from a different site and with a different
+// sentence (`len` on a `Vec` that is not a place), so it was never a double free
+// there. This row pins the refusal *this* build gives: without the indexed-place
+// arm the case falls back to that older sentence and the row's phrase fails.
 // ---
 struct Bag {
     v: Vec<u8>,

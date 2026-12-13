@@ -127,6 +127,12 @@ pub enum Statement {
     /// value leaves a slot that no longer owns what the parent's glue would free,
     /// and zeroes are how a slot says so: a null buffer, a false tag, a null box.
     /// The value itself is the copy that took it.
+    ///
+    /// What this buys is the **normal** path: the parent's glue runs at the end of
+    /// the scope over zeroes and releases nothing. The unwind path is not claimed
+    /// here — this build aborts on a panic (`panic=abort`) and `catch_unwind` is a
+    /// longjmp rather than a landing pad, so a frame-mate that unwinds through a cut
+    /// cannot be built in this compiler and cannot be observed either way.
     Inert(Place),
     /// A write through an index (`a[i] = v`), bounds-checked the way a read is.
     StoreIndex { base: Place, index: Operand, value: Operand },
@@ -2461,10 +2467,11 @@ impl Builder<'_> {
             }
             // A value moved out of a place: the read takes it, and the cut leaves
             // the slot it came from naming nothing, so the glue that releases the
-            // place later — at the end of the scope, or as a panic unwinds through
-            // it — frees nothing this frame no longer owns. The two statements are
-            // writes to storage and neither calls out, so no panic can land
-            // between them, and the value is never owned by both.
+            // place at the end of the scope frees nothing this frame no longer
+            // owns. The two statements are writes to storage and neither calls
+            // out, so no panic can land between them and the value is never owned
+            // by both. A panic that unwinds through a cut is not covered: this
+            // build aborts on panic and `catch_unwind` does not restore a stack.
             TExprKind::Move { place } => {
                 let place = self.place(place);
                 let temp = self.temp(expr.ty);
