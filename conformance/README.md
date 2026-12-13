@@ -414,7 +414,12 @@ that outgrows a row promotes it in the same pull request — authoring a `refuse
 surface the same change implements is how three masters went red in one morning — and
 the writer promotes any row it finds outgrown at measure time, in the same commit that
 raises `min_passed` over it: it holds the observation, and it is the only actor able to
-raise the rung. `refused_exempt` is the mirror image of
+raise the rung. **`compiler/corpus/promotions.tsv` is the writer's file**: a branch that
+appended a row to it stranded every other branch that did, and GitHub computes a pull
+request's mergeability without running custom merge drivers, so `merge=union` cannot save a
+shared line. A branch names its promotion in the commit message and flips the header; a
+branch whose change set carries that table is refused by name.
+`refused_exempt` is the mirror image of
 that budget: a case the corpus declares `pass` that this build refuses lands in the
 refused tally, which no floor counts, so without a rule it would be born dead and
 the gate would stay green. Each entry names the case, the code and the phrase it refuses with,
