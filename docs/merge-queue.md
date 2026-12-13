@@ -25,10 +25,15 @@ merge is gated on:
 | `build` | yes — `selftest` gates the binary it packages |
 | `selftest` | yes — **required check** |
 | `memory` | yes — **required check**, at the pull request's `10k` rung |
-| `compat`, `codegen`, `benchmark`, `coverage` | no — push-only measurement lanes |
-| `distance` | no — advisory; the push run re-measures the landed tree |
+| `compat`, `codegen`, `benchmark`, `coverage` | no — nightly and dispatch measurement lanes |
+| `distance` | no — advisory, and on a pull request it asks for the `heavy` label |
 | `in-process` | no — `pull_request`-only, as before |
 | `memory-ladder-row` | no — `push`-only, as before |
+
+A default pull request now asks for four jobs — `build`, `selftest`, `memory`, `in-process` —
+and a landing for four: `build`, `selftest`, `distance`, `memory-ladder-row`. The four
+measurement lanes run on the nightly and on a dispatch, because on a landing they spent
+four runners to publish a record the next landing cancelled.
 
 `memory` cannot be dropped from an entry: branch protection requires it by name, so a queue
 that skipped it would wait on a check that never reports. What it must not do is pay the

@@ -859,16 +859,46 @@ jobs:
           # opened, and the one caller this gate exempts is the one it cannot pass.
           # `merge-base` is where the branch diverged, which is what the pull request's
           # own diff shows and what this rule is about.
+          #
+          # Four steps, ordered by what they know, because a shallow clone of a merge
+          # ref can hold a good history and no base branch (#474 died here in 37 s and
+          # the conformance lane never ran): the merge base, then the same merge base
+          # after fetching the base branch by name, then the head's first parent, then
+          # the head's previous commit. `origin/master` is fetched explicitly because
+          # `actions/checkout` brings the checked-out ref and not every branch's refs,
+          # so a clone can carry a full history and still have no `origin/master` to
+          # ask. A merge head's `HEAD^1` is the base it was merged with, so
+          # `HEAD^1..HEAD` is the pull request's own change set; on an ordinary branch
+          # head it is that branch's previous commit, which is what a dispatch
+          # rehearses. When none of them resolves, this refuses — a guard that silently
+          # judged against nothing would pass everything, which is worse than a red.
+          base_branch='${{ github.base_ref || 'master' }}'
           case '${{ github.event_name }}' in
             push) base="$(git rev-parse HEAD~1)" ;;
-            *) base="$(git merge-base HEAD origin/master 2>/dev/null || git rev-parse HEAD~1)" ;;
+            *)
+              base="$(git merge-base HEAD "origin/$base_branch" 2>/dev/null || true)"
+              if [ -z "$base" ]; then
+                echo "no merge base with origin/$base_branch in this clone; fetching it"
+                git fetch --no-tags --quiet --depth=50 origin \
+                  "+refs/heads/$base_branch:refs/remotes/origin/$base_branch" 2>/dev/null || true
+                base="$(git merge-base HEAD "origin/$base_branch" 2>/dev/null || true)"
+              fi
+              if [ -z "$base" ]; then
+                base="$(git rev-parse HEAD^1 2>/dev/null || true)"
+                [ -n "$base" ] && echo "judging against the head's first parent $base"
+              fi
+              if [ -z "$base" ]; then
+                base="$(git rev-parse HEAD~1 2>/dev/null || true)"
+                [ -n "$base" ] && echo "judging against the head's previous commit $base"
+              fi
+              ;;
           esac
           # An empty base is not a change set of nothing: `--check` would fall back to
           # whatever it can resolve itself, or refuse with exit 4, and either way the
-          # gate's own words would not say why. A clone that lost `origin/master` must
+          # gate's own words would not say why. A clone with no base and no parent must
           # fail here, loudly, rather than judge a branch against nothing.
           if [ -z "$base" ]; then
-            echo "::error::cannot resolve the base of this change set: no merge base with origin/master and no HEAD~1. Refusing to judge this branch against nothing."
+            echo "::error::cannot resolve the base of this change set: no merge base with origin/$base_branch and no parent commit in this clone. Refusing to judge this branch against nothing."
             exit 4
           fi
           # The publisher may move these files and only these files, and the two doors
@@ -1111,9 +1141,14 @@ jobs:
     # --locked` behind a recorder that only appends argv), so it runs here and
     # never on the device. Not on a pull request: nothing about the change is
     # decided by the inventory, and a fold should not pay for it.
-    # A merge-queue entry is a pull request's question asked again, not a landing's: none of
-    # these lanes decides the merge, and the push run that follows the landing measures them.
-    if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
+    # Nightly and a dispatch, not every landing. A lane no merge depends on must not take
+    # a runner from a lane a merge blocks on, and on a push it did: a landing's run is
+    # the one the next landing cancels — 90 of 100 push runs in 11.5 hours measured
+    # nothing — so these four spent four runners per landing to publish a record the
+    # next landing threw away. The nightly and `-f tiers=`/`workflow_dispatch` produce
+    # them, which is where the published series has always come from. Nothing is
+    # deleted: each lane is one label or one dispatch away.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     needs: selftest
     timeout-minutes: 90
@@ -1886,7 +1921,7 @@ jobs:
   codegen:
     # A merge-queue entry is a pull request's question asked again, not a landing's: none of
     # these lanes decides the merge, and the push run that follows the landing measures them.
-    if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     needs: selftest
     timeout-minutes: 180
@@ -1958,7 +1993,7 @@ jobs:
   benchmark:
     # A merge-queue entry is a pull request's question asked again, not a landing's: none of
     # these lanes decides the merge, and the push run that follows the landing measures them.
-    if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     needs: selftest
     steps:
@@ -2027,7 +2062,7 @@ jobs:
   coverage:
     # A merge-queue entry is a pull request's question asked again, not a landing's: none of
     # these lanes decides the merge, and the push run that follows the landing measures them.
-    if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     needs: selftest
     # One crate per case, cargo check to metadata only. GitHub bills a 2-core
@@ -2094,9 +2129,14 @@ jobs:
     # thing here that costs a minute.
     #
     # Not on a merge-queue entry: it is not a required check, and a lane that only
-    # reports is a lane that can eject a batch for a reason no merge waited on. The
-    # push run measures the landed tree a minute after the queue writes it.
-    if: github.event_name != 'merge_group'
+    # reports is a lane that can eject a batch for a reason no merge waited on.
+    #
+    # On a pull request it runs only when the pull request asked for `heavy`, which is
+    # the label `memory`'s ladder already reads: a lane no merge depends on must not
+    # take a runner from a lane a merge blocks on, and at ~60 s and one job this was
+    # the fifth runner a default pull request held. It still runs on every landing,
+    # nightly and dispatch — the series it keeps is from every head master has.
+    if: github.event_name != 'merge_group' && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'heavy'))
     runs-on: ubuntu-24.04
     needs: build
     timeout-minutes: 30
