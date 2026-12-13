@@ -26,16 +26,34 @@ members = [
 # fat takes the text to 4.7 MB and the empty peak from 5,064 kB to 4,604 kB
 # with the tier:100k wall unchanged (9.2 s to 9.0 s) — the win is layout as
 # much as size, since an all-`z` thin build at 4.5 MB of text peaks *higher*
-# on the empty crate than the fat one. Panic stays `unwind`: the worker
-# thread's join in `busty-driver`'s `main` is the one place that turns an
-# internal panic into rustc's exit 101, and `panic = "abort"` would trade
-# that for a signal to gain only a few hundred kB (measured: text 3.9 MB,
-# empty median 4,288 kB against 4,488 kB here).
+# on the empty crate than the fat one.
+#
+# Panic is `abort`. It was `unwind` for one reason: the worker thread's join in
+# `busty-driver`'s `main` was the one place that turned an internal panic into
+# rustc's exit 101. That reason is now the ICE hook
+# (`busty_driver::install_ice_hook`), which answers 101 from the panic hook
+# itself — both streams flushed first — under either strategy, so the exit
+# status no longer depends on a join reading an unwind. The other thing that
+# had to be true: a panic could no longer be a message carrier anywhere else.
+# The proc-macro host's `refuse` panicked across the bridge's callbacks, and an
+# aborting binary cannot carry a coded `BUSTY002` that way — it surfaced as
+# `BUSTY004 host-exited`. `refuse` records a marker and answers with a default
+# now, and `expand_derive` discards the completed expansion.
+#
+# Measured on the `hello` row (`--crate-type bin`, one quiet host, 7 paired
+# reps): release binary 5,555,280 -> 4,598,848 B, `.text` 4,198,430 ->
+# 3,596,222, `.gcc_except_table` 233,648 -> 6,736, `.eh_frame` 474,016 ->
+# 352,840; page-table resident peak -464 kB paired median (range -744..-316),
+# `VmHWM` -312 kB, own wall time unchanged (55.4 -> 53.2 ms median), and the
+# object bytes are byte-identical under `corpus_diff`. `cargo test --release`
+# is the lane that holds this: it is the only one that runs an aborting
+# compiler against a macro that asks for an unimplemented API.
 [profile.release]
 opt-level = "z"
 lto = "fat"
 codegen-units = 1
 strip = "symbols"
+panic = "abort"
 
 # The hot per-item crates run at `opt-level = 2` while the driver and the
 # `syn` front end stay at `opt-level = "z"`: the size floor is the cold code's,

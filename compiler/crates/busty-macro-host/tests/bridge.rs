@@ -177,6 +177,18 @@ fn an_unimplemented_api_is_refused_by_name() {
 }
 
 #[test]
+fn an_expansion_that_completed_on_a_refused_api_is_still_refused() {
+    // SAFETY: as above.
+    let krate = unsafe { ProcMacroCrate::load(common::completes_fixture()) }.expect("the fixture loads");
+    let error = krate
+        .expand_derive("Completes", "struct Greeter;")
+        .expect_err("the marker outranks the tokens the macro went on to return");
+    assert_eq!(error.code, ErrorCode::ApiNotImplemented);
+    assert!(error.message.contains("a non-ASCII identifier"), "{}", error.message);
+    assert_eq!(error.macro_name.as_deref(), Some("Completes"));
+}
+
+#[test]
 fn a_wrong_kind_is_refused_by_kind() {
     // SAFETY: as above.
     let krate = unsafe { ProcMacroCrate::load(common::fixture()) }.expect("the fixture loads");

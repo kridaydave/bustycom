@@ -168,6 +168,29 @@ fn an_unimplemented_api_inside_the_macro_is_refused_by_name() {
 }
 
 #[test]
+fn an_expansion_that_completed_on_a_refused_api_is_never_emitted() {
+    // The derive asks for an API this host refuses and then answers with a
+    // complete `main`. The build has to fail naming the API: the program the
+    // macro assembled from the host's default is not one the compiler may emit,
+    // and `--emit=link` is asked for so a leaked expansion would leave a binary
+    // that runs.
+    let dylib = common::completes_fixture();
+    let invocation = Invocation::new("completes", "#[derive(Completes)]\nstruct Greeter;\n")
+        .with_extern("completes_derive", dylib)
+        .with(&["--emit=link"]);
+    let output = invocation.run();
+    assert_eq!(output.status.code(), Some(1), "a refused expansion must fail the build");
+    let stderr = invocation.stderr(&output);
+    assert!(stderr.contains("BUSTY002"), "{stderr}");
+    assert!(stderr.contains("a non-ASCII identifier"), "{stderr}");
+    assert!(stderr.contains("`Completes`"), "{stderr}");
+    assert!(
+        !invocation.dir.join("out/derive_case-x").exists(),
+        "the expansion was emitted despite the refusal"
+    );
+}
+
+#[test]
 fn an_expansion_that_does_not_parse_is_refused_with_the_parse_error() {
     let dylib = common::fixture();
     let invocation = Invocation::new(

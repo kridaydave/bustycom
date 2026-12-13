@@ -42,3 +42,31 @@ pub fn fixture() -> &'static Path {
         out
     })
 }
+
+/// The derive that asks for a refused API and then answers with a complete
+/// expansion. Its own crate root: the hosting artifact pins `src/lib.rs`'s bytes.
+pub fn completes_fixture() -> &'static Path {
+    static COMPLETES: OnceLock<PathBuf> = OnceLock::new();
+    COMPLETES.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("bustc-derive-completes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        let out = dir.join("libcompletes_derive.so");
+        let output = Command::new(std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned()))
+            .arg("--edition=2024")
+            .arg("--crate-type=proc-macro")
+            .arg("--crate-name=completes_derive")
+            .arg("--extern")
+            .arg("proc_macro")
+            .arg(repo_root().join("compiler/slice/derive/completes.rs"))
+            .arg("-o")
+            .arg(&out)
+            .output()
+            .expect("rustc runs");
+        assert!(
+            output.status.success(),
+            "building the completes derive failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        out
+    })
+}
