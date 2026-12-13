@@ -12905,15 +12905,27 @@ self.is_place(base)
                 }
             },
         };
-        // A declared method that hands out a *view* (`-> &[u8]`) is held to the
-        // rule `String::as_bytes` and `CString::as_bytes` already state: the view
-        // is a pointer into the receiver, and a receiver that is not a place is a
-        // temporary this build has no lifetime rule to keep alive, so the shape is
-        // refused by name rather than given a pointer into a slot that may be gone
-        // when the view is read — rustc's E0716 for the same program. A slice
-        // return is where that mistake would be easiest to make, because the two
-        // words it hands back are just an address and a length.
-        if matches!(args_sig.ret, Ty::Slice { .. }) && receiver_local.is_none() && !self.is_place(receiver) {
+        // A declared method that hands out a *view* (`-> &[u8]`, `-> &str`) is
+        // held to the rule `String::as_str`, `String::as_bytes` and
+        // `CString::as_bytes` already state: the view is a pointer into the
+        // receiver, and a receiver that is not a place is a temporary this build
+        // has no lifetime rule to keep alive, so the shape is refused by name
+        // rather than given a pointer into a slot that may be gone when the view
+        // is read — rustc's E0716 for the same program. A view return is where
+        // that mistake would be easiest to make, because the two words it hands
+        // back are just an address and a length.
+        //
+        // Two receivers are not that hazard, and refusing them would take the
+        // idiom with it. `str::from_utf8(&out.stdout).unwrap()` hands back the
+        // `&str` payload of a *moved* `Result`, which points at the argument's
+        // place and not at the receiver — and no body could view its own `self`
+        // that way, because the tail check refuses it. `h.name().trim()` views a
+        // receiver that is itself a view: a two-word pointer owns nothing for the
+        // callee to hand back, so what it returns points where the caller's data
+        // points. What is left is a borrowed receiver whose type owns the storage
+        // the return names.
+        let view_return = matches!(args_sig.ret, Ty::Slice { .. } | Ty::Str);
+        if view_return && autoref.is_some() && !is_reference(receiver_ty) && receiver_local.is_none() && !self.is_place(receiver) {
             refusal(
                 self.diags,
                 span,

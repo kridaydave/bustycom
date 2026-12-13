@@ -224,6 +224,7 @@ slice_mutable_return_from_shared.rs	BUSTY002	a function that returns a reference
 slice_return_without_source.rs	BUSTY002	a function that returns a reference
 slice_view_of_local.rs	BUSTY002	a returned borrow of a place this function owns
 slice_view_of_temporary.rs	BUSTY002	a returned borrow of a place this function owns
+str_view_of_temporary.rs	BUSTY002	on a temporary (the view would outlive it)
 ref_return_without_source.rs	BUSTY002	a function that returns a reference
 mutable_ref_from_shared.rs	BUSTY002	a function that returns a reference
 alias_default_names_param.rs	BUSTY002	a default on the type parameter `U` that names another parameter of the same item

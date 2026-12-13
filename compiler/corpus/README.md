@@ -249,7 +249,12 @@ because they are runtime behaviour this layer deliberately does not implement:
   name at the body's tail (`refusals/slice_view_of_local`,
   `refusals/slice_view_of_temporary`), and so is one with no source at all
   (`refusals/slice_return_without_source`) or a `&mut` one through a `&self` receiver
-  (`refusals/slice_mutable_return_from_shared`).
+  (`refusals/slice_mutable_return_from_shared`). A view a method hands out is also
+  read against where its receiver lives: a borrowed receiver that is a temporary is
+  refused by name (`refusals/str_view_of_temporary`, where rustc's `E0716` is the
+  same program), and a receiver that is itself a view, a by-value receiver's payload
+  (`Result::unwrap`) or a `&` parameter is not
+  (`items/str_return_views`, `errors/str_view_of_temporary_receiver`).
 
 - **The `alloc`/`core` import surface, and what it does not carry.** `extern crate
   alloc;` binds a shipped `alloc` module (`__busty_alloc_crate` in
