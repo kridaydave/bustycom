@@ -1149,6 +1149,21 @@ pub enum TPat {
     OptionTuple { payload: LocalId, elements: Vec<LocalId> },
     /// `None`.
     OptionNone,
+    /// `A | B`: the value matches when any alternative does. Every alternative
+    /// binds the same names — the same locals, once the checker has retargeted
+    /// them — so an arm's body has one set of bindings whichever way it matched.
+    Or(Vec<TPat>),
+    /// `Some(A | B)`: the payload is read out of the option into a local, and the
+    /// nested pattern is matched against that local. The payload stays this
+    /// local's, so a nested pattern that binds names would give one value two
+    /// owners; the checker refuses those by name.
+    ///
+    /// `covers_all` is whether the nested pattern covers every value of the
+    /// payload's own type, which is the only case in which the whole pattern
+    /// covers the `Some` tag. Without it the exhaustiveness walk would count
+    /// `Some(A | B)` as covering every `Some(_)` and compile a `match` that falls
+    /// through on the payload it does not name — a crash, not a diagnostic.
+    OptionNested { payload: LocalId, inner: Box<TPat>, covers_all: bool },
 }
 
 /// What a slice pattern tests before it binds: rustc's length check.
@@ -1168,6 +1183,9 @@ pub enum SliceTest {
 pub fn pattern_always(pattern: &TPat) -> bool {
     match pattern {
         TPat::Wild | TPat::Bind(_) => true,
+        // An or-pattern covers every value when one of its alternatives does,
+        // whatever the type is.
+        TPat::Or(alternatives) => alternatives.iter().any(pattern_always),
         // A slice pattern's elements are bindings or wilds only, so a length test
         // the type already answers covers everything — and `[..]` matches every
         // slice there is, whatever its length.
@@ -1181,22 +1199,113 @@ pub fn pattern_always(pattern: &TPat) -> bool {
 }
 
 /// Whether a `let` covers every value of its scrutinee's type, so its clause can
-/// never run: the shapes `pattern_always` accepts, and a variant pattern over an
-/// enum that has only that variant. The checker and the constant folder both ask
-/// this one, so the two cannot disagree about which clauses are reachable.
+/// never run: the shapes `pattern_always` accepts, a variant pattern over an
+/// enum that has only that variant, and an or-pattern whose alternatives between
+/// them cover the type. The checker and the constant folder both ask this one, so
+/// the two cannot disagree about which clauses are reachable, and `match` asks the
+/// same question through `uncovered_value`.
 pub fn covers_every_value(res: &busty_resolve::Resolution, pattern: &TPat, ty: Ty) -> bool {
-    if pattern_always(pattern) {
-        return true;
-    }
-    let TPat::Variant { variant, .. } = pattern else { return false };
+    let mut covered = Vec::new();
+    note_cover(&mut covered, pattern);
     let ty = match ty {
         Ty::Ref { def, .. } => Ty::Adt(def),
         Ty::AppRef { app, .. } => Ty::App(app),
         other => other,
     };
-    let Some((def, _)) = res.decompose(ty) else { return false };
-    let Some(adt) = res.adt(def) else { return false };
-    adt.kind == AdtKind::Enum && adt.variants.len() == 1 && *variant == 0
+    let ty = match res.decompose(ty) {
+        Some((def, _)) => Ty::Adt(def),
+        None => ty,
+    };
+    uncovered_value(res, &covered, ty).is_none()
+}
+
+/// The first value of `ty` these covers leave unmatched, if any: `None` when they
+/// cover every value, and the name the diagnostic prints when they do not. `match`
+/// and a `let` both ask this, so an or-pattern an arm may match is one a `let` may
+/// bind.
+fn uncovered_value(res: &busty_resolve::Resolution, covered: &[Cover], ty: Ty) -> Option<String> {
+    if covered.iter().any(|cover| matches!(cover, Cover::All)) {
+        return None;
+    }
+    match ty {
+        Ty::Adt(def) => {
+            let Some(adt) = res.adt(def) else { return None };
+            if adt.kind != AdtKind::Enum {
+                // A `_` arm covers a struct: it has no variants to enumerate.
+                return Some("_".to_owned());
+            }
+            for (index, variant) in adt.variants.iter().enumerate() {
+                let hit = covered.iter().any(|cover| matches!(cover, Cover::Variant(v) if *v == index as u32));
+                if !hit {
+                    return Some(format!("{}::{}", adt.name, variant.name));
+                }
+            }
+            // An enum with no variants at all is uninhabited: every match over it
+            // is exhaustive, and the loop above proves it.
+            None
+        }
+        // An `Option` is two tags and has no `adt` row to enumerate.
+        Ty::Option { .. } => {
+            let some = covered.iter().any(|cover| matches!(cover, Cover::Variant(0)));
+            let none = covered.iter().any(|cover| matches!(cover, Cover::Variant(1)));
+            match (some, none) {
+                (true, true) => None,
+                (true, false) => Some("None".to_owned()),
+                (false, _) => Some("Some(_)".to_owned()),
+            }
+        }
+        Ty::Bool => {
+            let yes = covered.iter().any(|cover| matches!(cover, Cover::Bool(true)));
+            let no = covered.iter().any(|cover| matches!(cover, Cover::Bool(false)));
+            match (yes, no) {
+                (true, true) => None,
+                (true, false) => Some("false".to_owned()),
+                (false, _) => Some("true".to_owned()),
+            }
+        }
+        // An integer has a range this build cannot enumerate, and no other type
+        // has a literal or a variant to name: a `_` is what covers them.
+        _ => Some("_".to_owned()),
+    }
+}
+
+/// What one pattern covers, for the exhaustiveness check: the arm's covers are
+/// pushed in the order its alternatives are written, so an or-pattern covers the
+/// union of its alternatives and nothing more.
+fn note_cover(covered: &mut Vec<Cover>, pattern: &TPat) {
+    match pattern {
+        TPat::Wild | TPat::Bind(_) => covered.push(Cover::All),
+        TPat::Variant { tagged: false, .. } => covered.push(Cover::All),
+        TPat::Variant { variant, .. } => covered.push(Cover::Variant(*variant)),
+        TPat::OptionSome(_) | TPat::OptionTuple { .. } => covered.push(Cover::Variant(0)),
+        TPat::OptionNone => covered.push(Cover::Variant(1)),
+        // A slice pattern covers everything only when its type fixes the
+        // length and the pattern names every element possible — an array with
+        // a rest — or when it asks for no particular length (`[..]`, which is
+        // `AtLeast(0)`). Any other arm covers one length and never all of them.
+        TPat::Slice { test: SliceTest::Always, .. } | TPat::Slice { test: SliceTest::AtLeast(0), .. } => {
+            covered.push(Cover::All)
+        }
+        TPat::Slice { .. } => {}
+        TPat::Bool(value) => covered.push(Cover::Bool(*value)),
+        // A tuple pattern binds every element, so it matches every value of
+        // its type. A tuple pattern holding a literal in a slot is refused by
+        // name below, which is what keeps this true.
+        // An integer literal on an integer scrutinee covers one value, and
+        // this build cannot enumerate an integer's range: the `_` arm is what
+        // makes such a match exhaustive.
+        TPat::Int { .. } => {}
+        TPat::OptionNested { covers_all, .. } => {
+            if *covers_all {
+                covered.push(Cover::Variant(0))
+            }
+        }
+        TPat::Or(alternatives) => {
+            for alternative in alternatives {
+                note_cover(covered, alternative);
+            }
+        }
+    }
 }
 
 /// Lay out a closure's environment: one field per capture, holding either the value
@@ -1726,6 +1835,15 @@ fn shift_expr(expr: &mut TExpr) {
 fn shift_pat(pattern: &mut TPat) {
     match pattern {
         TPat::Bind(local) => shift_local(local),
+        TPat::OptionNested { payload, inner, .. } => {
+            shift_local(payload);
+            shift_pat(inner);
+        }
+        TPat::Or(alternatives) => {
+            for alternative in alternatives.iter_mut() {
+                shift_pat(alternative);
+            }
+        }
         TPat::Variant { bindings, .. } => {
             for (_, local, _) in bindings.iter_mut() {
                 shift_local(local);
@@ -1756,8 +1874,59 @@ pub fn is_place_read(expr: &TExpr) -> bool {
     matches!(expr.kind, TExprKind::Local(_) | TExprKind::Read { .. } | TExprKind::BoxTake { .. })
 }
 
-/// Every local a pattern binds.
-fn pattern_locals(pattern: &TPat) -> Vec<LocalId> {
+/// Point every local in `pattern` at the local `map` gives it: an or-pattern's
+/// later alternatives bind the first alternative's names, not their own.
+fn retarget_locals(pattern: &mut TPat, map: &[(LocalId, LocalId)]) {
+    let retarget = |local: &mut LocalId| {
+        if let Some((_, replace)) = map.iter().find(|(from, _)| from == local) {
+            *local = *replace;
+        }
+    };
+    match pattern {
+        TPat::Bind(local) | TPat::OptionSome(local) => retarget(local),
+        TPat::OptionTuple { payload, elements } => {
+            retarget(payload);
+            for local in elements.iter_mut() {
+                retarget(local);
+            }
+        }
+        TPat::Variant { bindings, .. } => {
+            for (_, local, _) in bindings.iter_mut() {
+                retarget(local);
+            }
+        }
+        TPat::Slice { bindings, .. } => {
+            for (_, local) in bindings.iter_mut() {
+                retarget(local);
+            }
+        }
+        TPat::OptionNested { payload, inner, .. } => {
+            retarget(payload);
+            retarget_locals(inner, map);
+        }
+        TPat::Or(alternatives) => {
+            for alternative in alternatives.iter_mut() {
+                retarget_locals(alternative, map);
+            }
+        }
+        TPat::Wild | TPat::OptionNone | TPat::Bool(_) | TPat::Int { .. } => {}
+    }
+}
+
+/// Every integer literal a pattern tests, with the span it is written at: an
+/// or-pattern's alternatives are all of them, because the scrutinee is checked
+/// against each.
+fn pattern_literals(pattern: &TPat) -> Vec<(i128, Span)> {
+    match pattern {
+        TPat::Int { value, span } => vec![(*value, *span)],
+        TPat::Or(alternatives) => alternatives.iter().flat_map(pattern_literals).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Every local a pattern binds, once each: an or-pattern's alternatives write the
+/// same locals, so the local they share is one binding.
+pub fn pattern_locals(pattern: &TPat) -> Vec<LocalId> {
     let mut out = Vec::new();
     match pattern {
         TPat::Bind(local) | TPat::OptionSome(local) => out.push(*local),
@@ -1767,6 +1936,23 @@ fn pattern_locals(pattern: &TPat) -> Vec<LocalId> {
         }
         TPat::Variant { bindings, .. } => out.extend(bindings.iter().map(|(_, local, _)| *local)),
         TPat::Slice { bindings, .. } => out.extend(bindings.iter().map(|(_, local)| *local)),
+        TPat::OptionNested { payload, inner, .. } => {
+            out.push(*payload);
+            out.extend(pattern_locals(inner));
+        }
+        TPat::Or(alternatives) => {
+            // Every alternative writes the same locals once the checker has
+            // retargeted them, so a local two alternatives name is one binding:
+            // dropped once and flagged once. A duplicate *inside* one alternative
+            // is kept, because that is the `E0416` the uniqueness walk looks for.
+            for alternative in alternatives {
+                for local in pattern_locals(alternative) {
+                    if !out.contains(&local) {
+                        out.push(local);
+                    }
+                }
+            }
+        }
         TPat::Wild | TPat::OptionNone | TPat::Bool(_) | TPat::Int { .. } => {}
     }
     out
@@ -18227,7 +18413,7 @@ self.is_place(base)
                 self.scopes.pop();
                 return Err(());
             }
-            self.note_cover(&mut covered, &pattern);
+            note_cover(&mut covered, &pattern);
             // The arm's body sees the scrutinee whether or not this pattern moved
             // something out of it.
             if !self.pattern_moves(&pattern) {
@@ -18337,6 +18523,12 @@ self.is_place(base)
             TPat::OptionSome(local) => !self.is_copy(*local),
             TPat::OptionTuple { elements, .. } => elements.iter().any(|local| !self.is_copy(*local)),
             TPat::OptionNone => false,
+            // Whichever alternative matched, the same locals were assigned out of
+            // the same value, so any alternative that moves is a path that moves.
+            TPat::Or(alternatives) => alternatives.iter().any(|alternative| self.pattern_moves(alternative)),
+            // The payload is moved out of the option whatever it holds, as
+            // `Some(x)` moves it; the nested pattern binds no names.
+            TPat::OptionNested { payload, .. } => !self.is_copy(*payload),
         }
     }
 
@@ -18486,31 +18678,6 @@ self.is_place(base)
         }
     }
 
-    fn note_cover(&self, covered: &mut Vec<Cover>, pattern: &TPat) {
-        match pattern {
-            TPat::Wild | TPat::Bind(_) => covered.push(Cover::All),
-            TPat::Variant { tagged: false, .. } => covered.push(Cover::All),
-            TPat::Variant { variant, .. } => covered.push(Cover::Variant(*variant)),
-            TPat::OptionSome(_) | TPat::OptionTuple { .. } => covered.push(Cover::Variant(0)),
-            TPat::OptionNone => covered.push(Cover::Variant(1)),
-            // A slice pattern covers everything only when its type fixes the
-            // length and the pattern names every element possible — an array with
-            // a rest — or when it asks for no particular length (`[..]`, which is
-            // `AtLeast(0)`). Any other arm covers one length and never all of them.
-            TPat::Slice { test: SliceTest::Always, .. } | TPat::Slice { test: SliceTest::AtLeast(0), .. } => {
-                covered.push(Cover::All)
-            }
-            TPat::Slice { .. } => {}
-            TPat::Bool(value) => covered.push(Cover::Bool(*value)),
-            // A tuple pattern binds every element, so it matches every value of
-            // its type. A tuple pattern holding a literal in a slot is refused by
-            // name below, which is what keeps this true.
-            // An integer literal on an integer scrutinee covers one value, and
-            // this build cannot enumerate an integer's range: the `_` arm is what
-            // makes such a match exhaustive.
-            TPat::Int { .. } => {}
-        }
-    }
 
     /// Every arm's pattern against the scrutinee's type; bindings become locals.
     /// One pattern against the scrutinee. `scrutinee_ty` is the type the pattern
@@ -18825,6 +18992,69 @@ self.is_place(base)
                                 }
                                 let _ = place;
                                 return Ok(TPat::OptionTuple { payload: payload_local, elements });
+                            }
+                            // `Some(A | B)`: an or-pattern in the payload's own
+                            // position. The payload is read into a local and the
+                            // alternatives are matched against it, so the value
+                            // keeps one owner and the alternatives bind nothing —
+                            // a nested pattern that binds a name would give the
+                            // payload and the binding one value between them.
+                            PatTree::Or { alternatives, span } if !deref => {
+                                let _ = alternatives;
+                                let _ = span;
+                                let payload_local = {
+                                    self.locals.push(LocalDecl {
+                                        name: String::new(),
+                                        ty: payload,
+                                        mutable: false,
+                                        param: false,
+                                        span: *path_span,
+                                        scope: *self.scopes.last().unwrap_or(&0),
+                                        moved: false,
+                                        init: true,
+                                        assigned: true,
+                                        untyped: false,
+                                    });
+                                    (self.locals.len() - 1) as LocalId
+                                };
+                                let mark = self.locals.len();
+                                let inner = self.check_pattern(
+                                    &args[0],
+                                    payload,
+                                    payload,
+                                    scrutinee_local,
+                                    false,
+                                    None,
+                                )?;
+                                if let Some(local) = pattern_locals(&inner)
+                                    .into_iter()
+                                    .find(|local| !self.locals[*local as usize].name.is_empty())
+                                {
+                                    let at = self.locals[local as usize].span;
+                                    self.locals.truncate(mark);
+                                    refusal(self.diags, at, "an or-pattern inside a `Some` that binds a name");
+                                    return Err(());
+                                }
+                                // Does the nested pattern cover every value of the
+                                // payload's own type? Only then does the whole
+                                // pattern cover `Some(_)`, and the walk that answers
+                                // a `match`'s exhaustiveness and a `let`'s
+                                // irrefutability is the one that decides it.
+                                let mut nested = Vec::new();
+                                note_cover(&mut nested, &inner);
+                                let covers_all = uncovered_value(self.res, &nested, payload).is_none();
+                                return Ok(TPat::OptionNested {
+                                    payload: payload_local,
+                                    inner: Box::new(inner),
+                                    covers_all,
+                                });
+                            }
+                            // The payload of a `Some` read through a reference is
+                            // the reference itself, and this build has no place to
+                            // match an alternative pattern through it.
+                            PatTree::Or { .. } => {
+                                refusal(self.diags, *path_span, "an or-pattern inside a `Some` payload read through a reference");
+                                return Err(());
                             }
                             other => {
                                 let (what, span) = match other {
@@ -19374,6 +19604,101 @@ self.is_place(base)
                 }
                 Ok(TPat::Slice { test, bindings })
             }
+
+            // `A | B`: each alternative is checked against the same value, and
+            // the arm's body reads one set of bindings — the first alternative's
+            // locals, with every later alternative retargeted onto them.
+            PatTree::Or { alternatives, span } => {
+                if let [only] = alternatives.as_slice() {
+                    return self.check_pattern(only, scrutinee_ty, whole_ty, scrutinee_local, deref, known_len);
+                }
+                let mut checked: Vec<TPat> = Vec::with_capacity(alternatives.len());
+                // The names the first alternative bound, with the local each one
+                // became. Every later alternative has to bind exactly these.
+                let mut shared: Vec<(String, LocalId)> = Vec::new();
+                for (index, alternative) in alternatives.iter().enumerate() {
+                    let mark = self.locals.len();
+                    let pattern =
+                        self.check_pattern(alternative, scrutinee_ty, whole_ty, scrutinee_local, deref, known_len)?;
+                    // A name bound twice inside one alternative is `E0416` before
+                    // the alternatives are compared with each other: it is the
+                    // alternative that is impossible, whatever its neighbours do.
+                    self.check_pattern_bindings_unique(&pattern)?;
+                    let bound: Vec<(String, LocalId)> = pattern_locals(&pattern)
+                        .into_iter()
+                        .filter_map(|local| {
+                            let decl = &self.locals[local as usize];
+                            // A synthetic slot (`Some(_)`'s payload, a `_` in a
+                            // tuple) binds no name, so it is nothing to agree on.
+                            (!decl.name.is_empty()).then(|| (decl.name.clone(), local))
+                        })
+                        .collect();
+                    if index == 0 {
+                        shared = bound;
+                        checked.push(pattern);
+                        continue;
+                    }
+                    // rustc's `E0408`: every alternative binds the same names, or
+                    // the body reads a binding the path it took never assigned.
+                    // Both directions: a name this alternative binds and the
+                    // first did not, and a name the first bound and this one
+                    // leaves out. Either way the body can read a binding one of
+                    // the paths never assigned.
+                    let missing = bound
+                        .iter()
+                        .map(|(name, _)| name)
+                        .chain(shared.iter().map(|(name, _)| name))
+                        .find(|name| {
+                            bound.iter().any(|(other, _)| other == *name)
+                                != shared.iter().any(|(other, _)| other == *name)
+                        });
+                    if let Some(name) = missing {
+                        self.diags.error(
+                            Code::PATTERN_BINDING_NOT_IN_ALL,
+                            *span,
+                            format!("variable `{name}` is not bound in all patterns"),
+                        );
+                        return Err(());
+                    }
+                    // The names agree, so this alternative's bindings become the
+                    // first alternative's locals — one binding per name, whatever
+                    // pattern wrote it. A name can only mean one thing, which is
+                    // rustc's `E0308` when two alternatives give it two types.
+                    let mut retarget: Vec<(LocalId, LocalId)> = Vec::with_capacity(bound.len());
+                    for (name, local) in &bound {
+                        let Some((_, canonical)) = shared.iter().find(|(other, _)| other == name) else {
+                            unreachable!("every name was checked against the first alternative")
+                        };
+                        let expected = self.locals[*canonical as usize].ty;
+                        let found = self.locals[*local as usize].ty;
+                        match self.unify(expected, found) {
+                            Some(ty) => self.locals[*canonical as usize].ty = ty,
+                            None => {
+                                let at = self.locals[*local as usize].span;
+                                self.diags.error(
+                                    Code::TYPE_MISMATCH,
+                                    at,
+                                    format!(
+                                        "mismatched types: expected `{}`, found `{}` (in the same arm, a binding must \
+                                         have the same type in all alternatives)",
+                                        self.shown(expected),
+                                        self.shown(found)
+                                    ),
+                                );
+                                return Err(());
+                            }
+                        }
+                        retarget.push((*local, *canonical));
+                    }
+                    let mut pattern = pattern;
+                    retarget_locals(&mut pattern, &retarget);
+                    // The alternative's own locals are gone: nothing reads them,
+                    // and the body resolves each name to the shared local.
+                    self.locals.truncate(mark);
+                    checked.push(pattern);
+                }
+                Ok(TPat::Or(checked))
+            }
         }
     }
 
@@ -19381,6 +19706,16 @@ self.is_place(base)
     /// meaning, and the second binding would quietly win — `[x, x]` would read
     /// the last element through a name the reader takes for the first.
     fn check_pattern_bindings_unique(&mut self, pattern: &TPat) -> Result<(), ()> {
+        // An or-pattern's alternatives each bind the same names on purpose, so
+        // only a name twice *within* one alternative is rustc's `E0416`; a name
+        // twice across alternatives is the `E0408` the alternatives are compared
+        // for, and a repeat within the same alternative is caught here.
+        if let TPat::Or(alternatives) = pattern {
+            for alternative in alternatives {
+                self.check_pattern_bindings_unique(alternative)?;
+            }
+            return Ok(());
+        }
         let mut seen: Vec<String> = Vec::new();
         for local in pattern_locals(pattern) {
             let decl = &self.locals[local as usize];
@@ -19458,86 +19793,21 @@ self.is_place(base)
     }
 
     fn check_exhaustive(&mut self, covered: &[Cover], scrutinee_ty: Ty, span: Span) -> Result<(), ()> {
-        let all = covered.iter().any(|cover| matches!(cover, Cover::All));
         // An instantiation that is still an application names the declaration its
         // variants come from, the same way the clone does.
         let scrutinee_ty = match self.decompose(scrutinee_ty) {
             Some((def, _)) => Ty::Adt(def),
             None => scrutinee_ty,
         };
-        match scrutinee_ty {
-            _ if all => Ok(()),
-            Ty::Adt(def) => {
-                let Some(adt) = self.res.adt(def) else { return Ok(()) };
-                if adt.kind != AdtKind::Enum {
-                    // A `_` arm covers a struct: it has no variants to enumerate.
-                    self.diags.error(
-                        Code::NON_EXHAUSTIVE_MATCH,
-                        span,
-                        "non-exhaustive patterns: `_` not covered".to_owned(),
-                    );
-                    return Err(());
-                }
-                for (index, variant) in adt.variants.iter().enumerate() {
-                    let hit = covered.iter().any(|cover| matches!(cover, Cover::Variant(v) if *v == index as u32));
-                    if !hit {
-                        self.diags.error(
-                            Code::NON_EXHAUSTIVE_MATCH,
-                            span,
-                            format!("non-exhaustive patterns: `{}::{}` not covered", adt.name, variant.name),
-                        );
-                        return Err(());
-                    }
-                }
-                // An enum with no variants at all is uninhabited: every match over
-                // it is exhaustive, and the loop above proves it.
-                Ok(())
-            }
-            // An `Option` is two tags and has no `adt` row to enumerate.
-            Ty::Option { .. } => {
-                let some = covered.iter().any(|cover| matches!(cover, Cover::Variant(0)));
-                let none = covered.iter().any(|cover| matches!(cover, Cover::Variant(1)));
-                match some && none {
-                    true => Ok(()),
-                    false => {
-                        let missing = if some { "None" } else { "Some(_)" };
-                        self.diags.error(
-                            Code::NON_EXHAUSTIVE_MATCH,
-                            span,
-                            format!("non-exhaustive patterns: `{missing}` not covered"),
-                        );
-                        Err(())
-                    }
-                }
-            }
-            Ty::Bool => {
-                let yes = covered.iter().any(|cover| matches!(cover, Cover::Bool(true)));
-                let no = covered.iter().any(|cover| matches!(cover, Cover::Bool(false)));
-                match yes && no {
-                    true => Ok(()),
-                    false => {
-                        let missing = if yes { "false" } else { "true" };
-                        self.diags.error(
-                            Code::NON_EXHAUSTIVE_MATCH,
-                            span,
-                            format!("non-exhaustive patterns: `{missing}` not covered"),
-                        );
-                        Err(())
-                    }
-                }
-            }
-            Ty::Int(_) => {
-                self.diags.error(Code::NON_EXHAUSTIVE_MATCH, span, "non-exhaustive patterns: `_` not covered");
-                Err(())
-            }
-            other => {
-                let _ = other;
-                // No literal and no variant can be the only pattern here: a `_`
-                // is what makes the match exhaustive.
+        // One question, asked by `match` here and by a `let` through
+        // `covers_every_value`: what does this set of covers leave out?
+        match uncovered_value(self.res, covered, scrutinee_ty) {
+            None => Ok(()),
+            Some(missing) => {
                 self.diags.error(
                     Code::NON_EXHAUSTIVE_MATCH,
                     span,
-                    "non-exhaustive patterns: `_` not covered".to_owned(),
+                    format!("non-exhaustive patterns: `{missing}` not covered"),
                 );
                 Err(())
             }
@@ -25000,11 +25270,11 @@ impl Finalize<'_> {
                     // variable at check time is range-checked here, where the type
                     // it resolved to is known: rustc's `overflowing_literals` is a
                     // deny-by-default error.
-                    if let TPat::Int { value, span } = &arm.pattern {
-                        if let Ty::Int(int) = self.representative(scrutinee_ty) {
-                            if *value < int.min() || *value > int.max() {
+                    if let Ty::Int(int) = self.representative(scrutinee_ty) {
+                        for (value, span) in pattern_literals(&arm.pattern) {
+                            if value < int.min() || value > int.max() {
                                 let message = format!("literal out of range for `{}`: {value}", int.name());
-                                self.lint(self.lints.overflowing_literals, Code::LITERAL_OUT_OF_RANGE, *span, message);
+                                self.lint(self.lints.overflowing_literals, Code::LITERAL_OUT_OF_RANGE, span, message);
                             }
                         }
                     }

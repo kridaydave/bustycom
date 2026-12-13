@@ -2253,6 +2253,11 @@ pub enum PatTree {
     Struct { path: Vec<String>, path_span: Span, fields: Vec<(String, PatTree)>, rest: bool },
     /// `(a, b)`: a tuple pattern, elements in source order.
     Tuple { elems: Vec<PatTree>, span: Span },
+    /// `A | B`: the value matches when any alternative does. Every alternative
+    /// binds the same names, so an arm's body has one set of bindings. `span`
+    /// covers the alternatives, which is where a pattern they disagree about is
+    /// reported.
+    Or { alternatives: Vec<PatTree>, span: Span },
     /// A pattern this layer does not implement, named, with the span it is at: a
     /// refusal has to point at the pattern a reader can see.
     Unsupported { what: String, span: Span },
@@ -4055,6 +4060,12 @@ pub fn rebase_body(body: &mut BodyTree, base: u32) {
                 }
             }
             PatTree::Unsupported { span, .. } => shift(span, base),
+            PatTree::Or { alternatives, span } => {
+                shift(span, base);
+                for a in alternatives.iter_mut() {
+                    pat(a, base);
+                }
+            }
             PatTree::Wild => {}
         }
     }
@@ -8029,6 +8040,19 @@ fn pat_tree<S: SpanSource>(pat: &syn::Pat, lines: &S, file: FileId) -> PatTree {
         syn::Pat::Tuple(tuple) => PatTree::Tuple {
             elems: tuple.elems.iter().map(|elem| pat_tree(elem, lines, file)).collect(),
             span: lines.span_of(tuple.span(), file),
+        },
+        // `(A | B)`: a parenthesised pattern, which is the pattern inside it —
+        // only a comma makes the parentheses a tuple. rustc's `let` grammar
+        // requires these brackets around a top-level or-pattern and rejects
+        // `let A | B = …` before it reaches the checker; that rule is a parse
+        // error with no code, and this front end has no channel that reports one,
+        // so the unparenthesised spelling is read as the pattern it means.
+        syn::Pat::Paren(paren) => pat_tree(&paren.pat, lines, file),
+        // `A | B`: one pattern with several alternatives, each of which has to
+        // bind the same names (the checker's `E0408`).
+        syn::Pat::Or(or) => PatTree::Or {
+            alternatives: or.cases.iter().map(|case| pat_tree(case, lines, file)).collect(),
+            span: lines.span_of(or.span(), file),
         },
         // `&(a, b)`: a reference pattern over a tuple. The checker binds
         // through it only where the payload local it matches against is an
