@@ -566,6 +566,18 @@ pub enum TExprKind {
     /// `m.iter()`: a borrow of the map, which a `for` loop walks in key order.
     /// `next` is the running index local the loop owns.
     BTreeIter { map: TPlace, map_ty: Ty, index: LocalId },
+    /// `s.insert(v)`: `true` when the value was not there.
+    BTreeSetInsert { set: TPlace, set_ty: Ty, elem: Box<TExpr> },
+    /// `s.contains(&v)`.
+    BTreeSetContains { set: TPlace, set_ty: Ty, elem: Box<TExpr> },
+    /// `s.remove(&v)`: `true` when the value was there.
+    BTreeSetRemove { set: TPlace, set_ty: Ty, elem: Box<TExpr> },
+    /// `s.clear()`.
+    BTreeClear(TPlace),
+    /// `s.iter()`: a borrow of the set, which a `for` loop walks in key order.
+    BTreeSetIter { set: TPlace, set_ty: Ty },
+    /// `for v in &set` / `set.iter()`: one turn per value, in key order.
+    ForBTreeSet { var: LocalId, set: Box<TExpr>, body: TBlock },
     /// A `Cow` view (`as_ref`): the borrowed text, or the owned text's view.
     CowView { value: Box<TExpr> },
     /// `o.into_iter()`: the payload as a one-item `Vec`, or an empty one.
@@ -1606,6 +1618,17 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(value);
         }
         TExprKind::BTreeIter { map, .. } => shift_place(map),
+        TExprKind::BTreeSetInsert { set, elem, .. } | TExprKind::BTreeSetContains { set, elem, .. } | TExprKind::BTreeSetRemove { set, elem, .. } => {
+            shift_place(set);
+            shift_expr(elem);
+        }
+        TExprKind::BTreeClear(set) => shift_place(set),
+        TExprKind::BTreeSetIter { set, .. } => shift_place(set),
+        TExprKind::ForBTreeSet { var, set, body } => {
+            shift_local(var);
+            shift_expr(set);
+            shift_block(body);
+        }
         TExprKind::CowView { value } => shift_expr(value),
         TExprKind::OptionIntoIter { option } => shift_expr(option),
         TExprKind::VecChain { first, second } => {
@@ -3535,15 +3558,22 @@ impl<'a> Checker<'a> {
                 if left != right || left_args.len() != right_args.len() {
                     return None;
                 }
+                let mut joined = Vec::with_capacity(left_args.len());
                 for (one, other) in left_args.iter().zip(right_args.iter()) {
-                    self.unify(*one, *other)?;
+                    joined.push(self.unify(*one, *other)?);
                 }
                 // The specialised def is the spelling the rest of the checker
                 // substitutes through, so it is the answer: an applied row keeps
                 // its arguments too, but nothing rewrites through it, and
                 // answering it left `make::<T>`'s payload holding the parameter
-                // it was supposed to have replaced.
-                Some(Ty::Adt(a))
+                // it was supposed to have replaced. It is the def **at the joined
+                // arguments**, not the def as it was handed: the applied side may
+                // have settled arguments the specialised def was built before
+                // (`Wrap<?0>` beside `Wrap<i64>`), and answering `Wrap<?0>` is
+                // what made an `i64` literal be built into a four-byte field —
+                // a wrong value, since the enclosing type names `Wrap<i64>` while
+                // the value built into it names the open clone.
+                self.reinstantiate(left, a, &joined)
             }
             // Two tuples agree when their members do, and the joined tuple is a
             // row of the joined members: a member spelled two ways — `Result`
@@ -3807,7 +3837,9 @@ impl<'a> Checker<'a> {
                 // type it started as. `String: AsRef<[u8]>` too, and only that
                 // bound puts the view in reach.
                 if self.bytes_view_param
-                    && (self.representative(ty) == Ty::String || self.is_text_ty(ty))
+                    && (self.representative(ty) == Ty::String
+                        || self.is_text_ty(ty)
+                        || matches!(self.representative(ty), Ty::Vec { elem } if elem == ElemTy::Int(IntTy::U8)))
                     && matches!(
                         self.representative(expected),
                         Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false }
@@ -6228,9 +6260,12 @@ self.is_place(base)
         // an `i64`/`u64`, and rustc prints a 128-bit value's own digits. Widening
         // one to a leaf's width printed the low 64 bits — `{:x}` of `1i128 << 100`
         // was `0` — so it is refused rather than truncated, and `{}` (which this
-        // build prints with its own 128-bit routine) is unaffected.
+        // build prints with its own 128-bit routine) is unaffected. The name says
+        // flags rather than width and precision because a bare `{:e}` on a 128-bit
+        // integer is refused here too, and a message that names a width the program
+        // never wrote is the kind of sentence that costs an hour.
         if matches!(self.representative(ty), Ty::Int(int) if int.bits() == 128) {
-            refusal(self.diags, span, "a width or precision on a 128-bit integer");
+            refusal(self.diags, span, "a placeholder's flags on a 128-bit integer");
             return Err(());
         }
         let mut made = made;
@@ -6914,15 +6949,63 @@ self.is_place(base)
         // `String + &str`: rustc's `Add<&str> for String`, which takes the left
         // side by value and grows its buffer. It is not the numeric operator, so it
         // is read before the two sides are unified.
-        // A comparison involving a `String` is rustc's `PartialEq<str>`, which this
-        // build has no impl for: refused by name, because `E0277` would tell the
-        // reader rustc refuses a program it compiles.
+        // A comparison involving a `String` is decided by the `PartialEq` impls
+        // rustc writes for it — `PartialEq<str> for String`, `PartialEq<&str> for
+        // String`, `PartialEq<String> for str` and `PartialEq for String` — and the
+        // answer is the two byte runs compared: `text_view` already reads a
+        // `String`'s buffer, in a place or by materialising a value, so the branch
+        // below the text-type one serves it.
         // `a == b` with an `OsString`, an `OsStr`, a `Path` or a `PathBuf` on either
         // side: rustc compares through `PartialEq` impls this build does not
         // declare (`impl PartialEq<&str> for OsString` and the rest), and the answer
         // is the two texts compared byte for byte. `rustc_bootstrap == "1"` in a
         // build script is this comparison.
-        if op.is_comparison() && (self.is_text_ty(left_ty) || self.is_text_ty(right_ty)) {
+        //
+        // Two shapes are not one of those impls and are refused by name rather than
+        // answered wrongly:
+        //
+        // * An ordering. `String < &str` is `PartialOrd`, a different answer from
+        //   equality: this build compares two `&str`s by their bytes, and a
+        //   `String`'s run measured that way answered `"ab" < "ac"` false.
+        // * A reference to a `String`. rustc has no `PartialEq<&String> for String`,
+        //   so `text == &other` is `E0277` there, and the type cannot say so here:
+        //   this build reads `&text` as the `&str` view it hands out, which is the
+        //   same type a `&str` operand has. The reference is read from the source,
+        //   not from the type.
+        let ordered = matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
+        let string_side = self.is_str_or_string(left_ty) || self.is_str_or_string(right_ty);
+        let left_reference = self.refers_to_a_string(left_tree, &left);
+        let right_reference = self.refers_to_a_string(right_tree, &right);
+        if op.is_comparison() && string_side && (ordered || left_reference || right_reference) {
+            // A side that is a reference to a `String` names itself from the
+            // source: the checked type of an inline `&other` is the `&str` view
+            // it reads as, and `String == &str` is a pair rustc accepts, so the
+            // type alone would name the wrong pair.
+            let shown_left = match left_reference {
+                true => "&String".to_owned(),
+                false => self.shown(left_ty),
+            };
+            let shown_right = match right_reference {
+                true => "&String".to_owned(),
+                false => self.shown(right_ty),
+            };
+            match left_reference || right_reference {
+                true => self.diags.error(
+                    Code::BAD_OPERATOR_OPERAND,
+                    span,
+                    format!("can't compare `{shown_left}` with `{shown_right}`: the standard library has no `PartialEq` impl for that pair"),
+                ),
+                false => refusal(
+                    self.diags,
+                    span,
+                    &format!("an ordering comparison between `{shown_left}` and `{shown_right}` (this build compares text for equality only)"),
+                ),
+            }
+            return Err(());
+        }
+        if op.is_comparison()
+            && (self.is_text_ty(left_ty) || self.is_text_ty(right_ty) || string_side)
+        {
             self.restore_read_operands([&left, &right], saved_moves.as_deref());
             let shown_left = self.shown(left_ty);
             let shown_right = self.shown(right_ty);
@@ -6937,18 +7020,6 @@ self.is_place(base)
                     return Err(());
                 }
             }
-        }
-        if op.is_comparison() && (left_ty == Ty::String || right_ty == Ty::String) {
-            refusal(
-                self.diags,
-                span,
-                &format!(
-                    "a comparison between `{}` and `{}` (this build has no `PartialEq` for `String`)",
-                    self.shown(left_ty),
-                    self.shown(right_ty)
-                ),
-            );
-            return Err(());
         }
         if op == BinOp::Add && left_ty == Ty::String {
             if right_ty != Ty::Str {
@@ -8347,6 +8418,35 @@ self.is_place(base)
                     return Ok(TExpr { ty: expected, ..view });
                 }
             }
+            // A `Vec<u8>` where rustc writes `Into<Vec<u8>>` — `CString::new`'s
+            // one parameter: the vector's own bytes for the length of the call,
+            // which is a view of the receiver's place, never a copy. `fs::write`'s
+            // `AsRef<[u8]>` never meets one, so the mark is per call and this arm
+            // is reached only where a caller may pass a buffer.
+            if matches!(self.representative(found.ty), Ty::Vec { elem } if elem == ElemTy::Int(IntTy::U8)) {
+                let place = match &found.kind {
+                    TExprKind::Local(local) => Some(TPlace { local: *local, projections: Vec::new() }),
+                    TExprKind::Read { place } => Some(place.clone()),
+                    _ => None,
+                };
+                match place {
+                    Some(base) => {
+                        return Ok(TExpr {
+                            ty: expected,
+                            span,
+                            kind: TExprKind::SliceRange { base, start: None, end: None, inclusive: false, elem: ElemTy::Int(IntTy::U8) },
+                        });
+                    }
+                    None => {
+                        refusal(
+                            self.diags,
+                            span,
+                            "a `Vec<u8>` passed where a byte view is wanted that is not a place (the view would outlive it)",
+                        );
+                        return Err(());
+                    }
+                }
+            }
         }
         if self.representative(expected) == Ty::Str {
             if let Some(view) = self.text_view(span, found.clone()) {
@@ -8622,6 +8722,33 @@ self.is_place(base)
                 | (OsString, Str | OsStr | OsString | Path | PathBuf)
                 | (Path, Str | OsStr | OsString | Path | PathBuf)
                 | (PathBuf, String | OsStr | OsString | Path | PathBuf)
+        )
+    }
+
+    /// Whether `ty` is a `String` or a `&str`: the two sides rustc's
+    /// `PartialEq<str> for String` and `PartialEq for String` compare, and the two
+    /// `text_view` reads as a byte run.
+    fn is_str_or_string(&self, ty: Ty) -> bool {
+        matches!(self.representative(ty), Ty::Str | Ty::String)
+    }
+
+    /// Whether one side of a comparison is a reference to a `String`, which rustc
+    /// has no `PartialEq` impl naming on either side (`text == &other` is `E0277`).
+    ///
+    /// The checked type cannot answer this on its own: `&text` is read as the
+    /// `&str` view it hands out — there is no reference to a built-in string type
+    /// in this build — which is the same type a `&str` operand has, so an inline
+    /// borrow is visible only where it was written, as a `StringView` under a `&`.
+    /// A declaration keeps the reference in its type (`let r: &String = &t`), and
+    /// that one is read from the `RefTo` whose pointee is the `String`.
+    fn refers_to_a_string(&self, written: &ExprTree, checked: &TExpr) -> bool {
+        if matches!(written.kind, ExprKind::Ref { .. }) && matches!(checked.kind, TExprKind::StringView { .. }) {
+            return true;
+        }
+        matches!(
+            self.representative(checked.ty),
+            Ty::RefTo { pointee, .. }
+                if self.store.pointee_of(pointee).map(|ty| self.representative(ty)) == Some(Ty::String)
         )
     }
 
@@ -9307,7 +9434,10 @@ self.is_place(base)
         }
         let inst = self.instance_of(&method, self_ty, span);
         let sig = self.shape_of_sig(&method.sig, &inst);
-        let checked = self.check_args(&sig, args, span, &[], None)?;
+        // The def is known here, so a parameter marked as a byte view (`CString::new`'s
+        // `Into<Vec<u8>>`) is reachable: `None` would drop the mark for every
+        // associated function written through its type path.
+        let checked = self.check_args(&sig, args, span, &[], Some(method.def))?;
         self.check_own_bounds(&method, &inst, span)?;
         if let Some(id) = self.res.builtins.methods.get(&method.def).copied() {
             return Ok(TExpr { ty: sig.ret, span, kind: TExprKind::Intrinsic { id, receiver: None, args: checked } });
@@ -10605,6 +10735,62 @@ self.is_place(base)
                 }
             }
         }
+        // `CString::as_bytes` / `to_bytes`: the payload as a `&[u8]`, which no
+        // signature in the prelude can spell — a slice return is refused at
+        // registration beside a bare reference return — so the checker reads them
+        // off the value's own buffer, as it reads `OsStr::as_encoded_bytes`. The
+        // vector's live bytes are the payload (the payload's NUL sits in its spare
+        // capacity), so the view is the whole vector, taken of the receiver's
+        // place because a view of a temporary would outlive it.
+        if matches!(name, "as_bytes" | "to_bytes") && args.is_empty() {
+            if let Some(prelude) = self.store.prelude {
+                if prelude.cstring != 0 && matches!(base_ty, Ty::Adt(def) if def == prelude.cstring) {
+                    let view_place = match &receiver_expr.kind {
+                        TExprKind::Local(local) => {
+                            let mut place = TPlace { local: *local, projections: Vec::new() };
+                            if matches!(self.representative(receiver_expr.ty), Ty::Ref { .. }) {
+                                place.projections.push(TProjection::Deref);
+                            }
+                            place.projections.push(TProjection::Field(0));
+                            Some(place)
+                        }
+                        TExprKind::Read { place } => {
+                            let mut place = place.clone();
+                            if matches!(self.representative(receiver_expr.ty), Ty::Ref { .. }) {
+                                place.projections.push(TProjection::Deref);
+                            }
+                            place.projections.push(TProjection::Field(0));
+                            Some(place)
+                        }
+                        TExprKind::Borrow { place, .. } => {
+                            let mut place = place.clone();
+                            place.projections.push(TProjection::Field(0));
+                            Some(place)
+                        }
+                        _ => None,
+                    };
+                    match view_place {
+                        Some(base) => {
+                            let elem = ElemTy::Int(IntTy::U8);
+                            let ty = self.expect(span, Ty::Slice { elem, mutable: false }, expected)?;
+                            return Ok(TExpr {
+                                ty,
+                                span,
+                                kind: TExprKind::SliceRange { base, start: None, end: None, inclusive: false, elem },
+                            });
+                        }
+                        None => {
+                            refusal(
+                                self.diags,
+                                span,
+                                &format!("`{name}` on a `CString` that is not a place (the view would outlive it)"),
+                            );
+                            return Err(());
+                        }
+                    }
+                }
+            }
+        }
         // `hash` on a `String` mixes its bytes: the same missing `&self`
         // receiver, answered by the `Hasher`'s own `write_str` on the view.
         if name == "hash" && args.len() == 1 && base_ty == Ty::String {
@@ -11817,6 +12003,9 @@ self.is_place(base)
         if let Some(checked) = self.check_btree_method(receiver_expr.clone(), name, args, span) {
             return checked;
         }
+        if let Some(checked) = self.check_btreeset_method(receiver_expr.clone(), name, args, span) {
+            return checked;
+        }
         if let Some(checked) = self.check_cow_method(receiver_expr.clone(), name, args, span) {
             return checked;
         }
@@ -12548,6 +12737,33 @@ self.is_place(base)
             }
         }
         Some(elem)
+    }
+
+    /// The instance a template names at the arguments two sides of a unification
+    /// agreed on. `def` is an instance the checker already holds — a signature's
+    /// `Option<Wrap<T>>` at the arguments a call supplied, or a field type
+    /// substituted while those arguments were still open — and the arguments in
+    /// its row may be the inference variables they later settled from. Answering
+    /// with `def` as it stands leaves a body naming an instance that is still
+    /// open: the value built at the settled width is written into the field
+    /// laid out at the fallback width, and the program prints a different number.
+    ///
+    /// So the arguments are settled first and the answer is the interned instance
+    /// at the arguments the two sides now name — the same `def` when nothing
+    /// settled, since instantiations are interned by their template and arguments.
+    fn reinstantiate(&mut self, template: DefId, def: DefId, args: &[Ty]) -> Option<Ty> {
+        let settled: Vec<Ty> = args.iter().map(|arg| self.representative(*arg)).collect();
+        // The row's own argument list is what every later phase lays out, so an
+        // instance whose arguments have settled *into* other types still names the
+        // variables it was built with: it is a different instance, not this one.
+        let already = self
+            .res
+            .instance(def)
+            .is_some_and(|row: &busty_resolve::InstRow| row.template == template && row.args.iter().copied().eq(settled.iter().copied()));
+        if already {
+            return Some(Ty::Adt(def));
+        }
+        self.res.instantiate(self.store, template, &settled).map(Ty::Adt)
     }
 
     /// Unify two array or slice elements, binding an open one to what it meets.
@@ -14933,12 +15149,67 @@ self.is_place(base)
                     return Ok(loop_expr);
                 }
                 let slice = self.check_expr(iter, None)?;
+                // `for v in &set` / `for v in set.iter()`: the set's own
+                // borrow, walked in key order — which is what makes a set's
+                // iteration order its definition rather than a scan of a list.
+                let set_walk = match &slice.kind {
+                    TExprKind::Borrow { place, .. } => match self.representative(slice.ty) {
+                        Ty::Ref { def, .. } => Some((place.clone(), def)),
+                        _ => None,
+                    },
+                    // `for v in b` where `b: &BTreeSet`: a reference already, so
+                    // the walk's place is the binding read through it.
+                    TExprKind::Local(local) => match self.representative(slice.ty) {
+                        Ty::Ref { def, .. } => Some((TPlace { local: *local, projections: vec![TProjection::Deref] }, def)),
+                        _ => None,
+                    },
+                    TExprKind::Read { place } => match self.representative(slice.ty) {
+                        Ty::Ref { def, .. } => {
+                            let mut place = place.clone();
+                            place.projections.push(TProjection::Deref);
+                            Some((place, def))
+                        }
+                        _ => None,
+                    },
+                    TExprKind::BTreeSetIter { set, .. } => match self.representative(slice.ty) {
+                        Ty::Adt(def) | Ty::Ref { def, .. } => Some((set.clone(), def)),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+                .filter(|(_, def)| matches!(self.res.builtin_kind(*def), Some((busty_store::BuiltinKind::BTreeSet, _))));
                 // `for i in r` where `r` holds a range value: rustc's `Range<i32>` is
                 // an `Iterator`, so the loop walks the counter the range names — the
                 // same walk `0..4` in the `in` position builds, read out of the
                 // range's own two fields.
                 let value_walk = self.for_over_range_value(binding, &slice, span)?;
-                if let Some(walk) = value_walk {
+                if let Some((place, def)) = set_walk {
+                    let Some((busty_store::BuiltinKind::BTreeSet, params)) = self.res.builtin_kind(def) else {
+                        refusal(self.diags, span, "a `BTreeSet` instantiation that did not close");
+                        return Err(());
+                    };
+                    let Some(&elem) = params.first() else {
+                        refusal(self.diags, span, "a `BTreeSet` instantiation with no element");
+                        return Err(());
+                    };
+                    let var_ty = match self.representative(elem) {
+                        Ty::Str => Ty::Str,
+                        Ty::String => Ty::String,
+                        other => match ElemTy::of(other) {
+                            Some(elem) => Ty::PrimRef { elem, mutable: false },
+                            None => {
+                                refusal(self.diags, span, &format!("a `for` loop over a set of `{}`", self.shown(other)));
+                                return Err(());
+                            }
+                        },
+                    };
+                    let var = self.open_loop_binding(binding, var_ty, span, true);
+                    TExprKind::ForBTreeSet {
+                        var,
+                        set: Box::new(TExpr { ty: Ty::Adt(def), span: slice.span, kind: TExprKind::BTreeSetIter { set: place, set_ty: Ty::Adt(def) } }),
+                        body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false },
+                    }
+                } else if let Some(walk) = value_walk {
                     walk.kind
                 } else if let Some(walk) = self.for_over_option_value(binding, &slice, span)? {
                     walk.kind
@@ -15050,6 +15321,10 @@ self.is_place(base)
                 TExprKind::BTreeIter { map, .. } => Some(map.clone()),
                 _ => None,
             },
+            TExprKind::ForBTreeSet { set, .. } => match &set.kind {
+                TExprKind::BTreeSetIter { set, .. } => Some(set.clone()),
+                _ => None,
+            },
             TExprKind::ForSlice { slice, .. } => match &slice.kind {
                 TExprKind::MakeSlice { place, .. } | TExprKind::SliceRange { base: place, .. } => {
                     let mut ty = self.locals[place.local as usize].ty;
@@ -15108,6 +15383,10 @@ self.is_place(base)
             TExprKind::ForMap { body, key_var, value_var, .. } | TExprKind::ForBTree { body, key_var, value_var, .. } => {
                 *body = checked;
                 rebound.extend([*key_var, *value_var]);
+            }
+            TExprKind::ForBTreeSet { body, var, .. } => {
+                *body = checked;
+                rebound.push(*var);
             }
             _ => unreachable!("check_for builds a for loop"),
         }
@@ -16363,7 +16642,29 @@ self.is_place(base)
             return Err(());
         };
         let value = self.check_expr(&args[0], Some(elem.ty()))?;
+        // The payload is the value's own type. `elem` is the expected element,
+        // and an expected element can be an instance the enclosing type was
+        // substituted with before this value settled its arguments — `Wrap<?0>`
+        // for a field declared `Wrap<U>`. Recording that instance while the value
+        // is a `Wrap<i64>` builds one into the other.
+        let elem = self.payload_at_value(elem, value.ty);
         Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::Some(Box::new(value)) })
+    }
+
+    /// The option payload a checked value actually is: the expected element when
+    /// the two name different templates, and the instance at the value's own
+    /// arguments when they name the same one.
+    fn payload_at_value(&mut self, elem: ElemTy, value: Ty) -> ElemTy {
+        let ElemTy::Adt(def) = elem else { return elem };
+        let Some(template) = self.res.instance(def).map(|row| row.template) else { return elem };
+        let Some((named, args)) = self.res.decompose(self.representative(value)) else { return elem };
+        if named != template {
+            return elem;
+        }
+        match self.reinstantiate(template, def, &args) {
+            Some(Ty::Adt(clone)) => ElemTy::Adt(clone),
+            _ => elem,
+        }
     }
 
     /// `None`: its payload's type is the expected option's.
@@ -19078,6 +19379,59 @@ self.is_place(base)
         Some(Ok(TExpr { ty, span, kind: TExprKind::BTreeNew { key, value } }))
     }
 
+    /// `BTreeSet::new()`, beside `check_btree_ctor`: the element
+    /// comes from the annotation, and an element this build does not order is
+    /// refused here rather than compiled into a table that compares its bytes.
+    fn check_btreeset_ctor(
+        &mut self,
+        callee: &[String],
+        args: &[ExprTree],
+        expected: Option<Ty>,
+        span: Span,
+    ) -> Option<Result<TExpr, ()>> {
+        let [head, item] = callee else { return None };
+        if head != "BTreeSet" {
+            return None;
+        }
+        let def = self.try_type_path(&callee[..1], span)?;
+        if !matches!(self.res.builtin_kind(def), Some((busty_store::BuiltinKind::BTreeSet, _))) {
+            return None;
+        }
+        match item.as_str() {
+            "new" => {}
+            other => {
+                refusal(self.diags, span, &format!("a `BTreeSet` constructor this build does not implement (`{other}`)"));
+                return Some(Err(()));
+            }
+        }
+        if !args.is_empty() {
+            self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this function takes 0 arguments but {} were supplied", args.len()));
+            return Some(Err(()));
+        }
+        let Some(ty) = expected.map(|expected| self.representative(expected)) else {
+            self.diags.error(Code::TYPE_ANNOTATION_NEEDED, span, "type annotations needed".to_owned());
+            return Some(Err(()));
+        };
+        let Some((busty_store::BuiltinKind::BTreeSet, params)) = self.res.builtin_kind(match ty {
+            Ty::Adt(def) => def,
+            _ => 0,
+        }) else {
+            self.diags.error(Code::TYPE_MISMATCH, span, format!("mismatched types: expected `{}`, found `BTreeSet<_>`", self.shown(ty)));
+            return Some(Err(()));
+        };
+        let Some(&elem) = params.first() else {
+            self.diags.error(Code::TYPE_ANNOTATION_NEEDED, span, "type annotations needed".to_owned());
+            return Some(Err(()));
+        };
+        if self.btree_key_width(elem).is_none() {
+            refusal(self.diags, span, &format!("a `BTreeSet` of `{}` (this build orders an integer, a `bool`, a `char`, a `&str` or a `String`; an `Ord` implementation is not a bound it can check)", self.shown(elem)));
+            return Some(Err(()));
+        }
+        // The map's block at value width 0: the table is the same one, and a
+        // set's iteration order is its key order by construction.
+        Some(Ok(TExpr { ty, span, kind: TExprKind::BTreeNew { key: elem, value: Ty::Unit } }))
+    }
+
     /// `Cow<str>::as_ref`: the borrowed text, or the owned text's view.
     /// Beside `check_btree_method`, for the same reason: the view is the
     /// checker's own `CowView`, which no declared method body can write
@@ -19278,11 +19632,19 @@ self.is_place(base)
                 };
                 Some(Ok(made))
             }
+            // `len` reads through a borrow of the table, as `HashMap::len`
+            // does: the receiver may be the map or a `&BTreeMap`, and the
+            // borrow is what says which struct the block is read out of.
             "len" => {
                 if !arity(0, self) {
                     return Some(Err(()));
                 }
-                Some(Ok(TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::BTreeLen(Box::new(receiver_expr)) }))
+                let borrow = TExpr {
+                    ty: Ty::Adt(def),
+                    span: receiver_expr.span,
+                    kind: TExprKind::BTreeIter { map: place, map_ty: Ty::Adt(def), index: 0 },
+                };
+                Some(Ok(TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::BTreeLen(Box::new(borrow)) }))
             }
             "iter" => {
                 if !arity(0, self) {
@@ -19293,6 +19655,157 @@ self.is_place(base)
             }
             other => {
                 refusal(self.diags, span, &format!("a `BTreeMap` method this build does not implement (`{other}`)"));
+                Some(Err(()))
+            }
+        }
+    }
+
+    /// A `BTreeSet`'s methods, beside `check_btree_method`. `insert` answers
+    /// whether the value was new, which is rustc's `bool` and the runtime's
+    /// "already present" flipped — the property that separates a set from a
+    /// list with a membership scan.
+    fn check_btreeset_method(
+        &mut self,
+        receiver_expr: TExpr,
+        name: &str,
+        args: &[ExprTree],
+        span: Span,
+    ) -> Option<Result<TExpr, ()>> {
+        let base_ty = match &receiver_expr.kind {
+            TExprKind::Local(local) => match receiver_expr.ty {
+                Ty::Adt(def) => (TPlace { local: *local, projections: Vec::new() }, def),
+                Ty::Ref { def, .. } => (TPlace { local: *local, projections: vec![TProjection::Deref] }, def),
+                Ty::Box(_) => match self.representative(receiver_expr.ty) {
+                    Ty::Adt(def) => (TPlace { local: *local, projections: vec![TProjection::Deref] }, def),
+                    _ => return None,
+                },
+                _ => return None,
+            },
+            TExprKind::Read { place } => match receiver_expr.ty {
+                Ty::Adt(def) => (place.clone(), def),
+                Ty::Ref { def, .. } => {
+                    let mut place = place.clone();
+                    place.projections.push(TProjection::Deref);
+                    (place, def)
+                }
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let (place, def) = base_ty;
+        let (kind, params) = self.res.builtin_kind(def)?;
+        if !matches!(kind, busty_store::BuiltinKind::BTreeSet) {
+            return None;
+        }
+        let Some(&elem) = params.first() else {
+            refusal(self.diags, span, "a `BTreeSet` instantiation with no element");
+            return Some(Err(()));
+        };
+        if self.btree_key_width(elem).is_none() {
+            refusal(self.diags, span, &format!("a `BTreeSet` of `{}` (this build orders an integer, a `bool`, a `char`, a `&str` or a `String`; an `Ord` implementation is not a bound it can check)", self.shown(elem)));
+            return Some(Err(()));
+        }
+        let arity = |expected: usize, checker: &mut Self| -> bool {
+            if args.len() == expected {
+                return true;
+            }
+            checker.diags.error(Code::WRONG_ARG_COUNT, span, format!("this method takes {expected} argument{} but {} were supplied", if expected == 1 { "" } else { "s" }, args.len()));
+            false
+        };
+        match name {
+            "insert" => {
+                if !arity(1, self) {
+                    return Some(Err(()));
+                }
+                if let Err(()) = self.check_place_can_write(&place, span, false) {
+                    return Some(Err(()));
+                }
+                let checked = match self.check_expr(&args[0], Some(elem)) {
+                    Ok(checked) => checked,
+                    Err(()) => return Some(Err(())),
+                };
+                let elem_expr = match self.coerce(span, elem, checked) {
+                    Ok(elem_expr) => elem_expr,
+                    Err(()) => return Some(Err(())),
+                };
+                Some(Ok(TExpr {
+                    ty: Ty::Bool,
+                    span,
+                    kind: TExprKind::BTreeSetInsert { set: place, set_ty: Ty::Adt(def), elem: Box::new(elem_expr) },
+                }))
+            }
+            "contains" | "remove" => {
+                if !arity(1, self) {
+                    return Some(Err(()));
+                }
+                if name == "remove" {
+                    if let Err(()) = self.check_place_can_write(&place, span, false) {
+                        return Some(Err(()));
+                    }
+                }
+                // A lookup takes `&T`, as `BTreeMap::get` does: a scalar
+                // arrives as its borrow, a `String` element as the `&str` the
+                // table compares.
+                let Some(arg_ty) = self.map_key_arg(elem) else {
+                    refusal(self.diags, span, &format!("a set lookup by `{}`", self.shown(elem)));
+                    return Some(Err(()));
+                };
+                let checked = match self.check_expr_temp_ok(&args[0], Some(arg_ty)) {
+                    Ok(checked) => checked,
+                    Err(()) => return Some(Err(())),
+                };
+                let elem_expr = match self.coerce(span, arg_ty, checked) {
+                    Ok(elem_expr) => elem_expr,
+                    Err(()) => return Some(Err(())),
+                };
+                let kind = match name {
+                    "contains" => TExprKind::BTreeSetContains { set: place, set_ty: Ty::Adt(def), elem: Box::new(elem_expr) },
+                    _ => TExprKind::BTreeSetRemove { set: place, set_ty: Ty::Adt(def), elem: Box::new(elem_expr) },
+                };
+                Some(Ok(TExpr { ty: Ty::Bool, span, kind }))
+            }
+            "len" => {
+                if !arity(0, self) {
+                    return Some(Err(()));
+                }
+                let borrow = TExpr {
+                    ty: Ty::Adt(def),
+                    span: receiver_expr.span,
+                    kind: TExprKind::BTreeSetIter { set: place, set_ty: Ty::Adt(def) },
+                };
+                Some(Ok(TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::BTreeLen(Box::new(borrow)) }))
+            }
+            "is_empty" => {
+                if !arity(0, self) {
+                    return Some(Err(()));
+                }
+                let borrow = TExpr {
+                    ty: Ty::Adt(def),
+                    span: receiver_expr.span,
+                    kind: TExprKind::BTreeSetIter { set: place, set_ty: Ty::Adt(def) },
+                };
+                let len = TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::BTreeLen(Box::new(borrow)) };
+                let zero = TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Int(0) };
+                Some(Ok(TExpr { ty: Ty::Bool, span, kind: TExprKind::Binary(BinOp::Eq, Box::new(len), Box::new(zero)) }))
+            }
+            "clear" => {
+                if !arity(0, self) {
+                    return Some(Err(()));
+                }
+                if let Err(()) = self.check_place_can_write(&place, span, false) {
+                    return Some(Err(()));
+                }
+                Some(Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::BTreeClear(place) }))
+            }
+            "iter" => {
+                if !arity(0, self) {
+                    return Some(Err(()));
+                }
+                let ty = Ty::Ref { def, mutable: false };
+                Some(Ok(TExpr { ty, span, kind: TExprKind::BTreeSetIter { set: place, set_ty: Ty::Adt(def) } }))
+            }
+            other => {
+                refusal(self.diags, span, &format!("a `BTreeSet` method this build does not implement (`{other}`)"));
                 Some(Err(()))
             }
         }
@@ -19781,8 +20294,12 @@ self.is_place(base)
                 let ty = self.expect(span, expr.ty, expected)?;
                 return Ok(TExpr { ty, ..expr });
             }
-            // `BTreeMap::new()`, beside `HashMap::new()`.
+            // `BTreeMap::new()`, beside `HashMap::new()`; `BTreeSet::new()`
+            // beside it.
             if let Some(made) = self.check_btree_ctor(callee, args, expected, span) {
+                return made;
+            }
+            if let Some(made) = self.check_btreeset_ctor(callee, args, expected, span) {
                 return made;
             }
             // `Box::new(x)` is the language's allocation, not a call to a declared
@@ -19870,6 +20387,15 @@ self.function_item_of(segments)
             ExprKind::Cast(payload) => {
                 let CastExpr { value, ty: to_src } = &**payload;
 {
+                // A float literal with no suffix takes its type from the cast, so
+                // `1e39 as f32` is judged at the literal — rustc refuses it as out
+                // of range, while `1e39f64 as f32` is an explicit `f64` that the
+                // cast saturates to infinity and is accepted. The suffix is what
+                // tells them apart, and only the literal path can see it.
+                let unsuffixed_float = match &value.kind {
+                    ExprKind::Float { value, suffix: None } => Some(*value),
+                    _ => None,
+                };
                 let value = self.check_expr(value, None)?;
                 // A literal cast has no other evidence for its own type, so it
                 // settles on rustc's fallback before the conversion is judged.
@@ -19885,6 +20411,13 @@ self.function_item_of(segments)
                     other => other,
                 };
                 let Some(to) = self.ty_of(to_src, span) else { return Err(()) };
+                if let (Ty::Float(FloatTy::F32), Some(written)) = (to, unsuffixed_float) {
+                    if written.is_finite() && (written as f32).is_infinite() {
+                        let message = format!("literal out of range for `f32`: {written}");
+                        self.diags.error(Code::LITERAL_OUT_OF_RANGE, value.span, message);
+                        return Err(());
+                    }
+                }
                 if !castable(from, to) {
                     // rustc names these two with E0606 rather than E0605: a cast
                     // that has no primitive target at all is E0605.
@@ -22568,16 +23101,30 @@ impl Finalize<'_> {
     /// the operation then wraps or traps at run time, which is what this build
     /// does with a value it cannot fold.
     fn lint(&mut self, level: busty_diag::LintLevel, code: Code, span: Span, message: String) {
-        match level {
+        self.lint_with_label(level, code, span, message, String::new())
+    }
+
+    /// [`Checker::lint`] carrying rustc's label as well as its sentence.
+    ///
+    /// rustc puts the file, line and column under the sentence and the operand that
+    /// decided the verdict in the label beside the snippet — `attempt to divide
+    /// `1_i64` by zero`. This build prints no snippet, so a label's text is printed
+    /// as `= label: …`, which is the only place the operand can appear once the
+    /// message itself is rustc's own sentence rather than that sentence plus an
+    /// explanation of it.
+    fn lint_with_label(&mut self, level: busty_diag::LintLevel, code: Code, span: Span, message: String, label: String) {
+        let mut diagnostic = match level {
             busty_diag::LintLevel::Deny | busty_diag::LintLevel::Forbid => {
-                self.diags.error(code, span, message);
                 self.ok = false;
+                busty_diag::Diagnostic::error(code, span, message)
             }
-            busty_diag::LintLevel::Warn => {
-                self.diags.push(busty_diag::Diagnostic::warning(Some(code), span, message))
-            }
-            busty_diag::LintLevel::Allow => {}
+            busty_diag::LintLevel::Warn => busty_diag::Diagnostic::warning(Some(code), span, message),
+            busty_diag::LintLevel::Allow => return,
+        };
+        if let Some(first) = diagnostic.labels.first_mut() {
+            first.message = label;
         }
+        self.diags.push(diagnostic);
     }
 
     /// Whether a block cannot complete: one of its statements cannot complete, or
@@ -22962,14 +23509,22 @@ impl Finalize<'_> {
                 }
             }
             TExprKind::Float(value) => {
-                // `1e400` is an infinity, which no `f32`/`f64` holds: rustc's
-                // `overflowing_literals` refuses it, and without this the module
-                // reached `llc`, which refused the constant instead.
-                if !value.is_finite() {
-                    let Ty::Float(float) = expr.ty else {
-                        self.ok = false;
-                        return;
-                    };
+                // The range is the *type's*, not the literal's. `1e400` is an
+                // infinity no float holds, and `1e300` is a perfectly finite `f64`
+                // that narrows to one in an `f32` slot — rustc's
+                // `overflowing_literals` refuses both rather than keep the
+                // infinity, so a program it rejects cannot compile here into a
+                // plausible-looking value. Underflow is not this: rustc rounds
+                // `1e-300` to zero and says nothing, and so does this.
+                let Ty::Float(float) = expr.ty else {
+                    self.ok = false;
+                    return;
+                };
+                let out_of_range = match float {
+                    FloatTy::F32 => !value.is_finite() || (*value as f32).is_infinite(),
+                    FloatTy::F64 => !value.is_finite(),
+                };
+                if out_of_range {
                     let message = format!("literal out of range for `{}`: {value}", float.name());
                     self.lint(self.lints.overflowing_literals, Code::LITERAL_OUT_OF_RANGE, expr.span, message);
                 }
@@ -23128,23 +23683,42 @@ impl Finalize<'_> {
                             }
                             BinOp::Div | BinOp::Rem => {
                                 let Ty::Int(int) = expr.ty else { unreachable!() };
+                                // rustc's sentence and rustc's label, measured on
+                                // 1.99: the message is the same for every operand and
+                                // the label is where the operand is named.
+                                let panic_sentence = "this operation will panic at runtime".to_owned();
                                 if rhs == 0 {
-                                    self.lint(
+                                    let label = match op {
+                                        BinOp::Rem => format!(
+                                            "attempt to calculate the remainder of `{lhs}_{}` with a divisor of zero",
+                                            int.name()
+                                        ),
+                                        _ => format!("attempt to divide `{lhs}_{}` by zero", int.name()),
+                                    };
+                                    self.lint_with_label(
                                         self.lints.unconditional_panic,
                                         Code::LITERAL_OUT_OF_RANGE,
                                         expr.span,
-                                        "this operation will panic at runtime: a constant is divided by zero".to_owned(),
+                                        panic_sentence,
+                                        label,
                                     );
                                 } else if lhs == int.min() && rhs == -1 {
                                     // The one quotient and remainder that do not
                                     // fit: rustc's `unconditional_panic`, and
                                     // here the CPU's SIGFPE at run time.
-                                    let message = format!(
-                                        "this operation will panic at runtime: `{}::MIN {} -1` overflows",
+                                    let label = format!(
+                                        "attempt to compute `{}::MIN {} -1_{}`, which would overflow",
                                         int.name(),
-                                        op.symbol()
+                                        op.symbol(),
+                                        int.name()
                                     );
-                                    self.lint(self.lints.unconditional_panic, Code::LITERAL_OUT_OF_RANGE, expr.span, message);
+                                    self.lint_with_label(
+                                        self.lints.unconditional_panic,
+                                        Code::LITERAL_OUT_OF_RANGE,
+                                        expr.span,
+                                        panic_sentence,
+                                        label,
+                                    );
                                 }
                             }
                             _ => {}
@@ -23321,6 +23895,14 @@ impl Finalize<'_> {
                 self.expr(value, false);
             }
             TExprKind::BTreeIter { .. } => {}
+            TExprKind::BTreeSetInsert { elem, .. } | TExprKind::BTreeSetContains { elem, .. } | TExprKind::BTreeSetRemove { elem, .. } => {
+                self.expr(elem, false);
+            }
+            TExprKind::BTreeClear(_) | TExprKind::BTreeSetIter { .. } => {}
+            TExprKind::ForBTreeSet { set, body, .. } => {
+                self.expr(set, false);
+                self.block(body);
+            }
             TExprKind::CowView { value } => self.expr(value, false),
             TExprKind::OptionIntoIter { option } => self.expr(option, false),
             TExprKind::VecChain { first, second } => {
@@ -23991,6 +24573,27 @@ mod tests {
     }
 }
 
+/// One bound's arguments with the item's own parameters settled, which is how rustc
+/// writes them: `C: Carrier<K>` at `put::<u64, Slot>` is `Carrier<u64>` and not
+/// `Carrier<K>`, because the parameter is the declaration's name for something the
+/// call has already said.
+///
+/// An argument still open here keeps the parameter's name: the instantiation did
+/// not settle it, and a name is the whole of what there is to print.
+fn settled_bound_args(res: &busty_resolve::Resolution, bound_args: &[Ty], subst: &[Ty]) -> Vec<Ty> {
+    bound_args
+        .iter()
+        .map(|arg| match arg {
+            Ty::Param(open) => subst
+                .get(*open as usize)
+                .copied()
+                .filter(|settled| res.is_closed(*settled))
+                .unwrap_or(*arg),
+            other => *other,
+        })
+        .collect()
+}
+
 /// One unmet bound, as the diagnostic rustc's `E0277` carries: the trait
 /// declaration's own `#[diagnostic::on_unimplemented(…)]` text when it wrote one,
 /// and the generic sentence when it did not.
@@ -24015,7 +24618,7 @@ fn report_unmet_bound(
     let generic = || {
         format!(
             "the trait bound `{arg_name}: {}` is not satisfied",
-            res.bound_name(bound, bound_args, params)
+            res.bound_name(bound, &settled_bound_args(res, bound_args, subst), params)
         )
     };
     let Some(text) = res.unimplemented_text(bound, &arg_name, bound_args, subst) else {
