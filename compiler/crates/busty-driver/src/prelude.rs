@@ -1231,6 +1231,7 @@ pub mod std {
 
 
 
+
 "#),
     // always
     ("", r#"    pub mod result {
@@ -1365,8 +1366,36 @@ pub mod std {
             p: __ptr<u8>,
         }
 
+        /// `btree_map::Entry`, rustc's two variants over the block-and-key payload
+        /// `BTreeEntry` carries, so the shapes are one model with a tag rather
+        /// than two models. `Vacant` is the first variant and therefore tag 0,
+        /// `Occupied` tag 1 — the value `busty-codegen` writes comes from
+        /// `busty_btree_contains`, so the discriminant is a fact about the table
+        /// rather than a guess at the call site, and both payload slots are
+        /// written by the same instruction sequence.
+        ///
+        /// The payload structs are declared before the enum that names them: a
+        /// prelude item whose field names a type declared *below* it registers no
+        /// layout, and every instantiation is then refused as "declared without a
+        /// layout this build can build". That is the order this needs, not a
+        /// property of the module it sits in.
         pub mod btree_map {
             pub use crate::std::collections::BTreeEntry;
+
+            pub struct VacantEntry<K, V> {
+                map: __ptr<u8>,
+                key: K,
+            }
+
+            pub struct OccupiedEntry<K, V> {
+                map: __ptr<u8>,
+                key: K,
+            }
+
+            pub enum Entry<K, V> {
+                Vacant(VacantEntry<K, V>),
+                Occupied(OccupiedEntry<K, V>),
+            }
         }
 
         /// `std::collections::LinkedList`: order is the type's definition, so the
@@ -1762,7 +1791,9 @@ pub mod std {
         impl Display for Error {
             pub fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
                 match self.raw == 0 {
-                    true => f.write_str(kind_name(self.kind())),
+                    true => {
+                        f.write_str(kind_name(self.kind()));
+                    }
                     false => {
                         f.write_str(__busty_strerror(self.raw));
                         f.write_str(" (os error ");
@@ -2021,8 +2052,12 @@ pub mod std {
         impl Debug for VarError {
             pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
                 match self.missing() {
-                    true => f.write_str("NotPresent"),
-                    false => f.write_str("NotUnicode(..)"),
+                    true => {
+                        f.write_str("NotPresent");
+                    }
+                    false => {
+                        f.write_str("NotUnicode(..)");
+                    }
                 }
                 fmt::Result::Ok(())
             }
@@ -2031,8 +2066,12 @@ pub mod std {
         impl Display for VarError {
             pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
                 match self.missing() {
-                    true => f.write_str("environment variable not found"),
-                    false => f.write_str("environment variable was not valid unicode: .."),
+                    true => {
+                        f.write_str("environment variable not found");
+                    }
+                    false => {
+                        f.write_str("environment variable was not valid unicode: ..");
+                    }
                 }
                 fmt::Result::Ok(())
             }
@@ -3338,6 +3377,115 @@ pub mod time {
     fn __busty_duration_not_built<T>() -> T {
         loop {}
     }
+
+    /// `core::time::SystemTime`: a reading of the machine's clock. rustc's is its
+    /// inner `Timespec` — 16 bytes, a `Duration` here — and the surface a crate
+    /// reaches is the epoch constant, the distance between two readings, and an
+    /// addition that answers `None` rather than wrapping.
+    ///
+    /// **No call here reads the clock.** `now`, `elapsed` and `checked_sub` are
+    /// declared and refused by name: a clock this build cannot read is not a number
+    /// to invent, and a program that met a made-up reading would be a program built
+    /// from an answer rustc never gives.
+    pub struct SystemTime {
+        dur: Duration,
+    }
+
+    pub const UNIX_EPOCH: SystemTime = SystemTime { dur: Duration::ZERO };
+
+    /// What `duration_since` answers when its argument is later than the receiver.
+    /// rustc's carries the negative offset; this carries the distance, which is the
+    /// only part a program can read back through `duration`.
+    pub struct SystemTimeError {
+        dur: Duration,
+    }
+
+    impl SystemTimeError {
+        pub fn duration(&self) -> Duration {
+            self.dur
+        }
+    }
+
+    impl SystemTime {
+        /// rustc's `SystemTime::UNIX_EPOCH`, the same value the module-level
+        /// `UNIX_EPOCH` re-exports: a crate writes whichever of the two spellings.
+        pub const UNIX_EPOCH: SystemTime = SystemTime { dur: Duration::ZERO };
+
+        pub fn duration_since(&self, earlier: SystemTime) -> Result<Duration, SystemTimeError> {
+            if self.dur.secs < earlier.dur.secs
+                || (self.dur.secs == earlier.dur.secs && self.dur.nanos < earlier.dur.nanos)
+            {
+                return Err(SystemTimeError { dur: time_between_below(earlier.dur, self.dur) });
+            }
+            Ok(time_between_below(self.dur, earlier.dur))
+        }
+
+        pub fn checked_add(&self, dur: Duration) -> Option<SystemTime> {
+            // The overflow question asked before any add can wrap: `u64::MAX` minus
+            // a `u64` cannot underflow, and the carry is the only other way past it.
+            if dur.secs > u64::MAX - self.dur.secs {
+                return None;
+            }
+            let secs = self.dur.secs + dur.secs;
+            let nanos = self.dur.nanos + dur.nanos;
+            if nanos < 1_000_000_000 {
+                return Some(SystemTime { dur: Duration { secs, nanos } });
+            }
+            if secs == u64::MAX {
+                return None;
+            }
+            Some(SystemTime { dur: Duration { secs: secs + 1, nanos: nanos - 1_000_000_000 } })
+        }
+
+        pub fn now() -> SystemTime {
+            __busty_duration_not_built()
+        }
+
+        pub fn elapsed(&self) -> Result<Duration, SystemTimeError> {
+            __busty_duration_not_built()
+        }
+
+        pub fn checked_sub(&self, dur: Duration) -> Option<SystemTime> {
+            __busty_duration_not_built()
+        }
+    }
+
+    impl PartialEq for SystemTime {
+        pub fn eq(&self, other: &SystemTime) -> bool {
+            self.dur == other.dur
+        }
+        pub fn ne(&self, other: &SystemTime) -> bool {
+            self.dur != other.dur
+        }
+    }
+
+    impl Eq for SystemTime {}
+
+    impl PartialOrd for SystemTime {
+        pub fn lt(&self, other: &SystemTime) -> bool {
+            self.dur < other.dur
+        }
+        pub fn le(&self, other: &SystemTime) -> bool {
+            self.dur <= other.dur
+        }
+        pub fn gt(&self, other: &SystemTime) -> bool {
+            self.dur > other.dur
+        }
+        pub fn ge(&self, other: &SystemTime) -> bool {
+            self.dur >= other.dur
+        }
+    }
+
+    /// The distance from `earlier` to `later`, which the callers only ask for when
+    /// `later` is the later of the two: the borrow is the one a `Duration`
+    /// subtraction needs beyond a `u32` of nanos.
+    fn time_between_below(later: Duration, earlier: Duration) -> Duration {
+        if later.nanos >= earlier.nanos {
+            Duration { secs: later.secs - earlier.secs, nanos: later.nanos - earlier.nanos }
+        } else {
+            Duration { secs: later.secs - earlier.secs - 1, nanos: later.nanos + 1_000_000_000 - earlier.nanos }
+        }
+    }
 }
 "#),
     ("", "}"),
@@ -3852,6 +4000,22 @@ pub fn classify(
         ] {
             if let Some(def) = res.method(cstring, name).map(|method| method.def) {
                 not_built.push((def, "CString", name, why));
+            }
+        }
+    }
+    // `SystemTime`'s clock reads. The surface a crate reaches is the shape and the
+    // distance between two readings; anything that would have to ask the machine
+    // what time it is refuses by name, because a made-up reading is a program built
+    // from an answer rustc never gives.
+    let system_time = spliced("time").ok().flatten().map(|time| item(Some(time), "SystemTime", true)).unwrap_or(0);
+    if system_time != 0 {
+        for (name, why) in [
+            ("now", "a reading of the machine's clock, which this build does not take"),
+            ("elapsed", "a reading of the machine's clock, which this build does not take"),
+            ("checked_sub", "a subtraction that can reach before the epoch, which this build does not model"),
+        ] {
+            if let Some(def) = res.method(system_time, name).map(|method| method.def) {
+                not_built.push((def, "SystemTime", name, why));
             }
         }
     }
