@@ -1,14 +1,12 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = "  x|x  | x |\n"
 // exit = 0
 //
 // A width on a `char`: rustc pads the character itself — right, left and centred —
-// and this build's character leaf prints one scalar with no width of its own. The
-// refusal names the construct, and the same sentence is what both arms emit, which
-// is the half of this row that a printed value cannot show: a `char` padded by the
-// wrong count would still be a `char`, and a `refuse` that one arm answered with a
-// different diagnostic would be two compilers.
+// and this build pads the scalar through the formatter's own char leaf, so the
+// three flags reach one leaf and print what rustc prints. This row was written as
+// a `BUSTY002` refusal while the spec'd `char` had no leaf; #418 gave it one, so
+// the refusal outgrew the compiler and is promoted here, value and exit unchanged.
 // ---
 fn main() {
     println!("{:>3}|{:<3}|{:^3}|", 'x', 'x', 'x');
