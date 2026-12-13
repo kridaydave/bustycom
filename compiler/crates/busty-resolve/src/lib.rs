@@ -1873,6 +1873,7 @@ impl Resolution {
             Ty::Slice { elem, mutable: true } => format!("&mut [{}]", self.ty_name(elem.ty())),
             Ty::Vec { elem } => format!("Vec<{}>", self.ty_name(elem.ty())),
             Ty::Option { elem } => format!("Option<{}>", self.ty_name(elem.ty())),
+            Ty::BoxSlice { elem } => format!("Box<[{}]>", self.ty_name(elem.ty())),
             // An instantiation is named by its template and its arguments —
             // `MaybeUninit<u8>`, not `{struct}` — because the type is the whole of
             // what a diagnostic like `field `bytes` has type `[MaybeUninit<u8>; 40]`
@@ -2809,11 +2810,15 @@ impl Resolution {
                     // that can say what the element is. Answering an open element
                     // with the bare parameter instead leaves a `&{type parameter}`
                     // that nothing downstream recognises as a reference at all.
-                    Some(elem) => Ty::PrimRef { elem, mutable },
-                    // `&T` at `T = Vec<u8>`: a reference to a container this build
-                    // names but which has no reference variant of its own, which is
-                    // exactly the `RefTo` row a written `&Vec<u8>` resolves to.
-                    None if reference_pointee(other) => {
+                    // A `String` is a three-word value, not a scalar the borrow
+                    // points at word by word: `&T` at `T = String` is the `RefTo`
+                    // row below, the same one a written `&String` resolves to.
+                    Some(elem) if !matches!(elem, ElemTy::String) => Ty::PrimRef { elem, mutable },
+                    // `&T` at `T = Vec<u8>` or `T = String`: a reference to a
+                    // container this build names but which has no reference variant
+                    // of its own, which is exactly the `RefTo` row a written
+                    // `&Vec<u8>` resolves to.
+                    _ if reference_pointee(other) => {
                         Ty::RefTo { pointee: store.intern_pointee(other), mutable }
                     }
                     // A `&T` at a `T` no reference here can name (a `str`, a
@@ -4439,7 +4444,7 @@ impl Resolution {
                     // reference is to the number the binding named, which is what
                     // `&u8` is everywhere else.
                     other => match ElemTy::of(other) {
-                        Some(elem) if !elem.is_open() => Some(Ty::PrimRef { elem, mutable }),
+                        Some(elem) if !elem.is_open() && !matches!(elem, ElemTy::String) => Some(Ty::PrimRef { elem, mutable }),
                         // A binding that is not a reference's pointee makes this
                         // instantiation impossible rather than silently wrong.
                         _ => None,
@@ -4614,6 +4619,9 @@ impl Resolution {
             Ty::Vec { elem } => Some(Ty::Vec { elem: self.subst_elem(store, elem, args) }),
             Ty::Array { elem, len } => Some(Ty::Array { elem: self.subst_elem(store, elem, args), len }),
             Ty::Slice { elem, mutable } => Some(Ty::Slice { elem: self.subst_elem(store, elem, args), mutable }),
+            // `Box<[T]>` over a parameter: the block's address beside its length,
+            // at the element the instantiation names.
+            Ty::BoxSlice { elem } => Some(Ty::BoxSlice { elem: self.subst_elem(store, elem, args) }),
             Ty::RawPtr { elem, mutable } => Some(Ty::RawPtr { elem: self.subst_elem(store, elem, args), mutable }),
             Ty::Tuple(index) => {
                 let elements = store.tuple_of(index)?.to_vec();
@@ -5231,7 +5239,7 @@ fn mentions_projection(store: &Store, ty: Ty) -> bool {
 /// skipped rather than refused on a spelling difference.
 fn comparable_shape(store: &Store, res: &Resolution, ty: Ty) -> bool {
     let elem = |elem: ElemTy| match elem {
-        ElemTy::Bool | ElemTy::Char | ElemTy::Int(_) | ElemTy::Float(_) | ElemTy::Str | ElemTy::Bytes => true,
+        ElemTy::Bool | ElemTy::Char | ElemTy::Int(_) | ElemTy::Float(_) | ElemTy::Str | ElemTy::String | ElemTy::Bytes => true,
         ElemTy::Adt(def) => comparable_shape(store, res, Ty::Adt(def)),
         ElemTy::Tuple(id) => store
             .tuples
@@ -6456,6 +6464,7 @@ fn resolve_meta_ty(ty: &busty_meta::MetaTy, adts: &HashMap<String, DefId>) -> Op
         MetaTy::Bool => Some(Ty::Bool),
         MetaTy::Char => Some(Ty::Char),
         MetaTy::Str => Some(Ty::Str),
+        MetaTy::String => Some(Ty::String),
         MetaTy::Primitive(name) => match IntTy::from_name(name) {
             Some(int) => Some(Ty::Int(int)),
             None => FloatTy::from_name(name).map(Ty::Float),
@@ -7474,7 +7483,7 @@ pub fn arch_intrinsic_message(name: &str) -> String {
 /// `String` is absent on purpose: it takes no arguments, so a written path to it is
 /// resolved by a different site, and this rule would claim a spelling it does not
 /// answer.
-fn builtin_path_name(name: &str) -> Option<&'static str> {
+pub fn builtin_path_name(name: &str) -> Option<&'static str> {
     match name {
         "std::boxed::Box" | "alloc::boxed::Box" | "__busty_alloc_crate::boxed::Box" => Some("Box"),
         "std::vec::Vec" | "alloc::vec::Vec" | "__busty_alloc_crate::vec::Vec" => Some("Vec"),
@@ -9504,7 +9513,7 @@ fn copyable_field(store: &Store, res: &Resolution, def: DefId, ty: Ty, args: &[T
         // another name, and a borrow of one is a borrow.
         Ty::Dyn { owned: true, .. } => FieldCopy::NotCopy,
         Ty::Dyn { .. } => FieldCopy::Copy,
-        Ty::String | Ty::Vec { .. } | Ty::Box(_) | Ty::Closure(_) | Ty::Ptr(_) => FieldCopy::NotCopy,
+        Ty::String | Ty::Vec { .. } | Ty::Box(_) | Ty::BoxSlice { .. } | Ty::Closure(_) | Ty::Ptr(_) => FieldCopy::NotCopy,
         // A tuple is `Copy` when each of its members is, which is rustc's builtin
         // impl for every tuple whose elements are `Copy`.
         Ty::Tuple(index) => match store.tuple_of(index) {
@@ -12231,13 +12240,13 @@ fn ty_of(
                     return None;
                 }
             }
-            // A `Box` of a slice has the same shape of problem and no allocation to
-            // own: rustc's is data beside a length, and this build's `Box<T>` is one
-            // word. Laid out at 8 it would be a silently wrong shape rather than a
-            // wall, so it is refused where it is written.
-            if matches!(pointee, Ty::Slice { .. }) {
-                refusal(diags, span, BOX_OF_A_SLICE);
-                return None;
+            // A `Box` of a slice is its own type rather than a `Box` of the two-word
+            // `&[T]` value this build spells a written slice with: the box owns the
+            // block and the slice borrows one, and rustc's `Box<[T]>` is the
+            // block's address beside its length. `Ty::BoxSlice` carries the element
+            // so that `size_of` answers 16 without a pointee-table lookup.
+            if let Ty::Slice { elem, .. } = pointee {
+                return Some(store.intern_box_slice(elem));
             }
             let pointee = match pointee {
                 // Monomorphisation substitutes a parameter in a signature; a
@@ -12329,7 +12338,7 @@ fn ty_of(
                         refusal(
                             diags,
                             span,
-                            &format!("a vector of `{}` (a vector element is a number, a bool, a struct or an enum)", res.ty_name(inner)),
+                            &format!("a vector of `{}` (a vector element is a number, a bool, a char, a `&str`, a `String`, a struct or an enum; a container element is carried without indirection, so a vector of vectors is its own change)", res.ty_name(inner)),
                         );
                         None
                     }
@@ -12456,7 +12465,7 @@ fn ty_of(
                 None
             }
             Some(other) => match ElemTy::of(other) {
-                Some(elem) if !elem.is_open() => Some(Ty::PrimRef { elem, mutable: *mutable }),
+                Some(elem) if !elem.is_open() && !matches!(elem, ElemTy::String) => Some(Ty::PrimRef { elem, mutable: *mutable }),
                 // `&Vec<T>`, `&String`, `&Option<T>`, `&[u8; 4]`: a reference to a
                 // type this build does name, but which has no reference variant of
                 // its own. The pointee goes in the interned table `Ty::Ptr` and
@@ -12490,7 +12499,9 @@ fn ty_of(
             // the settled pointee. An element inference has not settled is a
             // different question — nothing supplies it — and stays refused.
             Some(other) => match ElemTy::of(other) {
-                Some(elem) if !matches!(elem, ElemTy::IntVar(_) | ElemTy::FloatVar(_)) => Some(Ty::RawPtr { elem, mutable: *mutable }),
+                Some(elem) if !matches!(elem, ElemTy::IntVar(_) | ElemTy::FloatVar(_)) && !matches!(elem, ElemTy::String) => {
+                    Some(Ty::RawPtr { elem, mutable: *mutable })
+                }
                 _ => {
                     refusal(
                         diags,
@@ -12649,9 +12660,13 @@ fn referenced(store: &mut Store, arg: Ty, mutable: bool) -> Option<Ty> {
         Ty::Param(index) => Ty::ParamRef { index, mutable },
         Ty::Str => Ty::Str,
         other => match ElemTy::of(other) {
-            Some(elem) => Ty::PrimRef { elem, mutable },
-            None if reference_pointee(other) => Ty::RefTo { pointee: store.intern_pointee(other), mutable },
-            None => return None,
+            // A `String` is a three-word value, not a scalar the borrow can point
+            // at word by word: `&self` on an `impl ... for String` is the
+            // pointee-carrying reference below, the same row a written `&String`
+            // resolves to.
+            Some(elem) if !matches!(elem, ElemTy::String) => Ty::PrimRef { elem, mutable },
+            _ if reference_pointee(other) => Ty::RefTo { pointee: store.intern_pointee(other), mutable },
+            _ => return None,
         },
     })
 }
@@ -13015,11 +13030,6 @@ fn resolve_fields(
 /// annotation or `Box::new` (the checker). One string, because a wall is only a
 /// wall where every path meets the same one.
 pub const BOX_OF_UNSIZED: &str = "a `Box` of a type with no size (`Box<core::ffi::CStr>`): rustc's is a two-word pointer and this build's `Box<T>` is one word";
-
-/// What a `Box` of a slice is refused with. Same arithmetic as [`BOX_OF_UNSIZED`]:
-/// a boxed slice is `(ptr, len)` in rustc and one word here, and this build has no
-/// `into_boxed_slice` or unsizing coercion to make one.
-pub const BOX_OF_A_SLICE: &str = "a `Box` of a slice (`Box<[T]>`, two words — the data beside its length — where this build's `Box<T>` is one word and has no `into_boxed_slice` to build the other)";
 
 /// Whether this ADT is the unsized type a `Box` of it cannot be laid out at one
 /// word: the `core::ffi::CStr` this compiler ships, or any type the driver has
@@ -14796,17 +14806,17 @@ fn register_impl(
                     // address of the value, which is what `&0` already is here
                     // ([`Ty::PrimRef`]) and what `*self` reads back through.
                     (ReceiverKind::Ref, other) => match ElemTy::of(other) {
-                        Some(elem) if !elem.is_open() => Ty::PrimRef { elem, mutable: false },
-                        Some(_) => {
-                            refusal(diags, f.name_span, "a `&self` receiver on a type the checker has not settled");
-                            return;
-                        }
+                        Some(elem) if !elem.is_open() && !matches!(elem, ElemTy::String) => Ty::PrimRef { elem, mutable: false },
                         // `impl ToOwned for String`, `impl Mk for Vec<u8>`: the
                         // borrow of a container is the `RefTo` row a written
                         // `&String` already resolves to, so the receiver is the
                         // type a parameter of that shape has.
-                        None if reference_pointee(other) => {
+                        _ if reference_pointee(other) => {
                             Ty::RefTo { pointee: store.intern_pointee(other), mutable: false }
+                        }
+                        Some(_) => {
+                            refusal(diags, f.name_span, "a `&self` receiver on a type the checker has not settled");
+                            return;
                         }
                         None => {
                             refusal(
@@ -14821,7 +14831,7 @@ fn register_impl(
                         }
                     },
                     (ReceiverKind::MutRef, other) => match ElemTy::of(other) {
-                        Some(elem) if !elem.is_open() => Ty::PrimRef { elem, mutable: true },
+                        Some(elem) if !elem.is_open() && !matches!(elem, ElemTy::String) => Ty::PrimRef { elem, mutable: true },
                         _ if reference_pointee(other) => {
                             Ty::RefTo { pointee: store.intern_pointee(other), mutable: true }
                         }
@@ -15056,7 +15066,16 @@ fn register_impl(
                 // The block's own names, not the type's: one type may implement
                 // one trait at two argument lists, and the other impl's method is
                 // not this block's answer.
-                if !declared.iter().any(|name| name == &required.name) {
+                //
+                // A method rustc *provides* is one an impl may leave out, and this
+                // build's own declaration of the trait names it only because it has
+                // no default body to carry instead: `std::error::Error`'s
+                // `description` is the pre-1.42 spelling of `source` and every impl
+                // of the trait in rustc is empty. The same table licenses an impl to
+                // *write* one (E0407), so it decides membership in both directions.
+                if !declared.iter().any(|name| name == &required.name)
+                    && !trait_provided_members(&trait_decl.name).contains(&required.name.as_str())
+                {
                     diags.error(
                         Code::MISSING_TRAIT_ITEM,
                         tree.self_ty_span,
@@ -15393,7 +15412,8 @@ fn names_projection(store: &Store, res: &Resolution, ty: Ty) -> bool {
         Ty::Array { elem, .. }
         | Ty::Slice { elem, .. }
         | Ty::Vec { elem }
-        | Ty::Option { elem } => names_projection(store, res, elem.ty()),
+        | Ty::Option { elem }
+        | Ty::BoxSlice { elem } => names_projection(store, res, elem.ty()),
         Ty::Adt(_) | Ty::App(_) | Ty::Ref { .. } | Ty::AppRef { .. } => {
             res.shape(ty).is_some_and(|(_, args)| args.iter().any(|arg| names_projection(store, res, *arg)))
         }

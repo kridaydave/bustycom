@@ -1107,6 +1107,12 @@ pub enum ElemTy {
     /// payload type to hold, and so that `["-c", "exit 3"]` is an array a
     /// `Command::args` can be handed.
     Str,
+    /// `String`: an element that owns a buffer of its own. It is three words —
+    /// the buffer, its length and its capacity — exactly as `Vec<u8>` is, and
+    /// the vector that holds it releases every element's buffer where it gives
+    /// the element up, which is what makes a list of strings a list of
+    /// allocations rather than a list of leaked headers.
+    String,
     /// `&[u8]`: the pointer and length a byte slice is, the same two words a
     /// `&str` is. It exists so that a byte-walking API can answer the bytes it
     /// walked — `[u8]::strip_prefix` answers `Option<&[u8]>` in rustc, and with
@@ -1148,6 +1154,7 @@ impl ElemTy {
             Ty::Adt(def) => Some(ElemTy::Adt(def)),
             Ty::Tuple(index) => Some(ElemTy::Tuple(index)),
             Ty::Str => Some(ElemTy::Str),
+            Ty::String => Some(ElemTy::String),
             Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false } => Some(ElemTy::Bytes),
             Ty::IntVar(index) => Some(ElemTy::IntVar(index)),
             Ty::FloatVar(index) => Some(ElemTy::FloatVar(index)),
@@ -1171,6 +1178,7 @@ impl ElemTy {
             ElemTy::Adt(def) => Ty::Adt(def),
             ElemTy::Tuple(index) => Ty::Tuple(index),
             ElemTy::Str => Ty::Str,
+            ElemTy::String => Ty::String,
             ElemTy::Bytes => Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false },
             ElemTy::IntVar(index) => Ty::IntVar(index),
             ElemTy::FloatVar(index) => Ty::FloatVar(index),
@@ -1337,6 +1345,17 @@ pub enum Ty {
     /// [`Store::pointees`], the same table [`Ty::Ptr`] uses, because both are one
     /// address and the question a reader asks of either is what it points at.
     Box(u32),
+    /// `Box<[T]>`: rustc's boxed slice, the allocation's address beside its
+    /// length. It carries its element rather than a pointee row for the reason
+    /// [`Ty::Box`] carries one: [`size_of`] is a pure function over a type and the
+    /// pointee table, so a two-word box whose width came from a table `size_of`
+    /// does not receive would be sized by a rule no reader can follow.
+    ///
+    /// It is a distinct variant rather than a flag on [`Ty::Box`] for the reason
+    /// [`Ty::Dyn`] is distinct from a reference: an owning fat pointer is its own
+    /// shape, and every match that must handle one is an exhaustive-match error
+    /// until it does.
+    BoxSlice { elem: ElemTy },
     /// `fn(A, B) -> C`. A function pointer is one machine word, and the signature
     /// is what a call through one is checked against.
     FnPtr(u32),
@@ -1435,6 +1454,7 @@ impl Ty {
             Ty::Closure(_) => "{closure}".to_owned(),
             Ty::Ptr(_) => "&{temporary}".to_owned(),
             Ty::Box(_) => "Box<{struct}>".to_owned(),
+            Ty::BoxSlice { elem } => format!("Box<[{}]>", elem.name()),
             Ty::FnPtr(_) => "{function pointer}".to_owned(),
             Ty::FnItem(_) => "{function}".to_owned(),
             Ty::Assoc(_) => "{associated type}".to_owned(),
@@ -1514,8 +1534,11 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) -> 
         // `Option<&T>` as a slice's `get` answers it: a tag beside an address.
         Ty::OptRef { .. } => 16,
         // A trait object is the pair `{data, vtable}`, the two words a slice is
-        // with a table where the length sits.
-        Ty::Slice { .. } | Ty::Str | Ty::Dyn { .. } => 16,
+        // with a table where the length sits. A boxed slice is the same pair with
+        // the allocation's address where the vtable sits: rustc's `Box<[T]>` is
+        // 16 bytes whatever its element, which is the width this variant exists to
+        // carry without a pointee-table lookup.
+        Ty::Slice { .. } | Ty::Str | Ty::Dyn { .. } | Ty::BoxSlice { .. } => 16,
         Ty::Vec { .. } | Ty::String => 24,
         Ty::Array { elem, len } => size_of(elem.ty(), layouts, tuples).saturating_mul(len),
         // The builtin `Option<T>` is `{ i1, T }`: a one-byte tag at the payload's
@@ -2140,6 +2163,12 @@ impl Store {
     /// asks of either is what it points at.
     pub fn intern_box(&mut self, pointee: Ty) -> Ty {
         Ty::Box(self.intern_pointee(pointee))
+    }
+
+    /// `Box<[elem]>` is its element and nothing else, so there is nothing to
+    /// intern: two boxed slices of one element are one type.
+    pub fn intern_box_slice(&self, elem: ElemTy) -> Ty {
+        Ty::BoxSlice { elem }
     }
 
     /// What a [`Ty::Box`] or a [`Ty::Ptr`] points at.
