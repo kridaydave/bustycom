@@ -7744,9 +7744,12 @@ fn classify(attr: &busty_syntax::Attr, shape: Shape<'_>) -> Verdict {
         "test" | "ignore" => Verdict::Honoured,
         "should_panic" => Verdict::Ignored("a panic ends the process and there is no `catch_unwind` to hold it"),
         "bench" => Verdict::Ignored("this build runs no benchmarks"),
-        // A crate-export annotation: one crate is compiled, and nothing outside it
-        // reads the attribute.
-        "macro_export" | "automatically_derived" | "non_exhaustive" | "doc"
+        // A crate-export annotation. `#[macro_export]` is honoured inside the crate:
+        // it puts the macro in the crate root's macro namespace, so a bare `name!()`
+        // reaches it from any module after its definition. The rest decide nothing
+        // outside the crate being compiled.
+        "macro_export" => Verdict::Honoured,
+        "automatically_derived" | "non_exhaustive" | "doc"
         | "allow_internal_unstable" | "rustc_std_internal_symbol" | "rustc_builtin_macro" => {
             Verdict::Ignored("it decides nothing when one crate is compiled on its own")
         }
