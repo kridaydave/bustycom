@@ -1075,3 +1075,122 @@ fn a_crate_attribute_at_the_top_of_a_fence_is_hoisted() {
     assert!(stdout.contains("test result: FAILED. 1 passed; 1 failed"), "the summary counts both:\n{stdout}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+/// A `main` that returns a `Result`: rustc ends such a program through
+/// `impl<E: Debug> Termination for Result<(), E>` — the body runs, and an `Err`
+/// is printed as `Error: {e:?}` on stderr with status 1. Both arms are pinned
+/// here, at the process boundary and inside a doc fence, because that fence is
+/// where the shape is reached first: every `cargo test` whose example opens with
+/// `fn main() -> Result<..>` runs it.
+#[test]
+fn a_result_main_reports_the_way_rustc_ends_one() {
+    let dir = scratch("result-main");
+    let ok = dir.join("ok.rs");
+    std::fs::write(
+        &ok,
+        "fn main() -> Result<(), String> {\n    println!(\"ran\");\n    Ok(())\n}\n",
+    )
+    .expect("the crate");
+    let (code, _, stderr) = run(&[
+        "--crate-name".as_ref(),
+        "ok".as_ref(),
+        "--edition=2024".as_ref(),
+        "--emit=link".as_ref(),
+        "--out-dir".as_ref(),
+        dir.as_os_str(),
+        ok.as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "a `Result` main compiles:\n{stderr}");
+    let output = Command::new(dir.join("ok")).output().expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "ran\n", "the body ran");
+    assert_eq!(output.status.code(), Some(0), "`Ok` is status 0");
+
+    let err = dir.join("err.rs");
+    std::fs::write(
+        &err,
+        "fn main() -> Result<(), String> {\n    println!(\"before\");\n    Err(\"boom\".to_string())\n}\n",
+    )
+    .expect("the crate");
+    let (code, _, stderr) = run(&[
+        "--crate-name".as_ref(),
+        "err".as_ref(),
+        "--edition=2024".as_ref(),
+        "--emit=link".as_ref(),
+        "--out-dir".as_ref(),
+        dir.as_os_str(),
+        err.as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "the `Err` arm compiles too:\n{stderr}");
+    let output = Command::new(dir.join("err")).output().expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "before\n", "the body's own output comes first");
+    // rustc's `Termination` prints the error's `Debug`, quotes included, on stderr.
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "Error: \"boom\"\n", "the report is rustc's");
+    assert_eq!(output.status.code(), Some(1), "and the status is the report's");
+
+    // Inside a doc fence, where the wall was: rustc runs this fence and reports
+    // `ok` for the `Ok` arm, `FAILED` for the `Err` one, with the program's own
+    // stderr under the row.
+    std::fs::write(
+        dir.join("doc.rs"),
+        "/// ```\n\
+         /// fn main() -> Result<(), String> {\n\
+         ///     println!(\"fence\");\n\
+         ///     Ok(())\n\
+         /// }\n\
+         /// ```\n\
+         pub fn ok_fence() {}\n\
+         \n\
+         /// ```\n\
+         /// fn main() -> Result<(), String> {\n\
+         ///     Err(\"fence boom\".to_string())\n\
+         /// }\n\
+         /// ```\n\
+         pub fn err_fence() {}\n",
+    )
+    .expect("the crate");
+    let (_, stdout, stderr) = run(&[
+        "--edition=2024".as_ref(),
+        "--test".as_ref(),
+        dir.join("doc.rs").as_os_str(),
+        "--test-run-directory".as_ref(),
+        dir.as_os_str(),
+    ]);
+    assert!(stdout.contains(" - ok_fence (line 1) ... ok"), "a fence whose `main` succeeds passes:\n{stdout}{stderr}");
+    assert!(stdout.contains(" - err_fence (line 9) ... FAILED"), "and one that reports fails, as rustdoc fails it:\n{stdout}");
+    assert!(stdout.contains("Error: \"fence boom\""), "with rustc's report as the reason:\n{stdout}");
+    assert!(stdout.contains("test result: FAILED. 1 passed; 1 failed"), "the summary counts both:\n{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The two return types this build does not end a program with still carry
+/// rustc's code and its sentence: `Error` is E0277 either way, and the wording
+/// names what rustc names — `Termination`, and the payload for a `Result` whose
+/// `()` arm is missing.
+#[test]
+fn a_main_return_type_rustc_refuses_is_refused_with_its_sentence() {
+    let dir = scratch("result-main-refused");
+    let payload = dir.join("payload.rs");
+    std::fs::write(&payload, "fn main() -> Result<i64, String> { Ok(1) }\n").expect("the crate");
+    let (code, _, stderr) = run(&[
+        "--edition=2024".as_ref(),
+        "--emit=metadata".as_ref(),
+        "--out-dir".as_ref(),
+        dir.as_os_str(),
+        payload.as_os_str(),
+    ]);
+    assert_eq!(code, Some(1), "rustc refuses `Result<i64, _>`:\n{stderr}");
+    assert!(stderr.contains("E0277"), "as E0277:\n{stderr}");
+    assert!(stderr.contains("the trait bound `i64: Termination` is not satisfied"), "naming the payload's bound:\n{stderr}");
+
+    let not_debug = dir.join("not_debug.rs");
+    std::fs::write(&not_debug, "struct NoDebug;\nfn main() -> Result<(), NoDebug> { Err(NoDebug) }\n").expect("the crate");
+    let (code, _, stderr) = run(&[
+        "--edition=2024".as_ref(),
+        "--emit=metadata".as_ref(),
+        "--out-dir".as_ref(),
+        dir.as_os_str(),
+        not_debug.as_os_str(),
+    ]);
+    assert_eq!(code, Some(1), "an error that is not `Debug` cannot be reported:\n{stderr}");
+    assert!(stderr.contains("the trait bound `NoDebug: Debug` is not satisfied"), "and the bound is named:\n{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
