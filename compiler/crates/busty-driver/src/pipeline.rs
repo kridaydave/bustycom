@@ -63,7 +63,7 @@ use crate::Status;
 /// different `DefId` — can never satisfy it and the reverse holds too. The two
 /// share a shape and not an identity, which is exactly the rule the acceptance has
 /// to keep.
-const CORE_PRELUDE: &str = r#"
+pub(crate) const CORE_PRELUDE: &str = r#"
 pub mod core {
     /// `core::mem`: the leaves that read, write and forget a value's bytes.
     ///
@@ -3023,6 +3023,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // skipped for it as well: building that set faults in the preludes' own
     // text (a few hundred kB of rodata) on the one crate shape that can never
     // use it, and the empty crate's peak is exactly that faulting.
+    let mut demanded: Vec<&'static str> = Vec::new();
     if inv.test || (!parsed.items.is_empty() && names_the_prelude(s)) {
         if let Some(prelude_file) = s.sources.add("<core>".to_owned(), CORE_PRELUDE.to_owned()) {
             s.core_file = Some(prelude_file);
@@ -3062,10 +3063,13 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // The standard surface is this compiler's source too, so it is outside the
         // census for the same reason the prelude is: the rows are about the crate.
         busty_syntax::census::pause();
-        let spliced = crate::prelude::splice(sources, &**frontend, diags, &mut parsed.items);
+        let spliced = crate::prelude::splice(sources, &**frontend, diags, &mut parsed.items, CORE_PRELUDE);
         busty_syntax::census::resume();
         match spliced {
-            Some(file) => s.prelude_file = Some(file),
+            Some((file, asked)) => {
+                s.prelude_file = Some(file);
+                demanded = asked;
+            }
             None => {
                 s.stamps.stamp(Phase::Parse, &s.store, &s.preludes());
                 return stop_at(s, inv, Phase::Parse, input_path.as_deref());
@@ -3208,7 +3212,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // `Store::prelude`, which is `None`.
     if !s.diags.has_errors()
         && !s.preludes().is_empty()
-        && !crate::prelude::classify(&mut s.store, &mut resolution, &mut s.diags)
+        && !crate::prelude::classify(&mut s.store, &mut resolution, &mut s.diags, &demanded)
     {
         return stop_at(s, inv, Phase::Resolve, input_path.as_deref());
     }
