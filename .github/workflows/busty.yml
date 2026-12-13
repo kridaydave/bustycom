@@ -178,7 +178,13 @@ jobs:
     # `always()` because `settle` is skipped on every event that is not a push, and a
     # job that needs a skipped job is skipped whatever its own `if` says. On a push the
     # condition is the settle job's answer: `no` means a newer landing owns the tip.
-    if: always() && (github.event_name != 'push' || needs.settle.outputs.verify == 'yes')
+    # Fail open. `settle` has to say `no` in so many words for a landing to skip its
+    # build; a settle that produced nothing (a step that did not run, a token that could
+    # not read the tip) must not be able to turn a landing into an empty green run. On
+    # 108e8406 the whole run read `success` with eleven skipped jobs because this asked
+    # for `== 'yes'` and got an empty string, and the E0063 break it should have caught
+    # surfaced three minutes later on the next landing instead.
+    if: always() && (github.event_name != 'push' || needs.settle.outputs.verify != 'no')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -453,6 +459,57 @@ jobs:
             exit 2
           fi
           df -h "$(dirname "$BUSTY_TMP_ROOT")"
+
+  verdict:
+    # A skipped required check reads as passing: #589's rollup went green while `selftest`
+    # and `memory` had `steps: []`. Making the lanes un-skippable is the first half of the
+    # answer; this is the second, and it is the half that does not depend on any single
+    # `if` being right. It runs on every event, reads what each required lane actually
+    # reported, and turns a silent skip into a red run — except on a landing that `settle`
+    # deliberately stood down, which is not a skip but a decision, and says so.
+    if: always()
+    needs: [settle, build, selftest, memory]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Fail when a required lane never started
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SETTLE_VERIFY: ${{ needs.settle.outputs.verify }}
+          LANE_BUILD: ${{ needs.build.result }}
+          LANE_SELFTEST: ${{ needs.selftest.result }}
+          LANE_MEMORY: ${{ needs.memory.result }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          if [ "$EVENT_NAME" = "push" ] && [ "$SETTLE_VERIFY" = "no" ]; then
+            echo "this landing stood down: master's tip moved to a newer landing, so nothing here was verified and nothing here is claimed"
+            {
+              echo "### this landing stood down"
+              echo ""
+              echo "Nothing was measured: master's tip moved to a newer landing while this run waited for it to settle, and that landing's run verifies the tip. This is a decision, not a silent skip."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          bad=''
+          case "$LANE_BUILD" in success|failure|cancelled) ;; *) bad="$bad build=$LANE_BUILD" ;; esac
+          case "$LANE_SELFTEST" in success|failure|cancelled) ;; *) bad="$bad selftest=$LANE_SELFTEST" ;; esac
+          # `memory` is a nightly's lane: it is off a landing by design and required everywhere else.
+          if [ "$EVENT_NAME" != "push" ]; then
+            case "$LANE_MEMORY" in success|failure|cancelled) ;; *) bad="$bad memory=$LANE_MEMORY" ;; esac
+          fi
+          if [ -n "$bad" ]; then
+            echo "::error::a required lane never started:$bad. A skipped required check reads as a pass, so this job turns the skip into a failure rather than letting a merge take a tree whose gate did not run."
+            {
+              echo "### a required lane never started"
+              echo ""
+              echo "Never started:$bad"
+              echo ""
+              echo "A job that reports \`skipped\` is not a job that passed. Either the lane's \`if\` is false for this event (it must not be, for a required lane) or a gate above it skipped and took it with it — GitHub decides that over the whole \`needs\` chain, not the immediate parent."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "every required lane for a $EVENT_NAME run reported a verdict: build=$LANE_BUILD selftest=$LANE_SELFTEST memory=$LANE_MEMORY"
 
   in-process:
     # The `llvm` feature assembles IR inside the compiler by linking LLVM, which
