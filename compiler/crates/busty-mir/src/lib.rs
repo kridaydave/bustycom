@@ -1983,8 +1983,12 @@ impl Builder<'_> {
         match &expr.kind {
             TExprKind::Int(value) => Ok(Operand::Int(*value, expr.ty)),
             TExprKind::Unit => Ok(Operand::Unit),
+            // A `&str`'s *value* is its exact bytes: the terminator a `printf`
+            // format or a message needs belongs to that use, not to the text, and
+            // keeping it here would give `"shared"` one address and `b"shared"`
+            // another — which is not what rustc does.
             TExprKind::Str(text) => {
-                self.mir.literals.push(Literal::text(text));
+                self.mir.literals.push(Literal::data(text.as_bytes().to_vec()));
                 Ok(Operand::Str(self.mir.literals.len() as u32 - 1))
             }
             TExprKind::Try { operand, ok, err } => self.lower_try(expr, operand, *ok, *err),
