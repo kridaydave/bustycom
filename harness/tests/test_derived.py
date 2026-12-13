@@ -770,6 +770,52 @@ class WriterInputTest(unittest.TestCase):
         self.assertIn("written on master", problems[0])
 
 
+class WorkflowWriterGrantTest(unittest.TestCase):
+    """Who the gate's own step exempts, and under which event.
+
+    `--writer` is a branch name and a path set, never an identity, so the workflow grants
+    it in exactly the places that branch is the caller: the bot's pull request, and an
+    operator dispatching a run on that branch. The dispatch arm exists because a pull
+    request pushed by `github-actions[bot]` gets a run GitHub holds `action_required` — the
+    writer could measure perfectly and never see a check pass — and it is the same trust
+    either way. The failure mode of widening this is a gate that exempts a branch nobody
+    reviewed, so the arms are asserted rather than assumed.
+    """
+
+    def grant_block(self):
+        with open(os.path.join(ROOT, ".github", "workflows", "busty.yml"), encoding="utf-8") as f:
+            text = f.read()
+        start = text.index("publisher=''")
+        return text[start:text.index("esac", start) + 4]
+
+    def test_the_writer_is_granted_on_its_branch_and_nothing_else(self):
+        block = self.grant_block()
+        grants = [line.strip() for line in block.splitlines() if "--writer" in line]
+        self.assertEqual(len(grants), 2, "the gate grants --writer somewhere new:\n" + "\n".join(grants))
+        for line in grants:
+            self.assertIn("'capy/derive'", line, "a grant is not conditioned on the writer's branch: %s" % line)
+            self.assertIn("then publisher='--writer'; fi ;;", line, "a grant is not the whole arm: %s" % line)
+        self.assertTrue(any(line.startswith("pull_request)") and "github.head_ref" in line for line in grants),
+                        "the pull request arm is not the writer's branch by head_ref: %s" % grants)
+        self.assertTrue(any(line.startswith("workflow_dispatch)") and "github.ref_name" in line for line in grants),
+                        "a dispatch is not the writer's branch by ref_name: %s" % grants)
+
+    def test_a_push_to_master_is_the_only_other_arm(self):
+        block = self.grant_block()
+        arms = [line.strip() for line in block.splitlines()
+                if line.strip().endswith(";;") or line.strip().endswith(") ;;")]
+        self.assertEqual([line for line in arms if "--master-push" in line],
+                         ["push) publisher='--master-push' ;;"],
+                         "the push arm changed shape: %s" % arms)
+        self.assertEqual(len(arms), 3, "an event was added to the gate without a test: %s" % arms)
+
+    def test_the_gate_receives_the_grant(self):
+        with open(os.path.join(ROOT, ".github", "workflows", "busty.yml"), encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn("--check --base \"$base\" --text $publisher", text,
+                      "the grant is computed and not passed to --check")
+
+
 class CorpusCallerTest(unittest.TestCase):
     """The branch arm of the floor comparison has a caller a repository can reach.
 
