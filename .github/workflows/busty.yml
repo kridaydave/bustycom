@@ -1081,15 +1081,18 @@ jobs:
     # ladder on master needs a memory ceiling the box does not have either.
     runs-on: ubuntu-24.04
     env:
-      # A dispatch may narrow the sweep to the tiers a question needs. A pull
-      # request runs the two cheapest rungs: the ladder is what a fold spends most
-      # of its wall on, and the larger rungs measure the same slope at a size the
-      # runner can only just hold. Master, a scheduled sweep and a dispatch (or a
-      # pull request labelled `heavy`) run every rung, so the published numbers
-      # still come from a full ladder. A narrow ladder says so — `memory_tiers.py`
-      # records the requested tiers against the full set and prints the fraction
-      # in the job summary, and the artifact carries it.
-      TIERS: ${{ github.event.inputs.tiers || ((github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'heavy')) && '10k' || '') }}
+      # A pull request measures `tier:10k` and nothing above it; master, a
+      # scheduled sweep and a dispatch run every rung. The bar is judged on
+      # `bin:hello`, the portable rungs, `tier:10k` and `bin:workload`, so no
+      # merge is blocked or unblocked by a rung a pull request did not climb —
+      # and a 2-vCPU runner needs 7-10 minutes of ladder to reach a 500k budget
+      # note, which is the whole fleet's queue behind one job. The rungs a
+      # pull request skipped are in the job summary and in a step warning naming
+      # them, and the artifact carries the fraction, so a 10k row is never read
+      # as a 500k one. A push to master still climbs the full ladder: a
+      # regression that only shows at 500k is caught on the tree, not on a
+      # branch.
+      TIERS: ${{ github.event.inputs.tiers || (github.event_name == 'pull_request' && '10k' || '') }}
     # Above the sum of the budgets the driver hands out: 4 tiers x 1800 s + the
     # 120 s floor is 122 min, and a job cancelled by its own timeout writes no
     # gate.json, so the exit-3 contract would never be reachable.
@@ -1453,9 +1456,11 @@ jobs:
           ./scripts/memory_tiers.py --out memory --budget-s 1800 --progress $ONLY
           # A ladder that stopped at the runner's budget annotates and passes: every
           # tier it did measure cleared its floor, and the tiers below were never
-          # measured. The annotation names them so 10k's row is not read as 500k's; a
-          # ceiling breach or a lost measured tier is in `failed`, and the script's own
-          # exit code already turned the step red for that.
+          # measured. A pull request's ladder is short by design (see `TIERS`), so the
+          # same annotation covers both and names the rungs this run did not climb, so
+          # a 10k row is never read as a 500k one. A ceiling breach or a lost measured
+          # tier is in `failed`, and the script's own exit code already turned the step
+          # red for that.
           python3 - <<'ANNOTATE'
           import json
           try:
@@ -1463,15 +1468,25 @@ jobs:
           except (OSError, ValueError):
               raise SystemExit(0)
           notes = gate.get("budget") or []
-          if not notes:
+          ladder = gate.get("ladder") or {}
+          measured = ladder.get("requested") or []
+          unmeasured = [name for name in (ladder.get("of") or []) if name not in measured]
+          if not notes and not unmeasured:
               raise SystemExit(0)
-          stopped = [note.split(":", 1)[0] for note in notes]
-          skipped = ", ".join(dict.fromkeys(stopped + list(gate.get("not_attempted") or [])))
-          print("::warning::memory tiers: the ladder stopped at this runner's %g s budget "
-                "(%s). The 10x bar is judged on bin:hello, the portable rungs, tier:10k and "
-                "bin:workload, and does not depend on %s -- a row from a longer budget would "
-                "be a number about the runner."
-                % (gate.get("budget_s") or 0, "; ".join(notes), skipped))
+          bar = ("The 10x bar is judged on bin:hello, the portable rungs, tier:10k and "
+                 "bin:workload, and does not depend on")
+          if notes:
+              stopped = [note.split(":", 1)[0] for note in notes]
+              rungs = ", ".join(dict.fromkeys(stopped + list(gate.get("not_attempted") or [])))
+              what = ("the ladder stopped at this runner's %g s budget (%s)"
+                      % (gate.get("budget_s") or 0, "; ".join(notes)))
+              tail = "a row from a longer budget would be a number about the runner."
+          else:
+              rungs = ", ".join("tier:" + name for name in unmeasured)
+              what = ("this run measures %s only, not the whole ladder"
+                      % ", ".join("tier:" + name for name in measured))
+              tail = "the full ladder runs on master pushes."
+          print("::warning::memory tiers: %s. %s %s -- %s" % (what, bar, rungs, tail))
           ANNOTATE
 
       - name: Check the flat store and the structural counter
