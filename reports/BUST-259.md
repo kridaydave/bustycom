@@ -101,8 +101,17 @@ $ <master>/bustc char_width_refused.rs --edition 2021 -o cw_base && ./cw_base | 
 ```
 
 master's compiler compiles the case and prints rustc's bytes, so the refusal is already
-outgrown on master. The same command run from the master worktree shows master's own
-`--gate` reporting it. The other four refusal cases `#422` added still refuse. Master's
-committed scoreboard is also older than its corpus — 833 rows against 861 cases, last
-writer run #402 while #422 added the fmt cases — so this is the derive writer's promotion
-duty, and this branch does not touch `conformance/scoreboard.json` or `floor.json`.
+outgrown on master. Running `--gate` from the master worktree with that binary exits the
+same way, with the same single reason and no other:
+
+```
+862 cases: 789 passed, 73 refused, 0 failed
+FAILED — conformance/corpus/fmt/char_width_refused.rs now compiles and matches rustc: ...
+```
+
+This branch's run is that row plus its own: `862 + 1` case (the new refusal), `789 + 1`
+passed (the promoted set case), `73` refused unchanged. The other four refusal cases `#422`
+added still refuse. Master's committed scoreboard is also older than its corpus — 833 rows
+against 862 cases, last writer run #402 while `#422` added the fmt cases — so this is the
+derive writer's promotion duty, and this branch does not touch
+`conformance/scoreboard.json` or `floor.json`.
