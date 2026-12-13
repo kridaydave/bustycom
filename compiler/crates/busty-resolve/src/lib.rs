@@ -14697,7 +14697,16 @@ fn register_impl(
                         );
                         continue;
                     }
-                    if wrong.is_empty() {
+                    // A block may write more trait arguments than this build's
+                    // declaration has parameters: `impl PartialEq<Effects> for
+                    // Style` names an `Rhs` the modelled `PartialEq` declares no
+                    // parameter for, so its `eq(&self, other: &Self)` is a shape
+                    // substituted with `Self` where rustc substitutes `Rhs`. The
+                    // count and the receiver are still the trait's; the types are
+                    // not comparable, so they are left uncompared rather than
+                    // reported as the block's mistake.
+                    let undeclared_argument = trait_args.len() > res.params(trait_def).len().saturating_sub(1);
+                    if wrong.is_empty() && !undeclared_argument {
                         // Which pieces read a projection, read before the
                         // substitution below takes the store mutably.
                         let projected: Vec<bool> =
