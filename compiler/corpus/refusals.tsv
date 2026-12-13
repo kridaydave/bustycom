@@ -220,6 +220,10 @@ include_str_missing.rs	BUSTY002	couldn't read
 type_alias_value_slot.rs	E0423	cannot find value `P` in this scope
 const_in_type_position.rs	E0573	cannot find type `C` in this scope
 returned_borrow_of_local.rs	BUSTY002	a returned borrow of a place this function owns
+slice_mutable_return_from_shared.rs	BUSTY002	a function that returns a reference
+slice_return_without_source.rs	BUSTY002	a function that returns a reference
+slice_view_of_local.rs	BUSTY002	a returned borrow of a place this function owns
+slice_view_of_temporary.rs	BUSTY002	a returned borrow of a place this function owns
 ref_return_without_source.rs	BUSTY002	a function that returns a reference
 mutable_ref_from_shared.rs	BUSTY002	a function that returns a reference
 alias_default_names_param.rs	BUSTY002	a default on the type parameter `U` that names another parameter of the same item
