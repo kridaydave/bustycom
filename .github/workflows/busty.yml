@@ -782,10 +782,19 @@ jobs:
           # still not a skip: the script refuses any change set holding a path outside
           # the five, so naming the branch buys nothing a code change could ride in on.
           # Never a commit title: a branch writes its own.
+          #
+          # `workflow_dispatch` on that branch grants it too, and for the same reason the
+          # pull request needs it: a pull request pushed by `github-actions[bot]` gets a
+          # run that GitHub holds `action_required`, so the writer can measure perfectly
+          # and never see a check pass. An operator dispatching a run on `capy/derive` is
+          # asking for that branch's own gate, which is the trust the bot's pull request
+          # already has — the exemption is still the branch name and the five paths, not
+          # the actor. Every other ref and every other event keeps the branch rule.
           publisher=''
           case '${{ github.event_name }}' in
             push) publisher='--master-push' ;;
             pull_request) if [ '${{ github.head_ref }}' = 'capy/derive' ]; then publisher='--writer'; fi ;;
+            workflow_dispatch) if [ '${{ github.ref_name }}' = 'capy/derive' ]; then publisher='--writer'; fi ;;
           esac
           python3 scripts/check_derived.py --check --base "$base" --text $publisher
           python3 scripts/check_derived.py --mutate --text
