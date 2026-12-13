@@ -944,7 +944,7 @@ pub mod std {
     /// declared in `core::num`, so `std::num::Wrapping` and `core::num::Wrapping`
     /// are one type rather than two that happen to share a shape.
     pub mod num {
-        pub use crate::core::num::{NonZeroU64, NonZeroUsize, Wrapping};
+        pub use crate::core::num::{FpCategory, NonZeroU64, NonZeroUsize, Wrapping};
     }
 
     /// `std::string`: the one item rustc re-exports from `alloc::string` into this
@@ -1203,6 +1203,42 @@ pub mod std {
 
         pub trait Read {
             fn read(&mut self, buf: &mut [u8]) -> Result<usize>;
+        }
+
+        /// `std::io::Bytes`: the adapter `Read::bytes` hands back, one byte per
+        /// turn, `Ok(0)` from `read` being the end.
+        ///
+        /// The type and its walk are rustc's. What is not is how a caller gets
+        /// one: rustc's `Read::bytes` is a provided method — a trait method with a
+        /// body — and this build writes no trait method body, so `r.bytes()` is the
+        /// checker building this value (`bytes_call`, the same shape as `.rev()`'s
+        /// `Rev { iter }`). The field is private because nothing else may build one.
+        pub struct Bytes<R> {
+            inner: R,
+        }
+
+        impl<R: Read> crate::core::iter::Iterator for Bytes<R> {
+            type Item = Result<u8>;
+
+            fn next(&mut self) -> Option<Result<u8>> {
+                let mut buf = [0u8; 1];
+                let read = self.inner.read(&mut buf);
+                // `Ok(0)` is the end and `Err` is the error as it came. The two
+                // are told apart before the count is read, because a literal
+                // inside a variant pattern (`Ok(0)`) is a shape this build refuses.
+                if read.is_err() {
+                    return Some(read.map(|_| 0u8));
+                }
+                let count = match read {
+                    Ok(n) => n,
+                    Err(_) => 0,
+                };
+                if count == 0 {
+                    None
+                } else {
+                    Some(Ok(buf[0]))
+                }
+            }
         }
 
         pub trait Write {
@@ -1525,6 +1561,21 @@ pub mod std {
             pub fn from_string(value: String) -> OsString {
                 OsString { s: value }
             }
+
+            /// The OS string a vector of bytes spells — what
+            /// `std::os::unix::ffi::OsStringExt::from_vec` forwards to, and not
+            /// rustc's API for the same reason `from_string` is not: the field is
+            /// this module's, and the extension trait lives in `std::os`.
+            ///
+            /// The bytes must be UTF-8, which is the representation this build
+            /// gives an `OsString`; a vector that is not has no value here, so the
+            /// call stops (the same `unwrap` unwinding a failed `str::from_utf8`
+            /// has everywhere else) rather than replacing the bytes with text of
+            /// its own.
+            pub fn from_utf8_vec(vec: Vec<u8>) -> OsString {
+                let view = crate::std::str::from_utf8(&vec).unwrap();
+                OsString { s: String::from(view) }
+            }
         }
 
         impl OsStr {
@@ -1674,6 +1725,42 @@ pub mod std {
         impl crate::core::hash::Hash for OsStr {
             pub fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) {
                 self.s.as_str().hash(state);
+            }
+        }
+    }
+
+"#),
+    // os
+    ("os", r#"    pub mod os {
+        /// `std::os::unix`: the platform's own extensions. This build models the
+        /// host it runs on and nothing else, so the `cfg(unix)` arm is the one
+        /// declared; the `windows` twin (`std::os::windows::ffi`) is not a name
+        /// here, and a crate that names it is refused at the import.
+        pub mod unix {
+            pub mod ffi {
+                use crate::std::ffi::OsString;
+
+                /// `std::os::unix::ffi::OsStringExt`: the owned OS string from the
+                /// bytes that spell it.
+                ///
+                /// **The one divergence is what the bytes may be.** rustc's
+                /// `from_vec` takes any vector and keeps it, because its `OsString`
+                /// is a byte buffer that need not be UTF-8. This build's `OsString`
+                /// holds a `String` (see `std::ffi`), so the bytes have to *be*
+                /// UTF-8: a vector that is answers exactly rustc's `OsString`, and
+                /// one that is not has no representation here at all and stops the
+                /// program rather than inventing text for it. That is the same
+                /// boundary `OsStr::to_str` already sits on — it always answers
+                /// `Some` here because nothing else can be built.
+                pub trait OsStringExt {
+                    fn from_vec(vec: Vec<u8>) -> OsString;
+                }
+
+                impl OsStringExt for OsString {
+                    fn from_vec(vec: Vec<u8>) -> OsString {
+                        OsString::from_utf8_vec(vec)
+                    }
+                }
             }
         }
     }
@@ -2468,7 +2555,7 @@ pub mod time {
 
 /// Every module a crate may reach without needing: the nine `std` modules this
 /// build declares that a program which never names them pays nothing for.
-pub const DEMANDED: [&str; 11] = ["sync", "cell", "collections", "io", "fs", "env", "ffi", "path", "process", "time", "rc"];
+pub const DEMANDED: [&str; 12] = ["sync", "cell", "collections", "io", "fs", "env", "ffi", "os", "path", "process", "time", "rc"];
 
 /// Write the surface one crate sees into `into`: every fragment every crate needs,
 /// plus the ones the crate was found to reach.

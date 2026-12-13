@@ -2020,6 +2020,16 @@ in `refusals.tsv` that a real rustc build re-checks.
   those are the `impl AsRef<OsStr>` bounds rustc writes on the same calls. One
   case is *not* a divergence: `env::var_os` answers an `Option<OsString>` whose
   bytes are the process's own environment, which outlives the program that asked.
+
+  Two of the `std::os::unix::ffi` extension traits are built on that boundary, one
+  on each side of it. `OsStringExt::from_vec` is a model — the bytes that spell an
+  `OsString`, identical to rustc's for every vector this build can hold, which is
+  the UTF-8 ones, and a stop rather than invented text for the rest
+  (`conformance/corpus/crate/std_os_string_ext.rs`). `OsStrExt::as_bytes` is not:
+  its declared return is `&[u8]`, a function returning a slice is refused by name,
+  and a trait whose one method cannot be written is a name this build owes rather
+  than one it can answer (`conformance/corpus/crate/std_osstr_ext.rs` keeps the
+  refusal and the program it becomes).
 - **A `Path`/`OsStr` method this build does not have is refused by name.** `push`,
   `components`, `canonicalize`, `set_extension`, `to_string_lossy`, `to_path_buf`
   and the thirteen other names in `UNIMPLEMENTED_TEXT_METHODS`

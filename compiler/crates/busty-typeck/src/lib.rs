@@ -10478,6 +10478,15 @@ self.is_place(base)
                 return Ok(call);
             }
         }
+        // `r.bytes()` on a `std::io::Read` reader: the `Bytes<R>` adapter rustc's
+        // provided `Read::bytes` builds. The type and the walk are the prelude's;
+        // the constructor is here for the same reason `Rev`'s is — a trait method
+        // with a body is not a shape this build writes.
+        if name == "bytes" && args.is_empty() && type_args.is_empty() {
+            if let Some(call) = self.bytes_call(receiver_expr.clone(), span)? {
+                return Ok(call);
+            }
+        }
         // A receiver whose own `impl Deref` binds `Target = str` reads through its
         // `deref` call first: `n.len()` is `n.deref().len()`, and the string and
         // slice methods are then the ordinary ones. The target comes from the
@@ -14328,6 +14337,68 @@ self.is_place(base)
             ty: rev_ty,
             span,
             kind: TExprKind::Struct { def: rev_def, inst: vec![inner], variant: None, fields: vec![receiver] },
+        }))
+    }
+
+    /// The shipped `std::io::Read` trait, and the `std::io::Bytes` adapter.
+    fn io_read_trait(&self) -> Option<DefId> {
+        let path = ["std".to_owned(), "io".to_owned(), "Read".to_owned()];
+        self.res.item_path(self.store, busty_resolve::CRATE_ROOT, &path, false, busty_resolve::Namespace::Type, Span::DUMMY).ok()
+    }
+
+    fn io_bytes_type(&self) -> Option<DefId> {
+        let path = ["std".to_owned(), "io".to_owned(), "Bytes".to_owned()];
+        self.res.item_path(self.store, busty_resolve::CRATE_ROOT, &path, false, busty_resolve::Namespace::Type, Span::DUMMY).ok()
+    }
+
+    /// Whether `ty` is a reader `Read::bytes` can be called on: a type with an
+    /// `impl Read`, or a type parameter whose own bounds include it.
+    fn reads_bytes(&self, ty: Ty) -> bool {
+        let Some(read) = self.io_read_trait() else { return false };
+        match ty {
+            Ty::Adt(_) | Ty::App(_) => self.res.impl_method(ty, read, "read").is_some(),
+            Ty::Param(index) => self
+                .res
+                .params(self.owner)
+                .get(index as usize)
+                .map(|param| self.res.param_bounds(param).iter().any(|(bound, _)| *bound == read))
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
+
+    /// `r.bytes()` on a `std::io::Read` reader: the `Bytes<R>` rustc's provided
+    /// `Read::bytes` builds.
+    ///
+    /// `Bytes { inner: r }` is that method's whole body, so the value is built here
+    /// rather than being a lowering of its own — the same shape `.rev()` builds
+    /// `Rev { iter }` with, and for the same reason: a trait method with a default
+    /// body is not something this build writes.
+    ///
+    /// `Ok(None)` for a receiver that is not a reader, or that declares a `bytes`
+    /// of its own: rustc's probe finds a name before it reaches the provided
+    /// method, so building an adapter there would answer a call the program did
+    /// not write.
+    fn bytes_call(&mut self, receiver: TExpr, span: Span) -> Result<Option<TExpr>, ()> {
+        let inner = self.representative(receiver.ty);
+        if !self.res.candidates(inner, "bytes").is_empty() || !self.reads_bytes(inner) {
+            return Ok(None);
+        }
+        let Some(bytes_def) = self.io_bytes_type() else { return Ok(None) };
+        // `bytes(self)` takes the reader by value, so the receiver is moved — the
+        // rule every by-value receiver has here.
+        match &receiver.kind {
+            TExprKind::Local(local) => self.move_out(*local, span)?,
+            TExprKind::Read { place } if !place.projections.is_empty() => {
+                refusal(self.diags, span, "a `.bytes()` on a field (the reader would be copied out of a value that still owns it)");
+                return Err(());
+            }
+            _ => {}
+        }
+        Ok(Some(TExpr {
+            ty: self.res.app(bytes_def, vec![inner]),
+            span,
+            kind: TExprKind::Struct { def: bytes_def, inst: vec![inner], variant: None, fields: vec![receiver] },
         }))
     }
 

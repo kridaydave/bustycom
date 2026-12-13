@@ -1064,6 +1064,24 @@ pub mod core {
             pub value: T,
         }
 
+        /// `core::num::FpCategory`: the five classes a float falls into, in rustc's
+        /// order and with rustc's `Copy`, `Clone`, `PartialEq`, `Eq` and `Debug`.
+        ///
+        /// The type is the whole model; what produces one is not. rustc's
+        /// `f32::classify`/`f64::classify` answer a category, and a float method is
+        /// this build's `to_bits`/`abs` — `classify` is refused by name where it is
+        /// written, so a program can name the type, match a value of it and compare
+        /// two, and cannot derive one from a float. `Eq` and `Debug` are written by
+        /// hand because a derive over a fieldless enum would not say less.
+        #[derive(Copy, Clone, PartialEq, Eq, Debug)]
+        pub enum FpCategory {
+            Nan,
+            Infinite,
+            Zero,
+            Subnormal,
+            Normal,
+        }
+
         #[derive(Copy, Clone)]
         pub struct NonZeroU64 {
             value: u64,
