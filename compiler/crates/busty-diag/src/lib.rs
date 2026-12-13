@@ -281,6 +281,9 @@ impl Code {
     /// One name bound twice in a single pattern, so the second binding would
     /// quietly win: rustc's "identifier is bound more than once".
     pub const PATTERN_BOUND_TWICE: Code = Code("E0416");
+    /// An or-pattern whose alternatives do not all bind the same names, so the
+    /// arm's body reads a binding one of the paths never assigned.
+    pub const PATTERN_BINDING_NOT_IN_ALL: Code = Code("E0408");
     /// A `let` whose pattern does not cover every value and which has no `else`
     /// clause: rustc's "refutable pattern in local binding".
     pub const REFUTABLE_LET: Code = Code("E0005");
@@ -301,6 +304,8 @@ impl Code {
     /// An `unsafe impl` of a trait that is not an auto trait: rustc's E0199,
     /// "implementing the trait `Clone` is not unsafe".
     pub const IMPL_NOT_UNSAFE: Code = Code("E0199");
+    /// An `impl` that writes a method its trait does not declare.
+    pub const METHOD_NOT_MEMBER: Code = Code("E0407");
     /// An `impl` that binds a `type` item its trait does not declare.
     pub const ASSOC_TYPE_NOT_MEMBER: Code = Code("E0437");
     /// An `impl` that defines a `const` item its trait does not declare.

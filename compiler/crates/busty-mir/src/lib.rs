@@ -790,11 +790,14 @@ fn option_owns(store: &Store, ty: Ty) -> bool {
 /// alone cannot tell, so an `Option` pattern counts as taking the value over.
 fn pattern_binds_value(pattern: &TPat) -> bool {
     match pattern {
-        TPat::Bind(_) | TPat::OptionSome(_) | TPat::OptionTuple { .. } => true,
+        TPat::Bind(_) | TPat::OptionSome(_) | TPat::OptionTuple { .. } | TPat::OptionNested { .. } => true,
         // A binding through a reference holds the field's address, not the field.
         TPat::Variant { bindings, .. } => bindings.iter().any(|(_, _, by_ref)| !*by_ref),
         TPat::Slice { bindings, .. } => !bindings.is_empty(),
         TPat::Wild | TPat::Bool(_) | TPat::Int { .. } | TPat::OptionNone => false,
+        // Every alternative binds the same locals out of the same value, so an
+        // or-pattern takes the value over when any alternative does.
+        TPat::Or(alternatives) => alternatives.iter().any(pattern_binds_value),
     }
 }
 
@@ -1551,24 +1554,24 @@ impl Builder<'_> {
                         _ => Vec::new(),
                     };
                     let place = Place { local: scrutinee_local, projections: through.clone() };
-                    if let Some(cond) = self.pattern_test(pattern, &place) {
-                        let bound_bb = self.new_block();
-                        let otherwise_bb = self.new_block();
-                        self.terminate(Terminator::Switch { cond, then_bb: bound_bb, else_bb: otherwise_bb });
-                        self.switch_to(otherwise_bb);
-                        // The checker required this block to diverge, so nothing
-                        // continues past it and the binding is never read unbound.
+                    let bound_bb = self.new_block();
+                    let otherwise_bb = self.new_block();
+                    self.lower_pattern(pattern, &place, bound_bb, otherwise_bb)?;
+                    // The checker required this block to diverge, so nothing
+                    // continues past it and the binding is never read unbound. A
+                    // pattern that cannot fail leaves it unreachable, and a block
+                    // nothing branches to is not lowered: it is not code.
+                    if !busty_typeck::pattern_always(pattern) {
                         if let Some(otherwise) = otherwise {
                             let _ = self.lower_expr(otherwise)?;
                         }
-                        if self.open {
-                            self.terminate(Terminator::Unreachable);
-                        }
-                        self.switch_to(bound_bb);
                     }
-                    let bound = self.bind_pattern(pattern, scrutinee_local, &through);
+                    if self.open {
+                        self.terminate(Terminator::Unreachable);
+                    }
+                    self.switch_to(bound_bb);
                     if let Some(scope) = self.scopes.last_mut() {
-                        scope.locals.extend(bound);
+                        scope.locals.extend(busty_typeck::pattern_locals(pattern).into_iter().map(Local));
                     }
                 }
                 TStmt::Expr(expr) => {
@@ -2288,6 +2291,60 @@ impl Builder<'_> {
                 self.assign(temp, Rvalue::ListPop { list: self.place(list), elem: *elem, from_front: *from_front });
                 Ok(Operand::Copy(temp))
             }
+            TExprKind::DequeNew { capacity, .. } => {
+                let cap = match capacity {
+                    Some(cap) => self.lower_expr(cap)?,
+                    None => Operand::Int(0, Ty::Int(IntTy::Usize)),
+                };
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::DequeNew), args: vec![cap] });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::DequePush { deque, deque_ty, value, front, .. } => {
+                let block = self.map_block(deque, *deque_ty);
+                let value = self.lower_expr(value)?;
+                let callee = match front {
+                    true => Intrinsic::DequePushFront,
+                    false => Intrinsic::DequePushBack,
+                };
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Call { callee: Callee::Intrinsic(callee), args: vec![block, value] });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::DequePop { deque, front, .. } => {
+                let block = self.deque_block_expr(deque)?;
+                let callee = match front {
+                    true => Intrinsic::DequePopFront,
+                    false => Intrinsic::DequePopBack,
+                };
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Call { callee: Callee::Intrinsic(callee), args: vec![block] });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::DequeClear { deque, deque_ty } => {
+                let block = self.map_block(deque, *deque_ty);
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::DequeClear), args: vec![block] });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::DequeReserve { deque, deque_ty, additional, .. } => {
+                let block = self.map_block(deque, *deque_ty);
+                let additional = self.lower_expr(additional)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::DequeReserve), args: vec![block, additional] });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::DequeLen(inner) => {
+                let block = self.deque_block_expr(inner)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::DequeLen), args: vec![block] });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::DequeIter { deque, deque_ty } => {
+                let block = self.map_block(deque, *deque_ty);
+                Ok(block)
+            }
+            TExprKind::ForDeque { var, deque, body } => self.lower_for_deque(*var, deque, body),
             TExprKind::Len(receiver) => {
                 let place = match &receiver.kind {
                     TExprKind::Local(local) => Place { local: Local(*local), projections: Vec::new() },
@@ -4787,6 +4844,64 @@ impl Builder<'_> {
         Ok(Operand::Unit)
     }
 
+    /// The ring's block out of an expression: the value behind the borrow a
+    /// `&VecDeque` receiver is, read at the deque's own type. A `Read` place
+    /// already carries the dereference the checker put there.
+    fn deque_block_expr(&mut self, expr: &TExpr) -> Result<Operand, ()> {
+        match (&expr.kind, expr.ty) {
+            (TExprKind::Read { place }, Ty::Adt(def)) => Ok(self.map_block(place, Ty::Adt(def))),
+            (TExprKind::Local(local), Ty::Adt(def)) => {
+                Ok(self.map_block(&busty_typeck::TPlace { local: *local, projections: Vec::new() }, Ty::Adt(def)))
+            }
+            _ => self.lower_expr(expr),
+        }
+    }
+
+    /// `for v in &deque`: one turn per element, front to back. The walk is the
+    /// runtime's logical index — `busty_deque_at` maps it through the ring's
+    /// head — so a wrapped ring is walked in order and nothing here knows the
+    /// capacity.
+    fn lower_for_deque(&mut self, var: u32, deque: &TExpr, body: &TBlock) -> Result<Operand, ()> {
+        let block = self.deque_block_expr(deque)?;
+        let usize_ty = Ty::Int(IntTy::Usize);
+        let index = self.temp(usize_ty);
+        self.assign(index, Rvalue::Use(Operand::Int(0, usize_ty)));
+        let head = self.new_block();
+        let body_bb = self.new_block();
+        let step = self.new_block();
+        let exit = self.new_block();
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(head);
+        let len = self.temp(usize_ty);
+        self.assign(len, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::DequeLen), args: vec![block.clone()] });
+        let more = self.temp(Ty::Bool);
+        self.assign(more, Rvalue::Binary(BinOp::Lt, Operand::Copy(index), Operand::Copy(len)));
+        self.terminate(Terminator::Switch { cond: Operand::Copy(more), then_bb: body_bb, else_bb: exit });
+        self.switch_to(body_bb);
+        let var_ty = self.mir.locals.get(var as usize).copied().unwrap_or(Ty::Unit);
+        let elem = self.temp(var_ty);
+        self.assign(
+            elem,
+            Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::DequeAt), args: vec![block, Operand::Copy(index)] },
+        );
+        self.assign(Local(var), Rvalue::Use(Operand::Copy(elem)));
+        // A loop body runs more than once: the temporaries its tail expression
+        // built are this turn's, and go before the next turn begins.
+        let temps = self.temps.len();
+        self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() });
+        self.lower_block(body, None)?;
+        self.loops.pop();
+        if self.open {
+            self.flush_temps_since(temps);
+            self.terminate(Terminator::Goto(step));
+        }
+        self.switch_to(step);
+        self.assign(index, Rvalue::Binary(BinOp::Add, Operand::Copy(index), Operand::Int(1, usize_ty)));
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(exit);
+        Ok(Operand::Unit)
+    }
+
     fn lower_for_vec(&mut self, var: busty_typeck::LocalId, vec: &TExpr, body: &TBlock) -> Result<Operand, ()> {
         let value = self.lower_expr(vec)?;
         let vec_local = self.temp(vec.ty);
@@ -4910,18 +5025,20 @@ impl Builder<'_> {
         }
         let fallthrough = self.new_block();
 
-        for (arm, block) in arms.iter().zip(arm_blocks.iter().copied()) {
-            match self.pattern_test(&arm.pattern, &scrutinee_place) {
-                // Covers everything: no test, straight to the arm.
-                None => self.terminate(Terminator::Goto(block)),
-                Some(cond) => {
-                    let next = self.new_block();
-                    self.terminate(Terminator::Switch { cond, then_bb: block, else_bb: next });
-                    self.switch_to(next);
-                }
-            }
-        }
+        // Each arm is a test and the bindings its pattern makes on the way to the
+        // arm's body. An or-pattern is several such paths into one body, which is
+        // why the test and the binding walk are one lowering rather than two. A
+        // scrutinee that diverged leaves the block closed: nothing is tested then,
+        // and the arms below are laid out without a path into them.
         if self.open {
+            let mut entry = self.current;
+            for (arm, block) in arms.iter().zip(arm_blocks.iter().copied()) {
+                self.switch_to(entry);
+                let next = self.new_block();
+                self.lower_pattern(&arm.pattern, &scrutinee_place, block, next)?;
+                entry = next;
+            }
+            self.switch_to(entry);
             // No pattern covered this value — the checker refused that, so this
             // block cannot be reached by a program that got this far.
             self.terminate(Terminator::Goto(fallthrough));
@@ -4933,12 +5050,16 @@ impl Builder<'_> {
             // not move out of is dropped where the arm ends, exactly as rustc has
             // it (`Slot::Full(n) => …` drops `n`).
             self.scopes.push(Scope { locals: Vec::new() });
-            let bound = self.bind_pattern(&arm.pattern, scrutinee_local, &through);
+            // The bindings were made on the path into this block, one path per
+            // alternative of an or-pattern; the arm's scope owns them from here.
             if let Some(scope) = self.scopes.last_mut() {
-                scope.locals.extend(bound);
+                scope.locals.extend(busty_typeck::pattern_locals(&arm.pattern).into_iter().map(Local));
             }
             if let Some((place, elem)) = &moved_from {
-                if matches!(arm.pattern, TPat::OptionSome(_) | TPat::OptionTuple { .. }) {
+                if matches!(
+                    arm.pattern,
+                    TPat::OptionSome(_) | TPat::OptionTuple { .. } | TPat::OptionNested { .. }
+                ) {
                     let empty = self.temp(Ty::Option { elem: *elem });
                     self.assign(empty, Rvalue::OptionNone { elem: *elem });
                     self.emit(Statement::Store { place: place.clone(), value: Operand::Copy(empty) });
@@ -4959,10 +5080,70 @@ impl Builder<'_> {
         Ok(Operand::Copy(dest))
     }
 
+    /// Lower one pattern so that control reaches `on_match` exactly where it
+    /// matched and `on_fail` where it did not, with the pattern's bindings
+    /// assigned on every path into `on_match`. The block the builder is on when
+    /// this is called is the pattern's entry; on return it is on `on_fail`.
+    ///
+    /// An or-pattern is a chain of blocks — one entry per alternative, each
+    /// alternative's own test, its failure starting the next — so a body written
+    /// once runs for whichever alternative matched, and `Some(A | B)` is the same
+    /// chain one level down, over the local the payload was read into.
+    fn lower_pattern(&mut self, pattern: &TPat, place: &Place, on_match: Bb, on_fail: Bb) -> Result<(), ()> {
+        match pattern {
+            TPat::Or(alternatives) => {
+                let mut entry = self.current;
+                for (index, alternative) in alternatives.iter().enumerate() {
+                    let next = match index + 1 == alternatives.len() {
+                        true => on_fail,
+                        false => self.new_block(),
+                    };
+                    self.switch_to(entry);
+                    self.lower_pattern(alternative, place, on_match, next)?;
+                    entry = next;
+                }
+                self.switch_to(on_fail);
+                Ok(())
+            }
+            // `Some(A | B)`: the payload is read out of the option into a local and
+            // the nested pattern is matched against that local, so the value has
+            // one owner and the alternatives have a place to be compared in.
+            TPat::OptionNested { payload, inner, .. } => {
+                let matched = self.new_block();
+                let Some(cond) = self.pattern_test(pattern, place) else { return Err(()) };
+                self.terminate(Terminator::Switch { cond, then_bb: matched, else_bb: on_fail });
+                self.switch_to(matched);
+                self.assign(Local(*payload), Rvalue::OptionPayload(Operand::Copy(place.local)));
+                if owns_something(self.store, self.mir.locals.get(*payload as usize).copied().unwrap_or(Ty::Unit))
+                    || owns_buffer(self.mir.locals.get(*payload as usize).copied().unwrap_or(Ty::Unit))
+                {
+                    self.set_flag(Local(*payload), true);
+                }
+                let payload_place = Place { local: Local(*payload), projections: Vec::new() };
+                self.lower_pattern(inner, &payload_place, on_match, on_fail)?;
+                Ok(())
+            }
+            _ => {
+                let matched = self.new_block();
+                match self.pattern_test(pattern, place) {
+                    // Covers everything: no test, straight to the bindings.
+                    None => self.terminate(Terminator::Goto(matched)),
+                    Some(cond) => self.terminate(Terminator::Switch { cond, then_bb: matched, else_bb: on_fail }),
+                }
+                self.switch_to(matched);
+                self.bind_pattern(pattern, place)?;
+                self.terminate(Terminator::Goto(on_match));
+                self.switch_to(on_fail);
+                Ok(())
+            }
+        }
+    }
+
     /// The test one pattern makes against the value in `place`, emitted into the
     /// current block: the operand that is true where the pattern matches, or
-    /// `None` for a pattern that covers everything. `match` and a `let`-`else`
-    /// both branch on it.
+    /// `None` for a pattern that covers everything. An or-pattern's test is the
+    /// disjunction of its alternatives', which is a `bool` `|` and not a `||`:
+    /// both sides are a read of the same place and neither can fail.
     fn pattern_test(&mut self, pattern: &TPat, place: &Place) -> Option<Operand> {
         if matches!(pattern, TPat::Wild | TPat::Bind(_)) {
             return None;
@@ -4989,7 +5170,7 @@ impl Builder<'_> {
                     Rvalue::Binary(BinOp::Eq, Operand::Copy(tag), Operand::Int(*variant as i128, Ty::Int(IntTy::I32))),
                 );
             }
-            TPat::OptionSome(_) | TPat::OptionTuple { .. } => {
+            TPat::OptionSome(_) | TPat::OptionTuple { .. } | TPat::OptionNested { .. } => {
                 self.assign(yes, Rvalue::OptionTag { value: Operand::Copy(place.local), negated: false });
             }
             TPat::OptionNone => {
@@ -5018,66 +5199,91 @@ impl Builder<'_> {
                     Rvalue::Binary(compare, Operand::Copy(got), Operand::Int(len as i128, Ty::Int(IntTy::Usize))),
                 );
             }
+            TPat::Or(alternatives) => {
+                // Each alternative tests the same place, and one of them
+                // covering everything makes the whole pattern cover it.
+                let mut combined: Option<Operand> = None;
+                for alternative in alternatives {
+                    let Some(cond) = self.pattern_test(alternative, place) else { return None };
+                    combined = Some(match combined {
+                        None => cond,
+                        Some(previous) => {
+                            let either = self.temp(Ty::Bool);
+                            self.assign(either, Rvalue::Binary(BinOp::BitOr, previous, cond));
+                            Operand::Copy(either)
+                        }
+                    });
+                }
+                let Some(combined) = combined else { return None };
+                self.assign(yes, Rvalue::Use(combined));
+            }
         }
         Some(Operand::Copy(yes))
     }
 
-    /// A pattern's bindings, read out of the value at `scrutinee_local` (behind
-    /// `through`'s projections): the locals it bound, for the scope to drop.
-    fn bind_pattern(&mut self, pattern: &TPat, scrutinee_local: Local, through: &[Projection]) -> Vec<Local> {
-        let mut bound: Vec<Local> = Vec::new();
-        let bind = |builder: &mut Self, local: Local, value: Rvalue, bound: &mut Vec<Local>| {
+    /// A pattern's bindings, read out of the value at `place`: the locals it
+    /// bound, for the scope to drop. An or-pattern is not here: `lower_pattern`
+    /// branches over its alternatives so that only the one that matched binds.
+    fn bind_pattern(&mut self, pattern: &TPat, place: &Place) -> Result<(), ()> {
+        let through = place.projections.clone();
+        let scrutinee_local = place.local;
+        let bind = |builder: &mut Self, local: Local, value: Rvalue| {
             builder.assign(local, value);
-            if owns_something(builder.store, builder.mir.locals.get(local.0 as usize).copied().unwrap_or(Ty::Unit)) {
+            let ty = builder.mir.locals.get(local.0 as usize).copied().unwrap_or(Ty::Unit);
+            if owns_something(builder.store, ty) || owns_buffer(ty) {
                 builder.set_flag(local, true);
             }
-            bound.push(local);
         };
         match pattern {
             TPat::Bind(local) => {
-                bind(self, Local(*local), Rvalue::Use(Operand::Copy(scrutinee_local)), &mut bound);
+                bind(self, Local(*local), Rvalue::Use(Operand::Copy(scrutinee_local)));
             }
             TPat::Variant { bindings, .. } => {
                 for (index, local, by_ref) in bindings {
-                    let mut projections = through.to_vec();
+                    let mut projections = through.clone();
                     projections.push(Projection::Field(*index));
                     let place = Place { local: scrutinee_local, projections };
                     // A payload bound through a reference holds the field's
-                    // address, not a copy of the field: copying a `String` or a
-                    // struct out of a borrowed scrutinee would be two owners of
+                    // address, not a copy of the field: copying a `String` or
+                    // a struct out of a borrowed scrutinee would be two owners of
                     // one value. The checker marked that binding when it gave
                     // the local a reference type.
                     let value = match by_ref {
                         true => Rvalue::Borrow(place),
                         false => Rvalue::Read(place),
                     };
-                    bind(self, Local(*local), value, &mut bound);
+                    bind(self, Local(*local), value);
                 }
             }
             TPat::OptionSome(local) => {
-                bind(self, Local(*local), Rvalue::OptionPayload(Operand::Copy(scrutinee_local)), &mut bound);
+                bind(self, Local(*local), Rvalue::OptionPayload(Operand::Copy(scrutinee_local)));
             }
             TPat::OptionTuple { payload, elements } => {
                 // The payload local holds the tuple copied out of the option;
                 // each element local reads its field out of it.
-                bind(self, Local(*payload), Rvalue::OptionPayload(Operand::Copy(scrutinee_local)), &mut bound);
+                bind(self, Local(*payload), Rvalue::OptionPayload(Operand::Copy(scrutinee_local)));
                 for (index, local) in elements.iter().enumerate() {
                     let place = Place { local: Local(*payload), projections: vec![Projection::Field(index as u32)] };
-                    bind(self, Local(*local), Rvalue::Read(place), &mut bound);
+                    bind(self, Local(*local), Rvalue::Read(place));
                 }
             }
             TPat::Slice { bindings, .. } => {
                 // The length test has already passed, so each index is in bounds
                 // and the read is the element the pattern named.
                 for (index, local) in bindings {
-                    let place = Place { local: scrutinee_local, projections: through.to_vec() };
+                    let place = Place { local: scrutinee_local, projections: through.clone() };
                     let value = Rvalue::Index { base: place, index: Operand::Int(*index as i128, Ty::Int(IntTy::Usize)) };
-                    bind(self, Local(*local), value, &mut bound);
+                    bind(self, Local(*local), value);
                 }
             }
             TPat::Wild | TPat::OptionNone | TPat::Int { .. } | TPat::Bool(_) => {}
+            // `lower_pattern` sends each alternative here on its own path, so no
+            // or-pattern and no `Some(or)` payload reaches this walk.
+            TPat::Or(_) | TPat::OptionNested { .. } => {
+                unreachable!("lower_pattern branches over an or-pattern's alternatives")
+            }
         }
-        bound
+        Ok(())
     }
 
     /// A block's value as an operand: its tail's, or the unit value.

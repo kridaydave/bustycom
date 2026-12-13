@@ -11,6 +11,7 @@ must not. A gate whose simulation passes in both layouts would be proving nothin
 import importlib.util
 import json
 import os
+import re
 import unittest
 import shutil
 import subprocess
@@ -883,12 +884,16 @@ class WriterWorkflowTest(unittest.TestCase):
 
     def test_a_landing_queues_behind_the_measurement_instead_of_cancelling_it(self):
         # The whole point of the move: `busty` is `busty-${{ github.ref }}` with
-        # `cancel-in-progress: true`, and the writer sat inside it. Keyed on the measured
-        # sha and never cancelling, a second landing waits rather than discards.
+        # `cancel-in-progress: true`, and the writer sat inside it. One group, never
+        # cancelling: a second landing waits rather than discards. One group and not one
+        # per sha, because a self-building writer per cancelled push is fifteen minutes
+        # each and a landing night queued four of them at once -- GitHub keeps one pending
+        # run per group, so the newest trigger replaces the pending one and a measurement
+        # already running is never touched.
         text = self.read("derive.yml")
         group = self.section(text, "concurrency:", "\npermissions:")
-        self.assertIn("group: derive-${{ github.event.workflow_run.head_sha", group,
-                      "the group is not keyed on the tree being measured")
+        self.assertIn("group: derive-master", group,
+                      "the writer is no longer one serialised lane")
         self.assertIn("cancel-in-progress: false", group,
                       "a later landing can cancel a measurement again")
         keys = [line.strip() for line in text.splitlines()
@@ -982,8 +987,11 @@ class BuildFreshnessTest(unittest.TestCase):
     `build` restores `compiler/target` from a cache keyed on the lockfile and not on the
     source, so it can hand every downstream lane a `bustc` cargo restored rather than
     produced. The check is the shape of that: a source newer than the binary means the
-    compile did not make it. The other half — a lane's conclusion is about the merge ref
-    it started on — is in `docs/derived-artifacts.md`, and no check can close it.
+    compile did not make it — and now that the binary travels to lanes that did not
+    compile it, the same step writes the manifest those lanes verify, so the tree the
+    check refuses is the tree the manifest would have described. The other half — a
+    lane's conclusion is about the merge ref it started on — is in
+    `docs/derived-artifacts.md`, and no check can close it.
     """
 
     def run_check(self, tree):
@@ -997,12 +1005,24 @@ class BuildFreshnessTest(unittest.TestCase):
         return subprocess.run(["bash", "-e", "-c", body], cwd=tree, capture_output=True, text=True)
 
     def tree(self, source_age, binary_age, generated_age=None):
+        """A checkout the step can run in: sources, both binaries, and a HEAD.
+
+        `scripts/build_manifest.py` records the commit the build was made from, so the
+        tree has to be one — a manifest naming no HEAD is refused rather than written
+        with an empty field.
+        """
         root = tempfile.mkdtemp(prefix="build-freshness-")
         os.makedirs(os.path.join(root, "compiler", "crates", "busty-driver", "src"))
         os.makedirs(os.path.join(root, "compiler", "target", "debug"))
+        os.makedirs(os.path.join(root, "compiler", "target", "release"))
+        os.makedirs(os.path.join(root, "scripts"))
+        shutil.copy(os.path.join(ROOT, "scripts", "build_manifest.py"),
+                    os.path.join(root, "scripts", "build_manifest.py"))
         source = os.path.join(root, "compiler", "crates", "busty-driver", "src", "lib.rs")
-        binary = os.path.join(root, "compiler", "target", "debug", "bustc")
-        for path, age in ((source, source_age), (binary, binary_age)):
+        pairs = [(source, source_age),
+                 (os.path.join(root, "compiler", "target", "debug", "bustc"), binary_age),
+                 (os.path.join(root, "compiler", "target", "release", "bustc"), binary_age)]
+        for path, age in pairs:
             with open(path, "w", encoding="utf-8") as f:
                 f.write("")
             os.utime(path, (age, age))
@@ -1013,6 +1033,11 @@ class BuildFreshnessTest(unittest.TestCase):
             with open(generated, "w", encoding="utf-8") as f:
                 f.write("")
             os.utime(generated, (generated_age, generated_age))
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+        subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@example.invalid",
+                        "commit", "-qm", "the tree this build was made from"],
+                       cwd=root, check=True)
         return root
 
     def test_a_binary_the_checkout_is_newer_than_fails_the_job_by_name(self):
@@ -1020,8 +1045,12 @@ class BuildFreshnessTest(unittest.TestCase):
         try:
             result = self.run_check(tree)
             self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-            self.assertIn("src/lib.rs is newer than compiler/target/debug/bustc", result.stdout,
+            self.assertIn("is older than", result.stdout,
+                          "the job failed without saying the binary is older than a source")
+            self.assertIn("src/lib.rs", result.stdout,
                           "the job failed without naming the source that is newer than the binary")
+            self.assertIn("restore and not this checkout", result.stdout,
+                          "the refusal does not say what it means: a restored binary, not a build")
         finally:
             shutil.rmtree(tree, ignore_errors=True)
 
@@ -1042,6 +1071,91 @@ class BuildFreshnessTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         finally:
             shutil.rmtree(tree, ignore_errors=True)
+
+
+class BaseResolutionTest(unittest.TestCase):
+    """Where a change set starts, and the one case where this refuses to guess.
+
+    A `pull_request` checkout brings the merge ref and not every base branch's refs, so
+    a clone can hold a full history and no `origin/master`. #474 died on exactly that:
+    a merge-commit head, no resolvable base, and `selftest` refused 37 s in — a false
+    red that costs a whole re-run in a pool the queue is made of. A merge head's first
+    parent is the base it was merged with, so `HEAD^1..HEAD` *is* the pull request's own
+    change set and `base_of` must return it. What must not change is the last step: a
+    checkout with no base and no parent has no change set, and it refuses rather than
+    judging against nothing.
+    """
+
+    def repo(self, merge=False):
+        root = tempfile.mkdtemp(prefix="base-")
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        git = ["git", "-c", "user.name=test", "-c", "user.email=test@example.invalid"]
+        # `trunk`, not `master`: a pull request's checkout has no local `master` either,
+        # and a fixture that does would resolve through the candidate this test is about
+        # rather than through the fallback.
+        subprocess.run(["git", "init", "-q", "-b", "trunk"], cwd=root, check=True)
+        for message in ("one", "two"):
+            with open(os.path.join(root, "file.txt"), "a", encoding="utf-8") as f:
+                f.write(message + "\n")
+            subprocess.run(git + ["add", "-A"], cwd=root, check=True)
+            subprocess.run(git + ["commit", "-qm", message], cwd=root, check=True)
+        if merge:
+            subprocess.run(["git", "checkout", "-q", "-b", "side", "HEAD~1"], cwd=root, check=True)
+            with open(os.path.join(root, "side.txt"), "w", encoding="utf-8") as f:
+                f.write("side\n")
+            subprocess.run(git + ["add", "-A"], cwd=root, check=True)
+            subprocess.run(git + ["commit", "-qm", "side"], cwd=root, check=True)
+            subprocess.run(["git", "checkout", "-q", "trunk"], cwd=root, check=True)
+            subprocess.run(git + ["merge", "--no-ff", "-m", "the merge ref", "side"], cwd=root,
+                           check=True, capture_output=True)
+            # Detached, like the merge ref GitHub checks out for a pull request.
+            subprocess.run(["git", "checkout", "-q", "--detach", "HEAD"], cwd=root, check=True)
+        return root
+
+    def rev(self, root, what):
+        result = subprocess.run(["git", "rev-parse", "--verify", "--quiet", what], cwd=root,
+                                capture_output=True, text=True)
+        return result.stdout.strip()
+
+    def test_a_merge_head_with_no_base_branch_is_judged_against_its_first_parent(self):
+        root = self.repo(merge=True)
+        self.assertEqual(subprocess.run(["git", "rev-list", "--parents", "-n1", "HEAD"], cwd=root,
+                                        capture_output=True, text=True).stdout.count(" "), 2,
+                         "this is not a merge commit, so the case under test is not the case built")
+        self.assertEqual(self.rev(root, "origin/master"), "", "the fixture has a base branch, so it does not "
+                         "reproduce a pull request's checkout")
+        base = check_derived.base_of(cwd=root)
+        self.assertEqual(self.rev(root, base), self.rev(root, "HEAD^1"),
+                         "a merge head with no base branch was not judged against the branch it was merged with")
+
+    def test_a_branch_head_with_no_base_branch_is_judged_against_its_previous_commit(self):
+        root = self.repo(merge=False)
+        base = check_derived.base_of(cwd=root)
+        self.assertEqual(self.rev(root, base), self.rev(root, "HEAD~1"))
+
+    def test_a_base_branch_is_preferred_when_the_clone_has_one(self):
+        root = self.repo(merge=False)
+        subprocess.run(["git", "update-ref", "refs/remotes/origin/master", "HEAD"], cwd=root, check=True)
+        self.assertEqual(check_derived.base_of(cwd=root), "origin/master")
+
+    def test_a_checkout_with_no_base_and_no_parent_refuses(self):
+        root = tempfile.mkdtemp(prefix="base-root-")
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        subprocess.run(["git", "init", "-q", "-b", "master"], cwd=root, check=True)
+        with self.assertRaises(check_derived.NoBase) as refused:
+            check_derived.base_of(cwd=root)
+        self.assertIn("Name a base with --base", str(refused.exception))
+
+    def test_the_workflow_still_refuses_rather_than_judging_against_nothing(self):
+        # Read out of the YAML, because the sentence a red run prints is the evidence a
+        # reader has: the two fallbacks must not have replaced it.
+        with open(os.path.join(ROOT, ".github", "workflows", "busty.yml"), encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn("Refusing to judge this branch against nothing.", text)
+        self.assertIn('git fetch --no-tags --quiet --depth=50 origin', text,
+                      "the base branch is not fetched by name, so a clone without it still cannot resolve a base")
+        self.assertIn("git rev-parse HEAD^1", text,
+                      "the merge head's first parent is not tried before the refusal")
 
 
 class CorpusCallerTest(unittest.TestCase):
@@ -1383,6 +1497,119 @@ class DirectRunTest(unittest.TestCase):
                          + (done.stderr or done.stdout)[-1200:])
         self.assertIn("MasterPushRuleTest", (done.stderr or "") + (done.stdout or ""))
 
+
+class MergeQueueTest(unittest.TestCase):
+    """The `merge_group` half of the merge bar, walked from the YAML.
+
+    The merge queue checks a queued entry on a synthesized commit, so the two things it
+    lives or dies by are properties of the workflow file and of nothing else: a required
+    check that starts no run on this event stalls the queue forever, and a lane that is
+    not required but runs anyway can eject a whole batch for a reason no merge waited on.
+    Neither can be raised by a test here, so both are read out of `busty.yml` — and read
+    by *running* each job's `if` against the event, not by matching strings, because the
+    condition that matters is the one GitHub evaluates.
+
+    Branch protection requires `selftest` and `memory` by name (`scripts/derive_publish.py`
+    records the remote refusing a push with "2 of 2 required status checks are expected").
+    """
+
+    REQUIRED = ("selftest", "memory")
+
+    def read(self, name):
+        with open(os.path.join(ROOT, ".github", "workflows", name), encoding="utf-8") as f:
+            return f.read()
+
+    def trigger(self, text):
+        end = text.index("\nconcurrency:")
+        return text[text.index("\non:\n"):end]
+
+    def jobs(self, text):
+        body = text[text.index("\njobs:\n"):]
+        marks = [(m.start(), m.group(1)) for m in re.finditer(r"(?m)^  ([A-Za-z][\w-]*):$", body)]
+        return {name: body[at:(marks[i + 1][0] if i + 1 < len(marks) else len(body))]
+                for i, (at, name) in enumerate(marks)}
+
+    def condition(self, job, name):
+        found = re.search(r"(?m)^    if: (.+)$", job)
+        return found.group(1).strip() if found else None
+
+    def runs(self, condition, event, action="", labels=()):
+        """Evaluate a job's `if`, the way GitHub would for the fields this workflow reads.
+
+        `github.event_name`, `github.event.action`, and the pull request's label names —
+        the last of them because a lane that no merge depends on is kept off a default
+        pull request by a label (`distance` asks for `heavy`), and a queue entry carries
+        no labels at all. GitHub's `contains()` is supplied rather than the label list
+        being inlined, so the condition under test is the one the workflow writes.
+        """
+        if condition is None:
+            return True
+        expression = (condition.replace("github.event.pull_request.labels.*.name", "labels")
+                               .replace("github.event_name", "event")
+                               .replace("github.event.action", "action")
+                               .replace("&&", " and ").replace("||", " or "))
+        try:
+            return bool(eval(expression, {"__builtins__": {}},
+                             {"event": event, "action": action, "labels": list(labels),
+                              "contains": lambda items, value: value in items}))
+        except Exception as error:
+            self.fail("cannot decide whether this job runs on %r: %r reads %r, and this test "
+                      "evaluates only `github.event_name`, `github.event.action`, the pull "
+                      "request's label names and `contains()` (%s). Teach this test the new form "
+                      "or write the condition with those fields."
+                      % (event, condition, expression, error))
+
+    def test_the_workflow_can_serve_a_merge_queue_entry(self):
+        self.assertRegex(self.trigger(self.read("busty.yml")), r"(?m)^  merge_group:$",
+                         "a required check that runs on `pull_request` and not on `merge_group` reports "
+                         "nothing for a queued entry, and the queue waits on it until it times out")
+
+    def test_every_required_check_starts_on_a_merge_queue_entry(self):
+        jobs = self.jobs(self.read("busty.yml"))
+        for name in self.REQUIRED:
+            self.assertIn(name, jobs, "%s is a required check and no job supplies it" % name)
+            self.assertTrue(self.runs(self.condition(jobs[name], name), "merge_group"),
+                            "%s is required, and its `if` keeps it from running on a merge-queue "
+                            "entry, so a queued pull request would wait on a check that never reports"
+                            % name)
+
+    def needs(self, job):
+        found = re.search(r"(?m)^    needs: (.+)$", job)
+        if not found:
+            return []
+        return [n.strip().strip("'\"") for n in found.group(1).strip("[]").split(",") if n.strip()]
+
+    def test_only_the_required_checks_and_what_they_need_run_on_a_merge_queue_entry(self):
+        # `build` is not a required check and still has to run: `selftest` gates the binary it
+        # packages. So the set is the required checks plus each `needs` they reach, and nothing
+        # beyond it — a lane that only reports can eject a batch for a reason no merge waited on,
+        # and the push run after the landing measures it anyway.
+        jobs = self.jobs(self.read("busty.yml"))
+        wanted, pending = set(self.REQUIRED), list(self.REQUIRED)
+        while pending:
+            for need in self.needs(jobs[pending.pop()]):
+                if need not in wanted:
+                    wanted.add(need)
+                    pending.append(need)
+        ran = sorted(name for name, job in jobs.items()
+                     if self.runs(self.condition(job, name), "merge_group"))
+        self.assertEqual(ran, sorted(wanted),
+                         "a merge-queue entry pays for the lanes the merge is gated on and the jobs "
+                         "those need, and nothing else")
+
+    def test_a_merge_queue_entry_measures_the_pull_request_ladder(self):
+        memory = self.jobs(self.read("busty.yml"))["memory"]
+        tiers = re.search(r"(?m)^      TIERS: (.+)$", memory)
+        self.assertIsNotNone(tiers, "the memory job no longer sets TIERS")
+        self.assertIn("merge_group", tiers.group(1),
+                      "an empty TIERS on this event is the whole nightly ladder: the required check "
+                      "would hold every batch for 11-30 minutes instead of the two rungs a merge is "
+                      "judged on")
+        self.assertIn("'10k'", tiers.group(1), "a merge-queue entry must measure the pull request's rung")
+
+    def test_the_writer_is_never_started_by_a_merge_queue_entry(self):
+        self.assertNotIn("merge_group", self.trigger(self.read("derive.yml")),
+                         "the writer measures a tree somebody landed; a merge group is not on master")
 
 if __name__ == "__main__":
     unittest.main()
