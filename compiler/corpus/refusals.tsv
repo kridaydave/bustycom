@@ -148,7 +148,7 @@ command_spawn.rs	BUSTY002	a `Command` method this build does not implement
 hashmap_untyped_new.rs	E0282	type annotations needed
 hashmap_insert_immutable.rs	E0596	cannot borrow `m` as mutable
 hashmap_wrong_key.rs	E0308	mismatched types
-hashmap_array_move.rs	E0508	cannot move out of type `[HashMap<i64, i64>; 2]`, a non-copy array
+hashmap_array_move.rs	E0508	cannot move out of type `[HashMap; 2]`, a non-copy array
 hashmap_frozen_walk.rs	E0502	cannot borrow `m` as mutable
 hashmap_struct_key.rs	BUSTY002	keyed by `Point`
 hashmap_owned_value.rs	BUSTY002	a value that owns a buffer
