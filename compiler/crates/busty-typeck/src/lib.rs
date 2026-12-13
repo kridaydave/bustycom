@@ -4398,6 +4398,12 @@ impl<'a> Checker<'a> {
                         (Ty::Slice { elem: want, mutable: false }, Some(Ty::Vec { elem: got })) => {
                             self.unify_elem(got, want).is_some()
                         }
+                        // `&sink.bytes` for `fn f(x: &[u8])`: the borrow of a
+                        // boxed slice keeps the box's own type here for the same
+                        // reason, and `coerce` reads the pair out of the place.
+                        (Ty::Slice { elem: want, mutable: false }, Some(Ty::BoxSlice { elem: got })) => {
+                            self.unify_elem(got, want).is_some()
+                        }
                         _ => false,
                     };
                     if converts {
@@ -5567,14 +5573,30 @@ self.is_place(base)
         }
         let tail = match &block.tail {
             None => None,
-            Some(tail) => match self.check_expr(tail, expected) {
-                Ok(tail) => Some(Box::new(tail)),
-                Err(()) => {
-                    self.use_scopes.pop();
-                    self.scopes.pop();
-                    return Err(());
-                }
-            },
+            Some(tail) => {
+                let checked = match self.check_expr(tail, expected) {
+                    Ok(checked) => checked,
+                    Err(()) => {
+                        self.use_scopes.pop();
+                        self.scopes.pop();
+                        return Err(());
+                    }
+                };
+                // A block's tail is a return: the view a container's borrow
+                // promises is built here, because no caller's `coerce` follows it.
+                let checked = match expected {
+                    Some(want) => match self.coerce_return(tail.span, want, checked) {
+                        Ok(checked) => checked,
+                        Err(()) => {
+                            self.use_scopes.pop();
+                            self.scopes.pop();
+                            return Err(());
+                        }
+                    },
+                    None => checked,
+                };
+                Some(Box::new(checked))
+            }
         };
         self.use_scopes.pop();
         self.scopes.pop();
@@ -6442,7 +6464,12 @@ self.is_place(base)
                     // `&mut [u8; 3]` annotation and a `try_into` target are.
                     _ if matches!(
                         other,
-                        Ty::Option { .. } | Ty::Array { .. } | Ty::Vec { .. } | Ty::String | Ty::Slice { .. }
+                        Ty::Option { .. }
+                            | Ty::Array { .. }
+                            | Ty::Vec { .. }
+                            | Ty::String
+                            | Ty::Slice { .. }
+                            | Ty::BoxSlice { .. }
                     ) =>
                     {
                         Some(Ty::RefTo { pointee: self.store.intern_pointee(other), mutable: *mutable })
@@ -9496,6 +9523,25 @@ self.is_place(base)
     /// The one coercion this layer has: a `&mut T` where a `&T` is expected, which
     /// is the reborrow every method taking `&self` needs and which can never change
     /// what the program means.
+    /// A return position's coercion. Call arguments and `let` annotations hand
+    /// their value to [`Self::coerce`]; a body's tail and a `return` expression
+    /// have no caller, and [`Self::expect`] deliberately keeps a container's borrow
+    /// as the borrow so that a caller who wanted a slice can build the view. Nobody
+    /// does that for a return, so a `-> &[T]` body used to hand back the one-word
+    /// reference where its signature promised the two-word view — `fn view(v:
+    /// &Vec<u8>) -> &[u8] { v }` printed a length of 0 on master. This closes that
+    /// hole for the one shape a slice view is built from: a borrowed container.
+    /// A `-> &str` body is a different view (`Ty::Str` is a text type here, not a
+    /// slice of bytes) and keeps whatever it did before.
+    fn coerce_return(&mut self, span: Span, want: Ty, value: TExpr) -> Result<TExpr, ()> {
+        let view = matches!(self.representative(value.ty), Ty::RefTo { .. })
+            && matches!(self.representative(want), Ty::Slice { .. });
+        match view {
+            true => self.coerce(span, want, value),
+            false => Ok(value),
+        }
+    }
+
     fn coerce(&mut self, span: Span, expected: Ty, found: TExpr) -> Result<TExpr, ()> {
         // An associated type whose self is a settled type is that type: a
         // parameter written `private::First<(i64, i64)>` is `i64` at the call,
@@ -9629,13 +9675,23 @@ self.is_place(base)
                 // The elements unify: the slice's is the callee's open parameter in
                 // the inferred `first(&v)`, and the vector's or the array's names
                 // what it stands for.
-                let (len, want) = match pointee {
+                // A boxed slice is the third shape whose place holds the two words
+                // a slice is: `&Box<[T]>` where `&[T]` is wanted reads them out of
+                // the box rather than building a length, which is one dereference
+                // further than a vector's — the reference's own, then the box's.
+                // Nothing moves: the box still owns the block and the borrow ends
+                // with the call.
+                let (len, want, through_box) = match pointee {
                     Ty::Array { elem: got, len } => match self.unify_elem(got, want) {
-                        Some(elem) => (len, elem),
+                        Some(elem) => (len, elem, false),
                         None => return Ok(found),
                     },
                     Ty::Vec { elem: got } => match self.unify_elem(got, want) {
-                        Some(elem) => (0, elem),
+                        Some(elem) => (0, elem, false),
+                        None => return Ok(found),
+                    },
+                    Ty::BoxSlice { elem: got } => match self.unify_elem(got, want) {
+                        Some(elem) => (0, elem, true),
                         None => return Ok(found),
                     },
                     _ => return Ok(found),
@@ -9647,7 +9703,7 @@ self.is_place(base)
                 if matches!(found.kind, TExprKind::TempRef { .. }) {
                     return Ok(TExpr { ty: expected, span, ..found });
                 }
-                let place = match &found.kind {
+                let mut place = match &found.kind {
                     TExprKind::Local(local) => TPlace {
                         local: *local,
                         projections: vec![TProjection::Deref],
@@ -9660,6 +9716,9 @@ self.is_place(base)
                     TExprKind::Borrow { place, .. } => place.clone(),
                     _ => return self.mismatch(span, expected, self.representative(found.ty)),
                 };
+                if through_box {
+                    place.projections.push(TProjection::Deref);
+                }
                 Ok(TExpr {
                     ty: expected,
                     span,
@@ -24201,6 +24260,20 @@ self.function_item_of(segments)
                         let ty = self.expect(span, borrowed, expected)?;
                         return Ok(TExpr { ty, span, kind: TExprKind::Borrow { place, mutable: *mutable } });
                     }
+                    // `&boxed` on a `Box<[T]>` is a reference to the box — one word
+                    // over the pair it holds, exactly as `&String` is one word over
+                    // its three. The `&[T]` view is the position's choice and
+                    // `coerce` reads it out where one is wanted; reading the borrow
+                    // as the view would leave a `&Box<[T]>` parameter nothing to
+                    // bind.
+                    Ty::BoxSlice { .. } => {
+                        if *mutable {
+                            self.check_place_can_write(&place, inner.span, false)?;
+                        }
+                        let borrowed = Ty::RefTo { pointee: self.store.intern_pointee(referent), mutable: *mutable };
+                        let ty = self.expect(span, borrowed, expected)?;
+                        return Ok(TExpr { ty, span, kind: TExprKind::Borrow { place, mutable: *mutable } });
+                    }
                     // A place whose instantiation is still open: the borrow's type
                     // is settled when the body is finalised and the arguments are
                     // known, which is why it is carried as an applied reference.
@@ -25101,7 +25174,10 @@ self.function_item_of(segments)
                         );
                         return Err(());
                     }
-                    Some(value) => Some(Box::new(self.check_expr(value, Some(ret))?)),
+                    Some(value) => {
+                        let checked = self.check_expr(value, Some(ret))?;
+                        Some(Box::new(self.coerce_return(span, ret, checked)?))
+                    }
                 };
                 (Ty::Never, TExprKind::Return(value))
             }
