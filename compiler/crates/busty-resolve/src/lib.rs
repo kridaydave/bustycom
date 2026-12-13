@@ -37,7 +37,9 @@
 //! it as `E0072`. So does this pass, at the declaration, before a layout could
 //! become an infinite walk.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 mod const_fn;
 pub use const_fn::{ConstFn, ConstFns};
@@ -366,12 +368,15 @@ pub struct Method {
 /// hold *after* the impl's.
 #[derive(Clone, Debug, Default)]
 pub struct MethodParams {
-    pub impl_params: Vec<GenericParam>,
+    /// The block's own parameters, shared with every method the block declares:
+    /// a non-generic block has none and a generic one pays for them once instead
+    /// of once per method.
+    pub impl_params: Arc<[GenericParam]>,
     pub own_params: Vec<GenericParam>,
 }
 
 /// A method's two parameter lists, boxed when either is non-empty.
-fn boxed_method_params(impl_params: Vec<GenericParam>, own_params: Vec<GenericParam>) -> Option<Box<MethodParams>> {
+fn boxed_method_params(impl_params: Arc<[GenericParam]>, own_params: Vec<GenericParam>) -> Option<Box<MethodParams>> {
     if impl_params.is_empty() && own_params.is_empty() {
         return None;
     }
@@ -381,7 +386,7 @@ fn boxed_method_params(impl_params: Vec<GenericParam>, own_params: Vec<GenericPa
 impl Method {
     /// The impl's parameters, which a candidate test settles the receiver against.
     pub fn impl_params(&self) -> &[GenericParam] {
-        self.params.as_deref().map_or(&[], |params| &params.impl_params)
+        self.params.as_deref().map_or(&[], |params| &params.impl_params[..])
     }
 
     /// The method's own parameters, in the positions they hold after the impl's.
@@ -1305,7 +1310,7 @@ pub struct Resolution {
     reported_attr_reasons: std::collections::BTreeSet<&'static str>,
     /// Every def's generic parameters: a function's own, an ADT's, a trait's
     /// (`Self` first), or an impl's followed by a method's.
-    pub generics: Table<Vec<GenericParam>>,
+    pub generics: Table<Arc<[GenericParam]>>,
     /// Every type alias's right-hand side, keyed by def: the type it names with
     /// its parameters held as `Ty::Param` slots. A use site substitutes its
     /// arguments into this template and interns the result.
@@ -2413,7 +2418,7 @@ impl Resolution {
 
     pub fn params(&self, def: DefId) -> &[GenericParam] {
         if let Some(params) = self.generics.get(def) {
-            return params.as_slice();
+            return &params[..];
         }
         // An instantiation has no row of its own: its body is checked against its
         // template's parameters, stripped of the bounds the template's row keeps
@@ -7027,7 +7032,7 @@ fn ensure_builtin_trait(store: &mut Store, res: &mut Resolution, name: &str) -> 
     if matches!(name, "From" | "Into" | "TryFrom" | "TryInto" | "AsRef" | "AsMut") {
         params.push(param("U"));
     }
-    res.generics.push(def, params);
+    res.generics.push(def, Arc::from(params));
     def
 }
 
@@ -8587,7 +8592,7 @@ pub fn register(
         };
         if let Some(params) = params {
             if !params.is_empty() {
-                res.generics.push(*def, params);
+                res.generics.push(*def, Arc::from(params));
             }
         }
     }
@@ -13786,7 +13791,7 @@ fn operator_trait(store: &mut Store, res: &mut Resolution, name: &str) -> Option
     if kind != 2 {
         params.push(param("Rhs", Some(self_ty)));
     }
-    res.generics.push(def, params);
+    res.generics.push(def, Arc::from(params));
     Some(def)
 }
 
@@ -13854,7 +13859,7 @@ fn prelude_trait(store: &mut Store, res: &mut Resolution, path: &str) -> Option<
         on_unimplemented: None,
         foreign: None,
     });
-    res.generics.push(def, Vec::new());
+    res.generics.push(def, Arc::from(Vec::new()));
     Some(def)
 }
 
@@ -14139,7 +14144,7 @@ fn register_impl(
     if where_bounds(store, res, module, &tree.generics, &mut params, None, None, &[], diags).is_none() {
         return;
     }
-    res.generics.push(impl_def, params.clone());
+    res.generics.push(impl_def, Arc::from(params.as_slice()));
 
     let trait_def = match &tree.trait_path {
         Some(path) => {
@@ -14726,6 +14731,10 @@ fn register_impl(
     }
 
     let mut declared: Vec<String> = Vec::new();
+    // The block's parameters, copied once for the block: every method that writes
+    // none of its own — most of a prelude — shares this list instead of holding a
+    // copy of it in both the generics table and its boxed parameter pair.
+    let block_params: Arc<[GenericParam]> = Arc::from(params.as_slice());
     for f in &tree.methods {
         // A `const` or a `type` of this block that carries the method's name: the
         // later of the two is the duplicate, and a method that lost the race is not
@@ -14865,16 +14874,20 @@ fn register_impl(
         // A method's own parameters come after the impl's, in that order, because
         // that is the order an instantiation names them in: `impl Buffer { fn
         // format<I: Integer>(…) }` is `<Buffer, I>` at a call, and the impl's
-        // parameters keep the positions `self_ty` already refers to.
-        let mut method_params = res.params(impl_def).to_vec();
+        // parameters keep the positions `self_ty` already refers to. A method that
+        // writes no parameters of its own borrows the block's list, which is the
+        // common case and most of a prelude's methods.
+        let mut method_params: Cow<[GenericParam]> = Cow::Borrowed(&block_params[..]);
         if !f.generics.params.is_empty() {
             let Some(own) = generic_params(store, res, module, &f.generics, Some(self_ty), false, diags) else { continue };
-            method_params.extend(own);
+            method_params.to_mut().extend(own);
         }
         // A method's `where` clause constrains its own parameters and the impl's
         // alike — `fn f<I>(iter: I) where I: IntoIterator` on an `impl<T>` block —
         // so it folds into the parameter set the call is instantiated from.
-        if where_bounds(store, res, module, &f.generics, &mut method_params, Some(self_ty), trait_def, &bindings, diags).is_none() {
+        if !f.generics.where_preds.is_empty()
+            && where_bounds(store, res, module, &f.generics, method_params.to_mut(), Some(self_ty), trait_def, &bindings, diags).is_none()
+        {
             continue;
         }
         // A prelude `Deref`/`DerefMut` impl binds `Target` into the dereference row
@@ -14895,7 +14908,7 @@ fn register_impl(
             res.nested.insert(def, owner);
         }
         let method_scope = Scope {
-            params: &method_params,
+            params: method_params.as_ref(),
             self_ty: Some(self_ty),
             self_trait: trait_def,
             bindings: &bindings,
@@ -15026,7 +15039,15 @@ fn register_impl(
                 continue;
             }
         }
-        res.generics.push(def, method_params.clone());
+        let (stored_params, boxed_impl_params, own_params) = match method_params {
+            Cow::Borrowed(_) => (Arc::clone(&block_params), Arc::clone(&block_params), Vec::new()),
+            Cow::Owned(mut owned) => {
+                let own = owned.split_off(block_params.len());
+                let block = Arc::from(owned);
+                (Arc::clone(&block), block, own)
+            }
+        };
+        res.generics.push(def, stored_params);
         res.sigs.push(def, sig.clone());
         res.push_method(Method {
             self_ty,
@@ -15044,7 +15065,7 @@ fn register_impl(
                 None => f.visibility.clone(),
             },
             at: module,
-            params: boxed_method_params(params.clone(), method_params[params.len()..].to_vec()),
+            params: boxed_method_params(boxed_impl_params, own_params),
             trait_def,
             name: f.name.clone(),
             def,
