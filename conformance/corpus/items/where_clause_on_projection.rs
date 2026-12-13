@@ -1,5 +1,5 @@
 // kind = "pass"
-// stdout = "7\n42\n9\n"
+// stdout = "7\n42\n9\n3\n"
 // exit = 0
 //
 // A `where` clause whose subject is an associated type: serde's
@@ -9,6 +9,10 @@
 // is used — never at the declaration, where `I` stands for nothing yet. The third
 // is the qualified spelling of a settled projection, which the `impl` that binds
 // it answers once registration is complete.
+//
+// The last block is the other direction: instantiating a violating type and never
+// calling the guarded method is legal, so a check that refuses it at the
+// declaration has over-reached.
 // ---
 trait Pair {
     type Key;
@@ -106,6 +110,31 @@ where
     9
 }
 
+trait Has {
+    type Item;
+}
+
+struct NoPair {
+    v: i64,
+}
+
+impl Has for NoPair {
+    type Item = i64;
+}
+
+struct Guarded<T: Has> {
+    v: T,
+}
+
+impl<T: Has> Guarded<T>
+where
+    T::Item: Pair,
+{
+    fn key(&self) -> i64 {
+        0
+    }
+}
+
 fn main() {
     let mut m = MapDes::new(Once { used: false, v: 7 });
     match m.first() {
@@ -114,4 +143,6 @@ fn main() {
     }
     println!("{}", W.take());
     println!("{}", nine());
+    let built = Guarded::<NoPair> { v: NoPair { v: 3 } };
+    println!("{}", built.v.v);
 }

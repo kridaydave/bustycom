@@ -9961,6 +9961,21 @@ self.is_place(base)
             return false;
         }
         let resolved: Vec<Ty> = vars.iter().map(|var| self.settled(*var)).collect();
+        // A `where` clause whose subject is a type built from one of the impl's
+        // parameters constrains the impl as much as a bound on the parameter does:
+        // `impl<T: Has> H<T> where T::Item: Pair` is not a block a `H<u32>` whose
+        // item is no `Pair` can reach, which rustc answers by saying the method
+        // exists and its bounds do not hold.
+        if let Some((subject, bound, bound_args)) = self.res.broken_subject_bounds(self.store, &method.impl_params, &resolved).into_iter().next() {
+            if self.bound_failure.is_none() {
+                self.bound_failure = Some((
+                    method.name.clone(),
+                    self.res.ty_name(subject),
+                    self.res.bound_name(bound, &bound_args, &method.impl_params),
+                ));
+            }
+            return false;
+        }
         if self.res.bounds_hold(&method.impl_params, &resolved) {
             return true;
         }
@@ -23895,6 +23910,13 @@ impl Finalize<'_> {
                     self.ok = false;
                 }
             }
+        }
+        // `where T::Item: Pair` folded into the callee's own parameter list asks
+        // what the instantiation's item is: judged here, where every argument the
+        // call settled is in hand, which is the same point the bounds above are.
+        if let Some((subject, bound, bound_args)) = self.res.broken_subject_bounds(self.store, &params, &args).into_iter().next() {
+            report_unmet_bound(self.res, self.diags, span, subject, bound, &bound_args, &args, &params);
+            self.ok = false;
         }
         match self.res.instantiate(self.store, *callee, &args) {
             Some(def) => {
