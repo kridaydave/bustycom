@@ -873,6 +873,159 @@ pub mod std {
 
     }
 
+    /// `core::time::Duration`: rustc's is `{ secs: u64, nanos: u32 }`, which is 16
+    /// bytes because the `u32` is padded out to the `u64`'s alignment — and that
+    /// layout is the reason this type is declared at all rather than left to the
+    /// floor's refusal, because a surface built on a widened field compiles and
+    /// prints a plausible number.
+    ///
+    /// The surface is what a crate actually reaches for: the constructors, the two
+    /// reads a serialiser writes out, the sub-second splits, `is_zero`, the two
+    /// constants rustc has (`ZERO` and `MAX`, and no `MIN` — 1.99 has none), and
+    /// the ordering rustc defines — `(secs, nanos)` lexicographic,
+    /// written out here rather than derived so the comparison is in one place.
+    ///
+    /// `Duration`'s arithmetic and its float/milli/micro/nano readings are
+    /// **refused by name**: `checked_add` saturates at `MAX` and `saturating_mul`
+    /// truncates, and an answer to either that is not rustc's is a program built
+    /// from a number this compiler invented. The refusal names the method the
+    /// program wrote.
+    pub mod time {
+        pub struct Duration {
+            secs: u64,
+            nanos: u32,
+        }
+
+        impl Duration {
+            pub const ZERO: Duration = Duration { secs: 0, nanos: 0 };
+            pub const MAX: Duration = Duration { secs: u64::MAX, nanos: 999_999_999 };
+
+            pub fn new(secs: u64, nanos: u32) -> Duration {
+                Duration { secs, nanos }
+            }
+
+            pub fn from_secs(secs: u64) -> Duration {
+                Duration { secs, nanos: 0 }
+            }
+
+            pub fn from_millis(millis: u64) -> Duration {
+                Duration { secs: millis / 1000, nanos: ((millis % 1000) * 1_000_000) as u32 }
+            }
+
+            pub fn from_micros(micros: u64) -> Duration {
+                Duration { secs: micros / 1_000_000, nanos: ((micros % 1_000_000) * 1000) as u32 }
+            }
+
+            pub fn from_nanos(nanos: u64) -> Duration {
+                Duration { secs: nanos / 1_000_000_000, nanos: (nanos % 1_000_000_000) as u32 }
+            }
+
+            pub fn as_secs(&self) -> u64 {
+                self.secs
+            }
+
+            pub fn subsec_nanos(&self) -> u32 {
+                self.nanos
+            }
+
+            pub fn subsec_millis(&self) -> u32 {
+                self.nanos / 1_000_000
+            }
+
+            pub fn subsec_micros(&self) -> u32 {
+                self.nanos / 1000
+            }
+
+            pub fn is_zero(&self) -> bool {
+                self.secs == 0 && self.nanos == 0
+            }
+
+            pub fn checked_add(&self, other: Duration) -> Option<Duration> {
+                __busty_duration_not_built()
+            }
+
+            pub fn checked_sub(&self, other: Duration) -> Option<Duration> {
+                __busty_duration_not_built()
+            }
+
+            pub fn saturating_add(&self, other: Duration) -> Duration {
+                __busty_duration_not_built()
+            }
+
+            pub fn saturating_sub(&self, other: Duration) -> Duration {
+                __busty_duration_not_built()
+            }
+
+            pub fn saturating_mul(&self, n: u32) -> Duration {
+                __busty_duration_not_built()
+            }
+
+            pub fn as_millis(&self) -> u128 {
+                __busty_duration_not_built()
+            }
+
+            pub fn as_micros(&self) -> u128 {
+                __busty_duration_not_built()
+            }
+
+            pub fn as_nanos(&self) -> u128 {
+                __busty_duration_not_built()
+            }
+
+            pub fn as_secs_f64(&self) -> f64 {
+                __busty_duration_not_built()
+            }
+
+            pub fn as_secs_f32(&self) -> f32 {
+                __busty_duration_not_built()
+            }
+        }
+
+        impl PartialEq for Duration {
+            pub fn eq(&self, other: &Duration) -> bool {
+                self.secs == other.secs && self.nanos == other.nanos
+            }
+            pub fn ne(&self, other: &Duration) -> bool {
+                !(self.secs == other.secs && self.nanos == other.nanos)
+            }
+        }
+
+        impl Eq for Duration {}
+
+        // `(secs, nanos)` lexicographic, which is rustc's order: a `u32` of nanos
+        // never reaches a whole second here, so the seconds decide first.
+        impl PartialOrd for Duration {
+            pub fn lt(&self, other: &Duration) -> bool {
+                self.secs < other.secs || (self.secs == other.secs && self.nanos < other.nanos)
+            }
+            pub fn le(&self, other: &Duration) -> bool {
+                self.secs < other.secs || (self.secs == other.secs && self.nanos <= other.nanos)
+            }
+            pub fn gt(&self, other: &Duration) -> bool {
+                self.secs > other.secs || (self.secs == other.secs && self.nanos > other.nanos)
+            }
+            pub fn ge(&self, other: &Duration) -> bool {
+                self.secs > other.secs || (self.secs == other.secs && self.nanos >= other.nanos)
+            }
+        }
+
+        impl Ord for Duration {
+            pub fn cmp(&self, other: &Duration) -> crate::core::cmp::Ordering {
+                if self.secs < other.secs || (self.secs == other.secs && self.nanos < other.nanos) {
+                    crate::core::cmp::Ordering::Less
+                } else if self.secs > other.secs || (self.secs == other.secs && self.nanos > other.nanos) {
+                    crate::core::cmp::Ordering::Greater
+                } else {
+                    crate::core::cmp::Ordering::Equal
+                }
+            }
+        }
+
+        fn __busty_duration_not_built<T>() -> T {
+            loop {}
+        }
+    }
+
 
     pub mod result {
         pub enum Result<T, E> {
@@ -2386,7 +2539,7 @@ pub fn classify(store: &mut busty_store::Store, res: &mut busty_resolve::Resolut
         Some(cell) => (item(cell, "RefCell", true), item(cell, "Ref", true), item(cell, "RefMut", true)),
         None => (0, 0, 0),
     };
-    let mut not_built: Vec<(busty_store::DefId, &'static str, &'static str)> = Vec::new();
+    let mut not_built: Vec<(busty_store::DefId, &'static str, &'static str, &'static str)> = Vec::new();
     if ref_cell != 0 {
         for (name, why) in [
             ("borrow_mut", "a `&mut` out of a shared reference, which only the backend can hand out"),
@@ -2395,7 +2548,30 @@ pub fn classify(store: &mut busty_store::Store, res: &mut busty_resolve::Resolut
             ("into_inner", "moving the value out of a cell a guard may still be reading"),
         ] {
             if let Some(def) = res.method(ref_cell, name).map(|method| method.def) {
-                not_built.push((def, name, why));
+                not_built.push((def, "RefCell", name, why));
+            }
+        }
+    }
+    // `Duration`'s arithmetic. Their bodies name an intrinsic with no emission, but
+    // what a program meets is this table: the call is refused with the method's own
+    // name, because a `checked_add` that answered with an invented saturation point
+    // is worse than one that refuses.
+    let duration = module(std_mod, "time").map(|time| item(time, "Duration", true)).unwrap_or(0);
+    if duration != 0 {
+        for (name, why) in [
+            ("checked_add", "duration arithmetic, whose overflow this build does not model"),
+            ("checked_sub", "duration arithmetic, whose underflow this build does not model"),
+            ("saturating_add", "duration arithmetic, whose saturation point this build does not model"),
+            ("saturating_sub", "duration arithmetic, whose floor this build does not model"),
+            ("saturating_mul", "duration arithmetic, whose saturation point this build does not model"),
+            ("as_millis", "a duration in whole milliseconds, which is a `u128` this build does not read out"),
+            ("as_micros", "a duration in whole microseconds, which is a `u128` this build does not read out"),
+            ("as_nanos", "a duration in whole nanoseconds, which is a `u128` this build does not read out"),
+            ("as_secs_f64", "a duration as a float, whose rounding this build does not model"),
+            ("as_secs_f32", "a duration as a float, whose rounding this build does not model"),
+        ] {
+            if let Some(def) = res.method(duration, name).map(|method| method.def) {
+                not_built.push((def, "Duration", name, why));
             }
         }
     }

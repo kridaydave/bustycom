@@ -1830,10 +1830,11 @@ pub struct Store {
     /// The prelude's own types, once registration has resolved them.
     pub prelude: Option<Prelude>,
     /// The methods the prelude declares and this build does not build, as
-    /// `(def, surface, why)`: a call to one refuses **at the call site**, naming
-    /// the method the program wrote rather than the intrinsic the declaration's
-    /// body calls. Filled by the prelude's own registrar.
-    pub not_built: Vec<(DefId, &'static str, &'static str)>,
+    /// `(def, owner, method, why)`: a call to one refuses **at the call site**,
+    /// naming the method the program wrote — `Duration::checked_add`, not the
+    /// intrinsic the declaration's body calls — with the type it was written on.
+    /// Filled by the prelude's own registrar.
+    pub not_built: Vec<(DefId, &'static str, &'static str, &'static str)>,
     strings: StringInterner,
     // Hash indexes over the interned tables above. The Vec is the canonical
     // storage (ids are Vec indices); these maps only turn the old linear
