@@ -1358,6 +1358,17 @@ pub enum Ty {
     /// [`Store::pointees`], the same table [`Ty::Ptr`] uses, because both are one
     /// address and the question a reader asks of either is what it points at.
     Box(u32),
+    /// `Box<[T]>`: rustc's boxed slice, the allocation's address beside its
+    /// length. It carries its element rather than a pointee row for the reason
+    /// [`Ty::Box`] carries one: [`size_of`] is a pure function over a type and the
+    /// pointee table, so a two-word box whose width came from a table `size_of`
+    /// does not receive would be sized by a rule no reader can follow.
+    ///
+    /// It is a distinct variant rather than a flag on [`Ty::Box`] for the reason
+    /// [`Ty::Dyn`] is distinct from a reference: an owning fat pointer is its own
+    /// shape, and every match that must handle one is an exhaustive-match error
+    /// until it does.
+    BoxSlice { elem: ElemTy },
     /// `fn(A, B) -> C`. A function pointer is one machine word, and the signature
     /// is what a call through one is checked against.
     FnPtr(u32),
@@ -1458,6 +1469,7 @@ impl Ty {
             Ty::Closure(_) => "{closure}".to_owned(),
             Ty::Ptr(_) => "&{temporary}".to_owned(),
             Ty::Box(_) => "Box<{struct}>".to_owned(),
+            Ty::BoxSlice { elem } => format!("Box<[{}]>", elem.name()),
             Ty::FnPtr(_) => "{function pointer}".to_owned(),
             Ty::FnItem(_) => "{function}".to_owned(),
             Ty::Assoc(_) => "{associated type}".to_owned(),
@@ -1537,8 +1549,11 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) -> 
         // `Option<&T>` as a slice's `get` answers it: a tag beside an address.
         Ty::OptRef { .. } => 16,
         // A trait object is the pair `{data, vtable}`, the two words a slice is
-        // with a table where the length sits.
-        Ty::Slice { .. } | Ty::Str | Ty::StrMut | Ty::Dyn { .. } => 16,
+        // with a table where the length sits. A boxed slice is the same pair with
+        // the allocation's address where the vtable sits: rustc's `Box<[T]>` is
+        // 16 bytes whatever its element, which is the width this variant exists to
+        // carry without a pointee-table lookup.
+        Ty::Slice { .. } | Ty::Str | Ty::StrMut | Ty::Dyn { .. } | Ty::BoxSlice { .. } => 16,
         // `str` has no size at all — that is what an unsized type means, and it is
         // what the `Sized` rule at a call refuses. Nothing sizes one: it reaches
         // no layout and no codegen, only the substitution that turns `&T` at
@@ -2168,6 +2183,12 @@ impl Store {
     /// asks of either is what it points at.
     pub fn intern_box(&mut self, pointee: Ty) -> Ty {
         Ty::Box(self.intern_pointee(pointee))
+    }
+
+    /// `Box<[elem]>` is its element and nothing else, so there is nothing to
+    /// intern: two boxed slices of one element are one type.
+    pub fn intern_box_slice(&self, elem: ElemTy) -> Ty {
+        Ty::BoxSlice { elem }
     }
 
     /// What a [`Ty::Box`] or a [`Ty::Ptr`] points at.
