@@ -76,6 +76,26 @@ permissions:
   actions: read
 
 jobs:
+
+  probe-event:
+    # Throwaway: what a pull_request event actually carries, and whether a child job
+    # gated on `needs` starts after it.
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Say the event
+        run: |
+          echo "event_name=${{ github.event_name }}"
+          echo "action=${{ github.event.action }}"
+          echo "label_count=${{ join(github.event.pull_request.labels.*.name, ',') }}"
+
+  probe-child:
+    needs: [probe-event]
+    if: github.event_name != 'push'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Child started
+        run: echo "the child of a needs-gated job started on ${{ github.event_name }}"
   settle:
     # A landing verifies the tip, not the push it happens to be: a merge queues a full
     # run, and the landing behind it cancels that run mid-`selftest`. Measured over 30
