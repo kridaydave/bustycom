@@ -800,6 +800,7 @@ pub enum IntMethod {
     SaturatingMul,
     TrailingZeros,
     LeadingZeros,
+    CountOnes,
     Ilog10,
     Abs,
     UnsignedAbs,
@@ -879,6 +880,7 @@ impl IntMethod {
             "abs" => IntMethod::Abs,
             "unsigned_abs" => IntMethod::UnsignedAbs,
             "leading_zeros" => IntMethod::LeadingZeros,
+            "count_ones" => IntMethod::CountOnes,
             "rotate_left" => IntMethod::RotateLeft,
             "rotate_right" => IntMethod::RotateRight,
             "max" => IntMethod::Max,
@@ -927,6 +929,7 @@ impl IntMethod {
         match self {
             IntMethod::TrailingZeros
             | IntMethod::LeadingZeros
+            | IntMethod::CountOnes
             | IntMethod::Ilog10
             | IntMethod::Abs
             | IntMethod::UnsignedAbs
@@ -11753,7 +11756,7 @@ self.is_place(base)
                     let arg = written.next();
                     let arg2 = written.next();
                     let ty = match op {
-                        IntMethod::TrailingZeros | IntMethod::LeadingZeros | IntMethod::Ilog10 => Ty::Int(IntTy::U32),
+                        IntMethod::TrailingZeros | IntMethod::LeadingZeros | IntMethod::CountOnes | IntMethod::Ilog10 => Ty::Int(IntTy::U32),
                         IntMethod::UnsignedAbs => Ty::Int(int.unsigned()),
                         IntMethod::ToLeBytes | IntMethod::ToBeBytes => {
                             Ty::Array { elem: ElemTy::Int(IntTy::U8), len: (int.bits() / 8) as u64 }

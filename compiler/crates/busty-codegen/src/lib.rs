@@ -1712,6 +1712,7 @@ impl LlvmBackend {
                     }
                     IntMethod::TrailingZeros => format!("declare i{bits} @llvm.cttz.i{bits}(i{bits}, i1)\n"),
                     IntMethod::LeadingZeros => format!("declare i{bits} @llvm.ctlz.i{bits}(i{bits}, i1)\n"),
+                    IntMethod::CountOnes => format!("declare i{bits} @llvm.ctpop.i{bits}(i{bits})\n"),
                     _ => continue,
                 };
                 if !intrinsics.contains(&declaration) {
@@ -8631,14 +8632,22 @@ fn int_method(
             ir.push_str(&format!("  %{widened} = {op} {llvm_ty} %{guarded} to i32\n"));
             Ok(format!("%{widened}"))
         }
-        IntMethod::TrailingZeros | IntMethod::LeadingZeros => {
+        IntMethod::TrailingZeros | IntMethod::LeadingZeros | IntMethod::CountOnes => {
+            // `count_ones` is a population count with no zero-undefined flag; the
+            // two zero counts take `i1 false` so a zero input is defined. All three
+            // answer a `u32` whatever the receiver's width is.
             let name = match op {
                 IntMethod::TrailingZeros => "cttz",
-                _ => "ctlz",
+                IntMethod::LeadingZeros => "ctlz",
+                _ => "ctpop",
             };
             let counted = temps.next();
+            let extra = match op {
+                IntMethod::CountOnes => "",
+                _ => ", i1 false",
+            };
             ir.push_str(&format!(
-                "  %{counted} = call {llvm_ty} @llvm.{name}.i{bits}({llvm_ty} {value}, i1 false)\n"
+                "  %{counted} = call {llvm_ty} @llvm.{name}.i{bits}({llvm_ty} {value}{extra})\n"
             ));
             // `trailing_zeros` is a `u32` whatever the receiver's width is.
             if bits == 32 {
