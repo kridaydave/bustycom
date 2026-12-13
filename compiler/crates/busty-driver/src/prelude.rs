@@ -2566,6 +2566,37 @@ pub fn demanded_by(words: &std::collections::HashSet<&str>, floor: &str) -> Vec<
     }
 }
 
+/// The demand-only modules this crate's splice left out, each with the fragment
+/// that declares it.
+///
+/// A module here has text in this build and none in the crate, which is the state
+/// the resolver has to answer differently from a name no fragment declares at all:
+/// see [`busty_resolve::Resolution::mark_unspliced`]. The module's own name is
+/// scanned from the fragment's text rather than written down, the way
+/// [`declared_names`] reads the types a fragment offers — a fragment that declares
+/// its module under another name is not a second list to keep in step.
+pub fn omitted(demanded: &[&str]) -> Vec<(&'static str, &'static str)> {
+    let mut out: Vec<(&'static str, &'static str)> = Vec::new();
+    for (name, body) in FRAGMENTS {
+        if name.is_empty() || demanded.contains(name) {
+            continue;
+        }
+        if let Some(module) = declared_module(body) {
+            out.push((module, name));
+        }
+    }
+    out
+}
+
+/// The module a fragment's text declares: the first `pub mod` in it.
+fn declared_module(body: &'static str) -> Option<&'static str> {
+    body.lines().find_map(|line| {
+        let rest = line.trim_start().strip_prefix("pub mod ")?;
+        let len = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len());
+        (len > 0).then(|| &rest[..len])
+    })
+}
+
 /// Whether this text names `module` by a qualified path: `crate::std::io::Error`,
 /// `std::sync::Once`, `path::Path`.
 fn names_module(body: &str, module: &str) -> bool {
@@ -2654,8 +2685,9 @@ pub fn splice(
     };
     declared.append(items);
     *items = declared;
-    // The demand set travels back with the file: `classify` asserts its invariant
-    // over the modules the splice promised, and the promise is this list.
+    // The demand set travels back with the file: the driver records the modules it
+    // left out against the resolver, and `classify` asks the resolver rather than
+    // this list, so the splice's promise is read from one place.
     Some((file, demanded))
 }
 
@@ -2669,7 +2701,6 @@ pub fn classify(
     store: &mut busty_store::Store,
     res: &mut busty_resolve::Resolution,
     diags: &mut Diags,
-    demanded: &[&str],
 ) -> bool {
     use busty_store::Intrinsic;
     let span = busty_span::Span::DUMMY;
@@ -2683,19 +2714,17 @@ pub fn classify(
         return false;
     };
     // A module the crate never reached is not spliced into the surface, and its
-    // absence is the demand set's answer rather than a defect — unless the demand
-    // set asked for it, in which case a missing module is still this compiler's
-    // fault. The invariant is unchanged in strength; it is stated over the modules
-    // the splice promised instead of over the table.
+    // absence is the surface's answer rather than a defect — unless the crate did
+    // reach it, in which case a missing module is this compiler's fault. The
+    // invariant is unchanged in strength; what changed is where the splice's
+    // promise is read from, so this check no longer keeps its own copy of it.
     let spliced = |name: &str| -> Result<Option<busty_resolve::ModuleId>, ()> {
-        // Asked of the splice's own promise first: a module the crate does not
-        // reach was left out of the surface, and whether a name for it still
-        // resolves somewhere is not the question this check asks.
-        if DEMANDED.contains(&name) && !demanded.contains(&name) {
-            return Ok(None);
-        }
-        match module(std_mod, name) {
-            Some(found) => Ok(Some(found)),
+        // The node is read without resolving a path to it: a module the splice
+        // left out refuses a path, which is the answer this check is asking about
+        // rather than an error to report.
+        match res.child_module(store, std_mod, name) {
+            Some(found) if !res.is_unspliced(found) => Ok(Some(found)),
+            Some(_) => Ok(None),
             None => Err(()),
         }
     };
@@ -3043,6 +3072,14 @@ mod tests {
                 name.is_empty() || DEMANDED.contains(name),
                 "fragment `{name}` is neither always-on nor in the demand list"
             );
+        }
+        // The omitted list names a module by reading the fragment's own text, so a
+        // fragment that declares its module under another name would be recorded
+        // against a name the tree does not have — and the resolver would never see
+        // the module it left out.
+        for name in DEMANDED {
+            let body = FRAGMENTS.iter().find(|(fragment, _)| *fragment == name).expect("checked above").1;
+            assert_eq!(declared_module(body), Some(name), "the `{name}` fragment's module");
         }
     }
 }
