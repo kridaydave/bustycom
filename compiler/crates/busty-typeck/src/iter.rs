@@ -44,7 +44,7 @@ use crate::{refusal, Checker, LocalDecl, LocalId, TBlock, TExpr, TExprKind, TPla
 /// The calls that name a sequence: the sources.
 const SOURCES: [&str; 2] = ["iter", "into_iter"];
 /// The calls that transform a sequence into another one.
-const ADAPTERS: [&str; 5] = ["map", "filter", "take", "skip", "rev"];
+const ADAPTERS: [&str; 6] = ["map", "filter", "take", "skip", "rev", "enumerate"];
 /// The calls that end a sequence with a value.
 const CONSUMERS: [&str; 7] = ["collect", "count", "sum", "for_each", "last", "next", "find"];
 
@@ -80,6 +80,9 @@ enum Step {
     Filter { f: TExpr },
     Take(TExpr),
     Skip(TExpr),
+    /// `enumerate`: the item becomes the pair `(usize, item)`, kept by the row the
+    /// store interns for that tuple so every mention of the pair is one type.
+    Enumerate { tuple: u32 },
     Rev,
 }
 
@@ -109,6 +112,7 @@ impl Chain {
         for step in &self.steps {
             let next = match step {
                 Step::Map { to, .. } => *to,
+                Step::Enumerate { tuple } => ElemTy::Tuple(*tuple),
                 _ => *elems.last().unwrap_or(&self.source.elem()),
             };
             elems.push(next);
@@ -142,6 +146,9 @@ enum Prepared {
     Filter { f: LocalId, f_ty: Ty },
     Take { n: LocalId, count: LocalId },
     Skip { n: LocalId, count: LocalId },
+    /// The index this item is about to be paired with, held in a local of the
+    /// block so it survives from one turn of the loop to the next.
+    Enumerate { count: LocalId },
     Rev,
 }
 
@@ -467,6 +474,15 @@ match name.as_str() {
     /// One adapter, checked against the item type the chain hands it.
     fn push_step(&mut self, chain: &mut Chain, name: &str, args: &[ExprTree], span: Span) -> Result<(), ()> {
         let item = chain.elem().ty();
+        if name == "enumerate" {
+            if !args.is_empty() {
+                self.diags.error(Code::WRONG_ARG_COUNT, span, "this method takes 0 arguments");
+                return Err(());
+            }
+            let tuple = self.store.intern_tuple(&[usize_ty(), item]);
+            chain.steps.push(Step::Enumerate { tuple });
+            return Ok(());
+        }
         if name == "rev" {
             if !args.is_empty() {
                 self.diags.error(Code::WRONG_ARG_COUNT, span, "this method takes 0 arguments");
@@ -811,6 +827,22 @@ match name.as_str() {
         for step in std::mem::take(&mut chain.steps) {
             settled.push(match step {
                 Step::Map { f, to, by_ref } => Step::Map { f, to: self.settle_elem(to), by_ref },
+                // The pair was interned when the adapter was written, before the
+                // item's own variable had settled (`xs.iter().enumerate()` over an
+                // unsuffixed literal). Re-interning with the settled members keeps
+                // one spelling of the pair rather than a variable inside it.
+                Step::Enumerate { tuple } => {
+                    let members: Vec<Ty> = self.store.tuple_of(tuple).map(<[Ty]>::to_vec).unwrap_or_default();
+                    let mut settled_members: Vec<Ty> = Vec::with_capacity(members.len());
+                    for member in &members {
+                        settled_members.push(ElemTy::of(self.representative(*member)).map(|elem| self.settle_elem(elem).ty()).unwrap_or(*member));
+                    }
+                    let tuple = match settled_members == members {
+                        true => tuple,
+                        false => self.store.intern_tuple(&settled_members),
+                    };
+                    Step::Enumerate { tuple }
+                }
                 other => other,
             });
         }
@@ -938,6 +970,11 @@ match name.as_str() {
                         _ => Prepared::Skip { n: bound, count },
                     }
                 }
+                Step::Enumerate { .. } => {
+                    let count = self.mint(usize_ty(), true, span);
+                    block.push(TStmt::Let { local: count, init: Some(int(0, usize_ty(), span)) });
+                    Prepared::Enumerate { count }
+                }
                 Step::Rev => Prepared::Rev,
             });
         }
@@ -1061,6 +1098,20 @@ match name.as_str() {
                         false,
                         span,
                     ));
+                }
+                // The pair is built where the item is: `(index, item)`, with the
+                // index taken before it is stepped, which is `enumerate`'s order.
+                Prepared::Enumerate { count } => {
+                    // The pair is built before the counter is stepped: `index` is a
+                    // place, so reading it after the assignment would pair the item
+                    // with the *next* index and number the items from one.
+                    let index = read(*count, usize_ty(), span);
+                    let pair = TExpr { ty: next.ty(), span, kind: TExprKind::Tuple(vec![index.clone(), read(cur, cur_ty, span)]) };
+                    let y = self.mint(next.ty(), false, span);
+                    body.push(TStmt::Let { local: y, init: Some(pair) });
+                    body.push(assign(*count, add(index, int(1, usize_ty(), span), span), span));
+                    cur = y;
+                    cur_ty = next.ty();
                 }
                 Prepared::Rev => unreachable!("`run` splits the chain at every `rev`"),
             }
@@ -1217,15 +1268,18 @@ fn is_iter_name(name: &str) -> bool {
         || name == "enumerate"
 }
 
-/// The two adapters a sequence refuses by name, with the reason each is refused:
-/// an item is a copy here, so `iter_mut`'s write through one would be lost, and a
-/// pair is the tuple shape this build has no type for.
+/// The one adapter a sequence refuses by name, and why: an item is a copy here, so
+/// `iter_mut`'s write through one would be lost.
+///
+/// `enumerate` used to be refused beside it, on the reason that its item is a pair
+/// and this build had no tuple type to hold one in. The second clause was untrue —
+/// `Ty::Tuple` exists and the formatter prints tuples — so the adapter now builds
+/// the pair; what remains missing is the *loop*, which cannot destructure it yet.
 fn refusing_adapter(name: &str) -> Option<&'static str> {
     Some(match name {
         "iter_mut" => {
             "`iter_mut`: this build reads an item out of a sequence as a copy, so a write through one would not reach the sequence"
         }
-        "enumerate" => "`enumerate`: its item is a pair, and this build has no tuple type to hold one in",
         _ => return None,
     })
 }
