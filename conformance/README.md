@@ -117,8 +117,19 @@ their modules live in, and nothing else, not even a `README.md`, except the
 | `stdout` | `pass`, `refuse` | the exact bytes rustc's binary writes, JSON-escaped |
 | `exit` | `pass`, `refuse` | the status rustc's binary returns: a non-negative exit code, or the negative number a run reports for a signal (`-6` for `SIGABRT`, which a panic inside a destructor during unwinding produces) |
 | `code` | `refuse`, `error` | the diagnostic code busty must emit: `BUSTY002` for a `refuse`, or the code rustc emits (`E0601`, …) for an `error` |
+| `phrase` | no | `refuse` only: a sentence the refusal's message must carry, so the row pins *which* construct the compiler named and not only the class of refusal |
 | `rustc_code` | no | `error` only: the code rustc must emit, when it differs from `code` |
 | `notes` | no | a sentence for the reader; never read by the rig |
+
+A `refuse` row's `phrase` is the half a diagnostic code cannot hold. `BUSTY002` says
+a surface is not implemented; it says nothing about which surface, and the sentence is
+what a reader and a build system act on. A case that declares one is refused only by a
+message that carries it, so renaming a diagnostic — or answering the same construct
+from another phase with a different sentence — fails the row instead of reading as
+coverage. `conformance/corpus/fmt/char_width_refused.rs` is the shape: the code alone
+would accept "a width is not implemented in this build", and the phrase demands the
+`char`. A key that cannot mean anything for a case's kind is an error, so `phrase` on a
+`pass` or an `error` row does not parse.
 
 Every value but `exit` is a quoted JSON string — a bare token is an error, not a
 second looser syntax — and `exit` is a bare integer. A quoted value has to be

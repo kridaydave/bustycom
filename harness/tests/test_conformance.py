@@ -71,8 +71,9 @@ def ran(stdout, exit_code=0):
             "stdout_sha256": hashlib.sha256(stdout.encode()).hexdigest(), "exit": exit_code, "detail": ""}
 
 
-def refused(code):
-    return {"status": "refused", "code": code, "stdout": None, "exit": None, "detail": ""}
+def refused(code, message=""):
+    return {"status": "refused", "code": code, "stdout": None, "exit": None, "detail": "",
+            "message": message}
 
 
 def failed_with(reason, detail=""):
@@ -261,6 +262,9 @@ class CorpusTest(unittest.TestCase):
             '// kind = "error"\n// code = "E0601"\n// stdout = "x\\n"\n// exit = 0\n// ---\nfn main() {}\n',
             '// kind = "refuse"\n// code = "BUSTY002"\n// rustc_code = "E0999"\n// stdout = ""\n// exit = 0\n// ---\nfn main() {}\n',
             '// kind = "pass"\n// code = "BUSTY001"\n// stdout = ""\n// exit = 0\n// ---\nfn main() {}\n',
+            '// kind = "pass"\n// phrase = "on a `char`"\n// stdout = ""\n// exit = 0\n// ---\nfn main() {}\n',
+            '// kind = "error"\n// code = "E0601"\n// phrase = "on a `char`"\n// ---\nfn main() {}\n',
+            '// kind = "refuse"\n// code = "BUSTY002"\n// phrase = "  "\n// stdout = ""\n// exit = 0\n// ---\nfn main() {}\n',
         ]:
             with tempfile.TemporaryDirectory() as corpus:
                 os.makedirs(os.path.join(corpus, "slice"))
@@ -268,6 +272,17 @@ class CorpusTest(unittest.TestCase):
                     f.write(body)
                 with self.assertRaises(conformance.CaseError):
                     conformance.load_corpus(corpus)
+
+    def test_a_refuse_row_carries_the_phrase_it_pins(self):
+        body = ('// kind = "refuse"\n// code = "BUSTY002"\n// stdout = "x\\n"\n// exit = 0\n'
+                '// phrase = "on a `char`"\n// ---\nfn main() {}\n')
+        with tempfile.TemporaryDirectory() as corpus:
+            os.makedirs(os.path.join(corpus, "fmt"))
+            with open(os.path.join(corpus, "fmt", "case.rs"), "w") as f:
+                f.write(body)
+            cases, _ = conformance.load_corpus(corpus)
+        self.assertEqual(len(cases), 1)
+        self.assertEqual(cases[0]["expect_phrase"], "on a `char`")
 
     def test_editing_a_header_changes_the_corpus_digest(self):
         """The header is the contract, so a moved `code` is a changed corpus."""
@@ -1698,8 +1713,9 @@ class WriteTest(unittest.TestCase):
 class VerdictTest(unittest.TestCase):
     """A refusal is a result, and nothing else is a pass."""
 
-    def verdict(self, kind, rustc, busty, code="BUSTY002", stdout="x\n", exit_code=0, rustc_code=None):
-        return conformance.classify(kind, code, stdout, exit_code, rustc, busty, rustc_code)
+    def verdict(self, kind, rustc, busty, code="BUSTY002", stdout="x\n", exit_code=0, rustc_code=None,
+                phrase=None):
+        return conformance.classify(kind, code, stdout, exit_code, rustc, busty, rustc_code, phrase)
 
     def test_a_refusal_is_never_a_pass(self):
         verdict, extra = self.verdict("pass", ran("x\n"), refused("BUSTY002"))
@@ -1730,6 +1746,26 @@ class VerdictTest(unittest.TestCase):
     def test_a_coded_refusal_of_the_declared_case_is_refused(self):
         verdict, _ = self.verdict("refuse", ran("x\n"), refused("BUSTY002"))
         self.assertEqual(verdict, "refused")
+
+    def test_a_refuse_row_that_pins_a_sentence_is_refused_by_a_message_that_carries_it(self):
+        verdict, extra = self.verdict(
+            "refuse", ran("x\n"),
+            refused("BUSTY002", "a width or precision on a `char` is not implemented in this build"),
+            phrase="a width or precision on a `char`")
+        self.assertEqual(verdict, "refused")
+        self.assertIn("on a `char`", extra["message"], "the sentence that answered the case is recorded")
+
+    def test_a_refuse_row_whose_sentence_moved_fails_rather_than_reading_as_coverage(self):
+        """The code says a surface is unimplemented; the phrase says which construct."""
+        verdict, extra = self.verdict(
+            "refuse", ran("x\n"),
+            refused("BUSTY002", "a width or precision is not implemented in this build"),
+            phrase="a width or precision on a `char`")
+        self.assertEqual(verdict, "failed")
+        self.assertEqual(extra["reason"], "wrong-phrase")
+        self.assertIn("does not carry", extra["detail"])
+        self.assertIn("is not implemented in this build", extra["message"],
+                      "the sentence that did answer the case is in the record")
 
     def test_a_refusal_with_the_wrong_code_fails(self):
         verdict, extra = self.verdict("refuse", ran("x\n"), refused("BUSTY001"))
