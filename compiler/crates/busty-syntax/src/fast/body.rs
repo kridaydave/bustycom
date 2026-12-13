@@ -1222,8 +1222,17 @@ impl<'a> Parser<'a> {
         }
         // A struct literal: `path { … }`, unless a struct here would be the head of
         // a block (`if x {`, `match x {`).
-        if self.at_open(Delim::Brace) && !self.no_struct && leading_arg_lists.is_empty() && last_args.is_empty() {
-            return self.struct_literal(segments, start);
+        // A turbofish on the template is the instantiation the literal builds
+        // (`Wrap::<i64> { v: 0 }`); more than one list is the same shape a call
+        // refuses, so it is read as the last one and the others ignored — there is
+        // only ever one segment that can carry them on a struct literal's path.
+        if self.at_open(Delim::Brace) && !self.no_struct {
+            let mut type_args: Vec<TySrc> = Vec::new();
+            for list in &leading_arg_lists {
+                type_args.extend(list.iter().cloned());
+            }
+            type_args.extend(last_args.iter().cloned());
+            return self.struct_literal(segments, type_args, start);
         }
         // A call: `path (…)`, with the turbofish as its type arguments.
         if self.at_open(Delim::Paren) {
@@ -1637,7 +1646,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn struct_literal(&mut self, path: Vec<String>, start: usize) -> Result<ExprTree, Refusal> {
+    fn struct_literal(&mut self, path: Vec<String>, type_args: Vec<TySrc>, start: usize) -> Result<ExprTree, Refusal> {
         self.expect_open(Delim::Brace)?;
         let mut fields: Vec<(FieldName, ExprTree, Span)> = Vec::new();
         while !self.at_close(Delim::Brace) {
@@ -1672,7 +1681,7 @@ impl<'a> Parser<'a> {
         self.expect_close(Delim::Brace)?;
         // The `syn` front end stores the whole literal's span as the path span.
         let span = self.span_from(start);
-        Ok(ExprTree { span, kind: ExprKind::StructLit(Box::new(StructLitExpr { path, path_span: span, fields })) })
+        Ok(ExprTree { span, kind: ExprKind::StructLit(Box::new(StructLitExpr { path, path_span: span, type_args, fields })) })
     }
 
     fn macro_after_path(&mut self, path: Vec<String>, leading_colon: bool, start: usize) -> Result<ExprTree, Refusal> {
