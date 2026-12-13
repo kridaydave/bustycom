@@ -11870,6 +11870,18 @@ self.is_place(base)
                 return Ok(call);
             }
         }
+        // `w.write_all(buf)`: `std::io::Write`'s *provided* method. This build has
+        // no provided methods, so the call is lowered to the body rustc provides
+        // from `write` — a run at a time until the buffer empties — which the
+        // modelled `io` module spells out: `write_all` takes a `&mut dyn Write`
+        // and dispatches `write` through its table, `write_all_of` is the same walk
+        // over a concrete writer's own `write`. Both are real bodies, so a program
+        // that writes really writes.
+        if name == "write_all" && args.len() == 1 && type_args.is_empty() {
+            if let Some(call) = self.write_all_call(receiver, &args[0], span, expected)? {
+                return Ok(call);
+            }
+        }
         if name == "unwrap" && args.is_empty() {
             if let Some(call) = self.slice_try_into_unwrap(receiver, span, expected)? {
                 return Ok(call);
@@ -15381,6 +15393,77 @@ self.is_place(base)
     /// (`&str` as `str`, `T` as `T` — the reflexive blanket), or the one
     /// `AsRef` impl the crate wrote for the receiver at that target. A target
     /// this position does not name is left to the ordinary lookup.
+    /// The `std::io::Write` this build splices in, by name among the floor's traits.
+    fn io_write_trait(&self) -> Option<DefId> {
+        self.res
+            .traits
+            .iter()
+            .find(|decl| decl.name == "Write" && self.res.is_floor(self.res.module_of(decl.def)))
+            .map(|decl| decl.def)
+    }
+
+    /// `w.write_all(buf)`: the body `std::io::Write` provides from `write`, read as
+    /// the modelled `io` module's own function.
+    ///
+    /// `None` when the receiver is not a `Write` this build models, so the ordinary
+    /// lookup still reports a name it does not know. A `&dyn Write` (not `&mut`) is
+    /// refused by name rather than written through, because `write` takes `&mut
+    /// self` and a shared object has nothing to write into.
+    fn write_all_call(
+        &mut self,
+        receiver: &ExprTree,
+        arg: &ExprTree,
+        span: Span,
+        expected: Option<Ty>,
+    ) -> Result<Option<TExpr>, ()> {
+        // The `std::io::Write` this build splices in: the floor's own `Write`, found
+        // by name among the floor's traits — it is not one of the prelude's
+        // `builtin` rows, which are the operator and marker traits.
+        let Some(write_trait) = self.io_write_trait() else { return Ok(None) };
+        let probed = self.probe_rolled_back(|checker| match checker.is_place(receiver) {
+            true => checker.check_place(receiver).map(|(_, ty)| ty),
+            false => checker.check_expr(receiver, None).map(|value| value.ty),
+        });
+        let Ok(probed) = probed else { return Ok(None) };
+        let receiver_ty = self.representative(probed);
+        // The helper's name, and the argument standing for `&mut self`: a receiver
+        // that is already a `&mut` is one, and a place of a writer is borrowed.
+        let (helper, receiver_arg) = match receiver_ty {
+            Ty::Dyn { def, mutable: true, .. } if def == write_trait => ("write_all", receiver.clone()),
+            Ty::Dyn { def, .. } if def == write_trait => {
+                refusal(
+                    self.diags,
+                    span,
+                    "`write_all` on a `&dyn Write`: the method takes `&mut self`, and a shared trait object has nothing to write into",
+                );
+                return Err(());
+            }
+            Ty::Ref { ref def, mutable: true }
+                if self.res.impl_method(Ty::Adt(*def), write_trait, "write").is_some() =>
+            {
+                ("write_all_of", receiver.clone())
+            }
+            Ty::AppRef { mutable: true, .. } | Ty::PrimRef { mutable: true, .. } => {
+                ("write_all_of", receiver.clone())
+            }
+            other if self.res.impl_method(other, write_trait, "write").is_some() => (
+                "write_all_of",
+                ExprTree { span, kind: ExprKind::Ref { mutable: true, inner: Box::new(receiver.clone()) } },
+            ),
+            _ => return Ok(None),
+        };
+        let call = ExprTree {
+            span,
+            kind: ExprKind::Call(Box::new(CallExpr {
+                callee: vec!["crate".to_owned(), "std".to_owned(), "io".to_owned(), helper.to_owned()],
+                callee_span: span,
+                type_args: Vec::new(),
+                args: vec![receiver_arg, arg.clone()],
+            })),
+        };
+        Ok(Some(self.check_expr(&call, expected)?))
+    }
+
     fn as_ref_call(
         &mut self,
         receiver: &ExprTree,
