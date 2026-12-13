@@ -7993,9 +7993,12 @@ fn pat_tree<S: SpanSource>(pat: &syn::Pat, lines: &S, file: FileId) -> PatTree {
             elems: tuple.elems.iter().map(|elem| pat_tree(elem, lines, file)).collect(),
             span: lines.span_of(tuple.span(), file),
         },
-        // `(A | B)`: a parenthesised pattern. rustc requires the parentheses
-        // around a top-level or-pattern in a `let`, and syn hands that shape back
-        // with the brackets still on it.
+        // `(A | B)`: a parenthesised pattern, which is the pattern inside it —
+        // only a comma makes the parentheses a tuple. rustc's `let` grammar
+        // requires these brackets around a top-level or-pattern and rejects
+        // `let A | B = …` before it reaches the checker; that rule is a parse
+        // error with no code, and this front end has no channel that reports one,
+        // so the unparenthesised spelling is read as the pattern it means.
         syn::Pat::Paren(paren) => pat_tree(&paren.pat, lines, file),
         // `A | B`: one pattern with several alternatives, each of which has to
         // bind the same names (the checker's `E0408`).

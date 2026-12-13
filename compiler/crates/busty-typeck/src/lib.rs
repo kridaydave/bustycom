@@ -1851,6 +1851,17 @@ fn retarget_locals(pattern: &mut TPat, map: &[(LocalId, LocalId)]) {
     }
 }
 
+/// Every integer literal a pattern tests, with the span it is written at: an
+/// or-pattern's alternatives are all of them, because the scrutinee is checked
+/// against each.
+fn pattern_literals(pattern: &TPat) -> Vec<(i128, Span)> {
+    match pattern {
+        TPat::Int { value, span } => vec![(*value, *span)],
+        TPat::Or(alternatives) => alternatives.iter().flat_map(pattern_literals).collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// Every local a pattern binds, once each: an or-pattern's alternatives write the
 /// same locals, so the local they share is one binding.
 pub fn pattern_locals(pattern: &TPat) -> Vec<LocalId> {
@@ -24516,11 +24527,11 @@ impl Finalize<'_> {
                     // variable at check time is range-checked here, where the type
                     // it resolved to is known: rustc's `overflowing_literals` is a
                     // deny-by-default error.
-                    if let TPat::Int { value, span } = &arm.pattern {
-                        if let Ty::Int(int) = self.representative(scrutinee_ty) {
-                            if *value < int.min() || *value > int.max() {
+                    if let Ty::Int(int) = self.representative(scrutinee_ty) {
+                        for (value, span) in pattern_literals(&arm.pattern) {
+                            if value < int.min() || value > int.max() {
                                 let message = format!("literal out of range for `{}`: {value}", int.name());
-                                self.lint(self.lints.overflowing_literals, Code::LITERAL_OUT_OF_RANGE, *span, message);
+                                self.lint(self.lints.overflowing_literals, Code::LITERAL_OUT_OF_RANGE, span, message);
                             }
                         }
                     }
