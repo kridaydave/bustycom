@@ -14769,9 +14769,11 @@ self.is_place(base)
             // and the reference the shape names are one type rather than two rows
             // that print alike.
             (ElemTy::Tuple(_), ElemTy::Tuple(_)) => {
-                let (left, right) = (a.ty(self.store), b.ty(self.store));
-                let joined = self.unify(left, right)?;
-                ElemTy::of(self.store, joined)
+                // An element's inner type is a store row now, so both members are
+                // read through it before the join: `unify` takes `&mut self`.
+                let (at, bt) = (a.ty(&self.store), b.ty(&self.store));
+                let joined = self.unify(at, bt)?;
+                ElemTy::of(&mut self.store, joined)
             }
             (ElemTy::Adt(_), ElemTy::Adt(_)) => {
                 self.unify(Ty::Adt(a.adt()?), Ty::Adt(b.adt()?))?;
@@ -27114,7 +27116,7 @@ impl Finalize<'_> {
             | Ty::PrimRef { elem, .. }
             | Ty::RawPtr { elem, .. }
             | Ty::OptRef { elem, .. }
-            | Ty::Option { elem } => self.mentions_var(elem.ty(self.store), depth + 1),
+            | Ty::Option { elem } => self.mentions_var(elem.ty(&self.store), depth + 1),
             Ty::Adt(def) => self
                 .res
                 .instance(def)
