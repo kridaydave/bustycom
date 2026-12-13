@@ -7992,7 +7992,14 @@ pub fn register(
                 match res.subst_ty(store, field.ty, &args) {
                     Some(ty) => fields.push(FieldDef { ty, ..field.clone() }),
                     None => {
-                        diags.error(
+// Unreachable from a program, and kept as a guard. Every route to a
+                        // projection that survives substitution either fails the template's bound
+                        // first — `Holder<u64>` with no `Sealed` impl is `E0277` at the
+                        // instantiation — or has an impl that binds the name, which settles it.
+                        // A corpus row asserting this sentence would need a program that satisfies
+                        // the bound without binding the projection, and there is none; the guard is
+                        // what makes that a refusal rather than a size read from an open type.
+                                                diags.error(
                             Code::UNSUPPORTED,
                             field.span,
                             format!(
@@ -8015,7 +8022,14 @@ pub fn register(
             .flat_map(|variant| variant.fields.iter())
             .find(|field| names_projection(store, &res, field.ty))
         {
-            diags.error(
+// Unreachable from a program, and kept as a guard. Every route to a
+            // projection that survives substitution either fails the template's bound
+            // first — `Holder<u64>` with no `Sealed` impl is `E0277` at the
+            // instantiation — or has an impl that binds the name, which settles it.
+            // A corpus row asserting this sentence would need a program that satisfies
+            // the bound without binding the projection, and there is none; the guard is
+            // what makes that a refusal rather than a size read from an open type.
+                        diags.error(
                 Code::UNSUPPORTED,
                 site,
                 format!(
@@ -10402,6 +10416,12 @@ fn len_intrinsic(
             }
         }
     }
+    // Unreachable from a program, kept as a guard: the length is only folded for a
+    // type whose layout is laid out on demand above, and that path is taken unless
+    // the type names a projection — which needs either an impl that binds it (the
+    // layout is then real) or a bound that fails first (`E0277`). A `phrase` row
+    // has no program to assert it; the guard is what keeps the alternative from
+    // being the width an open type reads as.
     if !layout_is_known(res, store, ty) {
         return Err(LenMiss::Refused(format!(
             "the size of `{}`, a type whose layout is not laid out before this length is folded",
@@ -11231,6 +11251,13 @@ pub fn report_instantiation_failure(store: &Store, res: &mut Resolution, templat
     }
     res.reported_instantiation = Some(template);
     if let Some(stuck) = res.stuck_projection.take() {
+// Unreachable from a program, and kept as a guard. Every route to a
+// projection that survives substitution either fails the template's bound
+// first — `Holder<u64>` with no `Sealed` impl is `E0277` at the
+// instantiation — or has an impl that binds the name, which settles it.
+// A corpus row asserting this sentence would need a program that satisfies
+// the bound without binding the projection, and there is none; the guard is
+// what makes that a refusal rather than a size read from an open type.
         let name = res.adt_name(stuck).map(str::to_owned).unwrap_or_else(|| "this type".to_owned());
         diags.error(
             Code::UNSUPPORTED,
