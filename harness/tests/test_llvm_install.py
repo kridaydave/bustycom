@@ -9,8 +9,9 @@ repository was read.
 
 What is asserted here is the shape of the fix, read out of the workflow the way the
 lane runs it: the update reads only the LLVM list and the distribution's own, it is
-retried, the failure message says the mirror is at fault rather than the change, and
-a runner that already carries LLVM 23 installs nothing. What is *not* asserted here
+retried, the failure message says the mirror is at fault rather than the change, a
+runner that already carries LLVM 23 installs nothing, and a run that restored the
+lists and the `.debs` from the cache does not ask the mirror at all. What is *not* asserted here
 is the arm's own verdict — `scripts/llvm_arm_verdicts.py --mutate` runs in the lane
 for that, and it still fails a record where a `pass` case comes back `refused`.
 
@@ -25,11 +26,23 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 WORKFLOW = os.path.join(ROOT, ".github", "workflows", "busty.yml")
 
 
-def install_step():
+def workflow():
     with open(WORKFLOW, encoding="utf-8") as f:
-        text = f.read()
+        return f.read()
+
+
+def install_step():
+    text = workflow()
     start = text.index("- name: Install LLVM 23 development headers")
     end = text.index("- name: Require LLVM 23 development headers")
+    return text[start:end]
+
+
+def cache_steps():
+    """The pin and the cache restore, which sit between the probe and the install."""
+    text = workflow()
+    start = text.index("- name: Key the LLVM 23 package cache to the pin")
+    end = text.index("- name: Install LLVM 23 development headers")
     return text[start:end]
 
 
@@ -75,6 +88,48 @@ class LlvmInstallTest(unittest.TestCase):
         self.assertEqual(len(re.findall(r"MIRROR, not your change[^\n]*\n\s*exit 1", step)), 2,
                          "a failed install must still fail the lane: this is the check that keeps a broken LLVM "
                          "arm from being read as a green one")
+
+    def test_the_cache_is_keyed_to_the_pin_and_holds_lists_and_debs(self):
+        steps = cache_steps()
+        self.assertIn("suite=llvm-toolchain-noble-23", steps,
+                      "the cache is not keyed to the suite it holds")
+        self.assertIn("llvm-23-dev,libpolly-23-dev,libzstd-dev,zlib1g-dev", steps,
+                      "the cache is not keyed to the package list this lane installs")
+        self.assertIn("${{ runner.temp }}/apt-lists", steps)
+        self.assertIn("${{ runner.temp }}/apt-archives", steps,
+                      "the `.debs` are not cached, so a hit still downloads them from the mirror")
+        self.assertIn("key: ${{ steps.apt-key.outputs.key }}", steps,
+                      "the cache key is not the pin, so a change to an unrelated step or to the pin itself "
+                      "reads the same either way")
+        self.assertRegex(steps, r"if: steps\.llvm\.outputs\.present != 'yes'",
+                         "the cache is restored even on a runner that already carries LLVM 23")
+
+    def test_a_cache_hit_does_not_ask_the_mirror(self):
+        step = install_step()
+        self.assertIn('lists="$RUNNER_TEMP/apt-lists"', step)
+        self.assertIn('archives="$RUNNER_TEMP/apt-archives"', step)
+        self.assertIn('-o Dir::State::lists="$lists"', step,
+                      "apt reads its lists from /var/lib/apt, which no cache can restore into")
+        self.assertIn('-o Dir::Cache::archives="$archives"', step)
+        self.assertIn('-o APT::Keep-Downloaded-Packages=true', step,
+                      "apt would delete the `.debs` it just downloaded, and the cache would save nothing")
+        self.assertIn('steps.apt-cache.outputs.cache-hit', step,
+                      "the step never looks at whether the restore hit, so it always runs the update")
+        self.assertIn("the lists and this suite's .debs came from the cache", step)
+
+    def test_a_stale_cached_list_asks_the_mirror_before_the_retries_read_as_outages(self):
+        step = install_step()
+        self.assertIn("update_once", step,
+                      "a failed install on cached lists goes straight to counting attempts, so a package that "
+                      "moved reads as a mirror outage")
+        install_at = step.index("if scoped install")
+        refresh_at = step.index("update_once || true")
+        self.assertLess(install_at, refresh_at,
+                        "the install's first failure does not refresh the lists before the retries read a "
+                        "moved package as an outage")
+        between = step[install_at:refresh_at]
+        self.assertLess(between.index("break"), between.index("fi"),
+                        "the refresh is inside the success branch, so a run that installed would still update")
 
 
 if __name__ == "__main__":
