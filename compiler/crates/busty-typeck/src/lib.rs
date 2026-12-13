@@ -839,6 +839,8 @@ pub enum IntMethod {
     CheckedSub,
     CheckedMul,
     CheckedDiv,
+    CheckedShl,
+    CheckedShr,
     SaturatingAdd,
     SaturatingSub,
     SaturatingMul,
@@ -880,6 +882,8 @@ pub enum IntMethod {
     OverflowingAdd,
     OverflowingSub,
     OverflowingMul,
+    OverflowingShl,
+    OverflowingShr,
     OverflowingDiv,
     OverflowingRem,
     OverflowingPow,
@@ -913,6 +917,8 @@ impl IntMethod {
             "wrapping_shr" => IntMethod::WrappingShr,
             "wrapping_neg" => IntMethod::WrappingNeg,
             "checked_add" => IntMethod::CheckedAdd,
+            "checked_shl" => IntMethod::CheckedShl,
+            "checked_shr" => IntMethod::CheckedShr,
             "checked_sub" => IntMethod::CheckedSub,
             "checked_mul" => IntMethod::CheckedMul,
             "checked_div" => IntMethod::CheckedDiv,
@@ -953,6 +959,8 @@ impl IntMethod {
             "checked_div_euclid" => IntMethod::CheckedDivEuclid,
             "checked_rem_euclid" => IntMethod::CheckedRemEuclid,
             "overflowing_add" => IntMethod::OverflowingAdd,
+            "overflowing_shl" => IntMethod::OverflowingShl,
+            "overflowing_shr" => IntMethod::OverflowingShr,
             "overflowing_sub" => IntMethod::OverflowingSub,
             "overflowing_mul" => IntMethod::OverflowingMul,
             "overflowing_div" => IntMethod::OverflowingDiv,
@@ -1003,6 +1011,8 @@ impl IntMethod {
                 | IntMethod::CheckedSub
                 | IntMethod::CheckedMul
                 | IntMethod::CheckedDiv
+                | IntMethod::CheckedShl
+                | IntMethod::CheckedShr
                 | IntMethod::CheckedNeg
                 | IntMethod::CheckedRem
                 | IntMethod::CheckedAbs
@@ -1021,6 +1031,8 @@ impl IntMethod {
             IntMethod::OverflowingAdd
                 | IntMethod::OverflowingSub
                 | IntMethod::OverflowingMul
+                | IntMethod::OverflowingShl
+                | IntMethod::OverflowingShr
                 | IntMethod::OverflowingDiv
                 | IntMethod::OverflowingRem
                 | IntMethod::OverflowingPow
@@ -1057,6 +1069,10 @@ impl IntMethod {
         match self {
             IntMethod::WrappingShl
             | IntMethod::WrappingShr
+            | IntMethod::CheckedShl
+            | IntMethod::CheckedShr
+            | IntMethod::OverflowingShl
+            | IntMethod::OverflowingShr
             | IntMethod::RotateLeft
             | IntMethod::RotateRight
             | IntMethod::Pow
