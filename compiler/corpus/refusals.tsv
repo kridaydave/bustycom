@@ -193,7 +193,7 @@ let_uninit_no_type.rs	E0282	type annotations needed
 let_tuple_pattern.rs	BUSTY002	a binding pattern
 array_len_call.rs	BUSTY002	an array length that is not an integer this build folds
 array_len_associated_in_expr.rs	BUSTY002	is an associated constant, and this build folds one only where the whole length is that path
-if_let_or_chain.rs	BUSTY002	a `let` expression (a let-chain)
+if_let_or_chain.rs	BUSTY002	a `||` operator beside a `let` in a condition
 generic_method_bound.rs	E0277	the trait bound `bool: Integer` is not satisfied
 generic_method_arg_count.rs	E0107	method takes 1 generic argument but 2 generic arguments were supplied
 safe_impl_of_auto_trait.rs	E0200	requires an `unsafe impl` declaration

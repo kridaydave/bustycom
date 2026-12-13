@@ -6724,6 +6724,18 @@ fn sequence_parts(
             ir.push_str(&format!("  %{length} = load i64, ptr {len_slot}\n"));
             Ok((format!("%{data}"), format!("%{length}"), Ty::Int(busty_store::IntTy::U8)))
         }
+        // `&[T; N]`: a pointer to the array, so the value at that address is the
+        // array and its length is the type's. This is the receiver
+        // `include_bytes!("…").len()` has — a byte string literal is a reference
+        // to its bytes — and rustc reads the length through the deref.
+        Ty::RefTo { pointee, .. } => match item.pointees.get(pointee as usize).copied() {
+            Some(Ty::Array { elem, len }) => {
+                let data = temps.next();
+                ir.push_str(&format!("  %{data} = load ptr, ptr {pointer}\n"));
+                Ok((format!("%{data}"), len.to_string(), elem.ty()))
+            }
+            _ => Err(format!("a `{}` indexed or sliced: only an array, a slice and a vector are one", ty.name())),
+        },
         other => Err(format!("a `{}` indexed or sliced: only an array, a slice and a vector are one", other.name())),
     }
 }
@@ -8644,6 +8656,32 @@ fn int_method(
             };
             ir.push_str(&format!("  %{temp} = {step} {llvm_ty} {value}, %{masked}\n"));
             Ok(format!("%{temp}"))
+        }
+        IntMethod::CheckedShl | IntMethod::CheckedShr | IntMethod::OverflowingShl | IntMethod::OverflowingShr => {
+            let arg = typed_arg.ok_or_else(|| "a shift with no count".to_owned())?;
+            // rustc's checked and overflowing shifts report a count at or beyond
+            // the width, and the value they produce is the one that count wraps
+            // to — the same mask the wrapping shift uses.
+            let count = widen_count(temps, ir, &llvm_ty, bits, &arg);
+            let overflow = temps.next();
+            ir.push_str(&format!("  %{overflow} = icmp uge {llvm_ty} {count}, {bits}\n"));
+            let masked = temps.next();
+            ir.push_str(&format!("  %{masked} = and {llvm_ty} {count}, {}\n", bits - 1));
+            let step = match (op, int.signed()) {
+                (IntMethod::CheckedShl, _) | (IntMethod::OverflowingShl, _) => "shl",
+                (_, true) => "ashr",
+                (_, false) => "lshr",
+            };
+            let shifted = temps.next();
+            ir.push_str(&format!("  %{shifted} = {step} {llvm_ty} {value}, %{masked}\n"));
+            match op {
+                IntMethod::CheckedShl | IntMethod::CheckedShr => {
+                    let ok = temps.next();
+                    ir.push_str(&format!("  %{ok} = xor i1 %{overflow}, true\n"));
+                    wrap_option(temps, ir, &llvm_ty, &ok, &shifted)
+                }
+                _ => Ok(pair_of(temps, ir, &llvm_ty, &format!("%{shifted}"), &format!("%{overflow}"))),
+            }
         }
         IntMethod::RotateLeft | IntMethod::RotateRight => {
             let arg = typed_arg.ok_or_else(|| "a rotation with no count".to_owned())?;
