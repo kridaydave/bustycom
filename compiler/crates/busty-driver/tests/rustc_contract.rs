@@ -1173,3 +1173,44 @@ fn an_array_literal_borrowed_where_a_slice_is_wanted() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A vector whose length is read where it was written: the receiver is a value, not a
+/// place, and the statement that built it releases it. The leak is the point — an
+/// unreleased buffer is what `vec![1, 2].len()` loses when only the length is taken —
+/// so the test reads the length, an emptiness and a bound copy, and leaves the
+/// allocation proof to `scripts/experiments`' valgrind battery.
+#[test]
+fn a_vector_temporary_answers_its_length() {
+    let dir = scratch("vec-temp-len");
+    let build = |name: &str, source: &str| {
+        std::fs::write(dir.join(format!("{name}.rs")), source).expect("a source file");
+        let output = Command::new(bustc())
+            .current_dir(&dir)
+            .args(["--crate-name", name, "--edition=2024", "--crate-type", "bin", "--emit=link", "-o"])
+            .arg(name)
+            .arg(format!("{name}.rs"))
+            .output()
+            .expect("bustc runs");
+        (output.status.code(), String::from_utf8_lossy(&output.stderr).into_owned())
+    };
+
+    let (code, text) = build(
+        "lengths",
+        "fn counted(n: i64) -> i64 {\n    println!(\"counted {}\", n);\n    n\n}\n\nfn main() {\n    assert_eq!(vec![1, 2].len(), 2);\n    let bound = vec![1, 2].len();\n    let nested = { vec![1, 2, 3].len() };\n    println!(\"{} {} {} {}\", bound, nested, vec![9].is_empty(), vec![counted(4), counted(5)].len());\n}\n",
+    );
+    assert_eq!(code, Some(0), "a vector temporary answers its length: {text}");
+    let ran = Command::new(dir.join("lengths")).output().expect("the produced binary runs");
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout),
+        "counted 4\ncounted 5\n2 3 false 2\n",
+        "the elements are built in source order and once"
+    );
+
+    // An index still needs a place of its own, and this build does not make one for
+    // a temporary: the refusal stays, named.
+    let (code, text) = build("indexed", "fn main() {\n    println!(\"{}\", vec![10, 20, 30][1]);\n}\n");
+    assert_eq!(code, Some(1), "an index into a temporary is still refused: {text}");
+    assert!(text.contains("an index into a temporary value"), "{text}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
