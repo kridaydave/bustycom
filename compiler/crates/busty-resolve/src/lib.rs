@@ -336,6 +336,11 @@ pub struct CallBound {
 #[derive(Clone, Debug)]
 pub struct Method {
     pub self_ty: Ty,
+    /// The `impl` block that declares this method. A type may carry two impls of
+    /// one trait with different arguments — a derived `PartialEq` beside
+    /// `impl PartialEq<Mask> for Flag` — and both declare `eq` with the same self
+    /// type, so the block is what tells their methods apart.
+    pub impl_def: DefId,
     /// The type a call writes before `::` or `.`, and the module the method was
     /// declared in: a private method is reachable only from there and its
     /// descendants, which is rustc's `E0624`.
@@ -3130,8 +3135,31 @@ impl Resolution {
     /// arguments: what a `{}`/`{:?}` of a user type calls. `None` when no impl of
     /// the trait matches the type.
     pub fn impl_method(&self, ty: Ty, trait_def: DefId, name: &str) -> Option<(DefId, Vec<Ty>)> {
+        self.impl_method_where(ty, trait_def, name, |_| true)
+    }
+
+    /// The method an operator names: the impl whose written trait arguments are the
+    /// *other* operand's type — `a == b` is `PartialEq<B>::eq` — or, when it wrote
+    /// none, the impl for the operand's own type.
+    ///
+    /// rustc's `PartialEq<Rhs>` selects on the argument; this build's has no `Rhs`
+    /// parameter, so the written argument is the only record of which impl answers.
+    /// A type may carry two: a derived `PartialEq` beside `impl PartialEq<Mask> for
+    /// Flag` (anstyle's `Style` does). Taking either by name alone called
+    /// `eq(&self, other: &Mask)` with a `&Flag` — a mis-compiled program rather than
+    /// a refusal.
+    pub fn impl_method_for_operand(&self, ty: Ty, trait_def: DefId, name: &str, rhs: Ty) -> Option<(DefId, Vec<Ty>)> {
+        let rhs = self.head(rhs);
+        self.impl_method_where(ty, trait_def, name, |header| match header.trait_args() {
+            [] => self.head(ty) == rhs,
+            [written] => self.head(*written) == rhs,
+            _ => false,
+        })
+    }
+
+    fn impl_method_where(&self, ty: Ty, trait_def: DefId, name: &str, keep: impl Fn(&ImplHeader) -> bool) -> Option<(DefId, Vec<Ty>)> {
         let ty = ty_matched(self, ty);
-        for header in self.impls_of(trait_def) {
+        for header in self.impls_of(trait_def).filter(|header| keep(header)) {
             let mut binds: Vec<Option<Ty>> = vec![None; header.params().len()];
             if !self.match_template(header.self_ty, ty, &mut binds) {
                 // A template header (`Wrap<T>`) against an instantiated
@@ -3151,7 +3179,7 @@ impl Resolution {
                 }
             }
             let Some(method) = self.methods.iter().find(|method| {
-                method.trait_def == Some(trait_def) && method.name == name && method.self_ty == header.self_ty
+                method.trait_def == Some(trait_def) && method.name == name && method.impl_def == header.def
             }) else {
                 continue;
             };
@@ -14237,10 +14265,16 @@ fn register_impl(
                 // implements it. A materialised trait that declares no parameters
                 // (`From`, `Display`, the comparison traits) keeps the row it had:
                 // its arity is the prelude's business.
-                trait_args = match fill_trait_args(res, store, def, resolved, self_ty) {
-                    Some(filled) => filled,
-                    None => trait_args,
-                };
+                //
+                // What it writes is kept all the same. `impl PartialEq<Effects> for
+                // Style` names an `Rhs` this build's `PartialEq` has no parameter
+                // for, so the prelude cannot fill it — but dropping it left the
+                // header argument-less beside the derive's own `PartialEq`, the two
+                // then looked like one impl of one type and coherence reported
+                // `E0119` on anstyle's `#[derive(PartialEq)]`. rustc's rule is that
+                // two impls conflict only where their trait *arguments* can be one
+                // type, and a written argument is the only record of that.
+                trait_args = fill_trait_args(res, store, def, resolved.clone(), self_ty).unwrap_or(resolved);
             }
         }
         if !materialised {
@@ -14785,7 +14819,16 @@ fn register_impl(
                         );
                         continue;
                     }
-                    if wrong.is_empty() {
+                    // A block may write more trait arguments than this build's
+                    // declaration has parameters: `impl PartialEq<Effects> for
+                    // Style` names an `Rhs` the modelled `PartialEq` declares no
+                    // parameter for, so its `eq(&self, other: &Self)` is a shape
+                    // substituted with `Self` where rustc substitutes `Rhs`. The
+                    // count and the receiver are still the trait's; the types are
+                    // not comparable, so they are left uncompared rather than
+                    // reported as the block's mistake.
+                    let undeclared_argument = trait_args.len() > res.params(trait_def).len().saturating_sub(1);
+                    if wrong.is_empty() && !undeclared_argument {
                         // Which pieces read a projection, read before the
                         // substitution below takes the store mutably.
                         let projected: Vec<bool> =
@@ -14858,6 +14901,7 @@ fn register_impl(
         res.sigs.push(def, sig.clone());
         res.push_method(Method {
             self_ty,
+            impl_def,
             self_def: match res.head(self_ty) {
                 Ty::Adt(def) => def,
                 _ => impl_def,
