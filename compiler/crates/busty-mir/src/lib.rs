@@ -199,6 +199,12 @@ pub enum Statement {
     /// `v.clear()`: the live elements' glue, then the length set to 0. The buffer
     /// stays, which is what makes a `clear`-then-`push` reuse it.
     Clear { base: Place, from: Local },
+    /// `v.reserve(n)`: capacity for `n` more than the length. It grows through
+    /// the same policy `push` does, which is the only place that knows the
+    /// element's size.
+    Reserve { base: Place, additional: Operand },
+    /// `v.swap(i, j)`: the two elements exchange places, both bounds-checked.
+    Swap { base: Place, i: Operand, j: Operand },
     /// The end of a `Vec`'s life: the live elements' glue, then the buffer back to
     /// the allocator as it stands.
     DropVec { base: Place, from: Local },
@@ -593,6 +599,8 @@ pub fn callees(mir: &MirBody) -> Vec<DefId> {
                 },
                 Statement::Store { value, .. } | Statement::StoreIndex { value, .. } => vec![value],
                 Statement::Push { value, .. } => vec![value],
+                Statement::Reserve { additional, .. } => vec![additional],
+                Statement::Swap { i, j, .. } => vec![i, j],
                 Statement::VecExtend { .. } | Statement::VecSort { .. } => Vec::new(),
                 Statement::Clear { .. }
                 | Statement::DropVec { .. }
@@ -2376,6 +2384,19 @@ impl Builder<'_> {
                 self.emit(Statement::Clear { base: place, from });
                 Ok(Operand::Unit)
             }
+            TExprKind::VecReserve { base, additional } => {
+                let place = self.place(base);
+                let additional = self.lower_expr(additional)?;
+                self.emit(Statement::Reserve { base: place, additional });
+                Ok(Operand::Unit)
+            }
+            TExprKind::VecSwap { base, i, j } => {
+                let place = self.place(base);
+                let i = self.lower_expr(i)?;
+                let j = self.lower_expr(j)?;
+                self.emit(Statement::Swap { base: place, i, j });
+                Ok(Operand::Unit)
+            }
             TExprKind::OptionTag { value, negated } => {
                 // `w.upgrade().is_some()` reads the tag of a value this statement
                 // built. Everything but the tag is still here, and when the
@@ -2632,6 +2653,36 @@ impl Builder<'_> {
                 let index = self.lower_expr(index)?;
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Index { base: self.place(base), index });
+                Ok(Operand::Copy(temp))
+            }
+            // `vec![1, 2][0]`: the base is a value, so it takes a temporary place for
+            // the statement — the same slot `Len` materialises its receiver into — and
+            // the read is the one an index of a place already is.
+            TExprKind::IndexTemporary { base, index } => {
+                let value = self.lower_expr(base)?;
+                let held = self.temp(base.ty);
+                self.assign(held, Rvalue::Use(value));
+                // Only a value the statement built is released here: a read of storage is
+                // a copy of that storage's words, and releasing a copy frees what the
+                // storage still owns.
+                let from_storage = matches!(
+                    base.kind,
+                    TExprKind::Local(_)
+                        | TExprKind::Read { .. }
+                        | TExprKind::ReadField { .. }
+                        | TExprKind::DerefRead { .. }
+                        | TExprKind::BoxTake { .. }
+                );
+                if !from_storage && (owns_something(self.store, base.ty) || owns_buffer(base.ty) || option_owns(self.store, base.ty)) {
+                    self.set_flag(held, true);
+                    self.temps.push(held);
+                }
+                let index = self.lower_expr(index)?;
+                let temp = self.temp(expr.ty);
+                self.assign(
+                    temp,
+                    Rvalue::Index { base: Place { local: held, projections: Vec::new() }, index },
+                );
                 Ok(Operand::Copy(temp))
             }
             TExprKind::IndexAssign { base, index, value } => {
@@ -5879,6 +5930,15 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                     read.push(other.local);
                 }
                 Statement::VecSort { base, .. } => read.push(base.local),
+                Statement::Reserve { base, additional } => {
+                    read.push(base.local);
+                    read.extend(operand_local(additional));
+                }
+                Statement::Swap { base, i, j } => {
+                    read.push(base.local);
+                    read.extend(operand_local(i));
+                    read.extend(operand_local(j));
+                }
             }
             for local in read {
                 if local.0 >= locals {
