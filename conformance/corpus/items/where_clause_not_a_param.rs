@@ -1,12 +1,11 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = "1\n"
 // exit = 0
 //
 // A `where` clause whose subject is a type written outright rather than a
-// parameter of the item: rustc checks the predicate where the type is named and
-// this build has no row to fold it into, so the clause is refused by name rather
-// than dropped.
+// parameter of the item. rustc checks the predicate where the type is named —
+// `i64: Show` holds here — and this build now reads the subject as the type it
+// names and judges it there too, once the crate's impls are registered.
 // ---
 trait Show {
     fn show(&self) -> i64;
