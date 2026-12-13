@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SCRIPT = os.path.join(ROOT, "scripts", "check_derived.py")
@@ -1524,6 +1525,75 @@ class DirectRunTest(unittest.TestCase):
         self.assertIn("MasterPushRuleTest", (done.stderr or "") + (done.stdout or ""))
 
 
+class DiagnosticArtifactTest(unittest.TestCase):
+    """A diagnostic artifact must not be able to refuse a verdict the log already contains.
+
+    On #582 the `memory` lane passed every measuring step and `check_bar` printed `hello`
+    10.21x, `workload` 11.51x and `tier:10k` 14.51x, then ended `##[error]Upload progress
+    stalled.` at 58 MB — so the required check went red and the pull request could not
+    merge, on a network fact, for a verdict that had already been decided. `memory` is a
+    required check, which means this reds a different pull request every time a big diff
+    meets a slow artifact host.
+
+    Two properties are read out of the action rather than trusted: both upload attempts are
+    non-fatal, and the pair is followed by a step that says in the run's summary whether
+    anything was kept. A third is read out of the workflow: the lane's gating step comes
+    before the upload, because a non-fatal upload after the gate is a warning and a
+    non-fatal upload before it is a hole.
+    """
+
+    def read(self, path):
+        with open(os.path.join(ROOT, path), encoding="utf-8") as f:
+            return f.read()
+
+    def jobs(self):
+        text = self.read(".github/workflows/busty.yml")
+        body = text[text.index("\njobs:\n"):]
+        marks = [(m.start(), m.group(1)) for m in re.finditer(r"(?m)^  ([A-Za-z][\w-]*):$", body)]
+        return {name: body[at:(marks[i + 1][0] if i + 1 < len(marks) else len(body))]
+                for i, (at, name) in enumerate(marks)}
+
+    def action(self):
+        return self.read(".github/actions/keep-artifact/action.yml")
+
+    def test_a_stalled_upload_cannot_fail_the_job(self):
+        action = self.action()
+        uploads = [m.start() for m in re.finditer(r"(?m)^\s+uses: actions/upload-artifact@v4$", action)]
+        self.assertEqual(len(uploads), 2,
+                         "`keep-artifact` needs exactly two upload attempts: one on the happy path "
+                         "and one retry, or a stall is either fatal or final")
+        for at in uploads:
+            block = action[at:at + action[at:].index("\n\n") if "\n\n" in action[at:] else len(action)]
+            self.assertIn("continue-on-error: true", block,
+                          "an upload attempt is fatal, so a stalled upload reds a required check")
+        self.assertIn("if: steps.first.outcome != 'success'", action,
+                      "the retry is not gated on the first attempt, so it runs on every job and "
+                      "pays an upload twice")
+        summary = action.rindex("GITHUB_STEP_SUMMARY")
+        self.assertGreater(summary, uploads[-1],
+                           "the action decides in silence: a missing artifact has to be readable "
+                           "beside the run")
+        self.assertIn("::warning::", action[uploads[-1]:],
+                      "a lost artifact is reported as an error or not at all")
+        self.assertIn("The verdict is not affected", action[uploads[-1]:],
+                      "the summary does not say what the missing artifact costs, so a reader "
+                      "cannot tell a lost copy from a lost measurement")
+
+    def test_the_memory_lane_gates_before_it_uploads(self):
+        memory = self.jobs()["memory"]
+        self.assertNotIn("uses: actions/upload-artifact@v4", memory,
+                         "a `memory` upload bypasses `keep-artifact`, so a stall there can still "
+                         "refuse the lane's verdict")
+        kept = [m.start() for m in re.finditer(r"uses: \./\.github/actions/keep-artifact", memory)]
+        self.assertEqual(len(kept), 2,
+                         "`memory` keeps two artifact sets (the pull request's head-to-head record "
+                         "and the peaks); a third or a missing one is a change in what it keeps")
+        gate = memory.index("Assert the 10x bar on the compiler's own peak")
+        self.assertLess(gate, kept[0],
+                        "the upload runs before the bar is asserted, so a non-fatal upload is a "
+                        "hole in the gate rather than a courtesy after it")
+
+
 class MergeQueueTest(unittest.TestCase):
     """The `merge_group` half of the merge bar, walked from the YAML.
 
@@ -1559,7 +1629,7 @@ class MergeQueueTest(unittest.TestCase):
         found = re.search(r"(?m)^    if: (.+)$", job)
         return found.group(1).strip() if found else None
 
-    def runs(self, condition, event, action="", labels=()):
+    def runs(self, condition, event, action="", labels=(), needs=None):
         """Evaluate a job's `if`, the way GitHub would for the fields this workflow reads.
 
         `github.event_name`, `github.event.action`, and the pull request's label names —
@@ -1567,12 +1637,33 @@ class MergeQueueTest(unittest.TestCase):
         pull request by a label (`distance` asks for `heavy`), and a queue entry carries
         no labels at all. GitHub's `contains()` is supplied rather than the label list
         being inlined, so the condition under test is the one the workflow writes.
+
+        `always()` is GitHub's "do not skip me because a job I need was skipped", and
+        `needs.<job>.outputs.<name>` is the answer a gate job gave — both real because a
+        landing asks `settle` whether it is still the tip before it spends a build on
+        itself. A `needs` value the caller does not supply is left in the expression on
+        purpose, so the failure below names it instead of guessing.
         """
         if condition is None:
             return True
-        expression = (condition.replace("github.event.pull_request.labels.*.name", "labels")
+        expression = condition
+        for job, outputs in (needs or {}).items():
+            for key, value in outputs.items():
+                if key == "result":
+                    expression = expression.replace("needs.%s.result" % job, repr(value))
+                else:
+                    expression = expression.replace("needs.%s.outputs.%s" % (job, key), repr(value))
+        # A lane that reads `needs.<job>.result` is asking GitHub whether the job it needs
+        # succeeded. Supplying `success` unless the caller says otherwise keeps every
+        # evaluation the case it is about — the lane's own condition — and lets a caller
+        # that *is* about a red build pass `{"build": {"result": "failure"}}`.
+        for job in set(re.findall(r"needs\.(\w+)\.result", expression)):
+            if job not in (needs or {}):
+                expression = expression.replace("needs.%s.result" % job, repr("success"))
+        expression = (expression.replace("github.event.pull_request.labels.*.name", "labels")
                                .replace("github.event_name", "event")
                                .replace("github.event.action", "action")
+                               .replace("always()", "True")
                                .replace("&&", " and ").replace("||", " or "))
         try:
             return bool(eval(expression, {"__builtins__": {}},
@@ -1589,6 +1680,118 @@ class MergeQueueTest(unittest.TestCase):
         self.assertRegex(self.trigger(self.read("busty.yml")), r"(?m)^  merge_group:$",
                          "a required check that runs on `pull_request` and not on `merge_group` reports "
                          "nothing for a queued entry, and the queue waits on it until it times out")
+
+    def test_a_required_lane_cannot_be_skipped_by_a_gate_above_it(self):
+        """A skipped *ancestor* skips a job whose own `if` is true, and that reads as green.
+
+        `settle` is push-only. `build` survives its skip with `always()`, and on every pull
+        request after that landed, `selftest` and `memory` came back `completed/skipped`
+        with `steps: []` — their conditions were true and GitHub skipped them anyway,
+        because the rule is over the whole `needs` chain, not the immediate parent. A
+        skipped required check is not a failed one: the rollup went green and a merge was
+        nearly taken on a tree whose corpus gate never ran.
+
+        Proven on #608 rather than argued: a leaf needing an `always()`-rescued middle job
+        skipped with `if: github.event_name != 'push'` and ran with
+        `if: always() && github.event_name != 'push'`. So the invariant is mechanical —
+        every job here with a `needs` carries `always()` — and this test holds it.
+        """
+        jobs = self.jobs(self.read("busty.yml"))
+        lanes = self.REQUIRED + ("build", "in-process", "refuse-freshness")
+        for name in lanes:
+            self.assertIn(name, jobs, "the workflow no longer has a `%s` job" % name)
+            job = jobs[name]
+            condition = self.condition(job, name)
+            if not self.needs(job):
+                continue
+            self.assertIn(
+                "always()", condition or "",
+                "`%s` needs another job and its `if` has no `always()`, so a skipped ancestor "
+                "(a push-only gate two levels up) skips it while its own condition is true — "
+                "silently, and a skipped required check reads as passing" % name)
+            answer = {"build": {"result": "success"}, "settle": {"verify": ""}}
+            self.assertTrue(self.runs(condition, "pull_request", action="synchronize", needs=answer),
+                             "`%s` does not start on a pull request even with a green build" % name)
+            if "build" not in self.needs(job):
+                continue
+            failed = {"build": {"result": "failure"}, "settle": {"verify": ""}}
+            self.assertFalse(self.runs(condition, "pull_request", action="synchronize", needs=failed),
+                             "`%s` starts on a pull request whose build failed, so it reads an "
+                             "artifact that was never made" % name)
+
+    def test_a_landing_cannot_skip_its_own_build_on_a_settle_that_said_nothing(self):
+        """`settle` must say `no` in so many words before a push stops building.
+
+        On `108e8406` the run read `success` with eleven skipped jobs: `settle` reached its
+        stand-down path, `build` asked for `verify == 'yes'`, and an empty answer skipped
+        everything including the compile. The break that landing pushed was therefore never
+        compiled by that landing, and the run that should have been red was green. So the
+        test is the direction of the default: an unreadable or absent answer builds, and
+        only the explicit `no` stands down.
+        """
+        build = self.jobs(self.read("busty.yml"))["build"]
+        condition = self.condition(build, "build")
+        self.assertTrue(self.runs(condition, "push", needs={"settle": {"verify": ""}}),
+                        "a push skips its build when `settle` produced no answer, so a broken "
+                        "gate turns a landing into an empty green run")
+        self.assertTrue(self.runs(condition, "push", needs={"settle": {"verify": "yes"}}))
+        self.assertFalse(self.runs(condition, "push", needs={"settle": {"verify": "no"}}),
+                         "a landing that `settle` stood down still builds")
+        self.assertTrue(self.runs(condition, "pull_request"),
+                        "a pull request stopped building, which is not this gate's business")
+
+    def test_a_skipped_required_lane_fails_the_run(self):
+        """The second half of the skip guard: run the verdict job over the results it reads.
+
+        An `if` that cannot be false is the first half; this is the half that survives the
+        next `if` someone writes. The script is executed here with the four results GitHub
+        would pass it, so the cases are the ones that bit us: a pull request whose `selftest`
+        skipped, a pull request whose `memory` skipped, a landing that stood down, and a
+        landing that skipped its build without standing down.
+        """
+        jobs = self.jobs(self.read("busty.yml"))
+        self.assertIn("verdict", jobs, "no verdict job: a skipped required lane is still a pass")
+        verdict = jobs["verdict"]
+        self.assertIn("always()", self.condition(verdict, "verdict") or "",
+                      "the verdict job does not run when a lane it judges was skipped")
+        for need in ("build", "selftest", "memory", "settle"):
+            self.assertIn(need, self.needs(verdict),
+                          "the verdict job cannot see what `%s` reported" % need)
+        block = verdict[verdict.index("run: |") + len("run: |"):]
+        stop = re.search(r"(?m)^  [A-Za-z][\w-]*:$", block)
+        if stop:
+            block = block[:stop.start()]
+        script = textwrap.dedent("\n".join(line for line in block.split("\n") if line.strip()))
+        cases = {
+            "a pull request where every lane reported": (
+                {"EVENT_NAME": "pull_request", "SETTLE_VERIFY": "",
+                 "LANE_BUILD": "success", "LANE_SELFTEST": "success", "LANE_MEMORY": "success"}, 0),
+            "a pull request whose selftest skipped": (
+                {"EVENT_NAME": "pull_request", "SETTLE_VERIFY": "",
+                 "LANE_BUILD": "success", "LANE_SELFTEST": "skipped", "LANE_MEMORY": "success"}, 1),
+            "a pull request whose memory skipped": (
+                {"EVENT_NAME": "pull_request", "SETTLE_VERIFY": "",
+                 "LANE_BUILD": "success", "LANE_SELFTEST": "success", "LANE_MEMORY": "skipped"}, 1),
+            "a pull request whose build skipped": (
+                {"EVENT_NAME": "pull_request", "SETTLE_VERIFY": "",
+                 "LANE_BUILD": "skipped", "LANE_SELFTEST": "skipped", "LANE_MEMORY": "skipped"}, 1),
+            "a landing that stood down": (
+                {"EVENT_NAME": "push", "SETTLE_VERIFY": "no",
+                 "LANE_BUILD": "skipped", "LANE_SELFTEST": "skipped", "LANE_MEMORY": "skipped"}, 0),
+            "a landing that skipped its build without standing down": (
+                {"EVENT_NAME": "push", "SETTLE_VERIFY": "",
+                 "LANE_BUILD": "skipped", "LANE_SELFTEST": "skipped", "LANE_MEMORY": "skipped"}, 1),
+            "a landing whose memory was skipped by design": (
+                {"EVENT_NAME": "push", "SETTLE_VERIFY": "yes",
+                 "LANE_BUILD": "success", "LANE_SELFTEST": "success", "LANE_MEMORY": "skipped"}, 0),
+        }
+        for label, (env, expected) in cases.items():
+            done = subprocess.run(["bash", "-c", script],
+                                  env=dict(os.environ, GITHUB_STEP_SUMMARY=os.devnull, **env),
+                                  capture_output=True, text=True, timeout=60)
+            self.assertEqual(done.returncode, expected,
+                             "%s: the verdict job exited %d, expected %d\n%s"
+                             % (label, done.returncode, expected, (done.stdout + done.stderr)[-800:]))
 
     def test_every_required_check_starts_on_a_merge_queue_entry(self):
         jobs = self.jobs(self.read("busty.yml"))
@@ -1609,19 +1812,109 @@ class MergeQueueTest(unittest.TestCase):
         # `build` is not a required check and still has to run: `selftest` gates the binary it
         # packages. So the set is the required checks plus each `needs` they reach, and nothing
         # beyond it — a lane that only reports can eject a batch for a reason no merge waited on,
-        # and the push run after the landing measures it anyway.
+        # and the push run after the landing measures it anyway. A job a required check needs but
+        # that does not itself start on this event is not part of the set: it cannot stall what
+        # it never gates.
         jobs = self.jobs(self.read("busty.yml"))
         wanted, pending = set(self.REQUIRED), list(self.REQUIRED)
         while pending:
             for need in self.needs(jobs[pending.pop()]):
-                if need not in wanted:
-                    wanted.add(need)
-                    pending.append(need)
+                # A need that does not run on a queue entry cannot hold one up: `settle` is
+                # a landing's gate (it waits for master's tip to stop moving), and `build`
+                # carries `always()` precisely so a skipped `settle` is not a skipped build.
+                if need in wanted or not self.runs(self.condition(jobs[need], need), "merge_group"):
+                    continue
+                wanted.add(need)
+                pending.append(need)
+        # `verdict` runs on every event, including this one, and it is the job that turns a
+        # required check reporting `skipped` into a red entry — the one extra job a queue
+        # entry should pay for, because it is the one that notices a lane did not start.
+        wanted.add("verdict")
         ran = sorted(name for name, job in jobs.items()
                      if self.runs(self.condition(job, name), "merge_group"))
         self.assertEqual(ran, sorted(wanted),
-                         "a merge-queue entry pays for the lanes the merge is gated on and the jobs "
-                         "those need, and nothing else")
+                         "a merge-queue entry pays for the lanes the merge is gated on, the jobs "
+                         "those need, and `verdict`, and nothing else")
+
+    def test_a_landing_waits_for_the_tip_to_settle_before_it_builds(self):
+        """A landing verifies the tip, not the push it happens to be.
+
+        Every merge queues a full run and the landing behind it cancels that run; over 30
+        landings the cancelled ones spent 58% of the window's runner-seconds on runs
+        nothing would read. So `settle` stands in front of `build`: it waits until master
+        stops moving, stands down when a newer landing owns the tip, and says in its
+        summary which tip it checked and when the burst settled. What this test can hold
+        is the shape — the gate exists, it is a landing's job only, its cap is short, and
+        `build` cannot start when the gate said the tip moved. What it cannot hold is the
+        wall it saves, which only a run of a busy hour can show.
+        """
+        jobs = self.jobs(self.read("busty.yml"))
+        self.assertIn("settle", jobs,
+                      "no `settle` job: a landing builds whichever push it is, and the next landing "
+                      "cancels it mid-`selftest`")
+        settle = jobs["settle"]
+        self.assertTrue(self.runs(self.condition(settle, "settle"), "push"))
+        self.assertFalse(self.runs(self.condition(settle, "settle"), "pull_request"),
+                         "`settle` runs on a pull request: there is no burst behind one, and the job "
+                         "would spend a runner waiting for nothing")
+        cap = re.search(r"CAP_S: '(\d+)'", settle)
+        self.assertIsNotNone(cap, "`settle` has no cap on how long it waits")
+        self.assertLessEqual(int(cap.group(1)), 300,
+                             "the cap is the longest a landing may hold a runner while it waits")
+        self.assertIn("$GITHUB_OUTPUT", settle, "`settle` decides nothing `build` can read")
+        self.assertIn("$GITHUB_STEP_SUMMARY", settle,
+                      "`settle` decides in silence: a late verdict is acceptable and an ambiguous one "
+                      "is not, so the summary has to name the tip it checked")
+        self.assertIn("verified tip", settle)
+        build = jobs["build"]
+        self.assertIn("settle", self.needs(build), "`build` does not wait behind the settle gate")
+        self.assertFalse(self.runs(self.condition(build, "build"), "push",
+                                   needs={"settle": {"verify": "no"}}),
+                         "a superseded landing still builds: the gate said the tip moved and the build "
+                         "went ahead anyway")
+        self.assertTrue(self.runs(self.condition(build, "build"), "push",
+                                  needs={"settle": {"verify": "yes"}}))
+        self.assertTrue(self.runs(self.condition(build, "build"), "pull_request"),
+                        "a pull request stopped building, which is not this gate's business")
+    def test_a_landing_pays_for_the_build_and_the_corpus_gate_and_nothing_else(self):
+        """A push to master is where the queue's depth comes from, so its cost is a rule.
+
+        Every merge starts a full-lane `master` run, and on a busy hour the landing that
+        arrives behind it cancels it mid-`selftest`: 30 landings spent 141 runner-minutes
+        and 17 of them were cancelled after holding one to three runners for 20-480 s.
+        What a landing actually has to prove is that the tree the squash made builds and
+        passes the corpus gate — the lanes that keep a series (`distance`) and the lanes
+        that only report (`memory`'s row) buy nothing there, and the nightly measures
+        them. So the set is pinned: a new job that runs on `push` has to be argued for
+        here, in runner slots, and not added in passing.
+        """
+        jobs = self.jobs(self.read("busty.yml"))
+        # The landing that owns the tip: `settle` verified and let `build` through.
+        ran = sorted(name for name, job in jobs.items()
+                     if self.runs(self.condition(job, name), "push",
+                                  needs={"settle": {"verify": "yes"}}))
+        self.assertEqual(ran, ["build", "selftest", "settle", "verdict"],
+                         "a landing runs %s: a push is the gate (`settle`), the two lanes it lets "
+                         "through (`build` and the corpus gate `selftest`), and `verdict`, which is "
+                         "what turns a silent skip into a red run; everything else waits for the "
+                         "nightly" % ", ".join(ran))
+        # The landing a newer push superseded: the gate stands it down, and `selftest` cannot
+        # outlive the build it reads (a job whose `needs` was skipped is skipped), so the
+        # whole landing costs one short job.
+        superseded = sorted(name for name, job in jobs.items()
+                            if self.runs(self.condition(job, name), "push",
+                                         needs={"settle": {"verify": "no"},
+                                                "build": {"result": "skipped"}}))
+        self.assertEqual(superseded, ["settle", "verdict"],
+                         "a superseded landing starts %s: `settle` runs, `verdict` records that "
+                         "nothing was measured, and nothing else may start on a tip that moved"
+                         % ", ".join(superseded))
+        self.assertFalse(self.runs(self.condition(jobs["build"], "build"), "push",
+                                   needs={"settle": {"verify": "no"}}),
+                         "a superseded landing still builds")
+        self.assertIn("build", self.needs(jobs["selftest"]),
+                      "`selftest` does not need the build, so it can run for a landing whose build "
+                      "the gate stood down and read an artifact that was never made")
 
     def test_a_merge_queue_entry_measures_the_pull_request_ladder(self):
         memory = self.jobs(self.read("busty.yml"))["memory"]

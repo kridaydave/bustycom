@@ -21,9 +21,10 @@ use crate::{align_of, size_of, value_of, CodegenItem, TempCounter};
 
 /// The runtime functions a module that names a `BTreeMap` or a `BTreeSet`
 /// declares.
-pub const DECLARATIONS: [&'static str; 12] = [
+pub const DECLARATIONS: [&'static str; 13] = [
     "declare ptr @busty_btree_new(i64 noundef, i64 noundef, i64 noundef, i64 noundef)",
     "declare i32 @busty_btree_insert(ptr noundef, ptr noundef, ptr noundef, ptr noundef)",
+    "declare i32 @busty_btree_insert_absent(ptr noundef, ptr noundef, ptr noundef)",
     "declare ptr @busty_btree_get(ptr noundef, ptr noundef)",
     "declare i32 @busty_btree_contains(ptr noundef, ptr noundef)",
     "declare i32 @busty_btree_remove(ptr noundef, ptr noundef, ptr noundef)",
