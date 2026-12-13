@@ -1780,10 +1780,11 @@ fn words(
             let text = item.mir.literals.get(*index as usize).ok_or_else(|| format!("a string literal {index}, which is not in the table"))?;
             let data = temps.next();
             ir.push_str(&format!(
-                "  %{data} = extractvalue {{ ptr, i64 }} {{ ptr @.str.{index}, i64 {} }}, 0\n",
-                text.len()
+                "  %{data} = extractvalue {{ ptr, i64 }} {{ ptr {}, i64 {} }}, 0\n",
+                super::literal_label(item, *index)?,
+                text.bytes.len()
             ));
-            Ok((format!("%{data}"), text.len().to_string()))
+            Ok((format!("%{data}"), text.bytes.len().to_string()))
         }
         Operand::Copy(local) => {
             let pointer = temps.next();

@@ -1,9 +1,11 @@
-// kind = "refuse"
-// code = "BUSTY002"
-// phrase = "moving a field out of a struct (`o.inner`)"
+// kind = "pass"
 // stdout = "nested 2\n"
 // exit = 0
-// ---
+//
+// `let i = o.inner;` where `Inner` holds a `String`: rustc moves the field out of
+// `o`, zeroes the slot it came from and drops the rest of `o`. This was refused
+// while the cut was not lowered (the copy and the parent both released the same
+// text); BUST-273's cut landed, so the move is lowered and this is rustc's program.
 // `let i = o.inner;` where `Inner` holds a `String`: rustc moves the field out of
 // `o` and drops the rest of `o` without it. This build copies the field — the move
 // of a struct's field is BUST-273's cut, which this build does not lower yet — so

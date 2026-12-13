@@ -1,6 +1,6 @@
 // kind = "refuse"
 // code = "BUSTY002"
-// phrase = "reading an element that owns something out of an array (`a[0]`)"
+// phrase = "a field read through an index of `Vec<S>`, whose element owns a buffer"
 // stdout = "elem 5\n"
 // exit = 0
 // ---
