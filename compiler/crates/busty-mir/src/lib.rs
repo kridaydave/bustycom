@@ -123,6 +123,17 @@ pub enum Statement {
     /// Release a box's allocation without running the pointee's glue: the value
     /// was moved out of it (`let p = *b;`) and a new binding owns it.
     FreeBox(Place),
+    /// Empty the place's storage without running any glue. A field moved out of a
+    /// value leaves a slot that no longer owns what the parent's glue would free,
+    /// and zeroes are how a slot says so: a null buffer, a false tag, a null box.
+    /// The value itself is the copy that took it.
+    ///
+    /// What this buys is the **normal** path: the parent's glue runs at the end of
+    /// the scope over zeroes and releases nothing. The unwind path is not claimed
+    /// here — this build aborts on a panic (`panic=abort`) and `catch_unwind` is a
+    /// longjmp rather than a landing pad, so a frame-mate that unwinds through a cut
+    /// cannot be built in this compiler and cannot be observed either way.
+    Inert(Place),
     /// A write through an index (`a[i] = v`), bounds-checked the way a read is.
     StoreIndex { base: Place, index: Operand, value: Operand },
     /// `v.extend(o)`: every element of `o` pushed onto `v` in order.
@@ -514,6 +525,7 @@ pub fn callees(mir: &MirBody) -> Vec<DefId> {
                 // A drop or a box free names a place, and the glue it runs is a
                 // symbol codegen derives, not a callee this list carries.
                 | Statement::Drop(_)
+                | Statement::Inert(_)
                 | Statement::FreeBox(_) => Vec::new(),
             };
             for operand in operands {
@@ -1897,6 +1909,10 @@ impl Builder<'_> {
         match &expr.kind {
             TExprKind::Local(local) => Some(Place { local: Local(*local), projections: Vec::new() }),
             TExprKind::Read { place } => Some(self.place(place)),
+            // A move out of a field is its own statement pair — the read, then the
+            // cut that empties the slot it came from — so it is not a place a
+            // `MoveVec` could take; the `let` that lowered it writes the binding
+            // from the copy the pair left.
             _ => None,
         }
     }
@@ -2459,6 +2475,20 @@ impl Builder<'_> {
             TExprKind::Read { place } => {
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Read(self.place(place)));
+                Ok(Operand::Copy(temp))
+            }
+            // A value moved out of a place: the read takes it, and the cut leaves
+            // the slot it came from naming nothing, so the glue that releases the
+            // place at the end of the scope frees nothing this frame no longer
+            // owns. The two statements are writes to storage and neither calls
+            // out, so no panic can land between them and the value is never owned
+            // by both. A panic that unwinds through a cut is not covered: this
+            // build aborts on panic and `catch_unwind` does not restore a stack.
+            TExprKind::Move { place } => {
+                let place = self.place(place);
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Read(place.clone()));
+                self.emit(Statement::Inert(place));
                 Ok(Operand::Copy(temp))
             }
             TExprKind::Deref(inner) => {
@@ -5515,7 +5545,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                     read.push(place.local);
                     read.extend(operand_local(value));
                 }
-                Statement::Drop(place) | Statement::FreeBox(place) => read.push(place.local),
+                Statement::Drop(place) | Statement::FreeBox(place) | Statement::Inert(place) => read.push(place.local),
                 Statement::StoreIndex { base, index, value } => {
                     read.push(base.local);
                     read.extend(operand_local(index));
@@ -5603,6 +5633,7 @@ mod tests {
             span: Span::DUMMY,
             scope: 0,
             moved: false,
+            moved_paths: Vec::new(),
             init: true,
             assigned: true,
             untyped: false,
