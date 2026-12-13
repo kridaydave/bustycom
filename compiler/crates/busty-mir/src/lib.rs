@@ -1251,13 +1251,37 @@ impl Builder<'_> {
                 // the bytes are out. Reading a binding through the move-clearing
                 // path here cleared its drop flag and leaked the value.
                 TFmtPart::Call { callee, expr: value, ret, .. } => {
-                    let (operand, holder) = self.lower_fmt_argument(value)?;
-                    let reference = self.borrow_adt(operand, value.ty)?;
+                    // A reference formats as its pointee (`&&str` is a `&str`), and
+                    // the pointee is read through the reference before it is
+                    // formatted. `fmt` borrows its receiver, so when the reference
+                    // names a place the borrow takes the pointee's own address:
+                    // copying the pointee out first would hand `fmt` a second owner
+                    // of whatever the pointee holds, and the statement's release of
+                    // that copy would free what the original still owns.
+                    let reference = match (&value.kind, value.ty) {
+                        (TExprKind::Deref(inner), Ty::Adt(def)) if self.is_place_expr(inner) => {
+                            let mut place = self.receiver_place(inner)?.0;
+                            place.projections.push(Projection::Deref);
+                            let reference = self.temp(Ty::Ref { def, mutable: false });
+                            self.assign(reference, Rvalue::Borrow(place));
+                            Operand::Copy(reference)
+                        }
+                        (TExprKind::Read { place }, Ty::Adt(def)) => {
+                            let place = self.place(place);
+                            let reference = self.temp(Ty::Ref { def, mutable: false });
+                            self.assign(reference, Rvalue::Borrow(place));
+                            Operand::Copy(reference)
+                        }
+                        _ => {
+                            let (operand, holder) = self.lower_fmt_argument(value)?;
+                            if let Some(local) = holder {
+                                pending.push(PendingDrop::Value(local));
+                            }
+                            self.borrow_adt(operand, value.ty)?
+                        }
+                    };
                     let result = self.temp(*ret);
                     self.assign(result, Rvalue::Call { callee: Callee::Func(*callee), args: vec![reference, formatter] });
-                    if let Some(local) = holder {
-                        pending.push(PendingDrop::Value(local));
-                    }
                 }
             }
         }
@@ -2215,7 +2239,10 @@ impl Builder<'_> {
                 // assignment wrote. Dropping in place instead would let the
                 // enclosing value's glue release the old value a second time as the
                 // panic unwinds, which is a drop of memory that is already gone.
-                if owns_something(self.store, value_ty) {
+                if owns_something(self.store, value_ty)
+                    || owns_buffer(value_ty)
+                    || option_owns(self.store, value_ty)
+                {
                     let old = self.temp(value_ty);
                     self.assign(old, Rvalue::Read(place.clone()));
                     self.emit(Statement::Store { place, value });

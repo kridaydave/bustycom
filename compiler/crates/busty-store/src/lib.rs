@@ -796,7 +796,6 @@ impl Intrinsic {
             "take" => Intrinsic::Take,
             "append" => Intrinsic::Append,
             "flush" => Intrinsic::Flush,
-            "write_str" => Intrinsic::WriteStr,
             "take_string" => Intrinsic::TakeString,
             "write_int" => Intrinsic::WriteInt,
             "write_uint" => Intrinsic::WriteUint,

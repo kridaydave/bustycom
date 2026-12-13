@@ -11218,6 +11218,27 @@ self.is_place(base)
                 return inst;
             }
         }
+        // A trait method the implementing type's impl left out runs the
+        // declaration's body, with `Self` bound to the receiver: the arguments the
+        // body is instantiated with are the implementing type and the arguments the
+        // impl header wrote, each substituted with whatever this call settled the
+        // impl's own parameters to. The method's own parameters are open like any
+        // other's, and the written arguments settle them.
+        if let Some(provided) = method.provided.as_deref() {
+            let own = method.own_params().len();
+            let mut vars: Vec<Ty> = method.impl_params().iter().map(|_| self.fresh_generic(span)).collect();
+            if !self.is_bare_template(self_ty) {
+                let expected = self.res.subst_shape(&mut *self.store, method.self_ty, &vars);
+                let _ = self.unify(self_ty, expected);
+            }
+            let settled: Vec<Ty> = vars.iter().map(|var| self.settled(*var)).collect();
+            let mut inst: Vec<Ty> = provided
+                .iter()
+                .map(|arg| self.res.subst_shape(&mut *self.store, *arg, &settled))
+                .collect();
+            inst.extend((0..own).map(|_| self.fresh_generic(span)));
+            return inst;
+        }
         // A method's own parameters come after the impl's, and nothing settles them
         // until the written arguments are checked against the shape built from
         // them: `self.format(7u8)` settles `I` from the argument, the way a free
@@ -14425,41 +14446,6 @@ self.is_place(base)
     /// an ADT: an array's length times whatever its element holds, an ADT's fields
     /// summed. `llc` builds one node per element of the whole type, so `[P; 2]`
     /// with a 40000-element field in `P` is 80000 and not 2.
-    /// Whether a struct or an enum owns a buffer anywhere inside it — a vector, an
-    /// `Option`, or a map's table — through a field directly, or through a field of
-    /// a struct that does.
-    fn adt_owns_a_buffer(&self, def: DefId) -> bool {
-        self.adt_owns_a_buffer_at(def, 0)
-    }
-
-    fn adt_owns_a_buffer_at(&self, def: DefId, depth: usize) -> bool {
-        // A shipped type's declared field is the block it allocated — a table, a
-        // counted handle, a lock's cell — so the walk below reads a pointer and
-        // calls the type inert; the block still has to be given back, which is the
-        // reason `owns_a_droppable` has an arm of its own too. The question is
-        // `BuiltinKind::owns_storage`, which every kind answers, rather than the
-        // single kind this asked about before: a set and a sorted table own a block
-        // the same way a map does, and a list of the kinds to remember is a list
-        // that leaks the next one.
-        if self.res.builtin_kind(def).is_some_and(|(kind, _)| kind.owns_storage()) {
-            return true;
-        }
-        // A type that contains itself is refused at registration, so the walk only
-        // has to survive a deep chain rather than a cycle.
-        if depth > 16 {
-            return false;
-        }
-        let Some(layout) = self.res.layout(def) else { return false };
-        for member in layout.members() {
-            match member {
-                Ty::Vec { .. } | Ty::Option { .. } => return true,
-                Ty::Adt(inner) if self.adt_owns_a_buffer_at(inner, depth + 1) => return true,
-                _ => {}
-            }
-        }
-        false
-    }
-
     fn laid_out_elements(&mut self, ty: Ty) -> u64 {
         laid_out_shape(self.res, &mut *self.store, ty)
     }
@@ -19157,6 +19143,19 @@ self.is_place(base)
         }
     }
 
+
+/// Whether an expression reads a place rooted at the binding `name`: `s`,
+/// `s.field`, `s.field.other` are all reads of `s`, and a call, a literal or a
+/// temporary is not. It is the syntax-level question a field write asks before it
+/// releases the slot it is about to fill.
+    fn reads_local_named(&self, expr: &ExprTree, name: &str) -> bool {
+        match &expr.kind {
+            ExprKind::Path(payload) => payload.segments.len() == 1 && payload.segments[0] == name,
+            ExprKind::Field(payload) => self.reads_local_named(&payload.base, name),
+            _ => false,
+        }
+    }
+
     fn check_place(&mut self, expr: &ExprTree) -> Result<(TPlace, Ty), ()> {
         if let ExprKind::Path(payload) = &expr.kind {
             let segments = &payload.segments;
@@ -21703,7 +21702,7 @@ self.is_place(base)
         // the shape would leak one buffer per entry alive at drop. A vector value is
         // refused above for the same reason, and a struct holding one is refused
         // here.
-        if matches!(self.representative(value), Ty::Adt(def) if self.adt_owns_a_buffer(def)) {
+        if matches!(self.representative(value), Ty::Adt(def) if self.owns_a_read_value(Ty::Adt(def))) {
             refusal(
                 self.diags,
                 span,
@@ -21784,7 +21783,7 @@ self.is_place(base)
             refusal(self.diags, span, &format!("a `BTreeMap` of `{}` values (a map's value is a number, a bool, a char, a struct or an enum here)", self.shown(value)));
             return Some(Err(()));
         }
-        if matches!(self.representative(value), Ty::Adt(def) if self.adt_owns_a_buffer(def)) {
+        if matches!(self.representative(value), Ty::Adt(def) if self.owns_a_read_value(Ty::Adt(def))) {
             refusal(self.diags, span, &format!("a `BTreeMap` of `{}` values (a value that owns a buffer needs element glue this build does not have)", self.shown(value)));
             return Some(Err(()));
         }
@@ -25459,9 +25458,30 @@ self.function_item_of(segments)
                         )
                     }
                     None => {
+                        let value_tree = value;
+                        let target_name = place.base.clone();
                         let (place, place_ty) = self.check_place_target(place)?;
                         let place_ty = self.representative(place_ty);
                         let value = self.check_expr(value, Some(place_ty))?;
+                        // `s.name = s.other` (and `s.name = s.name`): the write
+                        // copies a value out of the very holder it writes into, so
+                        // the old slot's release would free a buffer the new value
+                        // names, and a sibling field is left owning what the written
+                        // one now holds. rustc moves the value through a temporary
+                        // and forgets the source; this build has no per-field move
+                        // state, so the shape is refused by name rather than
+                        // lowered into a double free.
+                        if !place.projections.is_empty()
+                            && self.owns_a_read_value(place_ty)
+                            && self.reads_local_named(value_tree, &target_name)
+                        {
+                            refusal(
+                                self.diags,
+                                span,
+                                "a field write whose value is read from the same value (`s.name = s.other`, `s.name = s.name`)",
+                            );
+                            return Err(());
+                        }
                         if place.projections.is_empty() {
                             // A fresh value: the binding is no longer moved-out, and
                             // it holds one from here on. The reuse count a `Copy`-less
@@ -26111,7 +26131,7 @@ impl Finalize<'_> {
         let mut methods = Vec::new();
         for (declaring, index) in self.res.vtable_methods(trait_def) {
             let Some(method) = self.res.trait_method(declaring, index).cloned() else { continue };
-            let Some((method_def, inst)) = self.res.impl_method(concrete, declaring, &method.name) else {
+            let Some((method_def, inst)) = self.res.impl_method_args(self.store, concrete, declaring, &method.name) else {
                 let trait_name = self.res.trait_name(self.store, declaring);
                 let ty_name = self.res.ty_name(concrete);
                 self.diags.error(
