@@ -1206,11 +1206,13 @@ fn a_vector_temporary_answers_its_length() {
         "the elements are built in source order and once"
     );
 
-    // An index still needs a place of its own, and this build does not make one for
-    // a temporary: the refusal stays, named.
+    // The index of the same temporary is the unit that follows this one, and it builds
+    // there: the row moved rather than disappeared, so what is asserted here is the
+    // element, in `an_index_of_a_temporary_reads_the_element_and_releases_it`.
     let (code, text) = build("indexed", "fn main() {\n    println!(\"{}\", vec![10, 20, 30][1]);\n}\n");
-    assert_eq!(code, Some(1), "an index into a temporary is still refused: {text}");
-    assert!(text.contains("an index into a temporary value"), "{text}");
+    assert_eq!(code, Some(0), "an index into a temporary builds: {text}");
+    let ran = Command::new(dir.join("indexed")).output().expect("the produced binary runs");
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), "20\n");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
