@@ -10,10 +10,33 @@
 
 use busty_span::{BytePos, FileId, Footprint, Span};
 
-/// What a standard library type is, for the phases that have to treat one as more
-/// than a struct: a dereference to look through, an allocation to release.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum BuiltinKind {
+/// One list defines the kinds and [`BuiltinKind::ALL`] together.
+///
+/// `ALL` exists so a test can ask every kind its business instead of walking a
+/// second hand-kept list: the two leaks this was written after — a `Mutex` and a
+/// `OnceLock`, each owning a block no release reclaimed — were both invisible for
+/// exactly as long as nothing enumerated the kinds. A variant added here is in
+/// `ALL` by construction, and the exhaustive matches built on `BuiltinKind`
+/// (`owns_storage` here, the release register in `busty-codegen`) then refuse to
+/// compile until its author says what its storage does.
+macro_rules! builtin_kinds {
+    ($($(#[$meta:meta])* $variant:ident,)*) => {
+        /// What a standard library type is, for the phases that have to treat one
+        /// as more than a struct: a dereference to look through, an allocation to
+        /// release.
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        pub enum BuiltinKind {
+            $($(#[$meta])* $variant,)*
+        }
+
+        impl BuiltinKind {
+            /// Every kind, in declaration order.
+            pub const ALL: &'static [BuiltinKind] = &[$(BuiltinKind::$variant),*];
+        }
+    };
+}
+
+builtin_kinds! {
     Ordering,
     Arc,
     /// `std::rc::Rc`: one allocation, a strong count and a weak count, and the
@@ -22,8 +45,13 @@ pub enum BuiltinKind {
     /// `std::rc::Weak`: a handle counted in the weak count, with no value of its
     /// own, and a null block for `Weak::new`.
     Weak,
+    /// `std::sync::Mutex`: one block holding the value, at the address the
+    /// handle names.
     Mutex,
+    /// The guard a `Mutex` hands out: one pointer to the value inside the lock's
+    /// block, and no storage of its own to give back.
     MutexGuard,
+    /// `std::sync::OnceLock`: one block holding the value, null until `set`.
     OnceLock,
     PoisonError,
     Result,
@@ -50,6 +78,40 @@ pub enum BuiltinKind {
     /// whole contract, so the ring's wrap is the runtime's business and this
     /// build's business is that every method reads it in logical order.
     VecDeque,
+}
+
+impl BuiltinKind {
+    /// Whether this kind's own constructor allocates storage the drop glue has to
+    /// give back, over and above whatever its *fields* own.
+    ///
+    /// The distinction is the whole of the defect this answers: a `Result` or an
+    /// `Option` can own a `String` payload, but that payload is a field the layout
+    /// walk already releases, so the kind adds no allocation of its own. A `Mutex`
+    /// declared one pointer field and owned a block, and nothing said so.
+    ///
+    /// Exhaustive on purpose: a new kind does not compile until its author answers,
+    /// and the answer is checked against `busty-codegen`'s release register by a
+    /// test that names any kind the two disagree about.
+    pub const fn owns_storage(self) -> bool {
+        match self {
+            BuiltinKind::Arc
+            | BuiltinKind::Rc
+            | BuiltinKind::Weak
+            | BuiltinKind::Mutex
+            | BuiltinKind::OnceLock
+            | BuiltinKind::HashMap
+            | BuiltinKind::BTreeMap
+            | BuiltinKind::BTreeSet
+            | BuiltinKind::LinkedList
+            | BuiltinKind::VecDeque => true,
+            BuiltinKind::Ordering
+            | BuiltinKind::MutexGuard
+            | BuiltinKind::PoisonError
+            | BuiltinKind::Result
+            | BuiltinKind::Option
+            | BuiltinKind::MapEntry => false,
+        }
+    }
 }
 
 /// One standard library type, template or instantiation. An instance carries the
@@ -704,7 +766,6 @@ impl Intrinsic {
             "take" => Intrinsic::Take,
             "append" => Intrinsic::Append,
             "flush" => Intrinsic::Flush,
-            "write_str" => Intrinsic::WriteStr,
             "take_string" => Intrinsic::TakeString,
             "write_int" => Intrinsic::WriteInt,
             "write_uint" => Intrinsic::WriteUint,
@@ -1045,6 +1106,12 @@ pub enum ElemTy {
     /// payload type to hold, and so that `["-c", "exit 3"]` is an array a
     /// `Command::args` can be handed.
     Str,
+    /// `String`: an element that owns a buffer of its own. It is three words —
+    /// the buffer, its length and its capacity — exactly as `Vec<u8>` is, and
+    /// the vector that holds it releases every element's buffer where it gives
+    /// the element up, which is what makes a list of strings a list of
+    /// allocations rather than a list of leaked headers.
+    String,
     /// `&[u8]`: the pointer and length a byte slice is, the same two words a
     /// `&str` is. It exists so that a byte-walking API can answer the bytes it
     /// walked — `[u8]::strip_prefix` answers `Option<&[u8]>` in rustc, and with
@@ -1086,6 +1153,7 @@ impl ElemTy {
             Ty::Adt(def) => Some(ElemTy::Adt(def)),
             Ty::Tuple(index) => Some(ElemTy::Tuple(index)),
             Ty::Str => Some(ElemTy::Str),
+            Ty::String => Some(ElemTy::String),
             Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false } => Some(ElemTy::Bytes),
             Ty::IntVar(index) => Some(ElemTy::IntVar(index)),
             Ty::FloatVar(index) => Some(ElemTy::FloatVar(index)),
@@ -1109,6 +1177,7 @@ impl ElemTy {
             ElemTy::Adt(def) => Ty::Adt(def),
             ElemTy::Tuple(index) => Ty::Tuple(index),
             ElemTy::Str => Ty::Str,
+            ElemTy::String => Ty::String,
             ElemTy::Bytes => Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false },
             ElemTy::IntVar(index) => Ty::IntVar(index),
             ElemTy::FloatVar(index) => Ty::FloatVar(index),
@@ -1275,6 +1344,17 @@ pub enum Ty {
     /// [`Store::pointees`], the same table [`Ty::Ptr`] uses, because both are one
     /// address and the question a reader asks of either is what it points at.
     Box(u32),
+    /// `Box<[T]>`: rustc's boxed slice, the allocation's address beside its
+    /// length. It carries its element rather than a pointee row for the reason
+    /// [`Ty::Box`] carries one: [`size_of`] is a pure function over a type and the
+    /// pointee table, so a two-word box whose width came from a table `size_of`
+    /// does not receive would be sized by a rule no reader can follow.
+    ///
+    /// It is a distinct variant rather than a flag on [`Ty::Box`] for the reason
+    /// [`Ty::Dyn`] is distinct from a reference: an owning fat pointer is its own
+    /// shape, and every match that must handle one is an exhaustive-match error
+    /// until it does.
+    BoxSlice { elem: ElemTy },
     /// `fn(A, B) -> C`. A function pointer is one machine word, and the signature
     /// is what a call through one is checked against.
     FnPtr(u32),
@@ -1373,6 +1453,7 @@ impl Ty {
             Ty::Closure(_) => "{closure}".to_owned(),
             Ty::Ptr(_) => "&{temporary}".to_owned(),
             Ty::Box(_) => "Box<{struct}>".to_owned(),
+            Ty::BoxSlice { elem } => format!("Box<[{}]>", elem.name()),
             Ty::FnPtr(_) => "{function pointer}".to_owned(),
             Ty::FnItem(_) => "{function}".to_owned(),
             Ty::Assoc(_) => "{associated type}".to_owned(),
@@ -1452,8 +1533,11 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) -> 
         // `Option<&T>` as a slice's `get` answers it: a tag beside an address.
         Ty::OptRef { .. } => 16,
         // A trait object is the pair `{data, vtable}`, the two words a slice is
-        // with a table where the length sits.
-        Ty::Slice { .. } | Ty::Str | Ty::Dyn { .. } => 16,
+        // with a table where the length sits. A boxed slice is the same pair with
+        // the allocation's address where the vtable sits: rustc's `Box<[T]>` is
+        // 16 bytes whatever its element, which is the width this variant exists to
+        // carry without a pointee-table lookup.
+        Ty::Slice { .. } | Ty::Str | Ty::Dyn { .. } | Ty::BoxSlice { .. } => 16,
         Ty::Vec { .. } | Ty::String => 24,
         Ty::Array { elem, len } => size_of(elem.ty(), layouts, tuples).saturating_mul(len),
         // The builtin `Option<T>` is `{ i1, T }`: a one-byte tag at the payload's
@@ -2078,6 +2162,12 @@ impl Store {
     /// asks of either is what it points at.
     pub fn intern_box(&mut self, pointee: Ty) -> Ty {
         Ty::Box(self.intern_pointee(pointee))
+    }
+
+    /// `Box<[elem]>` is its element and nothing else, so there is nothing to
+    /// intern: two boxed slices of one element are one type.
+    pub fn intern_box_slice(&self, elem: ElemTy) -> Ty {
+        Ty::BoxSlice { elem }
     }
 
     /// What a [`Ty::Box`] or a [`Ty::Ptr`] points at.

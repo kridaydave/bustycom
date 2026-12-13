@@ -40,6 +40,13 @@
 compiler/corpus/refusals.tsv merge=union
 compiler/corpus/programs.tsv merge=union
 
+# `compiler/corpus/promotions.tsv` is deliberately NOT here. It is the writer's record:
+# a branch promotes a case by flipping its header and the writer appends the row on
+# master, so no two branches ever hold the same line. Union would not help anyway —
+# GitHub computes a pull request's mergeability without running a custom merge driver, so
+# a branch appending to an attributed file still reads CONFLICTING (pull request #394, on
+# `refusals.tsv`, is the measurement).
+
 conformance/scoreboard.json merge=busty-generated
 compiler/slice/phase-stamps.json merge=busty-generated
 compiler/slice/phase-stamps-core.json merge=busty-generated

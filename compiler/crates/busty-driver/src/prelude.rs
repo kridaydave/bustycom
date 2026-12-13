@@ -262,6 +262,276 @@ pub mod std {
                 }
             }
 
+            /// `AtomicU8`: one `u8`, which is what rustc's is — width 1 bytes,
+            /// alignment 1. `new`, `load`, `store`, `fetch_add`, `fetch_sub` and
+            /// `compare_exchange` are built; `swap` is not declared, which is the same
+            /// gap every other width here has and reads as `no method named swap`.
+            pub struct AtomicU8 {
+                v: u8,
+            }
+
+            impl AtomicU8 {
+                pub fn new(value: u8) -> AtomicU8 {
+                    AtomicU8 { v: value }
+                }
+
+                pub fn load(&self, order: Ordering) -> u8 {
+                    __busty_atomic_load_u8(self, order)
+                }
+
+                pub fn store(&self, value: u8, order: Ordering) {
+                    __busty_atomic_store_u8(self, value, order)
+                }
+
+                pub fn fetch_add(&self, value: u8, order: Ordering) -> u8 {
+                    __busty_atomic_add_u8(self, value, order)
+                }
+
+                pub fn fetch_sub(&self, value: u8, order: Ordering) -> u8 {
+                    __busty_atomic_sub_u8(self, value, order)
+                }
+
+                pub fn compare_exchange(
+                    &self,
+                    current: u8,
+                    new: u8,
+                    success: Ordering,
+                    failure: Ordering,
+                ) -> Result<u8, u8> {
+                    let observed = __busty_atomic_compare_exchange_u8(self, current, new, success);
+                    if observed == current {
+                        Result::Ok(observed)
+                    } else {
+                        Result::Err(observed)
+                    }
+                }
+            }
+
+            /// `AtomicI8`: one `i8`, which is what rustc's is — width 1 bytes,
+            /// alignment 1. `new`, `load`, `store`, `fetch_add`, `fetch_sub` and
+            /// `compare_exchange` are built; `swap` is not declared, which is the same
+            /// gap every other width here has and reads as `no method named swap`.
+            pub struct AtomicI8 {
+                v: i8,
+            }
+
+            impl AtomicI8 {
+                pub fn new(value: i8) -> AtomicI8 {
+                    AtomicI8 { v: value }
+                }
+
+                pub fn load(&self, order: Ordering) -> i8 {
+                    __busty_atomic_load_i8(self, order)
+                }
+
+                pub fn store(&self, value: i8, order: Ordering) {
+                    __busty_atomic_store_i8(self, value, order)
+                }
+
+                pub fn fetch_add(&self, value: i8, order: Ordering) -> i8 {
+                    __busty_atomic_add_i8(self, value, order)
+                }
+
+                pub fn fetch_sub(&self, value: i8, order: Ordering) -> i8 {
+                    __busty_atomic_sub_i8(self, value, order)
+                }
+
+                pub fn compare_exchange(
+                    &self,
+                    current: i8,
+                    new: i8,
+                    success: Ordering,
+                    failure: Ordering,
+                ) -> Result<i8, i8> {
+                    let observed = __busty_atomic_compare_exchange_i8(self, current, new, success);
+                    if observed == current {
+                        Result::Ok(observed)
+                    } else {
+                        Result::Err(observed)
+                    }
+                }
+            }
+
+            /// `AtomicU16`: one `u16`, which is what rustc's is — width 2 bytes,
+            /// alignment 2. `new`, `load`, `store`, `fetch_add`, `fetch_sub` and
+            /// `compare_exchange` are built; `swap` is not declared, which is the same
+            /// gap every other width here has and reads as `no method named swap`.
+            pub struct AtomicU16 {
+                v: u16,
+            }
+
+            impl AtomicU16 {
+                pub fn new(value: u16) -> AtomicU16 {
+                    AtomicU16 { v: value }
+                }
+
+                pub fn load(&self, order: Ordering) -> u16 {
+                    __busty_atomic_load_u16(self, order)
+                }
+
+                pub fn store(&self, value: u16, order: Ordering) {
+                    __busty_atomic_store_u16(self, value, order)
+                }
+
+                pub fn fetch_add(&self, value: u16, order: Ordering) -> u16 {
+                    __busty_atomic_add_u16(self, value, order)
+                }
+
+                pub fn fetch_sub(&self, value: u16, order: Ordering) -> u16 {
+                    __busty_atomic_sub_u16(self, value, order)
+                }
+
+                pub fn compare_exchange(
+                    &self,
+                    current: u16,
+                    new: u16,
+                    success: Ordering,
+                    failure: Ordering,
+                ) -> Result<u16, u16> {
+                    let observed = __busty_atomic_compare_exchange_u16(self, current, new, success);
+                    if observed == current {
+                        Result::Ok(observed)
+                    } else {
+                        Result::Err(observed)
+                    }
+                }
+            }
+
+            /// `AtomicI16`: one `i16`, which is what rustc's is — width 2 bytes,
+            /// alignment 2. `new`, `load`, `store`, `fetch_add`, `fetch_sub` and
+            /// `compare_exchange` are built; `swap` is not declared, which is the same
+            /// gap every other width here has and reads as `no method named swap`.
+            pub struct AtomicI16 {
+                v: i16,
+            }
+
+            impl AtomicI16 {
+                pub fn new(value: i16) -> AtomicI16 {
+                    AtomicI16 { v: value }
+                }
+
+                pub fn load(&self, order: Ordering) -> i16 {
+                    __busty_atomic_load_i16(self, order)
+                }
+
+                pub fn store(&self, value: i16, order: Ordering) {
+                    __busty_atomic_store_i16(self, value, order)
+                }
+
+                pub fn fetch_add(&self, value: i16, order: Ordering) -> i16 {
+                    __busty_atomic_add_i16(self, value, order)
+                }
+
+                pub fn fetch_sub(&self, value: i16, order: Ordering) -> i16 {
+                    __busty_atomic_sub_i16(self, value, order)
+                }
+
+                pub fn compare_exchange(
+                    &self,
+                    current: i16,
+                    new: i16,
+                    success: Ordering,
+                    failure: Ordering,
+                ) -> Result<i16, i16> {
+                    let observed = __busty_atomic_compare_exchange_i16(self, current, new, success);
+                    if observed == current {
+                        Result::Ok(observed)
+                    } else {
+                        Result::Err(observed)
+                    }
+                }
+            }
+
+            /// `AtomicU32`: one `u32`, which is what rustc's is — width 4 bytes,
+            /// alignment 4. `new`, `load`, `store`, `fetch_add`, `fetch_sub` and
+            /// `compare_exchange` are built; `swap` is not declared, which is the same
+            /// gap every other width here has and reads as `no method named swap`.
+            pub struct AtomicU32 {
+                v: u32,
+            }
+
+            impl AtomicU32 {
+                pub fn new(value: u32) -> AtomicU32 {
+                    AtomicU32 { v: value }
+                }
+
+                pub fn load(&self, order: Ordering) -> u32 {
+                    __busty_atomic_load_u32(self, order)
+                }
+
+                pub fn store(&self, value: u32, order: Ordering) {
+                    __busty_atomic_store_u32(self, value, order)
+                }
+
+                pub fn fetch_add(&self, value: u32, order: Ordering) -> u32 {
+                    __busty_atomic_add_u32(self, value, order)
+                }
+
+                pub fn fetch_sub(&self, value: u32, order: Ordering) -> u32 {
+                    __busty_atomic_sub_u32(self, value, order)
+                }
+
+                pub fn compare_exchange(
+                    &self,
+                    current: u32,
+                    new: u32,
+                    success: Ordering,
+                    failure: Ordering,
+                ) -> Result<u32, u32> {
+                    let observed = __busty_atomic_compare_exchange_u32(self, current, new, success);
+                    if observed == current {
+                        Result::Ok(observed)
+                    } else {
+                        Result::Err(observed)
+                    }
+                }
+            }
+
+            /// `AtomicI32`: one `i32`, which is what rustc's is — width 4 bytes,
+            /// alignment 4. `new`, `load`, `store`, `fetch_add`, `fetch_sub` and
+            /// `compare_exchange` are built; `swap` is not declared, which is the same
+            /// gap every other width here has and reads as `no method named swap`.
+            pub struct AtomicI32 {
+                v: i32,
+            }
+
+            impl AtomicI32 {
+                pub fn new(value: i32) -> AtomicI32 {
+                    AtomicI32 { v: value }
+                }
+
+                pub fn load(&self, order: Ordering) -> i32 {
+                    __busty_atomic_load_i32(self, order)
+                }
+
+                pub fn store(&self, value: i32, order: Ordering) {
+                    __busty_atomic_store_i32(self, value, order)
+                }
+
+                pub fn fetch_add(&self, value: i32, order: Ordering) -> i32 {
+                    __busty_atomic_add_i32(self, value, order)
+                }
+
+                pub fn fetch_sub(&self, value: i32, order: Ordering) -> i32 {
+                    __busty_atomic_sub_i32(self, value, order)
+                }
+
+                pub fn compare_exchange(
+                    &self,
+                    current: i32,
+                    new: i32,
+                    success: Ordering,
+                    failure: Ordering,
+                ) -> Result<i32, i32> {
+                    let observed = __busty_atomic_compare_exchange_i32(self, current, new, success);
+                    if observed == current {
+                        Result::Ok(observed)
+                    } else {
+                        Result::Err(observed)
+                    }
+                }
+            }
+
             fn __busty_atomic_load_bool(a: &AtomicBool, order: Ordering) -> bool {
                 loop {}
             }
@@ -458,6 +728,151 @@ pub mod std {
                 new: i64,
                 order: Ordering,
             ) -> i64 {
+                loop {}
+            }
+
+            fn __busty_atomic_load_u8(a: &AtomicU8, order: Ordering) -> u8 {
+                loop {}
+            }
+
+            fn __busty_atomic_store_u8(a: &AtomicU8, value: u8, order: Ordering) {
+                loop {}
+            }
+
+            fn __busty_atomic_add_u8(a: &AtomicU8, value: u8, order: Ordering) -> u8 {
+                loop {}
+            }
+
+            fn __busty_atomic_sub_u8(a: &AtomicU8, value: u8, order: Ordering) -> u8 {
+                loop {}
+            }
+
+            fn __busty_atomic_compare_exchange_u8(
+                a: &AtomicU8,
+                current: u8,
+                new: u8,
+                order: Ordering,
+            ) -> u8 {
+                loop {}
+            }
+            fn __busty_atomic_load_i8(a: &AtomicI8, order: Ordering) -> i8 {
+                loop {}
+            }
+
+            fn __busty_atomic_store_i8(a: &AtomicI8, value: i8, order: Ordering) {
+                loop {}
+            }
+
+            fn __busty_atomic_add_i8(a: &AtomicI8, value: i8, order: Ordering) -> i8 {
+                loop {}
+            }
+
+            fn __busty_atomic_sub_i8(a: &AtomicI8, value: i8, order: Ordering) -> i8 {
+                loop {}
+            }
+
+            fn __busty_atomic_compare_exchange_i8(
+                a: &AtomicI8,
+                current: i8,
+                new: i8,
+                order: Ordering,
+            ) -> i8 {
+                loop {}
+            }
+            fn __busty_atomic_load_u16(a: &AtomicU16, order: Ordering) -> u16 {
+                loop {}
+            }
+
+            fn __busty_atomic_store_u16(a: &AtomicU16, value: u16, order: Ordering) {
+                loop {}
+            }
+
+            fn __busty_atomic_add_u16(a: &AtomicU16, value: u16, order: Ordering) -> u16 {
+                loop {}
+            }
+
+            fn __busty_atomic_sub_u16(a: &AtomicU16, value: u16, order: Ordering) -> u16 {
+                loop {}
+            }
+
+            fn __busty_atomic_compare_exchange_u16(
+                a: &AtomicU16,
+                current: u16,
+                new: u16,
+                order: Ordering,
+            ) -> u16 {
+                loop {}
+            }
+            fn __busty_atomic_load_i16(a: &AtomicI16, order: Ordering) -> i16 {
+                loop {}
+            }
+
+            fn __busty_atomic_store_i16(a: &AtomicI16, value: i16, order: Ordering) {
+                loop {}
+            }
+
+            fn __busty_atomic_add_i16(a: &AtomicI16, value: i16, order: Ordering) -> i16 {
+                loop {}
+            }
+
+            fn __busty_atomic_sub_i16(a: &AtomicI16, value: i16, order: Ordering) -> i16 {
+                loop {}
+            }
+
+            fn __busty_atomic_compare_exchange_i16(
+                a: &AtomicI16,
+                current: i16,
+                new: i16,
+                order: Ordering,
+            ) -> i16 {
+                loop {}
+            }
+            fn __busty_atomic_load_u32(a: &AtomicU32, order: Ordering) -> u32 {
+                loop {}
+            }
+
+            fn __busty_atomic_store_u32(a: &AtomicU32, value: u32, order: Ordering) {
+                loop {}
+            }
+
+            fn __busty_atomic_add_u32(a: &AtomicU32, value: u32, order: Ordering) -> u32 {
+                loop {}
+            }
+
+            fn __busty_atomic_sub_u32(a: &AtomicU32, value: u32, order: Ordering) -> u32 {
+                loop {}
+            }
+
+            fn __busty_atomic_compare_exchange_u32(
+                a: &AtomicU32,
+                current: u32,
+                new: u32,
+                order: Ordering,
+            ) -> u32 {
+                loop {}
+            }
+            fn __busty_atomic_load_i32(a: &AtomicI32, order: Ordering) -> i32 {
+                loop {}
+            }
+
+            fn __busty_atomic_store_i32(a: &AtomicI32, value: i32, order: Ordering) {
+                loop {}
+            }
+
+            fn __busty_atomic_add_i32(a: &AtomicI32, value: i32, order: Ordering) -> i32 {
+                loop {}
+            }
+
+            fn __busty_atomic_sub_i32(a: &AtomicI32, value: i32, order: Ordering) -> i32 {
+                loop {}
+            }
+
+            fn __busty_atomic_compare_exchange_i32(
+                a: &AtomicI32,
+                current: i32,
+                new: i32,
+                order: Ordering,
+            ) -> i32 {
                 loop {}
             }
         }
@@ -816,6 +1231,7 @@ pub mod std {
 
 
 
+
 "#),
     // always
     ("", r#"    pub mod result {
@@ -950,8 +1366,36 @@ pub mod std {
             p: __ptr<u8>,
         }
 
+        /// `btree_map::Entry`, rustc's two variants over the block-and-key payload
+        /// `BTreeEntry` carries, so the shapes are one model with a tag rather
+        /// than two models. `Vacant` is the first variant and therefore tag 0,
+        /// `Occupied` tag 1 — the value `busty-codegen` writes comes from
+        /// `busty_btree_contains`, so the discriminant is a fact about the table
+        /// rather than a guess at the call site, and both payload slots are
+        /// written by the same instruction sequence.
+        ///
+        /// The payload structs are declared before the enum that names them: a
+        /// prelude item whose field names a type declared *below* it registers no
+        /// layout, and every instantiation is then refused as "declared without a
+        /// layout this build can build". That is the order this needs, not a
+        /// property of the module it sits in.
         pub mod btree_map {
             pub use crate::std::collections::BTreeEntry;
+
+            pub struct VacantEntry<K, V> {
+                map: __ptr<u8>,
+                key: K,
+            }
+
+            pub struct OccupiedEntry<K, V> {
+                map: __ptr<u8>,
+                key: K,
+            }
+
+            pub enum Entry<K, V> {
+                Vacant(VacantEntry<K, V>),
+                Occupied(OccupiedEntry<K, V>),
+            }
         }
 
         /// `std::collections::LinkedList`: order is the type's definition, so the
@@ -1290,6 +1734,9 @@ pub mod std {
             Other,
             /// `ENOTEMPTY`: `rmdir` on a directory that still holds entries.
             DirectoryNotEmpty,
+            /// `WriteZero`: `Write::write_all` answered by a writer that takes no
+            /// bytes, which is rustc's own error for one that cannot progress.
+            WriteZero,
         }
 
         impl PartialEq for ErrorKind {
@@ -1313,6 +1760,7 @@ pub mod std {
                     ErrorKind::InvalidInput => 5,
                     ErrorKind::Other => 6,
                     ErrorKind::DirectoryNotEmpty => 7,
+                    ErrorKind::WriteZero => 8,
                 }
             }
         }
@@ -1326,6 +1774,12 @@ pub mod std {
         }
 
         impl Error {
+            /// The error a writer that accepts no bytes answers: rustc's
+            /// `ErrorKind::WriteZero`, with no `errno` behind it.
+            pub fn write_zero() -> Error {
+                Error { code: ErrorKind::WriteZero.code(), raw: 0 }
+            }
+
             pub fn kind(&self) -> ErrorKind {
                 loop {}
             }
@@ -1347,7 +1801,9 @@ pub mod std {
         impl Display for Error {
             pub fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
                 match self.raw == 0 {
-                    true => f.write_str(kind_name(self.kind())),
+                    true => {
+                        f.write_str(kind_name(self.kind()));
+                    }
                     false => {
                         f.write_str(__busty_strerror(self.raw));
                         f.write_str(" (os error ");
@@ -1369,6 +1825,7 @@ pub mod std {
                 ErrorKind::InvalidInput => "invalid input parameter",
                 ErrorKind::Other => "uncategorized error",
                 ErrorKind::DirectoryNotEmpty => "directory not empty",
+                ErrorKind::WriteZero => "failed to write whole buffer",
             }
         }
 
@@ -1398,6 +1855,66 @@ pub mod std {
 
         pub trait Write {
             fn write(&mut self, buf: &[u8]) -> Result<usize>;
+
+            /// rustc's trait declares `flush` and every impl must answer it; the
+            /// build's `write_all`, which rustc provides from `write`, is the
+            /// method this trait carries beyond them.
+            fn flush(&mut self) -> Result<()>;
+        }
+
+        /// `Write::write_all`, which rustc provides from `write`: the buffer is
+        /// taken a run at a time until it is empty, and a writer that accepts
+        /// nothing is `WriteZero`. This build has no provided methods, so the
+        /// checker lowers `write_all` on a `dyn Write` receiver to this call.
+        pub fn write_all(w: &mut dyn Write, buf: &[u8]) -> Result<()> {
+            let mut rest: &[u8] = buf;
+            let mut out = Ok(());
+            loop {
+                if rest.len() == 0 {
+                    break;
+                }
+                match w.write(rest) {
+                    Ok(n) => {
+                        if n == 0 {
+                            out = Err(Error::write_zero());
+                            break;
+                        }
+                        rest = &rest[n..];
+                    }
+                    Err(error) => {
+                        out = Err(error);
+                        break;
+                    }
+                }
+            }
+            out
+        }
+
+        /// The same walk for a concrete writer: `write_all` on a type with its own
+        /// `impl Write`, where the call is the impl's own `write` and no table is
+        /// built.
+        pub fn write_all_of<W: Write>(w: &mut W, buf: &[u8]) -> Result<()> {
+            let mut rest: &[u8] = buf;
+            let mut out = Ok(());
+            loop {
+                if rest.len() == 0 {
+                    break;
+                }
+                match w.write(rest) {
+                    Ok(n) => {
+                        if n == 0 {
+                            out = Err(Error::write_zero());
+                            break;
+                        }
+                        rest = &rest[n..];
+                    }
+                    Err(error) => {
+                        out = Err(error);
+                        break;
+                    }
+                }
+            }
+            out
         }
 
         pub trait Seek {
@@ -1439,6 +1956,10 @@ pub mod std {
 
         impl Write for File {
             pub fn write(&mut self, buf: &[u8]) -> Result<usize, Error> {
+                loop {}
+            }
+
+            pub fn flush(&mut self) -> Result<(), Error> {
                 loop {}
             }
         }
@@ -1606,8 +2127,12 @@ pub mod std {
         impl Debug for VarError {
             pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
                 match self.missing() {
-                    true => f.write_str("NotPresent"),
-                    false => f.write_str("NotUnicode(..)"),
+                    true => {
+                        f.write_str("NotPresent");
+                    }
+                    false => {
+                        f.write_str("NotUnicode(..)");
+                    }
                 }
                 fmt::Result::Ok(())
             }
@@ -1616,8 +2141,12 @@ pub mod std {
         impl Display for VarError {
             pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
                 match self.missing() {
-                    true => f.write_str("environment variable not found"),
-                    false => f.write_str("environment variable was not valid unicode: .."),
+                    true => {
+                        f.write_str("environment variable not found");
+                    }
+                    false => {
+                        f.write_str("environment variable was not valid unicode: ..");
+                    }
                 }
                 fmt::Result::Ok(())
             }
@@ -2923,6 +3452,115 @@ pub mod time {
     fn __busty_duration_not_built<T>() -> T {
         loop {}
     }
+
+    /// `core::time::SystemTime`: a reading of the machine's clock. rustc's is its
+    /// inner `Timespec` — 16 bytes, a `Duration` here — and the surface a crate
+    /// reaches is the epoch constant, the distance between two readings, and an
+    /// addition that answers `None` rather than wrapping.
+    ///
+    /// **No call here reads the clock.** `now`, `elapsed` and `checked_sub` are
+    /// declared and refused by name: a clock this build cannot read is not a number
+    /// to invent, and a program that met a made-up reading would be a program built
+    /// from an answer rustc never gives.
+    pub struct SystemTime {
+        dur: Duration,
+    }
+
+    pub const UNIX_EPOCH: SystemTime = SystemTime { dur: Duration::ZERO };
+
+    /// What `duration_since` answers when its argument is later than the receiver.
+    /// rustc's carries the negative offset; this carries the distance, which is the
+    /// only part a program can read back through `duration`.
+    pub struct SystemTimeError {
+        dur: Duration,
+    }
+
+    impl SystemTimeError {
+        pub fn duration(&self) -> Duration {
+            self.dur
+        }
+    }
+
+    impl SystemTime {
+        /// rustc's `SystemTime::UNIX_EPOCH`, the same value the module-level
+        /// `UNIX_EPOCH` re-exports: a crate writes whichever of the two spellings.
+        pub const UNIX_EPOCH: SystemTime = SystemTime { dur: Duration::ZERO };
+
+        pub fn duration_since(&self, earlier: SystemTime) -> Result<Duration, SystemTimeError> {
+            if self.dur.secs < earlier.dur.secs
+                || (self.dur.secs == earlier.dur.secs && self.dur.nanos < earlier.dur.nanos)
+            {
+                return Err(SystemTimeError { dur: time_between_below(earlier.dur, self.dur) });
+            }
+            Ok(time_between_below(self.dur, earlier.dur))
+        }
+
+        pub fn checked_add(&self, dur: Duration) -> Option<SystemTime> {
+            // The overflow question asked before any add can wrap: `u64::MAX` minus
+            // a `u64` cannot underflow, and the carry is the only other way past it.
+            if dur.secs > u64::MAX - self.dur.secs {
+                return None;
+            }
+            let secs = self.dur.secs + dur.secs;
+            let nanos = self.dur.nanos + dur.nanos;
+            if nanos < 1_000_000_000 {
+                return Some(SystemTime { dur: Duration { secs, nanos } });
+            }
+            if secs == u64::MAX {
+                return None;
+            }
+            Some(SystemTime { dur: Duration { secs: secs + 1, nanos: nanos - 1_000_000_000 } })
+        }
+
+        pub fn now() -> SystemTime {
+            __busty_duration_not_built()
+        }
+
+        pub fn elapsed(&self) -> Result<Duration, SystemTimeError> {
+            __busty_duration_not_built()
+        }
+
+        pub fn checked_sub(&self, dur: Duration) -> Option<SystemTime> {
+            __busty_duration_not_built()
+        }
+    }
+
+    impl PartialEq for SystemTime {
+        pub fn eq(&self, other: &SystemTime) -> bool {
+            self.dur == other.dur
+        }
+        pub fn ne(&self, other: &SystemTime) -> bool {
+            self.dur != other.dur
+        }
+    }
+
+    impl Eq for SystemTime {}
+
+    impl PartialOrd for SystemTime {
+        pub fn lt(&self, other: &SystemTime) -> bool {
+            self.dur < other.dur
+        }
+        pub fn le(&self, other: &SystemTime) -> bool {
+            self.dur <= other.dur
+        }
+        pub fn gt(&self, other: &SystemTime) -> bool {
+            self.dur > other.dur
+        }
+        pub fn ge(&self, other: &SystemTime) -> bool {
+            self.dur >= other.dur
+        }
+    }
+
+    /// The distance from `earlier` to `later`, which the callers only ask for when
+    /// `later` is the later of the two: the borrow is the one a `Duration`
+    /// subtraction needs beyond a `u32` of nanos.
+    fn time_between_below(later: Duration, earlier: Duration) -> Duration {
+        if later.nanos >= earlier.nanos {
+            Duration { secs: later.secs - earlier.secs, nanos: later.nanos - earlier.nanos }
+        } else {
+            Duration { secs: later.secs - earlier.secs - 1, nanos: later.nanos + 1_000_000_000 - earlier.nanos }
+        }
+    }
 }
 "#),
     ("", "}"),
@@ -3104,7 +3742,13 @@ pub fn alloc_modules<'a>(texts: impl Iterator<Item = &'a str>) -> AllocModules {
     let any = |names: &[&str]| names.iter().any(|name| words.contains(name));
     AllocModules {
         sync: any(&["Arc"]),
-        collections: any(&["BTreeMap", "BTreeSet", "LinkedList", "VecDeque"]),
+        // The four tables, and the two names that reach them as modules: a crate
+        // that writes `use alloc::collections::btree_map;` and no table name is
+        // still asking for the module, and serde_json's `map.rs:29` imports both
+        // the module and the table. A miss here refuses the import with "`alloc`
+        // ships as a module and its items are not built yet", which names the
+        // wrong module and hides that the mirror was simply not spliced.
+        collections: any(&["BTreeMap", "BTreeSet", "LinkedList", "VecDeque", "collections", "btree_map"]),
         ffi: any(&["CString"]),
     }
 }
@@ -3431,6 +4075,22 @@ pub fn classify(
         ] {
             if let Some(def) = res.method(cstring, name).map(|method| method.def) {
                 not_built.push((def, "CString", name, why));
+            }
+        }
+    }
+    // `SystemTime`'s clock reads. The surface a crate reaches is the shape and the
+    // distance between two readings; anything that would have to ask the machine
+    // what time it is refuses by name, because a made-up reading is a program built
+    // from an answer rustc never gives.
+    let system_time = spliced("time").ok().flatten().map(|time| item(Some(time), "SystemTime", true)).unwrap_or(0);
+    if system_time != 0 {
+        for (name, why) in [
+            ("now", "a reading of the machine's clock, which this build does not take"),
+            ("elapsed", "a reading of the machine's clock, which this build does not take"),
+            ("checked_sub", "a subtraction that can reach before the epoch, which this build does not model"),
+        ] {
+            if let Some(def) = res.method(system_time, name).map(|method| method.def) {
+                not_built.push((def, "SystemTime", name, why));
             }
         }
     }

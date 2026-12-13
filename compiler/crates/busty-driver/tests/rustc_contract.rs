@@ -1111,3 +1111,151 @@ fn a_body_inner_attribute_builds_and_any_other_place_is_still_refused() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `&[3, 9, 4]` where a `&[i64]` is wanted: rustc gives the literal a temporary, borrows
+/// it, and the view of that slot is the slice. The length is the observable, in each
+/// position the shape is written in — and an array of a struct is still refused, because
+/// the slot a temporary borrow takes is never dropped in this build.
+#[test]
+fn an_array_literal_borrowed_where_a_slice_is_wanted() {
+    let dir = scratch("array-slice");
+    let build = |name: &str, source: &str| {
+        std::fs::write(dir.join(format!("{name}.rs")), source).expect("a source file");
+        let output = Command::new(bustc())
+            .current_dir(&dir)
+            .args(["--crate-name", name, "--edition=2024", "--crate-type", "bin", "--emit=link", "-o"])
+            .arg(name)
+            .arg(format!("{name}.rs"))
+            .output()
+            .expect("bustc runs");
+        (output.status.code(), String::from_utf8_lossy(&output.stderr).into_owned())
+    };
+
+    let (code, text) = build(
+        "positions",
+        "fn count(values: &[i64]) -> usize {\n    values.len()\n}\n\nfn main() {\n    let bound: &[i64] = &[3, 9, 4];\n    let filled: &[i64] = &[7; 3];\n    let reals: &[f64] = &[1.5, 2.5];\n    println!(\"{} {} {} {}\", count(&[3, 9, 4]), bound.len(), filled.len(), reals.len());\n}\n",
+    );
+    assert_eq!(code, Some(0), "an array literal borrowed at a slice builds: {text}");
+    let ran = Command::new(dir.join("positions")).output().expect("the produced binary runs");
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), "3 3 3 2\n");
+
+    // A struct that owns nothing is admitted: the question is ownership, not shape.
+    let (code, text) = build(
+        "inert",
+        "struct P {\n    v: u8,\n}\n\nfn count(values: &[P]) -> usize {\n    values.len()\n}\n\nfn main() {\n    println!(\"{}\", count(&[P { v: 7 }]));\n}\n",
+    );
+    assert_eq!(code, Some(0), "an array of inert structs builds: {text}");
+    let ran = Command::new(dir.join("inert")).output().expect("the produced binary runs");
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), "1\n");
+
+    // The array temporaries the widening does not take, named where they are written:
+    // the slot is never dropped, so a container of a heap value would leak instead of
+    // refuse — and the rows ask the container shapes, because a predicate that lists
+    // them is a predicate that misses the next one.
+    for (name, source) in [
+        (
+            "owning_struct",
+            "struct S {\n    v: String,\n}\n\nfn count(values: &[S]) -> usize {\n    values.len()\n}\n\nfn main() {\n    println!(\"{}\", count(&[S { v: String::from(\"a\") }]));\n}\n",
+        ),
+        (
+            "owning_tuple",
+            "fn count(values: &[(String, u8)]) -> usize {\n    values.len()\n}\n\nfn main() {\n    println!(\"{}\", count(&[(String::from(\"a\"), 1u8)]));\n}\n",
+        ),
+        (
+            "owning_box",
+            "fn count(values: &[Box<u8>]) -> usize {\n    values.len()\n}\n\nfn main() {\n    println!(\"{}\", count(&[Box::new(1u8)]));\n}\n",
+        ),
+    ] {
+        let (code, text) = build(name, source);
+        assert_eq!(code, Some(1), "an array of owning elements is refused ({name}): {text}");
+        assert!(text.contains("BUSTY002"), "as an unimplemented shape ({name}): {text}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A vector whose length is read where it was written: the receiver is a value, not a
+/// place, and the statement that built it releases it. The leak is the point — an
+/// unreleased buffer is what `vec![1, 2].len()` loses when only the length is taken —
+/// so the test reads the length, an emptiness and a bound copy, and leaves the
+/// allocation proof to `scripts/experiments`' valgrind battery.
+#[test]
+fn a_vector_temporary_answers_its_length() {
+    let dir = scratch("vec-temp-len");
+    let build = |name: &str, source: &str| {
+        std::fs::write(dir.join(format!("{name}.rs")), source).expect("a source file");
+        let output = Command::new(bustc())
+            .current_dir(&dir)
+            .args(["--crate-name", name, "--edition=2024", "--crate-type", "bin", "--emit=link", "-o"])
+            .arg(name)
+            .arg(format!("{name}.rs"))
+            .output()
+            .expect("bustc runs");
+        (output.status.code(), String::from_utf8_lossy(&output.stderr).into_owned())
+    };
+
+    let (code, text) = build(
+        "lengths",
+        "fn counted(n: i64) -> i64 {\n    println!(\"counted {}\", n);\n    n\n}\n\nfn main() {\n    assert_eq!(vec![1, 2].len(), 2);\n    let bound = vec![1, 2].len();\n    let nested = { vec![1, 2, 3].len() };\n    println!(\"{} {} {} {}\", bound, nested, vec![9].is_empty(), vec![counted(4), counted(5)].len());\n}\n",
+    );
+    assert_eq!(code, Some(0), "a vector temporary answers its length: {text}");
+    let ran = Command::new(dir.join("lengths")).output().expect("the produced binary runs");
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout),
+        "counted 4\ncounted 5\n2 3 false 2\n",
+        "the elements are built in source order and once"
+    );
+
+    // The index of the same temporary is the unit that follows this one, and it builds
+    // there: the row moved rather than disappeared, so what is asserted here is the
+    // element, in `an_index_of_a_temporary_reads_the_element_and_releases_it`.
+    let (code, text) = build("indexed", "fn main() {\n    println!(\"{}\", vec![10, 20, 30][1]);\n}\n");
+    assert_eq!(code, Some(0), "an index into a temporary builds: {text}");
+    let ran = Command::new(dir.join("indexed")).output().expect("the produced binary runs");
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), "20\n");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An index on a value the statement built: `vec![10, 20, 30][1]` and `[10, 20, 30][1]`
+/// take a temporary place for the statement's length, and the statement releases it. The
+/// element an owning sequence holds is still refused — this read copies it, and rustc
+/// agrees (E0507) — so the battery keeps that row beside the two that build.
+#[test]
+fn an_index_of_a_temporary_reads_the_element_and_releases_it() {
+    let dir = scratch("index-temp");
+    let build = |name: &str, source: &str| {
+        std::fs::write(dir.join(format!("{name}.rs")), source).expect("a source file");
+        let output = Command::new(bustc())
+            .current_dir(&dir)
+            .args(["--crate-name", name, "--edition=2024", "--crate-type", "bin", "--emit=link", "-o"])
+            .arg(name)
+            .arg(format!("{name}.rs"))
+            .output()
+            .expect("bustc runs");
+        (output.status.code(), String::from_utf8_lossy(&output.stderr).into_owned())
+    };
+
+    let (code, text) = build(
+        "elements",
+        "fn counted(n: i64) -> i64 {\n    println!(\"counted {}\", n);\n    n\n}\n\nfn main() {\n    assert_eq!(vec![10, 20, 30][1], 20);\n    let array = [10, 20, 30][1];\n    let i = 4;\n    println!(\"{} {} {}\", array, vec![7, 8, 9][i - 3], vec![counted(4), counted(5)][1]);\n}\n",
+    );
+    assert_eq!(code, Some(0), "an index of a temporary builds: {text}");
+    let ran = Command::new(dir.join("elements")).output().expect("the produced binary runs");
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout),
+        "counted 4\ncounted 5\n20 8 5\n",
+        "the elements are built in source order and once"
+    );
+
+    // An element that owns a buffer is not this read's to copy: rustc's E0507 for a
+    // vector, and the same sentence this build already gives a bound vector's index.
+    let (code, text) = build(
+        "owning",
+        "fn main() {\n    println!(\"{}\", vec![String::from(\"a\"), String::from(\"b\")][0]);\n}\n",
+    );
+    assert_eq!(code, Some(1), "an owning element is refused: {text}");
+    assert!(text.contains("E0507"), "with rustc's code: {text}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

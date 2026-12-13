@@ -489,9 +489,12 @@ pub mod core {
             Err(Error),
         }
 
-        pub struct Error {
-            pub code: i64,
-        }
+        /// `core::fmt::Error`: rustc's unit struct, the value `fmt::Result`'s `Err`
+        /// carries and the one a program writes as `fmt::Error`. It was declared
+        /// here with a `code` field no program and no part of the runtime read,
+        /// which left `fmt::Error` unspellable as a value — serde's `custom` for it
+        /// returns exactly that.
+        pub struct Error;
 
         pub struct Formatter {
             pub handle: i64,
@@ -543,6 +546,30 @@ pub mod core {
         impl Display for char {
             fn fmt(&self, f: &mut Formatter) -> Result {
                 f.write_char(*self)
+            }
+        }
+
+        // `fmt::Error` is an error type a program carries around: rustc derives
+        // `Debug`, writes `Display` and implements `std::error::Error` for it, so a
+        // trait whose supertrait is `Error` — every data format's own error trait is
+        // one — can be implemented for it. Its `Display` is rustc's sentence.
+        impl Debug for Error {
+            fn fmt(&self, f: &mut Formatter) -> Result {
+                f.write_str("Error");
+                Result::Ok(())
+            }
+        }
+
+        impl Display for Error {
+            fn fmt(&self, f: &mut Formatter) -> Result {
+                f.write_str("an error occurred when formatting an argument");
+                Result::Ok(())
+            }
+        }
+
+        impl crate::core::error::Error for Error {
+            fn description(&self) -> &str {
+                "an error occurred when formatting an argument"
             }
         }
 
@@ -683,8 +710,13 @@ pub mod core {
             pub fn flush(&mut self) {
                 loop {}
             }
-            pub fn write_str(&mut self, s: &str) {
-                loop {}
+            /// rustc's `Formatter::write_str` answers `fmt::Result`, and every
+            /// `Display`/`Debug` body in the ecosystem ends with it. It is source
+            /// rather than a leaf for that reason: the append is the leaf, and the
+            /// `Ok` is what a body hands back.
+            pub fn write_str(&mut self, s: &str) -> Result {
+                self.append(s.as_bytes());
+                Result::Ok(())
             }
             pub fn write_int(&mut self, v: i64) {
                 loop {}
@@ -1801,13 +1833,18 @@ pub mod core {
         pub use crate::std::option::Option;
     }
 
-    /// `core::sync::atomic`: rustc's defining module for the atomics, of which
-    /// this build models five plus `Ordering` — declared here under `std` for the
-    /// same reason `Result` is. The widths that are not here are named in
-    /// `compiler/corpus/README.md`.
+    /// `core::sync::atomic`: rustc's defining module for the atomics, which this
+    /// build models at every width it has — declared here under `std` for the same
+    /// reason `Result` is. The re-export names each item rather than globbing, so a
+    /// width added under `std` is invisible here until it is written out: the six
+    /// sub-word widths landed without this line and `core::sync::atomic::AtomicU32`
+    /// stayed refused while `std::sync::atomic::AtomicU32` compiled.
     pub mod sync {
         pub mod atomic {
-            pub use crate::std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
+            pub use crate::std::sync::atomic::{
+                AtomicBool, AtomicI16, AtomicI32, AtomicI64, AtomicI8, AtomicIsize, AtomicU16, AtomicU32, AtomicU64,
+                AtomicU8, AtomicUsize, Ordering,
+            };
         }
     }
 
@@ -1877,6 +1914,19 @@ const ALLOC_CRATE_SYNC: &str = r#"
 const ALLOC_CRATE_COLLECTIONS: &str = r#"
     pub mod collections {
         pub use crate::std::collections::{BTreeMap, BTreeSet, LinkedList, VecDeque};
+
+        /// `alloc::collections::btree_map`: the submodule `BTreeMap`'s entry lives in.
+        /// serde_json imports the path itself — `use alloc::collections::{btree_map,
+        /// BTreeMap};`, `src/map.rs:29` — and the four re-exports above do not make
+        /// the module reachable. `Entry` and its two payloads are the std module's
+        /// declarations, re-exported rather than declared again: one enum is the
+        /// tag `busty-codegen` writes for `.entry()` however the program spells the
+        /// path, and serde_json spells it here (`Entry as EntryImpl`, `src/map.rs:289`).
+        /// The iterators are still not built, so a program naming one is refused by
+        /// name rather than answered with a type that is not the one it asked for.
+        pub mod btree_map {
+            pub use crate::std::collections::btree_map::{BTreeEntry, Entry, OccupiedEntry, VacantEntry};
+        }
     }
 
 "#;
@@ -3155,6 +3205,16 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         Some(externs) => externs,
         None => return finish(s, inv, None),
     };
+    // A dependency's `#[macro_export]` macros, handed to expansion before the walk:
+    // `use dep::name;` binds one and the arms of one of `dep`'s macros may invoke
+    // another of its own. This is the crate's whole macro surface, and it is read
+    // from the image rather than from the dependency again.
+    for (krate, index) in &externs.crates {
+        let macros: Vec<(String, String)> = index.macros.iter().map(|mac| (mac.name.clone(), mac.body.clone())).collect();
+        if !macros.is_empty() {
+            s.expansion.import_macros(krate, &macros);
+        }
+    }
     if inv.codegen.incremental.is_some() {
         s.diags.push(busty_diag::Diagnostic::warning(
             None,
@@ -4181,7 +4241,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // 8. Artifacts: metadata, dep-info, and the link.
     if inv.emit.metadata {
         let preludes = s.preludes();
-        let index = metadata_image(inv, &mut s.store, &mut resolution, &preludes, &mut s.diags);
+        let index = metadata_image(inv, &mut s.store, &mut resolution, &preludes, &*s.expansion, &mut s.diags);
         let bytes = busty_meta::write_meta(&index);
         // `lib{stem}.rmeta`, for a binary as much as for a library — that is the
         // name rustc actually writes, and `--print=file-names` does not print it for
@@ -4513,6 +4573,7 @@ fn metadata_image(
     store: &mut Store,
     res: &mut busty_resolve::Resolution,
     preludes: &[FileId],
+    expansion: &dyn busty_syntax::Expand,
     diags: &mut Diags,
 ) -> busty_meta::MetaIndex {
     let prefix = symbol_prefix(inv);
@@ -4855,14 +4916,31 @@ fn metadata_image(
             }
         }
     }
-    // The macros `#[macro_export]` put at the crate root. Only the name: a macro's
-    // tokens are not a type or an item, and nothing here expands another crate's
-    // macro — the record is what lets a dependent's `use dep::m;` be refused as a
-    // macro rather than as a name that does not exist.
+    // The macros `#[macro_export]` put at the crate root, with the arms they expand
+    // with. The body comes from the expander rather than from `res`, which carries
+    // the name and not the tokens, and it is asked for after the whole walk: a
+    // definition written below its use in this file is still one a dependent may
+    // invoke, so the image cannot depend on the order the defining file wrote them
+    // in. A name `res` recorded as exported that the expander has no arms for is
+    // published by name only — a dependent's `use` is then refused with the shape
+    // that stopped it instead of "cannot find", which would claim the crate does
+    // not export a name it does.
+    let bodies: Vec<(String, String)> = expansion.exported_macros();
     for (name, _, exported) in &res.macros {
-        if *exported {
-            index.macros.push(name.clone());
+        if !exported {
+            continue;
         }
+        let body = bodies.iter().find(|(recorded, _)| recorded == name).map(|(_, body)| body.clone());
+        if body.is_none() {
+            diags.push(busty_diag::Diagnostic::warning(
+                None,
+                Span::DUMMY,
+                format!(
+                    "the macro `{name}` is `#[macro_export]`ed and this build could not read its arms, so this crate's metadata image names it without its tokens: a dependent cannot invoke it"
+                ),
+            ));
+        }
+        index.macros.push(busty_meta::MetaMacro { name: name.clone(), body: body.unwrap_or_default() });
     }
     // The public re-exports: an item the crate re-exported answers to the path the
     // `pub use` gave it as well as the module it was written in, and the image lists
@@ -5142,6 +5220,7 @@ fn ty_to_meta(ty: Ty, adt_name: &impl Fn(DefId) -> Option<String>) -> Option<bus
             ElemTy::Float(float) => Some(MetaTy::Primitive(float.name().to_owned())),
             ElemTy::Adt(def) => adt_name(def).map(MetaTy::Adt),
             ElemTy::Str => Some(MetaTy::Str),
+            ElemTy::String => Some(MetaTy::String),
             // A byte-slice payload is written as the slice it is, so a cross-crate
             // `Option<&[u8]>` records as one rather than as an `Option<&str>`.
             ElemTy::Bytes => Some(MetaTy::Slice {
@@ -5165,6 +5244,7 @@ fn ty_to_meta(ty: Ty, adt_name: &impl Fn(DefId) -> Option<String>) -> Option<bus
         Ty::Int(int) => Some(MetaTy::Primitive(int.name().to_owned())),
         Ty::Float(float) => Some(MetaTy::Primitive(float.name().to_owned())),
         Ty::Str => Some(MetaTy::Str),
+        Ty::String => Some(MetaTy::String),
         Ty::Adt(def) => adt_name(def).map(MetaTy::Adt),
         Ty::Ref { def, mutable } => adt_name(def).map(|path| MetaTy::Ref { path, mutable }),
         Ty::Slice { elem: element, mutable } => Some(MetaTy::Slice { elem: Box::new(elem(element)?), mutable }),
@@ -5746,7 +5826,11 @@ fn lower(s: &mut Session, items: &mut [ItemTree]) {
             }
             ItemData::Trait(tree) => {
                 // A trait declares names and promises bodies it has none of: the
-                // def row carries its span, and registration reads the tree.
+                // def row carries its span, and registration reads the tree. A
+                // method the declaration *did* give a body is an item like any
+                // other — a def of its own and a body the item pass checks per
+                // instantiation, exactly as a generic function's — because an
+                // impl may leave it out and the call then runs this body.
                 let name = s.store.intern_str(&tree.name);
                 let def = s.store.add_def(DefRow {
                     span_lo: item.span.lo,
@@ -5757,6 +5841,36 @@ fn lower(s: &mut Session, items: &mut [ItemTree]) {
                     parent: 0,
                 });
                 s.store.push_hir(HirNode { kind: hir_kind::OTHER_ITEM, span: item.span, def });
+                for method in &mut tree.methods {
+                    if !method.has_default {
+                        continue;
+                    }
+                    let name = s.store.intern_str(&method.f.name);
+                    let method_def = s.store.add_def(DefRow {
+                        span_lo: method.f.name_span.lo,
+                        file: method.f.name_span.file,
+                        name,
+                        kind: def_kind::METHOD,
+                        sig: sig_bits(&method.f),
+                        parent: def,
+                    });
+                    s.store.push_hir(HirNode { kind: hir_kind::FN_ITEM, span: item.span, def: method_def });
+                    let mut params = Vec::with_capacity(method.f.params.len() + 1);
+                    if method.f.receiver.is_some() {
+                        params.push(ParamName {
+                            name: "self".to_owned(),
+                            mutable: true,
+                            span: method.f.receiver.map(|receiver| receiver.span).unwrap_or(item.span),
+                        });
+                    }
+                    params.extend(method.f.params.iter().map(|param| ParamName {
+                        name: param.name.clone(),
+                        mutable: param.mutable,
+                        span: param.span,
+                    }));
+                    let scope = item.scope.clone();
+                    lower_body(s, method_def, &mut method.f, params, scope);
+                }
             }
             ItemData::Impl(tree) => {
                 // One row for the block, then one def and one body per method:

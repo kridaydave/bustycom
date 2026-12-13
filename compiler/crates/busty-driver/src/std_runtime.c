@@ -1264,6 +1264,115 @@ const char *busty_str_replace(
     return out;
 }
 
+/* `[T] == [T]`: the lengths first, then every element compared by its kind —
+ * `0` the element's own bytes (a number, a `bool`, a `char`), `1` text (the
+ * pair of words a `&str` is and the head of a `String`), `2` an `f64` and `3`
+ * an `f32`. Floats compare with C's `==`, which is IEEE's: a `NaN` is unequal
+ * to itself and the two zeroes are equal, exactly as rustc's `PartialEq` is. */
+int busty_vec_eq(
+    const char *a,
+    size_t a_len,
+    const char *b,
+    size_t b_len,
+    size_t stride,
+    size_t kind
+) {
+    if (a_len != b_len) {
+        return 0;
+    }
+    for (size_t i = 0; i < a_len; i++) {
+        const char *ea = a + i * stride;
+        const char *eb = b + i * stride;
+        if (kind == 1) {
+            const char *da;
+            const char *db;
+            size_t la;
+            size_t lb;
+            memcpy(&da, ea, sizeof da);
+            memcpy(&db, eb, sizeof db);
+            memcpy(&la, ea + sizeof da, sizeof la);
+            memcpy(&lb, eb + sizeof db, sizeof lb);
+            if (la != lb) {
+                return 0;
+            }
+            if (la != 0 && memcmp(da, db, la) != 0) {
+                return 0;
+            }
+        } else if (kind == 2) {
+            double va;
+            double vb;
+            memcpy(&va, ea, sizeof va);
+            memcpy(&vb, eb, sizeof vb);
+            if (!(va == vb)) {
+                return 0;
+            }
+        } else if (kind == 3) {
+            float va;
+            float vb;
+            memcpy(&va, ea, sizeof va);
+            memcpy(&vb, eb, sizeof vb);
+            if (!(va == vb)) {
+                return 0;
+            }
+        } else if (memcmp(ea, eb, stride) != 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* `[T]::join(sep)` over text elements: every element's first two words are its
+ * bytes and their count — a `&str`'s pair, and the head of a `String`'s three —
+ * so one loop over the stride builds the answer. `count` elements sit at
+ * `items`, `stride` bytes apart, and the separator is written between them.
+ * The buffer is the allocator's, and `*out_len`/`*out_cap` are its own; no
+ * elements are allocated, so the answer owns nothing its elements do. */
+const char *busty_str_join(
+    const char *items,
+    size_t count,
+    size_t stride,
+    const char *sep,
+    size_t sep_len,
+    size_t *out_len,
+    size_t *out_cap
+) {
+    size_t total = 0;
+    for (size_t i = 0; i < count; i++) {
+        size_t len;
+        memcpy(&len, items + i * stride + sizeof(const char *), sizeof len);
+        total += len;
+        if (i + 1 < count) {
+            total += sep_len;
+        }
+    }
+    if (total == 0) {
+        *out_len = 0;
+        *out_cap = 0;
+        return NULL;
+    }
+    char *out = (char *)busty_std_alloc(total);
+    size_t written = 0;
+    for (size_t i = 0; i < count; i++) {
+        const char *data;
+        size_t len;
+        memcpy(&data, items + i * stride, sizeof data);
+        memcpy(&len, items + i * stride + sizeof data, sizeof len);
+        if (len != 0) {
+            memcpy(out + written, data, len);
+            written += len;
+        }
+        if (i + 1 < count) {
+            if (sep_len != 0) {
+                memcpy(out + written, sep, sep_len);
+                written += sep_len;
+            }
+        }
+    }
+    *out_len = written;
+    *out_cap = written;
+    return out;
+}
+
 /* `str::trim`: the trimmed text's data and length — a view into the input,
  * nothing copied. *out_len receives the length. The whitespace set is ASCII
  * (space, tab, newline, carriage return, vertical tab, form feed), which is
@@ -1572,6 +1681,34 @@ int busty_btree_insert(void *mp, const void *key, const void *value, void *old) 
     }
     m->len++;
     return 0;
+}
+
+/* `entry(k).or_insert(v)`: 1 when the value went in, 0 when the key was already
+ * there. `insert` above replaces a stored value, which is what `BTreeMap::insert`
+ * promises and what `or_insert` must not do — an existing entry keeps the value it
+ * had.
+ *
+ * The key is *not* released on the present path, unlike `insert`'s: the caller
+ * re-probes with it immediately after this returns (`busty_btree_get`), so
+ * releasing it here would hand the lookup a freed buffer. A text key therefore
+ * costs one unreleased copy when the entry already existed, which is a leak this
+ * build accepts rather than a read of freed memory. */
+int busty_btree_insert_absent(void *mp, const void *key, const void *value) {
+    busty_btree *m = (busty_btree *)mp;
+    int found = 0;
+    size_t at = busty_btree_at(m, key, &found);
+    if (found) {
+        return 0;
+    }
+    busty_btree_grow(m, m->len + 1);
+    memmove(m->keys + (at + 1) * m->ksize, m->keys + at * m->ksize, (m->len - at) * m->ksize);
+    memcpy(m->keys + at * m->ksize, key, m->ksize);
+    if (m->vsize != 0) {
+        memmove(m->vals + (at + 1) * m->vsize, m->vals + at * m->vsize, (m->len - at) * m->vsize);
+        memcpy(m->vals + at * m->vsize, value, m->vsize);
+    }
+    m->len++;
+    return 1;
 }
 
 /* The value's address for `key`, or NULL. */

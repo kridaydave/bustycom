@@ -131,7 +131,6 @@ vec_write_in_borrowed_loop.rs	E0502	cannot borrow `v` as mutable because it is a
 vec_capture_write.rs	BUSTY002	a vector reached through a closure's environment
 vec_annotation_not_a_vector.rs	E0308	mismatched types
 vec_zero_sized_element.rs	BUSTY002	a vector of the zero-sized type
-vec_unimplemented_method.rs	BUSTY002	a `Vec` method this build does not implement
 attribute_no_mangle.rs	BUSTY002	#[no_mangle]
 attribute_repr_packed.rs	BUSTY002	#[repr(packed)]
 try_outside_result.rs	E0277	the `?` operator can only be used in a function that returns `Result`
@@ -153,7 +152,6 @@ hashmap_frozen_walk.rs	E0502	cannot borrow `m` as mutable
 hashmap_struct_key.rs	BUSTY002	keyed by `Point`
 hashmap_owned_value.rs	BUSTY002	a value that owns a buffer
 iter_mut_item.rs	BUSTY002	`iter_mut`
-enumerate_item.rs	BUSTY002	a `for` loop over a pair
 next_not_mut.rs	E0596	cannot borrow `over` as mutable
 cfg_unreadable_predicate.rs	BUSTY002	is a predicate this build cannot evaluate
 mem_take_of_struct.rs	BUSTY002	`core::mem::take` of `Counter`
@@ -194,7 +192,7 @@ let_uninit_no_type.rs	E0282	type annotations needed
 let_tuple_pattern.rs	BUSTY002	a binding pattern
 array_len_call.rs	BUSTY002	an array length that is not an integer this build folds
 array_len_associated_in_expr.rs	BUSTY002	is an associated constant, and this build folds one only where the whole length is that path
-if_let_or_chain.rs	BUSTY002	a `let` expression (a let-chain)
+if_let_or_chain.rs	BUSTY002	a `||` operator beside a `let` in a condition
 generic_method_bound.rs	E0277	the trait bound `bool: Integer` is not satisfied
 generic_method_arg_count.rs	E0107	method takes 1 generic argument but 2 generic arguments were supplied
 safe_impl_of_auto_trait.rs	E0200	requires an `unsafe impl` declaration
@@ -250,3 +248,4 @@ negative_literal_pattern.rs	BUSTY002	the integer literal `- 1` is not implemente
 iterator_fold_not_a_place.rs	BUSTY002	`fold` on a `Vec` that is not a place
 sync_rwlock_read_refused.rs	BUSTY002	a call to `RwLock::read`
 sync_rwlock_write_refused.rs	BUSTY002	a call to `RwLock::write`
+system_time_now_refused.rs	BUSTY002	a call to `SystemTime::now`

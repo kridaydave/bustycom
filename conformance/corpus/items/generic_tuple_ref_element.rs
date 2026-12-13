@@ -9,8 +9,9 @@
 // halves of the element path are exercised here: `subst_shape` substitutes the
 // element, `subst_ty` does the same for the *instantiation's* parameter type (a
 // clone whose parameter type still named the template's `T` read the wrong tuple),
-// and `unify_elem` joins two tuple rows so a call's `&(i64, u8)` meets a signature's
-// `&(T, u8)`. `&(U, T)` is the second member, so neither position is special.
+// and `unify_elem`'s own tail unifies the joined types, so a call's `&(i64, u8)`
+// meets a signature's `&(T, u8)`. `&(U, T)` is the second member, so neither
+// position is special.
 // ---
 fn second<T: Copy>(p: &(T, u8)) -> u8 { p.1 }
 fn swap_second<T: Copy, U: Copy>(p: &(U, T)) -> T { p.1 }

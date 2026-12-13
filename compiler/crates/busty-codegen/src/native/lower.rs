@@ -2474,6 +2474,29 @@ fn lower_insert(ctx: &mut FnCtx, dest: &str, ty: &Ty, val: &Operand, iv: &Operan
     let _ = ins_ty;
     Ok(())
 }
+/// The operand width an atomic read-modify-write touches: the pointer's pointee,
+/// never a machine word.
+///
+/// Every one of the three atomic lowerers reads its width from here. They used to
+/// dispatch on `Ty` by hand, and `Ty::I16` was missing from two of them, so a 16-bit
+/// operation silently ran as the 64-bit form: `compare_exchange` compared eight bytes
+/// at a two-byte cell and either stored eight or failed on bytes the program never
+/// wrote (reporting `Ok` and storing nothing), and `fetch_add(1)` on a `u16` at
+/// 0xFFFF carried into the neighbouring cell. An enum rather than a match on `Ty`
+/// because the arms are then exhaustive: a width added later fails to compile here
+/// instead of falling into the widest form.
+#[derive(Clone, Copy)]
+enum AtomicWidth { W8, W16, W32, W64 }
+
+fn atomic_width(ty: &Ty) -> AtomicWidth {
+    match ty {
+        Ty::I1 | Ty::I8 => AtomicWidth::W8,
+        Ty::I16 => AtomicWidth::W16,
+        Ty::I32 => AtomicWidth::W32,
+        _ => AtomicWidth::W64,
+    }
+}
+
 fn lower_atomicrmw(ctx: &mut FnCtx, dest: Option<&str>, op: &str, ptr: &Operand, val_ty: &Ty, val: &Operand) -> Result<(),String> {
     ctx.load_ptr_operand(ptr)?;
     ctx.asm.mov_r64_r64(R11, RAX);
@@ -2482,16 +2505,18 @@ fn lower_atomicrmw(ctx: &mut FnCtx, dest: Option<&str>, op: &str, ptr: &Operand,
     if op=="sub" { ctx.asm.neg_r64(RAX); }
     let m = Mem::Base(R11);
     if op == "xchg" {
-        match val_ty {
-            Ty::I8|Ty::I1 => ctx.asm.lock_xchg_r8_mem(m, RAX),
-            Ty::I32|Ty::I16 => ctx.asm.lock_xchg_r32_mem(m, RAX),
-            _ => ctx.asm.lock_xchg_r64_mem(m, RAX),
+        match atomic_width(val_ty) {
+            AtomicWidth::W8 => ctx.asm.lock_xchg_r8_mem(m, RAX),
+            AtomicWidth::W16 => ctx.asm.lock_xchg_r16_mem(m, RAX),
+            AtomicWidth::W32 => ctx.asm.lock_xchg_r32_mem(m, RAX),
+            AtomicWidth::W64 => ctx.asm.lock_xchg_r64_mem(m, RAX),
         }
     } else {
-        match val_ty {
-            Ty::I8|Ty::I1 => ctx.asm.lock_xadd_r8_mem(m, RAX),
-            Ty::I32 => ctx.asm.lock_xadd_r32_mem(m, RAX),
-            _ => ctx.asm.lock_xadd_r64_mem(m, RAX),
+        match atomic_width(val_ty) {
+            AtomicWidth::W8 => ctx.asm.lock_xadd_r8_mem(m, RAX),
+            AtomicWidth::W16 => ctx.asm.lock_xadd_r16_mem(m, RAX),
+            AtomicWidth::W32 => ctx.asm.lock_xadd_r32_mem(m, RAX),
+            AtomicWidth::W64 => ctx.asm.lock_xadd_r64_mem(m, RAX),
         }
     }
     if let Some(d) = dest { mask_int(ctx,val_ty,RAX); ctx.store_rax_to_slot(d,val_ty); }
@@ -2505,10 +2530,11 @@ fn lower_cmpxchg(ctx: &mut FnCtx, dest: &str, ptr: &Operand, ty: &Ty, cmp: &Oper
     let toff=ctx.slot(tmp.as_str());
     ctx.load_val(cmp, ty);
     ctx.asm.mov_r64_mem(RCX, Mem::BaseDisp(RBP,toff));
-    match ty {
-        Ty::I8|Ty::I1 => ctx.asm.cmpxchg_r8_mem(Mem::Base(R11), RCX),
-        Ty::I32 => ctx.asm.cmpxchg_r32_mem(Mem::Base(R11), RCX),
-        _ => ctx.asm.cmpxchg_r64_mem(Mem::Base(R11), RCX),
+    match atomic_width(ty) {
+        AtomicWidth::W8 => ctx.asm.cmpxchg_r8_mem(Mem::Base(R11), RCX),
+        AtomicWidth::W16 => ctx.asm.cmpxchg_r16_mem(Mem::Base(R11), RCX),
+        AtomicWidth::W32 => ctx.asm.cmpxchg_r32_mem(Mem::Base(R11), RCX),
+        AtomicWidth::W64 => ctx.asm.cmpxchg_r64_mem(Mem::Base(R11), RCX),
     }
     let doff=ctx.slot(dest);
     ctx.asm.mov_mem_r64(Mem::BaseDisp(RBP,doff), RAX);
