@@ -152,3 +152,4 @@ p40_user_iterator	the user-implementable iterator protocol: a struct with its ow
 p_alias_default_param	`type Res<T, E = Boom> = Result<T, E>;` takes its default in a one-argument use, the obvious two-argument use writes it, and a bare `Row` defaults every parameter
 p41_range_value_for	a `for` over a range value held in a local (`r = 0..4`) walks the counter the range names, with the bounds read from two locals as well as written in place
 asm_comment_barrier	an `asm!` block whose template is only a comment, over one `inout(reg)` place — the optimisation barrier `zmij` writes, which the program reads back unchanged
+p42_array_value_for	a `for` over an array by value (`for x in a` binds a copy of each element) and the same array read again through `&`, which prints the numbers the walk left in place

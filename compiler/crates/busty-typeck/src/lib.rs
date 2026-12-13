@@ -14204,6 +14204,147 @@ self.is_place(base)
         Ok(Some(self.check_expr(&desugared, Some(Ty::Unit))?))
     }
 
+    /// `for x in bag` over a container with its own `impl IntoIterator`: the loop is
+    /// the `into_iter` call desugared, and the iterator it answers is walked by the
+    /// user's own `next`. `None` when the container has no such impl at all, so the
+    /// surfaces below see the loop they already handle.
+    fn for_over_into_iterator(
+        &mut self,
+        binding: &Option<(String, Span, bool)>,
+        iter: &ExprTree,
+        body: &BodyTree,
+        span: Span,
+    ) -> Result<Option<TExpr>, ()> {
+        let call = ExprTree {
+            span,
+            kind: ExprKind::MethodCall(Box::new(MethodCallExpr {
+                receiver: Box::new(iter.clone()),
+                name: "into_iter".to_owned(),
+                name_span: span,
+                type_args: Vec::new(),
+                args: Vec::new(),
+            })),
+        };
+        // Both probes roll back: the container's type, and whether the desugared call
+        // resolves. Neither is a diagnostic the program should see — the type decides
+        // which path runs, and the path that runs reports on its own.
+        let mark = self.diags.checkpoint();
+        let saved_moves = self.move_flags();
+        let saved_inits = self.init_flags();
+        let saved_vars = self.vars.clone();
+        let saved_generic = self.generic.clone();
+        let saved_locals = self.locals.len();
+        let typed = self.check_expr(iter, None).map(|value| value.ty);
+        let resolved = self.check_expr(&call, None).is_ok();
+        self.locals.truncate(saved_locals);
+        self.restore_move_flags(&saved_moves);
+        self.restore_init_flags(&saved_inits);
+        self.vars = saved_vars;
+        self.generic = saved_generic;
+        self.diags.rewind(mark);
+        if resolved {
+            return self.for_over_iterator(binding, &call, body, span);
+        }
+        // A container whose only walk is its own `impl IntoIterator`: rustc's prelude
+        // puts the trait in scope, so `bag.into_iter()` resolves with no `use` and the
+        // loop walks. This build declares the trait without the prelude's scope, so
+        // the call does not resolve — refused by name, where the surface below would
+        // say the container is not an iterator, which is not what is missing.
+        let Ok(typed) = typed else { return Ok(None) };
+        let ty = self.representative(typed);
+        if let Some(into_iterator) = self.res.out_of_scope_trait(self.store, ty, "into_iter", self.module) {
+            refusal(
+                self.diags,
+                span,
+                &format!(
+                    "a `for` loop over `{}`, which walks through its own `impl {}` (this build walks `Vec`, arrays, `Option`, ranges and a type with its own `impl Iterator`)",
+                    self.shown(ty),
+                    self.res.trait_name(self.store, into_iterator),
+                ),
+            );
+            return Err(());
+        }
+        Ok(None)
+    }
+
+    /// `for x in o` over an `Option<T>`: rustc's `Option` is an `IntoIterator` of zero
+    /// or one item, and the item is the payload by value — so the loop runs at most
+    /// once, with the payload moved out of the option.
+    fn for_over_option_value(
+        &mut self,
+        binding: &Option<(String, Span, bool)>,
+        value: &TExpr,
+        span: Span,
+    ) -> Result<Option<TExpr>, ()> {
+        let Ty::Option { elem } = self.representative(value.ty) else { return Ok(None) };
+        let vec = TExpr {
+            ty: Ty::Vec { elem },
+            span,
+            kind: TExprKind::OptionIntoIter { option: Box::new(value.clone()) },
+        };
+        let var = self.open_loop_binding(binding, elem.ty(), span, false);
+        Ok(Some(TExpr {
+            ty: Ty::Unit,
+            span,
+            kind: TExprKind::ForVec {
+                var,
+                vec: Box::new(vec),
+                body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false },
+            },
+        }))
+    }
+
+    /// `for x in arr` over an array by value. rustc moves the array and hands the
+    /// loop its elements, so a `Copy` element is the same value either way and the
+    /// loop binds it by value. An element that is not `Copy` would have to be *moved*
+    /// out of the array one at a time, which this build does not do: copying it would
+    /// print the right answer while leaving the array holding the same bytes, which is
+    /// the aliasing a small case cannot see. That shape refuses by name.
+    fn for_over_array_value(
+        &mut self,
+        binding: &Option<(String, Span, bool)>,
+        value: &TExpr,
+        span: Span,
+    ) -> Result<Option<TExpr>, ()> {
+        let Ty::Array { elem, len } = self.representative(value.ty) else { return Ok(None) };
+        let copy = matches!(
+            elem,
+            ElemTy::Bool | ElemTy::Char | ElemTy::Int(_) | ElemTy::Float(_) | ElemTy::IntVar(_) | ElemTy::FloatVar(_)
+        );
+        if !copy {
+            refusal(
+                self.diags,
+                span,
+                &format!(
+                    "a `for` loop over an array by value whose element (`{}`) is not `Copy`: this build moves a vector's elements out, not an array's",
+                    self.shown(elem.ty())
+                ),
+            );
+            return Err(());
+        }
+        let place = match &value.kind {
+            TExprKind::Local(local) => crate::iter::place(*local),
+            TExprKind::Read { place } => place.clone(),
+            _ => return Ok(None),
+        };
+        let slice = TExpr {
+            ty: Ty::Slice { elem, mutable: false },
+            span,
+            kind: TExprKind::MakeSlice { place, mutable: false, elem, len },
+        };
+        let var = self.open_loop_binding(binding, elem.ty(), span, false);
+        Ok(Some(TExpr {
+            ty: Ty::Unit,
+            span,
+            kind: TExprKind::ForSlice {
+                var,
+                slice: Box::new(slice),
+                by_ref: false,
+                body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false },
+            },
+        }))
+    }
+
     /// Whether this expression is a name bound to a reference: its operand type is
     /// the reference's own pointee, so the other side of an operator must not name it.
     fn names_a_reference(&self, expr: &ExprTree) -> bool {
@@ -14561,6 +14702,12 @@ self.is_place(base)
                 }
             }
             _ => {
+                // `for x in bag` where `Bag` has its own `impl IntoIterator`: rustc's
+                // loop is `bag.into_iter()` and then the iterator's own `next`, so the
+                // loop is that call read as an iterator.
+                if let Some(loop_expr) = self.for_over_into_iterator(binding, iter, body, span)? {
+                    return Ok(loop_expr);
+                }
                 // A value of a type with its own `impl Iterator`: the loop is the
                 // user's `next` desugared, before any builtin shape is considered.
                 if let Some(loop_expr) = self.for_over_iterator(binding, iter, body, span)? {
@@ -14571,8 +14718,12 @@ self.is_place(base)
                 // an `Iterator`, so the loop walks the counter the range names — the
                 // same walk `0..4` in the `in` position builds, read out of the
                 // range's own two fields.
-                let range_value = self.for_over_range_value(binding, &slice, span)?;
-                if let Some(walk) = range_value {
+                let value_walk = self.for_over_range_value(binding, &slice, span)?;
+                if let Some(walk) = value_walk {
+                    walk.kind
+                } else if let Some(walk) = self.for_over_option_value(binding, &slice, span)? {
+                    walk.kind
+                } else if let Some(walk) = self.for_over_array_value(binding, &slice, span)? {
                     walk.kind
                 } else if let Some((result, ok, err)) = self.read_dir_result(self.representative(slice.ty)) {
                     // A directory is consumed by its loop, once: the iterator is
