@@ -3584,6 +3584,9 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                 // that wrote them — the expansion the crate-wide pass used to
                 // do while every tree was resident.
                 s.expansion.set_scope(scope);
+                // A deferred body was re-read from a real file, whose directory the
+                // engine already holds by `FileId`; nothing was spliced.
+                s.expansion.set_item_dir(None);
                 match s.expansion.expand_body(&body, &mut s.diags) {
                     Some(expanded) => expanded,
                     None => return finish(s, inv, input_path.as_deref()),
@@ -5710,8 +5713,12 @@ fn walk_items<'a>(items: &'a [ItemTree], visit: &mut impl FnMut(&'a ItemTree)) {
 fn expand_bodies(items: &mut [ItemTree], expansion: &mut dyn Expand, diags: &mut Diags) -> bool {
     let mut ok = true;
     for item in items.iter_mut() {
-        // The item's place is the scope its body's calls resolve in.
+        // The item's place is the scope its body's calls resolve in, and the
+        // directory it was read from is where its own relative paths resolve: an
+        // item spliced out of another file by `include!` carries that file's
+        // directory, because the spliced text keeps the invocation's span.
         expansion.set_scope(item.scope.clone());
+        expansion.set_item_dir(item.dir.as_deref().map(|dir| dir.as_path()));
         match &mut item.data {
             // A deferred body has no tree to expand yet: the item pass
             // re-reads it and expands it there, under this item's scope.
@@ -6456,6 +6463,7 @@ fn materialise_const_fns(s: &mut Session, items: &mut [ItemTree]) -> bool {
             return false;
         };
         s.expansion.set_scope(scope.clone());
+        s.expansion.set_item_dir(None);
         let expanded = s.expansion.expand_body(&body, &mut s.diags);
         match expanded {
             Some(expanded) => {
@@ -7354,6 +7362,7 @@ mod tests {
         let at = Span::new(busty_span::FileId(0), 0, 1);
         let leaf = ItemTree {
             attrs: Default::default(),
+            dir: None,
             span: at,
             kind: busty_syntax::ItemKind::Fn,
             tokens: Default::default(),
@@ -7363,6 +7372,7 @@ mod tests {
         };
         let mut written = ItemTree {
             attrs: Default::default(),
+            dir: None,
             span: at,
             kind: busty_syntax::ItemKind::Mod,
             tokens: Default::default(),
@@ -7389,6 +7399,7 @@ mod tests {
         let at = Span::new(busty_span::FileId(0), 0, 1);
         let produced = ItemTree {
             attrs: Default::default(),
+            dir: None,
             span: at,
             kind: busty_syntax::ItemKind::Union,
             tokens: Default::default(),

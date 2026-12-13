@@ -64,6 +64,17 @@ pub struct ItemTree {
     /// module, so a call is answered from these two and never guessed from a span:
     /// items a macro writes all carry the invocation's span, which cannot order them.
     pub scope: Option<MacroScope>,
+    /// The directory this item was *read from*, when that is not the directory of the
+    /// file its span names. An `include!` splices another file's text into this one,
+    /// and the spliced items keep the invocation's span and `FileId`, so the file they
+    /// came from can be carried nowhere else: a relative `include_str!` in a
+    /// fragment's body names a file beside the *fragment*, while a relative path in
+    /// the including file names one beside the includer. Recording the fragment's
+    /// directory against the file id instead moved the including file's own paths:
+    /// `include!("sub/mods.rs")` then `static S: &str = include_str!("expr.rs")` in
+    /// the crate root printed `sub/expr.rs` with no diagnostic. Shared, because one
+    /// splice's items share one directory.
+    pub dir: Option<std::sync::Arc<std::path::PathBuf>>,
 }
 
 /// Where an item sits: `modules` is the path of the `mod`s around it, and `seq` its
@@ -2434,6 +2445,12 @@ pub trait Expand {
     /// that is never told (a unit test's, `default()`) keeps the package-root
     /// search `resolve_include` documents.
     fn set_crate_root(&mut self, _file: Option<&std::path::Path>) {}
+
+    /// Point the engine at the directory the item whose body it is about to expand
+    /// was read from, when that is not the directory of the file its span names —
+    /// an item spliced out of another file by `include!`, which keeps the
+    /// fragment's own relative paths. `None` for an item written in its own file.
+    fn set_item_dir(&mut self, _dir: Option<&std::path::Path>) {}
 }
 
 /// The v1 front end.
@@ -5518,6 +5535,7 @@ fn item_tree_spans<S: SpanSource>(item: &syn::Item, spans: &S, file: FileId, cfg
     Some(ItemTree {
         span: spans.span_of(item.span(), file),
         scope: None,
+        dir: None,
         kind,
         // Only a `macro_rules!` definition and an item-level macro invocation are
         // ever read as tokens — a matcher needs token trees, and everything else
@@ -8193,6 +8211,10 @@ pub struct BuiltinExpansion {
     /// relative `include!` written in the root resolves beside it as it does in
     /// any other file. `None` when the caller never named the file.
     root: Option<std::path::PathBuf>,
+    /// The directory of the file the item whose body is being expanded was read
+    /// from, when that is not the directory of its span's file: the driver sets it
+    /// from [`ItemTree::dir`] for each item it hands over.
+    item_dir: Option<std::sync::Arc<std::path::PathBuf>>,
 }
 
 /// The most invocations one *crate* may expand. One engine serves the whole item
@@ -8565,9 +8587,13 @@ impl BuiltinExpansion {
             }
         };
         let origin = format!("`include!(\"{path}\")`");
+        let dir = std::sync::Arc::new(included_dir(&resolved).to_path_buf());
         let mut made = Vec::new();
         for mut entry in items {
             entry.origin = Some(origin.clone());
+            // The spliced text keeps the invocation's span, so this is the only
+            // record that its own relative paths name files beside the fragment.
+            entry.dir = Some(std::sync::Arc::clone(&dir));
             made.push(entry);
         }
         Some((made, resolved))
@@ -8755,10 +8781,7 @@ impl BuiltinExpansion {
                     &self.cfg,
                     *from_expansion,
                     expr.span,
-                    self.file_dirs
-                        .get(&expr.span.file)
-                        .map(|dir| dir.as_path())
-                        .or(self.root.as_deref()),
+                    self.span_dir(expr.span),
                     diags,
                 ) {
                     Some(kind) => keep(kind),
@@ -9029,6 +9052,18 @@ impl BuiltinExpansion {
         vec![StmtTree { span: call.span, form: StmtForm::Expr(self.expr(call, diags, failed, depth)) }]
     }
 
+    /// The directory a relative path written at `at` resolves in: the directory of
+    /// the file the item being expanded was *read from* when `include!` spliced it
+    /// out of another file, then the directory recorded for the span's file, then
+    /// the crate root's.
+    fn span_dir(&self, at: Span) -> Option<&std::path::Path> {
+        self.item_dir
+            .as_deref()
+            .map(|dir| dir.as_path())
+            .or_else(|| self.file_dirs.get(&at.file).map(|dir| dir.as_path()))
+            .or(self.root.as_deref())
+    }
+
     /// Splice a statement-position `include!`: read the file beside the invoking
     /// file, parse its text as a block, and hand back the block's statements. Its
     /// items reach the enclosing block as [`StmtForm::Item`] (the driver hoists
@@ -9063,7 +9098,7 @@ impl BuiltinExpansion {
                 return None;
             }
         };
-        let dir = self.file_dirs.get(&at.file).map(|dir| dir.as_path()).or(self.root.as_deref());
+        let dir = self.span_dir(at);
         let resolved = match resolve_include(&path, dir) {
             Ok(resolved) => resolved,
             Err(reason) => {
@@ -9313,7 +9348,12 @@ impl BuiltinExpansion {
         // whose body/expression is expanded in a later pass still resolves its
         // relative path beside the file that wrote it.
         if let (Some(d), Some(first)) = (dir, items.first()) {
-            self.file_dirs.entry(first.span.file).or_insert_with(|| d.to_path_buf());
+            // A spliced list shares the *includer's* file, so recording `dir`
+            // against that id would point the includer's own bodies at the
+            // fragment's directory. A fragment's items carry their own directory.
+            if first.dir.is_none() {
+                self.file_dirs.entry(first.span.file).or_insert_with(|| d.to_path_buf());
+            }
         }
         let mut at = 0usize;
         while at < items.len() {
@@ -9546,6 +9586,10 @@ impl Expand for BuiltinExpansion {
 
     fn set_crate_root(&mut self, file: Option<&std::path::Path>) {
         self.root = file.and_then(std::path::Path::parent).map(std::path::Path::to_path_buf);
+    }
+
+    fn set_item_dir(&mut self, dir: Option<&std::path::Path>) {
+        self.item_dir = dir.map(|dir| std::sync::Arc::new(dir.to_path_buf()));
     }
 
     fn expand_body(&mut self, body: &BodyTree, diags: &mut Diags) -> Option<BodyTree> {
@@ -9989,6 +10033,13 @@ fn fold_value(tokens: &proc_macro2::TokenStream) -> LiteralMacro {
 /// cannot make, so it is refused by name rather than resolved from a guess. The
 /// fallback never applies to a file whose directory the walk knows, and a driver
 /// always names the root, so it is the shape a caller without paths gets.
+/// The directory a spliced file's own relative paths resolve in: the included
+/// file's parent, or the current directory when the path carries none.
+#[cfg(feature = "syn-frontend")]
+fn included_dir(path: &std::path::Path) -> &std::path::Path {
+    path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."))
+}
+
 #[cfg(feature = "syn-frontend")]
 fn resolve_include(path: &str, dir: Option<&std::path::Path>) -> Result<std::path::PathBuf, String> {
     let written = std::path::Path::new(path);
@@ -11135,6 +11186,7 @@ mod tests {
                             data: ItemData::Fn(FnTree { body, ..f.clone() }),
                             origin: item.origin.clone(),
                             scope: item.scope.clone(),
+                            dir: item.dir.clone(),
                         });
                     }
                 }
