@@ -36,14 +36,20 @@ on:
         required: false
 
 concurrency:
-  # One writer at a time, and no cancellation. Keyed on the sha it measured, a busy
-  # landing night started a self-building writer per cancelled push -- four were queued or
-  # running at 10:18Z, fifteen minutes each, all writing to the same pull request. One
-  # group serialises them and GitHub keeps exactly one pending run per group: a newer
-  # trigger replaces the *pending* one and the newest tree is therefore always the one
-  # measured, while a measurement already running is never discarded. Skipping a run whose
-  # sha master had moved past was the other candidate and it can starve exactly like the
-  # behaviour this unit removed; queueing only costs latency and converges.
+  # One writer at a time, and the newest tree wins. Keyed on the sha it measured, a busy
+  # landing night started a self-building writer per cancelled push -- 100 push runs in
+  # 11.5 hours, 90 of them cancelled, each writer ~15 minutes, and eight were queued for
+  # superseded shas when a person looked. One group, not one per sha, is the janitor.
+  #
+  # `cancel-in-progress: false` here does *not* mean "queue without bound". GitHub keeps at
+  # most one `pending` run per group and cancels it when a newer run arrives (`queue:`
+  # defaults to `single`), so the queue is one running plus one pending, the pending one is
+  # always the newest, and the survivor measures whatever master is by then. What it buys
+  # over `cancel-in-progress: true` is the condition that matters: a run already measuring
+  # is never killed mid-flight, so a measurement that is ten minutes deep still reaches its
+  # pull request. The old freeze problem was a *succeeding* run being discarded by the next
+  # landing; a dropped pending run here loses only the wait, because this writer builds the
+  # tree itself and inherits nothing from the run that triggered it.
   group: derive-master
   cancel-in-progress: false
 
