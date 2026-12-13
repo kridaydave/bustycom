@@ -2561,6 +2561,33 @@ impl Builder<'_> {
                         let value = self.lower_expr(receiver)?;
                         let temp = self.temp(receiver.ty);
                         self.assign(temp, Rvalue::Use(value));
+                        // The receiver is a value this statement built, so its
+                        // glue is the statement's: `vec![1, 2].len()` allocates a
+                        // buffer and reads one word of it, and a temporary that
+                        // nothing releases loses those 8 bytes (valgrind's
+                        // "definitely lost"). Registering it on `temps` releases
+                        // it where the statement ends, which is rustc's scope for
+                        // a temporary in an expression statement.
+                        // Only a value the statement built. A read of storage — a local,
+                        // a place, a field, a deref — is a copy of that storage's words,
+                        // and releasing it frees what the storage still owns: `(*a).len()`
+                        // on an `Arc<Vec<u8>>` is a double free without this, and the
+                        // copy's own words are the `Arc`'s business. A shape not listed
+                        // here keeps its temporary unregistered, so the worst it can do
+                        // is hold a buffer a little longer.
+                        let from_storage = matches!(
+                            receiver.kind,
+                            TExprKind::Local(_)
+                                | TExprKind::Read { .. }
+                                | TExprKind::ReadField { .. }
+                                | TExprKind::DerefRead { .. }
+                                | TExprKind::BoxTake { .. }
+                        );
+                        let built = !from_storage;
+                        if built && (owns_something(self.store, receiver.ty) || owns_buffer(receiver.ty) || option_owns(self.store, receiver.ty)) {
+                            self.set_flag(temp, true);
+                            self.temps.push(temp);
+                        }
                         Place { local: temp, projections: Vec::new() }
                     }
                 };
