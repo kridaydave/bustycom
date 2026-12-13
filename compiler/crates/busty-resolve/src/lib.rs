@@ -7402,20 +7402,23 @@ pub fn arch_intrinsic_message(name: &str) -> String {
 
 /// Whether `use <module>::<last>;` names one of the three collection types this
 /// build provides as builtins, in the module that really carries it.
-/// The builtin a written *type path* names, when the path is the one rustc's own
-/// module puts it in: `std::boxed::Box`, `alloc::boxed::Box` and the `Vec` sibling.
-/// [`builtin_type_import`] already answers the `use` spelling of the same names; a
-/// path is that name written at the point of use, and rustc resolves both.
+/// The bare builtin name a written *type path* denotes, when the path is the one
+/// rustc's own module puts it in: `std::boxed::Box`, `alloc::boxed::Box` and the
+/// `Vec` sibling. [`builtin_type_import`] answers the `use` spelling of the same
+/// names; a path is that name written at the point of use, and rustc resolves both.
 /// `memchr`'s `cow.rs` writes `alloc::boxed::Box<[u8]>` as a field.
+///
+/// Every other name is returned unchanged, so a caller compares the answer with the
+/// builtin it wants and writes nothing.
 ///
 /// `String` is absent on purpose: it takes no arguments, so a written path to it is
 /// resolved by a different site, and this rule would claim a spelling it does not
 /// answer.
-fn builtin_path_name(name: &str) -> Option<&'static str> {
+fn bare_builtin(name: &str) -> &str {
     match name {
-        "std::boxed::Box" | "alloc::boxed::Box" | "__busty_alloc_crate::boxed::Box" => Some("Box"),
-        "std::vec::Vec" | "alloc::vec::Vec" | "__busty_alloc_crate::vec::Vec" => Some("Vec"),
-        _ => None,
+        "std::boxed::Box" | "alloc::boxed::Box" | "__busty_alloc_crate::boxed::Box" => "Box",
+        "std::vec::Vec" | "alloc::vec::Vec" | "__busty_alloc_crate::vec::Vec" => "Vec",
+        _ => name,
     }
 }
 
@@ -12114,19 +12117,11 @@ fn ty_of(
                 }
             }
         }
-        // A builtin written as a path (`alloc::boxed::Box<u8>`, `std::vec::Vec<u8>`):
-        // the same name the `use` spelling binds, so it is read as the bare one and
-        // every arm below answers it exactly as it answers `Box<u8>`.
-        TySrc::App { name, args } if builtin_path_name(name).is_some() => {
-            let name = builtin_path_name(name).expect("guarded above").to_owned();
-            let rewritten = TySrc::App { name, args: args.clone() };
-            ty_of(store, res, module, &rewritten, scope, what, span, diags)
-        }
         // `Box<dyn Trait>`: a trait object that owns its value. The object's two
         // words are the allocation's address and its vtable, so a box of one is
         // the same value shape a `&dyn Trait` is and differs only in who releases
         // it — the same distinction `Box<T>` and `&T` already have.
-        TySrc::App { name, args } if name == "Box" && matches!(args.as_slice(), [TySrc::Dyn(_)]) => {
+        TySrc::App { name, args } if bare_builtin(name) == "Box" && matches!(args.as_slice(), [TySrc::Dyn(_)]) => {
             let [TySrc::Dyn(segments)] = args.as_slice() else { unreachable!("guarded above") };
             let def = object_trait(store, res, module, segments, what, span, diags)?;
             Some(Ty::Dyn { def, mutable: false, owned: true })
@@ -12134,7 +12129,7 @@ fn ty_of(
         // `Box<T>`: one heap address owning a `T`. It is a type of the language
         // rather than of a prelude module, so the name is recognised here before a
         // declaration lookup can miss it.
-        TySrc::App { name, args } if name == "Box" => {
+        TySrc::App { name, args } if bare_builtin(name) == "Box" => {
             match args.len() {
                 1 => {}
                 found => {
@@ -12241,7 +12236,7 @@ fn ty_of(
             }
             // `Vec<T>` is built in, beside the array and the slice, and a crate
             // declaring its own `Vec` shadows it the way it shadows a prelude name.
-            if name == "Vec" && res.lookup_type(store, module, name).is_none() {
+            if bare_builtin(name) == "Vec" && res.lookup_type(store, module, name).is_none() {
                 if args.len() != 1 {
                     diags.error(
                         Code::GENERIC_ARGS,
