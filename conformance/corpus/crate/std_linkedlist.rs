@@ -1,11 +1,13 @@
-// kind = "refuse"
-// code = "BUSTY002"
-// stdout = "3\n0 1 2 \n"
+// kind = "pass"
+// stdout = "3\n0 1 2 end\n"
 // exit = 0
 //
-// `std::collections::LinkedList` is not built, and the ordering question is the
-// same one `VecDeque` asks: front to back is defined, so a model that matches
-// this case is honest whatever it is made of.
+// `std::collections::LinkedList` is built as the structure rustc's is — a doubly
+// linked list of separately allocated nodes, with the head, the tail and the length
+// on the value — because order is the type's definition: a model that answered
+// `len` and a walk without holding the order would pass every count and fail every
+// program. Front to back is the order, `push_front` and `push_back` are the two
+// ends, and `push_back` after two pushes reads `0 1 2`.
 // ---
 use std::collections::LinkedList;
 
@@ -18,5 +20,5 @@ fn main() {
     for v in &l {
         print!("{v} ");
     }
-    println!();
+    println!("end");
 }

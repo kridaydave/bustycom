@@ -1,11 +1,14 @@
 // kind = "pass"
-// stdout = "7 3\n"
+// stdout = "7 3 8 1\n"
 // exit = 0
 //
 // The instantiation built inside a generic function rather than at the call: the
 // projection is substituted where the parameter is, so the layout is the one the
-// monomorphised body needs, not the open template's.
+// monomorphised body needs, not the open template's. The two sizes are the claim:
+// eight bytes for the `u64` buffer, one for the `u8`.
 // ---
+use std::mem::size_of;
+
 trait Sealed {
     type Buffer;
 }
@@ -29,5 +32,5 @@ fn mk<T: Sealed>(b: T::Buffer) -> Holder<T> {
 fn main() {
     let a = mk::<u8>(7u64);
     let b = mk::<u32>(3u8);
-    println!("{} {}", a.b, b.b);
+    println!("{} {} {} {}", a.b, b.b, size_of::<Holder<u8>>(), size_of::<Holder<u32>>());
 }
