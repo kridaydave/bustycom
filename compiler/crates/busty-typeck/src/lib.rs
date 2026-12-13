@@ -23097,16 +23097,30 @@ impl Finalize<'_> {
     /// the operation then wraps or traps at run time, which is what this build
     /// does with a value it cannot fold.
     fn lint(&mut self, level: busty_diag::LintLevel, code: Code, span: Span, message: String) {
-        match level {
+        self.lint_with_label(level, code, span, message, String::new())
+    }
+
+    /// [`Checker::lint`] carrying rustc's label as well as its sentence.
+    ///
+    /// rustc puts the file, line and column under the sentence and the operand that
+    /// decided the verdict in the label beside the snippet — `attempt to divide
+    /// `1_i64` by zero`. This build prints no snippet, so a label's text is printed
+    /// as `= label: …`, which is the only place the operand can appear once the
+    /// message itself is rustc's own sentence rather than that sentence plus an
+    /// explanation of it.
+    fn lint_with_label(&mut self, level: busty_diag::LintLevel, code: Code, span: Span, message: String, label: String) {
+        let mut diagnostic = match level {
             busty_diag::LintLevel::Deny | busty_diag::LintLevel::Forbid => {
-                self.diags.error(code, span, message);
                 self.ok = false;
+                busty_diag::Diagnostic::error(code, span, message)
             }
-            busty_diag::LintLevel::Warn => {
-                self.diags.push(busty_diag::Diagnostic::warning(Some(code), span, message))
-            }
-            busty_diag::LintLevel::Allow => {}
+            busty_diag::LintLevel::Warn => busty_diag::Diagnostic::warning(Some(code), span, message),
+            busty_diag::LintLevel::Allow => return,
+        };
+        if let Some(first) = diagnostic.labels.first_mut() {
+            first.message = label;
         }
+        self.diags.push(diagnostic);
     }
 
     /// Whether a block cannot complete: one of its statements cannot complete, or
@@ -23665,23 +23679,42 @@ impl Finalize<'_> {
                             }
                             BinOp::Div | BinOp::Rem => {
                                 let Ty::Int(int) = expr.ty else { unreachable!() };
+                                // rustc's sentence and rustc's label, measured on
+                                // 1.99: the message is the same for every operand and
+                                // the label is where the operand is named.
+                                let panic_sentence = "this operation will panic at runtime".to_owned();
                                 if rhs == 0 {
-                                    self.lint(
+                                    let label = match op {
+                                        BinOp::Rem => format!(
+                                            "attempt to calculate the remainder of `{lhs}_{}` with a divisor of zero",
+                                            int.name()
+                                        ),
+                                        _ => format!("attempt to divide `{lhs}_{}` by zero", int.name()),
+                                    };
+                                    self.lint_with_label(
                                         self.lints.unconditional_panic,
                                         Code::LITERAL_OUT_OF_RANGE,
                                         expr.span,
-                                        "this operation will panic at runtime: a constant is divided by zero".to_owned(),
+                                        panic_sentence,
+                                        label,
                                     );
                                 } else if lhs == int.min() && rhs == -1 {
                                     // The one quotient and remainder that do not
                                     // fit: rustc's `unconditional_panic`, and
                                     // here the CPU's SIGFPE at run time.
-                                    let message = format!(
-                                        "this operation will panic at runtime: `{}::MIN {} -1` overflows",
+                                    let label = format!(
+                                        "attempt to compute `{}::MIN {} -1_{}`, which would overflow",
                                         int.name(),
-                                        op.symbol()
+                                        op.symbol(),
+                                        int.name()
                                     );
-                                    self.lint(self.lints.unconditional_panic, Code::LITERAL_OUT_OF_RANGE, expr.span, message);
+                                    self.lint_with_label(
+                                        self.lints.unconditional_panic,
+                                        Code::LITERAL_OUT_OF_RANGE,
+                                        expr.span,
+                                        panic_sentence,
+                                        label,
+                                    );
                                 }
                             }
                             _ => {}
