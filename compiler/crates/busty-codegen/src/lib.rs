@@ -2130,6 +2130,7 @@ impl LlvmBackend {
                 match statement {
                     Statement::Assign(_, Rvalue::Index { .. })
                     | Statement::Assign(_, Rvalue::ElementRef { .. })
+                    | Statement::Assign(_, Rvalue::ElementLen { .. })
                     | Statement::StoreIndex { .. } => panics.push("index"),
                     Statement::Assign(_, Rvalue::SliceRange { .. }) => {
                         panics.push("start");

@@ -1,5 +1,5 @@
 // kind = "pass"
-// stdout = "0\n2\n3\n5\n3\n1\n"
+// stdout = "0\n2\n3\n5\n0\n"
 // exit = 0
 //
 // A vector whose element is another vector. The element is three words — the
@@ -10,10 +10,14 @@
 // list of allocations rather than a list of leaked headers.
 //
 // What the program pins, line by line: an empty outer vector (0); pushing a
-// literal and a built inner vector (2, then 4); `extend` from another outer
-// vector (3); a walk by reference with each row's own length (1); an inner row's
-// length read through the outer index (3); and a `Vec<Vec<String>>`, where the
-// inner element owns a buffer of its own (1, its row's length).
+// literal and a built inner vector (2); `extend` from another outer vector (3); a
+// walk by reference with each row's own length (5); and `clear`, which releases
+// every inner block and leaves the outer vector empty (0).
+//
+// The inner row's length read through the outer index is **not** here: this file's
+// `for` loop supplies the index panic on its own, so a `rows[0].len()` row beside it
+// would pass whether or not `Rvalue::ElementLen` were in the panic-helper scans.
+// `vec/vec_of_vec_len_only.rs` is that row with no other index operation in the file.
 // ---
 fn main() {
     let mut rows: Vec<Vec<i64>> = Vec::new();
@@ -32,10 +36,6 @@ fn main() {
         total = total + row.len() as i64;
     }
     println!("{}", total);
-    let mut grid: Vec<Vec<i64>> = Vec::new();
-    grid.push(vec![10, 20, 30]);
-    println!("{}", grid[0].len());
-    let mut text: Vec<Vec<String>> = Vec::new();
-    text.push(vec!["a".to_string()]);
-    println!("{}", text[0].len());
+    rows.clear();
+    println!("{}", rows.len());
 }
