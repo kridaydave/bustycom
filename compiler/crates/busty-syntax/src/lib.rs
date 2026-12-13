@@ -11998,13 +11998,18 @@ mod tests {
     /// and reach the checker, which reads a surviving invocation as a bug in this
     /// compiler (`BUSTY001`). Every shape below is one the fragment walk covers,
     /// and a `Macro` node left anywhere in the expanded body is the defect back.
+    /// `matches!`'s scrutinee and `vec!`'s elements are the two a walk over the
+    /// parsed argument list cannot reach.
     #[test]
     fn a_std_macro_inside_a_prelude_macro_is_expanded_before_the_checker_sees_it() {
         let (items, diags) = expand_all(
-            "fn main() {\n\
+            "macro_rules! seven { () => { 7 } }\n\
+             fn main() {\n\
              \x20   assert_eq!(format!(\"{}\", 1 + 1).len(), 1);\n\
              \x20   assert!(matches!(1, 1));\n\
+             \x20   assert!(matches!(seven!(), 7));\n\
              \x20   let v = vec![concat!(\"a\", \"b\")];\n\
+             \x20   let w = vec![seven!(), 2];\n\
              }\n",
         );
         assert!(!diags.has_errors(), "{:?}", diags.items());
