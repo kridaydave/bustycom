@@ -6154,7 +6154,21 @@ fn emit_record_cleanup(
         let address = temps.next();
         ir.push_str(&format!("  %{address} = load ptr, ptr %{slot}\n"));
         if !has_flag {
-            emit_record_release(item, *ty, &format!("%{address}"), None, index, record, record_ty, temps, ir, glues)?;
+            // A temporary a `for` copied its vector into carries no flag and does
+            // carry a cursor: the elements it has already taken are not its own, and
+            // a release that starts at the front would give them a second drop.
+            emit_record_release(
+                item,
+                *ty,
+                &format!("%{address}"),
+                has_cursor.then_some(index),
+                index,
+                record,
+                record_ty,
+                temps,
+                ir,
+                glues,
+            )?;
             ir.push_str(&format!("  br label %{next}\n"));
             continue;
         }
