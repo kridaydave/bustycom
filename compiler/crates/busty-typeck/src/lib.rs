@@ -211,6 +211,12 @@ pub struct CheckedBody {
     /// retries the body once the owner settles rather than compiling this
     /// attempt.
     pub opaque_needed: bool,
+    /// For a `main` whose return type is `Result<(), E>`: the instantiation of
+    /// `std::termination::report` this body's returned value is handed to. Every
+    /// path out of the body returns through it, which is what makes `return` and
+    /// `?` leave the same way the end of the body does — MIR reads this field
+    /// where it terminates a return.
+    pub report: Option<DefId>,
 }
 
 #[derive(Clone, Debug)]
@@ -2347,6 +2353,47 @@ struct CaptureAccess {
     by_ref: bool,
 }
 
+/// The `E` of a `main`'s return type when rustc ends a program with it here:
+/// `Result<(), E>`, the `()` arm of `impl<E: Debug> Termination for Result<(), E>`.
+/// `E`'s own `Debug` bound is the report call's to check, at the `main` that wrote
+/// the type, so this answers only the shape.
+fn result_main(res: &Resolution, ret: Ty) -> Option<Ty> {
+    let Ty::Adt(def) = ret else { return None };
+    match res.builtin_kind(def) {
+        Some((busty_store::BuiltinKind::Result, args)) if args.len() == 2 && matches!(args[0], Ty::Unit) => {
+            Some(args[1])
+        }
+        _ => None,
+    }
+}
+
+/// The prelude routine a `main`'s `Result` is reported through. It is what rustc's
+/// `Termination` is for this build — `Error: {e:?}` on stderr, then exit 1 — and
+/// it lives in the always-spliced surface, so no crate has to name it.
+fn termination_report(store: &Store, res: &Resolution) -> Option<DefId> {
+    let std_mod = res.child_module(store, res.root(), "std")?;
+    let termination = res.child_module(store, std_mod, "termination")?;
+    res.lookup_value(store, termination, "report")
+}
+
+/// rustc's sentence for a `main` return type nothing ends a program with, plus the
+/// two types this build does implement `Termination` for. A `Result` whose payload
+/// is not `()` gets rustc's own bound wording, because that is the arm it names.
+fn invalid_main_return(res: &Resolution, ret: Ty) -> String {
+    let name = res.ty_name(ret);
+    if let Ty::Adt(def) = ret {
+        if let Some((busty_store::BuiltinKind::Result, args)) = res.builtin_kind(def) {
+            if let Some(payload) = args.first().filter(|payload: &&Ty| !matches!(payload, Ty::Unit)) {
+                return format!(
+                    "`main` has invalid return type `{name}`: the trait bound `{}: Termination` is not satisfied, and this build ends a `main` only through `Result<(), E>`",
+                    res.ty_name(*payload)
+                );
+            }
+        }
+    }
+    format!("`main` has invalid return type `{name}`: `main` can only return types that implement `Termination`, and this build implements it for `()` and `Result<(), E>`")
+}
+
 /// Check one body against the complete registration. Returns `None` when the body
 /// is not checkable, with a coded diagnostic: a deferral is an error, never an
 /// acceptance.
@@ -2423,7 +2470,12 @@ pub fn check_body(
     }
 
     // `main`'s shape is rustc's, with rustc's codes: parameters are E0580 and a
-    // return type that is not `()` is E0277.
+    // return type rustc cannot end a program with is E0277. What rustc ends one
+    // with is a `Termination` — in this build the `Result<(), E>` whose payload is
+    // `Debug`, which the body's value is handed to once it is checked:
+    // `std::termination::report` prints `Error: {e:?}` and exits 1, exactly as
+    // rustc's `impl<E: Debug> Termination for Result<(), E>` does.
+    let mut reported = None;
     if res.main == Some(row.owner) {
         if !sig.params.is_empty() {
             diags.error(
@@ -2434,12 +2486,13 @@ pub fn check_body(
             return None;
         }
         if sig.ret != Ty::Unit {
-            diags.error(
-                Code::INVALID_MAIN_RETURN,
-                item_span,
-                format!("`main` has invalid return type `{}`: `main` can only return `()` in this build", res.ty_name(sig.ret)),
-            );
-            return None;
+            match result_main(res, sig.ret) {
+                Some(error) => reported = Some(error),
+                None => {
+                    diags.error(Code::INVALID_MAIN_RETURN, item_span, invalid_main_return(res, sig.ret));
+                    return None;
+                }
+            }
         }
     }
 
@@ -2481,6 +2534,31 @@ pub fn check_body(
     if checker.diags.has_errors() {
         return None;
     }
+    let mut block = block;
+    let mut report = None;
+    if let Some(error) = reported {
+        // What the body produced is what `main` reports: the instantiation is
+        // settled here, and its `E: Debug` bound is checked at the `main` that
+        // wrote the type, the way a call the program wrote would be.
+        let Some(template) = termination_report(checker.store, checker.res) else {
+            checker.diags.error(
+                Code::NOT_BUILT,
+                item_span,
+                "the prelude's `termination::report`, which did not register",
+            );
+            return None;
+        };
+        if !checker.report_broken_bounds(template, &[error], item_span) {
+            return None;
+        }
+        match checker.res.instantiate(&mut *checker.store, template, &[error]) {
+            Some(instance) => report = Some(instance),
+            None => {
+                busty_resolve::report_instantiation_failure(checker.store, checker.res, template, item_span, checker.diags);
+                return None;
+            }
+        }
+    }
     // The signature was read before this body settled an opaque return it
     // owns: the tail unify settled it during the check, so the checked
     // signature now carries the concrete type MIR and codegen lay out.
@@ -2505,6 +2583,7 @@ pub fn check_body(
         block,
         closures: Vec::new(),
         opaque_needed: checker.opaque_needed,
+        report,
     };
     // Everything downstream of here reads concrete types: the inference variables
     // are resolved (with rustc's `i32`/`f64` fallback), every literal is checked
@@ -15923,6 +16002,7 @@ self.is_place(base)
             block: checked_block,
             closures: inner.into_iter().map(|closure| closure.body).collect(),
             opaque_needed: false,
+            report: None,
         };
         // The body is *not* finalised here. Its types are written in the creating
         // body's variable space — `|| n` returns whatever `n` turns out to be — and
