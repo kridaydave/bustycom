@@ -69,6 +69,10 @@ pub mod std {
     /// because a panic here records no caller — the divergence `#[track_caller]`
     /// already carries ("this build's panics carry no caller location").
     pub mod panic {
+        // rustc declares the two unwind markers in `core::panic` and re-exports
+        // them here, so one declaration answers both spellings.
+        pub use crate::core::panic::{RefUnwindSafe, UnwindSafe};
+
         // `catch_unwind`'s leaves, in the `__busty_` kernel: the checkpoint is
         // a `setjmp` the backend emits over a record it lays out; the hook is
         // rustc's `panic_any` shape with no payload a caller can read, because
@@ -835,6 +839,34 @@ pub mod std {
         }
     }
 
+    // `main` returning `Result<(), E>`: rustc ends such a program through
+    // `impl<E: Debug> Termination for Result<(), E>`, which prints `Error: {e:?}`
+    // on stderr and exits 1. The checker wraps the body of the crate's `main` in a
+    // call to `report` below, so the report is checked Rust rather than a shape the
+    // backend writes — and everything it needs (`{:?}`, the exit status) is the
+    // surface a program's own code already uses.
+    pub mod termination {
+        use crate::core::fmt::Debug;
+        use crate::std::result::Result;
+
+        // The same intrinsic `std::process::exit` is: a crate whose `main` returns
+        // a `Result` may never name `process`, and its module is spliced only when
+        // the crate's own text demands it.
+        fn __busty_exit(code: i32) {
+            loop {}
+        }
+
+        pub fn report<E: Debug>(result: Result<(), E>) {
+            match result {
+                Result::Ok(_) => (),
+                Result::Err(error) => {
+                    eprintln!("Error: {:?}", error);
+                    __busty_exit(1)
+                }
+            }
+        }
+    }
+
 "#),
     // collections
     ("collections", r#"    pub mod collections {
@@ -891,6 +923,100 @@ pub mod std {
         pub mod btree_map {
             pub use crate::std::collections::BTreeEntry;
         }
+
+        /// `std::collections::LinkedList`: order is the type's definition, so the
+        /// model is the structure rustc's is — a doubly linked list whose nodes are
+        /// separate allocations, with the head, the tail and the length on the value
+        /// itself (three words, which is rustc's size for it too).
+        ///
+        /// A node is `{ value, next, prev }` with the value first, so a node's
+        /// address is its value's and an iterator's one reference is that address.
+        /// `std_runtime.c` makes and frees the nodes; `busty-codegen`'s `list`
+        /// module is what passes it the width and the alignment a node needs.
+        ///
+        /// What a program can do with one here: `new`, `push_front`, `push_back`,
+        /// `len`, `is_empty`, `clear`, `for item in &list`, and the two pops —
+        /// which the checker answers rather than a body here, because their
+        /// answer is an `Option<T>` and an `Option` of a type parameter is not a
+        /// type this build can name in a declaration.
+        ///
+        /// `insert`, `append` and `split_off` refuse by name: they answer with a
+        /// value this build cannot match rustc on, and a refusal says so where an
+        /// invented answer would not. The rest of rustc's surface is absent and
+        /// named here so the absence is a decision rather than an oversight:
+        /// `front`, `back`, `front_mut`, `back_mut` (`this build cannot spell a
+        /// return type that borrows a type parameter` — the wall `Rc::get_mut`
+        /// meets), `remove` (`Option<T>` again), `retain`/`drain`/`iter_mut` and
+        /// `iter` (a walk this build only writes as `for item in &list`).
+        pub struct LinkedList<T> {
+            head: usize,
+            tail: usize,
+            len: usize,
+        }
+
+        impl<T> LinkedList<T> {
+            /// An empty list: three zero words and no allocation, so `new` is a
+            /// value rather than a call into the runtime.
+            pub fn new() -> Self {
+                LinkedList { head: 0, tail: 0, len: 0 }
+            }
+
+            pub fn push_back(&mut self, value: T) {
+                __busty_list_push_back(self, value)
+            }
+
+            pub fn push_front(&mut self, value: T) {
+                __busty_list_push_front(self, value)
+            }
+
+            pub fn len(&self) -> usize {
+                __busty_list_len(self)
+            }
+
+            pub fn is_empty(&self) -> bool {
+                __busty_list_len(self) == 0
+            }
+
+            /// Every node goes back to the allocator and the list is empty again.
+            /// A second `clear` finds nothing to free, which is what makes reuse
+            /// after one ordinary.
+            pub fn clear(&mut self) {
+                __busty_list_clear(self)
+            }
+
+            pub fn insert(&mut self, index: usize, value: T) {
+                __busty_list_not_built()
+            }
+
+            pub fn append(&mut self, other: &mut LinkedList<T>) {
+                __busty_list_not_built()
+            }
+
+            pub fn split_off(&mut self, at: usize) -> LinkedList<T> {
+                __busty_list_not_built()
+            }
+
+        }
+
+        fn __busty_list_push_back<T>(this: &mut LinkedList<T>, value: T) {
+            loop {}
+        }
+
+        fn __busty_list_push_front<T>(this: &mut LinkedList<T>, value: T) {
+            loop {}
+        }
+
+        fn __busty_list_len<T>(this: &LinkedList<T>) -> usize {
+            loop {}
+        }
+
+        fn __busty_list_clear<T>(this: &mut LinkedList<T>) {
+            loop {}
+        }
+
+        fn __busty_list_not_built<T>() -> T {
+            loop {}
+        }
     }
 
 "#),
@@ -937,6 +1063,12 @@ pub mod std {
 
     pub mod borrow {
         pub use crate::std::alloc::borrow::Cow;
+        /// `std::borrow::ToOwned`: rustc's trait lives in `alloc::borrow` and is
+        /// re-exported here, which is where a crate that writes
+        /// `use std::borrow::ToOwned;` — serde_core does, at `de/impls.rs:1982` —
+        /// reaches it. The trait is declared once, in `alloc::borrow`, so
+        /// `std::borrow::ToOwned` and `alloc::borrow::ToOwned` are one trait.
+        pub use crate::__busty_alloc_crate::borrow::ToOwned;
     }
 
     /// `std::num`: rustc re-exports `core::num` here, and a crate reaches the
@@ -1674,6 +1806,182 @@ pub mod std {
         impl crate::core::hash::Hash for OsStr {
             pub fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) {
                 self.s.as_str().hash(state);
+            }
+        }
+
+        /// An owned C string — `std::ffi::CString`.
+        ///
+        /// **The representation, and where it diverges.** rustc's is a heap
+        /// buffer whose last owned byte is a NUL; this one is a `Vec<u8>` whose
+        /// live bytes are the payload and whose spare capacity holds that NUL,
+        /// written once at construction and never moved, which is what `as_ptr`
+        /// hands a C ABI caller. The payload is what `as_bytes`/`to_bytes` view,
+        /// so no program reads the NUL, and the destructor is the vector's own:
+        /// a `CString` that goes out of scope returns its buffer, which is what
+        /// a loop constructing them proves rather than asserts.
+        ///
+        /// Two surfaces are the checker's rather than this text's: `as_bytes`
+        /// and `to_bytes` answer `&[u8]`, and a slice return is refused at
+        /// registration (`busty_typeck`'s `check_method_call` reads the two off
+        /// the field place, as it already does `OsStr::as_encoded_bytes`). The
+        /// methods below that need a type this build cannot hand out — a `&CStr`,
+        /// a `CString` rebuilt from a raw pointer — are declared and refused by
+        /// name at the call site. `into_boxed_c_str` cannot be declared at all:
+        /// its answer is a `Box<CStr>`, and a `Box` of a type with no size is
+        /// refused where the declaration is written. `as_ptr` answers `*const i8`,
+        /// this target's `c_char`: the alias itself is a `pub type` and this
+        /// build refuses aliases, so a program that spells `c_char` is refused
+        /// before it reaches this type.
+        pub struct CString {
+            bytes: Vec<u8>,
+        }
+
+        /// The bytes `CString::new` refused: the position of the first interior
+        /// NUL and a copy of the bytes it was found in, as rustc's `NulError`
+        /// carries them, because its `Debug` prints both.
+        pub struct NulError {
+            position: usize,
+            bytes: Vec<u8>,
+        }
+
+        impl NulError {
+            /// Where the first interior NUL was: the position `Display` prints.
+            pub fn nul_position(&self) -> usize {
+                self.position
+            }
+        }
+
+        fn __busty_cstring_not_built<T>() -> T {
+            loop {}
+        }
+
+        fn cstring_copy(value: &[u8]) -> Vec<u8> {
+            let mut out: Vec<u8> = Vec::with_capacity(value.len());
+            let mut i = 0;
+            while i < value.len() {
+                out.push(value[i]);
+                i += 1;
+            }
+            out
+        }
+
+        /// The payload as the value it is: the bytes, then the NUL in the spare
+        /// slot `pop` leaves behind. Every constructor goes through here, so the
+        /// terminator cannot be missing from a value a clone or a `new` built.
+        fn cstring_payload(value: &[u8]) -> CString {
+            let mut bytes: Vec<u8> = Vec::with_capacity(value.len() + 1);
+            let mut i = 0;
+            while i < value.len() {
+                bytes.push(value[i]);
+                i += 1;
+            }
+            bytes.push(0);
+            let _ = bytes.pop();
+            CString { bytes }
+        }
+
+        impl CString {
+            /// The bytes a C string holds, refusing a NUL inside them. rustc's
+            /// takes `Into<Vec<u8>>` and keeps the vector; this takes the bytes
+            /// and copies them, and the checker reads a `String`, `&str`, `&[u8]`
+            /// or `Vec<u8>` argument into it at the call site.
+            pub fn new(value: &[u8]) -> Result<CString, NulError> {
+                let mut index = 0;
+                while index < value.len() {
+                    if value[index] == 0 {
+                        return Err(NulError { position: index, bytes: cstring_copy(value) });
+                    }
+                    index += 1;
+                }
+                Ok(cstring_payload(value))
+            }
+
+            /// The address the payload starts at, with the NUL one past its end.
+            /// A caller may keep it as long as the value lives, as in rustc.
+            pub fn as_ptr(&self) -> *const i8 {
+                (&self.bytes[..]).as_ptr() as *const i8
+            }
+
+            /// The payload as an owned vector — a copy, where rustc's hands the
+            /// buffer over: moving the field out of `self` is a shape this build
+            /// miscompiles (a double free at the end of the body).
+            pub fn into_bytes(self) -> Vec<u8> {
+                cstring_copy(&self.bytes[..])
+            }
+
+            /// The buffer handed to the caller, which must give it back — except
+            /// that `from_raw` is the wall this build names instead, so the
+            /// pointer a program takes here is one it has to free itself.
+            pub fn into_raw(self) -> *mut i8 {
+                let pointer = (&self.bytes[..]).as_ptr() as *mut i8;
+                crate::core::mem::forget(self);
+                pointer
+            }
+
+            pub fn as_c_str(&self) -> &CStr {
+                __busty_cstring_not_built()
+            }
+
+            pub unsafe fn from_raw(raw: *mut i8) -> CString {
+                __busty_cstring_not_built()
+            }
+
+            pub unsafe fn from_vec_unchecked(value: Vec<u8>) -> CString {
+                __busty_cstring_not_built()
+            }
+        }
+
+        impl Clone for CString {
+            fn clone(&self) -> CString {
+                cstring_payload(&self.bytes[..])
+            }
+        }
+
+        impl PartialEq for CString {
+            fn eq(&self, other: &CString) -> bool {
+                let left = &self.bytes[..];
+                let right = &other.bytes[..];
+                if left.len() != right.len() {
+                    return false;
+                }
+                let mut i = 0;
+                while i < left.len() {
+                    if left[i] != right[i] {
+                        return false;
+                    }
+                    i += 1;
+                }
+                true
+            }
+        }
+
+        impl Eq for CString {}
+
+        impl crate::core::fmt::Display for NulError {
+            fn fmt(&self, f: &mut fmt::Formatter) -> crate::core::fmt::Result {
+                write!(f, "nul byte found in provided data at position: {}", self.position);
+                crate::core::fmt::Result::Ok(())
+            }
+        }
+
+        /// rustc's `NulError` prints as `NulError(1, [104, 0, 105])`: the
+        /// position, then the bytes as a list. Both halves are written out
+        /// because this build's `{:?}` has no `Vec` or tuple leaf to borrow.
+        impl crate::core::fmt::Debug for NulError {
+            fn fmt(&self, f: &mut fmt::Formatter) -> crate::core::fmt::Result {
+                f.write_str("NulError(");
+                write!(f, "{}", self.position);
+                f.write_str(", [");
+                let mut i = 0;
+                while i < self.bytes.len() {
+                    if i > 0 {
+                        f.write_str(", ");
+                    }
+                    write!(f, "{}", self.bytes[i]);
+                    i += 1;
+                }
+                f.write_str("])");
+                crate::core::fmt::Result::Ok(())
             }
         }
     }
@@ -2811,6 +3119,7 @@ pub fn classify(
     let stdio = item(process_mod, "Stdio", true);
     let os_string = item(ffi_mod, "OsString", true);
     let os_str = item(ffi_mod, "OsStr", true);
+    let cstring = item(ffi_mod, "CString", true);
     // `core::ffi::CStr` is the one type here whose body has no size. rustc spells
     // it as a slice of `c_char` behind a reference, and a slice field is `E0106` in
     // this build, so the declaration cannot say it and the driver says it instead:
@@ -2877,11 +3186,31 @@ pub fn classify(
             }
         }
     }
+    // `CString`'s surface that needs a type this build cannot hand out. The
+    // bodies name `__busty_cstring_not_built`, but what a program meets is this
+    // table: the call is refused with the method's own name, because a `&CStr`
+    // invented here would be a value rustc's is not.
+    if cstring != 0 {
+        for (name, why) in [
+            ("as_c_str", "a `&CStr` view, which needs a value of a type this build declares as having no size"),
+            ("from_raw", "a `CString` rebuilt from a raw pointer, which needs `Vec::from_raw_parts` and a length the pointer no longer carries"),
+            ("from_vec_unchecked", "a `CString` built from an unchecked buffer, whose length the caller's promise is about"),
+        ] {
+            if let Some(def) = res.method(cstring, name).map(|method| method.def) {
+                not_built.push((def, "CString", name, why));
+            }
+        }
+    }
     let str_eq = item(ffi_mod, "__busty_str_eq", false);
     let path_exists = item(path_mod, "__busty_path_exists", false);
     let path_is_dir = item(path_mod, "__busty_path_is_dir", false);
     let path_is_file = item(path_mod, "__busty_path_is_file", false);
     let process_exit = item(process_mod, "__busty_process_exit", false);
+    // The exit `main`'s `Err` reports through, beside the rest of the always
+    // surface: a crate that returns a `Result` from `main` need never name
+    // `process`, which is only spliced when the crate's text asks for it.
+    let termination = spliced("termination").ok().flatten();
+    let termination_exit = item(termination, "__busty_exit", false);
     // The `alloc` crate's raw leaves: a module the driver splices, not part of
     // `std`, so it is looked up from the crate root. Absent when the build used a
     // hand-written prelude (a unit test), and the three are then simply not
@@ -2967,6 +3296,7 @@ pub fn classify(
         (env_args_os, Intrinsic::ArgsOs.code()),
         (str_eq, Intrinsic::StrEq.code()),
         (process_exit, Intrinsic::ProcessExit.code()),
+        (termination_exit, Intrinsic::ProcessExit.code()),
         (path_exists, Intrinsic::PathExists.code()),
         (path_is_dir, Intrinsic::PathIsDir.code()),
         (path_is_file, Intrinsic::PathIsFile.code()),
@@ -3021,6 +3351,7 @@ pub fn classify(
         os_str,
         path,
         path_buf,
+        cstring,
         maybe_uninit,
         ok: ok_variant as u32,
         err: err_variant as u32,
@@ -3030,7 +3361,14 @@ pub fn classify(
     });
     store.intrinsics = intrinsics;
     store.not_built = not_built;
-    store.bytes_view = vec![(fs_write, 1)];
+    // `CString::new`'s parameter is rustc's `Into<Vec<u8>>`: the same argument
+    // rule `fs::write`'s `AsRef<[u8]>` gets, and the checker reads a `Vec<u8>`
+    // there too, which `fs_write` never sees.
+    let bytes_view = match res.method(cstring, "new").map(|method| method.def) {
+        Some(cstring_new) if cstring_new != 0 => vec![(fs_write, 1), (cstring_new, 0)],
+        _ => vec![(fs_write, 1)],
+    };
+    store.bytes_view = bytes_view;
     // `core::ffi::CStr` is the one type in this build whose body has no size.
     // rustc spells it as a slice of `c_char` behind a reference and a slice field
     // is `E0106` here, so the declaration cannot say it and the driver says it:

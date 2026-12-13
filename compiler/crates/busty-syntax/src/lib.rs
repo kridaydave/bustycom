@@ -740,8 +740,18 @@ pub enum BoundTree {
     /// `T: 'a`: a bound on how long a borrow lives. This build erases lifetimes, so
     /// the bound constrains nothing here and is accepted without a diagnosis.
     Lifetime(String),
-    /// A bound this compiler does not implement — a `?Sized` relaxation, a
-    /// higher-ranked bound — carried so the refusal names it.
+    /// `T: for<'de> Deserialize<'de>`: a bound whose binder quantifies over
+    /// lifetimes. Its lifetime arguments are erased like every other, so the bound
+    /// is the trait at the arguments that are left — the same obligation a plain
+    /// `T: Deserialize` writes here — and it is carried as its own shape because
+    /// the *binder* is a promise an impl can break: an impl that names one
+    /// concrete lifetime holds for that lifetime and not for every one. Resolution
+    /// records the traits a parameter is bound this way, and a call asks the
+    /// answering impl whether it holds for every lifetime (or for one).
+    HigherRanked { name: String, args: Vec<TySrc>, bindings: Vec<(String, TySrc)> },
+    /// A bound this compiler does not implement — a `?Sized` relaxation, an
+    /// argument list mixing lifetimes with types it cannot read — carried so the
+    /// refusal names it.
     Unsupported(String),
 }
 
@@ -975,6 +985,13 @@ pub struct ImplTree {
     /// (`impl Iterator<Item = u8> for X`) — carried so registration refuses the
     /// impl by name instead of reading it as the bare trait.
     pub trait_args_unsupported: Option<String>,
+    /// The one lifetime argument the header wrote as a lifetime of its own
+    /// rather than a parameter of the block: `impl Tr<'static> for X` names
+    /// `'static`, `impl<'a> Tr<'a> for X` names none. Lifetimes are erased here,
+    /// so the two impls are the same row — and the first holds for one lifetime
+    /// where the second holds for all of them, which is the difference a
+    /// `for<'a>` bound asks about.
+    pub trait_lifetime_specific: Option<String>,
     /// Whether the block was written `unsafe impl`. Only an auto trait (`Send`,
     /// `Sync`) is implemented this way, and rustc refuses the safe spelling of it.
     pub unsafety: bool,
@@ -1927,6 +1944,35 @@ pub struct LoopExpr {
 pub struct AssignExpr {
     pub place: PlaceTree,
     pub value: Box<ExprTree>,
+}
+
+/// The invocation's tokens, with every token's span brought to the call site.
+///
+/// A retained stream is read back as tokens — a `macro_rules!` matcher matches
+/// token trees and a fold reads the text a literal spells — and a token's span is
+/// `proc_macro2`'s, held in a source map that grows with every parse on the
+/// thread. Such a span therefore names an offset in whatever was parsed before
+/// this file, and it moves when the same file is parsed twice: the same literal
+/// reads `bytes(34..44)` in one reading of a file and `bytes(81..91)` in the next.
+///
+/// Nothing this build reports comes from those spans. The invocation is placed by
+/// the expression's own [`Span`], which the reader above converted, so the stream
+/// keeps its text and loses a position it cannot carry honestly — the same rule
+/// [`OffsetLines::span_of`] applies to a span it cannot map.
+#[cfg(feature = "syn-frontend")]
+fn retained(tokens: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
+    tokens.into_iter().map(retained_tree).collect()
+}
+
+#[cfg(feature = "syn-frontend")]
+fn retained_tree(mut tree: proc_macro2::TokenTree) -> proc_macro2::TokenTree {
+    if let proc_macro2::TokenTree::Group(group) = &tree {
+        let mut inner = proc_macro2::Group::new(group.delimiter(), retained(group.stream()));
+        inner.set_span(proc_macro2::Span::call_site());
+        tree = proc_macro2::TokenTree::Group(inner);
+    }
+    tree.set_span(proc_macro2::Span::call_site());
+    tree
 }
 
 /// [`ExprKind::Macro`]: a macro invocation as written, with its tokens parsed as
@@ -5587,6 +5633,11 @@ fn bound_tree(bound: &syn::TypeParamBound) -> BoundTree {
     match bound {
         syn::TypeParamBound::Trait(trait_bound) => {
             let name = trait_bound.path.segments.iter().map(|seg| seg.ident.to_string()).collect::<Vec<_>>().join("::");
+            // `for<'de> Deserialize<'de>`: a binder over lifetimes this build
+            // erases. The bound is the trait it names, and the binder is kept as
+            // the shape that carries it, because "for every lifetime" is a promise
+            // an impl that names one concrete lifetime does not make.
+            let binder = trait_bound.lifetimes.is_some();
             match trait_bound.path.segments.last().map(|segment| &segment.arguments) {
                 Some(syn::PathArguments::Parenthesized(arguments)) => {
                     let params = arguments.inputs.iter().map(ty_src).collect();
@@ -5626,11 +5677,22 @@ fn bound_tree(bound: &syn::TypeParamBound) -> BoundTree {
                         }
                     }
                     match (read, types.is_empty(), bindings.is_empty()) {
+                        // A list that held only lifetimes names no argument at all
+                        // once they are erased: `V: Visitor<'de>` is `V: Visitor`,
+                        // and `Tr<'de>` is `Tr`. Reading it as an argument-less
+                        // trait is the erasure this build applies everywhere else
+                        // to a type path, and it is what keeps every bound serde
+                        // writes out of the unsupported set.
+                        (true, false, _) if binder => BoundTree::HigherRanked { name, args: types, bindings },
                         (true, false, _) => BoundTree::Applied { name, args: types, bindings },
+                        (true, true, false) if binder => BoundTree::HigherRanked { name, args: Vec::new(), bindings },
                         (true, true, false) => BoundTree::Assoc { name, bindings },
+                        (true, true, true) if binder => BoundTree::HigherRanked { name, args: Vec::new(), bindings: Vec::new() },
+                        (true, true, true) => BoundTree::Trait(name),
                         _ => BoundTree::Unsupported(format!("the bound `{}`", quote::quote!(#trait_bound))),
                     }
                 }
+                _ if binder => BoundTree::HigherRanked { name, args: Vec::new(), bindings: Vec::new() },
                 _ => BoundTree::Trait(name),
             }
         }
@@ -6146,6 +6208,20 @@ fn impl_tree<S: SpanSource>(
         },
         None => (Vec::new(), None),
     };
+    // The lifetime arguments the header named outright: `impl Tr<'static> for X`
+    // is an impl for one lifetime, and erasure would otherwise read it as one for
+    // every lifetime.
+    let trait_lifetime_specific = block.trait_.as_ref().and_then(|(_, path, _)| path.segments.last()).and_then(|segment| {
+        let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments else { return None };
+        arguments.args.iter().find_map(|argument| match argument {
+            syn::GenericArgument::Lifetime(lifetime)
+                if !block.generics.lifetimes().any(|param| param.lifetime.ident == lifetime.ident) =>
+            {
+                Some(quote::quote!(#lifetime).to_string())
+            }
+            _ => None,
+        })
+    });
     ImplTree {
         self_ty: ty_src(&block.self_ty),
         self_ty_span: lines.span_of(block.self_ty.span(), file),
@@ -6157,6 +6233,7 @@ fn impl_tree<S: SpanSource>(
         trait_args_unsupported: trait_args_unsupported.map(|text| {
             format!("an `impl` whose trait names an argument this build does not read (`{text}`)")
         }),
+        trait_lifetime_specific,
         unsafety: block.unsafety.is_some(),
         methods,
         consts,
@@ -6968,7 +7045,7 @@ fn macro_expr<S: SpanSource>(mac: &syn::Macro, lines: &S, file: FileId) -> ExprK
                 first: None,
                 args: Vec::new(),
                 arguments_error: Some(err.to_string()),
-                tokens: mac.tokens.clone(),
+                tokens: retained(mac.tokens.clone()),
                 from_expansion: EXPANSION_DEPTH.with(|open| open.get()) > 0,
             }));
         }
@@ -6999,7 +7076,7 @@ fn macro_expr<S: SpanSource>(mac: &syn::Macro, lines: &S, file: FileId) -> ExprK
         first,
         args,
         arguments_error: None,
-        tokens: mac.tokens.clone(),
+        tokens: retained(mac.tokens.clone()),
         from_expansion,
     }))
 }
@@ -8780,6 +8857,34 @@ impl BuiltinExpansion {
                     return keep(ExprKind::Unsupported(kind_name(&expr.kind)));
                     }
                 }
+                // A prelude macro is built from the invocation's own tokens rather
+                // than from the parsed argument list below (`matches!` takes a
+                // pattern, which is not an expression), and the trees it builds are
+                // walked here, so a macro written inside one of its arguments is
+                // expanded too: `assert_eq!(format!(…).len(), 1)`,
+                // `vec![concat!("a", "b")]`, `assert!(matches!(…))`. The arguments
+                // are not expanded first — that would expand the same invocation
+                // twice, once here and once in the walk, and `assert!(assert!(…))`
+                // would then cost 2^depth expansions instead of one per level.
+                //
+                // `panic!` is the exception: a message that is formatted rather than
+                // static falls through to the formatter below, whose arguments are
+                // the expanded ones.
+                if !*leading_colon && path.len() == 1 && PRELUDE_MACROS.contains(&path[0].as_str()) {
+                    if let Some(kind) = builtin_prelude_macro(&path[0], tokens, expr.span, diags) {
+                        return match self.expand_fragment(&path[0], keep(kind), diags, failed, depth) {
+                            Some(tree) => tree,
+                            None => {
+                                *failed = true;
+                                keep(ExprKind::Unsupported(kind_name(&expr.kind)))
+                            }
+                        };
+                    }
+                    if diags.has_errors() || path[0] != "panic" {
+                        *failed = true;
+                        return keep(ExprKind::Unsupported(kind_name(&expr.kind)));
+                    }
+                }
                 // The leading expression of a writer macro is expanded like any
                 // other argument: `write!(make(), "…")` may hold a macro call.
                 let first = first.as_ref().map(|first| self.expr(first, diags, failed, depth));
@@ -8979,6 +9084,43 @@ impl BuiltinExpansion {
             // pieces a `Fmt` holds are already final.
             ExprKind::Fmt(_) => keep(expr.kind.clone()),
         }
+    }
+
+    /// Walk what a prelude macro built from its own tokens, so a macro written
+    /// inside one of its arguments is expanded too. The walk is the same one every
+    /// expansion gets, and it carries the same bound: a fragment whose calls expand
+    /// to themselves is refused at [`macro_rules::RECURSION_LIMIT`] with an error
+    /// naming the macro, never walked without end.
+    fn expand_fragment(
+        &mut self,
+        name: &str,
+        tree: ExprTree,
+        diags: &mut Diags,
+        failed: &mut bool,
+        depth: usize,
+    ) -> Option<ExprTree> {
+        if self.halted {
+            return None;
+        }
+        if depth >= macro_rules::RECURSION_LIMIT {
+            self.halted = true;
+            diags.error(
+                busty_diag::Code::MACRO_FAILED,
+                tree.span,
+                format!(
+                    "the macro `{name}!` reached this build's expansion depth of {}: refusing rather than expanding without a bound",
+                    macro_rules::RECURSION_LIMIT
+                ),
+            );
+            return None;
+        }
+        let mut nested = false;
+        let walked = self.expr(&tree, diags, &mut nested, depth + 1);
+        if nested {
+            *failed = true;
+            return None;
+        }
+        Some(walked)
     }
 
     /// Expand one expression-position invocation and parse the result as an
@@ -9732,21 +9874,6 @@ fn expand_macro(
                 && path[2] == "asm"))
     {
         return builtin_asm_macro(tokens, span, diags);
-    }
-    // The prelude's other macros. Each is expanded from its own tokens rather than
-    // from the expression list, because one of them (`matches!`) takes a pattern,
-    // which is not an expression this layer reads.
-    if !leading_colon && path.len() == 1 && PRELUDE_MACROS.contains(&path[0].as_str()) {
-        if let Some(kind) = builtin_prelude_macro(&path[0], tokens, span, diags) {
-            return Some(kind);
-        }
-        // A `panic!` whose message is formatted rather than static falls through
-        // to the formatter below: the text is written through the same sink
-        // `println!` writes to and the program then exits 101, which is what
-        // `panic!("bad {}", code)` needs. A refusal already reported ends here.
-        if diags.has_errors() || path[0] != "panic" {
-            return None;
-        }
     }
     // `cfg!(predicate)` is a `bool` literal, decided before the program runs:
     // rustc's expansion is `true` or `false` in place of the invocation, and a
@@ -12092,6 +12219,48 @@ mod tests {
         let (items, diags) = expand_all("macro_rules! seven { () => { 7 } }\nfn main() { let x = seven!(); }\n");
         assert!(!diags.has_errors(), "{:?}", diags.items());
         assert_eq!(init_int(&body_of(&items, "main"), 0), 7);
+    }
+
+    /// The prelude macros are built from the invocation's own tokens, so an
+    /// invocation written inside one of their arguments used to survive the walk
+    /// and reach the checker, which reads a surviving invocation as a bug in this
+    /// compiler (`BUSTY001`). Every shape below is one the fragment walk covers,
+    /// and a `Macro` node left anywhere in the expanded body is the defect back.
+    /// `matches!`'s scrutinee and `vec!`'s elements are the two a walk over the
+    /// parsed argument list cannot reach.
+    #[test]
+    fn a_std_macro_inside_a_prelude_macro_is_expanded_before_the_checker_sees_it() {
+        let (items, diags) = expand_all(
+            "macro_rules! seven { () => { 7 } }\n\
+             fn main() {\n\
+             \x20   assert_eq!(format!(\"{}\", 1 + 1).len(), 1);\n\
+             \x20   assert!(matches!(1, 1));\n\
+             \x20   assert!(matches!(seven!(), 7));\n\
+             \x20   let v = vec![concat!(\"a\", \"b\")];\n\
+             \x20   let w = vec![seven!(), 2];\n\
+             }\n",
+        );
+        assert!(!diags.has_errors(), "{:?}", diags.items());
+        let body = body_of(&items, "main");
+        let written = format!("{body:?}");
+        assert!(!written.contains("Macro("), "an invocation survived the walk: {written}");
+        assert!(written.contains("Fmt("), "the nested `format!` was not expanded: {written}");
+    }
+
+    /// A prelude macro that expands to itself is refused at the depth bound with a
+    /// diagnostic naming it, never walked without end. The bound is reachable
+    /// without `macro_rules!` because the fragment walk itself is bounded.
+    #[test]
+    fn a_prelude_macro_that_expands_to_itself_stops_at_the_bound() {
+        let depth = macro_rules::RECURSION_LIMIT + 72;
+        let src = format!(
+            "fn main() {{\n    {}\n}}\n",
+            format!("{}true{}", "assert!(".repeat(depth), ")".repeat(depth))
+        );
+        let diags = expand_on_a_worker_stack(Box::leak(src.into_boxed_str()));
+        let message = diags.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>().join("\n");
+        assert!(message.contains("the macro `assert!` reached this build's expansion depth"), "{message}");
+        assert_eq!(diags[0].0, Some(busty_diag::Code::MACRO_FAILED));
     }
 
     #[test]

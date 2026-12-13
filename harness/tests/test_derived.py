@@ -11,6 +11,7 @@ must not. A gate whose simulation passes in both layouts would be proving nothin
 import importlib.util
 import json
 import os
+import re
 import unittest
 import shutil
 import subprocess
@@ -883,12 +884,16 @@ class WriterWorkflowTest(unittest.TestCase):
 
     def test_a_landing_queues_behind_the_measurement_instead_of_cancelling_it(self):
         # The whole point of the move: `busty` is `busty-${{ github.ref }}` with
-        # `cancel-in-progress: true`, and the writer sat inside it. Keyed on the measured
-        # sha and never cancelling, a second landing waits rather than discards.
+        # `cancel-in-progress: true`, and the writer sat inside it. One group, never
+        # cancelling: a second landing waits rather than discards. One group and not one
+        # per sha, because a self-building writer per cancelled push is fifteen minutes
+        # each and a landing night queued four of them at once -- GitHub keeps one pending
+        # run per group, so the newest trigger replaces the pending one and a measurement
+        # already running is never touched.
         text = self.read("derive.yml")
         group = self.section(text, "concurrency:", "\npermissions:")
-        self.assertIn("group: derive-${{ github.event.workflow_run.head_sha", group,
-                      "the group is not keyed on the tree being measured")
+        self.assertIn("group: derive-master", group,
+                      "the writer is no longer one serialised lane")
         self.assertIn("cancel-in-progress: false", group,
                       "a later landing can cancel a measurement again")
         keys = [line.strip() for line in text.splitlines()
@@ -974,6 +979,74 @@ class WriterWorkflowTest(unittest.TestCase):
         self.assertNotIn("\n  derive:\n", busty, "the main workflow still defines a writer")
         self.assertNotIn("inputs.derive", busty, "a rehearsal input survived the move")
         self.assertIn("\n  derive:\n", self.read("derive.yml"), "nothing defines the writer")
+
+
+class BuildFreshnessTest(unittest.TestCase):
+    """The one half of a lane's trustworthiness a repository can assert about itself.
+
+    `build` restores `compiler/target` from a cache keyed on the lockfile and not on the
+    source, so it can hand every downstream lane a `bustc` cargo restored rather than
+    produced. The check is the shape of that: a source newer than the binary means the
+    compile did not make it. The other half — a lane's conclusion is about the merge ref
+    it started on — is in `docs/derived-artifacts.md`, and no check can close it.
+    """
+
+    def run_check(self, tree):
+        with open(os.path.join(ROOT, ".github", "workflows", "busty.yml"), encoding="utf-8") as f:
+            text = f.read()
+        start = text.index("      - name: Refuse to package a binary older than the checkout")
+        end = text.index("      - name: Package this run's build for the gate")
+        body = text[start:end].split("run: |", 1)[1]
+        body = "\n".join(line[10:] if line.startswith(" " * 10) else line
+                         for line in body.splitlines())
+        return subprocess.run(["bash", "-e", "-c", body], cwd=tree, capture_output=True, text=True)
+
+    def tree(self, source_age, binary_age, generated_age=None):
+        root = tempfile.mkdtemp(prefix="build-freshness-")
+        os.makedirs(os.path.join(root, "compiler", "crates", "busty-driver", "src"))
+        os.makedirs(os.path.join(root, "compiler", "target", "debug"))
+        source = os.path.join(root, "compiler", "crates", "busty-driver", "src", "lib.rs")
+        binary = os.path.join(root, "compiler", "target", "debug", "bustc")
+        for path, age in ((source, source_age), (binary, binary_age)):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("")
+            os.utime(path, (age, age))
+        if generated_age is not None:
+            out = os.path.join(root, "compiler", "target", "debug", "build", "out")
+            os.makedirs(out)
+            generated = os.path.join(out, "generated.rs")
+            with open(generated, "w", encoding="utf-8") as f:
+                f.write("")
+            os.utime(generated, (generated_age, generated_age))
+        return root
+
+    def test_a_binary_the_checkout_is_newer_than_fails_the_job_by_name(self):
+        tree = self.tree(source_age=2_000, binary_age=1_000)
+        try:
+            result = self.run_check(tree)
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("src/lib.rs is newer than compiler/target/debug/bustc", result.stdout,
+                          "the job failed without naming the source that is newer than the binary")
+        finally:
+            shutil.rmtree(tree, ignore_errors=True)
+
+    def test_a_binary_the_compile_produced_passes(self):
+        tree = self.tree(source_age=1_000, binary_age=2_000)
+        try:
+            result = self.run_check(tree)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        finally:
+            shutil.rmtree(tree, ignore_errors=True)
+
+    def test_generated_output_the_same_job_writes_is_not_a_stale_source(self):
+        # Build-script output lands under `compiler/target` after the link; counting it
+        # would fail every job on a tree whose build script emits Rust.
+        tree = self.tree(source_age=1_000, binary_age=2_000, generated_age=3_000)
+        try:
+            result = self.run_check(tree)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        finally:
+            shutil.rmtree(tree, ignore_errors=True)
 
 
 class CorpusCallerTest(unittest.TestCase):
@@ -1315,6 +1388,108 @@ class DirectRunTest(unittest.TestCase):
                          + (done.stderr or done.stdout)[-1200:])
         self.assertIn("MasterPushRuleTest", (done.stderr or "") + (done.stdout or ""))
 
+
+class MergeQueueTest(unittest.TestCase):
+    """The `merge_group` half of the merge bar, walked from the YAML.
+
+    The merge queue checks a queued entry on a synthesized commit, so the two things it
+    lives or dies by are properties of the workflow file and of nothing else: a required
+    check that starts no run on this event stalls the queue forever, and a lane that is
+    not required but runs anyway can eject a whole batch for a reason no merge waited on.
+    Neither can be raised by a test here, so both are read out of `busty.yml` — and read
+    by *running* each job's `if` against the event, not by matching strings, because the
+    condition that matters is the one GitHub evaluates.
+
+    Branch protection requires `selftest` and `memory` by name (`scripts/derive_publish.py`
+    records the remote refusing a push with "2 of 2 required status checks are expected").
+    """
+
+    REQUIRED = ("selftest", "memory")
+
+    def read(self, name):
+        with open(os.path.join(ROOT, ".github", "workflows", name), encoding="utf-8") as f:
+            return f.read()
+
+    def trigger(self, text):
+        end = text.index("\nconcurrency:")
+        return text[text.index("\non:\n"):end]
+
+    def jobs(self, text):
+        body = text[text.index("\njobs:\n"):]
+        marks = [(m.start(), m.group(1)) for m in re.finditer(r"(?m)^  ([A-Za-z][\w-]*):$", body)]
+        return {name: body[at:(marks[i + 1][0] if i + 1 < len(marks) else len(body))]
+                for i, (at, name) in enumerate(marks)}
+
+    def condition(self, job, name):
+        found = re.search(r"(?m)^    if: (.+)$", job)
+        return found.group(1).strip() if found else None
+
+    def runs(self, condition, event, action=""):
+        """Evaluate a job's `if` for one event, the way GitHub would for these two fields."""
+        if condition is None:
+            return True
+        expression = (condition.replace("github.event_name", "event")
+                               .replace("github.event.action", "action")
+                               .replace("&&", " and ").replace("||", " or "))
+        try:
+            return bool(eval(expression, {"__builtins__": {}}, {"event": event, "action": action}))
+        except Exception as error:
+            self.fail("cannot decide whether this job runs on %r: %r reads %r, and this test "
+                      "evaluates only `github.event_name` and `github.event.action` (%s). Teach "
+                      "this test the new form or write the condition with those two fields."
+                      % (event, condition, expression, error))
+
+    def test_the_workflow_can_serve_a_merge_queue_entry(self):
+        self.assertRegex(self.trigger(self.read("busty.yml")), r"(?m)^  merge_group:$",
+                         "a required check that runs on `pull_request` and not on `merge_group` reports "
+                         "nothing for a queued entry, and the queue waits on it until it times out")
+
+    def test_every_required_check_starts_on_a_merge_queue_entry(self):
+        jobs = self.jobs(self.read("busty.yml"))
+        for name in self.REQUIRED:
+            self.assertIn(name, jobs, "%s is a required check and no job supplies it" % name)
+            self.assertTrue(self.runs(self.condition(jobs[name], name), "merge_group"),
+                            "%s is required, and its `if` keeps it from running on a merge-queue "
+                            "entry, so a queued pull request would wait on a check that never reports"
+                            % name)
+
+    def needs(self, job):
+        found = re.search(r"(?m)^    needs: (.+)$", job)
+        if not found:
+            return []
+        return [n.strip().strip("'\"") for n in found.group(1).strip("[]").split(",") if n.strip()]
+
+    def test_only_the_required_checks_and_what_they_need_run_on_a_merge_queue_entry(self):
+        # `build` is not a required check and still has to run: `selftest` gates the binary it
+        # packages. So the set is the required checks plus each `needs` they reach, and nothing
+        # beyond it — a lane that only reports can eject a batch for a reason no merge waited on,
+        # and the push run after the landing measures it anyway.
+        jobs = self.jobs(self.read("busty.yml"))
+        wanted, pending = set(self.REQUIRED), list(self.REQUIRED)
+        while pending:
+            for need in self.needs(jobs[pending.pop()]):
+                if need not in wanted:
+                    wanted.add(need)
+                    pending.append(need)
+        ran = sorted(name for name, job in jobs.items()
+                     if self.runs(self.condition(job, name), "merge_group"))
+        self.assertEqual(ran, sorted(wanted),
+                         "a merge-queue entry pays for the lanes the merge is gated on and the jobs "
+                         "those need, and nothing else")
+
+    def test_a_merge_queue_entry_measures_the_pull_request_ladder(self):
+        memory = self.jobs(self.read("busty.yml"))["memory"]
+        tiers = re.search(r"(?m)^      TIERS: (.+)$", memory)
+        self.assertIsNotNone(tiers, "the memory job no longer sets TIERS")
+        self.assertIn("merge_group", tiers.group(1),
+                      "an empty TIERS on this event is the whole nightly ladder: the required check "
+                      "would hold every batch for 11-30 minutes instead of the two rungs a merge is "
+                      "judged on")
+        self.assertIn("'10k'", tiers.group(1), "a merge-queue entry must measure the pull request's rung")
+
+    def test_the_writer_is_never_started_by_a_merge_queue_entry(self):
+        self.assertNotIn("merge_group", self.trigger(self.read("derive.yml")),
+                         "the writer measures a tree somebody landed; a merge group is not on master")
 
 if __name__ == "__main__":
     unittest.main()

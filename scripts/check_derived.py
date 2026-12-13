@@ -99,6 +99,9 @@ CORPUS_FLOOR = "compiler/corpus/floor.tsv"
 RETIRED = "compiler/corpus/retirements.tsv"
 PROMOTED = "compiler/corpus/promotions.tsv"
 CORPUS = "compiler/corpus"
+# The conformance corpus, whose fixtures are the only binary paths a change set may
+# carry: a case ships a file for `include_bytes!` to fold, and its bytes are compared.
+CORPUS_CONFORMANCE = "conformance/corpus"
 
 # The corpus's cases: the files whose appearance or disappearance a floor is a promise
 # about. The ledgers and the floor itself are outside this set on purpose — a tree may
@@ -847,7 +850,22 @@ def change_set(base, cwd=None):
     return out
 
 
-def not_text_problems(changes):
+def corpus_fixture_paths(root=None):
+    """The corpus's fixtures, as paths relative to the corpus directory.
+
+    Fail-closed: a tree whose corpus does not load licenses nothing, so a binary in
+    the change set is still named and the reason is the corpus, not the rule.
+    """
+    module = _script("conformance")
+    if module is None:
+        return set()
+    try:
+        return module.corpus_fixtures(os.path.join(root or ROOT, CORPUS_CONFORMANCE))
+    except Exception:
+        return set()
+
+
+def not_text_problems(changes, root=None, fixtures=None):
     """Every changed path that is not UTF-8 text, named as the file it is.
 
     A change set is judged by what its paths contain, and a path with no text in it
@@ -856,10 +874,27 @@ def not_text_problems(changes):
     in the tree. Naming it is the finding -- an untracked temporary is the tree's
     problem and the gate says so, instead of raising `UnicodeDecodeError` and reading
     as though the gate itself were broken.
+
+    One binary path is not a finding: a corpus fixture, which is a file a case names
+    in `include_bytes!`/`include_str!` and whose bytes are the thing the corpus
+    compares. `scripts/conformance.py` is the authority on which paths those are --
+    the same loader `--gate` runs -- so the set cannot drift from the corpus that
+    claims it, and a binary the loader does not collect is still named here.
+    `fixtures` is the set written as a path relative to the corpus directory; the
+    self-test passes it in so the rule can be judged without a tree.
     """
-    return ["%s is in the change set and is not UTF-8 text; it cannot be compared with a "
-            "generated file, so remove it or keep it out of the change set" % path
-            for path, change in sorted(changes.items()) if change.get("not_text")]
+    if fixtures is None:
+        fixtures = corpus_fixture_paths(root)
+    prefix = CORPUS_CONFORMANCE + "/"
+    problems = []
+    for path, change in sorted(changes.items()):
+        if not change.get("not_text"):
+            continue
+        if path.startswith(prefix) and path[len(prefix):] in fixtures:
+            continue
+        problems.append("%s is in the change set and is not UTF-8 text; it cannot be compared with a "
+                        "generated file, so remove it or keep it out of the change set" % path)
+    return problems
 
 
 def tree_hygiene(root=ROOT):
@@ -921,7 +956,7 @@ def check(base=None, cwd=None, writer=False, master_push=False):
     resolved = git("merge-base", resolved, "HEAD", cwd=root, check=False).stdout.strip() or resolved
     changes = change_set(resolved, cwd=root)
     problems = judged(changes, publisher=writer, master_push=master_push)
-    problems.extend(not_text_problems(changes))
+    problems.extend(not_text_problems(changes, root))
     # A push carrying the publisher's files, and nothing else, is the publisher's own
     # change; this asks whether each of the five on the tree is what its generator
     # produces, which is the difference between publishing and editing. It runs for a
@@ -1416,6 +1451,19 @@ def mutate():
     for name, expected, change, *rest in cases:
         problems = judged(change, publisher=bool(rest and rest[0]),
                           master_push=bool(len(rest) > 1 and rest[1]))
+        results.append({"rule": name, "expected": expected, "failed": bool(problems),
+                        "ok": bool(problems) == expected, "problems": problems})
+    # The binary rule is its own pass over a change set, so it gets its own fictions:
+    # a corpus fixture is a file the corpus compares byte for byte, and any other path
+    # with no text in it is the artifact this gate exists to name.
+    fixtures = {"macros/sim_blob/blob.bin"}
+    for name, expected, path, fixture in (
+        ("a corpus fixture with no text in it", False, CORPUS_CONFORMANCE + "/macros/sim_blob/blob.bin", True),
+        ("a binary that is no case's fixture", True, CORPUS_CONFORMANCE + "/macros/sim_blob/blob.bin", False),
+        ("a binary outside the corpus", True, "compiler/target/debug/stray.o", True),
+    ):
+        change = {path: {"base_text": None, "head_text": None, "not_text": True}}
+        problems = not_text_problems(change, fixtures=fixtures if fixture else set())
         results.append({"rule": name, "expected": expected, "failed": bool(problems),
                         "ok": bool(problems) == expected, "problems": problems})
     return results

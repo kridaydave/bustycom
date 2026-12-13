@@ -108,7 +108,18 @@ completions in one night, and the workaround was the manual freeze-and-refresh c
 `derive.yml` has a group keyed on the sha it measures —
 `derive-${{ github.event.workflow_run.head_sha }}` — with `cancel-in-progress: false`, so
 a later landing queues behind a measurement instead of discarding it and two events for
-one tree collapse into one run. `harness/tests/test_derived.py`'s `WriterWorkflowTest`
+one tree collapse into one run.
+
+**One writer lane, serialised, never cancelled.** The group is `derive-master`, not one
+group per measured sha. Per sha, a landing night started a self-building writer for every
+cancelled push — four were queued or running at 10:18Z, fifteen minutes each, all writing to
+the same pull request. GitHub keeps exactly one *pending* run per group, so with one group a
+newer trigger replaces the pending run and the newest tree is always the one measured, while
+a measurement already in flight is never discarded. Skipping a run whose sha master had
+already moved past was the other candidate, and it can starve exactly like the tail job this
+unit removed; queueing costs latency and converges.
+
+`harness/tests/test_derived.py`'s `WriterWorkflowTest`
 walks both workflow files and holds that shape: nothing else can assert it, since no
 test in this repository can raise a `workflow_run`.
 
@@ -133,6 +144,22 @@ writer run after the provenance flags were added died on exactly
 `unrecognized arguments: --built self --verdict cancelled`, having already measured. An
 old tree's body still says the numbers came from its own run's artifact, so that path
 also emits a `::warning` naming the build and the verdict it actually had.
+
+**A gate conclusion is a statement about the merge ref it started on.** GitHub computes
+`refs/pull/N/merge` when a pull request's run starts and does not recompute it while the
+run is in flight, so a landing that arrives during those ten minutes is not part of what
+passed. Two pull requests can therefore each be green against their own ref and be jointly
+red on master — on 2026-12-13, `#418` implemented the format surface's `char` width and
+`#422` added the refusal case for that surface forty minutes later against a ref cut before
+`#418` existed; both were green, both merged, and the first run to see the pair was the
+master push run, which is now the writer's own trigger. That is the system working rather
+than failing: the only place the combination is ever tested is the tree it lands on. It
+also means a sub-bar `selftest` on a pull request is weaker evidence than it looks, and
+the fix belongs in the flow (merge refs stay current, or a landing re-gates) rather than in
+a check — while the one half a repository *can* assert lives in `busty`'s own `build` job:
+a source newer than `compiler/target/debug/bustc` after the compile means the binary was
+restored from the cache and not produced from this checkout, and the job refuses to package
+it.
 
 **The tree the writer is handed is its input, not its claim.** A landing may add a corpus
 case and nothing else, so until the writer runs, master holds a corpus one over its floor
