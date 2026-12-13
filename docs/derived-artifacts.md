@@ -81,12 +81,12 @@ artifact (`gate.slack`) and in the sentence the README publishes.
 **The scoreboard, its block and the rungs have one writer, and a green master push
 starts it.** The `derive` workflow (`.github/workflows/derive.yml`) listens for the
 `completed` event of a `busty` run and runs only when that run was a push to master whose
-`build` and `selftest` jobs passed — asked of the run by name, not inherited from its
-conclusion: `memory` judges a ratio this writer does not publish, and a run whose `hello`
-row reads 9.9x concludes `failure` with both of the writer's preconditions green. It
-checks out *that run's head sha* — never `master` as it stands
-when the job starts, because the numbers must describe the tree whose `selftest` passed —
-takes the build that run uploaded rather than compiling a second time, runs the
+`build` job produced a build and its `selftest` did not fail — asked of the run by name,
+not inherited from its conclusion: `memory` judges a ratio this writer does not publish,
+and a run whose `hello` row reads 9.9x concludes `failure` with the writer's
+preconditions green. It checks out *that run's head sha* — never `master` as it stands
+when the job starts, because the numbers must describe a tree somebody landed — takes the
+build that run uploaded rather than compiling a second time, runs the
 corpus, raises both floors, writes `conformance/scoreboard.json`, re-renders the
 README block, renders the corpus page's table, and commits those five paths as
 `chore(derived):` — or does nothing when master is already what it measured. That
@@ -111,6 +111,16 @@ a later landing queues behind a measurement instead of discarding it and two eve
 one tree collapse into one run. `harness/tests/test_derived.py`'s `WriterWorkflowTest`
 walks both workflow files and holds that shape: nothing else can assert it, since no
 test in this repository can raise a `workflow_run`.
+
+**The artifact is optional, and the verdict is not invented.** A landing cancels the
+push run before it, so on a night of twenty-six landings almost no push run survives to
+upload `busty-build-<run>`. The writer owns the sha and a group that cannot cancel it, so
+a missing artifact is answered by compiling the tree itself — ten minutes, paid only on
+that path. What it must never do is carry a verdict it does not have: a tree built here,
+or a build whose run was cancelled before `selftest` concluded, produces a pull request
+body that says *no `selftest` verdict came with this measurement*, and the job summary
+names the path on its first line. The numbers are a measurement either way; only one of
+the two paths can also say the gate accepted the tree.
 
 **The tree the writer is handed is its input, not its claim.** A landing may add a corpus
 case and nothing else, so until the writer runs, master holds a corpus one over its floor

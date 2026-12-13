@@ -71,7 +71,8 @@ def shell_runner(cwd=None):
     return run
 
 
-def publish(run, note, subject=SUBJECT, branch=BRANCH, moved=None, run_url=None, root=None):
+def publish(run, note, subject=SUBJECT, branch=BRANCH, moved=None, run_url=None, root=None,
+            built="artifact", verdict="success"):
     """Land the derived files and say which door they went through.
 
     `run(argv)` returns `(returncode, output)`; `note(line)` writes one line to the
@@ -84,6 +85,13 @@ def publish(run, note, subject=SUBJECT, branch=BRANCH, moved=None, run_url=None,
     """
     root = ROOT if root is None else root
     moved = groups() if moved is None else moved
+    # On the row, before anything else: which path produced the binary. A refresh measured
+    # with a build this job made is a measurement, and the one thing it must not look like
+    # is a run whose gate passed.
+    if built == "self":
+        note("measured with a build made here: the run that would have handed one over was cancelled")
+    elif verdict != "success":
+        note("measured with the artifact of a run whose `selftest` never concluded: no verdict inherited")
     for paths, changed in moved:
         if not changed:
             run(["git", "checkout", "--"] + paths)
@@ -199,7 +207,7 @@ def publish(run, note, subject=SUBJECT, branch=BRANCH, moved=None, run_url=None,
                      "--json", "number", "--jq", ".[0].number // empty"])
     number = out.strip().splitlines()[-1] if out.strip() else ""
     if code == 0 and number:
-        code, out = run(["gh", "pr", "comment", number, "--body", body_of(run_url, head, measured)])
+        code, out = run(["gh", "pr", "comment", number, "--body", body_of(run_url, head, measured, built=built, verdict=verdict)])
         if code != 0:
             note("::error::cannot comment on PR #%s: %s" % (number, out.strip()[:300]))
             return 2
@@ -207,7 +215,7 @@ def publish(run, note, subject=SUBJECT, branch=BRANCH, moved=None, run_url=None,
         return 0
     code, out = run(["gh", "pr", "create", "--base", "master", "--head", branch,
                      "--title", "chore(derived): re-measure the conformance corpus and raise the floors",
-                     "--body", body_of(run_url, head, measured)])
+                     "--body", body_of(run_url, head, measured, built=built, verdict=verdict)])
     if code != 0:
         note("::error::cannot open the derive pull request: " + out.strip()[:400])
         return 2
@@ -225,13 +233,32 @@ def publish(run, note, subject=SUBJECT, branch=BRANCH, moved=None, run_url=None,
     return 0
 
 
-def body_of(run_url, head, measured=None):
+def body_of(run_url, head, measured=None, built="artifact", verdict="success"):
+    """What a reader of this pull request is owed about where the numbers came from.
+
+    `built` is `artifact` when the writer measured with a build a `busty` run handed it,
+    and `self` when it had to compile the tree because that run never produced one. The
+    second case is not a lesser measurement, but it inherits no gate: saying so is the
+    difference between a refresh and a certificate.
+    """
     where = " (run %s)" % run_url if run_url else ""
     tree = (" The tree these numbers were measured on is `%s`, and that commit is the base "
             "of this branch." % measured[:9]) if measured else ""
-    return ("The `derive` workflow wrote these five files from its own run's artifact%s and "
-            "master refused the push: a `GITHUB_TOKEN` push cannot satisfy the required "
-            "checks. The numbers are the run's, not typed; the commit is `%s`.%s\n\n"
+    if built == "self":
+        provenance = ("It built `bustc` for this tree itself, because the run that would have "
+                      "handed it a build never produced one: the next landing cancelled it. "
+                      "**No `selftest` verdict came with this measurement** — the numbers "
+                      "describe the tree, they are not a certificate that it passes the gate.")
+    elif verdict != "success":
+        provenance = ("The build is that run's artifact, but its `selftest` never concluded — "
+                      "the run was cancelled — so **no gate verdict came with these numbers**: "
+                      "they describe the tree, they are not a certificate that it passes.")
+    else:
+        provenance = ("The build is that run's artifact, the one whose `selftest` passed, so the "
+                      "tree these numbers describe is a tree the gate accepted.")
+    return ("The `derive` workflow wrote these five files%s and master refused the push: a "
+            "`GITHUB_TOKEN` push cannot satisfy the required checks. The numbers are the run's, "
+            "not typed; the commit is `%s`.%s %s\n\n"
             "Merging this is the ordinary landing of a measurement: the same five files "
             "the writer would have pushed.\n\n"
             "Two things stay a person's, by design. **This merge**: the writer lands nothing "
@@ -239,7 +266,7 @@ def body_of(run_url, head, measured=None):
             "measurement waits here rather than forcing its way in. And **a floor that must "
             "fall**: `--raise-floors` lowers a rung only by what `compiler/corpus/retirements.tsv` "
             "records, so a corpus that genuinely shrank is a diff somebody writes, not a number "
-            "this job quietly moves." % (where, head[:9], tree))
+            "this job quietly moves." % (where, head[:9], tree, provenance))
 
 
 def main(argv=None):
@@ -250,6 +277,10 @@ def main(argv=None):
     ap.add_argument("--summary", help="a file to append the one line to (the job summary)")
     ap.add_argument("--run-url", default=os.environ.get("DERIVE_RUN_URL"))
     ap.add_argument("--branch", default=BRANCH)
+    ap.add_argument("--built", choices=("artifact", "self"), default="artifact",
+                    help="how the writer came by the binary it measured with")
+    ap.add_argument("--verdict", default="success",
+                    help="the triggering run's `selftest` conclusion, or `none` when it never ran")
     args = ap.parse_args(argv)
 
     notes = []
@@ -262,7 +293,8 @@ def main(argv=None):
                 f.write(line + "\n")
 
     code = publish(shell_runner(), note, branch=args.branch, run_url=args.run_url,
-                   moved=groups(args.write, args.corpus, args.floors))
+                   moved=groups(args.write, args.corpus, args.floors),
+                   built=args.built, verdict=args.verdict)
     return code
 
 

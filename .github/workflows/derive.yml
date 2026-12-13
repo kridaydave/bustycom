@@ -53,15 +53,16 @@ jobs:
     # whose `hello` row reads 9.9x concludes `failure` while `build` and `selftest` both
     # passed. Requiring the whole run would make a sub-bar memory row stall the writer --
     # the coupling the job's `needs: [build, selftest]` existed to avoid. What the writer
-    # needs is that *those two* jobs passed, and the step below asks for exactly that. A
-    # cancelled run is the one case the payload can settle for free -- a landing cancels the
-    # push before it, and there is no tree under it to ask about -- so it is skipped here
-    # rather than starting a job whose first step could only refuse.
+    # needs is that *those two* jobs passed, and the step below asks for exactly that.
+    #
+    # A cancelled run is *not* excluded: a landing cancels the push run before it, and on a
+    # night of twenty-six landings almost no push run survives. Its tree is still a tree the
+    # author landed, so the writer measures it -- with a build it makes itself, since the
+    # cancelled run never uploaded one, and with no verdict, which the pull request body says.
     if: |
       github.event_name == 'workflow_dispatch' ||
       (github.event.workflow_run.event == 'push' &&
-       github.event.workflow_run.head_branch == 'master' &&
-       github.event.workflow_run.conclusion != 'cancelled')
+       github.event.workflow_run.head_branch == 'master')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -75,7 +76,7 @@ jobs:
           ref: ${{ github.event.workflow_run.head_sha || inputs.sha || 'master' }}
           fetch-depth: 0
 
-      - name: Name the run that built this tree, and require its gate
+      - name: Name the run that built this tree
         # The build is the main workflow's artifact for this tree, not a second compile:
         # the writer has to measure with the binary `selftest` just ran. A `workflow_run`
         # names that run; a rehearsal looks it up by sha.
@@ -100,17 +101,23 @@ jobs:
             echo "::error::no successful busty run built $sha, so there is no build to measure it with"
             exit 2
           fi
-          for job in build selftest; do
-            conclusion="$(gh run view "$run" --json jobs \
-                          --jq ".jobs[] | select(.name == \"$job\") | .conclusion")"
-            if [ "$conclusion" != "success" ]; then
-              echo "::error::run $run's $job concluded '${conclusion:-missing}', so this tree's gate did not pass"
-              exit 2
-            fi
-          done
+          asked() {
+            gh run view "$run" --json jobs \
+              --jq ".jobs[] | select(.name == \"$1\") | .conclusion" 2>/dev/null || true
+          }
+          gate="$(asked selftest)"
+          # A tree whose `selftest` ran and failed is known red, and nothing this writer
+          # publishes should describe it. Anything else -- cancelled, timed out, never
+          # started -- is a tree with no verdict, which the next step handles.
+          if [ "$gate" = "failure" ]; then
+            echo "::error::run $run's selftest failed, so the floors must not be raised on $sha"
+            exit 2
+          fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "run=$run" >> "$GITHUB_OUTPUT"
-          echo "measuring $sha with the build from run $run, whose build and selftest passed"
+          echo "verdict=${gate:-none}" >> "$GITHUB_OUTPUT"
+          echo "measuring $sha with run $run, whose selftest concluded '${gate:-none}'"
+
 
       - uses: ./.github/actions/rust-env
         with:
@@ -119,9 +126,12 @@ jobs:
           ir-assembler: true
 
       - name: Take the build that run made
-        # The artifact the main workflow uploaded for this tree: the writer runs hosted,
-        # where that is the only handoff. The name carries the run, which is the sha's
-        # run and not this one's, so a rehearsal measures what it names.
+        # The artifact the main workflow uploaded for this tree, when it got that far: the
+        # name carries the run, which is the sha's run and not this one's, so a rehearsal
+        # measures what it names. `continue-on-error` because a cancelled run uploaded
+        # nothing, and that is a path this job has an answer for rather than a failure.
+        id: artifact
+        continue-on-error: true
         uses: actions/download-artifact@v4
         with:
           name: busty-build-${{ steps.source.outputs.run }}
@@ -130,6 +140,7 @@ jobs:
           path: ${{ runner.temp }}/busty-build
 
       - name: Unpack that run's build
+        if: steps.artifact.outcome == 'success'
         run: |
           handoff="$(ls "$RUNNER_TEMP"/busty-build/*.tar)"
           rm -rf compiler/target
@@ -148,6 +159,20 @@ jobs:
             mv "compiler/$member" compiler/target
           fi
           echo "unpacked $(tar -tf "$handoff" | wc -l) entries into compiler/target"
+
+      - name: Build bustc for this tree
+        # The fallback: the run that would have handed a build over was cancelled, so the
+        # writer compiles the tree it is going to measure. Same command as `busty`'s own
+        # `build` job, because the gate below wants the test binaries too. Ten minutes,
+        # paid only when no artifact arrived, and the pull request body says the numbers
+        # came from a build made here and carry no `selftest` verdict.
+        if: steps.artifact.outcome != 'success'
+        env:
+          CARGO_INCREMENTAL: '0'
+        run: |
+          rm -rf "$RUNNER_TEMP"/busty-build
+          (cd compiler && cargo build -p busty-driver --bin bustc && cargo test --no-run)
+          test -x compiler/target/debug/bustc || { echo '::error::the build made here carries no bustc'; exit 2; }
 
       - name: Make the build newer than the checkout
         run: |
@@ -215,7 +240,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           DERIVE_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: python3 scripts/derive_publish.py --write write.json --corpus corpus.json --floors floors.json --summary "$GITHUB_STEP_SUMMARY"
+          BUILT: ${{ steps.artifact.outcome == 'success' && 'artifact' || 'self' }}
+          VERDICT: ${{ steps.source.outputs.verdict }}
+        run: |
+          python3 scripts/derive_publish.py --write write.json --corpus corpus.json --floors floors.json \
+            --built "$BUILT" --verdict "$VERDICT" --summary "$GITHUB_STEP_SUMMARY"
 
       - name: Summarize
         if: always()
