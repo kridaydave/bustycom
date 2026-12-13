@@ -3166,27 +3166,44 @@ impl Resolution {
         })
     }
 
+    /// How many impls of `trait_def` this crate has for `ty`.
+    ///
+    /// One is a choice the receiver alone settles. More than one is the question an
+    /// operator's *right* operand answers — `impl Add<u8> for M` beside
+    /// `impl Add<i64> for M` — and a caller that must read the operand before it
+    /// can pick has to know whether the pick is a question at all.
+    pub fn impl_count(&self, ty: Ty, trait_def: DefId) -> usize {
+        let ty = ty_matched(self, ty);
+        self.impls_of(trait_def).filter(|header| self.header_binds(header, ty).is_some()).count()
+    }
+
+    /// The binds one impl header takes from the subject, or `None` when the header
+    /// describes another type.
+    fn header_binds(&self, header: &ImplHeader, ty: Ty) -> Option<Vec<Option<Ty>>> {
+        let mut binds: Vec<Option<Ty>> = vec![None; header.params().len()];
+        if self.match_template(header.self_ty, ty, &mut binds) {
+            return Some(binds);
+        }
+        // A template header (`Wrap<T>`) against an instantiated subject (the
+        // instance def of `Wrap<i64>`): the template match above compares `Ty`
+        // shapes directly, and an applied template against an instance def never
+        // reaches the element-wise question. `shape` reads both as (template,
+        // arguments), which is that question.
+        let matched = match (self.shape(header.self_ty), self.shape(ty)) {
+            (Some((hdef, hargs)), Some((sdef, sargs))) if hdef == sdef && hargs.len() == sargs.len() => {
+                hargs.iter().zip(sargs.iter()).all(|(harg, sarg)| self.match_template_in(*harg, *sarg, &mut binds, &[]))
+            }
+            _ => false,
+        };
+        matched.then_some(binds)
+    }
+
     fn impl_method_where(&self, ty: Ty, trait_def: DefId, name: &str, keep: impl Fn(&ImplHeader) -> bool) -> Option<(DefId, Vec<Ty>)> {
         let ty = ty_matched(self, ty);
         for header in self.impls_of(trait_def).filter(|header| keep(header)) {
-            let mut binds: Vec<Option<Ty>> = vec![None; header.params().len()];
-            if !self.match_template(header.self_ty, ty, &mut binds) {
-                // A template header (`Wrap<T>`) against an instantiated
-                // subject (the instance def of `Wrap<i64>`): the template
-                // match above compares `Ty` shapes directly, and an applied
-                // template against an instance def never reaches the
-                // element-wise question. `shape` reads both as
-                // (template, arguments), which is that question.
-                let matched = match (self.shape(header.self_ty), self.shape(ty)) {
-                    (Some((hdef, hargs)), Some((sdef, sargs))) if hdef == sdef && hargs.len() == sargs.len() => {
-                        hargs.iter().zip(sargs.iter()).all(|(harg, sarg)| self.match_template_in(*harg, *sarg, &mut binds, &[]))
-                    }
-                    _ => false,
-                };
-                if !matched {
-                    continue;
-                }
-            }
+            let Some(mut binds) = self.header_binds(header, ty) else {
+                continue;
+            };
             let Some(method) = self.methods.iter().find(|method| {
                 method.trait_def == Some(trait_def) && method.name == name && method.impl_def == header.def
             }) else {
