@@ -1149,23 +1149,28 @@ fn a_dependency_publishes_its_modules_types_and_traits() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A macro a dependency exports is not an item an image carries, and the refusal
-/// names the macro rather than leaving "unresolved import" — which would claim the
-/// crate does not export a name rustc resolves.
+/// A `#[macro_export]` macro a dependency exports crosses the image with its arms,
+/// and a dependent invokes it through a `use` exactly as rustc does: the image
+/// carries the matcher and the transcriber, not just the name.
 #[test]
-fn a_macro_from_a_dependency_is_refused_by_name() {
+fn a_macro_from_a_dependency_crosses_the_image() {
     let dir = scratch("macro");
     compile_dependency(
         &dir,
-        "#[macro_export]\nmacro_rules! twice {\n    ($e:expr) => { $e * 2 };\n}\n",
+        "pub fn three() -> i64 { 3 }\n\
+         #[macro_export]\n\
+         macro_rules! twice {\n\
+             () => { $crate::three() * 2 };\n\
+             ($e:expr) => { $e * 2 };\n\
+         }\n",
     );
-    let (code, stderr) = compile_dependent(&dir, "use dep::twice;\nfn main() { println!(\"{}\", twice!(3)); }\n");
-    assert_ne!(code, Some(0), "a macro cannot cross the image:\n{stderr}");
-    assert!(
-        stderr.contains("`twice` is a macro `dep` exports"),
-        "the refusal names the macro and the crate that exports it:\n{stderr}"
+    let (code, stderr) = compile_dependent(
+        &dir,
+        "use dep::twice;\nfn main() { println!(\"{} {}\", twice!(), twice!(3)); }\n",
     );
-    assert!(!stderr.contains("unresolved import"), "and not the name-does-not-exist answer:\n{stderr}");
+    assert_eq!(code, Some(0), "a macro crosses the image with its arms:\n{stderr}");
+    let output = Command::new(dir.join("out").join("app")).output().expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "6 6\n");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

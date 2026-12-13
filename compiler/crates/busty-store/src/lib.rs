@@ -10,10 +10,33 @@
 
 use busty_span::{BytePos, FileId, Footprint, Span};
 
-/// What a standard library type is, for the phases that have to treat one as more
-/// than a struct: a dereference to look through, an allocation to release.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum BuiltinKind {
+/// One list defines the kinds and [`BuiltinKind::ALL`] together.
+///
+/// `ALL` exists so a test can ask every kind its business instead of walking a
+/// second hand-kept list: the two leaks this was written after — a `Mutex` and a
+/// `OnceLock`, each owning a block no release reclaimed — were both invisible for
+/// exactly as long as nothing enumerated the kinds. A variant added here is in
+/// `ALL` by construction, and the exhaustive matches built on `BuiltinKind`
+/// (`owns_storage` here, the release register in `busty-codegen`) then refuse to
+/// compile until its author says what its storage does.
+macro_rules! builtin_kinds {
+    ($($(#[$meta:meta])* $variant:ident,)*) => {
+        /// What a standard library type is, for the phases that have to treat one
+        /// as more than a struct: a dereference to look through, an allocation to
+        /// release.
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        pub enum BuiltinKind {
+            $($(#[$meta])* $variant,)*
+        }
+
+        impl BuiltinKind {
+            /// Every kind, in declaration order.
+            pub const ALL: &'static [BuiltinKind] = &[$(BuiltinKind::$variant),*];
+        }
+    };
+}
+
+builtin_kinds! {
     Ordering,
     Arc,
     /// `std::rc::Rc`: one allocation, a strong count and a weak count, and the
@@ -22,8 +45,13 @@ pub enum BuiltinKind {
     /// `std::rc::Weak`: a handle counted in the weak count, with no value of its
     /// own, and a null block for `Weak::new`.
     Weak,
+    /// `std::sync::Mutex`: one block holding the value, at the address the
+    /// handle names.
     Mutex,
+    /// The guard a `Mutex` hands out: one pointer to the value inside the lock's
+    /// block, and no storage of its own to give back.
     MutexGuard,
+    /// `std::sync::OnceLock`: one block holding the value, null until `set`.
     OnceLock,
     PoisonError,
     Result,
@@ -50,6 +78,40 @@ pub enum BuiltinKind {
     /// whole contract, so the ring's wrap is the runtime's business and this
     /// build's business is that every method reads it in logical order.
     VecDeque,
+}
+
+impl BuiltinKind {
+    /// Whether this kind's own constructor allocates storage the drop glue has to
+    /// give back, over and above whatever its *fields* own.
+    ///
+    /// The distinction is the whole of the defect this answers: a `Result` or an
+    /// `Option` can own a `String` payload, but that payload is a field the layout
+    /// walk already releases, so the kind adds no allocation of its own. A `Mutex`
+    /// declared one pointer field and owned a block, and nothing said so.
+    ///
+    /// Exhaustive on purpose: a new kind does not compile until its author answers,
+    /// and the answer is checked against `busty-codegen`'s release register by a
+    /// test that names any kind the two disagree about.
+    pub const fn owns_storage(self) -> bool {
+        match self {
+            BuiltinKind::Arc
+            | BuiltinKind::Rc
+            | BuiltinKind::Weak
+            | BuiltinKind::Mutex
+            | BuiltinKind::OnceLock
+            | BuiltinKind::HashMap
+            | BuiltinKind::BTreeMap
+            | BuiltinKind::BTreeSet
+            | BuiltinKind::LinkedList
+            | BuiltinKind::VecDeque => true,
+            BuiltinKind::Ordering
+            | BuiltinKind::MutexGuard
+            | BuiltinKind::PoisonError
+            | BuiltinKind::Result
+            | BuiltinKind::Option
+            | BuiltinKind::MapEntry => false,
+        }
+    }
 }
 
 /// One standard library type, template or instantiation. An instance carries the
@@ -1045,6 +1107,12 @@ pub enum ElemTy {
     /// payload type to hold, and so that `["-c", "exit 3"]` is an array a
     /// `Command::args` can be handed.
     Str,
+    /// `String`: an element that owns a buffer of its own. It is three words —
+    /// the buffer, its length and its capacity — exactly as `Vec<u8>` is, and
+    /// the vector that holds it releases every element's buffer where it gives
+    /// the element up, which is what makes a list of strings a list of
+    /// allocations rather than a list of leaked headers.
+    String,
     /// `&[u8]`: the pointer and length a byte slice is, the same two words a
     /// `&str` is. It exists so that a byte-walking API can answer the bytes it
     /// walked — `[u8]::strip_prefix` answers `Option<&[u8]>` in rustc, and with
@@ -1086,6 +1154,7 @@ impl ElemTy {
             Ty::Adt(def) => Some(ElemTy::Adt(def)),
             Ty::Tuple(index) => Some(ElemTy::Tuple(index)),
             Ty::Str => Some(ElemTy::Str),
+            Ty::String => Some(ElemTy::String),
             Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false } => Some(ElemTy::Bytes),
             Ty::IntVar(index) => Some(ElemTy::IntVar(index)),
             Ty::FloatVar(index) => Some(ElemTy::FloatVar(index)),
@@ -1109,6 +1178,7 @@ impl ElemTy {
             ElemTy::Adt(def) => Ty::Adt(def),
             ElemTy::Tuple(index) => Ty::Tuple(index),
             ElemTy::Str => Ty::Str,
+            ElemTy::String => Ty::String,
             ElemTy::Bytes => Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false },
             ElemTy::IntVar(index) => Ty::IntVar(index),
             ElemTy::FloatVar(index) => Ty::FloatVar(index),
