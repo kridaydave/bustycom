@@ -174,8 +174,7 @@ const UNIMPLEMENTED_OPTION_METHODS: [&str; 18] = [
     "copied",
 ];
 
-const UNIMPLEMENTED_VEC_METHODS: [&str; 19] = [
-    "is_empty",
+const UNIMPLEMENTED_VEC_METHODS: [&str; 17] = [
     "insert",
     "remove",
     "retain",
@@ -190,7 +189,6 @@ const UNIMPLEMENTED_VEC_METHODS: [&str; 19] = [
     "as_mut_slice",
     "sort_by",
     "reverse",
-    "swap",
     "contains",
     "dedup",
     // The buffer-to-box handover: `Vec`'s three words are already the block, the
@@ -544,6 +542,12 @@ pub enum TExprKind {
     /// `v.clear()`: the live elements' glue, and the length set to 0. The buffer
     /// stays, so the next `push` reuses it.
     VecClear(TPlace),
+    /// `v.reserve(n)`: room for `n` more than the length, taken in one block.
+    /// The growth policy is codegen's, the same one `push` uses.
+    VecReserve { base: TPlace, additional: Box<TExpr> },
+    /// `v.swap(i, j)`: the two elements exchange places, both bounds-checked the
+    /// way an index read is.
+    VecSwap { base: TPlace, i: Box<TExpr>, j: Box<TExpr> },
     /// `Some(value)`: the tag set and the payload written.
     Some(Box<TExpr>),
     /// `None`: the tag alone. The payload's type is the option's.
@@ -1743,6 +1747,15 @@ fn shift_expr(expr: &mut TExpr) {
         }
         TExprKind::Capacity(inner) | TExprKind::VecPop(inner) => shift_expr(inner),
         TExprKind::VecClear(base) => shift_place(base),
+        TExprKind::VecReserve { base, additional } => {
+            shift_place(base);
+            shift_expr(additional);
+        }
+        TExprKind::VecSwap { base, i, j } => {
+            shift_place(base);
+            shift_expr(i);
+            shift_expr(j);
+        }
         TExprKind::OptionTag { value, .. } => shift_expr(value),
         TExprKind::StrSplit { value, sep } => {
             shift_expr(value);
@@ -11971,6 +11984,18 @@ self.is_place(base)
                 return Ok(call);
             }
         }
+        // `w.write_all(buf)`: `std::io::Write`'s *provided* method. This build has
+        // no provided methods, so the call is lowered to the body rustc provides
+        // from `write` — a run at a time until the buffer empties — which the
+        // modelled `io` module spells out: `write_all` takes a `&mut dyn Write`
+        // and dispatches `write` through its table, `write_all_of` is the same walk
+        // over a concrete writer's own `write`. Both are real bodies, so a program
+        // that writes really writes.
+        if name == "write_all" && args.len() == 1 && type_args.is_empty() {
+            if let Some(call) = self.write_all_call(receiver, &args[0], span, expected)? {
+                return Ok(call);
+            }
+        }
         if name == "unwrap" && args.is_empty() {
             if let Some(call) = self.slice_try_into_unwrap(receiver, span, expected)? {
                 return Ok(call);
@@ -12518,7 +12543,9 @@ self.is_place(base)
                 let through = |place: &TPlace, ty: Ty| TExpr { ty, span: receiver_expr.span, kind: TExprKind::Read { place: place.clone() } };
                 let arity = match name {
                     "push" => 1,
-                    "len" | "capacity" | "pop" | "clear" => 0,
+                    "len" | "capacity" | "pop" | "clear" | "is_empty" => 0,
+                    "reserve" => 1,
+                    "swap" => 2,
                     _ => usize::MAX,
                 };
                 if arity != usize::MAX && arity != args.len() {
@@ -12556,6 +12583,18 @@ self.is_place(base)
                         let value = through(&place, receiver_expr.ty);
                         return Ok(TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Len(Box::new(value)) });
                     }
+                    // `v.is_empty()` is the length against zero, with nothing new
+                    // emitted: `String::is_empty` is the same two expressions.
+                    "is_empty" => {
+                        let value = through(&place, receiver_expr.ty);
+                        let len = TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Len(Box::new(value)) };
+                        let zero = TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Int(0) };
+                        return Ok(TExpr {
+                            ty: Ty::Bool,
+                            span,
+                            kind: TExprKind::Binary(BinOp::Eq, Box::new(len), Box::new(zero)),
+                        });
+                    }
                     // A method `std`'s vector has and this build does not is a
                     // surface it has not implemented, which is `BUSTY002` — a
                     // refusal a build system reads as "not built yet" — rather than
@@ -12583,6 +12622,28 @@ self.is_place(base)
                         }
                         writer(self)?;
                         return Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::VecSort { base: place, elem } });
+                    }
+                    "reserve" => {
+                        writer(self)?;
+                        let additional = self.check_expr(&args[0], Some(Ty::Int(IntTy::Usize)))?;
+                        let additional = self.coerce(span, Ty::Int(IntTy::Usize), additional)?;
+                        return Ok(TExpr {
+                            ty: Ty::Unit,
+                            span,
+                            kind: TExprKind::VecReserve { base: place, additional: Box::new(additional) },
+                        });
+                    }
+                    "swap" => {
+                        writer(self)?;
+                        let i = self.check_expr(&args[0], Some(Ty::Int(IntTy::Usize)))?;
+                        let i = self.coerce(span, Ty::Int(IntTy::Usize), i)?;
+                        let j = self.check_expr(&args[1], Some(Ty::Int(IntTy::Usize)))?;
+                        let j = self.coerce(span, Ty::Int(IntTy::Usize), j)?;
+                        return Ok(TExpr {
+                            ty: Ty::Unit,
+                            span,
+                            kind: TExprKind::VecSwap { base: place, i: Box::new(i), j: Box::new(j) },
+                        });
                     }
                     name if UNIMPLEMENTED_VEC_METHODS.contains(&name) => {
                         refusal(self.diags, span, &format!("a `Vec` method this build does not implement (`{name}`)"));
@@ -15482,6 +15543,77 @@ self.is_place(base)
     /// (`&str` as `str`, `T` as `T` — the reflexive blanket), or the one
     /// `AsRef` impl the crate wrote for the receiver at that target. A target
     /// this position does not name is left to the ordinary lookup.
+    /// The `std::io::Write` this build splices in, by name among the floor's traits.
+    fn io_write_trait(&self) -> Option<DefId> {
+        self.res
+            .traits
+            .iter()
+            .find(|decl| decl.name == "Write" && self.res.is_floor(self.res.module_of(decl.def)))
+            .map(|decl| decl.def)
+    }
+
+    /// `w.write_all(buf)`: the body `std::io::Write` provides from `write`, read as
+    /// the modelled `io` module's own function.
+    ///
+    /// `None` when the receiver is not a `Write` this build models, so the ordinary
+    /// lookup still reports a name it does not know. A `&dyn Write` (not `&mut`) is
+    /// refused by name rather than written through, because `write` takes `&mut
+    /// self` and a shared object has nothing to write into.
+    fn write_all_call(
+        &mut self,
+        receiver: &ExprTree,
+        arg: &ExprTree,
+        span: Span,
+        expected: Option<Ty>,
+    ) -> Result<Option<TExpr>, ()> {
+        // The `std::io::Write` this build splices in: the floor's own `Write`, found
+        // by name among the floor's traits — it is not one of the prelude's
+        // `builtin` rows, which are the operator and marker traits.
+        let Some(write_trait) = self.io_write_trait() else { return Ok(None) };
+        let probed = self.probe_rolled_back(|checker| match checker.is_place(receiver) {
+            true => checker.check_place(receiver).map(|(_, ty)| ty),
+            false => checker.check_expr(receiver, None).map(|value| value.ty),
+        });
+        let Ok(probed) = probed else { return Ok(None) };
+        let receiver_ty = self.representative(probed);
+        // The helper's name, and the argument standing for `&mut self`: a receiver
+        // that is already a `&mut` is one, and a place of a writer is borrowed.
+        let (helper, receiver_arg) = match receiver_ty {
+            Ty::Dyn { def, mutable: true, .. } if def == write_trait => ("write_all", receiver.clone()),
+            Ty::Dyn { def, .. } if def == write_trait => {
+                refusal(
+                    self.diags,
+                    span,
+                    "`write_all` on a `&dyn Write`: the method takes `&mut self`, and a shared trait object has nothing to write into",
+                );
+                return Err(());
+            }
+            Ty::Ref { ref def, mutable: true }
+                if self.res.impl_method(Ty::Adt(*def), write_trait, "write").is_some() =>
+            {
+                ("write_all_of", receiver.clone())
+            }
+            Ty::AppRef { mutable: true, .. } | Ty::PrimRef { mutable: true, .. } => {
+                ("write_all_of", receiver.clone())
+            }
+            other if self.res.impl_method(other, write_trait, "write").is_some() => (
+                "write_all_of",
+                ExprTree { span, kind: ExprKind::Ref { mutable: true, inner: Box::new(receiver.clone()) } },
+            ),
+            _ => return Ok(None),
+        };
+        let call = ExprTree {
+            span,
+            kind: ExprKind::Call(Box::new(CallExpr {
+                callee: vec!["crate".to_owned(), "std".to_owned(), "io".to_owned(), helper.to_owned()],
+                callee_span: span,
+                type_args: Vec::new(),
+                args: vec![receiver_arg, arg.clone()],
+            })),
+        };
+        Ok(Some(self.check_expr(&call, expected)?))
+    }
+
     fn as_ref_call(
         &mut self,
         receiver: &ExprTree,
@@ -27260,6 +27392,11 @@ impl Finalize<'_> {
                 self.expr(right, false);
             }
             TExprKind::VecClear(_) | TExprKind::Char(_) | TExprKind::Str(_) | TExprKind::None { .. } => {}
+            TExprKind::VecReserve { additional, .. } => self.expr(additional, false),
+            TExprKind::VecSwap { i, j, .. } => {
+                self.expr(i, false);
+                self.expr(j, false);
+            }
             TExprKind::DequeNew { capacity, .. } => {
                 if let Some(capacity) = capacity.as_mut() {
                     self.expr(capacity, false);
