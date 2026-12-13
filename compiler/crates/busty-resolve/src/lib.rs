@@ -12890,20 +12890,14 @@ fn resolve_fields(
         // that rustc refuses with `E0106`. Nothing checks how long the referent
         // lives, which is the divergence the corpus README names: a reference field
         // is a borrowed pointer this build stores and reads like any other.
-        if matches!(ty, Ty::Slice { .. }) {
-            // A slice is a fat pointer, and as a *field* it is a shape this build
-            // has no storage for — a different question from the lifetime the field
-            // would also need.
-            diags.error(
-                Code::MISSING_LIFETIME,
-                field.span,
-                format!(
-                    "missing lifetime specifier: {what} `{}` is a slice, and a slice field needs a lifetime and a length this build does not store",
-                    field.describe()
-                ),
-            );
-            return None;
-        }
+        //
+        // A *slice* field is the same answer with one more word: `&'a [T]` is
+        // `Ty::Slice`, a fat `{ptr, i64}` that `size_of` already measures at 16 and
+        // whose length `sequence_parts` already reads from the second slot, exactly
+        // as it does for the two-word `Ty::Str` a field has long accepted. It was
+        // refused here with `E0106` on the claim that the length had nowhere to go;
+        // `conformance/corpus/slice/field_slice.rs` is the shape that falsifies it
+        // (`memchr`'s `enum Imp<'a> { Borrowed(&'a [u8]) }` is the same field).
         if field.name.is_some() && resolved.iter().any(|seen| seen.name == field.name) {
             diags.error(
                 Code::DUPLICATE_FIELD_DECL,
@@ -12954,7 +12948,14 @@ fn shipped_cstr(store: &Store, res: &Resolution) -> Option<DefId> {
 /// substituted fields, which is why the two can never disagree about a position.
 fn layout_from_adt(adt: &AdtDef) -> AdtLayout {
     let mut layout = AdtLayout {
-        has_tag: adt.kind == AdtKind::Enum,
+        // An enum with one variant has nothing to tell apart, so rustc gives it no
+        // discriminant: `enum One { A }` is a zero-sized type and `enum One { A(u8) }`
+        // is its payload's width. The pattern side of this build already reads it
+        // that way (`tagged` is `adt.variants.len() > 1` in the checker); the layout
+        // was the half that said otherwise, and a tag nobody reads is four bytes and
+        // an alignment floor that a struct holding such an enum inherits — `struct
+        // Outer { a: u8, e: One, b: u8 }` is 2 bytes aligned 1 in rustc.
+        has_tag: adt.kind == AdtKind::Enum && adt.variants.len() > 1,
         variants: Vec::with_capacity(adt.variants.len()),
         align: adt.align,
         // Set by the driver for the one prelude type whose body rustc declares
@@ -13047,14 +13048,14 @@ fn layout_of(
 
 /// Whether a zero-sized `def` is a value this build can place.
 ///
-/// A struct is: `layout_from_adt` gives every field a slot, `()` included, so a
-/// marker struct is carried the way the unit type is. An enum is not — its tag is
-/// a shape with no slot in this model — and neither is the shipped `CStr`, whose
-/// rustc body is an unsized slice: a value of either is refused where a marker,
-/// which rustc accepts, is not.
+/// A one-variant shape is: `layout_from_adt` gives every field a slot, `()` included,
+/// and gives no tag to an enum with a single variant, so a marker is carried the way
+/// the unit type is — `struct Zst;` and `enum One { A }` alike. What is not placeable
+/// is a *tagged* enum (which has no slot for a marker in this model) or the shipped
+/// `CStr`, whose rustc body is an unsized slice: a value of either is refused where a
+/// marker, which rustc accepts, is not.
 fn zero_sized_is_placeable(store: &Store, res: &Resolution, def: DefId) -> bool {
-    res.adt(def).is_some_and(|adt| adt.kind == AdtKind::Struct && adt.variants.len() == 1)
-        && shipped_cstr(store, res) != Some(def)
+    res.adt(def).is_some_and(|adt| adt.variants.len() == 1) && shipped_cstr(store, res) != Some(def)
 }
 
 /// The name of the shipped unsized type a written type places by value, if any.

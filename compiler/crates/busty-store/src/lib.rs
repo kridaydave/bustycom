@@ -1825,8 +1825,8 @@ pub struct AdtLayout {
     /// Whether the type's body has no size: rustc's `core::ffi::CStr` is the one,
     /// and a reference to it is a wide pointer.
     ///
-    /// The front end cannot spell an unsized struct (a slice field is `E0106`), so
-    /// the prelude's `CStr` is marked here by the driver once the prelude is
+    /// The front end cannot declare a struct whose body is unsized, so the
+    /// prelude's `CStr` is marked here by the driver once the prelude is
     /// classified. What it changes is the width of a pointer to it: rustc's `&CStr`
     /// is data and length, 16 bytes, where `&T` of a sized type is 8.
     pub no_size: bool,
