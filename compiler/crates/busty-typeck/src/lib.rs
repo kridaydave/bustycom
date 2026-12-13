@@ -17382,6 +17382,28 @@ self.is_place(base)
                         return Err(());
                     }
                 },
+                // `let it = map.iter(); for (k, v) in it`: the iterable was bound
+                // to a local first, so what the loop holds is the borrow `iter()`
+                // answered rather than the call. The table is read through it, which
+                // is one dereference this place names explicitly.
+                TExprKind::Local(local) => match self.representative(iterable.ty) {
+                    Ty::Ref { def, .. } => (TPlace { local: *local, projections: vec![TProjection::Deref] }, def),
+                    other => {
+                        refusal(self.diags, span, &format!("a `for` loop over a pair in `{}`", self.shown(other)));
+                        return Err(());
+                    }
+                },
+                TExprKind::Read { place } => match self.representative(iterable.ty) {
+                    Ty::Ref { def, .. } => {
+                        let mut place = place.clone();
+                        place.projections.push(TProjection::Deref);
+                        (place, def)
+                    }
+                    other => {
+                        refusal(self.diags, span, &format!("a `for` loop over a pair in `{}`", self.shown(other)));
+                        return Err(());
+                    }
+                },
                 _ => {
                     refusal(
                         self.diags,
@@ -22623,8 +22645,11 @@ self.is_place(base)
                 if !arity(0, self) {
                     return Some(Err(()));
                 }
-                let ty = Ty::Ref { def, mutable: false };
-                Some(Ok(TExpr { ty, span, kind: TExprKind::BTreeIter { map: place, map_ty: Ty::Adt(def), index: 0 } }))
+                // The borrow the loop walks, as a reference a program can bind:
+                // `let it = map.iter();` keeps the table alive and `for (k, v) in
+                // it` reads through it. Answering the block instead would make the
+                // local's declared type a lie and the loop over it empty.
+                Some(Ok(TExpr { ty: Ty::Ref { def, mutable: false }, span, kind: TExprKind::Borrow { place, mutable: false } }))
             }
             other => {
                 refusal(self.diags, span, &format!("a `BTreeMap` method this build does not implement (`{other}`)"));
