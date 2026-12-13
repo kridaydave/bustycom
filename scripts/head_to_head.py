@@ -1027,7 +1027,12 @@ def _observed_band(peaks):
         return {"process_rss_observed": [], "process_rss_excluded": [],
                 "process_rss_observed_reps": 0, "process_rss_dropped_reps": 0}
     best = max(peaks)
-    band = 2 * _mad_scaled(peaks)
+    # A floor under the band, because two scaled MADs of a tightly clustered arm is
+    # smaller than the between-rep difference: on CI that made a 1.6 MB near-tie look
+    # like a miss and excluded 4 reps of 10. The band is for reps that missed the peak,
+    # not for reps that read a little under the best, so it never goes below half a
+    # megabyte -- a reader who sees "6 of 10" will assume the worst without one.
+    band = max(512.0, 2 * _mad_scaled(peaks))
     observed = [p for p in peaks if p >= best - band]
     return {"process_rss_observed": observed,
             "process_rss_excluded": [p for p in peaks if p < best - band],
