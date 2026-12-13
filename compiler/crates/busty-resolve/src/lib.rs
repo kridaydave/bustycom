@@ -1882,6 +1882,7 @@ impl Resolution {
             Ty::Slice { elem, mutable: true } => format!("&mut [{}]", self.ty_name_in(elem)),
             Ty::Vec { elem } => format!("Vec<{}>", self.ty_name_in(elem)),
             Ty::Option { elem } => format!("Option<{}>", self.ty_name_in(elem)),
+            Ty::BoxSlice { elem } => format!("Box<[{}]>", self.ty_name_in(elem)),
             // An instantiation is named by its template and its arguments —
             // `MaybeUninit<u8>`, not `{struct}` — because the type is the whole of
             // what a diagnostic like `field `bytes` has type `[MaybeUninit<u8>; 40]`
@@ -4630,6 +4631,9 @@ impl Resolution {
             Ty::Vec { elem } => Some(Ty::Vec { elem: self.subst_elem(store, elem, args) }),
             Ty::Array { elem, len } => Some(Ty::Array { elem: self.subst_elem(store, elem, args), len }),
             Ty::Slice { elem, mutable } => Some(Ty::Slice { elem: self.subst_elem(store, elem, args), mutable }),
+            // `Box<[T]>` over a parameter: the block's address beside its length,
+            // at the element the instantiation names.
+            Ty::BoxSlice { elem } => Some(Ty::BoxSlice { elem: self.subst_elem(store, elem, args) }),
             Ty::RawPtr { elem, mutable } => Some(Ty::RawPtr { elem: self.subst_elem(store, elem, args), mutable }),
             Ty::Tuple(index) => {
                 let elements = store.tuple_of(index)?.to_vec();
@@ -7495,7 +7499,7 @@ pub fn arch_intrinsic_message(name: &str) -> String {
 /// `String` is absent on purpose: it takes no arguments, so a written path to it is
 /// resolved by a different site, and this rule would claim a spelling it does not
 /// answer.
-fn builtin_path_name(name: &str) -> Option<&'static str> {
+pub fn builtin_path_name(name: &str) -> Option<&'static str> {
     match name {
         "std::boxed::Box" | "alloc::boxed::Box" | "__busty_alloc_crate::boxed::Box" => Some("Box"),
         "std::vec::Vec" | "alloc::vec::Vec" | "__busty_alloc_crate::vec::Vec" => Some("Vec"),
@@ -9525,7 +9529,7 @@ fn copyable_field(store: &Store, res: &Resolution, def: DefId, ty: Ty, args: &[T
         // another name, and a borrow of one is a borrow.
         Ty::Dyn { owned: true, .. } => FieldCopy::NotCopy,
         Ty::Dyn { .. } => FieldCopy::Copy,
-        Ty::String | Ty::Vec { .. } | Ty::Box(_) | Ty::Closure(_) | Ty::Ptr(_) => FieldCopy::NotCopy,
+        Ty::String | Ty::Vec { .. } | Ty::Box(_) | Ty::BoxSlice { .. } | Ty::Closure(_) | Ty::Ptr(_) => FieldCopy::NotCopy,
         // A tuple is `Copy` when each of its members is, which is rustc's builtin
         // impl for every tuple whose elements are `Copy`.
         Ty::Tuple(index) => match store.tuple_of(index) {
@@ -12256,13 +12260,13 @@ fn ty_of(
                     return None;
                 }
             }
-            // A `Box` of a slice has the same shape of problem and no allocation to
-            // own: rustc's is data beside a length, and this build's `Box<T>` is one
-            // word. Laid out at 8 it would be a silently wrong shape rather than a
-            // wall, so it is refused where it is written.
-            if matches!(pointee, Ty::Slice { .. }) {
-                refusal(diags, span, BOX_OF_A_SLICE);
-                return None;
+            // A `Box` of a slice is its own type rather than a `Box` of the two-word
+            // `&[T]` value this build spells a written slice with: the box owns the
+            // block and the slice borrows one, and rustc's `Box<[T]>` is the
+            // block's address beside its length. `Ty::BoxSlice` carries the element
+            // so that `size_of` answers 16 without a pointee-table lookup.
+            if let Ty::Slice { elem, .. } = pointee {
+                return Some(store.intern_box_slice(elem));
             }
             let pointee = match pointee {
                 // Monomorphisation substitutes a parameter in a signature; a
@@ -13049,11 +13053,6 @@ fn resolve_fields(
 /// annotation or `Box::new` (the checker). One string, because a wall is only a
 /// wall where every path meets the same one.
 pub const BOX_OF_UNSIZED: &str = "a `Box` of a type with no size (`Box<core::ffi::CStr>`): rustc's is a two-word pointer and this build's `Box<T>` is one word";
-
-/// What a `Box` of a slice is refused with. Same arithmetic as [`BOX_OF_UNSIZED`]:
-/// a boxed slice is `(ptr, len)` in rustc and one word here, and this build has no
-/// `into_boxed_slice` or unsizing coercion to make one.
-pub const BOX_OF_A_SLICE: &str = "a `Box` of a slice (`Box<[T]>`, two words — the data beside its length — where this build's `Box<T>` is one word and has no `into_boxed_slice` to build the other)";
 
 /// Whether this ADT is the unsized type a `Box` of it cannot be laid out at one
 /// word: the `core::ffi::CStr` this compiler ships, or any type the driver has
@@ -15437,6 +15436,7 @@ fn names_projection(store: &Store, res: &Resolution, ty: Ty) -> bool {
         | Ty::Slice { elem, .. }
         | Ty::Vec { elem }
         | Ty::Option { elem } => names_projection(store, res, elem.ty(store)),
+        | Ty::BoxSlice { elem } => names_projection(store, res, elem.ty(store)),
         Ty::Adt(_) | Ty::App(_) | Ty::Ref { .. } | Ty::AppRef { .. } => {
             res.shape(ty).is_some_and(|(_, args)| args.iter().any(|arg| names_projection(store, res, *arg)))
         }

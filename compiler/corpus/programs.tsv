@@ -170,3 +170,4 @@ p_vec_of_strings	`Vec<String>` — the reader, the writer, `join`, vector equali
 sync_atomic_widths	the six atomic widths below eight bytes: their layout, a store/load at each, and fetch_add/fetch_sub/compare_exchange at both signs
 p42_into_through_generic	the caller's expectation settling a call's own generic parameter — `id("x".into())`, a bounded `T: From<u8>`, a struct field, a `Result` payload and an `Option` payload, each converted at the type the position names
 p_vec_of_vec	a `Vec<Vec<i64>>` and a `Vec<Vec<String>>`: a push of a literal and of a built inner vector, `extend` from another outer vector, a walk by reference reading each row's own length, an inner row's length read through the outer index, an element that owns a buffer of its own (`String`), and every inner block released where the outer gives it up
+p_vec_len_temporary	a vector temporary answering `len`/`is_empty`, released where the statement ends
