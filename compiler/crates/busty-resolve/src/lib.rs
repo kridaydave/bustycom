@@ -336,6 +336,11 @@ pub struct CallBound {
 #[derive(Clone, Debug)]
 pub struct Method {
     pub self_ty: Ty,
+    /// The `impl` block that declares this method. A type may carry two impls of
+    /// one trait with different arguments — a derived `PartialEq` beside
+    /// `impl PartialEq<Mask> for Flag` — and both declare `eq` with the same self
+    /// type, so the block is what tells their methods apart.
+    pub impl_def: DefId,
     /// The type a call writes before `::` or `.`, and the module the method was
     /// declared in: a private method is reachable only from there and its
     /// descendants, which is rustc's `E0624`.
@@ -2054,6 +2059,11 @@ impl Resolution {
 
     /// How a diagnostic names a module: `crate` for the root, and the full path
     /// below it otherwise.
+    ///
+    /// The root segment of the shipped surface is spelled the way a crate spells
+    /// it, not the way this compiler keeps it: the `alloc` crate is a module of the
+    /// crate root named `__busty_alloc_crate`, and a refusal that said so would name
+    /// an internal symbol at a program that wrote `use alloc::…`.
     pub fn module_name(&self, module: ModuleId) -> String {
         let mut parts: Vec<String> = Vec::new();
         let mut cursor = Some(module);
@@ -2070,7 +2080,11 @@ impl Resolution {
             return "the crate root".to_owned();
         }
         parts.reverse();
-        parts.join("::")
+        let mut out = parts.join("::");
+        if let Some(rest) = out.strip_prefix("__busty_alloc_crate") {
+            out = format!("alloc{rest}");
+        }
+        out
     }
 
     /// Resolve a path whose last segment names an item in `ns`, from the module
@@ -3130,8 +3144,31 @@ impl Resolution {
     /// arguments: what a `{}`/`{:?}` of a user type calls. `None` when no impl of
     /// the trait matches the type.
     pub fn impl_method(&self, ty: Ty, trait_def: DefId, name: &str) -> Option<(DefId, Vec<Ty>)> {
+        self.impl_method_where(ty, trait_def, name, |_| true)
+    }
+
+    /// The method an operator names: the impl whose written trait arguments are the
+    /// *other* operand's type — `a == b` is `PartialEq<B>::eq` — or, when it wrote
+    /// none, the impl for the operand's own type.
+    ///
+    /// rustc's `PartialEq<Rhs>` selects on the argument; this build's has no `Rhs`
+    /// parameter, so the written argument is the only record of which impl answers.
+    /// A type may carry two: a derived `PartialEq` beside `impl PartialEq<Mask> for
+    /// Flag` (anstyle's `Style` does). Taking either by name alone called
+    /// `eq(&self, other: &Mask)` with a `&Flag` — a mis-compiled program rather than
+    /// a refusal.
+    pub fn impl_method_for_operand(&self, ty: Ty, trait_def: DefId, name: &str, rhs: Ty) -> Option<(DefId, Vec<Ty>)> {
+        let rhs = self.head(rhs);
+        self.impl_method_where(ty, trait_def, name, |header| match header.trait_args() {
+            [] => self.head(ty) == rhs,
+            [written] => self.head(*written) == rhs,
+            _ => false,
+        })
+    }
+
+    fn impl_method_where(&self, ty: Ty, trait_def: DefId, name: &str, keep: impl Fn(&ImplHeader) -> bool) -> Option<(DefId, Vec<Ty>)> {
         let ty = ty_matched(self, ty);
-        for header in self.impls_of(trait_def) {
+        for header in self.impls_of(trait_def).filter(|header| keep(header)) {
             let mut binds: Vec<Option<Ty>> = vec![None; header.params().len()];
             if !self.match_template(header.self_ty, ty, &mut binds) {
                 // A template header (`Wrap<T>`) against an instantiated
@@ -3151,7 +3188,7 @@ impl Resolution {
                 }
             }
             let Some(method) = self.methods.iter().find(|method| {
-                method.trait_def == Some(trait_def) && method.name == name && method.self_ty == header.self_ty
+                method.trait_def == Some(trait_def) && method.name == name && method.impl_def == header.def
             }) else {
                 continue;
             };
@@ -4573,6 +4610,15 @@ impl Resolution {
             // is rustc's E0596).
             (Ty::Slice { elem: from, mutable: from_mut }, Ty::Slice { elem: to, mutable: to_mut }) => {
                 from == to && (from_mut || !to_mut)
+            }
+            // A container's shared borrow supplies a slice of its own element:
+            // `impl Borrow<[u8]> for Vec<u8>`'s `fn borrow(&self) -> &[u8]` views
+            // the vector's buffer, which is what `&self[..]` in that body reads,
+            // and it is the same source rule read one container out. The element
+            // is the container's own, and the view is shared unless the receiver
+            // is a `&mut` — rustc's `&mut self` may hand out either.
+            (Ty::RefTo { pointee, mutable: from_mut }, Ty::Slice { elem: to, mutable: to_mut }) => {
+                (from_mut || !to_mut) && store.pointee_of(pointee) == Some(Ty::Vec { elem: to })
             }
             _ => false,
         }
@@ -7359,9 +7405,9 @@ pub fn arch_intrinsic_message(name: &str) -> String {
 fn builtin_type_import(res: &Resolution, module: ModuleId, last: &str) -> bool {
     let module_name = res.module_name(module);
     match last {
-        "Vec" => module_name == "std::vec" || module_name == "__busty_alloc_crate::vec",
-        "String" => module_name == "std::string" || module_name == "__busty_alloc_crate::string",
-        "Box" => module_name == "std::boxed" || module_name == "__busty_alloc_crate::boxed",
+        "Vec" => module_name == "std::vec" || module_name == "alloc::vec",
+        "String" => module_name == "std::string" || module_name == "alloc::string",
+        "Box" => module_name == "std::boxed" || module_name == "alloc::boxed",
         _ => false,
     }
 }
@@ -12838,20 +12884,14 @@ fn resolve_fields(
         // that rustc refuses with `E0106`. Nothing checks how long the referent
         // lives, which is the divergence the corpus README names: a reference field
         // is a borrowed pointer this build stores and reads like any other.
-        if matches!(ty, Ty::Slice { .. }) {
-            // A slice is a fat pointer, and as a *field* it is a shape this build
-            // has no storage for — a different question from the lifetime the field
-            // would also need.
-            diags.error(
-                Code::MISSING_LIFETIME,
-                field.span,
-                format!(
-                    "missing lifetime specifier: {what} `{}` is a slice, and a slice field needs a lifetime and a length this build does not store",
-                    field.describe()
-                ),
-            );
-            return None;
-        }
+        //
+        // A *slice* field is the same answer with one more word: `&'a [T]` is
+        // `Ty::Slice`, a fat `{ptr, i64}` that `size_of` already measures at 16 and
+        // whose length `sequence_parts` already reads from the second slot, exactly
+        // as it does for the two-word `Ty::Str` a field has long accepted. It was
+        // refused here with `E0106` on the claim that the length had nowhere to go;
+        // `conformance/corpus/slice/field_slice.rs` is the shape that falsifies it
+        // (`memchr`'s `enum Imp<'a> { Borrowed(&'a [u8]) }` is the same field).
         if field.name.is_some() && resolved.iter().any(|seen| seen.name == field.name) {
             diags.error(
                 Code::DUPLICATE_FIELD_DECL,
@@ -14234,10 +14274,16 @@ fn register_impl(
                 // implements it. A materialised trait that declares no parameters
                 // (`From`, `Display`, the comparison traits) keeps the row it had:
                 // its arity is the prelude's business.
-                trait_args = match fill_trait_args(res, store, def, resolved, self_ty) {
-                    Some(filled) => filled,
-                    None => trait_args,
-                };
+                //
+                // What it writes is kept all the same. `impl PartialEq<Effects> for
+                // Style` names an `Rhs` this build's `PartialEq` has no parameter
+                // for, so the prelude cannot fill it — but dropping it left the
+                // header argument-less beside the derive's own `PartialEq`, the two
+                // then looked like one impl of one type and coherence reported
+                // `E0119` on anstyle's `#[derive(PartialEq)]`. rustc's rule is that
+                // two impls conflict only where their trait *arguments* can be one
+                // type, and a written argument is the only record of that.
+                trait_args = fill_trait_args(res, store, def, resolved.clone(), self_ty).unwrap_or(resolved);
             }
         }
         if !materialised {
@@ -14782,7 +14828,16 @@ fn register_impl(
                         );
                         continue;
                     }
-                    if wrong.is_empty() {
+                    // A block may write more trait arguments than this build's
+                    // declaration has parameters: `impl PartialEq<Effects> for
+                    // Style` names an `Rhs` the modelled `PartialEq` declares no
+                    // parameter for, so its `eq(&self, other: &Self)` is a shape
+                    // substituted with `Self` where rustc substitutes `Rhs`. The
+                    // count and the receiver are still the trait's; the types are
+                    // not comparable, so they are left uncompared rather than
+                    // reported as the block's mistake.
+                    let undeclared_argument = trait_args.len() > res.params(trait_def).len().saturating_sub(1);
+                    if wrong.is_empty() && !undeclared_argument {
                         // Which pieces read a projection, read before the
                         // substitution below takes the store mutably.
                         let projected: Vec<bool> =
@@ -14855,6 +14910,7 @@ fn register_impl(
         res.sigs.push(def, sig.clone());
         res.push_method(Method {
             self_ty,
+            impl_def,
             self_def: match res.head(self_ty) {
                 Ty::Adt(def) => def,
                 _ => impl_def,

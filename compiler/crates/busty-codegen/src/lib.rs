@@ -551,7 +551,17 @@ impl<'a> CodegenItem<'a> {
         }
         let ty = match ty {
             Ty::Ref { def, .. } => Ty::Adt(def),
-            Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Vec { elem } | Ty::Option { elem } => match elem.adt() {
+            // `get` answers `Option<&T>` and the `getelementptr` that names the
+            // element is an index over `T`: a body that only ever reads through
+            // one never names `T` any other way, and a module without `%adtT`
+            // is a `getelementptr` whose stride the encoder reads as zero — every
+            // index addressed the first element.
+            Ty::Array { elem, .. }
+            | Ty::Slice { elem, .. }
+            | Ty::Vec { elem }
+            | Ty::Option { elem }
+            | Ty::OptRef { elem, .. }
+            | Ty::PrimRef { elem, .. } => match elem.adt() {
                 Some(def) => Ty::Adt(def),
                 None => return,
             },
@@ -6306,6 +6316,10 @@ fn emit_adt_glue(
     if matches!(item.builtin_kind(def), Some(busty_store::BuiltinKind::BTreeMap | busty_store::BuiltinKind::BTreeSet)) {
         let block = temps.next();
         ir.push_str(&format!("  %{block} = load ptr, ptr {pointer}\n"));
+        // The table gives back the key buffers it owns before its own blocks go:
+        // ownership was decided where the table was created, so the glue needs
+        // no per-key loop and no knowledge of the key's shape.
+        let key_ty = item.builtin_row(def).and_then(|row| row.args.first().copied());
         ir.push_str(&format!("  call void @busty_btree_free(ptr noundef %{block})\n"));
     }
     // A list's glue frees its nodes, and only its nodes: the three words are the
@@ -6710,6 +6724,18 @@ fn sequence_parts(
             ir.push_str(&format!("  %{length} = load i64, ptr {len_slot}\n"));
             Ok((format!("%{data}"), format!("%{length}"), Ty::Int(busty_store::IntTy::U8)))
         }
+        // `&[T; N]`: a pointer to the array, so the value at that address is the
+        // array and its length is the type's. This is the receiver
+        // `include_bytes!("…").len()` has — a byte string literal is a reference
+        // to its bytes — and rustc reads the length through the deref.
+        Ty::RefTo { pointee, .. } => match item.pointees.get(pointee as usize).copied() {
+            Some(Ty::Array { elem, len }) => {
+                let data = temps.next();
+                ir.push_str(&format!("  %{data} = load ptr, ptr {pointer}\n"));
+                Ok((format!("%{data}"), len.to_string(), elem.ty()))
+            }
+            _ => Err(format!("a `{}` indexed or sliced: only an array, a slice and a vector are one", ty.name())),
+        },
         other => Err(format!("a `{}` indexed or sliced: only an array, a slice and a vector are one", other.name())),
     }
 }

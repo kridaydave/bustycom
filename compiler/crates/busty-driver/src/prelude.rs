@@ -1125,6 +1125,9 @@ pub mod std {
         /// reaches it. The trait is declared once, in `alloc::borrow`, so
         /// `std::borrow::ToOwned` and `alloc::borrow::ToOwned` are one trait.
         pub use crate::__busty_alloc_crate::borrow::ToOwned;
+        /// `std::borrow::Borrow`, the same one-trait-two-paths arrangement
+        /// `ToOwned` above has: declared in `alloc::borrow`, reached here.
+        pub use crate::__busty_alloc_crate::borrow::Borrow;
     }
 
     /// `std::num`: rustc re-exports `core::num` here, and a crate reaches the
@@ -2496,6 +2499,43 @@ pub mod std {
     }
 
 "#),
+    // os
+    ("os", r#"    /// `std::os`: the platform's own surface.
+    ///
+    /// What is here is `unix`'s `OsStrExt`, and it is the one method a slice
+    /// return has a source for: `fn as_bytes(&self) -> &[u8]` views the receiver,
+    /// which is the shape registration accepts and the body's tail proves — the
+    /// `OsStr` this build carries is a `String`, and `as_encoded_bytes` is
+    /// already the byte view of it (`clap_lex` writes its own `OsStrExt` over the
+    /// same view). `OsStringExt`, `std::os::windows` and the raw-handle surfaces
+    /// are absent: each needs a type this build does not have.
+    pub mod os {
+        pub mod unix {
+            pub mod ffi {
+                use crate::std::ffi::OsStr;
+
+                /// `std::os::unix::ffi::OsStrExt`: an `OsStr` read as the bytes it
+                /// is. rustc's parameter is `&self` and its answer a `&[u8]`; both
+                /// are the shapes this build now registers, so the declaration is
+                /// source rather than a plate of the checker's by-name rules.
+                pub trait OsStrExt {
+                    fn as_bytes(&self) -> &[u8];
+                }
+
+                impl OsStrExt for OsStr {
+                    fn as_bytes(&self) -> &[u8] {
+                        self.as_encoded_bytes()
+                    }
+                }
+            }
+
+            /// rustc re-exports the trait one module up, and a crate writes
+            /// either path.
+            pub use crate::std::os::unix::ffi::OsStrExt;
+        }
+    }
+
+"#),
     // always
     ("", r#"    pub mod str {
         // The trait `str::FromStr` is the floor's; `String` implements it, and a
@@ -2889,9 +2929,9 @@ pub mod time {
 
 ];
 
-/// Every module a crate may reach without needing: the nine `std` modules this
+/// Every module a crate may reach without needing: the ten `std` modules this
 /// build declares that a program which never names them pays nothing for.
-pub const DEMANDED: [&str; 11] = ["sync", "cell", "collections", "io", "fs", "env", "ffi", "path", "process", "time", "rc"];
+pub const DEMANDED: [&str; 12] = ["sync", "cell", "collections", "io", "fs", "env", "ffi", "path", "os", "process", "time", "rc"];
 
 /// Write the surface one crate sees into `into`: every fragment every crate needs,
 /// plus the ones the crate was found to reach.
@@ -3064,7 +3104,13 @@ pub fn alloc_modules<'a>(texts: impl Iterator<Item = &'a str>) -> AllocModules {
     let any = |names: &[&str]| names.iter().any(|name| words.contains(name));
     AllocModules {
         sync: any(&["Arc"]),
-        collections: any(&["BTreeMap", "BTreeSet", "LinkedList", "VecDeque"]),
+        // The four tables, and the two names that reach them as modules: a crate
+        // that writes `use alloc::collections::btree_map;` and no table name is
+        // still asking for the module, and serde_json's `map.rs:29` imports both
+        // the module and the table. A miss here refuses the import with "`alloc`
+        // ships as a module and its items are not built yet", which names the
+        // wrong module and hides that the mirror was simply not spliced.
+        collections: any(&["BTreeMap", "BTreeSet", "LinkedList", "VecDeque", "collections", "btree_map"]),
         ffi: any(&["CString"]),
     }
 }
@@ -3295,8 +3341,8 @@ pub fn classify(
     let os_str = item(ffi_mod, "OsStr", true);
     let cstring = item(ffi_mod, "CString", true);
     // `core::ffi::CStr` is the one type here whose body has no size. rustc spells
-    // it as a slice of `c_char` behind a reference, and a slice field is `E0106` in
-    // this build, so the declaration cannot say it and the driver says it instead:
+    // it as a slice of `c_char` behind a reference, which is a body this build has
+    // no declaration for, so the driver says it instead:
     // a reference to it is then the wide pointer rustc's is.
     let cstr = item(ffi_mod, "CStr", true);
     let path = item(path_mod, "Path", true);
@@ -3563,8 +3609,8 @@ pub fn classify(
     };
     store.bytes_view = bytes_view;
     // `core::ffi::CStr` is the one type in this build whose body has no size.
-    // rustc spells it as a slice of `c_char` behind a reference and a slice field
-    // is `E0106` here, so the declaration cannot say it and the driver says it:
+    // rustc spells it as a slice of `c_char` behind a reference, which is a body
+    // this build has no declaration for, so the driver says it:
     // a reference to it is then the wide pointer rustc's is, and its own size
     // queries are refused rather than answered.
     if let Some(layout) = res.layouts.get_mut(cstr) {
