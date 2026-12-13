@@ -922,3 +922,53 @@ fn include_str_refuses_non_utf8() {
     assert!(text.contains("not valid UTF-8"), "the reason names the encoding: {text}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A call's result is unified with the caller's expectation **before** its arguments
+/// are checked, which is rustc's order and the only one that settles a parameter the
+/// arguments cannot name.
+///
+/// Measured on rustc 1.99: `let s: String = id("x".into())` builds, because the
+/// `String` on the left reaches `id`'s `T` and so reaches the argument. Reading the
+/// arguments first checks `"x".into()` against an open variable and refuses it with
+/// E0599 — a refusal of a program rustc builds. The mismatch a *wrong* expectation
+/// makes is still rustc's E0308 at the binding.
+#[test]
+fn a_callers_expectation_settles_the_callee_parameter() {
+    let dir = scratch("into-hint");
+    let build = |name: &str, source: &str| {
+        std::fs::write(dir.join(format!("{name}.rs")), source).expect("a source file");
+        let output = Command::new(bustc())
+            .current_dir(&dir)
+            .args(["--crate-name", name, "--edition=2024", "--crate-type", "bin", "--emit=link", "-o"])
+            .arg(name)
+            .arg(format!("{name}.rs"))
+            .output()
+            .expect("bustc runs");
+        (output.status.code(), String::from_utf8_lossy(&output.stderr).into_owned())
+    };
+
+    let (code, text) = build(
+        "identity",
+        "fn id<T>(value: T) -> T {\n    value\n}\n\nfn main() {\n    let text: String = id(\"x\".into());\n    println!(\"[{}]\", text);\n}\n",
+    );
+    assert_eq!(code, Some(0), "rustc builds `id(\"x\".into())` at a `String`: {text}");
+    let ran = Command::new(dir.join("identity")).output().expect("the produced binary runs");
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), "[x]\n");
+
+    // The same through a bounded parameter, a struct field, an `Option` payload and a
+    // `Result` payload: one rule, five positions.
+    let (code, text) = build(
+        "positions",
+        "fn wide<T: From<u8>>(value: T) -> T {\n    value\n}\n\nstruct Wrap {\n    value: u16,\n}\n\nfn main() {\n    let n: u16 = wide(1u8.into());\n    let w = Wrap { value: 1u8.into() };\n    let o: Option<u16> = Some(1u8.into());\n    let r: Result<(), String> = Err(\"bad\".into());\n    println!(\"{} {} {} {}\", n, w.value, o.is_some(), r.is_err());\n}\n",
+    );
+    assert_eq!(code, Some(0), "every position settles from its own expectation: {text}");
+    let ran = Command::new(dir.join("positions")).output().expect("the produced binary runs");
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), "1 1 true true\n");
+
+    // A wrong expectation is still reported where the program wrote it.
+    let (code, text) = build("mismatch", "fn id<T>(value: T) -> T {\n    value\n}\n\nfn main() {\n    let text: String = id(1u8);\n    println!(\"{}\", text);\n}\n");
+    assert_eq!(code, Some(1), "a `u8` where a `String` is expected is refused: {text}");
+    assert!(text.contains("E0308"), "with rustc's code: {text}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

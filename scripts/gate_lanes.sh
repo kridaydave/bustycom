@@ -30,7 +30,8 @@ harness() {
     python3 scripts/test_floor_math.py -v &&
     python3 scripts/test_head_to_head.py -v &&
     python3 scripts/test_check_bar.py -v &&
-    python3 scripts/test_pr_memory_comment.py -v
+    python3 scripts/test_pr_memory_comment.py -v &&
+    python3 scripts/test_refuse_freshness.py -v
 }
 
 compiler() {

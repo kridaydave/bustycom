@@ -496,10 +496,15 @@ pub enum Intrinsic {
     /// The element's address at the `i`th position in front-to-back order, or
     /// null past the end.
     DequeAt,
+    /// `busty_fmt_char_debug`: a `char`'s quoted, escaped `Debug`, through the
+    /// formatter — the shape a payload writes (`Some('a')`, `['a', '\n']`), where
+    /// there is no placeholder to carry a spec record. Appended last so no
+    /// existing id moves.
+    WriteCharDebug,
     /// The index a bound's key would be inserted at — the first entry that is
     /// not less than the key, or, with the flag set, the first that is greater
     /// than it. `BTreeSet::range`'s two ends are this call twice on one table.
-    /// Appended last so no existing id moves.
+    /// Appended after `WriteCharDebug` so no existing id moves.
     BTreeBound,
 }
 
@@ -1052,6 +1057,7 @@ pub enum ElemTy {
     /// body reaches MIR.
     IntVar(u32),
     FloatVar(u32),
+    GenVar(u32),
     /// An associated type as an element: `Option<Self::Item>` in a trait
     /// signature (`Iterator::next`), by its projection row. It exists only in
     /// templates; instantiation substitutes the binding (or the `OptRef` it
@@ -1080,6 +1086,11 @@ impl ElemTy {
             Ty::FloatVar(index) => Some(ElemTy::FloatVar(index)),
             Ty::Assoc(index) => Some(ElemTy::Assoc(index)),
             Ty::Param(index) => Some(ElemTy::Param(index)),
+            // An open generic argument, as an element: the call site's `Vec<T>`
+            // before anything has settled `T`. The checker binds it the way it
+            // binds [`Ty::GenVar`], and finalisation replaces it with the argument
+            // it settled on.
+            Ty::GenVar(index) => Some(ElemTy::GenVar(index)),
             _ => None,
         }
     }
@@ -1096,6 +1107,7 @@ impl ElemTy {
             ElemTy::Bytes => Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false },
             ElemTy::IntVar(index) => Ty::IntVar(index),
             ElemTy::FloatVar(index) => Ty::FloatVar(index),
+            ElemTy::GenVar(index) => Ty::GenVar(index),
             ElemTy::Assoc(index) => Ty::Assoc(index),
             ElemTy::Param(index) => Ty::Param(index),
         }
@@ -1103,7 +1115,7 @@ impl ElemTy {
 
     /// Whether the checker still has to settle this element.
     pub fn is_open(self) -> bool {
-        matches!(self, ElemTy::IntVar(_) | ElemTy::FloatVar(_) | ElemTy::Param(_))
+        matches!(self, ElemTy::IntVar(_) | ElemTy::FloatVar(_) | ElemTy::Param(_) | ElemTy::GenVar(_))
     }
 
     /// How a diagnostic names the element. A struct's name is the caller's, as
