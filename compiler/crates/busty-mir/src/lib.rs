@@ -32,8 +32,60 @@ pub use busty_typeck::IntMethod;
 
 pub type Bb = u32;
 
-/// One body's MIR: its locals, its blocks, and the string table its operands
-/// index (here, the `printf` formats a `println!` was lowered to).
+/// One entry of a body's literal table.
+///
+/// The label codegen emits it under is a function of these bytes and this flag,
+/// not of the body that holds the entry, so equal literals anywhere in the
+/// program name one global and the linker merges them. That is what gives a
+/// `static` one address: it is materialised per body, so two readers are two
+/// bodies, and the address they compare must be the same one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Literal {
+    /// The literal's bytes: a `&str`'s UTF-8, or a byte literal's exactly.
+    pub bytes: Vec<u8>,
+    /// Whether the emitted array carries a trailing NUL. A `&str` is printed with
+    /// `%s`, which reads to a NUL, and the length it carries does not include it.
+    /// A byte literal's array is exactly its bytes, which is what lets an interior
+    /// NUL or a byte above `0x7f` survive the round trip.
+    pub nul: bool,
+}
+
+impl Literal {
+    /// A `&str` literal's text, emitted NUL-terminated.
+    pub fn text(text: &str) -> Literal {
+        Literal { bytes: text.as_bytes().to_vec(), nul: true }
+    }
+
+    /// A byte literal's bytes, emitted exactly as written.
+    pub fn data(bytes: Vec<u8>) -> Literal {
+        Literal { bytes, nul: false }
+    }
+
+    /// The bytes the emitted array holds: the literal's, then the NUL a `&str`
+    /// needs.
+    pub fn emitted(&self) -> impl Iterator<Item = u8> + '_ {
+        self.bytes.iter().copied().chain(self.nul.then_some(0))
+    }
+
+    /// The global's name, `str.<128-bit digest of the emitted bytes>`. Two entries
+    /// with equal bytes have one name, which is what lets the linker merge them;
+    /// the digest is FNV-1a over the bytes it emits, and a collision would have to
+    /// be found rather than stumbled into.
+    pub fn label(&self) -> String {
+        const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+        const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+        let mut hash = OFFSET;
+        for byte in self.emitted() {
+            hash ^= u128::from(byte);
+            hash = hash.wrapping_mul(PRIME);
+        }
+        format!("str.{hash:032x}")
+    }
+}
+
+/// One body's MIR: its locals, its blocks, and the literal table its operands
+/// index (the `printf` formats a `println!` was lowered to, and the bytes of a
+/// `b"…"`).
 pub struct MirBody {
     pub owner: DefId,
     pub ret: Ty,
@@ -41,7 +93,7 @@ pub struct MirBody {
     pub locals: Vec<Ty>,
     pub params: u32,
     pub blocks: Vec<BasicBlock>,
-    pub literals: Vec<String>,
+    pub literals: Vec<Literal>,
     /// What a panic unwinding through this frame releases, in the order it
     /// releases them: every *binding* whose value owns something, newest first,
     /// which is rustc's drop order, and every temporary a statement registered —
@@ -123,6 +175,17 @@ pub enum Statement {
     /// Release a box's allocation without running the pointee's glue: the value
     /// was moved out of it (`let p = *b;`) and a new binding owns it.
     FreeBox(Place),
+    /// Empty the place's storage without running any glue. A field moved out of a
+    /// value leaves a slot that no longer owns what the parent's glue would free,
+    /// and zeroes are how a slot says so: a null buffer, a false tag, a null box.
+    /// The value itself is the copy that took it.
+    ///
+    /// What this buys is the **normal** path: the parent's glue runs at the end of
+    /// the scope over zeroes and releases nothing. The unwind path is not claimed
+    /// here — this build aborts on a panic (`panic=abort`) and `catch_unwind` is a
+    /// longjmp rather than a landing pad, so a frame-mate that unwinds through a cut
+    /// cannot be built in this compiler and cannot be observed either way.
+    Inert(Place),
     /// A write through an index (`a[i] = v`), bounds-checked the way a read is.
     StoreIndex { base: Place, index: Operand, value: Operand },
     /// `v.extend(o)`: every element of `o` pushed onto `v` in order.
@@ -241,6 +304,12 @@ pub enum Rvalue {
     /// of them, so the value is the `&str` fat pointer `(ptr, len)` the type
     /// checker gave it.
     StrLit { index: u32, len: u64 },
+    /// A byte literal: its bytes are `literals[index]`, and the value is their
+    /// address — the `(ptr, len)` pair when the destination is a `&[u8]`, the
+    /// address alone when it is a thin `&[u8; N]`. Nothing is copied: the bytes
+    /// are read-only data, so two bodies that hold the same bytes hold one
+    /// global.
+    BytesLit { index: u32, len: u64 },
     /// `Vec::new()`: no buffer, no length, no capacity.
     VecNew { elem: ElemTy },
     /// `Vec::with_capacity(n)`: a buffer with room for `n` elements, nothing live
@@ -469,6 +538,7 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         | Rvalue::MakeSlice { .. }
         | Rvalue::Len(_)
         | Rvalue::StrLit { .. }
+        | Rvalue::BytesLit { .. }
         | Rvalue::StrCharStep { .. }
         | Rvalue::StringNew
         | Rvalue::StringView(_)
@@ -514,6 +584,7 @@ pub fn callees(mir: &MirBody) -> Vec<DefId> {
                 // A drop or a box free names a place, and the glue it runs is a
                 // symbol codegen derives, not a callee this list carries.
                 | Statement::Drop(_)
+                | Statement::Inert(_)
                 | Statement::FreeBox(_) => Vec::new(),
             };
             for operand in operands {
@@ -540,7 +611,7 @@ impl Footprint for MirBody {
     fn resident_bytes(&self) -> u64 {
         busty_span::vec_capacity_bytes(&self.blocks)
             + self.blocks.iter().map(|b| busty_span::vec_capacity_bytes(&b.statements)).sum::<u64>()
-            + self.literals.iter().map(|l| l.len() as u64).sum::<u64>()
+            + self.literals.iter().map(|l| l.bytes.len() as u64).sum::<u64>()
             + busty_span::vec_capacity_bytes(&self.locals)
             + busty_span::vec_capacity_bytes(&self.unwind)
     }
@@ -963,7 +1034,7 @@ impl Builder<'_> {
                 }
                 TFmtPart::Lit(text) => {
                     let index = self.mir.literals.len() as u32;
-                    self.mir.literals.push(text.clone());
+                    self.mir.literals.push(Literal::text(text));
                     let segment = self.temp(Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false });
                     self.assign(segment, Rvalue::StrLit { index, len: text.len() as u64 });
                     self.intrinsic(Intrinsic::Append, vec![formatter, Operand::Copy(segment)]);
@@ -1044,16 +1115,28 @@ impl Builder<'_> {
                     self.terminate(Terminator::Switch { cond: Operand::Copy(set), then_bb: some_bb, else_bb: none_bb });
                     self.switch_to(some_bb);
                     self.append_lit(formatter, "Some(");
-                    let payload = self.temp(elem.ty());
+                    // An `OptRef` is `{ i1, ptr }`: its payload is the address of
+                    // the element, so the slot that receives it is a reference's
+                    // and the value printed is read through it. Storing the
+                    // address into an element-sized slot sized the *read* by the
+                    // element, so `{:?}` of an `Option<&u8>` was an eight-byte
+                    // store into one byte (a hard `BUSTY001`) and `{:?}` of an
+                    // `Option<&i64>` passed only because the element happened to be
+                    // pointer-wide.
+                    let (payload_ty, read_through) = match value.ty {
+                        Ty::OptRef { elem: ElemTy::Adt(def), mutable } => (Ty::Ref { def, mutable }, true),
+                        Ty::OptRef { elem, mutable } => (Ty::PrimRef { elem, mutable }, true),
+                        _ => (elem.ty(), false),
+                    };
+                    let payload = self.temp(payload_ty);
                     self.assign(payload, Rvalue::OptionPayload(Operand::Copy(held)));
-                    // An `OptRef` payload is the address itself: read through it.
-                    let payload = match value.ty {
-                        Ty::OptRef { .. } => {
+                    let payload = match read_through {
+                        true => {
                             let read = self.temp(elem.ty());
                             self.assign(read, Rvalue::Deref(Operand::Copy(payload)));
                             read
                         }
-                        _ => payload,
+                        false => payload,
                     };
                     self.write_debug_payload(formatter, Operand::Copy(payload), elem.ty())?;
                     self.append_lit(formatter, ")");
@@ -1281,7 +1364,7 @@ impl Builder<'_> {
 
     fn lit_operand(&mut self, text: &str) -> Operand {
         let index = self.mir.literals.len() as u32;
-        self.mir.literals.push(text.to_owned());
+        self.mir.literals.push(Literal::text(text));
         let segment = self.temp(Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false });
         self.assign(segment, Rvalue::StrLit { index, len: text.len() as u64 });
         Operand::Copy(segment)
@@ -1347,6 +1430,9 @@ impl Builder<'_> {
                 self.intrinsic(which, vec![formatter, operand]);
             }
             Ty::Float(_) => self.intrinsic(Intrinsic::WriteFloatDebug, vec![formatter, operand]),
+            // A `char` payload is the scalar's own quoted form, which rustc's
+            // `Debug for char` writes itself: `Some('\'')` in a `{:?}`.
+            Ty::Char => self.intrinsic(Intrinsic::WriteCharDebug, vec![formatter, operand]),
             Ty::Str => self.intrinsic(Intrinsic::WriteStrDebug, vec![formatter, operand]),
             // A `&[u8]` payload prints as the list rustc prints, through the same
             // loop a slice's own Debug uses.
@@ -1882,6 +1968,10 @@ impl Builder<'_> {
         match &expr.kind {
             TExprKind::Local(local) => Some(Place { local: Local(*local), projections: Vec::new() }),
             TExprKind::Read { place } => Some(self.place(place)),
+            // A move out of a field is its own statement pair — the read, then the
+            // cut that empties the slot it came from — so it is not a place a
+            // `MoveVec` could take; the `let` that lowered it writes the binding
+            // from the copy the pair left.
             _ => None,
         }
     }
@@ -1894,7 +1984,7 @@ impl Builder<'_> {
             TExprKind::Int(value) => Ok(Operand::Int(*value, expr.ty)),
             TExprKind::Unit => Ok(Operand::Unit),
             TExprKind::Str(text) => {
-                self.mir.literals.push(text.clone());
+                self.mir.literals.push(Literal::text(text));
                 Ok(Operand::Str(self.mir.literals.len() as u32 - 1))
             }
             TExprKind::Try { operand, ok, err } => self.lower_try(expr, operand, *ok, *err),
@@ -2446,6 +2536,20 @@ impl Builder<'_> {
                 self.assign(temp, Rvalue::Read(self.place(place)));
                 Ok(Operand::Copy(temp))
             }
+            // A value moved out of a place: the read takes it, and the cut leaves
+            // the slot it came from naming nothing, so the glue that releases the
+            // place at the end of the scope frees nothing this frame no longer
+            // owns. The two statements are writes to storage and neither calls
+            // out, so no panic can land between them and the value is never owned
+            // by both. A panic that unwinds through a cut is not covered: this
+            // build aborts on panic and `catch_unwind` does not restore a stack.
+            TExprKind::Move { place } => {
+                let place = self.place(place);
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Read(place.clone()));
+                self.emit(Statement::Inert(place));
+                Ok(Operand::Copy(temp))
+            }
             TExprKind::Deref(inner) => {
                 let pointer = self.lower_expr(inner)?;
                 let temp = self.temp(expr.ty);
@@ -2468,7 +2572,20 @@ impl Builder<'_> {
                 self.assign(temp, Rvalue::Cast { value, to: *to });
                 Ok(Operand::Copy(temp))
             }
-            TExprKind::TempRef { value, .. } => {
+            TExprKind::TempRef { value, mutable } => {
+                // A byte literal is read-only data rather than a value that needs a
+                // slot: its bytes go in the table and the reference is their
+                // address, so the address is the same wherever the literal is
+                // written — including in a `static`, which every body that reads
+                // it materialises for itself. A `&mut` keeps its slot: the caller
+                // may write through it.
+                if let Some(bytes) = busty_typeck::byte_blob(value).filter(|_| !*mutable) {
+                    let (index, len) = (self.mir.literals.len() as u32, bytes.len() as u64);
+                    self.mir.literals.push(Literal::data(bytes));
+                    let temp = self.temp(expr.ty);
+                    self.assign(temp, Rvalue::BytesLit { index, len });
+                    return Ok(Operand::Copy(temp));
+                }
                 // The value gets a slot of its own so there is an address to take:
                 // the borrow of a temporary is the borrow of that slot.
                 let inner_ty = value.ty;
@@ -3190,7 +3307,7 @@ impl Builder<'_> {
             // part of this block's flow.
             TExprKind::Panic { message } => {
                 let index = self.mir.literals.len() as u32;
-                self.mir.literals.push(message.clone());
+                self.mir.literals.push(Literal::text(message));
                 let temp = self.temp(Ty::Unit);
                 self.assign(temp, Rvalue::Call { callee: Callee::Panic(index), args: Vec::new() });
                 self.terminate(Terminator::Unreachable);
@@ -3496,7 +3613,7 @@ impl Builder<'_> {
 
         self.switch_to(none_bb);
         let index = self.mir.literals.len() as u32;
-        self.mir.literals.push("called `Option::unwrap()` on a `None` value".to_owned());
+        self.mir.literals.push(Literal::text("called `Option::unwrap()` on a `None` value"));
         let gone = self.temp(Ty::Unit);
         self.assign(gone, Rvalue::Call { callee: Callee::Panic(index), args: Vec::new() });
         self.terminate(Terminator::Unreachable);
@@ -5441,7 +5558,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                             }
                         }
                         Rvalue::StringView(place) => read.push(place.local),
-                        Rvalue::StrLit { .. } => {}
+                        Rvalue::StrLit { .. } | Rvalue::BytesLit { .. } => {}
                         Rvalue::VecNew { .. } => {}
                         Rvalue::VecWithCapacity { cap, .. } => read.extend(operand_local(cap)),
                         Rvalue::Capacity(place) | Rvalue::Pop(place) | Rvalue::PopFront(place) => {
@@ -5500,7 +5617,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                     read.push(place.local);
                     read.extend(operand_local(value));
                 }
-                Statement::Drop(place) | Statement::FreeBox(place) => read.push(place.local),
+                Statement::Drop(place) | Statement::FreeBox(place) | Statement::Inert(place) => read.push(place.local),
                 Statement::StoreIndex { base, index, value } => {
                     read.push(base.local);
                     read.extend(operand_local(index));
@@ -5588,6 +5705,7 @@ mod tests {
             span: Span::DUMMY,
             scope: 0,
             moved: false,
+            moved_paths: Vec::new(),
             init: true,
             assigned: true,
             untyped: false,

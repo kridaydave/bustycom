@@ -58,6 +58,13 @@ pub fn parse_body(src: &str, file: FileId, base: u32) -> Result<BodyTree, Refusa
 /// front end decides it in [`crate::parse_body_in`], so the two trees cannot
 /// disagree about whether the item exists.
 pub fn parse_body_cfg(src: &str, file: FileId, base: u32, cfg: &CfgSet) -> Result<BodyTree, Refusal> {
+    // Inner attributes at the start of a body are rustc's, and neither this parser
+    // nor `syn`'s can hold one: the driver takes them off the text and decides them
+    // before either front end runs, and the take is repeated here so the two front
+    // ends cannot disagree about a body the driver did not see first (a directive
+    // inside one — `#![cfg(..)]` — is the driver's to refuse).
+    let stripped = crate::strip_block_inner_attrs(src, file, base);
+    let src = stripped.0.as_str();
     let lexed = lex::lex(src, file, base).map_err(|e| Refusal { span: Span::new(file, e.lo, 1), message: e.message })?;
     let mut parser = Parser {
         src: lexed.src,
