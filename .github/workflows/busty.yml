@@ -128,6 +128,27 @@ jobs:
           CARGO_INCREMENTAL: '0'
         run: (cd compiler && cargo build -p busty-driver --bin bustc && cargo test --no-run)
 
+      - name: Refuse to package a binary older than the checkout
+        # `compiler/target` is restored from a cache keyed on the lockfile, not on the
+        # source, so the one hazard this job can introduce is packaging a `bustc` that
+        # cargo restored instead of produced -- every lane downstream then tests a tree
+        # nobody shipped. A source newer than the binary is exactly what that looks like:
+        # a compile the job actually ran leaves the binary newer than every source it
+        # read. Build-script output under `compiler/target` is excluded because the same
+        # job writes it after the link; a hit anywhere else names the file and fails here.
+        #
+        # It cannot see the other half, and no check here can: a lane's conclusion is
+        # about the merge ref it started on, so two pull requests that are each green
+        # against their own ref can be jointly red, and the master push run is the first
+        # thing that sees the pair (`docs/derived-artifacts.md`).
+        run: |
+          stale="$(find compiler -name '*.rs' -not -path 'compiler/target/*' \
+                     -newer compiler/target/debug/bustc -print -quit)"
+          if [ -n "$stale" ]; then
+            echo "::error::$stale is newer than compiler/target/debug/bustc, so the packaged build is a restore and not this checkout"
+            exit 2
+          fi
+
       - name: Package this run's build for the gate
         # A tar, not the directory: a tree left for the next job to pick up lost
         # its workspace crates but kept its registry deps between the two jobs

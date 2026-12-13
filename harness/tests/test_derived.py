@@ -976,6 +976,74 @@ class WriterWorkflowTest(unittest.TestCase):
         self.assertIn("\n  derive:\n", self.read("derive.yml"), "nothing defines the writer")
 
 
+class BuildFreshnessTest(unittest.TestCase):
+    """The one half of a lane's trustworthiness a repository can assert about itself.
+
+    `build` restores `compiler/target` from a cache keyed on the lockfile and not on the
+    source, so it can hand every downstream lane a `bustc` cargo restored rather than
+    produced. The check is the shape of that: a source newer than the binary means the
+    compile did not make it. The other half — a lane's conclusion is about the merge ref
+    it started on — is in `docs/derived-artifacts.md`, and no check can close it.
+    """
+
+    def run_check(self, tree):
+        with open(os.path.join(ROOT, ".github", "workflows", "busty.yml"), encoding="utf-8") as f:
+            text = f.read()
+        start = text.index("      - name: Refuse to package a binary older than the checkout")
+        end = text.index("      - name: Package this run's build for the gate")
+        body = text[start:end].split("run: |", 1)[1]
+        body = "\n".join(line[10:] if line.startswith(" " * 10) else line
+                         for line in body.splitlines())
+        return subprocess.run(["bash", "-e", "-c", body], cwd=tree, capture_output=True, text=True)
+
+    def tree(self, source_age, binary_age, generated_age=None):
+        root = tempfile.mkdtemp(prefix="build-freshness-")
+        os.makedirs(os.path.join(root, "compiler", "crates", "busty-driver", "src"))
+        os.makedirs(os.path.join(root, "compiler", "target", "debug"))
+        source = os.path.join(root, "compiler", "crates", "busty-driver", "src", "lib.rs")
+        binary = os.path.join(root, "compiler", "target", "debug", "bustc")
+        for path, age in ((source, source_age), (binary, binary_age)):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("")
+            os.utime(path, (age, age))
+        if generated_age is not None:
+            out = os.path.join(root, "compiler", "target", "debug", "build", "out")
+            os.makedirs(out)
+            generated = os.path.join(out, "generated.rs")
+            with open(generated, "w", encoding="utf-8") as f:
+                f.write("")
+            os.utime(generated, (generated_age, generated_age))
+        return root
+
+    def test_a_binary_the_checkout_is_newer_than_fails_the_job_by_name(self):
+        tree = self.tree(source_age=2_000, binary_age=1_000)
+        try:
+            result = self.run_check(tree)
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("src/lib.rs is newer than compiler/target/debug/bustc", result.stdout,
+                          "the job failed without naming the source that is newer than the binary")
+        finally:
+            shutil.rmtree(tree, ignore_errors=True)
+
+    def test_a_binary_the_compile_produced_passes(self):
+        tree = self.tree(source_age=1_000, binary_age=2_000)
+        try:
+            result = self.run_check(tree)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        finally:
+            shutil.rmtree(tree, ignore_errors=True)
+
+    def test_generated_output_the_same_job_writes_is_not_a_stale_source(self):
+        # Build-script output lands under `compiler/target` after the link; counting it
+        # would fail every job on a tree whose build script emits Rust.
+        tree = self.tree(source_age=1_000, binary_age=2_000, generated_age=3_000)
+        try:
+            result = self.run_check(tree)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        finally:
+            shutil.rmtree(tree, ignore_errors=True)
+
+
 class CorpusCallerTest(unittest.TestCase):
     """The branch arm of the floor comparison has a caller a repository can reach.
 
