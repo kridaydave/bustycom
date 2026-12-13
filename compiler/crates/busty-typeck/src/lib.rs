@@ -4158,11 +4158,6 @@ impl<'a> Checker<'a> {
     /// not the program's.
     fn unsettled_element(&self, ty: Ty) -> bool {
         match self.representative(ty) {
-            // A signature's element survives the call as `Param` and as `GenVar`,
-            // which is the open variable instantiation substituted for it: both
-            // are "the element nothing settled", and treating only the first left
-            // `first(&v)` reporting a type error against `&[{generic}]` where the
-            // wall is the inference itself.
             Ty::Vec { elem } | Ty::Slice { elem, .. } | Ty::Array { elem, .. } | Ty::Option { elem } => {
                 // `GenVar` joins `Param`: a signature's generic element reaching a
                 // call unsettled can be either, and both are the same wall — a
