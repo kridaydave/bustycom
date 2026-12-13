@@ -817,3 +817,48 @@ fn include_str_refuses_non_utf8() {
     assert!(text.contains("not valid UTF-8"), "the reason names the encoding: {text}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `--emit` kinds this build does not write are refused by name, exit 1, and
+/// write nothing: an artifact a build asked for and did not get is worse than a
+/// build that stops. The four kinds rustc plans and this compiler does not are
+/// each asked for alone and inside a comma-joined set — the set is where a
+/// refusal that named the whole spec instead of the offending kind hid.
+#[test]
+fn emit_kinds_this_build_does_not_produce_are_refused_by_name() {
+    let dir = scratch("emit-kinds");
+    let source = dir.join("e.rs");
+    std::fs::write(&source, "fn main() {\n    println!(\"ok\");\n}\n").expect("a source file");
+    let asked = [
+        ("--emit=asm", "asm"),
+        ("--emit=llvm-ir", "llvm-ir"),
+        ("--emit=llvm-bc", "llvm-bc"),
+        ("--emit=link,llvm-ir", "llvm-ir"),
+        ("--emit=", ""),
+    ];
+    for (index, (flag, kind)) in asked.iter().enumerate() {
+        let out_dir = dir.join(format!("case-{index}"));
+        std::fs::create_dir_all(&out_dir).expect("a per-case scratch directory");
+        let out = Command::new(bustc())
+            .args(["--crate-name", "e", "--edition=2024", "--crate-type", "bin", flag])
+            .args(["--error-format=json", "--out-dir"])
+            .arg(&out_dir)
+            .arg(&source)
+            .output()
+            .expect("bustc runs");
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{flag} exits 1: {text}");
+        assert!(text.contains("\"code\":{\"code\":\"BUSTY002\""), "{flag}: refused by code: {text}");
+        let named = if kind.is_empty() {
+            "unknown emit kind: ``".to_owned()
+        } else {
+            format!("`--emit={kind}`")
+        };
+        assert!(text.contains(&named), "{flag} names the kind it cannot produce: {text}");
+        let wrote: Vec<String> = std::fs::read_dir(&out_dir)
+            .expect("the scratch directory reads")
+            .map(|entry| entry.expect("a directory entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(wrote.is_empty(), "{flag} wrote {wrote:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
