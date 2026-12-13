@@ -1177,6 +1177,9 @@ impl ElemTy {
             Ty::Tuple(index) => Some(ElemTy::Tuple(index)),
             Ty::Str => Some(ElemTy::Str),
             Ty::String => Some(ElemTy::String),
+            // `&mut str` has no element row: `Vec<&mut str>` is not a shape the
+            // corpus reaches, and an element list is a value list.
+            Ty::StrMut | Ty::StrPointee => None,
             Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false } => Some(ElemTy::Bytes),
             Ty::IntVar(index) => Some(ElemTy::IntVar(index)),
             Ty::FloatVar(index) => Some(ElemTy::FloatVar(index)),
@@ -1343,9 +1346,19 @@ pub enum Ty {
     Slice { elem: ElemTy, mutable: bool },
     /// `&str`: a pointer to UTF-8 bytes and a length, the same two words a slice
     /// is. `str` never appears bare — an unsized value has nothing to be a place
-    /// of — so this type is always the reference, and a `&mut str` is refused
-    /// rather than given a write it cannot carry.
+    /// of — so this type is always the reference. Its mutable twin is
+    /// [`Ty::StrMut`] and the unsized type they both name is [`Ty::StrPointee`].
     Str,
+    /// `&mut str`: the same two words [`Ty::Str`] is, with the right to write the
+    /// bytes they name. rustc reaches it by `DerefMut` from a `&mut String`, which
+    /// is how a program changes a string's bytes in place, so this build spells it
+    /// as its own type rather than refusing it.
+    StrMut,
+    /// `str`: the unsized string type itself. It is never a value — no layout, no
+    /// place, no field — and appears only as the pointee [`Ty::Str`] and
+    /// [`Ty::StrMut`] name and as a generic argument (`need::<str>`, `T = str`),
+    /// which is where a `&T` parameter takes it from.
+    StrPointee,
     /// `Vec<T>`: a heap buffer, the number of live elements in it, and how many it
     /// has room for — three words in that order. The buffer is the allocator's,
     /// so a `Vec` is not `Copy`: giving one to something else moves it, and the
@@ -1498,6 +1511,8 @@ impl Ty {
             Ty::Slice { elem, mutable: false } => format!("&[{}]", elem.name()),
             Ty::Slice { elem, mutable: true } => format!("&mut [{}]", elem.name()),
             Ty::Str => "&str".to_owned(),
+            Ty::StrMut => "&mut str".to_owned(),
+            Ty::StrPointee => "str".to_owned(),
             Ty::Vec { elem } => format!("Vec<{}>", elem.name()),
             Ty::String => "String".to_owned(),
             Ty::Option { elem } => format!("Option<{}>", elem.name()),
@@ -1614,7 +1629,12 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) -> 
         // the allocation's address where the vtable sits: rustc's `Box<[T]>` is
         // 16 bytes whatever its element, which is the width this variant exists to
         // carry without a pointee-table lookup.
-        Ty::Slice { .. } | Ty::Str | Ty::Dyn { .. } | Ty::BoxSlice { .. } => 16,
+        Ty::Slice { .. } | Ty::Str | Ty::StrMut | Ty::Dyn { .. } | Ty::BoxSlice { .. } => 16,
+        // `str` has no size at all — that is what an unsized type means, and it is
+        // what the `Sized` rule at a call refuses. Nothing sizes one: it reaches
+        // no layout and no codegen, only the substitution that turns `&T` at
+        // `T = str` back into a reference.
+        Ty::StrPointee => 0,
         Ty::Vec { .. } | Ty::String => 24,
         Ty::Array { elem, len } => elem_size(elem, layouts, tuples).saturating_mul(len),
         // The builtin `Option<T>` is `{ i1, T }`: a one-byte tag at the payload's

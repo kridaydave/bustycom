@@ -749,9 +749,12 @@ pub enum BoundTree {
     /// records the traits a parameter is bound this way, and a call asks the
     /// answering impl whether it holds for every lifetime (or for one).
     HigherRanked { name: String, args: Vec<TySrc>, bindings: Vec<(String, TySrc)> },
-    /// A bound this compiler does not implement — a `?Sized` relaxation, an
-    /// argument list mixing lifetimes with types it cannot read — carried so the
-    /// refusal names it.
+    /// `?Sized`: the one bound that *removes* a promise. A type parameter is
+    /// `Sized` unless this is written, and `str` is not — so the relaxation has to
+    /// survive parsing rather than read as a plain `Sized` bound.
+    Maybe(String),
+    /// A bound this compiler does not implement — an argument list mixing
+    /// lifetimes with types it cannot read — carried so the refusal names it.
     Unsupported(String),
 }
 
@@ -5842,6 +5845,10 @@ fn bound_tree(bound: &syn::TypeParamBound) -> BoundTree {
     match bound {
         syn::TypeParamBound::Trait(trait_bound) => {
             let name = trait_bound.path.segments.iter().map(|seg| seg.ident.to_string()).collect::<Vec<_>>().join("::");
+            // `?Sized`: the modifier is the bound's whole meaning here.
+            if matches!(trait_bound.modifier, syn::TraitBoundModifier::Maybe(_)) {
+                return BoundTree::Maybe(name);
+            }
             // `for<'de> Deserialize<'de>`: a binder over lifetimes this build
             // erases. The bound is the trait it names, and the binder is kept as
             // the shape that carries it, because "for every lifetime" is a promise

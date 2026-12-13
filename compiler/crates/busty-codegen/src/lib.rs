@@ -246,7 +246,10 @@ impl<'a> CodegenItem<'a> {
             Ty::Array { elem, len } => format!("[{} x {}]", len, self.llvm(elem_ty(self, elem))),
             // A boxed slice is the same pair with the allocation's address in
             // place of the borrowed one: rustc's `Box<[T]>` is `(ptr, len)`.
-            Ty::Slice { .. } | Ty::Str | Ty::BoxSlice { .. } => "{ ptr, i64 }".to_owned(),
+            Ty::Slice { .. } | Ty::Str | Ty::StrMut | Ty::BoxSlice { .. } => "{ ptr, i64 }".to_owned(),
+            // `str` is unsized: it is never a value, so no LLVM type describes it.
+            // A body that reaches here is a refusal the checker should have made.
+            Ty::StrPointee => "void".to_owned(),
             // A `Vec` is three words — the buffer, the live length and the
             // capacity — and an `Option` is its tag beside its payload. Both are
             // written here rather than as a `%adtN`: they are built in, so no
@@ -7087,7 +7090,7 @@ fn sequence_parts(
         }
         // A `str` is the same two words a slice is: a pointer to the bytes and
         // their count.
-        Ty::Slice { elem: _, .. } | Ty::Str => {
+        Ty::Slice { elem: _, .. } | Ty::Str | Ty::StrMut => {
             let elem = match ty {
                 Ty::Slice { elem, .. } => elem_ty(item, elem),
                 _ => Ty::Int(busty_store::IntTy::U8),
