@@ -1859,6 +1859,35 @@ const ALLOC_CRATE_RC: &str = r#"
 
 "#;
 
+/// The `alloc` crate's `sync`, `collections` and `ffi` modules: each re-exports the
+/// `std` module's own items and declares nothing, so a crate that writes
+/// `use alloc::sync::Arc;` binds the one `Arc` this build has. rustc declares these
+/// types in `alloc` and re-exports them from `std`; this build declares them in
+/// `std`, so the direction is the reverse and the identity is a `pub use` either way.
+///
+/// Spliced only when the crate names something in them, and only together with the
+/// `std` fragment they name — see `crate::prelude::alloc_modules`.
+const ALLOC_CRATE_SYNC: &str = r#"
+    pub mod sync {
+        pub use crate::std::sync::Arc;
+    }
+
+"#;
+
+const ALLOC_CRATE_COLLECTIONS: &str = r#"
+    pub mod collections {
+        pub use crate::std::collections::{BTreeMap, BTreeSet, LinkedList, VecDeque};
+    }
+
+"#;
+
+const ALLOC_CRATE_FFI: &str = r#"
+    pub mod ffi {
+        pub use crate::std::ffi::CString;
+    }
+
+"#;
+
 /// The floor text this crate is built with: the `alloc` crate's `rc` module is
 /// spliced only when the crate reaches `std::rc`.
 ///
@@ -1867,11 +1896,27 @@ const ALLOC_CRATE_RC: &str = r#"
 /// whether or not a program wrote it — so the re-export and the module it
 /// reaches have to be decided together, by the same word scan that decides the
 /// `"rc"` fragment. A crate that never names `Rc` or `Weak` pays for neither.
-pub(crate) fn core_prelude(with_alloc_rc: bool) -> String {
-    let mut text = String::with_capacity(CORE_PRELUDE.len() + if with_alloc_rc { ALLOC_CRATE_RC.len() } else { 0 } + CORE_PRELUDE_TAIL.len());
+pub(crate) fn core_prelude(with_alloc_rc: bool, alloc: crate::prelude::AllocModules) -> String {
+    let mut text = String::with_capacity(
+        CORE_PRELUDE.len()
+            + if with_alloc_rc { ALLOC_CRATE_RC.len() } else { 0 }
+            + if alloc.sync { ALLOC_CRATE_SYNC.len() } else { 0 }
+            + if alloc.collections { ALLOC_CRATE_COLLECTIONS.len() } else { 0 }
+            + if alloc.ffi { ALLOC_CRATE_FFI.len() } else { 0 }
+            + CORE_PRELUDE_TAIL.len(),
+    );
     text.push_str(CORE_PRELUDE);
     if with_alloc_rc {
         text.push_str(ALLOC_CRATE_RC);
+    }
+    if alloc.sync {
+        text.push_str(ALLOC_CRATE_SYNC);
+    }
+    if alloc.collections {
+        text.push_str(ALLOC_CRATE_COLLECTIONS);
+    }
+    if alloc.ffi {
+        text.push_str(ALLOC_CRATE_FFI);
     }
     text.push_str(CORE_PRELUDE_TAIL);
     text
@@ -1889,6 +1934,11 @@ const CORE_PRELUDE_TAIL: &str = r#"
     /// one owned answer this surface needs is text: a `str` owns a `String`,
     /// and a `String` owns itself by copy.
     pub mod borrow {
+        /// `alloc::borrow::Cow`: rustc declares it here and re-exports it in `std`,
+        /// and this build declares it in `std`, so the spelling in a crate's
+        /// `use alloc::borrow::Cow;` binds the one `Cow` there is.
+        pub use crate::std::borrow::Cow;
+
         pub trait ToOwned {
             type Owned;
             fn to_owned(&self) -> Self::Owned;
@@ -3220,7 +3270,15 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // which is what this conditional takes away. What the conditional must not do
         // is decide from a file's name — the stdin root is `<stdin>`, and a scan that
         // filtered names read no text at all for a crate piped in.
-        let floor = core_prelude(crate_texts(s).map_or(true, |texts| crate::prelude::names_rc(texts.into_iter())));
+        let (alloc_rc, alloc_modules) = match crate_texts(s) {
+            Some(texts) => {
+                let mut texts = texts.into_iter();
+                let rc = crate::prelude::names_rc(texts.clone());
+                (rc, crate::prelude::alloc_modules(texts))
+            }
+            None => (true, crate::prelude::AllocModules { sync: true, collections: true, ffi: true }),
+        };
+        let floor = core_prelude(alloc_rc, alloc_modules);
         if let Some(prelude_file) = s.sources.add("<core>".to_owned(), floor.clone()) {
             s.core_file = Some(prelude_file);
             let before_prelude = crate::accounting::live();
@@ -7401,8 +7459,8 @@ mod tests {
     /// keep the module it names, and a crate that names neither pays for neither.
     #[test]
     fn the_rc_re_export_and_the_rc_module_are_spliced_together() {
-        let with = core_prelude(true);
-        let without = core_prelude(false);
+        let with = core_prelude(true, crate::prelude::AllocModules::default());
+        let without = core_prelude(false, crate::prelude::AllocModules::default());
         assert!(with.contains("pub use crate::std::rc::Rc"), "the demanded floor lacks the `alloc::rc` re-export");
         assert!(!without.contains("crate::std::rc"), "the elided floor still names `std::rc`");
 
@@ -7413,7 +7471,7 @@ mod tests {
         let mut words = std::collections::HashSet::new();
         crate::prelude::collect_words(crate_text, &mut words);
         assert!(
-            crate::prelude::demanded_by(&words, &core_prelude(true)).contains(&"rc"),
+            crate::prelude::demanded_by(&words, &core_prelude(true, crate::prelude::AllocModules::default())).contains(&"rc"),
             "the floor re-exports `crate::std::rc` but `rc` was demanded away"
         );
 
@@ -7422,7 +7480,48 @@ mod tests {
         assert!(!crate::prelude::names_rc(std::iter::once(plain)));
         let mut none = std::collections::HashSet::new();
         crate::prelude::collect_words(plain, &mut none);
-        assert!(!crate::prelude::demanded_by(&none, &core_prelude(false)).contains(&"rc"));
+        assert!(!crate::prelude::demanded_by(&none, &core_prelude(false, crate::prelude::AllocModules::default())).contains(&"rc"));
+    }
+
+    /// Three more re-exports that name a demand-only `std` fragment, under the same
+    /// rule as `alloc::rc`: spliced when the crate names something in them, elided
+    /// when it does not, so a crate that never mentions a map pays for no map.
+    #[test]
+    fn the_alloc_module_re_exports_ride_their_std_fragment() {
+        use crate::prelude::AllocModules;
+        let none = AllocModules::default();
+        // Marked by each re-export's own line: the floor's head already names
+        // `std::sync::atomic`, so the module path alone would prove nothing.
+        let elided = [
+            "pub use crate::std::sync::Arc;",
+            "pub use crate::std::collections::{BTreeMap, BTreeSet, LinkedList, VecDeque};",
+            "pub use crate::std::ffi::CString;",
+        ];
+        let floor = core_prelude(false, none);
+        for line in elided {
+            assert!(!floor.contains(line), "the elided floor still carries `{line}`");
+        }
+
+        let floor = core_prelude(false, AllocModules { sync: true, collections: true, ffi: true });
+        for line in elided {
+            assert!(floor.contains(line), "the demanded floor lacks `{line}`");
+        }
+
+        // The crate's own spelling is what decides it, exactly as `names_rc` does: a
+        // program that imports `alloc::sync::Arc` names `Arc`, and `Arc` is what keeps
+        // `std::sync` -- so the re-export and the fragment are kept together.
+        let crate_text = "extern crate alloc;\nuse alloc::sync::Arc;\nfn main() { let _a = Arc::new(1u8); }\n";
+        let wanted = crate::prelude::alloc_modules(std::iter::once(crate_text));
+        assert!(wanted.sync, "`alloc::sync::Arc` is not seen by the alloc-module scan");
+        let mut words = std::collections::HashSet::new();
+        crate::prelude::collect_words(crate_text, &mut words);
+        assert!(
+            crate::prelude::demanded_by(&words, &core_prelude(false, wanted)).contains(&"sync"),
+            "the floor re-exports `crate::std::sync` but `sync` was demanded away"
+        );
+        let plain = "fn main() { println!(\"hi\"); }\n";
+        let quiet = crate::prelude::alloc_modules(std::iter::once(plain));
+        assert_eq!(quiet, AllocModules::default(), "a crate naming none of them asks for one");
     }
 
     /// The word list is what a program's identifiers are matched against, and a name
