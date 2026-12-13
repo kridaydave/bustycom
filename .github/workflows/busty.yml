@@ -30,6 +30,12 @@ on:
     # `pull_request` below. What the entry proves is what the merge is gated on,
     # and it proves it once for every pull request in the group instead of once
     # per pull request.
+    #
+    # The queue is not enabled yet. That is a branch-protection write and needs the
+    # GitHub App's `Administration: read and write`, which this repository's
+    # integration does not hold; `docs/merge-queue.md` has the refusal, the exact
+    # `PATCH` and its parameters, and the one-pull-request check to run when the
+    # permission appears.
     types: [checks_requested]
   schedule:
     # 20:30 UTC is 02:00 IST: the ladder takes 11-30 minutes and asks for every
