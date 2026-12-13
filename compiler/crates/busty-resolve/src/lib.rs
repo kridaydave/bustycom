@@ -2728,16 +2728,14 @@ impl Resolution {
             // `get` answers `Option<__ptr<T>>`, and at `OnceLock<Config>` that is
             // the one-word shape over `Config` — and over `i32`, `&str` and every
             // other element a pointee can be, not only a declared struct.
-            Ty::OptRef { elem: ElemTy::Param(index), mutable } => match args.get(index as usize).copied() {
-                Some(Ty::Adt(def)) => Ty::OptRef { elem: ElemTy::Adt(def), mutable },
-                Some(Ty::Param(index)) => Ty::OptRef { elem: ElemTy::Param(index), mutable },
-                Some(Ty::Assoc(id)) => Ty::OptRef { elem: ElemTy::Assoc(id), mutable },
-                Some(other) => match ElemTy::of(other) {
-                    Some(elem) => Ty::OptRef { elem, mutable },
-                    None => ty,
-                },
-                None => ty,
-            },
+            Ty::OptRef { elem, mutable } => Ty::OptRef { elem: self.subst_elem(store, elem, args), mutable },
+            // A reference whose pointee is an *element* carries a parameter the
+            // same way a container does: `&(T, u8)` is `PrimRef` over
+            // `ElemTy::Tuple`, and a tuple element is a row of `Ty` that can name a
+            // parameter even though the element itself is not an open one —
+            // `is_open` asks whether the element *is* a variable, not whether one
+            // sits inside it. `&Wrap<T>` is the same shape over an instance.
+            Ty::PrimRef { elem, mutable } => Ty::PrimRef { elem: self.subst_elem(store, elem, args), mutable },
             // The address a standard library smart pointer holds: the pointee is
             // the type argument, so `OnceLock<Config>`'s `get` returns an address of
             // `Config` once it is checked at that instantiation. A `Box`'s pointee is
@@ -2772,7 +2770,35 @@ impl Resolution {
                 }
                 None => ty,
             },
-            other => other,
+            // A projection this instantiation cannot normalise and an option whose
+            // payload has no element shape are answered in the pre-match and read as
+            // they stand. Every variant that cannot hold a type parameter is listed
+            // below rather than folded into a `_` arm, which is what makes this walk
+            // total by construction: a new `Ty` variant stops the match compiling
+            // until it is classified here, so no future variant can be silently left
+            // unsubstituted the way a container's element was.
+            Ty::Assoc(_) | Ty::AssocRef { .. } | Ty::Option { .. } | Ty::Opaque(_) => ty,
+            // `Closure` is one row per closure expression and `Dyn` one trait at its
+            // declaration's parameters (`dyn` of a generic trait is refused where it
+            // is written); `GenVar`/`GenRef` are the checker's own open variables,
+            // settled by unification rather than by an argument's position. A
+            // parameter cannot sit inside any of them.
+            Ty::Bool
+            | Ty::Char
+            | Ty::Int(_)
+            | Ty::Float(_)
+            | Ty::Unit
+            | Ty::Never
+            | Ty::IntVar(_)
+            | Ty::FloatVar(_)
+            | Ty::Str
+            | Ty::String
+            | Ty::Const(_)
+            | Ty::GenVar(_)
+            | Ty::GenRef { .. }
+            | Ty::Closure(_)
+            | Ty::FnItem(_)
+            | Ty::Dyn { .. } => ty,
         }
     }
 
@@ -4435,6 +4461,12 @@ impl Resolution {
                 Ty::Param(index) => Some(Ty::OptRef { elem: ElemTy::Param(index), mutable }),
                 other => ElemTy::of(other).map(|elem| Ty::OptRef { elem, mutable }),
             },
+            // A reference to an element that is a tuple or an instance carries the
+            // parameter its element names, exactly as the shape walk does it:
+            // `&(T, u8)` at `T = i64` is `&(i64, u8)`. Without this, an
+            // *instantiation's* parameter type kept the template's `T`, so a
+            // clone's field read through the reference answered the wrong tuple.
+            Ty::PrimRef { elem, mutable } => Some(Ty::PrimRef { elem: self.subst_elem(store, elem, args), mutable }),
             // A tuple substitutes element by element and re-interns, so
             // `fn first<T>(p: (T, u8)) -> T` is one signature per `T`.
             // A container whose payload is an `ElemTy`, the same four shapes the
@@ -5059,8 +5091,11 @@ fn comparable_shape(store: &Store, res: &Resolution, ty: Ty) -> bool {
             .get(id as usize)
             .is_some_and(|parts| parts.iter().all(|part| comparable_shape(store, res, *part))),
         // `Option<Self::Item>` in a trait signature: the binding the impl supplies
-        // is what makes it `Option<u8>`, and that selection is not done here.
-        ElemTy::Assoc(_) | ElemTy::Param(_) | ElemTy::IntVar(_) | ElemTy::FloatVar(_) => false,
+        // is what makes it `Option<u8>`, and that selection is not done here. An
+        // open generic argument, an inference variable or a parameter in an element
+        // slot is the same answer for the same reason: the shape still names a type
+        // something else decides, so the two sides are not comparable yet.
+        ElemTy::Assoc(_) | ElemTy::Param(_) | ElemTy::GenVar(_) | ElemTy::IntVar(_) | ElemTy::FloatVar(_) => false,
     };
     match ty {
         Ty::Param(_) | Ty::ParamRef { .. } | Ty::GenVar(_) | Ty::GenRef { .. } => false,

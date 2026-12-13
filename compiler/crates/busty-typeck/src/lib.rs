@@ -4129,7 +4129,7 @@ impl<'a> Checker<'a> {
     fn unsettled_element(&self, ty: Ty) -> bool {
         match self.representative(ty) {
             Ty::Vec { elem } | Ty::Slice { elem, .. } | Ty::Array { elem, .. } | Ty::Option { elem } => {
-                matches!(elem, ElemTy::Param(_))
+                matches!(elem, ElemTy::Param(_) | ElemTy::GenVar(_))
             }
             Ty::RefTo { pointee, .. } => {
                 self.store.pointee_of(pointee).is_some_and(|inner| self.unsettled_element(inner))
@@ -13489,6 +13489,13 @@ self.is_place(base)
             // unifying the arguments is what says so — an instantiation built from
             // an unsettled parameter is the same instance once the parameter is
             // the one the other side holds.
+            // Two tuple elements are one type when their members are: a signature's
+            // `&(T, u8)` meets a call's `&(i64, u8)` and `T` settles on the member
+            // it meets, the same way two struct elements settle their arguments. The
+            // joined row is re-interned by `unify`, so the reference the call has
+            // and the reference the shape names are one type rather than two rows
+            // that print alike.
+            (ElemTy::Tuple(_), ElemTy::Tuple(_)) => ElemTy::of(self.unify(a.ty(), b.ty())?),
             (ElemTy::Adt(_), ElemTy::Adt(_)) => {
                 self.unify(Ty::Adt(a.adt()?), Ty::Adt(b.adt()?))?;
                 Some(a)
