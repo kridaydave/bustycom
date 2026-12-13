@@ -21,3 +21,4 @@ conformance/corpus/fmt/char_width_refused.rs	now_passes
 conformance/corpus/fmt/debug_hex_refused.rs	now_passes
 conformance/corpus/items/include_bytes_const_array_refused/src/main.rs	now_passes
 conformance/corpus/items/include_bytes_static_slice_refused/src/main.rs	now_passes
+conformance/corpus/errors/generic_element_vec_ref_refused.rs	now_passes
