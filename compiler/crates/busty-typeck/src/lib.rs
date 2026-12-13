@@ -21041,6 +21041,9 @@ self.function_item_of(segments)
             ExprKind::Array { elements } => self.check_array_literal(elements, expected, span)?,
             ExprKind::VecLit { elements, repeat } => self.check_vec_lit(elements, repeat.as_deref(), expected, span)?,
             ExprKind::Repeat { value, len, len_span } => {
+                // A length written as `Self::N` is the enclosing item's own
+                // constant, which the folder cannot know from the path alone.
+                let saved_len_self = std::mem::replace(&mut self.res.len_self_ty, self.self_ty);
                 let count = match &len.kind {
                     ExprKind::Int { value: count, suffix: None } => count.get(),
                     // `[v; Self::N]`, `[v; Prim::N]`, `[v; I::N]`: a length the
@@ -21116,6 +21119,7 @@ self.function_item_of(segments)
                         }
                     },
                 };
+                self.res.len_self_ty = saved_len_self;
                 if count < 0 {
                     refusal(self.diags, *len_span, "a repeat length that is negative");
                     return Err(());

@@ -1189,6 +1189,9 @@ pub struct Resolution {
     /// signature that named it, so a refusal about it can point there once the
     /// impls are in and the answer is known.
     pub pending_sites: HashMap<DefId, Span>,
+    /// The enclosing item's own type while a length is folded: `Self::N` in a
+    /// body is the impl's type, which only the checker knows.
+    pub len_self_ty: Option<Ty>,
     /// The standard library items this build implements itself, by the path the
     /// prelude declares them at.
     pub builtin: Builtins,
@@ -7357,6 +7360,7 @@ pub fn register(
         pending_layouts: Vec::new(),
         impls_read: false,
         pending_sites: HashMap::new(),
+        len_self_ty: None,
         builtin: Builtins::default(),
         extern_symbols: Vec::new(),
         ambiguous: Vec::new(),
@@ -9920,14 +9924,34 @@ pub fn array_len_segments(
     module: ModuleId,
     segments: &[String],
 ) -> LenFold {
-    match len_path_value(store, res, module, segments, &mut Vec::new()) {
+    array_len_segments_of(store, res, module, segments, None)
+}
+
+/// The same fold with the enclosing item's own type in hand: a body writes
+/// `[0; if Self::COMPRESS { … } else { Self::N * 2 }]`, and `Self` there is the
+/// impl's type, which the declaration pass knows as `res.building` and a checked
+/// body does not.
+pub fn array_len_segments_of(
+    store: &mut Store,
+    res: &mut Resolution,
+    module: ModuleId,
+    segments: &[String],
+    self_ty: Option<Ty>,
+) -> LenFold {
+    let saved = res.len_self_ty;
+    if self_ty.is_some() {
+        res.len_self_ty = self_ty;
+    }
+    let out = match len_path_value(store, res, module, segments, &mut Vec::new()) {
         Ok(LenVal::Int(value)) if value >= 0 => LenFold::Value(value as u64),
         Ok(LenVal::Int(_)) => LenFold::Refused("a negative length".to_owned()),
         Ok(LenVal::Bool(_)) => LenFold::Refused("a `bool`, where a length is a `usize`".to_owned()),
         Ok(LenVal::Unit) => LenFold::Refused("a `()`, where a length is a `usize`".to_owned()),
         Err(LenMiss::Waiting) => LenFold::Waiting,
         Err(LenMiss::Refused(reason)) => LenFold::Refused(reason),
-    }
+    };
+    res.len_self_ty = saved;
+    out
 }
 
 /// A scalar a constant's initialiser folds to when a read site asks for the value
@@ -10416,8 +10440,15 @@ fn len_path_value(
                     // and the constant's folded value is the answer — the same
                     // reading `const_expr` gives an initialiser. `Self` has no
                     // type here, so it falls through to the refusal below.
-                    if other != "Self" {
-                        if let Some(owner) = const_owner(res, store, module, other, Ty::Unit) {
+                    // `Self::N` inside the type's own declaration is the type being
+                    // read: `data: [u64; Self::NUM * 2]` is how a table states its
+                    // own length, and the def being resolved is `Self` there.
+                    {
+                        let self_ty = res
+                            .len_self_ty
+                            .or_else(|| res.building.last().map(|def| Ty::Adt(*def)))
+                            .unwrap_or(Ty::Unit);
+                        if let Some(owner) = const_owner(res, store, module, other, self_ty) {
                             if let Some(constant) = res.const_by_name(owner, name) {
                                 return match &constant.init {
                                     ConstInit::Scalar(ConstVal::Int(value)) => Ok(LenVal::Int(*value)),
@@ -10427,6 +10458,12 @@ fn len_path_value(
                                     }
                                 };
                             }
+                            // The owner is a type whose associated constants are
+                            // read with its impls, after this pass: the field is
+                            // reported by the retry that runs once they are, which
+                            // is the same road a field naming a `const` below it
+                            // takes.
+                            return Err(LenMiss::Waiting);
                         }
                     }
                     return Err(LenMiss::Refused(format!(
