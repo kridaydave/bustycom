@@ -177,6 +177,92 @@ def name_class(name: str, exe: str) -> str:
     return "libc_ld" if any(base.startswith(p) for p in _LIBC_LIKE) else "other"
 
 
+# The quantum a file-backed fault maps on this host: one page touched takes the
+# mapping's `Rss` up 64 kB, measured four times out of four on a 64 MB private map,
+# and `madvise(MADV_RANDOM)` does not change it. So a text row is charged in these
+# windows, and `blocks entered` is the number of them the compiler walked into.
+BLOCK_KB = 64
+
+
+def _page_kb() -> int:
+    return os.sysconf("SC_PAGE_SIZE") // 1024
+
+
+def proc_stat_faults(pid: int) -> dict:
+    """`minflt` and `majflt` from `/proc/<pid>/stat`, fields 10 and 12.
+
+    The kernel's own count of the faults a process has taken. It counts *entries*:
+    the pages a fault maps around itself (`BLOCK_KB` worth, see [BLOCK_KB]) do not
+    each add one. That is why a row needs both this number and the blocks, and why
+    neither can be inferred from the other.
+    """
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            text = f.read()
+    except OSError:
+        return {}
+    # Field 2 is parenthesised and may itself contain spaces: count from the last ")".
+    tail = text[text.rfind(")") + 2:].split()
+    try:
+        return {"minflt": int(tail[7]), "majflt": int(tail[9])}
+    except (IndexError, ValueError):
+        return {}
+
+
+def image_pages(pid: int, exe: str = None) -> dict:
+    """Resident pages and `BLOCK_KB` blocks of the compiler's own image, from pagemap.
+
+    `smaps` says how many bytes of a mapping are resident; it does not say *which*
+    pages, and the row's cost is quantised by where they are. This reads the
+    process's own page tables (`/proc/<pid>/pagemap`, present bit) for every mapping
+    of its executable and counts the distinct `BLOCK_KB` windows holding at least one
+    resident page -- the number that moves when a change removes a fault or moves one
+    into a window already entered.
+
+    Taken under [`frozen`], so the pages cannot move between the walk and the count.
+    Returns `{}` when the kernel refuses pagemap for this process; a count that could
+    not be read is null, never zero.
+    """
+    exe = exe or exe_link(pid)
+    page_kb = _page_kb()
+    per_block = max(1, BLOCK_KB // page_kb)
+    out = {"own_image_pages": 0, "own_image_blocks": 0, "own_text_pages": 0,
+           "own_text_blocks": 0, "block_kb": BLOCK_KB, "page_kb": page_kb}
+    if not exe:
+        return {}
+    page_bytes = page_kb * 1024
+    try:
+        with open(f"/proc/{pid}/maps") as f:
+            maps = f.read().splitlines()
+        pm = open(f"/proc/{pid}/pagemap", "rb")
+    except OSError:
+        return {}
+    with pm:
+        for line in maps:
+            fields = line.split()
+            if len(fields) < 6 or fields[5] != exe:
+                continue
+            lo, hi = (int(x, 16) for x in fields[0].split("-"))
+            pages = (hi - lo) // page_bytes
+            try:
+                pm.seek((lo // page_bytes) * 8)
+                bits = pm.read(pages * 8)
+            except OSError:
+                return {}
+            if len(bits) < pages * 8:
+                return {}
+            first = lo // page_bytes
+            present = [first + i for i in range(pages)
+                       if (int.from_bytes(bits[i * 8:(i + 1) * 8], "little") >> 63) & 1]
+            blocks = len({p // per_block for p in present})
+            out["own_image_pages"] += len(present)
+            out["own_image_blocks"] += blocks
+            if "x" in fields[1]:
+                out["own_text_pages"] += len(present)
+                out["own_text_blocks"] += blocks
+    return out
+
+
 def frozen(pid: int, fn):
     """Run one reader against a stopped child, then let it run again.
 
@@ -265,7 +351,8 @@ class HwmSampler(threading.Thread):
 
     def __init__(self, pid: int, expect: str = None, argv0_expected: str = None,
                  interval_s: float = HWM_INTERVAL_S, read=None, read_rollup=None,
-                 read_rss=None, read_classes=None):
+                 read_rss=None, read_classes=None, read_blocks=None,
+                 read_faults=None):
         super().__init__()
         self.pid = pid
         self.expect = expect
@@ -284,6 +371,13 @@ class HwmSampler(threading.Thread):
         # which keeps it to a handful of walks per rep while still describing the peak
         # that the verdict uses.
         self.read_classes = read_classes or (lambda pid: frozen(pid, smaps_classes_kb))
+        # Pages and blocks of the compiler's own image, from the same frozen stop: the
+        # classes say how many bytes of text are resident, this says how many 64 kB
+        # windows they landed in, which is what a change can actually move.
+        self.read_blocks = read_blocks or (lambda pid: frozen(pid, image_pages))
+        self.read_faults = read_faults or proc_stat_faults
+        self.blocks = {}
+        self.faults = {}
         self.classes = {}
         self.classified_kb = 0
         self.frozen_at_hwm = 0
@@ -365,6 +459,9 @@ class HwmSampler(threading.Thread):
                 self.frozen_at_hwm = value
             if fresh_resident:
                 self.vm_rss_peak = resident
+            faults = self.read_faults(self.pid)
+            if faults:
+                self.faults = faults
             rollup = self.read_rollup(self.pid)
             if rollup:
                 self.rss_samples += 1
@@ -373,6 +470,12 @@ class HwmSampler(threading.Thread):
                     self.rss_peak = rss
                     self.rss_detail = rollup
                     self.rss_at_s = round(time.perf_counter() - self._t0, 4)
+                    # Pages and blocks describe the same instant: a new resident peak is
+                    # the moment the row is about, and one frozen pagemap read there says
+                    # how many 64 kB windows those pages landed in.
+                    blocks = self.read_blocks(self.pid)
+                    if blocks:
+                        self.blocks = blocks
                     if rss - self.classified_kb >= 256:
                         split = self.read_classes(self.pid)
                         if split:

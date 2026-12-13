@@ -522,6 +522,13 @@ def _run_arm(compiler, entry, index, out_dir, timeout):
         "process_rss_hwm_kb": rec.get("process_hwm_kb"),
         "process_rss_detail": rec.get("process_rss_detail"),
         "process_rss_classes": rec.get("process_rss_classes"),
+        # Blocks entered and faults taken, beside the pages: a page count says how much
+        # of the image is resident, these say how many 64 kB windows a change moved it
+        # into or out of. Pages stay the judged number; these are what a diff moves.
+        "process_image": rec.get("process_image"),
+        "process_peak_faults": rec.get("process_peak_faults"),
+        "process_minflt": rec.get("process_minflt"),
+        "process_majflt": rec.get("process_majflt"),
         "process_maxrss_kb": rec.get("maxrss_kb"),
         "process_peak_basis": "process_hwm_kb" if hwm else "maxrss_kb",
         "hwm_samples": rec.get("hwm_samples"),
@@ -623,6 +630,13 @@ def _arm_summary(runs):
         # The class split of the rep whose page peak is the median one, so the classes
         # describe the same rep the median does rather than a different one.
         "process_rss_classes": _classes_at_median(kept),
+        # The same rep the classes come from, counted in blocks and paired with that
+        # rep's own fault count: both describe one instant.
+        "process_image": _image_at_median(kept),
+        "process_peak_evidence": _peak_evidence_at_median(kept),
+        "process_minflt": [r.get("process_minflt") for r in kept],
+        "process_minflt_median": _median([r.get("process_minflt") for r in kept]),
+        "process_majflt": [r.get("process_majflt") for r in kept],
         "process_rss_median_mb": _mb(_median([r.get("process_rss_kb") for r in kept])),
         "process_hwm_kb": [r.get("process_hwm_kb") for r in kept],
         "process_maxrss_kb": [r.get("process_maxrss_kb") for r in kept],
@@ -1056,6 +1070,26 @@ def _classes_at_median(kept):
     return rows[len(rows) // 2]["process_rss_classes"]
 
 
+def _image_at_median(kept):
+    """The blocks-entered row of the rep whose page peak is the arm's median."""
+    rows = [r for r in kept if r.get("process_rss_kb") and r.get("process_image")]
+    if not rows:
+        return None
+    rows.sort(key=lambda r: r["process_rss_kb"])
+    return rows[len(rows) // 2]["process_image"]
+
+
+def _peak_evidence_at_median(kept):
+    """Blocks and faults of the rep whose page peak is the arm's median."""
+    rows = [r for r in kept if r.get("process_rss_kb")]
+    if not rows:
+        return None
+    rows.sort(key=lambda r: r["process_rss_kb"])
+    mid = rows[len(rows) // 2]
+    return {"image": mid.get("process_image"), "faults": mid.get("process_peak_faults"),
+            "minflt_exit": mid.get("process_minflt")}
+
+
 def _process_median_kb(arm):
     """The arm's own `VmHWM` median, kB: one exact high-water per process."""
     return _median(arm.get("process_peak_kb") or [])
@@ -1389,8 +1423,9 @@ def render(payload):
     # deciding whether a row straddled the bar read a range that did not bracket the
     # figure next to it. Both bases are printed now, each under its own name.
     lines.append("| input | lines | rustc own (page, VmHWM) | bustc own (page, VmHWM) | ratio (own) "
-                 "| spread of paired ratios | tree ratio | tree rustc, bustc | status |")
-    lines.append("|---|---:|---:|---:|---:|---|---:|---:|---|")
+                 "| spread of paired ratios | bustc text blocks, faults | tree ratio "
+                 "| tree rustc, bustc | status |")
+    lines.append("|---|---:|---:|---:|---:|---|---:|---:|---:|---|")
     for row in rows:
         own_basis = row.get("own_ratio") is not None
         rustc_arm, bustc_arm = row["arms"]["rustc"], row["arms"]["bustc"]
@@ -1418,12 +1453,13 @@ def render(payload):
         elif ratio is None:
             status = "unmeasured"
         tree_cells = "%s, %s" % ("-" if not rt else "%.1f MB" % rt, "-" if not bt else "%.1f MB" % bt)
-        lines.append("| %s | %d | %s | %s | %s | %s | %s | %s | %s |"
+        lines.append("| %s | %d | %s | %s | %s | %s | %s | %s | %s | %s |"
                      % (row["input"], row["lines"],
                         "-" if rr is None else (rr if isinstance(rr, str) else "%.1f MB" % rr),
                         "-" if bb is None else (bb if isinstance(bb, str) else "%.1f MB" % bb),
                         "-" if not ratio else "%.2fx" % ratio,
                         "-" if not rng else "%.2f-%.2f" % tuple(rng),
+                        _blocks_cell(bustc_arm) if not partial else "-",
                         "-" if not tree else "%.2fx" % tree,
                         tree_cells,
                         status))
@@ -1439,6 +1475,23 @@ def render(payload):
     return "\n".join(lines)
 
 
+def _blocks_cell(arm):
+    """The compiler's own text blocks and the faults that entered them, at the peak.
+
+    Both come from the rep whose page peak is the arm's median, so the pair describes
+    one instant. A change's verdict is "it entered N fewer windows", which is a
+    statement a ±band on the byte count cannot make.
+    """
+    ev = arm.get("process_peak_evidence") or {}
+    img = ev.get("image") or arm.get("process_image") or {}
+    blocks = img.get("own_text_blocks")
+    faults = (ev.get("faults") or {}).get("minflt")
+    if blocks is None and faults is None:
+        return "-"
+    return "%s blocks, %s faults" % ("-" if blocks is None else blocks,
+                                     "-" if faults is None else int(faults))
+
+
 def _text(payload):
     out = []
     if payload.get("error") and not payload.get("rows"):
@@ -1451,13 +1504,13 @@ def _text(payload):
         cpu = (row.get("cpu_ratio") or {}).get("value")
         wall = (row.get("wall_ratio") or {}).get("value")
         out.append("%-14s %7d lines  rustc %8s MB  bustc %8s MB  own %s  tree %s  "
-                   "cpu %s  wall %s  %s"
+                   "cpu %s  wall %s  %s  %s"
                    % (row["input"], row["lines"],
                       "-" if not rr.get("median_mb") else "%.1f" % rr["median_mb"],
                       bustc_cell, "-" if not own else "%.2fx" % own,
                       "-" if not tree else "%.2fx" % tree,
                       "-" if not cpu else "%.2fx" % cpu,
-                      "-" if not wall else "%.2fx" % wall, row["status"]))
+                      "-" if not wall else "%.2fx" % wall, _blocks_cell(bb), row["status"]))
         if row["status"] in ("refused", "timeout"):
             out.append("               %s: %s" % (row["status"], _stop_line(row)))
         elif (row.get("own_ratio") or {}).get("refused"):

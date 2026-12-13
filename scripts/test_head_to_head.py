@@ -450,8 +450,12 @@ class TheRenderedRow(unittest.TestCase):
         self.assertEqual(cells[3], "6.9 MB / 7.1 MB")
         self.assertEqual(cells[4], "11.88x")
         self.assertEqual(cells[5], "11.70-12.00", "the spread has to bracket the ratio beside it")
-        self.assertEqual(cells[6], "7.04x")
-        self.assertEqual(cells[7], "120.0 MB, 17.0 MB", "the tree basis is dropped instead of renamed")
+        # The windows the compiler entered, between the spread and the tree basis: the
+        # metric a text change moves, and the one a reader checks before believing a
+        # small byte-level difference.
+        self.assertEqual(cells[6], "-", "a row with no window count says so rather than zero")
+        self.assertEqual(cells[7], "7.04x")
+        self.assertEqual(cells[8], "120.0 MB, 17.0 MB", "the tree basis is dropped instead of renamed")
 
     def test_the_block_names_the_binary_it_measured_and_its_reference(self):
         """A ratio is a claim against a binary, and the block used to name neither.
@@ -565,6 +569,38 @@ class LaneWiring(unittest.TestCase):
             lanes = f.read()
         harness_lane = lanes.split("harness() {", 1)[1].split("}", 1)[0]
         self.assertIn("scripts/test_head_to_head.py", harness_lane)
+
+
+class TheBlocksBesideThePages(unittest.TestCase):
+    """A row says how many 64 kB windows the compiler entered, not only how many bytes.
+
+    A text row is charged in 64 kB windows: a change moves it only by removing a
+    window or by moving an entry into one already entered, which is why 284 kB of
+    `.text` removed moved nothing and 600 kB removed moved seven windows. The row
+    carries both counts from the rep whose page peak is the arm's median, so the pair
+    describes one instant.
+    """
+
+    def test_the_cell_renders_the_pair_from_one_rep(self):
+        arm = {"process_image": {"own_text_blocks": 99},
+               "process_peak_evidence": {"image": {"own_text_blocks": 48},
+                                         "faults": {"minflt": 1294}}}
+        self.assertEqual(h2h._blocks_cell(arm), "48 blocks, 1294 faults")
+
+    def test_a_row_that_measured_no_windows_says_so(self):
+        self.assertEqual(h2h._blocks_cell({}), "-")
+        self.assertEqual(h2h._blocks_cell({"process_peak_evidence": {"image": {}}}), "-")
+
+    def test_the_median_rep_is_the_one_reported(self):
+        kept = [{"process_rss_kb": 900, "process_image": {"own_text_blocks": 90},
+                 "process_peak_faults": {"minflt": 9}},
+                {"process_rss_kb": 700, "process_image": {"own_text_blocks": 48},
+                 "process_peak_faults": {"minflt": 1294}},
+                {"process_rss_kb": 800, "process_image": {"own_text_blocks": 60},
+                 "process_peak_faults": {"minflt": 600}}]
+        ev = h2h._peak_evidence_at_median(kept)
+        self.assertEqual(ev["image"]["own_text_blocks"], 60)
+        self.assertEqual(ev["faults"]["minflt"], 600)
 
 
 if __name__ == "__main__":
