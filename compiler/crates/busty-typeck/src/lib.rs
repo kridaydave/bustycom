@@ -23198,9 +23198,18 @@ self.function_item_of(segments)
                             | ExprKind::ByteStr(_)
                             | ExprKind::Unit
                     );
+                    // An array written out where a slice is wanted — `f(&[3, 9, 4])`
+                    // for `f(x: &[i64])`, and `let s: &[i64] = &[3, 9, 4];` — takes
+                    // a slot like a literal does and is retyped as the slice, which
+                    // `TempRef`'s lowering turns into the view's two words.
+                    let array = matches!(inner.kind, ExprKind::Array { .. } | ExprKind::Repeat { .. })
+                        && expected.is_some_and(|want| match self.representative(want) {
+                            Ty::Slice { elem, .. } => !self.owns_a_read_value(elem.ty()),
+                            _ => false,
+                        });
                     let call_borrow = matches!(inner.kind, ExprKind::Call(_) | ExprKind::MethodCall(_))
                         && expected.is_some_and(|e| matches!(self.representative(e), Ty::Ref { .. } | Ty::AppRef { .. } | Ty::Dyn { .. } | Ty::RefTo { .. } | Ty::PrimRef { .. }));
-                    if (self.temp_ref_ok || (!*mutable && literal) || matches!(inner.kind, ExprKind::StructLit { .. }) || call_borrow) && !through_read {
+                    if (self.temp_ref_ok || (!*mutable && (literal || array)) || matches!(inner.kind, ExprKind::StructLit { .. }) || call_borrow) && !through_read {
                         // The expected reference's pointee settles an unsuffixed
                         // literal (`unwrap_or(&0)` against `&i64`): checked with
                         // no expectation it stays an open variable and has no
@@ -23233,6 +23242,16 @@ self.function_item_of(segments)
                                 pointee: self.store.intern_pointee(referent),
                                 mutable: *mutable,
                             }),
+                            // `&[3, 9, 4]` where a `&[i64]` is wanted: the slot's
+                            // view is the slice, exactly as `&arr` of a place is.
+                            // Only elements that own nothing — the slot is never
+                            // dropped — so `&[S { .. }]` and `&[(String, u8)]` keep
+                            // their refusal below. The question is the shared
+                            // predicate's, not this arm's.
+                            Ty::Array { elem, .. } => match self.owns_a_read_value(elem.ty()) {
+                                true => None,
+                                false => Some(Ty::Slice { elem, mutable: *mutable }),
+                            },
                             other => match ElemTy::of(other) {
                                 // `&y` where nothing has settled `y`'s width: rustc's
                                 // fallback names it (`&2` is `&i32`), and a borrow has
@@ -23247,6 +23266,20 @@ self.function_item_of(segments)
                             },
                         };
                         let Some(borrowed) = borrowed else {
+                            // The one array temporary this widening does not take,
+                            // named because the rule is a real line: `&[3, 9, 4]` is
+                            // the near-miss that works.
+                            if let Ty::Array { .. } = referent {
+                                refusal(
+                                    self.diags,
+                                    span,
+                                    &format!(
+                                        "a borrow of an array temporary whose elements own heap memory (`{}`): a temporary's slot is never dropped, so the elements would leak",
+                                        self.shown(referent)
+                                    ),
+                                );
+                                return Err(());
+                            }
                             refusal(
                                 self.diags,
                                 span,
