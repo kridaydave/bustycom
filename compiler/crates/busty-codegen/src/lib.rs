@@ -441,6 +441,7 @@ impl<'a> CodegenItem<'a> {
                     | Rvalue::BTreeClear(_)
                     | Rvalue::ListStep { .. }
                     | Rvalue::ListPop { .. }
+                    | Rvalue::ListClear { .. }
                     | Rvalue::OptionNone { .. } => Vec::new(),
                 };
                 for operand in operands {
@@ -565,6 +566,17 @@ impl<'a> CodegenItem<'a> {
         }
         for member in layout.members() {
             self.collect_adts_into(member, order, seen);
+        }
+        // A `LinkedList`'s element is not one of its members — the value is three
+        // words (head, tail, len) — but it is a type this module names all the same:
+        // the slot a pop or a drain releases through is an `alloca` of it, and the
+        // element's glue is defined here beside the list's. A module that skipped it
+        // assembles under the native encoder, which needs only the width, and is
+        // rejected by clang as an `alloca` of a type the module never defines.
+        if self.builtin_kind(def) == Some(busty_store::BuiltinKind::LinkedList) {
+            if let Some(elem) = self.builtin_row(def).and_then(|row| row.args.first().copied()) {
+                self.collect_adts_into(elem, order, seen);
+            }
         }
         order.push(def);
     }
@@ -1471,7 +1483,12 @@ impl LlvmBackend {
             block
                 .statements
                 .iter()
-                .any(|s| matches!(s, Statement::Assign(_, Rvalue::ListStep { .. } | Rvalue::ListPop { .. })))
+                .any(|s| {
+                    matches!(
+                        s,
+                        Statement::Assign(_, Rvalue::ListStep { .. } | Rvalue::ListPop { .. } | Rvalue::ListClear { .. })
+                    )
+                })
         });
         let used_str_test = item.mir.blocks.iter().any(|block| block.statements.iter().any(|s| matches!(s, Statement::Assign(_, Rvalue::StrTest { .. }))));
         let uses_char_decode = item.mir.blocks.iter().any(|block| {
@@ -1824,6 +1841,25 @@ impl LlvmBackend {
             for def in adts.iter().copied() {
                 if !defs.contains(&def) && needs_glue(item, Ty::Adt(def)) {
                     defs.push(def);
+                }
+            }
+            // A list drains its nodes by releasing each element out of the slot it
+            // was popped into, so the element's own glue is this module's even when
+            // the body never names the element: `LinkedList<H>` names `H` only
+            // through the list's argument. The walk is a worklist because the
+            // element can be a list itself.
+            let mut at = 0;
+            while at < defs.len() {
+                let def = defs[at];
+                at += 1;
+                if item.builtin_kind(def) != Some(busty_store::BuiltinKind::LinkedList) {
+                    continue;
+                }
+                let Some(elem) = item.builtin_row(def).and_then(|row| row.args.first().copied()) else { continue };
+                if let Ty::Adt(inner) = elem {
+                    if !defs.contains(&inner) && needs_glue(item, elem) {
+                        defs.push(inner);
+                    }
                 }
             }
             // A vtable's dropper runs the concrete type's glue, so the type a table
@@ -2673,6 +2709,12 @@ impl LlvmBackend {
                     }
                     Rvalue::ListPop { list: list_place, elem, from_front } => {
                         list::emit_pop(item, list_place, *elem, *from_front, *dest, &mut temps, &mut ir)?;
+                    }
+                    // `list.clear()`: the caller's own module empties the list, so
+                    // the element's destructor is a call this body can make.
+                    Rvalue::ListClear { list: list_place, elem } => {
+                        let (address, _) = place_address(item, list_place, &mut temps, &mut ir)?;
+                        list::emit_drain(item, &address, *elem, &mut temps, &mut ir, &mut glues)?;
                     }
                     Rvalue::BTreeSetInsert { set, elem } => {
                         btree::emit(item, Intrinsic::BTreeSetInsert, Some(set), &[elem.clone()], *dest, dest_ty, &mut temps, &mut ir)?;
@@ -3795,6 +3837,13 @@ impl LlvmBackend {
                                         let spec = spec_record(&args[2..], 0, &mut temps, &mut ir)?;
                                         ir.push_str(&format!(
                                             "  call void @busty_fmt_write_char_spec(ptr {f}, i32 {value}, ptr {spec})\n"
+                                        ));
+                                    }
+                                    Intrinsic::WriteCharDebug => {
+                                        let (f, _) = value_of(item, &args[0], &mut temps, &mut ir)?;
+                                        let (value, _) = value_of(item, &args[1], &mut temps, &mut ir)?;
+                                        ir.push_str(&format!(
+                                            "  call void @busty_fmt_write_char_debug(ptr {f}, i32 {value})\n"
                                         ));
                                     }
                                     Intrinsic::WriteBoolSpec => {
@@ -5480,7 +5529,7 @@ fn drop_method(item: &CodegenItem<'_>, def: DefId) -> Option<DefId> {
 
 /// Whether a value of this type owns anything a drop has to release: a box, or a
 /// struct or enum with a `Drop` impl or a field that has one.
-fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
+pub(crate) fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
     match ty {
         Ty::Box(_) => true,
         // An object that owns its value is released through the vtable's own drop
@@ -5613,7 +5662,7 @@ fn adt_frees(item: &CodegenItem<'_>, def: DefId, seen: &mut Vec<DefId>) -> bool 
 
 /// Run a value's drop glue, given a pointer to it. A type with no glue emits
 /// nothing, so a `Drop` statement is always safe to lower.
-fn emit_drop(
+pub(crate) fn emit_drop(
     item: &CodegenItem<'_>,
     ty: Ty,
     pointer: String,
@@ -6202,7 +6251,7 @@ fn emit_adt_glue(
     // A list's glue frees its nodes, and only its nodes: the three words are the
     // program's own value, and `clear` empties them.
     if item.builtin_kind(def) == Some(busty_store::BuiltinKind::LinkedList) {
-        list::emit_glue(item, def, pointer, ir);
+        list::emit_glue(item, def, pointer, temps, ir, glues)?;
     }
     // A deque's glue gives the ring back. The elements are bytes the ring owns,
     // and the checker admits only elements that own nothing, so the block is the
@@ -9670,6 +9719,10 @@ fn fmt_runtime(used: &[Intrinsic], wide_int: bool) -> String {
         out.push_str("declare ptr @busty_fmt_char_spec(i32, ptr, ptr)\n");
         out.push_str(FMT_WRITE_CHAR_SPEC);
     }
+    if has(Intrinsic::WriteCharDebug) {
+        out.push_str("declare ptr @busty_fmt_char_debug(i32, ptr)\n");
+        out.push_str(FMT_WRITE_CHAR_DEBUG);
+    }
     if has(Intrinsic::WriteStrDebug) || has(Intrinsic::WriteStringDebug) || has(Intrinsic::WriteStrSpec) {
         // One `busty_spec` record for `{:?}` of a string: no width, no precision,
         // a space fill, radix ten and `debug` set, the rest zero. Twelve
@@ -10298,6 +10351,17 @@ const FMT_WRITE_CHAR_SPEC: &str = r#"define internal void @busty_fmt_write_char_
 entry:
   %outlen = alloca i64
   %text = call ptr @busty_fmt_char_spec(i32 %c, ptr %outlen, ptr %spec)
+  %n = load i64, ptr %outlen
+  call void @busty_fmt_append_raw(ptr %f, ptr %text, i64 %n)
+  call void @free(ptr %text)
+  ret void
+}
+"#;
+
+const FMT_WRITE_CHAR_DEBUG: &str = r#"define internal void @busty_fmt_write_char_debug(ptr %f, i32 %c) {
+entry:
+  %outlen = alloca i64
+  %text = call ptr @busty_fmt_char_debug(i32 %c, ptr %outlen)
   %n = load i64, ptr %outlen
   call void @busty_fmt_append_raw(ptr %f, ptr %text, i64 %n)
   call void @free(ptr %text)
