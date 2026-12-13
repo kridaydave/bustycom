@@ -9064,6 +9064,26 @@ impl BuiltinExpansion {
             .or(self.root.as_deref())
     }
 
+    /// Walk a tree a splice moved in, with relative paths resolving in `dir`.
+    ///
+    /// The same rule the item-position splice follows, one layer down: a fragment's
+    /// text is written *in the fragment*, so a statement `include!("b/body.rs")`
+    /// whose body reads `include_str!("t.txt")` names the file beside `b/body.rs` —
+    /// not beside the file that invoked the splice. The directory replaces the
+    /// item's own for the length of the walk (the splice is the innermost scope) and
+    /// is restored after, so the rest of the including body still resolves beside
+    /// itself.
+    ///
+    /// It scopes the *item's* directory slot and not the `FileId` map: the spliced
+    /// text carries the invocation's `FileId`, so a map entry for it would be the
+    /// including file's own entry — the leak this walk exists to avoid.
+    fn with_splice_dir<T>(&mut self, dir: &std::path::Path, walk: impl FnOnce(&mut Self) -> T) -> T {
+        let saved = self.item_dir.replace(std::sync::Arc::new(dir.to_path_buf()));
+        let out = walk(self);
+        self.item_dir = saved;
+        out
+    }
+
     /// Splice a statement-position `include!`: read the file beside the invoking
     /// file, parse its text as a block, and hand back the block's statements. Its
     /// items reach the enclosing block as [`StmtForm::Item`] (the driver hoists
@@ -9137,7 +9157,11 @@ impl BuiltinExpansion {
         };
         let tree = expr_tree(&parsed, &SpanMap(at), at.file);
         let mut failed = false;
-        let expanded = self.expr(&tree, diags, &mut failed, depth + 1);
+        // Everything written in the fragment is resolved in the fragment: the file
+        // this splice read was found beside the invoking file, and a relative path
+        // *inside* it names a file beside the fragment, at any depth of a mix of
+        // item and statement splices.
+        let expanded = self.with_splice_dir(included_dir(&resolved), |engine| engine.expr(&tree, diags, &mut failed, depth + 1));
         if failed {
             return None;
         }
