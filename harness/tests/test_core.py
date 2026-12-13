@@ -1901,14 +1901,25 @@ class TheBlocksEntered(unittest.TestCase):
     pages a fault maps around itself do not each add one.
     """
 
+    @staticmethod
+    def _self_faults():
+        with open("/proc/self/stat") as f:
+            text = f.read()
+        tail = text[text.rfind(")") + 2:].split()
+        return int(tail[7]), int(tail[9])
+
     def test_faults_come_from_the_process_own_stat(self):
         from harness.core import sampler as smp
+        # Bracketed, not equal: this process keeps faulting between the two reads, so an
+        # exact comparison is a race that passes on a quiet host and fails on a busy one.
+        # A wrong field (cminflt is 0, flags is small) lands outside the bracket.
+        before = self._self_faults()
         got = smp.proc_stat_faults(os.getpid())
-        with open("/proc/self/stat") as f:
-            fields = f.read()
-        tail = fields[fields.rfind(")") + 2:].split()
-        self.assertEqual(got["minflt"], int(tail[7]))
-        self.assertEqual(got["majflt"], int(tail[9]))
+        after = self._self_faults()
+        self.assertLessEqual(before[0], got["minflt"], "no fewer faults than before the call")
+        self.assertLessEqual(got["minflt"], after[0], "no more than after it")
+        self.assertLessEqual(before[1], got["majflt"])
+        self.assertLessEqual(got["majflt"], after[1])
         self.assertEqual(smp.proc_stat_faults(2 ** 22), {}, "a process that is not there is null")
 
     def test_the_image_is_counted_in_pages_and_windows(self):
