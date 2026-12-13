@@ -164,3 +164,4 @@ format_spec	a placeholder's flags reach the runtime leaf: `{:x}`, `{:#06x}` and 
 p_struct_literal_turbofish	a struct literal with a turbofish on its template (`Wrap::<i64> { v: 5 }`), which both front ends used to fold into the type name
 char_spec	a `char` at a placeholder's flags: a width with a fill and each alignment, and a precision that truncates the scalar — the program that took the question `refusals/char_width.rs` used to answer
 generic_ref_builtin	`&U` at `String`, `Vec<u8>` and a struct by turbofish — a reference to a builtin argument
+p_system_time_shape	`SystemTime`'s shape with no clock reading: its width, `UNIX_EPOCH` at zero, five seconds added and read back, and both directions of a distance
