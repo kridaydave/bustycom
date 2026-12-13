@@ -548,51 +548,77 @@ jobs:
         # so. One spawn per compiled crate is the shape — the helper is per build,
         # not per module — so the count must be positive.
         #
-        # Both arms in this one job, as two processes: they are independent runs of
-        # the same corpus and neither reads the other's record, so the wall is one
-        # arm and the slot is one slot. Each arm's stderr goes to its own log, so a
-        # failure names the arm it happened in.
+        # Each arm is measured by `BUSTY_LLVM_SHARDS` processes rather than one, and
+        # each arm's shards are merged once with `--run --merge`. The arms already ran
+        # at once — two processes on a four-core runner, 483 s of this 534 s job with
+        # half the box idle, because every case is a `cargo build` with rustc, `cc` and
+        # `ld` behind it. The merge is the union and reads no floor: an arm's verdict
+        # is `llvm_arm_verdicts.py`'s, one step down, and a case in no shard is still a
+        # refusal rather than a total. Each arm's stderr goes to its own log, per
+        # shard, so a failure names the arm and the slice it happened in.
         shell: bash
         env:
           TMPDIR: ${{ runner.temp }}
           BUSTY_BACKEND: llvm
           BUSTY_ASM: ${{ github.workspace }}/compiler/target/debug/busty-asm
+          # Two, because the arms are two processes and this runner has four cores:
+          # four processes fill the box, and this job's slot is already paid for.
+          BUSTY_LLVM_SHARDS: '2'
         run: |
           set -uo pipefail
+          shards="${BUSTY_LLVM_SHARDS:-2}"
+          bustc="$PWD/compiler/target/debug/bustc"
           running=""
           for arm in $ARMS; do
-            record="llvm-$arm-run.json"
             if [ "$arm" = "helper" ]; then
               spawns="$RUNNER_TEMP/busty-asm-spawns"
               : > "$spawns"
               wrapper="$RUNNER_TEMP/busty-asm-recording"
               printf '#!/bin/sh\necho spawn >> "%s"\nexec "%s" "$@"\n' "$spawns" "$BUSTY_ASM" > "$wrapper"
               chmod +x "$wrapper"
-              ( BUSTY_ASM_HELPER=1 BUSTY_ASM="$wrapper" \
-                  ./scripts/conformance.py --run --bustc "$PWD/compiler/target/debug/bustc" > "$record" ) \
-                2> "llvm-$arm.log" &
-            else
-              ( ./scripts/conformance.py --run --bustc "$PWD/compiler/target/debug/bustc" > "$record" ) \
-                2> "llvm-$arm.log" &
             fi
-            echo "arm $arm: started, pid $!"
-            running="$running $!:${arm}"
+            k=0
+            while [ "$k" -lt "$shards" ]; do
+              record="llvm-$arm-shard$k.json"
+              if [ "$arm" = "helper" ]; then
+                ( BUSTY_ASM_HELPER=1 BUSTY_ASM="$wrapper" \
+                    nice -n 10 ./scripts/conformance.py --run --shard "$k/$shards" --bustc "$bustc" \
+                    > "$record" ) 2> "llvm-$arm-shard$k.log" &
+              else
+                ( nice -n 10 ./scripts/conformance.py --run --shard "$k/$shards" --bustc "$bustc" \
+                    > "$record" ) 2> "llvm-$arm-shard$k.log" &
+              fi
+              echo "arm $arm shard $k/$shards: started, pid $!"
+              running="$running $!:${arm}:${k}"
+              k=$((k + 1))
+            done
           done
           code=0
-          for pair in $running; do
-            pid="${pair%%:*}"; arm="${pair##*:}"
+          for entry in $running; do
+            pid=${entry%%:*}; rest=${entry#*:}; arm=${rest%%:*}; k=${rest##*:}
             if wait "$pid"; then
-              echo "arm $arm: the record is llvm-$arm-run.json"
+              echo "arm $arm shard $k/$shards: measured"
             else
-              echo "::error::the $arm arm failed; see llvm-$arm.log"
+              echo "::error::the $arm arm's shard $k/$shards failed; see llvm-$arm-shard$k.log"
               code=1
             fi
           done
           for arm in $ARMS; do
-            if [ -s "llvm-$arm.log" ]; then
-              echo "===== llvm-$arm.log"
-              tail -n 20 "llvm-$arm.log"
+            # The union, which decides nothing: it refuses a case that no shard
+            # measured, a case two shards measured, and shards that measured
+            # different compilers or corpora, then prints the arm's whole record.
+            if ./scripts/conformance.py --run --merge llvm-$arm-shard*.json > "llvm-$arm-run.json"; then
+              echo "arm $arm: $shards shard records merged into llvm-$arm-run.json"
+            else
+              echo "::error::the $arm arm's shard records are not the corpus; see the merge's refusal above"
+              code=1
             fi
+            for log in llvm-$arm-shard*.log; do
+              if [ -s "$log" ]; then
+                echo "===== $log"
+                tail -n 20 "$log"
+              fi
+            done
           done
           if [ "$code" -eq 0 ]; then
             n=$(wc -l < "$RUNNER_TEMP/busty-asm-spawns")
@@ -704,6 +730,7 @@ jobs:
           name: busty-llvm-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             llvm-*-run.json
+            llvm-*-shard*.json
             verdicts-*.md
           if-no-files-found: warn
 
