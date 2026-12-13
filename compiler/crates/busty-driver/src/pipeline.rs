@@ -1877,6 +1877,16 @@ const ALLOC_CRATE_SYNC: &str = r#"
 const ALLOC_CRATE_COLLECTIONS: &str = r#"
     pub mod collections {
         pub use crate::std::collections::{BTreeMap, BTreeSet, LinkedList, VecDeque};
+
+        /// `alloc::collections::btree_map`: the submodule `BTreeMap`'s entry lives in.
+        /// serde_json imports the path itself — `use alloc::collections::{btree_map,
+        /// BTreeMap};`, `src/map.rs:29` — and the four re-exports above do not make
+        /// the module reachable. `btree_map::Entry` and the iterators are still not
+        /// built, so a program naming one is refused by name rather than answered
+        /// with a type that is not the one it asked for.
+        pub mod btree_map {
+            pub use crate::std::collections::btree_map::BTreeEntry;
+        }
     }
 
 "#;
@@ -1961,6 +1971,27 @@ const CORE_PRELUDE_TAIL: &str = r#"
             }
         }
 
+        /// `alloc::borrow::Borrow`: rustc declares the trait in `core::borrow` and
+        /// re-exports it here and at `std::borrow`, so `std::borrow::Borrow` is
+        /// the path a crate reads. Its parameter is `Borrowed: ?Sized` there; this
+        /// build has no `?Sized` relaxation, so the parameter is written plain and
+        /// the impls below are the sized ones it can lay out.
+        pub trait Borrow<Borrowed> {
+            fn borrow(&self) -> &Borrowed;
+        }
+
+        /// The slice half — rustc's `impl<T> Borrow<[T]> for Vec<T>`, written for
+        /// the byte vector: `&self[..]` is the buffer's own view, which is the
+        /// source `fn borrow(&self) -> &[u8]` needs and now has. The general
+        /// `impl<T>` form is not spellable here because an `impl` header cannot
+        /// name a generic element's slice, and the `str` half
+        /// (`impl Borrow<str> for String`) is refused at its header for the same
+        /// reason rustc's needs `?Sized` on the parameter.
+        impl Borrow<[u8]> for Vec<u8> {
+            fn borrow(&self) -> &[u8] {
+                &self[..]
+            }
+        }
     }
 
     /// `alloc::alloc`: the raw allocator a crate that manages its own bytes calls.
