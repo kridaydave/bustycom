@@ -69,6 +69,10 @@ pub mod std {
     /// because a panic here records no caller — the divergence `#[track_caller]`
     /// already carries ("this build's panics carry no caller location").
     pub mod panic {
+        // rustc declares the two unwind markers in `core::panic` and re-exports
+        // them here, so one declaration answers both spellings.
+        pub use crate::core::panic::{RefUnwindSafe, UnwindSafe};
+
         // `catch_unwind`'s leaves, in the `__busty_` kernel: the checkpoint is
         // a `setjmp` the backend emits over a record it lays out; the hook is
         // rustc's `panic_any` shape with no payload a caller can read, because
