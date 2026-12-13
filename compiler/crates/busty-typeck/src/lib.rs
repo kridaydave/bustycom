@@ -14312,7 +14312,13 @@ self.is_place(base)
                 self.unify(Ty::Adt(a.adt()?), Ty::Adt(b.adt()?))?;
                 Some(a)
             }
-            _ => None,
+            // Everything else is the types' own question: an element is a type, so
+            // the joined types are the joined element. That is what settles the
+            // parameter inside a tuple element — `Vec<(T, u8)>` against a
+            // `Vec<(u8, u8)>` — through the tuple rule that already unifies its
+            // members, and a container added later is covered here rather than by
+            // another arm that answers the same question for one more variant.
+            (one, other) => ElemTy::of(self.unify(one.ty(), other.ty())?),
         }
     }
 
