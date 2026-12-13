@@ -2448,6 +2448,21 @@ impl Resolution {
                 }
                 None => ty,
             },
+            // A tuple substitutes element by element and re-interns, as `subst_ty`
+            // already does for a declared type. A *parameter* whose type is a tuple
+            // is substituted here, at the call: without this arm `fn first<T>(p:
+            // (T, i64)) -> T` checked its argument against `(T, i64)` with `T` the
+            // callee's own parameter, so `first((3i64, 1))` was refused as a
+            // mismatch — a program rustc accepts — and the sentence named a type
+            // the program never wrote (`{type parameter}` beside `i64`).
+            Ty::Tuple(index) => match store.tuple_of(index) {
+                Some(elements) => {
+                    let elements = elements.to_vec();
+                    let mapped: Vec<Ty> = elements.iter().map(|element| self.subst_shape(store, *element, args)).collect();
+                    Ty::Tuple(store.intern_tuple(&mapped))
+                }
+                None => ty,
+            },
             // The pointee a container reference names holds the parameters too:
             // `&Vec<T>` at `Vec<i64>`'s instantiation points at `Vec<i64>`.
             Ty::RefTo { pointee, mutable } => match store.pointee_of(pointee) {
