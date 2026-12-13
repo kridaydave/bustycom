@@ -1798,3 +1798,175 @@ int main(void) {
     return 0;
 }
 #endif
+
+/* ------------------------------------------------------------------ VecDeque */
+
+/* A `VecDeque`, as a ring: `head` is the slot the logical front sits in and
+ * every position `i` in front-to-back order is slot `(head + i) % cap`. The
+ * ring is what makes `push_front` a decrement (modulo the capacity) rather
+ * than a shift of every element, so the order a program observes is the order
+ * the elements entered and nothing about the storage is observable at all —
+ * `len` counts the live elements and the front is whatever `head` names.
+ *
+ * Growth copies the elements out in logical order into a fresh, linear block
+ * with `head = 0`; that is the one place a wrap is undone. The elements are
+ * bytes: the width is the compiler's argument, and the ring frees nothing
+ * inside them, which is why the checker admits no element that owns a buffer.
+ * The `esize` guards below keep `malloc(0)` and a `memcpy` of nothing out of
+ * the path; no element the checker admits is zero-width today. */
+typedef struct {
+    size_t len;
+    size_t cap;
+    size_t head;
+    size_t esize;
+    unsigned char *slots;
+} busty_deque;
+
+static unsigned char *busty_deque_slot(const busty_deque *d, size_t i) {
+    return d->slots + ((d->head + i) % d->cap) * d->esize;
+}
+
+void *busty_deque_new(size_t esize, size_t cap) {
+    busty_deque *d = (busty_deque *)busty_std_alloc(sizeof(busty_deque));
+    d->len = 0;
+    d->cap = cap;
+    d->head = 0;
+    d->esize = esize;
+    d->slots = NULL;
+    if (cap != 0 && esize != 0) {
+        d->slots = (unsigned char *)busty_std_alloc(cap * esize);
+    }
+    return d;
+}
+
+size_t busty_deque_len(void *dp) {
+    const busty_deque *d = (const busty_deque *)dp;
+    return d == NULL ? 0 : d->len;
+}
+
+void busty_deque_free(void *dp) {
+    busty_deque *d = (busty_deque *)dp;
+    if (d == NULL) {
+        return;
+    }
+    free(d->slots);
+    free(d);
+}
+
+/* Room for `need` elements, keeping the live ones in order. */
+static void busty_deque_room(busty_deque *d, size_t need) {
+    if (need <= d->cap) {
+        return;
+    }
+    size_t cap = d->cap == 0 ? 4 : d->cap;
+    while (cap < need) {
+        cap *= 2;
+    }
+    unsigned char *slots = NULL;
+    if (d->esize != 0) {
+        slots = (unsigned char *)busty_std_alloc(cap * d->esize);
+        for (size_t i = 0; i < d->len; i++) {
+            memcpy(slots + i * d->esize, busty_deque_slot(d, i), d->esize);
+        }
+        free(d->slots);
+    }
+    d->slots = slots;
+    d->cap = cap;
+    d->head = 0;
+}
+
+void busty_deque_push_back(void *dp, const void *value) {
+    busty_deque *d = (busty_deque *)dp;
+    busty_deque_room(d, d->len + 1);
+    if (d->esize != 0) {
+        memcpy(busty_deque_slot(d, d->len), value, d->esize);
+    }
+    d->len++;
+}
+
+void busty_deque_push_front(void *dp, const void *value) {
+    busty_deque *d = (busty_deque *)dp;
+    busty_deque_room(d, d->len + 1);
+    d->head = (d->head + d->cap - 1) % d->cap;
+    if (d->esize != 0) {
+        memcpy(busty_deque_slot(d, 0), value, d->esize);
+    }
+    d->len++;
+}
+
+/* 1 and the element written to `out` at the back when there was one, 0
+ * otherwise. */
+int busty_deque_pop_back(void *dp, void *out) {
+    busty_deque *d = (busty_deque *)dp;
+    if (d == NULL || d->len == 0) {
+        return 0;
+    }
+    d->len--;
+    if (d->esize != 0 && out != NULL) {
+        memcpy(out, busty_deque_slot(d, d->len), d->esize);
+    }
+    return 1;
+}
+
+int busty_deque_pop_front(void *dp, void *out) {
+    busty_deque *d = (busty_deque *)dp;
+    if (d == NULL || d->len == 0) {
+        return 0;
+    }
+    if (d->esize != 0 && out != NULL) {
+        memcpy(out, busty_deque_slot(d, 0), d->esize);
+    }
+    d->head = (d->head + 1) % d->cap;
+    d->len--;
+    return 1;
+}
+
+/* The length back to zero. The slots stay: rustc's `clear` keeps the
+ * capacity, and a later push reuses the same block. */
+void busty_deque_clear(void *dp) {
+    busty_deque *d = (busty_deque *)dp;
+    if (d == NULL) {
+        return;
+    }
+    d->len = 0;
+    d->head = 0;
+}
+
+void busty_deque_reserve(void *dp, size_t additional) {
+    busty_deque *d = (busty_deque *)dp;
+    if (d == NULL) {
+        return;
+    }
+    size_t need = d->len + additional;
+    if (need < d->len) {
+        busty_std_oom();
+    }
+    if (need <= d->cap) {
+        return;
+    }
+    /* `reserve` asks for `additional` past the length, not for a doubling:
+     * the room is the length plus the ask, and it is taken in one block. */
+    size_t cap = need;
+    unsigned char *slots = NULL;
+    if (d->esize != 0) {
+        slots = (unsigned char *)busty_std_alloc(cap * d->esize);
+        for (size_t i = 0; i < d->len; i++) {
+            memcpy(slots + i * d->esize, busty_deque_slot(d, i), d->esize);
+        }
+        free(d->slots);
+    }
+    d->slots = slots;
+    d->cap = cap;
+    d->head = 0;
+}
+
+/* The element's address at the `i`th position in front-to-back order, or NULL
+ * past the end. A push or a pop moves what a later index names — the same
+ * contract `BTreeMap`'s `key_at` carries. */
+void *busty_deque_at(void *dp, size_t i) {
+    busty_deque *d = (busty_deque *)dp;
+    if (d == NULL || i >= d->len || d->esize == 0) {
+        return NULL;
+    }
+    return (void *)busty_deque_slot(d, i);
+}

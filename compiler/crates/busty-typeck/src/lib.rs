@@ -571,6 +571,23 @@ pub enum TExprKind {
     /// `m.iter()`: a borrow of the map, which a `for` loop walks in key order.
     /// `next` is the running index local the loop owns.
     BTreeIter { map: TPlace, map_ty: Ty, index: LocalId },
+    /// `VecDeque::new()` / `VecDeque::with_capacity(n)`: the element type comes
+    /// from the annotation, as a vector's does — rustc's E0282 otherwise.
+    DequeNew { elem: ElemTy, capacity: Option<Box<TExpr>> },
+    /// `d.push_back(v)` / `d.push_front(v)`: the element enters at one end.
+    DequePush { deque: TPlace, deque_ty: Ty, elem: ElemTy, value: Box<TExpr>, front: bool },
+    /// `d.pop_back()` / `d.pop_front()`: the element at that end, or `None`.
+    DequePop { deque: Box<TExpr>, elem: ElemTy, front: bool },
+    /// `d.clear()`: the length back to zero, the slots kept.
+    DequeClear { deque: TPlace, deque_ty: Ty },
+    /// `d.reserve(n)`: room for `n` more than the length.
+    DequeReserve { deque: TPlace, deque_ty: Ty, elem: ElemTy, additional: Box<TExpr> },
+    /// `d.len()`.
+    DequeLen(Box<TExpr>),
+    /// `d.iter()`: a borrow of the ring, which a `for` loop walks front to back.
+    DequeIter { deque: TPlace, deque_ty: Ty },
+    /// `for v in &deque { body }`: one turn per element, front to back.
+    ForDeque { var: LocalId, deque: Box<TExpr>, body: TBlock },
     /// `s.insert(v)`: `true` when the value was not there.
     BTreeSetInsert { set: TPlace, set_ty: Ty, elem: Box<TExpr> },
     /// `s.contains(&v)`.
@@ -1575,6 +1592,27 @@ fn shift_expr(expr: &mut TExpr) {
         TExprKind::ForList { var, list, body } => {
             shift_local(var);
             shift_expr(list);
+            shift_block(body);
+        }
+        TExprKind::DequeNew { capacity, .. } => {
+            if let Some(capacity) = capacity.as_mut() {
+                shift_expr(capacity);
+            }
+        }
+        TExprKind::DequePush { deque, value, .. } => {
+            shift_place(deque);
+            shift_expr(value);
+        }
+        TExprKind::DequePop { deque, .. } | TExprKind::DequeLen(deque) => shift_expr(deque),
+        TExprKind::DequeClear { deque, .. } => shift_place(deque),
+        TExprKind::DequeReserve { deque, additional, .. } => {
+            shift_place(deque);
+            shift_expr(additional);
+        }
+        TExprKind::DequeIter { deque, .. } => shift_place(deque),
+        TExprKind::ForDeque { var, deque, body } => {
+            shift_local(var);
+            shift_expr(deque);
             shift_block(body);
         }
         TExprKind::Some(value) => shift_expr(value),
@@ -3561,6 +3599,13 @@ impl<'a> Checker<'a> {
                     // the call is refused rather than instantiated wrongly.
                     Ty::PrimRef { elem, mutable: mutability } if mutability == mutable => elem.ty(),
                     Ty::Ptr(row) => *self.store.pointees.get(row as usize)?,
+                    // `&s` for a `String` and `&v` for a `Vec<T>` are references
+                    // whose pointee this build names — the `RefTo` row a written
+                    // `&String` already has — so `fn need<T>(x: &T)` called with
+                    // one binds `T` to the string or the vector, as rustc does.
+                    Ty::RefTo { pointee, mutable: mutability } if mutability == mutable => {
+                        *self.store.pointees.get(pointee as usize)?
+                    }
                     _ => return None,
                 };
                 match self.generic[var as usize].0 {
@@ -3924,6 +3969,23 @@ impl<'a> Checker<'a> {
                         return Ok(self.representative(ty));
                     }
                 }
+                // A borrow of a container where the position wants the view it
+                // derefs to (`f(&s)` for `fn f(x: &str)`, `f(&v)` for
+                // `fn f(x: &[T])`): the reference keeps its own type here so
+                // `coerce` builds the view from the place it names. Reading the
+                // coercion into the borrow is what left a `&T` parameter with no
+                // referent to bind.
+                if let Ty::RefTo { pointee, .. } = self.representative(ty) {
+                    let pointee = self.store.pointee_of(pointee).map(|inner| self.representative(inner));
+                    let converts = match (self.representative(expected), pointee) {
+                        (Ty::Str, Some(Ty::String)) => true,
+                        (Ty::Slice { elem: want, mutable: false }, Some(Ty::Vec { elem: got })) => want == got,
+                        _ => false,
+                    };
+                    if converts {
+                        return Ok(self.representative(ty));
+                    }
+                }
                 // The same position filled by an owned `String` (serde's build
                 // script writes one): the value keeps its own type here so
                 // `coerce` can build the byte view while it is still the text
@@ -3932,6 +3994,7 @@ impl<'a> Checker<'a> {
                 if self.bytes_view_param
                     && (self.representative(ty) == Ty::String
                         || self.is_text_ty(ty)
+                        || self.is_text_ref(ty)
                         || matches!(self.representative(ty), Ty::Vec { elem } if elem == ElemTy::Int(IntTy::U8)))
                     && matches!(
                         self.representative(expected),
@@ -4509,6 +4572,14 @@ impl<'a> Checker<'a> {
         }
         let pat = self.check_expr(arg, Some(Ty::Str))?;
         self.coerce(span, Ty::Str, pat)
+    }
+
+    /// A `&str` argument of a string method: a `&str`, a `String` or a reference
+    /// to one, which is the view `coerce` builds. The borrow of a `String` keeps
+    /// its referent now, so the position is what asks for the view.
+    fn str_arg(&mut self, arg: &ExprTree, span: Span) -> Result<TExpr, ()> {
+        let value = self.check_expr(arg, Some(Ty::Str))?;
+        self.coerce(span, Ty::Str, value)
     }
 
     fn adt(&self, def: DefId) -> Option<AdtDef> {
@@ -6407,6 +6478,18 @@ self.is_place(base)
         _ => None,
     };
     if let Some((pointee_ty, _)) = derefed {
+        // A borrow of a text value formats as the view it derefs to. Reading the
+        // pointee as the owned string instead formatted a value the reference does
+        // not own — and dropped it, so `println!("{}", &s)` freed `s` twice.
+        if matches!(self.representative(ty), Ty::RefTo { .. }) {
+            if let Some(view) = self.text_view(span, arg.clone()) {
+                out.push(match debug {
+                    true => TFmtPart::StrDebug(Box::new(view)),
+                    false => TFmtPart::Str(Box::new(view)),
+                });
+                return Ok(out);
+            }
+        }
         let inner = TExpr { ty: pointee_ty, span, kind: TExprKind::Deref(Box::new(arg)) };
         // `&&str`'s pointee is `&str` (`Ty::Str`): Deref of a `&str` value is
         // the text itself, which formats as `Str`/`StrDebug` below via the
@@ -7001,10 +7084,13 @@ self.is_place(base)
         }
         // Two pointers compare by address: each side is read as a `usize`
         // (`ptrtoint` at the backend), which is the comparison rustc makes
-        // for `==` on raw pointers and references alike.
+        // for `==` on raw pointers and references alike. A borrow of a text value
+        // is not one of them: `&a == &b` compares the two strings, which the text
+        // branch below builds.
         if matches!(op, BinOp::Eq | BinOp::Ne) {
             let pointerish = |ty: Ty| matches!(ty, Ty::RawPtr { .. } | Ty::Ptr(_) | Ty::PrimRef { .. } | Ty::RefTo { .. });
-            if pointerish(left_ty) && pointerish(right_ty) {
+            let text = self.is_text_ref(left_ty) || self.is_text_ref(right_ty);
+            if pointerish(left_ty) && pointerish(right_ty) && !text {
                 let as_usize = |value: TExpr| TExpr {
                     ty: Ty::Int(IntTy::Usize),
                     span: value.span,
@@ -7069,7 +7155,7 @@ self.is_place(base)
         let string_side = self.is_str_or_string(left_ty) || self.is_str_or_string(right_ty);
         let left_reference = self.refers_to_a_string(left_tree, &left);
         let right_reference = self.refers_to_a_string(right_tree, &right);
-        if op.is_comparison() && string_side && (ordered || left_reference || right_reference) {
+        if op.is_comparison() && string_side && ordered {
             // A side that is a reference to a `String` names itself from the
             // source: the checked type of an inline `&other` is the `&str` view
             // it reads as, and `String == &str` is a pair rustc accepts, so the
@@ -7115,6 +7201,11 @@ self.is_place(base)
             }
         }
         if op == BinOp::Add && left_ty == Ty::String {
+            // `s + &t`: rustc's `Add<&str> for String` takes the right side as a
+            // `&str`, and a borrow of another `String` is the view this position
+            // asks for — the coercion, not a second spelling of the operand.
+            let right = self.coerce(span, Ty::Str, right)?;
+            let right_ty = self.representative(right.ty);
             if right_ty != Ty::Str {
                 self.diags.error(
                     Code::TYPE_MISMATCH,
@@ -8506,7 +8597,7 @@ self.is_place(base)
         // script writes a `String` that way. A text view is the same two
         // words a byte slice is, so the view is retyped, never copied.
         if self.bytes_view_param && matches!(self.representative(expected), Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false }) {
-            if self.representative(found.ty) == Ty::String || self.is_text_ty(found.ty) {
+            if self.representative(found.ty) == Ty::String || self.is_text_ty(found.ty) || self.is_text_ref(found.ty) {
                 if let Some(view) = self.text_view(span, found.clone()) {
                     return Ok(TExpr { ty: expected, ..view });
                 }
@@ -8559,6 +8650,11 @@ self.is_place(base)
                     return Ok(call);
                 }
             }
+            // Nothing here is text: a `&[u8]` value (`fn f(x: &str)` called with
+            // one is rustc's E0308) and a borrow this build cannot view are the
+            // same answer. Answering the value unchanged handed the backend a
+            // type the position never had.
+            return self.mismatch(span, expected, self.representative(found.ty));
         }
         // `&OsString` where a `&OsStr` is wanted, and `&PathBuf` where a `&Path`
         // is: rustc's `Deref` impls, which this build does not declare. All four
@@ -8602,42 +8698,44 @@ self.is_place(base)
             (Ty::Slice { elem: want, mutable: false }, Ty::Slice { elem: got, mutable: true }) if want == got => {
                 Ok(TExpr { ty: expected, ..found })
             }
-            // `&[T; N]` / `&mut [T; N]` where `&[T]` is wanted: a written array
-            // reference is one word over the array (a `RefTo`), a slice is two,
-            // so this is a real conversion — the `MakeSlice` a bare `&arr`
-            // already builds, taken from the place the value names.
-            (Ty::Slice { elem: want, mutable: false }, Ty::RefTo { pointee, mutable: _ }) => {
+            // `&[T; N]` / `&mut [T; N]` and `&Vec<T>` where a slice is wanted: a
+            // reference is one word and a slice is two, so this is a real
+            // conversion — the `MakeSlice` a bare `&arr` already builds, taken from
+            // the place the value names. `&v` reaches it because the borrow keeps
+            // the vector as its referent (`f(&v)` for `fn f(x: &[T])`); an array's
+            // length is its type's and a vector's is its own, which is the `len` 0
+            // `MakeSlice` reads at runtime.
+            (Ty::Slice { elem: want, mutable: want_mut }, Ty::RefTo { pointee, mutable: got_mut }) if !want_mut || got_mut => {
                 let pointee = self.representative(self.store.pointee_of(pointee).unwrap_or(Ty::Unit));
-                match pointee {
-                    Ty::Array { elem: got, len } if got == want => {
-                        // A `TempRef` (a byte literal's slot): the slot only
-                        // exists in MIR, so the conversion rides the
-                        // `TempRef` itself, which MIR lowers to the slice
-                        // when the value's type is one.
-                        if matches!(found.kind, TExprKind::TempRef { .. }) {
-                            return Ok(TExpr { ty: expected, span, ..found });
-                        }
-                        let place = match &found.kind {
-                            TExprKind::Local(local) => TPlace {
-                                local: *local,
-                                projections: vec![TProjection::Deref],
-                            },
-                            TExprKind::Read { place } => {
-                                let mut place = place.clone();
-                                place.projections.push(TProjection::Deref);
-                                place
-                            }
-                            TExprKind::Borrow { place, .. } => place.clone(),
-                            _ => return self.mismatch(span, expected, self.representative(found.ty)),
-                        };
-                        Ok(TExpr {
-                            ty: expected,
-                            span,
-                            kind: TExprKind::MakeSlice { place, mutable: false, elem: want, len },
-                        })
-                    }
-                    _ => Ok(found),
+                let len = match pointee {
+                    Ty::Array { elem: got, len } if got == want => len,
+                    Ty::Vec { elem } if elem == want => 0,
+                    _ => return Ok(found),
+                };
+                // A `TempRef` (a byte literal's slot): the slot only exists in
+                // MIR, so the conversion rides the `TempRef` itself, which MIR
+                // lowers to the slice when the value's type is one.
+                if matches!(found.kind, TExprKind::TempRef { .. }) {
+                    return Ok(TExpr { ty: expected, span, ..found });
                 }
+                let place = match &found.kind {
+                    TExprKind::Local(local) => TPlace {
+                        local: *local,
+                        projections: vec![TProjection::Deref],
+                    },
+                    TExprKind::Read { place } => {
+                        let mut place = place.clone();
+                        place.projections.push(TProjection::Deref);
+                        place
+                    }
+                    TExprKind::Borrow { place, .. } => place.clone(),
+                    _ => return self.mismatch(span, expected, self.representative(found.ty)),
+                };
+                Ok(TExpr {
+                    ty: expected,
+                    span,
+                    kind: TExprKind::MakeSlice { place, mutable: want_mut, elem: want, len },
+                })
             }
             // A `&str` is the same two words a `&[u8]` slice is, so it passes where
             // a slice of bytes is wanted: `core::fmt`'s own `write_str` takes the
@@ -8784,6 +8882,15 @@ self.is_place(base)
             // `&str` is the one text type this build spells as itself.
             Ty::Str => Some((TextKind::Str, true)),
             Ty::String => Some((TextKind::String, false)),
+            // `&s` on a `String`: rustc's table has the borrowed pair
+            // (`&String == &String`, through the blanket impl for references) and
+            // none for `String == &String`, which is what `borrows_owned` below
+            // reads this flag for.
+            Ty::RefTo { pointee, .. } => match self.store.pointee_of(pointee).map(|inner| self.representative(inner)) {
+                Some(Ty::String) => Some((TextKind::String, true)),
+                Some(Ty::Adt(def)) => kind(def).map(|kind| (kind, true)),
+                _ => None,
+            },
             Ty::Ref { def, .. } => kind(def).map(|kind| (kind, true)),
             Ty::Adt(def) => kind(def).map(|kind| (kind, false)),
             _ => None,
@@ -8822,7 +8929,15 @@ self.is_place(base)
     /// `PartialEq<str> for String` and `PartialEq for String` compare, and the two
     /// `text_view` reads as a byte run.
     fn is_str_or_string(&self, ty: Ty) -> bool {
-        matches!(self.representative(ty), Ty::Str | Ty::String)
+        match self.representative(ty) {
+            Ty::Str | Ty::String => true,
+            // `&s` for a `String` is the reference its pointee names, and a
+            // comparison of one is the same byte comparison a `&str` operand's is.
+            Ty::RefTo { pointee, .. } => {
+                matches!(self.store.pointee_of(pointee).map(|inner| self.representative(inner)), Some(Ty::String))
+            }
+            _ => false,
+        }
     }
 
     /// Whether one side of a comparison is a reference to a `String`, which rustc
@@ -8872,6 +8987,15 @@ self.is_place(base)
         }
     }
 
+    /// Whether `ty` is a reference to a text type or to a `String`: the `RefTo`
+    /// row a written `&s` has, whose pointee is the string the view reads.
+    fn is_text_ref(&self, ty: Ty) -> bool {
+        let Ty::RefTo { pointee, .. } = self.representative(ty) else { return false };
+        let Some(inner) = self.store.pointee_of(pointee) else { return false };
+        let inner = self.representative(inner);
+        inner == Ty::String || self.is_text_ty(inner)
+    }
+
     /// A `&str` view of a value of one of the text types — or of a `String`, or of
     /// a `&str` itself, which is already one. `None` is a type that has no text to
     /// show, and the caller's own refusal is what reports it.
@@ -8897,6 +9021,33 @@ self.is_place(base)
                     kind: TExprKind::StrViewOf { value: Box::new(found), field: None },
                 }),
             },
+            // `&String` where a `&str` is wanted (`push_str(&s)`, `s == &t`,
+            // `println!("{}", &s)`): the reference is one word over the string, so
+            // the view is the same two words read through it. `None` for a
+            // reference with no place of its own (`id(&s)`), which the caller
+            // reports as the refusal it is rather than viewing a value it cannot
+            // name.
+            Ty::RefTo { pointee, .. } => {
+                let pointee = self.representative(self.store.pointee_of(pointee)?);
+                let mut place = match &found.kind {
+                    TExprKind::Borrow { place, .. } => place.clone(),
+                    TExprKind::Local(local) => TPlace { local: *local, projections: vec![TProjection::Deref] },
+                    TExprKind::Read { place } => {
+                        let mut place = place.clone();
+                        place.projections.push(TProjection::Deref);
+                        place
+                    }
+                    _ => return None,
+                };
+                match pointee {
+                    Ty::String => Some(TExpr { ty: Ty::Str, span, kind: TExprKind::StringView { base: place, bytes: false } }),
+                    Ty::Adt(def) if self.is_text_def(def) => {
+                        place.projections.push(TProjection::Field(0));
+                        Some(TExpr { ty: Ty::Str, span, kind: TExprKind::StringView { base: place, bytes: false } })
+                    }
+                    _ => None,
+                }
+            }
             Ty::Adt(def) if self.is_text_def(def) => match place_of(&found) {
                 Some(mut place) => {
                     place.projections.push(TProjection::Field(0));
@@ -11400,8 +11551,8 @@ self.is_place(base)
                     return self.str_split(receiver_expr, &args[0], span);
                 }
                 if let ("replace", 2) = (name, args.len()) {
-                    let from = self.check_expr(&args[0], Some(Ty::Str))?;
-                    let to = self.check_expr(&args[1], Some(Ty::Str))?;
+                    let from = self.str_arg(&args[0], span)?;
+                    let to = self.str_arg(&args[1], span)?;
                     return Ok(TExpr {
                         ty: Ty::String,
                         span,
@@ -11590,8 +11741,8 @@ self.is_place(base)
                                 kind: TExprKind::StrViewOf { value: Box::new(receiver_expr), field: None },
                             },
                         };
-                        let from = self.check_expr(&args[0], Some(Ty::Str))?;
-                        let to = self.check_expr(&args[1], Some(Ty::Str))?;
+                        let from = self.str_arg(&args[0], span)?;
+                        let to = self.str_arg(&args[1], span)?;
                         return Ok(TExpr {
                             ty: Ty::String,
                             span,
@@ -11612,7 +11763,7 @@ self.is_place(base)
                         self.check_place_can_write(&place, span, false)?;
                         let pushed = match name {
                             "push_str" => {
-                                let value = self.check_expr(&args[0], Some(Ty::Str))?;
+                                let value = self.str_arg(&args[0], span)?;
                                 if self.representative(value.ty) != Ty::Str {
                                     self.diags.error(
                                         Code::TYPE_MISMATCH,
@@ -12168,6 +12319,9 @@ self.is_place(base)
             return checked;
         }
         if let Some(checked) = self.check_btreeset_method(receiver_expr.clone(), name, args, span) {
+            return checked;
+        }
+        if let Some(checked) = self.check_deque_method(receiver_expr.clone(), name, args, span) {
             return checked;
         }
         if let Some(checked) = self.check_list_method(receiver_expr.clone(), name, args, span) {
@@ -14990,6 +15144,54 @@ self.is_place(base)
         }))
     }
 
+    /// `for v in &deque` / `for v in deque.iter()`: front to back, one turn per
+    /// element. The binding is a borrow of the element in the ring, as rustc's
+    /// is for a borrow of the container, and the loop reads through the
+    /// runtime's logical index — so a wrap in the ring is invisible here.
+    fn for_over_deque(
+        &mut self,
+        binding: &Option<(String, Span, bool)>,
+        value: &TExpr,
+        span: Span,
+    ) -> Result<Option<TExpr>, ()> {
+        let (place, def) = match &value.kind {
+            TExprKind::Borrow { place, .. } => match self.representative(value.ty) {
+                Ty::Ref { def, .. } => (place.clone(), def),
+                _ => return Ok(None),
+            },
+            TExprKind::DequeIter { deque, deque_ty } => match self.representative(*deque_ty) {
+                Ty::Adt(def) => (deque.clone(), def),
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        let Some((busty_store::BuiltinKind::VecDeque, params)) = self.res.builtin_kind(def) else {
+            return Ok(None);
+        };
+        let Some(&elem_ty) = params.first() else {
+            refusal(self.diags, span, "a `VecDeque` instantiation with no element");
+            return Err(());
+        };
+        let Some(elem) = self.deque_elem(elem_ty, span) else { return Err(()) };
+        let (var_ty, by_ref) = match elem {
+            ElemTy::Adt(def) => (Ty::Ref { def, mutable: false }, true),
+            ElemTy::Str => (Ty::Str, true),
+            ElemTy::Bytes => (Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false }, true),
+            other => (Ty::PrimRef { elem: other, mutable: false }, true),
+        };
+        let var = self.open_loop_binding(binding, var_ty, span, by_ref);
+        Ok(Some(TExpr {
+            ty: Ty::Unit,
+            span,
+            kind: TExprKind::ForDeque {
+                var,
+                deque: Box::new(TExpr { ty: Ty::Adt(def), span: value.span, kind: TExprKind::Read { place } }),
+                body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false },
+            },
+        }))
+    }
+
+
     /// `for x in arr` over an array by value. rustc moves the array and hands the
     /// loop its elements, so a `Copy` element is the same value either way and the
     /// loop binds it by value. An element that is not `Copy` would have to be *moved*
@@ -15474,6 +15676,8 @@ self.is_place(base)
                     walk.kind
                 } else if let Some(walk) = self.for_over_option_value(binding, &slice, span)? {
                     walk.kind
+                } else if let Some(walk) = self.for_over_deque(binding, &slice, span)? {
+                    walk.kind
                 } else if let Some(walk) = self.for_over_array_value(binding, &slice, span)? {
                     walk.kind
                 } else if let Some(walk) = self.for_over_list_value(binding, &slice, span)? {
@@ -15497,6 +15701,18 @@ self.is_place(base)
                     let var = self.open_loop_binding(binding, elem.ty(), span, false);
                     TExprKind::ForVec { var, vec: Box::new(slice), body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
                 } else {
+                // `for x in &v`: the borrow keeps the vector as its referent now,
+                // and a vector borrowed in a loop's head is walked as its slice —
+                // the `MakeSlice` the borrow itself used to build. Building it here
+                // rather than at the borrow is what lets `&v` stay `&Vec<T>` for a
+                // `&T` parameter while a loop still reads its elements.
+                let slice = match self.representative(slice.ty) {
+                    Ty::RefTo { pointee, mutable } => match self.store.pointee_of(pointee).map(|ty| self.representative(ty)) {
+                        Some(Ty::Vec { elem }) => self.coerce(span, Ty::Slice { elem, mutable }, slice.clone())?,
+                        _ => slice.clone(),
+                    },
+                    _ => slice.clone(),
+                };
                 let elem = match self.representative(slice.ty) {
                     Ty::Slice { elem, mutable: false } => elem,
                     Ty::Slice { mutable: true, .. } => {
@@ -15588,6 +15804,13 @@ self.is_place(base)
                 TExprKind::BTreeSetIter { set, .. } => Some(set.clone()),
                 _ => None,
             },
+            // A deque walked by its loop is borrowed for the body's check, for the
+            // same reason a vector's is: a `push_back` in the body would grow the
+            // ring the walk is reading, which rustc refuses as E0502.
+            TExprKind::ForDeque { deque, .. } => match &deque.kind {
+                TExprKind::Read { place } => Some(place.clone()),
+                _ => None,
+            },
             // A list walked by its loop is borrowed for the body's check: a
             // `push_back` inside the body would free no node the walk holds, but
             // it can reallocate, and rustc refuses the write outright (E0502)
@@ -15643,6 +15866,7 @@ self.is_place(base)
             | TExprKind::ForSlice { body, var, .. }
             | TExprKind::ForVec { body, var, .. }
             | TExprKind::ForChars { body, var, .. }
+            | TExprKind::ForDeque { body, var, .. }
             | TExprKind::ForReadDir { body, var, .. } => {
                 *body = checked;
                 rebound.push(*var);
@@ -20137,6 +20361,285 @@ self.is_place(base)
         }
     }
 
+    /// The element a `VecDeque` instantiation holds, checked where a program
+    /// names one. The ring copies an element's bytes in and frees nothing inside
+    /// it, so an element that owns anything — a `String`, a `Vec`, a box, a
+    /// counted handle, a map's block, or a struct of those — would leak it once
+    /// per element alive at drop. Those are refused by name; everything the ring
+    /// holds as bytes is admitted, and the answer carries the element so the
+    /// width is the compiler's at codegen.
+    fn deque_elem(&mut self, elem: Ty, span: Span) -> Option<ElemTy> {
+        let held = self.representative(elem);
+        let name = self.shown(held);
+        let Some(elem) = ElemTy::of(held) else {
+            refusal(
+                self.diags,
+                span,
+                &format!(
+                    "a `VecDeque` of `{name}` (the ring holds a number, a bool, a char, a `&str`, a `&[u8]`, a tuple or a struct of those)"
+                ),
+            );
+            return None;
+        };
+        if !self.deque_elem_is_bytes(held, 0) {
+            refusal(
+                self.diags,
+                span,
+                &format!("a `VecDeque` of `{name}` (an element that owns a buffer or releases a value needs element glue this build does not have)"),
+            );
+            return None;
+        }
+        Some(elem)
+    }
+
+    /// Whether an element is bytes the ring can hold and give back without
+    /// running glue inside it: a scalar, a `&str`, a `&[u8]`, a type parameter
+    /// (settled per instantiation), or a tuple or struct of those. A `Drop` impl
+    /// of its own counts against it, because the ring has no place to call one.
+    fn deque_elem_is_bytes(&self, ty: Ty, depth: usize) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        match self.representative(ty) {
+            Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Float(_) | Ty::Str => true,
+            Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false } => true,
+            Ty::Param(_) | Ty::Assoc(_) | Ty::IntVar(_) | Ty::FloatVar(_) => true,
+            Ty::Tuple(index) => self
+                .store
+                .tuple_of(index)
+                .is_some_and(|elements| elements.iter().all(|element| self.deque_elem_is_bytes(*element, depth + 1))),
+            // A shipped type — a map's block, a counted handle, a `String` or a
+            // `Vec` — owns something the ring would not release.
+            Ty::Adt(def) => {
+                self.res.builtin_kind(def).is_none()
+                    && self.res.drop_method(Ty::Adt(def)).is_none()
+                    && self.res.layout(def).is_some_and(|layout| {
+                        layout
+                            .variants
+                            .iter()
+                            .all(|variant| variant.fields.iter().all(|field| self.deque_elem_is_bytes(*field, depth + 1)))
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    /// `VecDeque::new()` and `VecDeque::with_capacity(n)`, beside
+    /// `check_btree_ctor`. Neither names its element, so the annotation is where
+    /// it comes from — rustc's E0282 for a program without one, exactly as
+    /// `Vec::new()` is answered here.
+    fn check_deque_ctor(
+        &mut self,
+        callee: &[String],
+        args: &[ExprTree],
+        expected: Option<Ty>,
+        span: Span,
+    ) -> Option<Result<TExpr, ()>> {
+        let [head, item] = callee else { return None };
+        if head != "VecDeque" {
+            return None;
+        }
+        let def = self.try_type_path(&callee[..1], span)?;
+        if !matches!(self.res.builtin_kind(def), Some((busty_store::BuiltinKind::VecDeque, _))) {
+            return None;
+        }
+        match item.as_str() {
+            "new" | "with_capacity" => {}
+            other => {
+                refusal(self.diags, span, &format!("a `VecDeque` constructor this build does not implement (`{other}`)"));
+                return Some(Err(()));
+            }
+        }
+        let capacity = if item == "new" {
+            if !args.is_empty() {
+                self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this function takes 0 arguments but {} were supplied", args.len()));
+                return Some(Err(()));
+            }
+            None
+        } else {
+            if args.len() != 1 {
+                self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this function takes 1 argument but {} were supplied", args.len()));
+                return Some(Err(()));
+            }
+            let cap = match self.check_expr(&args[0], Some(Ty::Int(IntTy::Usize))) {
+                Ok(cap) => cap,
+                Err(()) => return Some(Err(())),
+            };
+            match self.coerce(span, Ty::Int(IntTy::Usize), cap) {
+                Ok(cap) => Some(Box::new(cap)),
+                Err(()) => return Some(Err(())),
+            }
+        };
+        let Some(ty) = expected.map(|expected| self.representative(expected)) else {
+            self.diags.error(Code::TYPE_ANNOTATION_NEEDED, span, "type annotations needed".to_owned());
+            return Some(Err(()));
+        };
+        let Some((busty_store::BuiltinKind::VecDeque, params)) = self.res.builtin_kind(match ty {
+            Ty::Adt(def) => def,
+            _ => 0,
+        }) else {
+            self.diags.error(Code::TYPE_MISMATCH, span, format!("mismatched types: expected `{}`, found `VecDeque<_>`", self.shown(ty)));
+            return Some(Err(()));
+        };
+        let Some(&elem_ty) = params.first() else {
+            self.diags.error(Code::TYPE_ANNOTATION_NEEDED, span, "type annotations needed".to_owned());
+            return Some(Err(()));
+        };
+        let Some(elem) = self.deque_elem(elem_ty, span) else { return Some(Err(())) };
+        Some(Ok(TExpr { ty, span, kind: TExprKind::DequeNew { elem, capacity } }))
+    }
+
+    /// A `VecDeque`'s methods, beside `check_btree_method`: the ring is the
+    /// runtime's, so every method is the compiler's rather than a declared
+    /// body's. `front` picks which end an operation reads or writes.
+    fn check_deque_method(
+        &mut self,
+        receiver_expr: TExpr,
+        name: &str,
+        args: &[ExprTree],
+        span: Span,
+    ) -> Option<Result<TExpr, ()>> {
+        let base_ty = match &receiver_expr.kind {
+            TExprKind::Local(local) => match receiver_expr.ty {
+                Ty::Adt(def) => (TPlace { local: *local, projections: Vec::new() }, def),
+                Ty::Ref { def, .. } => (TPlace { local: *local, projections: vec![TProjection::Deref] }, def),
+                Ty::Box(_) => match self.representative(receiver_expr.ty) {
+                    Ty::Adt(def) => (TPlace { local: *local, projections: vec![TProjection::Deref] }, def),
+                    _ => return None,
+                },
+                _ => return None,
+            },
+            TExprKind::Read { place } => match receiver_expr.ty {
+                Ty::Adt(def) => (place.clone(), def),
+                Ty::Ref { def, .. } => {
+                    let mut place = place.clone();
+                    place.projections.push(TProjection::Deref);
+                    (place, def)
+                }
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let (place, def) = base_ty;
+        let (kind, params) = self.res.builtin_kind(def)?;
+        if !matches!(kind, busty_store::BuiltinKind::VecDeque) {
+            return None;
+        }
+        let Some(&elem_ty) = params.first() else {
+            refusal(self.diags, span, "a `VecDeque` instantiation with no element");
+            return Some(Err(()));
+        };
+        let Some(elem) = self.deque_elem(elem_ty, span) else { return Some(Err(())) };
+        let arity = |expected: usize, checker: &mut Self| -> bool {
+            if args.len() == expected {
+                return true;
+            }
+            checker.diags.error(Code::WRONG_ARG_COUNT, span, format!("this method takes {expected} argument{} but {} were supplied", if expected == 1 { "" } else { "s" }, args.len()));
+            false
+        };
+        let mut writer = |checker: &mut Self| -> Result<(), ()> { checker.check_place_can_write(&place, span, false) };
+        // The deque read through the place the receiver names: a method on a
+        // `&VecDeque` still answers with the value behind the borrow, which is
+        // what the runtime takes.
+        let through = TExpr { ty: Ty::Adt(def), span: receiver_expr.span, kind: TExprKind::Read { place: place.clone() } };
+        match name {
+            "push_back" | "push_front" => {
+                if !arity(1, self) {
+                    return Some(Err(()));
+                }
+                if let Err(()) = writer(self) {
+                    return Some(Err(()));
+                }
+                let value = match self.check_expr(&args[0], Some(elem.ty())) {
+                    Ok(value) => value,
+                    Err(()) => return Some(Err(())),
+                };
+                let value = match self.coerce(span, elem.ty(), value) {
+                    Ok(value) => value,
+                    Err(()) => return Some(Err(())),
+                };
+                Some(Ok(TExpr {
+                    ty: Ty::Unit,
+                    span,
+                    kind: TExprKind::DequePush {
+                        deque: place,
+                        deque_ty: Ty::Adt(def),
+                        elem,
+                        value: Box::new(value),
+                        front: name == "push_front",
+                    },
+                }))
+            }
+            "pop_back" | "pop_front" => {
+                if !arity(0, self) {
+                    return Some(Err(()));
+                }
+                if let Err(()) = writer(self) {
+                    return Some(Err(()));
+                }
+                Some(Ok(TExpr {
+                    ty: Ty::Option { elem },
+                    span,
+                    kind: TExprKind::DequePop { deque: Box::new(through), elem, front: name == "pop_front" },
+                }))
+            }
+            "clear" => {
+                if !arity(0, self) {
+                    return Some(Err(()));
+                }
+                if let Err(()) = writer(self) {
+                    return Some(Err(()));
+                }
+                Some(Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::DequeClear { deque: place, deque_ty: Ty::Adt(def) } }))
+            }
+            "reserve" => {
+                if !arity(1, self) {
+                    return Some(Err(()));
+                }
+                if let Err(()) = writer(self) {
+                    return Some(Err(()));
+                }
+                let additional = match self.check_expr(&args[0], Some(Ty::Int(IntTy::Usize))) {
+                    Ok(additional) => additional,
+                    Err(()) => return Some(Err(())),
+                };
+                let additional = match self.coerce(span, Ty::Int(IntTy::Usize), additional) {
+                    Ok(additional) => additional,
+                    Err(()) => return Some(Err(())),
+                };
+                Some(Ok(TExpr {
+                    ty: Ty::Unit,
+                    span,
+                    kind: TExprKind::DequeReserve { deque: place, deque_ty: Ty::Adt(def), elem, additional: Box::new(additional) },
+                }))
+            }
+            "len" => {
+                if !arity(0, self) {
+                    return Some(Err(()));
+                }
+                Some(Ok(TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::DequeLen(Box::new(through)) }))
+            }
+            "is_empty" => {
+                if !arity(0, self) {
+                    return Some(Err(()));
+                }
+                let len = TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::DequeLen(Box::new(through)) };
+                let zero = TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Int(0) };
+                Some(Ok(TExpr { ty: Ty::Bool, span, kind: TExprKind::Binary(BinOp::Eq, Box::new(len), Box::new(zero)) }))
+            }
+            "iter" => {
+                if !arity(0, self) {
+                    return Some(Err(()));
+                }
+                Some(Ok(TExpr { ty: Ty::Ref { def, mutable: false }, span, kind: TExprKind::DequeIter { deque: place, deque_ty: Ty::Adt(def) } }))
+            }
+            other => {
+                refusal(self.diags, span, &format!("a `VecDeque` method this build does not implement (`{other}`)"));
+                Some(Err(()))
+            }
+        }
+    }
+
     /// The `BTreeEntry` instantiation an `entry` call answers: the alias
     /// template the prelude re-exports, reached by its module path.
     fn btree_entry_ty(&mut self, key: Ty, value: Ty, span: Span) -> Option<DefId> {
@@ -20626,6 +21129,10 @@ self.is_place(base)
                 return made;
             }
             if let Some(made) = self.check_btreeset_ctor(callee, args, expected, span) {
+                return made;
+            }
+            // `VecDeque::new()` and `VecDeque::with_capacity(n)`.
+            if let Some(made) = self.check_deque_ctor(callee, args, expected, span) {
                 return made;
             }
             // `Box::new(x)` is the language's allocation, not a call to a declared
@@ -21813,38 +22320,32 @@ self.function_item_of(segments)
                             kind: TExprKind::MakeSlice { place, mutable: *mutable, elem, len },
                         });
                     }
-                    // `&v` is a slice too, and its length is the vector's own:
-                    // the fat pointer is built from the vector's words when the
-                    // program runs, so nothing here fixes a length.
-                    Ty::Vec { elem } => {
+                    // `&v` on a vector is rustc's `&Vec<T>`: one word, the
+                    // vector's address. The `&[T]` a slice parameter wants is the
+                    // coercion `coerce` builds from this borrow's place, so the
+                    // referent is not thrown away where nothing asked for a slice
+                    // (`f(&v)` for `f<T>(x: &T)` is `T = Vec<T>`, as rustc infers).
+                    Ty::Vec { .. } => {
                         if *mutable {
                             self.check_place_can_write(&place, inner.span, false)?;
                         }
-                        let ty = self.expect(span, Ty::Slice { elem, mutable: *mutable }, expected)?;
-                        return Ok(TExpr {
-                            ty,
-                            span,
-                            kind: TExprKind::MakeSlice { place, mutable: *mutable, elem, len: 0 },
-                        });
+                        let borrowed = Ty::RefTo { pointee: self.store.intern_pointee(referent), mutable: *mutable };
+                        let ty = self.expect(span, borrowed, expected)?;
+                        return Ok(TExpr { ty, span, kind: TExprKind::Borrow { place, mutable: *mutable } });
                     }
-                    // `&s` on a `String`: rustc's type is `&String`, and the
-                    // places that name it are its `Deref` target — a `&str`. This
-                    // build has no reference to a built-in string type, so the
-                    // borrow is read as the view, which is what every caller does
-                    // with one. A `&mut String` would be a place behind a pointer
-                    // and is refused by name rather than given a write it cannot
-                    // carry.
+                    // `&s` on a `String` is rustc's `&String` — a reference to the
+                    // string, not its `&str` view. The view is a choice the
+                    // position makes (`coerce` builds it where a `&str` is
+                    // wanted); reading the borrow as the view would leave a
+                    // `&T` parameter nothing to bind and lose the referent for
+                    // every caller that did not ask for one.
                     Ty::String => {
                         if *mutable {
-                            refusal(
-                                self.diags,
-                                span,
-                                "a `&mut String` (this build has no reference to a `String`; `as_str` reads one)",
-                            );
-                            return Err(());
+                            self.check_place_can_write(&place, inner.span, false)?;
                         }
-                        let ty = self.expect(span, Ty::Str, expected)?;
-                        return Ok(TExpr { ty, span, kind: TExprKind::StringView { base: place, bytes: false } });
+                        let borrowed = Ty::RefTo { pointee: self.store.intern_pointee(referent), mutable: *mutable };
+                        let ty = self.expect(span, borrowed, expected)?;
+                        return Ok(TExpr { ty, span, kind: TExprKind::Borrow { place, mutable: *mutable } });
                     }
                     // A place whose instantiation is still open: the borrow's type
                     // is settled when the body is finalised and the arguments are
@@ -24157,6 +24658,20 @@ impl Finalize<'_> {
                 self.expr(right, false);
             }
             TExprKind::VecClear(_) | TExprKind::Char(_) | TExprKind::Str(_) | TExprKind::None { .. } => {}
+            TExprKind::DequeNew { capacity, .. } => {
+                if let Some(capacity) = capacity.as_mut() {
+                    self.expr(capacity, false);
+                }
+            }
+            TExprKind::DequePush { value, .. } => self.expr(value, false),
+            TExprKind::DequePop { deque, .. } | TExprKind::DequeLen(deque) => self.expr(deque, false),
+            TExprKind::DequeClear { .. } => {}
+            TExprKind::DequeReserve { additional, .. } => self.expr(additional, false),
+            TExprKind::DequeIter { .. } => {}
+            TExprKind::ForDeque { deque, body, .. } => {
+                self.expr(deque, false);
+                self.block(body);
+            }
             TExprKind::Some(value) => self.expr(value, false),
             TExprKind::OptionUnwrapOr { option, default } => {
                 self.expr(option, false);
@@ -24942,6 +25457,25 @@ fn report_unmet_bound(
     params: &[busty_resolve::GenericParam],
 ) {
     let arg_name = res.ty_name(arg);
+    // A higher-ranked bound the erased obligation answers and the binder does not:
+    // `T: for<'a> Tr<'a>` against a type whose only impl names one lifetime. rustc
+    // refuses this with an uncoded `implementation of `Tr` is not general enough`,
+    // because the answer is a late-bound region and there is none here to infer —
+    // so it is refused by name, naming the lifetime the impl wrote and the binder
+    // the use asked for.
+    if let Some(lifetime) = res.higher_ranked_breaks(arg, bound) {
+        if res.bound_holds_in(arg, bound, bound_args, subst) {
+            let name = res.bound_name(bound, &settled_bound_args(res, bound_args, subst), params);
+            refusal(
+                diags,
+                span,
+                &format!(
+                    "a higher-ranked bound whose type is implemented for one lifetime only (`for<'_> {arg_name}: {name}` against an impl that names `{lifetime}`)"
+                ),
+            );
+            return;
+        }
+    }
     let generic = || {
         format!(
             "the trait bound `{arg_name}: {}` is not satisfied",
