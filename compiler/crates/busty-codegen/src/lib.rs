@@ -5569,6 +5569,13 @@ pub(crate) fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
             if item.builtin_kind(def).is_some_and(busty_store::BuiltinKind::owns_storage) {
                 return true;
             }
+            // A `Mutex` owns the cell its value lives in and whatever that value
+            // owns. Its one declared field is the cell's address, which the layout
+            // walk below reads as inert, so without this arm a locked value — its
+            // text, its buffer, the cell itself — leaks whole at every drop.
+            if item.builtin_kind(def) == Some(busty_store::BuiltinKind::Mutex) {
+                return true;
+            }
             match item.layout(def) {
                 Some(layout) => layout
                     .variants
@@ -6383,6 +6390,38 @@ fn emit_adt_glue(
             ir.push_str(&format!("  br label %{done}\n{done}:\n"));
             return Ok(());
         }
+    }
+    // A `Mutex` is one pointer to a cell `Mutex::new` allocated and the value it
+    // put in it. The pointer is inert to the field walk below, which is the whole
+    // of the leak: the cell and everything the value owns outlive the program that
+    // dropped it. The value's own glue runs at the cell's address first, then the
+    // cell goes back — the order and the shape a `Box` release already takes, so a
+    // panicking destructor still leaves the cell to the caller.
+    if item.builtin_kind(def) == Some(busty_store::BuiltinKind::Mutex) {
+        let value_ty = item.builtin_row(def).and_then(|row| row.args.first().copied()).unwrap_or(Ty::Unit);
+        let block = temps.next();
+        ir.push_str(&format!("  %{block} = load ptr, ptr {pointer}\n"));
+        // A `String` payload is a buffer and nothing else, so its release is one
+        // `free` of the word the cell starts with — the same arm the counted
+        // handle's release carries, and the same reason: there is no binding to
+        // free it at and the cell itself holds no glue of its own.
+        if matches!(value_ty, Ty::String) {
+            let data = temps.next();
+            ir.push_str(&format!("  %{data} = load ptr, ptr %{block}\n"));
+            ir.push_str(&format!("  call void @free(ptr noundef %{data})\n"));
+        } else if needs_glue(item, value_ty) && size_of(item, value_ty) > 0 {
+            emit_drop(item, value_ty, format!("%{block}"), temps, ir, glues)?;
+        }
+        ir.push_str(&format!("  call void @free(ptr %{block})\n"));
+        // The cell's word is emptied once the block is gone, so a second release of
+        // this slot frees a null — the same empty handle a guard-less lock has —
+        // rather than a block somebody else now owns. The address is taken as a
+        // byte cursor: what is cleared is this one word, not the header the value
+        // used to sit in.
+        let cell = temps.next();
+        ir.push_str(&format!("  %{cell} = getelementptr i8, ptr {pointer}, i64 0\n"));
+        ir.push_str(&format!("  store ptr null, ptr %{cell}\n"));
+        return Ok(());
     }
     if layout.is_zst() {
         return Ok(());
