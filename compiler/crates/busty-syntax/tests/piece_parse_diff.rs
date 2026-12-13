@@ -91,43 +91,29 @@ fn reading(frontend: &SynFrontend, path: &Path, text: &str, whole: bool) -> (Str
         Some(file) => {
             let tokens: Vec<String> = file.items.iter().map(|item| item.tokens.to_string()).collect();
             busty_syntax::drop_tokens(&mut file.items);
-            let dump = format!("items {:#?}\nattrs {:?}\ntokens {tokens:?}", file.items, file.attrs);
-            without_proc_macro_span_ids(&dump)
+            // Every shipped source is a case for the one contract `drop_tokens`
+            // and `token_bytes` share: a field of the *item* tree that holds a
+            // token stream is counted by the instrument and released after
+            // expansion, so the two must agree once the release has run. That is the
+            // whole claim — a body is outside it on purpose, a macro invocation
+            // written in one keeping its tokens, stamped at the call site, for the
+            // phases that read them back — which is also why the reading below is
+            // the instrument and not the tree's printed form: the print cannot tell a
+            // released item field from a retained body. The printed form is read in
+            // `busty-syntax`'s own test, whose rows hold no body at all.
+            assert_eq!(
+                busty_syntax::token_bytes(&file.items),
+                0,
+                "{}: `drop_tokens` left a token stream that `token_bytes` counts",
+                path.display()
+            );
+            format!("items {:#?}\nattrs {:?}\ntokens {tokens:?}", file.items, file.attrs)
         }
         None => "<refused>".to_owned(),
     };
     (tree, format!("{diags:?}"))
 }
 
-/// A reading with `proc_macro2`'s own token-span ids blanked out.
-///
-/// `drop_tokens` releases the *item's* token stream, but a macro invocation keeps
-/// its tokens inside the tree as well — an item-level `const` or `static` whose
-/// initialiser is a macro call is that shape — and `proc_macro2` prints those
-/// tokens' spans as `bytes(a..b)` from the source map described above, so two
-/// readings of one file print different ids for the same tokens. Those ids are the
-/// parse's bookkeeping and not a span of the file: this front end's spans print as
-/// `file`, `lo` and `width`, and every one of those is still compared exactly. Only
-/// a span the stream prints is blanked, and a `bytes(…)` that is not a token span
-/// fails the conversion rather than losing a mapped span quietly.
-fn without_proc_macro_span_ids(dump: &str) -> String {
-    let mut out = String::with_capacity(dump.len());
-    let mut rest = dump;
-    while let Some(at) = rest.find("bytes(") {
-        let (head, tail) = rest.split_at(at);
-        let close = tail.find(')').expect("a token span prints as `bytes(a..b)`");
-        let inside = &tail["bytes(".len()..close];
-        assert!(
-            inside.split("..").count() == 2 && inside.split("..").all(|end| end.chars().all(|c| c.is_ascii_digit())),
-            "`bytes({inside})` is not a token span, so blanking it would drop a mapped span"
-        );
-        out.push_str(head);
-        out.push_str("bytes(…)");
-        rest = &tail[close + 1..];
-    }
-    out.push_str(rest);
-    out
-}
 
 #[test]
 fn every_shipped_source_parses_the_same_in_pieces_as_whole() {

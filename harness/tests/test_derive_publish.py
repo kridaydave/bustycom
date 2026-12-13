@@ -218,6 +218,33 @@ class PublishTest(unittest.TestCase):
                                moved=[(["conformance/scoreboard.json"], True)])
         self.assertIn("no verdict inherited", notes[0], notes)
 
+    def test_a_promoted_case_is_committed_with_the_five(self):
+        """A row the compiler outgrew is a `pass` row now, and the commit that raises
+        `min_passed` over it is the same commit that says so in the case's header -- so the
+        landing has to carry the case file, not only the five."""
+        shell = Shell(status=" M conformance/scoreboard.json\n M conformance/corpus/crate/x.rs\n")
+        notes = []
+        code = derive_publish.publish(shell, notes.append, run_url="https://example/run/1",
+                                      root=self.tree.name,
+                                      moved=[(["conformance/scoreboard.json"], True)],
+                                      promoted=["conformance/corpus/crate/x.rs"])
+        self.assertEqual(code, 0, notes)
+        self.assertTrue(any("promoted 1 row(s) the compiler outgrew: conformance/corpus/crate/x.rs" in n
+                            for n in notes), notes)
+        added = [call for call in shell.calls if call[:2] == ["git", "add"]]
+        self.assertTrue(added and "conformance/corpus/crate/x.rs" in added[-1], added)
+        pushed = shell.pushed("capy/derive", force=True) or shell.ran("git", "push")
+        self.assertTrue(pushed, "a promotion with a moved scoreboard did not land")
+
+    def test_the_body_names_what_was_promoted(self):
+        body = derive_publish.body_of("https://example/run/1", "2a14b1eb5aaaaaaaaaaaaaaaaaaa",
+                                      promoted=["conformance/corpus/crate/x.rs"])
+        self.assertIn("It also promoted 1 row(s)", body)
+        self.assertIn("`conformance/corpus/crate/x.rs`", body)
+        self.assertIn("raised `min_passed`", body)
+        self.assertNotIn("promoted", derive_publish.body_of("https://example/run/1",
+                                                           "2a14b1eb5aaaaaaaaaaaaaaaaaaa"))
+
     def test_nothing_moved_commits_nothing_and_opens_nothing(self):
         shell = Shell(status="")
         code, notes = self.run_publish(shell, moved=[(["conformance/scoreboard.json"], False)])

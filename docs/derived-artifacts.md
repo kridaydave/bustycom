@@ -161,6 +161,17 @@ a source newer than `compiler/target/debug/bustc` after the compile means the bi
 restored from the cache and not produced from this checkout, and the job refuses to package
 it.
 
+**A row the compiler outgrew is promoted by the writer, not by a person.** A `refuse`
+case exists to say the surface is missing; when the run finds the case compiling and
+matching `rustc` byte for byte, the corpus is stale rather than the compiler wrong, and
+`--write` used to exit 2 over it — a state only a person could clear, which happened three
+mornings in a row (`char_width_refused`, `debug_hex_refused`, `std_ffi_cstring`). The
+writer now promotes every such row itself: it rewrites the case's header (`kind = "pass"`,
+`stdout`/`exit` from rustc's own observation in that run, the `code` line gone), leaves the
+prose and the source untouched, and carries the case file in the same commit that raises
+`min_passed` over it. A row that stopped *matching* rustc is not promoted — that is a
+mismatch for a person — and a row whose rustc arm did not run is left alone.
+
 **The tree the writer is handed is its input, not its claim.** A landing may add a corpus
 case and nothing else, so until the writer runs, master holds a corpus one over its floor
 and a page one row behind its corpus. Those are the two files the writer's own first steps
