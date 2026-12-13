@@ -1,0 +1,10 @@
+[package]
+name = "chain_mixed"
+version = "0.0.0"
+edition = "2024"
+
+[[bin]]
+name = "chain_mixed"
+path = "src/main.rs"
+
+[workspace]

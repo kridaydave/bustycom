@@ -2675,7 +2675,13 @@ pub struct Session {
     /// item pass and dropped with its object, which is the residency rule the
     /// measured per-body cost is a statement about; `None` is a body already
     /// emitted.
-    pub bodies: Vec<Option<LoweredBody>>,
+    ///
+    /// Boxed, because the slot table is one row per *body* and the pass empties it
+    /// as it goes: an inline `LoweredBody` is 88 bytes a slot, so `tier:100k` paid
+    /// 1,234 kB for 14,027 slots that are `None` for almost the whole pass. A slot
+    /// is 8 bytes when it holds a pointer, and the 88-byte payload exists only
+    /// while the body does — the same lifetime the take-and-drop rule gives it.
+    pub bodies: Vec<Option<Box<LoweredBody>>>,
     /// Every item a function body declared — its span, and the span the def of the
     /// item that declared it was written with. rustc gives a block's items the
     /// block's scope, and resolution keeps that scope from this list: two functions
@@ -2917,7 +2923,7 @@ impl Session {
                 .bodies
                 .iter()
                 .flatten()
-                .map(LoweredBody::resident_bytes)
+                .map(|body| body.resident_bytes())
                 .sum::<u64>()
     }
 
@@ -3468,6 +3474,15 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         return stop_at(s, inv, Phase::Resolve, input_path.as_deref());
     }
 
+    // A `where` clause whose subject names no parameter — `where i64: Show`,
+    // `where Self::Item: Clone` in an `impl` — is settled by the declaration
+    // itself, and rustc refuses a failing one whether or not anything calls the
+    // item. Registration is where the impls it asks about are finished, so it is
+    // judged here and not where the clause was read.
+    if !resolution.check_closed_subjects(&mut s.store, &mut s.diags) {
+        return stop_at(s, inv, Phase::Resolve, input_path.as_deref());
+    }
+
     // 6. Coherence: crate-wide, once. This layer's `impl` blocks are inherent and
     //    their methods share one namespace per type, which registration has
     //    already refused a duplicate in — so the index holds no trait impl and no
@@ -3689,6 +3704,9 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                 // that wrote them — the expansion the crate-wide pass used to
                 // do while every tree was resident.
                 s.expansion.set_scope(scope);
+                // A deferred body was re-read from a real file, whose directory the
+                // engine already holds by `FileId`; nothing was spliced.
+                s.expansion.set_item_dir(None);
                 match s.expansion.expand_body(&body, &mut s.diags) {
                     Some(expanded) => expanded,
                     None => return finish(s, inv, input_path.as_deref()),
@@ -5054,7 +5072,7 @@ fn ty_to_meta(ty: Ty, adt_name: &impl Fn(DefId) -> Option<String>) -> Option<bus
                 elem: Box::new(MetaTy::Primitive("u8".to_owned())),
                 mutable: false,
             }),
-            ElemTy::IntVar(_) | ElemTy::FloatVar(_) => None,
+            ElemTy::IntVar(_) | ElemTy::FloatVar(_) | ElemTy::GenVar(_) => None,
             // The image has no spelling for a tuple; a signature that names one is
             // kept out of the public surface rather than written down wrong.
             ElemTy::Tuple(_) => None,
@@ -6146,8 +6164,12 @@ fn walk_items<'a>(items: &'a [ItemTree], visit: &mut impl FnMut(&'a ItemTree)) {
 fn expand_bodies(items: &mut [ItemTree], expansion: &mut dyn Expand, diags: &mut Diags) -> bool {
     let mut ok = true;
     for item in items.iter_mut() {
-        // The item's place is the scope its body's calls resolve in.
+        // The item's place is the scope its body's calls resolve in, and the
+        // directory it was read from is where its own relative paths resolve: an
+        // item spliced out of another file by `include!` carries that file's
+        // directory, because the spliced text keeps the invocation's span.
         expansion.set_scope(item.scope.clone());
+        expansion.set_item_dir(item.dir.as_deref().map(|dir| dir.as_path()));
         match &mut item.data {
             // A deferred body has no tree to expand yet: the item pass
             // re-reads it and expands it there, under this item's scope.
@@ -6680,7 +6702,7 @@ fn lower_body(
         let end_hir = s.store.hir.len() as u32;
         let body_id = s.store.add_body(BodyData { owner: def, first_hir, end_hir, stmts: 0 });
         debug_assert_eq!(body_id as usize, s.bodies.len());
-        s.bodies.push(Some(LoweredBody { span: Some(span), ast: BodyTree::default(), params, scope }));
+        s.bodies.push(Some(Box::new(LoweredBody { span: Some(span), ast: BodyTree::default(), params, scope })));
         return Some(body_id as usize);
     }
     let body = std::mem::take(&mut f.body);
@@ -6737,7 +6759,7 @@ fn lower_body(
     // The table and the store's body rows are the same length by construction;
     // a body the item pass cannot find is this compiler's own bug and says so.
     debug_assert_eq!(body_id as usize, s.bodies.len());
-    s.bodies.push(Some(LoweredBody { span: None, ast: body, params, scope }));
+    s.bodies.push(Some(Box::new(LoweredBody { span: None, ast: body, params, scope })));
     Some(body_id as usize)
 }
 
@@ -6899,6 +6921,7 @@ fn materialise_const_fns(s: &mut Session, items: &mut [ItemTree]) -> bool {
             return false;
         };
         s.expansion.set_scope(scope.clone());
+        s.expansion.set_item_dir(None);
         let expanded = s.expansion.expand_body(&body, &mut s.diags);
         match expanded {
             Some(expanded) => {
@@ -7906,6 +7929,7 @@ mod tests {
         let at = Span::new(busty_span::FileId(0), 0, 1);
         let leaf = ItemTree {
             attrs: Default::default(),
+            dir: None,
             span: at,
             kind: busty_syntax::ItemKind::Fn,
             tokens: Default::default(),
@@ -7915,6 +7939,7 @@ mod tests {
         };
         let mut written = ItemTree {
             attrs: Default::default(),
+            dir: None,
             span: at,
             kind: busty_syntax::ItemKind::Mod,
             tokens: Default::default(),
@@ -7941,6 +7966,7 @@ mod tests {
         let at = Span::new(busty_span::FileId(0), 0, 1);
         let produced = ItemTree {
             attrs: Default::default(),
+            dir: None,
             span: at,
             kind: busty_syntax::ItemKind::Union,
             tokens: Default::default(),
@@ -7982,11 +8008,6 @@ mod tests {
             // statement still carries its attribute into the body and is
             // refused by name.
             ("fn main() { #[cfg(all())] println!(\"x\"); }", "a statement attribute"),
-            // A `where` clause constrains an item exactly as a parameter does, and
-            // it was the one fact the front end still dropped: this exact program
-            // built and printed while rustc rejects it with E0277.
-            ("fn main() where Vec<u8>: Copy { println!(\"x\"); }", "`where` clause"),
-            ("fn helper() where Vec<u8>: Copy { }\nfn main() { println!(\"x\"); }", "`where` clause"),
         ] {
             let path = write_crate(source);
             let inv = inv_for(&path, "--emit=metadata");
@@ -7995,6 +8016,32 @@ mod tests {
             let first = first_error(&s);
             assert_eq!(first.code, Some(Code::UNSUPPORTED), "{source}");
             assert!(first.message.contains(named), "{source}: {}", first.message);
+        }
+    }
+
+    /// A `where` clause whose subject is a type of its own is judged rather than
+    /// dropped, and judged against rustc's code: both of these programs built and
+    /// printed here once while rustc rejects them with E0277. The subject is read
+    /// as the type it names, and the clause is settled once registration has every
+    /// impl — whether or not anything calls the item, which is why the unused
+    /// `helper` is here.
+    #[test]
+    fn a_where_clause_on_a_concrete_type_is_judged() {
+        for source in [
+            "fn main() where Vec<u8>: Copy { println!(\"x\"); }",
+            "fn helper() where Vec<u8>: Copy { }\nfn main() { println!(\"x\"); }",
+        ] {
+            let path = write_crate(source);
+            let inv = inv_for(&path, "--emit=metadata");
+            let mut s = session_with(&inv);
+            assert_eq!(compile(&inv, &mut s), Status::Failure, "{source}");
+            let first = first_error(&s);
+            assert_eq!(first.code, Some(Code::TRAIT_NOT_IMPLEMENTED), "{source}: {:?}", s.diags.items());
+            assert!(
+                first.message.contains("the trait bound `Vec<u8>: Copy` is not satisfied"),
+                "{source}: {}",
+                first.message
+            );
         }
     }
 
