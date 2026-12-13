@@ -39,6 +39,9 @@ concurrency:
 
 permissions:
   contents: read
+  # A push names the last nightly row it has, which is a read of this
+  # repository's own workflow runs.
+  actions: read
 
 jobs:
   build:
@@ -1096,10 +1099,19 @@ jobs:
           fi
 
   memory:
+    # Not on a push. A landing used to queue this job and lose it: landings arrive
+    # every 2-3 minutes, the job needs about 5.5, and `cancel-in-progress`
+    # discarded 14 of 14 push runs in three hours — four of them in nine minutes
+    # without reaching a runner at all (run 938fb284: 3.5 minutes, zero steps). A
+    # cancellation spends the runner and publishes nothing, so the price of a push
+    # row that never arrives is better paid as no push row: the nightly schedule
+    # and a dispatch own it, and `memory-ladder-row` says so in words, with the
+    # sha of the last nightly it had.
+    if: github.event_name != 'push'
     # No `needs`: this job reads rustc and the bench crates, not the compiler this
     # repository builds, so it starts with `build` instead of behind it.
     #
-    # Hosted on every event, pull request included. It was on the box for one
+    # Hosted on every event but a push. It was on the box for one
     # round and the ingest failed there: `real_source.py` reads the pinned crates
     # out of `~/.cargo/registry/src/<hash>/`, and on the box the registry the job
     # built is not the tree that glob describes — every registry crate came back
@@ -1109,25 +1121,21 @@ jobs:
     # ladder on master needs a memory ceiling the box does not have either.
     runs-on: ubuntu-24.04
     env:
-      # A pull request and a push to master measure `tier:10k` and nothing above
-      # it; the nightly schedule and a dispatch climb every rung. The bar is
-      # judged on `bin:hello`, the portable rungs, `tier:10k` and `bin:workload`,
-      # so no merge is blocked by a rung a branch did not climb, and a landing
-      # still publishes its own row on the tree we ship.
+      # A pull request measures `tier:10k` and nothing above it; the nightly
+      # schedule and a dispatch climb every rung. The bar is judged on
+      # `bin:hello`, the portable rungs, `tier:10k` and `bin:workload`, so no
+      # merge is blocked by a rung a branch did not climb.
       #
-      # The rungs above 10k went to the schedule because on a push they never
-      # finished: landings arrive every 6-8 minutes and a full ladder needs 11-30,
-      # so `cancel-in-progress` killed 14 of 14 push ladders with 88-1,772 s
-      # spent each — a measurement that never completes is not a measurement.
-      # The nightly run holds its own concurrency group (see `concurrency`), and
-      # its row names the date and the sha it measured so a stale ladder is
-      # visible as one. `-f tiers=` asks for the full ladder deliberately after a
-      # change that could move the big rungs.
+      # A push measures nothing here: this job does not run on one (see `if`), so
+      # master's row comes from the nightly schedule, which holds a concurrency
+      # group of its own (see `concurrency`) and names the date and the sha it
+      # measured. `-f tiers=` asks for the full ladder deliberately after a change
+      # that could move the big rungs.
       #
-      # The rungs a run skipped are in the job summary and in a step annotation
-      # naming them, and the artifact carries the fraction, so a 10k row is never
-      # read as a 500k one.
-      TIERS: ${{ github.event.inputs.tiers || ((github.event_name == 'pull_request' || github.event_name == 'push') && '10k' || '') }}
+      # The rungs a pull request skipped are in the job summary and in a step
+      # annotation naming them, and the artifact carries the fraction, so a 10k
+      # row is never read as a 500k one.
+      TIERS: ${{ github.event.inputs.tiers || (github.event_name == 'pull_request' && '10k' || '') }}
     # Above the sum of the budgets the driver hands out: 4 tiers x 1800 s + the
     # 120 s floor is 122 min, and a job cancelled by its own timeout writes no
     # gate.json, so the exit-3 contract would never be reachable.
@@ -2095,3 +2103,28 @@ jobs:
           overwrite: true
           path: memory/pr-head-to-head/
           retention-days: 30
+
+  memory-ladder-row:
+    # A landing publishes no ratio, and says so where a reader of the run looks
+    # first. Silence would read as a green row that happens not to be printed; the
+    # nightly's sha and date are the row, and naming the last one that completed is
+    # the difference between "not measured here" and "not measured".
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Say where master's memory row comes from
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          row=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/busty.yml/runs?event=schedule&status=success&per_page=1" \
+                  --jq '.workflow_runs[0] | "\(.head_sha[0:8]) at \(.updated_at[0:10]) \(.updated_at[11:16]) UTC"' 2>/dev/null || true)
+          case "$row" in
+            ""|"null at null") row="none yet: the nightly runs at 20:30 UTC" ;;
+          esac
+          echo "::notice::memory: this push publishes no ratio. Master's memory row comes from the nightly ladder, and the last one that completed measured $row. A dispatch with -f tiers= asks for the full ladder on the current tip."
+          {
+            echo "### memory"
+            echo ""
+            echo "This push measured no ratio. Master's row comes from the nightly ladder; the last completed one measured $row."
+          } >> "$GITHUB_STEP_SUMMARY"
