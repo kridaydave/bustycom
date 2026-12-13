@@ -93,7 +93,7 @@ class LlvmInstallTest(unittest.TestCase):
         steps = cache_steps()
         self.assertIn("suite=llvm-toolchain-noble-23", steps,
                       "the cache is not keyed to the suite it holds")
-        self.assertIn("llvm-23-dev,libpolly-23-dev,libzstd-dev,zlib1g-dev", steps,
+        self.assertIn("llvm-23-dev,libpolly-23-dev,libzstd-dev,zlib1g-dev,valgrind", steps,
                       "the cache is not keyed to the package list this lane installs")
         self.assertIn("${{ runner.temp }}/apt-lists", steps)
         self.assertIn("${{ runner.temp }}/apt-archives", steps,

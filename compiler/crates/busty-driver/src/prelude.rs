@@ -262,6 +262,276 @@ pub mod std {
                 }
             }
 
+            /// `AtomicU8`: one `u8`, which is what rustc's is — width 1 bytes,
+            /// alignment 1. `new`, `load`, `store`, `fetch_add`, `fetch_sub` and
+            /// `compare_exchange` are built; `swap` is not declared, which is the same
+            /// gap every other width here has and reads as `no method named swap`.
+            pub struct AtomicU8 {
+                v: u8,
+            }
+
+            impl AtomicU8 {
+                pub fn new(value: u8) -> AtomicU8 {
+                    AtomicU8 { v: value }
+                }
+
+                pub fn load(&self, order: Ordering) -> u8 {
+                    __busty_atomic_load_u8(self, order)
+                }
+
+                pub fn store(&self, value: u8, order: Ordering) {
+                    __busty_atomic_store_u8(self, value, order)
+                }
+
+                pub fn fetch_add(&self, value: u8, order: Ordering) -> u8 {
+                    __busty_atomic_add_u8(self, value, order)
+                }
+
+                pub fn fetch_sub(&self, value: u8, order: Ordering) -> u8 {
+                    __busty_atomic_sub_u8(self, value, order)
+                }
+
+                pub fn compare_exchange(
+                    &self,
+                    current: u8,
+                    new: u8,
+                    success: Ordering,
+                    failure: Ordering,
+                ) -> Result<u8, u8> {
+                    let observed = __busty_atomic_compare_exchange_u8(self, current, new, success);
+                    if observed == current {
+                        Result::Ok(observed)
+                    } else {
+                        Result::Err(observed)
+                    }
+                }
+            }
+
+            /// `AtomicI8`: one `i8`, which is what rustc's is — width 1 bytes,
+            /// alignment 1. `new`, `load`, `store`, `fetch_add`, `fetch_sub` and
+            /// `compare_exchange` are built; `swap` is not declared, which is the same
+            /// gap every other width here has and reads as `no method named swap`.
+            pub struct AtomicI8 {
+                v: i8,
+            }
+
+            impl AtomicI8 {
+                pub fn new(value: i8) -> AtomicI8 {
+                    AtomicI8 { v: value }
+                }
+
+                pub fn load(&self, order: Ordering) -> i8 {
+                    __busty_atomic_load_i8(self, order)
+                }
+
+                pub fn store(&self, value: i8, order: Ordering) {
+                    __busty_atomic_store_i8(self, value, order)
+                }
+
+                pub fn fetch_add(&self, value: i8, order: Ordering) -> i8 {
+                    __busty_atomic_add_i8(self, value, order)
+                }
+
+                pub fn fetch_sub(&self, value: i8, order: Ordering) -> i8 {
+                    __busty_atomic_sub_i8(self, value, order)
+                }
+
+                pub fn compare_exchange(
+                    &self,
+                    current: i8,
+                    new: i8,
+                    success: Ordering,
+                    failure: Ordering,
+                ) -> Result<i8, i8> {
+                    let observed = __busty_atomic_compare_exchange_i8(self, current, new, success);
+                    if observed == current {
+                        Result::Ok(observed)
+                    } else {
+                        Result::Err(observed)
+                    }
+                }
+            }
+
+            /// `AtomicU16`: one `u16`, which is what rustc's is — width 2 bytes,
+            /// alignment 2. `new`, `load`, `store`, `fetch_add`, `fetch_sub` and
+            /// `compare_exchange` are built; `swap` is not declared, which is the same
+            /// gap every other width here has and reads as `no method named swap`.
+            pub struct AtomicU16 {
+                v: u16,
+            }
+
+            impl AtomicU16 {
+                pub fn new(value: u16) -> AtomicU16 {
+                    AtomicU16 { v: value }
+                }
+
+                pub fn load(&self, order: Ordering) -> u16 {
+                    __busty_atomic_load_u16(self, order)
+                }
+
+                pub fn store(&self, value: u16, order: Ordering) {
+                    __busty_atomic_store_u16(self, value, order)
+                }
+
+                pub fn fetch_add(&self, value: u16, order: Ordering) -> u16 {
+                    __busty_atomic_add_u16(self, value, order)
+                }
+
+                pub fn fetch_sub(&self, value: u16, order: Ordering) -> u16 {
+                    __busty_atomic_sub_u16(self, value, order)
+                }
+
+                pub fn compare_exchange(
+                    &self,
+                    current: u16,
+                    new: u16,
+                    success: Ordering,
+                    failure: Ordering,
+                ) -> Result<u16, u16> {
+                    let observed = __busty_atomic_compare_exchange_u16(self, current, new, success);
+                    if observed == current {
+                        Result::Ok(observed)
+                    } else {
+                        Result::Err(observed)
+                    }
+                }
+            }
+
+            /// `AtomicI16`: one `i16`, which is what rustc's is — width 2 bytes,
+            /// alignment 2. `new`, `load`, `store`, `fetch_add`, `fetch_sub` and
+            /// `compare_exchange` are built; `swap` is not declared, which is the same
+            /// gap every other width here has and reads as `no method named swap`.
+            pub struct AtomicI16 {
+                v: i16,
+            }
+
+            impl AtomicI16 {
+                pub fn new(value: i16) -> AtomicI16 {
+                    AtomicI16 { v: value }
+                }
+
+                pub fn load(&self, order: Ordering) -> i16 {
+                    __busty_atomic_load_i16(self, order)
+                }
+
+                pub fn store(&self, value: i16, order: Ordering) {
+                    __busty_atomic_store_i16(self, value, order)
+                }
+
+                pub fn fetch_add(&self, value: i16, order: Ordering) -> i16 {
+                    __busty_atomic_add_i16(self, value, order)
+                }
+
+                pub fn fetch_sub(&self, value: i16, order: Ordering) -> i16 {
+                    __busty_atomic_sub_i16(self, value, order)
+                }
+
+                pub fn compare_exchange(
+                    &self,
+                    current: i16,
+                    new: i16,
+                    success: Ordering,
+                    failure: Ordering,
+                ) -> Result<i16, i16> {
+                    let observed = __busty_atomic_compare_exchange_i16(self, current, new, success);
+                    if observed == current {
+                        Result::Ok(observed)
+                    } else {
+                        Result::Err(observed)
+                    }
+                }
+            }
+
+            /// `AtomicU32`: one `u32`, which is what rustc's is — width 4 bytes,
+            /// alignment 4. `new`, `load`, `store`, `fetch_add`, `fetch_sub` and
+            /// `compare_exchange` are built; `swap` is not declared, which is the same
+            /// gap every other width here has and reads as `no method named swap`.
+            pub struct AtomicU32 {
+                v: u32,
+            }
+
+            impl AtomicU32 {
+                pub fn new(value: u32) -> AtomicU32 {
+                    AtomicU32 { v: value }
+                }
+
+                pub fn load(&self, order: Ordering) -> u32 {
+                    __busty_atomic_load_u32(self, order)
+                }
+
+                pub fn store(&self, value: u32, order: Ordering) {
+                    __busty_atomic_store_u32(self, value, order)
+                }
+
+                pub fn fetch_add(&self, value: u32, order: Ordering) -> u32 {
+                    __busty_atomic_add_u32(self, value, order)
+                }
+
+                pub fn fetch_sub(&self, value: u32, order: Ordering) -> u32 {
+                    __busty_atomic_sub_u32(self, value, order)
+                }
+
+                pub fn compare_exchange(
+                    &self,
+                    current: u32,
+                    new: u32,
+                    success: Ordering,
+                    failure: Ordering,
+                ) -> Result<u32, u32> {
+                    let observed = __busty_atomic_compare_exchange_u32(self, current, new, success);
+                    if observed == current {
+                        Result::Ok(observed)
+                    } else {
+                        Result::Err(observed)
+                    }
+                }
+            }
+
+            /// `AtomicI32`: one `i32`, which is what rustc's is — width 4 bytes,
+            /// alignment 4. `new`, `load`, `store`, `fetch_add`, `fetch_sub` and
+            /// `compare_exchange` are built; `swap` is not declared, which is the same
+            /// gap every other width here has and reads as `no method named swap`.
+            pub struct AtomicI32 {
+                v: i32,
+            }
+
+            impl AtomicI32 {
+                pub fn new(value: i32) -> AtomicI32 {
+                    AtomicI32 { v: value }
+                }
+
+                pub fn load(&self, order: Ordering) -> i32 {
+                    __busty_atomic_load_i32(self, order)
+                }
+
+                pub fn store(&self, value: i32, order: Ordering) {
+                    __busty_atomic_store_i32(self, value, order)
+                }
+
+                pub fn fetch_add(&self, value: i32, order: Ordering) -> i32 {
+                    __busty_atomic_add_i32(self, value, order)
+                }
+
+                pub fn fetch_sub(&self, value: i32, order: Ordering) -> i32 {
+                    __busty_atomic_sub_i32(self, value, order)
+                }
+
+                pub fn compare_exchange(
+                    &self,
+                    current: i32,
+                    new: i32,
+                    success: Ordering,
+                    failure: Ordering,
+                ) -> Result<i32, i32> {
+                    let observed = __busty_atomic_compare_exchange_i32(self, current, new, success);
+                    if observed == current {
+                        Result::Ok(observed)
+                    } else {
+                        Result::Err(observed)
+                    }
+                }
+            }
+
             fn __busty_atomic_load_bool(a: &AtomicBool, order: Ordering) -> bool {
                 loop {}
             }
@@ -458,6 +728,151 @@ pub mod std {
                 new: i64,
                 order: Ordering,
             ) -> i64 {
+                loop {}
+            }
+
+            fn __busty_atomic_load_u8(a: &AtomicU8, order: Ordering) -> u8 {
+                loop {}
+            }
+
+            fn __busty_atomic_store_u8(a: &AtomicU8, value: u8, order: Ordering) {
+                loop {}
+            }
+
+            fn __busty_atomic_add_u8(a: &AtomicU8, value: u8, order: Ordering) -> u8 {
+                loop {}
+            }
+
+            fn __busty_atomic_sub_u8(a: &AtomicU8, value: u8, order: Ordering) -> u8 {
+                loop {}
+            }
+
+            fn __busty_atomic_compare_exchange_u8(
+                a: &AtomicU8,
+                current: u8,
+                new: u8,
+                order: Ordering,
+            ) -> u8 {
+                loop {}
+            }
+            fn __busty_atomic_load_i8(a: &AtomicI8, order: Ordering) -> i8 {
+                loop {}
+            }
+
+            fn __busty_atomic_store_i8(a: &AtomicI8, value: i8, order: Ordering) {
+                loop {}
+            }
+
+            fn __busty_atomic_add_i8(a: &AtomicI8, value: i8, order: Ordering) -> i8 {
+                loop {}
+            }
+
+            fn __busty_atomic_sub_i8(a: &AtomicI8, value: i8, order: Ordering) -> i8 {
+                loop {}
+            }
+
+            fn __busty_atomic_compare_exchange_i8(
+                a: &AtomicI8,
+                current: i8,
+                new: i8,
+                order: Ordering,
+            ) -> i8 {
+                loop {}
+            }
+            fn __busty_atomic_load_u16(a: &AtomicU16, order: Ordering) -> u16 {
+                loop {}
+            }
+
+            fn __busty_atomic_store_u16(a: &AtomicU16, value: u16, order: Ordering) {
+                loop {}
+            }
+
+            fn __busty_atomic_add_u16(a: &AtomicU16, value: u16, order: Ordering) -> u16 {
+                loop {}
+            }
+
+            fn __busty_atomic_sub_u16(a: &AtomicU16, value: u16, order: Ordering) -> u16 {
+                loop {}
+            }
+
+            fn __busty_atomic_compare_exchange_u16(
+                a: &AtomicU16,
+                current: u16,
+                new: u16,
+                order: Ordering,
+            ) -> u16 {
+                loop {}
+            }
+            fn __busty_atomic_load_i16(a: &AtomicI16, order: Ordering) -> i16 {
+                loop {}
+            }
+
+            fn __busty_atomic_store_i16(a: &AtomicI16, value: i16, order: Ordering) {
+                loop {}
+            }
+
+            fn __busty_atomic_add_i16(a: &AtomicI16, value: i16, order: Ordering) -> i16 {
+                loop {}
+            }
+
+            fn __busty_atomic_sub_i16(a: &AtomicI16, value: i16, order: Ordering) -> i16 {
+                loop {}
+            }
+
+            fn __busty_atomic_compare_exchange_i16(
+                a: &AtomicI16,
+                current: i16,
+                new: i16,
+                order: Ordering,
+            ) -> i16 {
+                loop {}
+            }
+            fn __busty_atomic_load_u32(a: &AtomicU32, order: Ordering) -> u32 {
+                loop {}
+            }
+
+            fn __busty_atomic_store_u32(a: &AtomicU32, value: u32, order: Ordering) {
+                loop {}
+            }
+
+            fn __busty_atomic_add_u32(a: &AtomicU32, value: u32, order: Ordering) -> u32 {
+                loop {}
+            }
+
+            fn __busty_atomic_sub_u32(a: &AtomicU32, value: u32, order: Ordering) -> u32 {
+                loop {}
+            }
+
+            fn __busty_atomic_compare_exchange_u32(
+                a: &AtomicU32,
+                current: u32,
+                new: u32,
+                order: Ordering,
+            ) -> u32 {
+                loop {}
+            }
+            fn __busty_atomic_load_i32(a: &AtomicI32, order: Ordering) -> i32 {
+                loop {}
+            }
+
+            fn __busty_atomic_store_i32(a: &AtomicI32, value: i32, order: Ordering) {
+                loop {}
+            }
+
+            fn __busty_atomic_add_i32(a: &AtomicI32, value: i32, order: Ordering) -> i32 {
+                loop {}
+            }
+
+            fn __busty_atomic_sub_i32(a: &AtomicI32, value: i32, order: Ordering) -> i32 {
+                loop {}
+            }
+
+            fn __busty_atomic_compare_exchange_i32(
+                a: &AtomicI32,
+                current: i32,
+                new: i32,
+                order: Ordering,
+            ) -> i32 {
                 loop {}
             }
         }
@@ -1125,6 +1540,9 @@ pub mod std {
         /// reaches it. The trait is declared once, in `alloc::borrow`, so
         /// `std::borrow::ToOwned` and `alloc::borrow::ToOwned` are one trait.
         pub use crate::__busty_alloc_crate::borrow::ToOwned;
+        /// `std::borrow::Borrow`, the same one-trait-two-paths arrangement
+        /// `ToOwned` above has: declared in `alloc::borrow`, reached here.
+        pub use crate::__busty_alloc_crate::borrow::Borrow;
     }
 
     /// `std::num`: rustc re-exports `core::num` here, and a crate reaches the
@@ -2496,6 +2914,43 @@ pub mod std {
     }
 
 "#),
+    // os
+    ("os", r#"    /// `std::os`: the platform's own surface.
+    ///
+    /// What is here is `unix`'s `OsStrExt`, and it is the one method a slice
+    /// return has a source for: `fn as_bytes(&self) -> &[u8]` views the receiver,
+    /// which is the shape registration accepts and the body's tail proves — the
+    /// `OsStr` this build carries is a `String`, and `as_encoded_bytes` is
+    /// already the byte view of it (`clap_lex` writes its own `OsStrExt` over the
+    /// same view). `OsStringExt`, `std::os::windows` and the raw-handle surfaces
+    /// are absent: each needs a type this build does not have.
+    pub mod os {
+        pub mod unix {
+            pub mod ffi {
+                use crate::std::ffi::OsStr;
+
+                /// `std::os::unix::ffi::OsStrExt`: an `OsStr` read as the bytes it
+                /// is. rustc's parameter is `&self` and its answer a `&[u8]`; both
+                /// are the shapes this build now registers, so the declaration is
+                /// source rather than a plate of the checker's by-name rules.
+                pub trait OsStrExt {
+                    fn as_bytes(&self) -> &[u8];
+                }
+
+                impl OsStrExt for OsStr {
+                    fn as_bytes(&self) -> &[u8] {
+                        self.as_encoded_bytes()
+                    }
+                }
+            }
+
+            /// rustc re-exports the trait one module up, and a crate writes
+            /// either path.
+            pub use crate::std::os::unix::ffi::OsStrExt;
+        }
+    }
+
+"#),
     // always
     ("", r#"    pub mod str {
         // The trait `str::FromStr` is the floor's; `String` implements it, and a
@@ -2889,9 +3344,9 @@ pub mod time {
 
 ];
 
-/// Every module a crate may reach without needing: the nine `std` modules this
+/// Every module a crate may reach without needing: the ten `std` modules this
 /// build declares that a program which never names them pays nothing for.
-pub const DEMANDED: [&str; 11] = ["sync", "cell", "collections", "io", "fs", "env", "ffi", "path", "process", "time", "rc"];
+pub const DEMANDED: [&str; 12] = ["sync", "cell", "collections", "io", "fs", "env", "ffi", "path", "os", "process", "time", "rc"];
 
 /// Write the surface one crate sees into `into`: every fragment every crate needs,
 /// plus the ones the crate was found to reach.
@@ -3038,6 +3493,41 @@ fn names_module(body: &str, module: &str) -> bool {
         let after = &body[at + module.len()..];
         before.ends_with("::") && after.starts_with("::")
     })
+}
+
+/// Which of the `alloc` crate's re-exported modules this crate names something from.
+///
+/// `alloc::sync`, `alloc::collections` and `alloc::ffi` are each a `pub use` of the
+/// `std` module's own items and nothing else, so each re-export and the `std`
+/// fragment it names have to be spliced together or neither: a `pub use` of a module
+/// the demand rule elided is an import no program wrote, and resolution refuses it.
+/// The names scanned are the ones those re-exports list, which are also the names the
+/// `std` fragments are kept by — a crate that writes `use alloc::sync::Arc;` names
+/// `Arc`, and `Arc` is what keeps `std::sync`.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct AllocModules {
+    pub sync: bool,
+    pub collections: bool,
+    pub ffi: bool,
+}
+
+pub fn alloc_modules<'a>(texts: impl Iterator<Item = &'a str>) -> AllocModules {
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
+    }
+    let any = |names: &[&str]| names.iter().any(|name| words.contains(name));
+    AllocModules {
+        sync: any(&["Arc"]),
+        // The four tables, and the two names that reach them as modules: a crate
+        // that writes `use alloc::collections::btree_map;` and no table name is
+        // still asking for the module, and serde_json's `map.rs:29` imports both
+        // the module and the table. A miss here refuses the import with "`alloc`
+        // ships as a module and its items are not built yet", which names the
+        // wrong module and hides that the mirror was simply not spliced.
+        collections: any(&["BTreeMap", "BTreeSet", "LinkedList", "VecDeque", "collections", "btree_map"]),
+        ffi: any(&["CString"]),
+    }
 }
 
 /// Whether the crate reaches `Rc` or `Weak` by any spelling. One scan answers for
@@ -3266,8 +3756,8 @@ pub fn classify(
     let os_str = item(ffi_mod, "OsStr", true);
     let cstring = item(ffi_mod, "CString", true);
     // `core::ffi::CStr` is the one type here whose body has no size. rustc spells
-    // it as a slice of `c_char` behind a reference, and a slice field is `E0106` in
-    // this build, so the declaration cannot say it and the driver says it instead:
+    // it as a slice of `c_char` behind a reference, which is a body this build has
+    // no declaration for, so the driver says it instead:
     // a reference to it is then the wide pointer rustc's is.
     let cstr = item(ffi_mod, "CStr", true);
     let path = item(path_mod, "Path", true);
@@ -3534,8 +4024,8 @@ pub fn classify(
     };
     store.bytes_view = bytes_view;
     // `core::ffi::CStr` is the one type in this build whose body has no size.
-    // rustc spells it as a slice of `c_char` behind a reference and a slice field
-    // is `E0106` here, so the declaration cannot say it and the driver says it:
+    // rustc spells it as a slice of `c_char` behind a reference, which is a body
+    // this build has no declaration for, so the driver says it:
     // a reference to it is then the wide pointer rustc's is, and its own size
     // queries are refused rather than answered.
     if let Some(layout) = res.layouts.get_mut(cstr) {

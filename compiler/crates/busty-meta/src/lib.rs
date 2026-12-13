@@ -6,7 +6,7 @@
 //! (`RUSTC_META_VERSION`). That lock is why the reader is its own crate: it is the
 //! only place in the tree where a rustc upgrade is a code change.
 //!
-//! Our own image is a line-oriented text format, `BUSTYMETA3`, because the one
+//! Our own image is a line-oriented text format, `BUSTYMETA4`, because the one
 //! thing a metadata reader has to be is readable when it goes wrong: a crate that
 //! cannot read its dependency says which record it stopped at, and a byte dump
 //! says nothing. It carries the public surface a dependent crate can name — the
@@ -14,14 +14,14 @@
 //! `pub struct`/`pub enum` shapes those signatures mention, the public constants
 //! whose initialisers folded to scalars with their folded values, the public
 //! modules a path passes through, the public traits by name and method, the
-//! `#[macro_export]` names, and the public re-exports under both spellings — and
-//! nothing else.
+//! `#[macro_export]` macros with their token bodies, and the public re-exports
+//! under both spellings — and nothing else.
 //!
 //! What it cannot carry is carried as a *name* instead, so a dependent that
 //! reaches for it is told why: a `withheld` record names a public item the image
 //! could not spell and the shape that stopped it (a generic, an unspellable
-//! signature, a `type` alias), and a `macro` record names a macro whose tokens
-//! are not a type or an item. Methods, impls and generic parameters are not in it
+//! signature, a `type` alias), and a `macro` record names a macro whose arms this
+//! build could not read. Methods, impls and generic parameters are not in it
 //! at all: a dependent cannot call a method through this image, and that is a
 //! stated limit, not a silent drop.
 //!
@@ -39,7 +39,15 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 
 /// Our image's magic, version included: a v1 image and a v2 image are different
 /// formats, and a reader that guessed would decode one as the other.
-pub const MAGIC: &str = "BUSTYMETA3";
+///
+/// `BUSTYMETA4` is the first that carries a macro's token body. A `BUSTYMETA3`
+/// image still reads the same records up to a `macro` line, but its `macro` line
+/// names a macro without its arms — a reader of this format that accepted one
+/// would answer "this crate exports `shout`, and its body is nothing", which is
+/// not what that image says. So a v3 image is refused by name ([`MetaError::Version`])
+/// and the driver turns that into "rebuild the dependency": the dependency is
+/// recompiled, and its new image carries the bodies.
+pub const MAGIC: &str = "BUSTYMETA4";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MetaError {
@@ -66,6 +74,9 @@ pub enum MetaTy {
     Primitive(String),
     /// `&str`, in both moods: `str` never appears bare.
     Str,
+    /// `String`: an owned buffer, spelled so a `Vec<String>` in a public
+    /// signature crosses a crate boundary as itself.
+    String,
     Slice { elem: Box<MetaTy>, mutable: bool },
     Array { elem: Box<MetaTy>, len: u64 },
     Vec { elem: Box<MetaTy> },
@@ -86,6 +97,7 @@ impl MetaTy {
             MetaTy::Char => "char".to_owned(),
             MetaTy::Primitive(name) => name.clone(),
             MetaTy::Str => "str".to_owned(),
+            MetaTy::String => "String".to_owned(),
             MetaTy::Slice { elem, mutable: false } => format!("[{}]", elem.encode()),
             MetaTy::Slice { elem, mutable: true } => format!("[mut {}]", elem.encode()),
             MetaTy::Array { elem, len } => format!("[{};{len}]", elem.encode()),
@@ -110,6 +122,7 @@ fn decode_ty(text: &str) -> Option<MetaTy> {
         "bool" => Some(MetaTy::Bool),
         "char" => Some(MetaTy::Char),
         "str" => Some(MetaTy::Str),
+        "String" => Some(MetaTy::String),
         "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize"
         | "f32" | "f64" => Some(MetaTy::Primitive(text.to_owned())),
         _ => {
@@ -338,6 +351,31 @@ pub struct MetaTrait {
     pub methods: Vec<String>,
 }
 
+/// One `#[macro_export]` macro: the name it is invoked by and the arms it expands
+/// with, as the token text a dependent re-reads.
+///
+/// The body is the arms' tokens *as written*, separators included — the text
+/// inside a `macro_rules!` item's braces: `() => { 7 } ; ($e:expr) => { $e + 1 } ;`. It is carried as text rather than as a decoded shape
+/// because this compiler's macro reader is the only thing that knows how to read
+/// arms, and it reads them out of tokens: an image that decoded them into its own
+/// form would be a second reader with a second set of refusals. The consuming
+/// crate hands the text back to the same reader, so a macro re-read from an image
+/// expands with the same matcher, the same fragments and the same repetition a
+/// definition in the defining crate would.
+///
+/// `$crate` inside the body is left as written. What it resolves to depends on
+/// where the macro is *expanded*, and that is the consuming crate's business: it
+/// is the crate that names this image's crate in the path it rewrites `$crate`
+/// into.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetaMacro {
+    pub name: String,
+    /// The arms' token text, or empty when this build could not read them. An
+    /// empty body still names the macro, so a dependent's `use` is told the shape
+    /// that stopped it rather than that the name does not exist.
+    pub body: String,
+}
+
 /// A public re-export: the second path is what the crate itself calls the item,
 /// and the first is the path `pub use` gave it. A dependent may spell either.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -362,9 +400,9 @@ pub struct MetaIndex {
     /// withheld them: a dependent that names one is told which shape, not that
     /// the item is missing.
     pub opaque: Vec<MetaOpaque>,
-    /// The names `#[macro_export]` put at the crate root. Nothing is carried
-    /// beyond the name: a macro's tokens are not a type or an item.
-    pub macros: Vec<String>,
+    /// The `#[macro_export]` macros, by the name a dependent invokes them by,
+    /// with their arms' token text.
+    pub macros: Vec<MetaMacro>,
     pub reexports: Vec<MetaReexport>,
     /// The file names of the archives *this* crate was linked against, by base
     /// name. A dependent's link line needs them: cargo passes only the direct
@@ -399,7 +437,14 @@ impl MetaIndex {
     }
 
     pub fn exports_macro(&self, name: &str) -> bool {
-        self.macros.iter().any(|mac| mac == name)
+        self.macros.iter().any(|mac| mac.name == name)
+    }
+
+    /// The arms `path`-rooted macro `name` expands with, when the image carries
+    /// them: `Some("")` is a macro the image names and could not carry, which a
+    /// dependent is told rather than handed an empty expansion.
+    pub fn macro_body(&self, name: &str) -> Option<&str> {
+        self.macros.iter().find(|mac| mac.name == name).map(|mac| mac.body.as_str())
     }
 }
 
@@ -427,7 +472,7 @@ impl Footprint for MetaIndex {
                 .map(|trait_item| 80 + trait_item.path.len() as u64 + trait_item.methods.iter().map(|name| 32 + name.len() as u64).sum::<u64>())
                 .sum::<u64>()
             + self.opaque.iter().map(|item| 72 + item.path.len() as u64).sum::<u64>()
-            + self.macros.iter().map(|name| 32 + name.len() as u64).sum::<u64>()
+            + self.macros.iter().map(|mac| 48 + mac.name.len() as u64 + mac.body.len() as u64).sum::<u64>()
             + self
                 .reexports
                 .iter()
@@ -540,9 +585,16 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
         out.push_str(item.shape.encode());
         out.push('\n');
     }
-    for name in &index.macros {
+    for mac in &index.macros {
         out.push_str("macro\t");
-        out.push_str(name);
+        out.push_str(&mac.name);
+        out.push('\t');
+        // The arms are token text, so they carry whatever a source may — a tab
+        // between tokens, a newline inside a string literal, the backslashes of
+        // that literal's escapes. The record separators are `\t` and `\n`, so
+        // those three characters and the escape character itself are escaped;
+        // nothing else is, so the text below is the source's own spelling.
+        escape_into(&mac.body, &mut out);
         out.push('\n');
     }
     for item in &index.reexports {
@@ -649,7 +701,9 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
                 });
             }
             Some("macro") => {
-                index.macros.push(parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?.to_owned());
+                let name = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let body = parts.next().unwrap_or("");
+                index.macros.push(MetaMacro { name: name.to_owned(), body: unescape(body) });
             }
             Some("reexport") => {
                 let path = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
@@ -681,6 +735,46 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
         }
     }
     Ok(index)
+}
+
+/// Append `text` to `out` with the record separators and the escape character
+/// itself escaped, so one record is still one line.
+fn escape_into(text: &str, out: &mut String) {
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            other => out.push(other),
+        }
+    }
+}
+
+/// The text one [`escape_into`] wrote. An escape this reader does not know is
+/// kept as written rather than dropped: the text is token text, and a `\q` in it
+/// is a macro's own spacing, not a record this reader has to answer for.
+fn unescape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('\\') => out.push('\\'),
+            Some('t') => out.push('\t'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 fn read_variant(text: &str) -> Option<MetaVariant> {
@@ -837,7 +931,8 @@ mod tests {
         index.opaque.push(MetaOpaque { path: "id".to_owned(), shape: MetaShape::Generic });
         index.opaque.push(MetaOpaque { path: "Holder".to_owned(), shape: MetaShape::Unspellable });
         index.opaque.push(MetaOpaque { path: "Id".to_owned(), shape: MetaShape::TypeAlias });
-        index.macros.push("twice".to_owned());
+        index.macros.push(MetaMacro { name: "twice".to_owned(), body: "( () => { 7 } ; ( $e : expr ) => { $e * 2 } )".to_owned() });
+        index.macros.push(MetaMacro { name: "withheld_body".to_owned(), body: String::new() });
         index.reexports.push(MetaReexport { path: "Point".to_owned(), target: "geo::Point".to_owned() });
         let bytes = write_meta(&index);
         let read = read_meta(&bytes).unwrap();
@@ -848,17 +943,45 @@ mod tests {
         assert_eq!(read.withheld("Point"), None);
         assert!(read.exports_macro("twice"));
         assert!(!read.exports_macro("thrice"));
+        assert_eq!(read.macro_body("twice"), Some("( () => { 7 } ; ( $e : expr ) => { $e * 2 } )"));
+        assert_eq!(read.macro_body("withheld_body"), Some(""));
+        assert_eq!(read.macro_body("thrice"), None);
         assert_eq!(read.trait_item("Named").map(|item| item.methods.len()), Some(2));
         assert!(read.module("a::b").is_some());
     }
 
-    /// A shape name this reader does not know is a record it cannot answer for:
+    /// A macro's body is token text, and a record is one line: everything a
+    /// source may write inside arms — a tab between tokens, a newline inside a
+    /// string literal, the backslash of an escape, and `$crate` — has to come back
+    /// byte for byte, because the consuming crate re-reads it as arms and a
+    /// changed character changes the expansion.
+    #[test]
+    fn a_macro_body_survives_a_hostile_round_trip() {
+        let bodies = [
+            "( () => { 7 } )",
+            "(\t$e : expr ) => { \"a\\tb\" }\n)",
+            "( () => { \"line one\nline two\" } )",
+            "( () => { $crate :: inner :: helper () } )",
+            "( ($($t:tt)*) => { [ $($t)* ] } )",
+            "( () => { '\\'' } )",
+        ];
+        for body in bodies {
+            let mut index = MetaIndex { name: "dep".to_owned(), ..MetaIndex::default() };
+            index.macros.push(MetaMacro { name: "m".to_owned(), body: body.to_owned() });
+            let bytes = write_meta(&index);
+            assert_eq!(bytes.iter().filter(|byte| **byte == b'\n').count(), 3, "magic, crate and one macro line: {body:?}");
+            let read = read_meta(&bytes).unwrap();
+            assert_eq!(read.macros.len(), 1);
+            assert_eq!(read.macros[0].body, body);
+        }
+    }
+
     /// the refusal a dependent gets quotes the shape, so an unknown one must not
     /// be guessed at.
     #[test]
     fn an_unknown_withheld_shape_is_refused() {
         assert!(matches!(
-            read_meta(b"BUSTYMETA3\nwithheld\tid\thigher-ranked\n"),
+            read_meta(b"BUSTYMETA4\nwithheld\tid\thigher-ranked\n"),
             Err(MetaError::Record(_))
         ));
     }
@@ -872,11 +995,11 @@ mod tests {
         assert_eq!(read_meta(b"junk").err(), Some(MetaError::Corrupt));
         assert_eq!(read_meta(b"").err(), Some(MetaError::Corrupt));
         assert_eq!(read_meta(b"rust\x00\x01\x02").err(), Some(MetaError::NotBuilt));
-        assert!(matches!(read_meta(b"BUSTYMETA3\nfn\tonly-a-path\n"), Err(MetaError::Record(_))));
+        assert!(matches!(read_meta(b"BUSTYMETA4\nfn\tonly-a-path\n"), Err(MetaError::Record(_))));
         // A previous image of ours is refused by the version it names.
         assert_eq!(
-            read_meta(b"BUSTYMETA2\ncrate\tdep\n").err(),
-            Some(MetaError::Version { found: "BUSTYMETA2".to_owned() })
+            read_meta(b"BUSTYMETA3\ncrate\tdep\n").err(),
+            Some(MetaError::Version { found: "BUSTYMETA3".to_owned() })
         );
     }
 }

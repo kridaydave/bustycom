@@ -461,9 +461,9 @@ pub mod core {
     ///
     /// `CStr` is a nominal type and resolves, so a signature that names `&CStr`
     /// reads exactly as rustc's does. It is a name and not a value: rustc's is an
-    /// unsized slice of bytes behind a reference, and a slice field is refused by
-    /// name here ("a slice field needs a lifetime and a length this build does not
-    /// store"), so nothing in this build can hold a `CStr`'s body. Its operations
+    /// unsized slice of bytes behind a reference, and a struct whose last field is
+    /// an unsized slice is not a declaration this build can spell, so nothing in it
+    /// can hold a `CStr`'s body. Its operations
     /// — `to_bytes`, `from_bytes_with_nul`, `from_ptr` — are absent, and the one
     /// surface that could produce a value, the `c"…"` literal and the pointer
     /// constructor, is absent too, so nothing can reach an operation on one.
@@ -489,9 +489,12 @@ pub mod core {
             Err(Error),
         }
 
-        pub struct Error {
-            pub code: i64,
-        }
+        /// `core::fmt::Error`: rustc's unit struct, the value `fmt::Result`'s `Err`
+        /// carries and the one a program writes as `fmt::Error`. It was declared
+        /// here with a `code` field no program and no part of the runtime read,
+        /// which left `fmt::Error` unspellable as a value — serde's `custom` for it
+        /// returns exactly that.
+        pub struct Error;
 
         pub struct Formatter {
             pub handle: i64,
@@ -543,6 +546,30 @@ pub mod core {
         impl Display for char {
             fn fmt(&self, f: &mut Formatter) -> Result {
                 f.write_char(*self)
+            }
+        }
+
+        // `fmt::Error` is an error type a program carries around: rustc derives
+        // `Debug`, writes `Display` and implements `std::error::Error` for it, so a
+        // trait whose supertrait is `Error` — every data format's own error trait is
+        // one — can be implemented for it. Its `Display` is rustc's sentence.
+        impl Debug for Error {
+            fn fmt(&self, f: &mut Formatter) -> Result {
+                f.write_str("Error");
+                Result::Ok(())
+            }
+        }
+
+        impl Display for Error {
+            fn fmt(&self, f: &mut Formatter) -> Result {
+                f.write_str("an error occurred when formatting an argument");
+                Result::Ok(())
+            }
+        }
+
+        impl crate::core::error::Error for Error {
+            fn description(&self) -> &str {
+                "an error occurred when formatting an argument"
             }
         }
 
@@ -1801,13 +1828,18 @@ pub mod core {
         pub use crate::std::option::Option;
     }
 
-    /// `core::sync::atomic`: rustc's defining module for the atomics, of which
-    /// this build models five plus `Ordering` — declared here under `std` for the
-    /// same reason `Result` is. The widths that are not here are named in
-    /// `compiler/corpus/README.md`.
+    /// `core::sync::atomic`: rustc's defining module for the atomics, which this
+    /// build models at every width it has — declared here under `std` for the same
+    /// reason `Result` is. The re-export names each item rather than globbing, so a
+    /// width added under `std` is invisible here until it is written out: the six
+    /// sub-word widths landed without this line and `core::sync::atomic::AtomicU32`
+    /// stayed refused while `std::sync::atomic::AtomicU32` compiled.
     pub mod sync {
         pub mod atomic {
-            pub use crate::std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
+            pub use crate::std::sync::atomic::{
+                AtomicBool, AtomicI16, AtomicI32, AtomicI64, AtomicI8, AtomicIsize, AtomicU16, AtomicU32, AtomicU64,
+                AtomicU8, AtomicUsize, Ordering,
+            };
         }
     }
 
@@ -1859,6 +1891,45 @@ const ALLOC_CRATE_RC: &str = r#"
 
 "#;
 
+/// The `alloc` crate's `sync`, `collections` and `ffi` modules: each re-exports the
+/// `std` module's own items and declares nothing, so a crate that writes
+/// `use alloc::sync::Arc;` binds the one `Arc` this build has. rustc declares these
+/// types in `alloc` and re-exports them from `std`; this build declares them in
+/// `std`, so the direction is the reverse and the identity is a `pub use` either way.
+///
+/// Spliced only when the crate names something in them, and only together with the
+/// `std` fragment they name — see `crate::prelude::alloc_modules`.
+const ALLOC_CRATE_SYNC: &str = r#"
+    pub mod sync {
+        pub use crate::std::sync::Arc;
+    }
+
+"#;
+
+const ALLOC_CRATE_COLLECTIONS: &str = r#"
+    pub mod collections {
+        pub use crate::std::collections::{BTreeMap, BTreeSet, LinkedList, VecDeque};
+
+        /// `alloc::collections::btree_map`: the submodule `BTreeMap`'s entry lives in.
+        /// serde_json imports the path itself — `use alloc::collections::{btree_map,
+        /// BTreeMap};`, `src/map.rs:29` — and the four re-exports above do not make
+        /// the module reachable. `btree_map::Entry` and the iterators are still not
+        /// built, so a program naming one is refused by name rather than answered
+        /// with a type that is not the one it asked for.
+        pub mod btree_map {
+            pub use crate::std::collections::btree_map::BTreeEntry;
+        }
+    }
+
+"#;
+
+const ALLOC_CRATE_FFI: &str = r#"
+    pub mod ffi {
+        pub use crate::std::ffi::CString;
+    }
+
+"#;
+
 /// The floor text this crate is built with: the `alloc` crate's `rc` module is
 /// spliced only when the crate reaches `std::rc`.
 ///
@@ -1867,11 +1938,27 @@ const ALLOC_CRATE_RC: &str = r#"
 /// whether or not a program wrote it — so the re-export and the module it
 /// reaches have to be decided together, by the same word scan that decides the
 /// `"rc"` fragment. A crate that never names `Rc` or `Weak` pays for neither.
-pub(crate) fn core_prelude(with_alloc_rc: bool) -> String {
-    let mut text = String::with_capacity(CORE_PRELUDE.len() + if with_alloc_rc { ALLOC_CRATE_RC.len() } else { 0 } + CORE_PRELUDE_TAIL.len());
+pub(crate) fn core_prelude(with_alloc_rc: bool, alloc: crate::prelude::AllocModules) -> String {
+    let mut text = String::with_capacity(
+        CORE_PRELUDE.len()
+            + if with_alloc_rc { ALLOC_CRATE_RC.len() } else { 0 }
+            + if alloc.sync { ALLOC_CRATE_SYNC.len() } else { 0 }
+            + if alloc.collections { ALLOC_CRATE_COLLECTIONS.len() } else { 0 }
+            + if alloc.ffi { ALLOC_CRATE_FFI.len() } else { 0 }
+            + CORE_PRELUDE_TAIL.len(),
+    );
     text.push_str(CORE_PRELUDE);
     if with_alloc_rc {
         text.push_str(ALLOC_CRATE_RC);
+    }
+    if alloc.sync {
+        text.push_str(ALLOC_CRATE_SYNC);
+    }
+    if alloc.collections {
+        text.push_str(ALLOC_CRATE_COLLECTIONS);
+    }
+    if alloc.ffi {
+        text.push_str(ALLOC_CRATE_FFI);
     }
     text.push_str(CORE_PRELUDE_TAIL);
     text
@@ -1889,6 +1976,11 @@ const CORE_PRELUDE_TAIL: &str = r#"
     /// one owned answer this surface needs is text: a `str` owns a `String`,
     /// and a `String` owns itself by copy.
     pub mod borrow {
+        /// `alloc::borrow::Cow`: rustc declares it here and re-exports it in `std`,
+        /// and this build declares it in `std`, so the spelling in a crate's
+        /// `use alloc::borrow::Cow;` binds the one `Cow` there is.
+        pub use crate::std::borrow::Cow;
+
         pub trait ToOwned {
             type Owned;
             fn to_owned(&self) -> Self::Owned;
@@ -1911,6 +2003,27 @@ const CORE_PRELUDE_TAIL: &str = r#"
             }
         }
 
+        /// `alloc::borrow::Borrow`: rustc declares the trait in `core::borrow` and
+        /// re-exports it here and at `std::borrow`, so `std::borrow::Borrow` is
+        /// the path a crate reads. Its parameter is `Borrowed: ?Sized` there; this
+        /// build has no `?Sized` relaxation, so the parameter is written plain and
+        /// the impls below are the sized ones it can lay out.
+        pub trait Borrow<Borrowed> {
+            fn borrow(&self) -> &Borrowed;
+        }
+
+        /// The slice half — rustc's `impl<T> Borrow<[T]> for Vec<T>`, written for
+        /// the byte vector: `&self[..]` is the buffer's own view, which is the
+        /// source `fn borrow(&self) -> &[u8]` needs and now has. The general
+        /// `impl<T>` form is not spellable here because an `impl` header cannot
+        /// name a generic element's slice, and the `str` half
+        /// (`impl Borrow<str> for String`) is refused at its header for the same
+        /// reason rustc's needs `?Sized` on the parameter.
+        impl Borrow<[u8]> for Vec<u8> {
+            fn borrow(&self) -> &[u8] {
+                &self[..]
+            }
+        }
     }
 
     /// `alloc::alloc`: the raw allocator a crate that manages its own bytes calls.
@@ -3017,11 +3130,9 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
 
     // Flags that were accepted by the parser and cannot be honoured here are
     // refused before any phase runs: an artifact a build asked for and did not
-    // get is worse than a build that stops.
-    if inv.emit.llvm_ir || inv.emit.asm {
-        s.diags.error(Code::UNSUPPORTED, Span::DUMMY, "--emit=llvm-ir|asm is not implemented in this build");
-        return finish(s, inv, None);
-    }
+    // get is worse than a build that stops. `--emit` kinds this build does not
+    // write are refused at the parse (see `EmitSet::parse`), so nothing is left
+    // to check here for them.
     if let Some(request) = s.stop_request.clone() {
         match StopBoundary::from_name(&request) {
             Some(boundary) => s.stop_after = Some(boundary),
@@ -3086,6 +3197,16 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         Some(externs) => externs,
         None => return finish(s, inv, None),
     };
+    // A dependency's `#[macro_export]` macros, handed to expansion before the walk:
+    // `use dep::name;` binds one and the arms of one of `dep`'s macros may invoke
+    // another of its own. This is the crate's whole macro surface, and it is read
+    // from the image rather than from the dependency again.
+    for (krate, index) in &externs.crates {
+        let macros: Vec<(String, String)> = index.macros.iter().map(|mac| (mac.name.clone(), mac.body.clone())).collect();
+        if !macros.is_empty() {
+            s.expansion.import_macros(krate, &macros);
+        }
+    }
     if inv.codegen.incremental.is_some() {
         s.diags.push(busty_diag::Diagnostic::warning(
             None,
@@ -3199,7 +3320,15 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // which is what this conditional takes away. What the conditional must not do
         // is decide from a file's name — the stdin root is `<stdin>`, and a scan that
         // filtered names read no text at all for a crate piped in.
-        let floor = core_prelude(crate_texts(s).map_or(true, |texts| crate::prelude::names_rc(texts.into_iter())));
+        let (alloc_rc, alloc_modules) = match crate_texts(s) {
+            Some(texts) => {
+                let mut texts = texts.into_iter();
+                let rc = crate::prelude::names_rc(texts.clone());
+                (rc, crate::prelude::alloc_modules(texts))
+            }
+            None => (true, crate::prelude::AllocModules { sync: true, collections: true, ffi: true }),
+        };
+        let floor = core_prelude(alloc_rc, alloc_modules);
         if let Some(prelude_file) = s.sources.add("<core>".to_owned(), floor.clone()) {
             s.core_file = Some(prelude_file);
             let before_prelude = crate::accounting::live();
@@ -4104,7 +4233,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // 8. Artifacts: metadata, dep-info, and the link.
     if inv.emit.metadata {
         let preludes = s.preludes();
-        let index = metadata_image(inv, &mut s.store, &mut resolution, &preludes, &mut s.diags);
+        let index = metadata_image(inv, &mut s.store, &mut resolution, &preludes, &*s.expansion, &mut s.diags);
         let bytes = busty_meta::write_meta(&index);
         // `lib{stem}.rmeta`, for a binary as much as for a library — that is the
         // name rustc actually writes, and `--print=file-names` does not print it for
@@ -4436,6 +4565,7 @@ fn metadata_image(
     store: &mut Store,
     res: &mut busty_resolve::Resolution,
     preludes: &[FileId],
+    expansion: &dyn busty_syntax::Expand,
     diags: &mut Diags,
 ) -> busty_meta::MetaIndex {
     let prefix = symbol_prefix(inv);
@@ -4778,14 +4908,31 @@ fn metadata_image(
             }
         }
     }
-    // The macros `#[macro_export]` put at the crate root. Only the name: a macro's
-    // tokens are not a type or an item, and nothing here expands another crate's
-    // macro — the record is what lets a dependent's `use dep::m;` be refused as a
-    // macro rather than as a name that does not exist.
+    // The macros `#[macro_export]` put at the crate root, with the arms they expand
+    // with. The body comes from the expander rather than from `res`, which carries
+    // the name and not the tokens, and it is asked for after the whole walk: a
+    // definition written below its use in this file is still one a dependent may
+    // invoke, so the image cannot depend on the order the defining file wrote them
+    // in. A name `res` recorded as exported that the expander has no arms for is
+    // published by name only — a dependent's `use` is then refused with the shape
+    // that stopped it instead of "cannot find", which would claim the crate does
+    // not export a name it does.
+    let bodies: Vec<(String, String)> = expansion.exported_macros();
     for (name, _, exported) in &res.macros {
-        if *exported {
-            index.macros.push(name.clone());
+        if !exported {
+            continue;
         }
+        let body = bodies.iter().find(|(recorded, _)| recorded == name).map(|(_, body)| body.clone());
+        if body.is_none() {
+            diags.push(busty_diag::Diagnostic::warning(
+                None,
+                Span::DUMMY,
+                format!(
+                    "the macro `{name}` is `#[macro_export]`ed and this build could not read its arms, so this crate's metadata image names it without its tokens: a dependent cannot invoke it"
+                ),
+            ));
+        }
+        index.macros.push(busty_meta::MetaMacro { name: name.clone(), body: body.unwrap_or_default() });
     }
     // The public re-exports: an item the crate re-exported answers to the path the
     // `pub use` gave it as well as the module it was written in, and the image lists
@@ -5065,6 +5212,7 @@ fn ty_to_meta(ty: Ty, adt_name: &impl Fn(DefId) -> Option<String>) -> Option<bus
             ElemTy::Float(float) => Some(MetaTy::Primitive(float.name().to_owned())),
             ElemTy::Adt(def) => adt_name(def).map(MetaTy::Adt),
             ElemTy::Str => Some(MetaTy::Str),
+            ElemTy::String => Some(MetaTy::String),
             // A byte-slice payload is written as the slice it is, so a cross-crate
             // `Option<&[u8]>` records as one rather than as an `Option<&str>`.
             ElemTy::Bytes => Some(MetaTy::Slice {
@@ -5087,6 +5235,7 @@ fn ty_to_meta(ty: Ty, adt_name: &impl Fn(DefId) -> Option<String>) -> Option<bus
         Ty::Int(int) => Some(MetaTy::Primitive(int.name().to_owned())),
         Ty::Float(float) => Some(MetaTy::Primitive(float.name().to_owned())),
         Ty::Str => Some(MetaTy::Str),
+        Ty::String => Some(MetaTy::String),
         Ty::Adt(def) => adt_name(def).map(MetaTy::Adt),
         Ty::Ref { def, mutable } => adt_name(def).map(|path| MetaTy::Ref { path, mutable }),
         Ty::Slice { elem: element, mutable } => Some(MetaTy::Slice { elem: Box::new(elem(element)?), mutable }),
@@ -6331,6 +6480,42 @@ fn apply_inner_attrs(s: &mut Session, file: FileId, attrs: &[String], site: &str
     accepted
 }
 
+/// Decide a body's inner attributes, one at a time.
+///
+/// The same table a file's header is judged by, because rustc's rule is the same
+/// rule one scope in: a lint level is accepted and said out loud — this build has no
+/// lint levels to move — and an attribute that decides what the code means is refused
+/// by name. `#![cfg(…)]` is in the second group: at block scope rustc answers it by
+/// removing the enclosing item, so accepting it here would compile a function the
+/// program does not have.
+fn apply_block_inner_attrs(diags: &mut Diags, attrs: &[busty_syntax::BlockAttr]) -> bool {
+    let mut accepted = true;
+    for attr in attrs {
+        let subject = format!("the `#![{}]` in a block", attr.path);
+        match classify_inner_attr(&attr.path) {
+            // No span on the warning, as its crate-level twin has none: a
+            // successful build frees every crate file's text before diagnostics are
+            // emitted (`SourceMap::drop_text`), so a span here would resolve to line
+            // 1 column 1 — a wrong place, which is worse than none. The refusal below
+            // keeps its span because an error stops the build before that point.
+            InnerAttr::Ignored(why) => diags.push(busty_diag::Diagnostic::warning(
+                None,
+                Span::DUMMY,
+                format!("{subject} is accepted and not emitted: {why}"),
+            )),
+            InnerAttr::Refused => {
+                diags.error(
+                    Code::UNSUPPORTED,
+                    attr.span,
+                    format!("{subject} is not implemented in this build: it decides what the code means"),
+                );
+                accepted = false;
+            }
+        }
+    }
+    accepted
+}
+
 /// Whether this crate can name anything the two synthesised preludes declare.
 ///
 /// The preludes are 84 kB of Rust read through the same front end as the crate,
@@ -6769,6 +6954,17 @@ fn lower_body(
 /// and `syn` is consulted only when the fast parser refuses, in which case its
 /// relative spans are rebased by `base` exactly as before.
 fn parse_deferred_body(file: FileId, slice: &str, base: u32, cfgs: &busty_syntax::CfgSet, diags: &mut Diags) -> Option<BodyTree> {
+    // A body may open with inner attributes — `fn main() { #![allow(unused_variables)] … }`,
+    // which is what a doc fence's wrapper is when the fence opens with one — and
+    // neither front end's block can hold one (`syn::Block` has no field for it). They
+    // are taken off the text before either parser reads it and decided here, as a
+    // file header's are; the text keeps its length, so every span in the tree is
+    // still the source's own.
+    let stripped = busty_syntax::strip_block_inner_attrs(slice, file, base);
+    if !apply_block_inner_attrs(diags, &stripped.1) {
+        return None;
+    }
+    let slice = stripped.0.as_str();
     static FORCE_SYN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let force_syn = *FORCE_SYN.get_or_init(|| std::env::var("BUSTY_BODY_PARSER").as_deref() == Ok("syn"));
     if !force_syn {
@@ -7380,8 +7576,8 @@ mod tests {
     /// keep the module it names, and a crate that names neither pays for neither.
     #[test]
     fn the_rc_re_export_and_the_rc_module_are_spliced_together() {
-        let with = core_prelude(true);
-        let without = core_prelude(false);
+        let with = core_prelude(true, crate::prelude::AllocModules::default());
+        let without = core_prelude(false, crate::prelude::AllocModules::default());
         assert!(with.contains("pub use crate::std::rc::Rc"), "the demanded floor lacks the `alloc::rc` re-export");
         assert!(!without.contains("crate::std::rc"), "the elided floor still names `std::rc`");
 
@@ -7392,7 +7588,7 @@ mod tests {
         let mut words = std::collections::HashSet::new();
         crate::prelude::collect_words(crate_text, &mut words);
         assert!(
-            crate::prelude::demanded_by(&words, &core_prelude(true)).contains(&"rc"),
+            crate::prelude::demanded_by(&words, &core_prelude(true, crate::prelude::AllocModules::default())).contains(&"rc"),
             "the floor re-exports `crate::std::rc` but `rc` was demanded away"
         );
 
@@ -7401,7 +7597,48 @@ mod tests {
         assert!(!crate::prelude::names_rc(std::iter::once(plain)));
         let mut none = std::collections::HashSet::new();
         crate::prelude::collect_words(plain, &mut none);
-        assert!(!crate::prelude::demanded_by(&none, &core_prelude(false)).contains(&"rc"));
+        assert!(!crate::prelude::demanded_by(&none, &core_prelude(false, crate::prelude::AllocModules::default())).contains(&"rc"));
+    }
+
+    /// Three more re-exports that name a demand-only `std` fragment, under the same
+    /// rule as `alloc::rc`: spliced when the crate names something in them, elided
+    /// when it does not, so a crate that never mentions a map pays for no map.
+    #[test]
+    fn the_alloc_module_re_exports_ride_their_std_fragment() {
+        use crate::prelude::AllocModules;
+        let none = AllocModules::default();
+        // Marked by each re-export's own line: the floor's head already names
+        // `std::sync::atomic`, so the module path alone would prove nothing.
+        let elided = [
+            "pub use crate::std::sync::Arc;",
+            "pub use crate::std::collections::{BTreeMap, BTreeSet, LinkedList, VecDeque};",
+            "pub use crate::std::ffi::CString;",
+        ];
+        let floor = core_prelude(false, none);
+        for line in elided {
+            assert!(!floor.contains(line), "the elided floor still carries `{line}`");
+        }
+
+        let floor = core_prelude(false, AllocModules { sync: true, collections: true, ffi: true });
+        for line in elided {
+            assert!(floor.contains(line), "the demanded floor lacks `{line}`");
+        }
+
+        // The crate's own spelling is what decides it, exactly as `names_rc` does: a
+        // program that imports `alloc::sync::Arc` names `Arc`, and `Arc` is what keeps
+        // `std::sync` -- so the re-export and the fragment are kept together.
+        let crate_text = "extern crate alloc;\nuse alloc::sync::Arc;\nfn main() { let _a = Arc::new(1u8); }\n";
+        let wanted = crate::prelude::alloc_modules(std::iter::once(crate_text));
+        assert!(wanted.sync, "`alloc::sync::Arc` is not seen by the alloc-module scan");
+        let mut words = std::collections::HashSet::new();
+        crate::prelude::collect_words(crate_text, &mut words);
+        assert!(
+            crate::prelude::demanded_by(&words, &core_prelude(false, wanted)).contains(&"sync"),
+            "the floor re-exports `crate::std::sync` but `sync` was demanded away"
+        );
+        let plain = "fn main() { println!(\"hi\"); }\n";
+        let quiet = crate::prelude::alloc_modules(std::iter::once(plain));
+        assert_eq!(quiet, AllocModules::default(), "a crate naming none of them asks for one");
     }
 
     /// The word list is what a program's identifiers are matched against, and a name
@@ -9053,13 +9290,34 @@ mod tests {
     #[test]
     fn an_unhonourable_emit_or_lto_is_refused_before_any_phase() {
         let path = write_crate("");
-        for extra in ["--emit=llvm-ir", "--emit=asm", "-C lto=fat"] {
-            let inv = inv_for(&path, extra);
-            let mut s = session_with(&inv);
-            assert_eq!(compile(&inv, &mut s), Status::Failure, "{extra}");
-            assert!(s.trace.is_empty(), "{extra} must be refused before a phase runs");
-            assert_eq!(first_error(&s).code, Some(Code::UNSUPPORTED), "{extra}");
+        // A `--emit` kind this build does not write is refused where the flags are
+        // parsed: there is no invocation to run a phase from, which is the same
+        // guarantee one step earlier than a phase-boundary check.
+        for extra in ["--emit=llvm-ir", "--emit=asm"] {
+            let out = path.parent().map(|d| d.join("out")).unwrap();
+            let argv: Vec<OsString> = vec![
+                "--crate-name".into(),
+                "hello".into(),
+                "--edition=2024".into(),
+                "--crate-type".into(),
+                "bin".into(),
+                "--out-dir".into(),
+                out.to_string_lossy().into_owned().into(),
+                extra.into(),
+                path.as_os_str().to_owned(),
+            ];
+            let problem = parse_args(argv).err().unwrap_or_else(|| panic!("{extra} parsed"));
+            let kind = extra.trim_start_matches("--emit=");
+            assert!(problem.message.contains(&format!("`--emit={kind}`")), "{extra}: {}", problem.message);
+            assert_eq!(problem.diags.items()[0].code, Some(Code::UNSUPPORTED), "{extra}");
         }
+        // `-C lto=fat` is a flag the parser accepts and the pipeline refuses, so it
+        // is the row that still proves a refusal before a phase runs.
+        let inv = inv_for(&path, "-C lto=fat");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Failure, "-C lto=fat");
+        assert!(s.trace.is_empty(), "-C lto=fat must be refused before a phase runs");
+        assert_eq!(first_error(&s).code, Some(Code::UNSUPPORTED), "-C lto=fat");
     }
 
     /// `-C incremental` is honoured as far as this build can honour it: accepted,

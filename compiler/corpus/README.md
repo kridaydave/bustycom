@@ -251,13 +251,24 @@ because they are runtime behaviour this layer deliberately does not implement:
   (`refusals/slice_return_without_source`) or a `&mut` one through a `&self` receiver
   (`refusals/slice_mutable_return_from_shared`).
 
+  A `&mut` view that outlives its borrow is the same erasure seen from the other
+  side: `let view = store.as_bytes_mut(); view[0] = 9; store.bytes[0] = 9;` runs here
+  and prints `9 9`, where rustc refuses the second write as `E0506` — and the shape
+  is not the slice's, because `fn b(&mut self) -> &mut i64` over a plain field does
+  the same. Nothing here tracks a live borrow, so a write beside one is not refused;
+  that is the borrow checker's unit, not this one's.
+
 - **The `alloc`/`core` import surface, and what it does not carry.** `extern crate
   alloc;` binds a shipped `alloc` module (`__busty_alloc_crate` in
   `crates/busty-driver/src/pipeline.rs`), so `alloc::vec`, `alloc::string`,
   `alloc::boxed` and `alloc::alloc` resolve from the crate root and from any module.
   `Vec`, `String` and `Box` are builtins of this compiler rather than
   declarations, so `use alloc::vec::Vec;` binds a name the prelude already
-  provides and the three keep the shapes `p32_vec` pins. `alloc::alloc` is real:
+  provides and the three keep the shapes `p32_vec` pins. `Box` and `Vec` also
+  resolve written as a path — `alloc::boxed::Box<u8>` in a field or a return type
+  is the same type, which is how `memchr`'s `cow.rs` spells one — and `String`
+  does not, because it takes no arguments and a written path to it is resolved by a
+  different site. `alloc::alloc` is real:
   `Layout` is a `(size, align)` pair, `alloc`/`dealloc` are one `malloc`/`free`,
   and `handle_alloc_error` ends the process at 101 where rustc aborts.
   `core::fmt::Alignment` is an ordinary three-variant enum and `core::fmt::Write`
@@ -551,6 +562,12 @@ because they are runtime behaviour this layer deliberately does not implement:
   is not an exception to that: the frames above it release what they own on the way
   out, a `Box<dyn Trait>` among them through slot 0 of its own table.
   What is narrower than rustc, and why the corpus keeps to these shapes:
+  - **A boxed slice is refused.** rustc's `Box<[T]>` is two words — the data beside
+    its length — and this build's `Box<T>` is one word with no allocator of its own,
+    so `Box<[T]>` written anywhere (a field, a parameter, a return type) is refused
+    by name rather than laid out at 8, and `Vec::into_boxed_slice`, which is how one
+    is built, is absent with it. `conformance/corpus/items/box_of_slice_refused.rs`
+    pins the refusal and `box_path_spelling.rs` the path spelling beside it.
   - **Moves are tracked by a drop flag per binding.** Every binding whose type has
     glue carries a runtime `bool` — true while it holds a value, cleared where the
     value moves out and set again where one is stored — and every drop, at a scope
@@ -850,11 +867,15 @@ because they are runtime behaviour this layer deliberately does not implement:
   takes 2.8 s and laid out one element per line it takes 80 ms, so a generated table
   belongs one element per line. Within the bound codegen's cost does not grow with
   the length: the array is filled element by element into its stack slot, a repeat in
-  a loop. A `&[T]` is a field only where a reference is not: a slice field is
-  still refused by name (`E0106`), because a slice is a fat pointer this build has
-  no storage for — the lifetime a field would also need is erased (`p53_lifetimes`),
-  the length is what this layer does not keep. A slice as a *return* type is refused
-  with the other reference returns.
+  a loop. A `&[T]` is a field the same way a `&str` is: the two words `{ptr, i64}`
+  are `size_of`'s 16 for a slice already, the length is the second word a place
+  reads, and the lifetime is erased with every other one (`p53_lifetimes`), so
+  `struct S<'a> { r: &'a [u8] }` stores and reads its slice like any other field —
+  `memchr`'s `enum Imp<'a> { Borrowed(&'a [u8]) }` is the shape, and
+  `conformance/corpus/slice/field_slice.rs` pins the length surviving a store into
+  a struct, an enum and an array, a write through a `&mut [u8]` field, and a
+  subslice read back out. A slice as a *return* type is still refused with the
+  other reference returns.
 - **`for` and `[v; N]` name what they refuse.** The loop's binding is `&T` for a
   struct element, exactly as rustc's is, so `for p in &ps { p.x = 1 }` is the same
   `E0594` here. A scalar element has no `&T` type in this build, so its binding is
@@ -1092,7 +1113,12 @@ because they are runtime behaviour this layer deliberately does not implement:
   under `BUSTY002` rather than resolved wrongly: importing an enum variant by name
   (`use E::V`), `pub(in path)`, `#[path]` on a `mod`
   (which moves the file the module is read from), an item of `core`/`std` the floor
-  has not built yet (`use core::mem::MaybeUninit;`, refused with the full path), an
+  has not built yet (`use core::mem::MaybeUninit;`, refused with the full path — and
+  when the floor refuses a name whose *cause* this build can state, the sentence
+  carries that clause, as `core::borrow::Borrow` does at its import and at an `impl`
+  header: `NOT_BUILT_REASONS` in `busty-resolve` is a `(path, why)` table that can
+  only add to a refusal the floor already makes, and each row is pinned by a case
+  whose `phrase` is the clause), an
   attribute this build cannot honour (`#[no_mangle]`, `#[repr(packed)]`,
   `#[global_allocator]`, and every name nobody classified), and a macro path that
   starts with `::` (`::println!("x")`, which rustc answers with `E0433` because it
@@ -1516,6 +1542,38 @@ because they are runtime behaviour this layer deliberately does not implement:
     the byte the flag occupies. Every `Ordering` is accepted and every operation is
     emitted `seq_cst`: the strongest ordering is a legal implementation of each of
     the five, and this build does not claim a weaker one it has not measured.
+  - **The widths below eight bytes** — `AtomicU8`, `AtomicI8`, `AtomicU16`,
+    `AtomicI16`, `AtomicU32`, `AtomicI32` — are the same five operations at the
+    width's own LLVM type and alignment: `load atomic i8|i16|i32` at `align 1|2|4`,
+    `store atomic` at the same, `atomicrmw add|sub` and `cmpxchg` at the width's
+    integer type. The alignment is not decoration — an `i32` atomic written at
+    `align 8` is text LLVM's verifier refuses — and the width is the type's, not a
+    machine word's, so a load of an `AtomicU16` moves two bytes and a `fetch_add`
+    on an `AtomicU8` wraps at 256 the way rustc's does. `sync_atomic_widths` pins
+    the layout and all five operations for the six, and
+    `conformance/corpus/items/atomic_widths_shape.rs` is the same claim at the
+    conformance floor. `swap` is absent at every width, as it is for the 8-byte
+    family: rustc's is `atomicrmw xchg`, and this build has no arm for it.
+  - **An atomic's width is its pointee's, at every operation, and that is a rule rather
+    than three matches.** The native backend lowers `load atomic`, `store atomic`,
+    `cmpxchg`, `xadd` and `xchg` through one `atomic_width` enum, because the three
+    operation arms used to dispatch on `Ty` by hand and `Ty::I16` was missing from two:
+    a 16-bit `compare_exchange` ran as the 64-bit form, compared bytes the program never
+    wrote, failed, and still answered `Ok` with the old value, and a 16-bit
+    `fetch_add(1)` on 0xFFFF carried into the cell beside it.
+    `atomic_cas_{u16,i16,u8}_alone` instantiate one width each and
+    `atomic_u16_neighbour_untouched` holds 65535 and 7 in adjacent cells, so no row here
+    can pass on a neighbour's zeros.
+  - **Every operation is `seq_cst`, whatever `Ordering` the program passes.** The
+    `Ordering` argument is accepted and ignored **on purpose**: `seq_cst` is a legal
+    implementation of every request, so ignoring the argument can only ever strengthen, and
+    a strengthening is unobservable on the single thread these programs run. That is the
+    direction the omission is allowed to err in; a weaker ordering this build has not
+    measured is not claimed.
+  - **`static K: AtomicU8 = AtomicU8::new(3)` is refused** as a non-constant initialiser,
+    the same wall `AtomicUsize` has, because a `const fn new` over an inline cell is not
+    a constant this build folds. That is the natural next unit for this family rather
+    than a correctness gap, and the refusal names the initialiser.
   - `Arc<T>` is one pointer to a heap block laid out `{ value: T, strong: i64 }`,
     so `*arc` is one load. `Arc::new` allocates, `Arc::clone` adds to a real atomic
     count, and `std::mem::drop` subtracts and frees at zero; `strong_count` and
