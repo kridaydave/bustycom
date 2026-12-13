@@ -19449,7 +19449,7 @@ self.is_place(base)
                 refusal(
                     self.diags,
                     span,
-                    &format!("`Some(..)` whose payload is `{}`: this build has no `Option` of that payload", self.shown(value_ty)),
+                    &format!("`Some(..)` whose payload is `{}`: an `Option` of that payload", self.shown(value_ty)),
                 );
                 return Err(());
             };
@@ -19514,7 +19514,7 @@ self.is_place(base)
                             self.diags,
                             span,
                             &format!(
-                                "`Some(..)` whose payload is `{}`: this build has no `Option` of that payload",
+                                "`Some(..)` whose payload is `{}`: an `Option` of that payload",
                                 self.shown(value_ty)
                             ),
                         );
@@ -19525,7 +19525,14 @@ self.is_place(base)
             }
             return Err(());
         };
-        let value = self.check_expr(&args[0], Some(elem.ty(self.store)))?;
+        // A payload coerces to the option's element, as a field initialiser
+        // coerces to its field's type. Answering a `&str` element with the
+        // `&String` argument unchanged read the length out of the pointer:
+        // `fn get(s: &String) -> Option<&str> { Some(s) }` printed `Some("")`
+        // where rustc prints `Some("hi")`.
+        let want = elem.ty(self.store);
+        let value = self.check_expr(&args[0], Some(want))?;
+        let value = self.coerce(span, want, value)?;
         // The payload is the value's own type. `elem` is the expected element,
         // and an expected element can be an instance the enclosing type was
         // substituted with before this value settled its arguments — `Wrap<?0>`
