@@ -6831,15 +6831,26 @@ self.is_place(base)
         // `String + &str`: rustc's `Add<&str> for String`, which takes the left
         // side by value and grows its buffer. It is not the numeric operator, so it
         // is read before the two sides are unified.
-        // A comparison involving a `String` is rustc's `PartialEq<str>`, which this
-        // build has no impl for: refused by name, because `E0277` would tell the
-        // reader rustc refuses a program it compiles.
+        // A comparison involving a `String` is rustc's `PartialEq<str>` (and
+        // `PartialEq for String`), and the answer is the two byte runs compared:
+        // `text_view` already reads a `String`'s buffer, in a place or by
+        // materialising a value, so the branch below the text-type one serves it.
         // `a == b` with an `OsString`, an `OsStr`, a `Path` or a `PathBuf` on either
         // side: rustc compares through `PartialEq` impls this build does not
         // declare (`impl PartialEq<&str> for OsString` and the rest), and the answer
         // is the two texts compared byte for byte. `rustc_bootstrap == "1"` in a
         // build script is this comparison.
-        if op.is_comparison() && (self.is_text_ty(left_ty) || self.is_text_ty(right_ty)) {
+        // A `String` takes this branch for `==` and `!=` only: `PartialEq<str> for
+        // String` is equality over two byte runs, which is what the views compare.
+        // An ordering (`<`) is a different impl and a different answer — this build
+        // compares two `&str`s by their bytes, and a `String`'s run measured that
+        // way answered `"ab" < "ac"` false — so it is refused below rather than
+        // answered wrongly.
+        let ordered = matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
+        let string_side = self.is_str_or_string(left_ty) || self.is_str_or_string(right_ty);
+        if op.is_comparison()
+            && (self.is_text_ty(left_ty) || self.is_text_ty(right_ty) || (string_side && !ordered))
+        {
             self.restore_read_operands([&left, &right], saved_moves.as_deref());
             let shown_left = self.shown(left_ty);
             let shown_right = self.shown(right_ty);
@@ -6854,6 +6865,18 @@ self.is_place(base)
                     return Err(());
                 }
             }
+        }
+        if op.is_comparison() && string_side && ordered {
+            refusal(
+                self.diags,
+                span,
+                &format!(
+                    "a comparison between `{}` and `{}` by ordering: this build compares text for equality only",
+                    self.shown(left_ty),
+                    self.shown(right_ty)
+                ),
+            );
+            return Err(());
         }
         if op.is_comparison() && (left_ty == Ty::String || right_ty == Ty::String) {
             refusal(
@@ -8540,6 +8563,13 @@ self.is_place(base)
                 | (Path, Str | OsStr | OsString | Path | PathBuf)
                 | (PathBuf, String | OsStr | OsString | Path | PathBuf)
         )
+    }
+
+    /// Whether `ty` is a `String` or a `&str`: the two sides rustc's
+    /// `PartialEq<str> for String` and `PartialEq for String` compare, and the two
+    /// `text_view` reads as a byte run.
+    fn is_str_or_string(&self, ty: Ty) -> bool {
+        matches!(self.representative(ty), Ty::Str | Ty::String)
     }
 
     fn is_text_ty(&self, ty: Ty) -> bool {
