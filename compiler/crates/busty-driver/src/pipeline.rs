@@ -1200,6 +1200,49 @@ pub mod core {
             Equal,
             Greater,
         }
+
+        /// rustc's `Reverse<T>`: a transparent newtype whose ordering is the
+        /// **opposite** of its payload's, which is the whole of what it is for —
+        /// `max_by_key(|x| Reverse(x.n))` is a minimum. Its comparisons are
+        /// written out rather than derived on purpose: a derived `PartialOrd`
+        /// would compile and compare forwards, which is a silent wrong answer
+        /// where a missing type is a refusal. The four comparisons are what this
+        /// build's `PartialOrd` requires of an impl (`partial_cmp`'s
+        /// `Option<Ordering>` is not the shape a trait here asks for).
+        #[repr(transparent)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub struct Reverse<T>(pub T);
+
+        impl<T: PartialOrd> PartialOrd for Reverse<T> {
+            fn lt(&self, other: &Reverse<T>) -> bool {
+                other.0 < self.0
+            }
+            fn le(&self, other: &Reverse<T>) -> bool {
+                other.0 <= self.0
+            }
+            fn gt(&self, other: &Reverse<T>) -> bool {
+                other.0 > self.0
+            }
+            fn ge(&self, other: &Reverse<T>) -> bool {
+                other.0 >= self.0
+            }
+        }
+
+        impl<T: Ord> Ord for Reverse<T> {
+            // The three answers from the two comparisons rather than from
+            // `T::cmp`: a builtin `Ord` here is materialised per type and the
+            // method is not callable on a parameter (`no method named `cmp` found
+            // for u8` was the first shape tried), while `<` and `>` are.
+            fn cmp(&self, other: &Reverse<T>) -> Ordering {
+                if other.0 < self.0 {
+                    Ordering::Less
+                } else if other.0 > self.0 {
+                    Ordering::Greater
+                } else {
+                    Ordering::Equal
+                }
+            }
+        }
     }
 
     // `core::ops`: the range types and the bound that describes them.

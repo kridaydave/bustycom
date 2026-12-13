@@ -409,8 +409,34 @@ class MasterPushRuleTest(unittest.TestCase):
 
     FIVE = sorted(check_derived.PUBLISHED)
 
+    SCOREBOARD_PAGE = ("what the instrument measures\n"
+                       "<!-- conformance:scoreboard (rendered from conformance/scoreboard.json by "
+                       "scripts/conformance.py) -->\n| row |\n<!-- /conformance:scoreboard -->\n")
+    CORPUS_PAGE = ("what the corpus tests explain\n"
+                   "<!-- corpus:programs (rendered from compiler/corpus/programs.tsv by "
+                   "scripts/compiler_corpus.py) -->\n| p |\n<!-- /corpus:programs -->\n")
+
     def moved(self, path, before="a\n", after="b\n"):
         return {path: {"base_text": before, "head_text": after}}
+
+    def landing(self, **extra):
+        """The publisher's own change: each of the five moved the way its writer moves it.
+
+        The prose is carried unchanged because the publisher never writes a sentence; its
+        block is re-rendered, which is what makes the two pages count as moved at all
+        (`PAGES`). `extra` is whatever rides beside the five, which the rule refuses.
+        """
+        changes = {
+            "conformance/scoreboard.json": {"base_text": "a\n", "head_text": "b\n"},
+            "conformance/floor.json": {"base_text": "a\n", "head_text": "b\n"},
+            "compiler/corpus/floor.tsv": {"base_text": "a\n", "head_text": "b\n"},
+            "README.md": {"base_text": self.SCOREBOARD_PAGE,
+                          "head_text": self.SCOREBOARD_PAGE.replace("| row |", "| row |\n| next |")},
+            "compiler/corpus/README.md": {"base_text": self.CORPUS_PAGE,
+                                          "head_text": self.CORPUS_PAGE.replace("| p |", "| p |\n| q |")},
+        }
+        changes.update(extra)
+        return changes
 
     def test_a_push_touching_none_of_the_five_is_an_ordinary_landing(self):
         problems = check_derived.judged(self.moved("compiler/driver/src/main.rs"), master_push=True)
@@ -422,17 +448,39 @@ class MasterPushRuleTest(unittest.TestCase):
         self.assertIn("is not a measurement", problems[0])
 
     def test_a_push_touching_all_five_is_the_publishers_change(self):
-        changes = {path: {"base_text": "a\n", "head_text": "b\n"} for path in self.FIVE}
-        self.assertEqual(check_derived.judged(changes, master_push=True), [])
+        self.assertEqual(check_derived.judged(self.landing(), master_push=True), [])
 
     def test_the_measurement_shape_the_real_landing_has_passes(self):
         """The publisher's own pull request #246 lands three of the five: the record,
         the block it renders and the floor. `compiler/corpus/floor.tsv` and its page did
         not move because the corpus counts did not, and a rule that demanded all five
         would refuse the landing it exists for."""
-        changes = {path: {"base_text": "a\n", "head_text": "b\n"}
+        changes = {path: self.landing()[path]
                    for path in ("conformance/scoreboard.json", "README.md", "conformance/floor.json")}
         self.assertEqual(check_derived.judged(changes, master_push=True), [])
+
+    def test_a_landing_that_documents_a_page_s_prose_beside_its_code_passes(self):
+        """#354 was refused on master for this: a paragraph about the corpus surface, well
+        outside the region, carried beside the compiler code it documents. The page's prose
+        is a branch's — nothing regenerates a sentence — and its region, which is the only
+        generated part, did not move."""
+        changes = self.moved("compiler/driver/src/main.rs")
+        changes["compiler/corpus/README.md"] = {
+            "base_text": self.CORPUS_PAGE + "A non-`Copy` range is refused.\n",
+            "head_text": self.CORPUS_PAGE + "A non-`Copy` range is refused, and `contains` reads through a deref.\n"}
+        self.assertEqual(check_derived.judged(changes, master_push=True), [],
+                         "a landing that documented the corpus surface was refused as a hand edit")
+
+    def test_a_hand_edit_inside_a_page_s_region_is_refused_by_region_name(self):
+        """The other half: the same page, one line added inside `corpus:programs`."""
+        changes = self.moved("compiler/driver/src/main.rs")
+        changes["compiler/corpus/README.md"] = {
+            "base_text": self.CORPUS_PAGE,
+            "head_text": self.CORPUS_PAGE.replace("| p |", "| p |\n| hand |")}
+        problems = check_derived.judged(changes, master_push=True)
+        self.assertTrue(problems, "a landing that hand-edited a rendered region passed")
+        self.assertIn("corpus:programs", problems[0])
+        self.assertIn("compiler/corpus/README.md", problems[0])
 
     def test_a_floor_without_the_record_it_rose_from_is_refused(self):
         problems = check_derived.judged(self.moved("conformance/floor.json"), master_push=True)

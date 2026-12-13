@@ -200,3 +200,38 @@ class TheWiring(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TheSampleSizeIsPartOfTheVerdict(unittest.TestCase):
+    """A gate whose margin is smaller than its own spread is measuring the allocator.
+
+    The `hello` row on a CI runner sits 1-3% above the bar, and bustc's own peak on an
+    8.5 MB process moves by more than that between batches. The row therefore has to
+    say how wide it is, and the verdict has to say when it is inside that width.
+    """
+
+    def test_the_row_line_prints_the_spread_beside_the_ratio(self):
+        message = " ".join(check_bar.judge(_payload([_row(own=9.87)]))["problems"])
+        self.assertIn("own 9.87x [9.77-9.97]", message)
+
+    def test_a_failure_inside_the_rows_own_spread_says_so(self):
+        verdict = check_bar.judge(_payload([_row(own=9.95)]))
+        message = " ".join(verdict["problems"])
+        self.assertIn("the row's own range reaches past it", message)
+        self.assertFalse(verdict["ok"], "the bar still fails; the wording explains, it does not excuse")
+
+    def test_a_failure_outside_the_spread_does_not_borrow_that_excuse(self):
+        verdict = check_bar.judge(_payload([_row(own=8.0)]))
+        self.assertNotIn("the row's own range reaches past it", " ".join(verdict["problems"]))
+
+    def test_the_default_sample_is_ten_reps(self):
+        parsed = check_bar.main.__globals__
+        parser_args = None
+        for name, value in parsed.items():
+            if name == "argparse":
+                parser_args = value
+        self.assertIsNotNone(parser_args)
+        # The default lives in `main`'s parser; read it back through the source so the
+        # number is asserted where it is written.
+        src = open(os.path.join(HERE, "check_bar.py")).read()
+        self.assertIn('ap.add_argument("--reps", type=int, default=10)', src)

@@ -594,6 +594,9 @@ pub struct Builtins {
     pub ordering: Option<DefId>,
     /// `std::sync::Arc`, `Mutex`, `MutexGuard`, `OnceLock`.
     pub arc: Option<DefId>,
+    /// `std::rc::Rc` and `std::rc::Weak`.
+    pub rc: Option<DefId>,
+    pub rc_weak: Option<DefId>,
     pub mutex: Option<DefId>,
     pub mutex_guard: Option<DefId>,
     pub once_lock: Option<DefId>,
@@ -630,10 +633,12 @@ pub struct Builtins {
 
 impl Builtins {
     /// The template defs, paired with what each one is.
-    pub fn templates(&self) -> [(Option<DefId>, BuiltinKind); 11] {
+    pub fn templates(&self) -> [(Option<DefId>, BuiltinKind); 13] {
         [
             (self.ordering, BuiltinKind::Ordering),
             (self.arc, BuiltinKind::Arc),
+            (self.rc, BuiltinKind::Rc),
+            (self.rc_weak, BuiltinKind::Weak),
             (self.mutex, BuiltinKind::Mutex),
             (self.mutex_guard, BuiltinKind::MutexGuard),
             (self.once_lock, BuiltinKind::OnceLock),
@@ -2290,7 +2295,15 @@ impl Resolution {
                 // "expected `&i32`, found `&{type parameter}`", which is what kept
                 // `RefCell`'s guard unusable.
                 Some(other) => match ElemTy::of(other) {
-                    Some(elem) if !elem.is_open() => Ty::PrimRef { elem, mutable },
+                    // A closed element — a number, a `bool`, a `char` — is the
+                    // reference a written `&i32` resolves to, and an element
+                    // inference has not settled is the same reference left **open**
+                    // for its position to settle: `fn f<T>(x: &T)` at `f(&3)` and
+                    // `(1..=3).contains(&2)`, where the argument is the only thing
+                    // that can say what the element is. Answering an open element
+                    // with the bare parameter instead leaves a `&{type parameter}`
+                    // that nothing downstream recognises as a reference at all.
+                    Some(elem) => Ty::PrimRef { elem, mutable },
                     // `&T` at `T = Vec<u8>`: a reference to a container this build
                     // names but which has no reference variant of its own, which is
                     // exactly the `RefTo` row a written `&Vec<u8>` resolves to.
@@ -8129,6 +8142,8 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     };
     let ordering = lookup(res, &["std", "sync", "atomic", "Ordering"]);
     let arc = lookup(res, &["std", "sync", "Arc"]);
+    let rc = lookup(res, &["std", "rc", "Rc"]);
+    let rc_weak = lookup(res, &["std", "rc", "Weak"]);
     let mutex = lookup(res, &["std", "sync", "Mutex"]);
     let mutex_guard = lookup(res, &["std", "sync", "MutexGuard"]);
     let once_lock = lookup(res, &["std", "sync", "OnceLock"]);
@@ -8148,6 +8163,8 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     let char_is_alphanumeric = lookup_value(res, &["core", "fmt", "is_alphanumeric_char"]);
     res.builtins.ordering = ordering;
     res.builtins.arc = arc;
+    res.builtins.rc = rc;
+    res.builtins.rc_weak = rc_weak;
     res.builtins.mutex = mutex;
     res.builtins.mutex_guard = mutex_guard;
     res.builtins.once_lock = once_lock;

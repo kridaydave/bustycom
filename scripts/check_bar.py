@@ -120,9 +120,12 @@ def _row_line(row):
     """
     own = row.get("own_ratio") or {}
     tree = row.get("ratio") or {}
-    return ("%s: own %s (%s MB / %s MB), whole tree %s (%s MB / %s MB), %s reps, judged on `%s`"
+    spread = ""
+    if own.get("value") is not None and own.get("range"):
+        spread = " [%.2f-%.2f]" % (own["range"][0], own["range"][1])
+    return ("%s: own %s%s (%s MB / %s MB), whole tree %s (%s MB / %s MB), %s reps, judged on `%s`"
             % (row.get("input"),
-               "—" if own.get("value") is None else "%.2fx" % own["value"],
+               "—" if own.get("value") is None else "%.2fx" % own["value"], spread,
                _mb(_own_kb(row, "rustc")), _mb(_own_kb(row, "bustc")),
                "—" if tree.get("value") is None else "%.2fx" % tree["value"],
                _mb(((row.get("arms") or {}).get("rustc") or {}).get("median_kb")),
@@ -194,8 +197,14 @@ def judge(payload, recorded=None, exempt=None, bar=BAR):
                                _row_line(row)))
             verdict = "failed"
         elif own["value"] < bar:
-            problems.append("%s: **%.2fx** on the compiler's own peak, under the %gx bar. %s"
-                            % (name, own["value"], bar, _row_line(row)))
+            straddles = bool(own.get("range")) and own["range"][1] >= bar
+            problems.append(
+                "%s: **%.2fx** on the compiler's own peak, under the %gx bar%s. %s"
+                % (name, own["value"], bar,
+                   ", and the row's own range reaches past it -- this verdict is inside "
+                   "the row's spread, so read the spread before the number"
+                   if straddles else "",
+                   _row_line(row)))
             verdict = "failed"
         out_rows.append({"input": name, "own": own.get("value"),
                          "tree": (row.get("ratio") or {}).get("value"),
@@ -325,7 +334,11 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="Exit nonzero when a priced rung is under the 10x bar.")
     ap.add_argument("--artifact", help="judge an artifact `head_to_head.py` already wrote")
     ap.add_argument("--bustc", help="the compiler to measure (default: the release build)")
-    ap.add_argument("--reps", type=int, default=3)
+    # Ten, not three: the `hello` row on a runner sits 1-3% above the bar, and bustc's
+    # own peak on an 8.5 MB process wobbles by more than that between batches. Three
+    # reps against that margin is a verdict about page granularity, not about the
+    # compiler; ten costs a few minutes and answers the question the gate is asking.
+    ap.add_argument("--reps", type=int, default=10)
     ap.add_argument("--warmup", type=int, default=1)
     ap.add_argument("--out", default=os.path.join("memory", "bar"))
     ap.add_argument("--input-timeout", type=int, default=300)
