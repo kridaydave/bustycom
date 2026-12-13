@@ -37,6 +37,14 @@ pub enum BuiltinKind {
     /// `std::collections::BTreeMap`: a sorted table a runtime owns, reached
     /// through the compiler's own methods as `HashMap` is.
     BTreeMap,
+    /// `std::collections::BTreeSet`: the same sorted table with no value
+    /// column, so its iteration order is its key order by construction.
+    BTreeSet,
+    /// `std::collections::LinkedList`: the list is a value of three words — the
+    /// head node, the tail node and the length — and every node past it is a
+    /// separate allocation the std runtime makes. The value owns those nodes,
+    /// which is why the kind exists: the end of a binding's scope is where they go.
+    LinkedList,
 }
 
 /// One standard library type, template or instantiation. An instance carries the
@@ -452,6 +460,16 @@ pub enum Intrinsic {
     /// char` lands, so a width pads around the scalar and a precision truncates
     /// it. Appended last for the same reason as the two above.
     WriteCharSpec,
+    /// `BTreeSet::insert(v)`: 1 when the value was already in the table, which
+    /// the backend reads as rustc's `false`. Appended last so no existing id
+    /// moves.
+    BTreeSetInsert,
+    /// `BTreeSet::contains(&v)`: the table's own probe, with no value column.
+    BTreeSetContains,
+    /// `BTreeSet::remove(&v)`: 1 when the value was there.
+    BTreeSetRemove,
+    /// `BTreeSet::clear()`: the table keeps its buffer and forgets its length.
+    BTreeClear,
 }
 
 impl Intrinsic {
@@ -468,6 +486,10 @@ impl Intrinsic {
                 | Intrinsic::BTreeLen
                 | Intrinsic::BTreeKeyAt
                 | Intrinsic::BTreeValAt
+                | Intrinsic::BTreeSetInsert
+                | Intrinsic::BTreeSetContains
+                | Intrinsic::BTreeSetRemove
+                | Intrinsic::BTreeClear
         )
     }
 
@@ -677,6 +699,10 @@ pub struct Prelude {
     pub os_str: DefId,
     pub path: DefId,
     pub path_buf: DefId,
+    /// `std::ffi::CString`: its `as_bytes`/`to_bytes` answer a `&[u8]`, which
+    /// no signature in the prelude can spell, so the checker reads them off the
+    /// value's own buffer the way it reads `OsStr::as_encoded_bytes`.
+    pub cstring: DefId,
     /// `core::mem::MaybeUninit`: its `as_ptr`/`as_mut_ptr` are read by the
     /// checker as the address of its one field, because a `*const T` over a
     /// type parameter is a shape no signature in the prelude can spell.
@@ -1991,6 +2017,14 @@ impl Store {
     /// What a [`Ty::Box`] or a [`Ty::Ptr`] points at.
     pub fn pointee_of(&self, index: u32) -> Option<Ty> {
         self.pointees.get(index as usize).copied()
+    }
+
+    /// The row a pointee type already has, for a reader that names a
+    /// [`Ty::RefTo`] without being able to intern one: a phase after the checker
+    /// (MIR lowering) builds the reference a written `&String` already has rather
+    /// than a second row for the same pointee.
+    pub fn pointee_index(&self, ty: Ty) -> Option<u32> {
+        self.pointees.iter().position(|row| *row == ty).map(|index| index as u32)
     }
 
     /// The index of a tuple type for [`Ty::Tuple`]: the element types in order,
