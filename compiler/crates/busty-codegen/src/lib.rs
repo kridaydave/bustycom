@@ -8721,6 +8721,32 @@ fn int_method(
             ir.push_str(&format!("  %{temp} = {step} {llvm_ty} {value}, %{masked}\n"));
             Ok(format!("%{temp}"))
         }
+        IntMethod::CheckedShl | IntMethod::CheckedShr | IntMethod::OverflowingShl | IntMethod::OverflowingShr => {
+            let arg = typed_arg.ok_or_else(|| "a shift with no count".to_owned())?;
+            // rustc's checked and overflowing shifts report a count at or beyond
+            // the width, and the value they produce is the one that count wraps
+            // to — the same mask the wrapping shift uses.
+            let count = widen_count(temps, ir, &llvm_ty, bits, &arg);
+            let overflow = temps.next();
+            ir.push_str(&format!("  %{overflow} = icmp uge {llvm_ty} {count}, {bits}\n"));
+            let masked = temps.next();
+            ir.push_str(&format!("  %{masked} = and {llvm_ty} {count}, {}\n", bits - 1));
+            let step = match (op, int.signed()) {
+                (IntMethod::CheckedShl, _) | (IntMethod::OverflowingShl, _) => "shl",
+                (_, true) => "ashr",
+                (_, false) => "lshr",
+            };
+            let shifted = temps.next();
+            ir.push_str(&format!("  %{shifted} = {step} {llvm_ty} {value}, %{masked}\n"));
+            match op {
+                IntMethod::CheckedShl | IntMethod::CheckedShr => {
+                    let ok = temps.next();
+                    ir.push_str(&format!("  %{ok} = xor i1 %{overflow}, true\n"));
+                    wrap_option(temps, ir, &llvm_ty, &ok, &shifted)
+                }
+                _ => Ok(pair_of(temps, ir, &llvm_ty, &format!("%{shifted}"), &format!("%{overflow}"))),
+            }
+        }
         IntMethod::RotateLeft | IntMethod::RotateRight => {
             let arg = typed_arg.ok_or_else(|| "a rotation with no count".to_owned())?;
             let count = widen_count(temps, ir, &llvm_ty, bits, &arg);
