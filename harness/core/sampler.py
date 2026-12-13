@@ -286,6 +286,7 @@ class HwmSampler(threading.Thread):
         self.read_classes = read_classes or (lambda pid: frozen(pid, smaps_classes_kb))
         self.classes = {}
         self.classified_kb = 0
+        self.frozen_at_hwm = 0
         self.vm_rss_peak = 0
         self.rss_peak = 0
         self.rss_detail = {}
@@ -343,9 +344,20 @@ class HwmSampler(threading.Thread):
         # The page peak is keyed on `VmRSS`, not on `VmHWM`: the water mark is updated
         # on the kernel's own schedule and lags the resident set, and the rollup has to
         # be read while the set is at its largest.
+        # Two signals, because each alone misses: `VmRSS` falling back between samples
+        # hides the top of a trajectory, and the water mark is updated by the kernel on
+        # its own schedule. A freeze on either a new resident maximum *or* a new water
+        # mark catches the peak from both sides -- measured on `bench/hello` at 10 reps,
+        # resident-only missed rustc's top by 7 MB on 1 rep in 10 (74.4 MB against
+        # 81.5) and moved the row from 10.3x to 9.7x.
         resident = self.read_rss(self.pid)
-        if resident and resident > self.vm_rss_peak:
-            self.vm_rss_peak = resident
+        fresh_hwm = value > self.frozen_at_hwm
+        fresh_resident = bool(resident) and resident > self.vm_rss_peak
+        if fresh_hwm or fresh_resident:
+            if fresh_hwm:
+                self.frozen_at_hwm = value
+            if fresh_resident:
+                self.vm_rss_peak = resident
             rollup = self.read_rollup(self.pid)
             if rollup:
                 self.rss_samples += 1
