@@ -1290,13 +1290,19 @@ jobs:
         # `proc_macro` bridge the host speaks, so the build runs from that
         # directory; `head_to_head.py` runs both arms from it for the same reason.
         #
-        # `--release`, because the ladder below is published as the head-to-head
-        # memory statement and a debug emitter is not the compiler anyone runs. It was
-        # debug until 13 Dec: the block read whole-tree 6.49x on `hello` where the bar
-        # gate, on the release binary, read 6.69x, and nothing in the artifact said
-        # which compiler produced either. The release build is what the bar step below
-        # would have made anyway, so this shares it rather than adding one.
-        run: (cd compiler && cargo build --release -p busty-driver --bin bustc)
+        # Two profiles, on purpose, because the job publishes both and each instrument
+        # says which one it measures. The ladder and the bar gate are about the compiler
+        # that ships, so they take `--release`; it used to be debug, and the block read
+        # whole-tree 6.49x on `hello` where the gate, on the release binary, read 6.69x
+        # with nothing in the artifact saying which was which. The shape and phase
+        # instruments are written around debug costs (they say so, and their sizes are
+        # chosen for a build that is 10x slower), so debug is built here for them.
+        # `head_to_head.py` has no default for `--bustc` any more, so no step can pick
+        # one by silence.
+        run: |
+          cd compiler
+          cargo build -p busty-driver --bin bustc
+          cargo build --release -p busty-driver --bin bustc
 
       - name: Measure peak memory head to head, bustc against rustc
         # The number the 10x bar is about, taken on both compilers with one argv,
