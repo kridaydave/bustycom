@@ -6336,13 +6336,17 @@ fn hoist_nested_items(s: &mut Session, items: &mut Vec<ItemTree>) {
         let Some(span) = f.body_span else {
             return Some(busty_syntax::nested_items_here(&f.body));
         };
-        let src = s.sources.get(span.file).map(|file| file.src.clone())?;
+        let src = s.sources.get(span.file).map(|file| file.src.as_str())?;
         let slice = &src[span.lo as usize..span.hi as usize];
         if !mentions_item(slice) {
             return Some(Vec::new());
         }
+        // Only a body that mentions an item is copied out: the re-read below needs
+        // the text while the parser writes diagnostics, and the slice is the body,
+        // not the file.
+        let slice = slice.to_owned();
         let mut scratch = Diags::new();
-        let body = parse_deferred_body(span.file, slice, span.lo, &s.cfgs, &mut scratch)?;
+        let body = parse_deferred_body(span.file, &slice, span.lo, &s.cfgs, &mut scratch)?;
         Some(busty_syntax::nested_items_here(&body))
     }
     /// The def key lowering will write for an item: its own span, and for a method
