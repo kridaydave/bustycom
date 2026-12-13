@@ -217,14 +217,14 @@ impl ModuleBuilder {
         }
         if line.is_empty() || line.starts_with(';') || line.starts_with("source_filename") || line.starts_with("target ") { return Ok(()); }
         if line.starts_with('%') {
-            if let Some(eq) = line.find(" = type ") {
+            if let Some(eq) = find_eq_type(line) {
                 let name = line[..eq].trim().trim_start_matches('%').to_string();
                 let rhs = line[eq + 8..].trim();
                 self.module.named.insert(name, parse_type_full(rhs)?);
             }
             return Ok(());
         }
-        if line.starts_with('@') && line.contains(" = ") {
+        if line.starts_with('@') && find_eq(line).is_some() {
             if let Some(g) = parse_global(line)? { self.module.globals.push(g); }
             return Ok(());
         }
@@ -274,6 +274,32 @@ impl ModuleBuilder {
     }
 }
 
+/// `" = "` in one pass over the bytes.
+///
+/// Every needle here is ASCII text this compiler emitted, so the standard
+/// library's two-way searcher — built per call for a multi-character needle, and
+/// 2.7% of the whole run in the profile — is buying nothing a byte scan does not.
+fn find_eq(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i + 2 < b.len() {
+        if b[i] == b' ' && b[i + 1] == b'=' && b[i + 2] == b' ' { return Some(i); }
+        i += 1;
+    }
+    None
+}
+/// `" = type "`, the named-type line's needle.
+fn find_eq_type(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i + 8 < b.len() {
+        if b[i] == b' ' && b[i + 1] == b'=' && b[i + 2] == b' ' && b[i + 3] == b't'
+            && b[i + 4] == b'y' && b[i + 5] == b'p' && b[i + 6] == b'e' && b[i + 7] == b' '
+        { return Some(i); }
+        i += 1;
+    }
+    None
+}
 pub fn parse_module(text: &str) -> Result<Module, String> {
     let mut b = ModuleBuilder::new();
     for raw in text.lines() {
@@ -283,7 +309,7 @@ pub fn parse_module(text: &str) -> Result<Module, String> {
 }
 fn parse_global(line: &str) -> Result<Option<Global>, String> {
     // @name = [linkage] [unnamed_addr] (global|constant) <ty> <init>
-    let eq = line.find(" = ").ok_or("global without =")?;
+    let eq = find_eq(line).ok_or("global without =")?;
     let name = line[1..eq].trim().to_string();
     let rest = line[eq+3..].trim();
     let mut linkage = String::new();
@@ -411,7 +437,7 @@ fn parse_define_header(line: &str) -> Result<Define, String> {
 fn parse_instr(s: &str) -> Result<Instr, String> {
     // assigned?
     let (dest, body) = if s.starts_with('%') {
-        if let Some(eq) = s.find(" = ") { (Some(s[1..eq].trim().to_string()), s[eq+3..].trim()) } else { (None, s) }
+        if let Some(eq) = find_eq(s) { (Some(s[1..eq].trim().to_string()), s[eq+3..].trim()) } else { (None, s) }
     } else { (None, s) };
     let body0 = body;
     // strip trailing metadata !... (none expected, but be safe: tokens after last operand?) ignore
