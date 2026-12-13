@@ -1347,7 +1347,14 @@ fn float_literal(value: f64, ty: Ty) -> String {
         return format!("0x{:016X}", widened.to_bits());
     }
     match ty {
-        Ty::Float(busty_store::FloatTy::F32) => format!("{:.9e}", value as f32),
+        // `float` takes the hex form and nothing else: `clang`'s IR parser reads
+        // a decimal and rejects it unless the digits are the value exactly, so
+        // `0.1f32` written as `1.000000015e-1` — the nine significant digits that
+        // round-trip through this compiler's own formatter — is
+        // `floating point constant invalid for type`. The hex form names the
+        // value itself: 16 digits of the double the constant was widened to,
+        // which LLVM narrows exactly.
+        Ty::Float(busty_store::FloatTy::F32) => format!("0x{:016X}", f64::from(value as f32).to_bits()),
         _ => format!("{:.17e}", value),
     }
 }
@@ -10686,6 +10693,6 @@ mod tests {
     #[test]
     fn a_float_is_written_as_its_bit_pattern() {
         assert_eq!(float_literal(1.5, Ty::Float(busty_store::FloatTy::F64)), "1.50000000000000000e0");
-        assert_eq!(float_literal(1.5, Ty::Float(busty_store::FloatTy::F32)), "1.500000000e0");
+        assert_eq!(float_literal(1.5, Ty::Float(busty_store::FloatTy::F32)), "0x3FF8000000000000");
     }
 }
