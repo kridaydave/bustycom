@@ -3067,11 +3067,9 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
 
     // Flags that were accepted by the parser and cannot be honoured here are
     // refused before any phase runs: an artifact a build asked for and did not
-    // get is worse than a build that stops.
-    if inv.emit.llvm_ir || inv.emit.asm {
-        s.diags.error(Code::UNSUPPORTED, Span::DUMMY, "--emit=llvm-ir|asm is not implemented in this build");
-        return finish(s, inv, None);
-    }
+    // get is worse than a build that stops. `--emit` kinds this build does not
+    // write are refused at the parse (see `EmitSet::parse`), so nothing is left
+    // to check here for them.
     if let Some(request) = s.stop_request.clone() {
         match StopBoundary::from_name(&request) {
             Some(boundary) => s.stop_after = Some(boundary),
@@ -9154,13 +9152,34 @@ mod tests {
     #[test]
     fn an_unhonourable_emit_or_lto_is_refused_before_any_phase() {
         let path = write_crate("");
-        for extra in ["--emit=llvm-ir", "--emit=asm", "-C lto=fat"] {
-            let inv = inv_for(&path, extra);
-            let mut s = session_with(&inv);
-            assert_eq!(compile(&inv, &mut s), Status::Failure, "{extra}");
-            assert!(s.trace.is_empty(), "{extra} must be refused before a phase runs");
-            assert_eq!(first_error(&s).code, Some(Code::UNSUPPORTED), "{extra}");
+        // A `--emit` kind this build does not write is refused where the flags are
+        // parsed: there is no invocation to run a phase from, which is the same
+        // guarantee one step earlier than a phase-boundary check.
+        for extra in ["--emit=llvm-ir", "--emit=asm"] {
+            let out = path.parent().map(|d| d.join("out")).unwrap();
+            let argv: Vec<OsString> = vec![
+                "--crate-name".into(),
+                "hello".into(),
+                "--edition=2024".into(),
+                "--crate-type".into(),
+                "bin".into(),
+                "--out-dir".into(),
+                out.to_string_lossy().into_owned().into(),
+                extra.into(),
+                path.as_os_str().to_owned(),
+            ];
+            let problem = parse_args(argv).err().unwrap_or_else(|| panic!("{extra} parsed"));
+            let kind = extra.trim_start_matches("--emit=");
+            assert!(problem.message.contains(&format!("`--emit={kind}`")), "{extra}: {}", problem.message);
+            assert_eq!(problem.diags.items()[0].code, Some(Code::UNSUPPORTED), "{extra}");
         }
+        // `-C lto=fat` is a flag the parser accepts and the pipeline refuses, so it
+        // is the row that still proves a refusal before a phase runs.
+        let inv = inv_for(&path, "-C lto=fat");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Failure, "-C lto=fat");
+        assert!(s.trace.is_empty(), "-C lto=fat must be refused before a phase runs");
+        assert_eq!(first_error(&s).code, Some(Code::UNSUPPORTED), "-C lto=fat");
     }
 
     /// `-C incremental` is honoured as far as this build can honour it: accepted,

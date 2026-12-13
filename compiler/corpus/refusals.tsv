@@ -241,5 +241,10 @@ int128_spec.rs	BUSTY002	a placeholder's flags on a 128-bit integer
 float_f32_out_of_range.rs	BUSTY003	literal out of range for `f32`
 path_file_name_temporary.rs	BUSTY002	a temporary path
 higher_ranked_one_lifetime.rs	BUSTY002	higher-ranked bound whose type is implemented for one lifetime only
+float_method_sqrt.rs	BUSTY002	a float method this build does not implement (`sqrt`)
+option_type_parameter.rs	BUSTY002	an `Option` of `{type parameter}`
+range_pattern.rs	BUSTY002	a range pattern is not implemented in this build
+negative_literal_pattern.rs	BUSTY002	the integer literal `- 1` is not implemented in this build
+iterator_fold_not_a_place.rs	BUSTY002	`fold` on a `Vec` that is not a place
 sync_rwlock_read_refused.rs	BUSTY002	a call to `RwLock::read`
 sync_rwlock_write_refused.rs	BUSTY002	a call to `RwLock::write`
