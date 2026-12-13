@@ -167,9 +167,12 @@ matching `rustc` byte for byte, the corpus is stale rather than the compiler wro
 `--write` used to exit 2 over it — a state only a person could clear, which happened three
 mornings in a row (`char_width_refused`, `debug_hex_refused`, `std_ffi_cstring`). The
 writer now promotes every such row itself: it rewrites the case's header (`kind = "pass"`,
-`stdout`/`exit` from rustc's own observation in that run, the `code` line gone), leaves the
-prose and the source untouched, and carries the case file in the same commit that raises
-`min_passed` over it. A row that stopped *matching* rustc is not promoted — that is a
+`stdout`/`exit` from rustc's own observation in that run, the `code` line gone), appends the
+row to `compiler/corpus/promotions.tsv`, leaves the prose and the source untouched, and
+carries the case *and* the record in the same commit that raises `min_passed` over it. A
+branch that outgrows a row flips the header itself and says why in its commit — it may not
+write the record, which is the writer's file precisely because two branches appending to one
+shared line conflict on GitHub whatever `.gitattributes` says. A row that stopped *matching* rustc is not promoted — that is a
 mismatch for a person — and a row whose rustc arm did not run is left alone.
 
 **The tree the writer is handed is its input, not its claim.** A landing may add a corpus
