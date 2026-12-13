@@ -205,6 +205,19 @@ fn pat_matches(pattern: &PatTree, value: LenVal, env: &mut Env) -> Result<bool, 
             (ExprKind::Bool(want), LenVal::Bool(have)) => Ok(*want == have),
             _ => Err(LenMiss::Refused("a pattern this evaluation cannot compare".to_owned())),
         },
+        // An or-pattern selects the value when one of its alternatives does, and
+        // only the alternative that matched binds anything: a trial run per
+        // alternative keeps the bindings of the ones that did not match out.
+        PatTree::Or { alternatives, .. } => {
+            for alternative in alternatives {
+                let mut attempt = env.clone();
+                if pat_matches(alternative, value, &mut attempt)? {
+                    *env = attempt;
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
         other => Err(LenMiss::Refused(format!(
             "the pattern `{other:?}` in a `const fn` this build evaluates"
         ))),

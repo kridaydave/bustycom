@@ -45,6 +45,11 @@ pub enum BuiltinKind {
     /// separate allocation the std runtime makes. The value owns those nodes,
     /// which is why the kind exists: the end of a binding's scope is where they go.
     LinkedList,
+    /// `std::collections::VecDeque`: a ring a runtime owns, reached through the
+    /// compiler's own methods as `BTreeMap` is. Order — front to back — is the
+    /// whole contract, so the ring's wrap is the runtime's business and this
+    /// build's business is that every method reads it in logical order.
+    VecDeque,
 }
 
 /// One standard library type, template or instantiation. An instance carries the
@@ -470,6 +475,27 @@ pub enum Intrinsic {
     BTreeSetRemove,
     /// `BTreeSet::clear()`: the table keeps its buffer and forgets its length.
     BTreeClear,
+    /// `VecDeque::new`/`with_capacity`: the ring's block, from the C runtime.
+    /// The element's width and the initial capacity are the compiler's
+    /// arguments, since the runtime cannot read a type.
+    DequeNew,
+    /// `VecDeque::push_back(v)`: the element appended at the logical back.
+    DequePushBack,
+    /// `VecDeque::push_front(v)`: the element prepended at the logical front.
+    DequePushFront,
+    /// `VecDeque::pop_back()`: 1 and the element written out when there was one.
+    DequePopBack,
+    /// `VecDeque::pop_front()`: 1 and the element written out when there was one.
+    DequePopFront,
+    /// `VecDeque::clear()`: the length back to zero, the slots kept.
+    DequeClear,
+    /// `VecDeque::reserve(n)`: room for `n` more than the length.
+    DequeReserve,
+    /// `VecDeque::len()`.
+    DequeLen,
+    /// The element's address at the `i`th position in front-to-back order, or
+    /// null past the end.
+    DequeAt,
 }
 
 impl Intrinsic {
@@ -493,10 +519,27 @@ impl Intrinsic {
         )
     }
 
+    /// `VecDeque`'s runtime entry points, which is what decides whether a module
+    /// declares the ring's functions.
+    pub fn is_deque(self) -> bool {
+        matches!(
+            self,
+            Intrinsic::DequeNew
+                | Intrinsic::DequePushBack
+                | Intrinsic::DequePushFront
+                | Intrinsic::DequePopBack
+                | Intrinsic::DequePopFront
+                | Intrinsic::DequeClear
+                | Intrinsic::DequeReserve
+                | Intrinsic::DequeLen
+                | Intrinsic::DequeAt
+        )
+    }
+
     /// Whether this intrinsic is served by the C std runtime (`std_runtime.c`)
     /// rather than by code the module emits itself.
     pub fn is_std_runtime(self) -> bool {
-        matches!(self, Intrinsic::StrReplace | Intrinsic::CatchSet) || self.is_btree()
+        matches!(self, Intrinsic::StrReplace | Intrinsic::CatchSet) || self.is_btree() || self.is_deque()
     }
 
     /// The id a def row and a MIR callee carry.
@@ -1003,6 +1046,7 @@ pub enum ElemTy {
     /// body reaches MIR.
     IntVar(u32),
     FloatVar(u32),
+    GenVar(u32),
     /// An associated type as an element: `Option<Self::Item>` in a trait
     /// signature (`Iterator::next`), by its projection row. It exists only in
     /// templates; instantiation substitutes the binding (or the `OptRef` it
@@ -1013,15 +1057,6 @@ pub enum ElemTy {
     /// exists only in templates; instantiation substitutes the argument, so a
     /// settled `Ty::Option` never carries one.
     Param(u32),
-    /// An open generic argument as an element: what `Vec<T>` becomes at a call
-    /// whose argument types have not been read yet, the same way [`Ty::Param`]
-    /// becomes [`Ty::GenVar`] outside a container. A container holds its element
-    /// by `ElemTy`, which had no open form, so a parameter in an element slot had
-    /// nowhere to go and the slot stayed unsubstituted — every generic call over
-    /// a `Vec`, an array, a slice or a `Option` refused its argument as
-    /// `{type parameter}`. The variable is the checker's (it indexes the same
-    /// `generic` table [`Ty::GenVar`] does) and unification binds it there.
-    GenVar(u32),
 }
 
 impl ElemTy {
@@ -1040,6 +1075,10 @@ impl ElemTy {
             Ty::FloatVar(index) => Some(ElemTy::FloatVar(index)),
             Ty::Assoc(index) => Some(ElemTy::Assoc(index)),
             Ty::Param(index) => Some(ElemTy::Param(index)),
+            // An open generic argument, as an element: the call site's `Vec<T>`
+            // before anything has settled `T`. The checker binds it the way it
+            // binds [`Ty::GenVar`], and finalisation replaces it with the argument
+            // it settled on.
             Ty::GenVar(index) => Some(ElemTy::GenVar(index)),
             _ => None,
         }
@@ -1057,9 +1096,9 @@ impl ElemTy {
             ElemTy::Bytes => Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false },
             ElemTy::IntVar(index) => Ty::IntVar(index),
             ElemTy::FloatVar(index) => Ty::FloatVar(index),
+            ElemTy::GenVar(index) => Ty::GenVar(index),
             ElemTy::Assoc(index) => Ty::Assoc(index),
             ElemTy::Param(index) => Ty::Param(index),
-            ElemTy::GenVar(index) => Ty::GenVar(index),
         }
     }
 

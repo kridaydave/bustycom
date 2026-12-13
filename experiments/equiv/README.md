@@ -22,13 +22,24 @@ pass.
 
 | suite | cases | what equality means |
 |---|---|---|
-| `object` | `crates/*.rs` × `-Copt-level=0,3` | the emitted object file is byte-identical |
+| `object` | `crates/*.rs` × `-Copt-level=0,3` | the emitted object file is byte-identical, or the case is `unavailable` and the gate fails on it |
 | `diag` | `diagnostics/*.rs`, one per error class | level, code, message and every span's line **and column** are identical after paths are normalised |
 | `ui` | `--ui-count` files from rustc's `tests/ui/typeck` at the reference tag | every diagnostic is identical, and the file's `//~ ERROR` annotations are reproduced |
 
 The object suite compiles with `--crate-type=lib --emit=obj -Ccodegen-units=1
 -Cmetadata=equiv --cap-lints=allow`, so the only variables are the compiler and
-the optimisation level. When an object differs, the harness emits LLVM IR from
+the optimisation level.
+
+A row of the object suite has one of three verdicts: `identical`, `differing`, or
+`unavailable`. A comparison needs an object from **both** compilers; a case where
+either side produced none is `unavailable`, names the side and the refusal, and is
+neither a match nor a difference — the gate fails and lists the case by name. A
+refusal is a wall in this build (a case for the conformance corpus and the wall
+census) or a broken fixture, and no codegen claim can be made from it. The
+fixtures themselves avoid constructs the build refuses, each of them named in the
+commented header of the file that had to drop one.
+
+When an object differs, the harness emits LLVM IR from
 both compilers and compares it up to symbol and SSA naming (metadata
 attachments, attribute-group ids, mangled names and local names are folded), and
 says which of the two happened:
@@ -36,6 +47,10 @@ says which of the two happened:
 - *IR identical up to naming* — the difference is names, attributes or metadata.
 - *IR differs* — the machine code differs, and the first differing function and
   line are named.
+
+A compiler that cannot emit IR at all (`--emit=llvm-ir` is a wall in this build)
+leaves its differences unexplained, and the row says which compiler produced no
+IR rather than blaming both.
 
 Neither is tolerated automatically. A difference passes only when
 `known-differences.json` names its cause for that case:
