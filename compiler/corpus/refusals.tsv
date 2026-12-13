@@ -240,4 +240,5 @@ ref_mut_str.rs	BUSTY002	a `&mut str`
 for_mut_ref_container.rs	BUSTY002	a `for` loop over a `&mut [T]`
 int128_spec.rs	BUSTY002	a placeholder's flags on a 128-bit integer
 float_f32_out_of_range.rs	BUSTY003	literal out of range for `f32`
+path_file_name_temporary.rs	BUSTY002	a temporary path
 higher_ranked_one_lifetime.rs	BUSTY002	higher-ranked bound whose type is implemented for one lifetime only

@@ -114,13 +114,12 @@ const UNIMPLEMENTED_COMMAND_METHODS: [&str; 5] = [
 /// the reader no such method exists on a type that has it in rustc's library: a
 /// call to one is `BUSTY002`, "not built yet", which is what a build system reads
 /// as a gap rather than a mistake.
-const UNIMPLEMENTED_TEXT_METHODS: [&str; 19] = [
+const UNIMPLEMENTED_TEXT_METHODS: [&str; 18] = [
     "as_os_str",
     "to_path_buf",
     "components",
     "iter",
     "ancestors",
-    "file_stem",
     "set_extension",
     "with_file_name",
     "push",
@@ -9210,6 +9209,25 @@ self.is_place(base)
         }
     }
 
+    /// The place a receiver's own text lives in, for a view that borrows it: a
+    /// binding, a read of one, a borrow already taken — each stepped through the
+    /// receiver's reference so the view starts at the text. `None` is a receiver
+    /// with no place at all, a temporary, which nothing may borrow.
+    fn receiver_place(&self, receiver: &TExpr) -> Option<TPlace> {
+        let step = |mut place: TPlace| {
+            if matches!(self.representative(receiver.ty), Ty::Ref { .. }) {
+                place.projections.push(TProjection::Deref);
+            }
+            place
+        };
+        match &receiver.kind {
+            TExprKind::Local(local) => Some(step(TPlace { local: *local, projections: Vec::new() })),
+            TExprKind::Read { place } => Some(step(place.clone())),
+            TExprKind::Borrow { place, .. } => Some(place.clone()),
+            _ => None,
+        }
+    }
+
     /// Whether `ty` is a reference to a text type or to a `String`: the `RefTo`
     /// row a written `&s` has, whose pointee is the string the view reads.
     fn is_text_ref(&self, ty: Ty) -> bool {
@@ -11088,6 +11106,29 @@ self.is_place(base)
             let text = self.check_method_call(receiver, "as_str", name_span, &[], &[], span, Some(Ty::Str))?;
             return Ok(TExpr { ty: Ty::String, span, kind: TExprKind::StrToString(Box::new(text)) });
         }
+        // `Path::file_name` / `extension` / `file_stem` answer a view of the
+        // path's own text — `Option<&str>` here, rustc's `Option<&OsStr>` — so a
+        // receiver with no place of its own has nothing to borrow from: the view
+        // would point into a path the statement drops, which is rustc's E0716.
+        // Refused by name, with the reason, rather than compiled into a dangling
+        // borrow; this build checks no lifetimes, so the shapes rustc's temporary
+        // rule would still allow are refused with it — the rule
+        // `CString::as_bytes` already follows for its own view.
+        if matches!(name, "file_name" | "extension" | "file_stem")
+            && args.is_empty()
+            && self
+                .store
+                .prelude
+                .is_some_and(|prelude| matches!(base_ty, Ty::Adt(def) if def == prelude.path || def == prelude.path_buf))
+            && self.receiver_place(&receiver_expr).is_none()
+        {
+            refusal(
+                self.diags,
+                span,
+                &format!("a `{name}` of a temporary path (the answer borrows the path's own text, and a temporary path is dropped at the end of the statement)"),
+            );
+            return Err(());
+        }
         // `as_os_str` on an `OsString`, a `Path` or a `PathBuf`: rustc's
         // `Deref` answer (`&OsStr`), which this build does not declare. All
         // four text types have one layout — a single `String` — so the
@@ -11099,25 +11140,7 @@ self.is_place(base)
         if name == "as_os_str" && args.is_empty() {
             if let Some(prelude) = self.store.prelude {
                 if matches!(base_ty, Ty::Adt(def) if def == prelude.os_string || def == prelude.path || def == prelude.path_buf) {
-                    let place = match &receiver_expr.kind {
-                        TExprKind::Local(local) => {
-                            let mut place = TPlace { local: *local, projections: Vec::new() };
-                            if matches!(self.representative(receiver_expr.ty), Ty::Ref { .. }) {
-                                place.projections.push(TProjection::Deref);
-                            }
-                            Some(place)
-                        }
-                        TExprKind::Read { place } => {
-                            let mut place = place.clone();
-                            if matches!(self.representative(receiver_expr.ty), Ty::Ref { .. }) {
-                                place.projections.push(TProjection::Deref);
-                            }
-                            Some(place)
-                        }
-                        TExprKind::Borrow { place, .. } => Some(place.clone()),
-                        _ => None,
-                    };
-                    if let Some(place) = place {
+                    if let Some(place) = self.receiver_place(&receiver_expr) {
                         let borrowed = Ty::Ref { def: prelude.os_str, mutable: false };
                         let ty = self.expect(span, borrowed, expected)?;
                         return Ok(TExpr { ty, span, kind: TExprKind::Borrow { place, mutable: false } });
@@ -11782,6 +11805,17 @@ self.is_place(base)
                 if let ("to_string", 0) = (name, args.len()) {
                     return Ok(TExpr { ty: Ty::String, span, kind: TExprKind::StrToString(Box::new(receiver_expr)) });
 
+                }
+                // `to_str` on a `&str`: this build spells a borrowed OS name as a
+                // `&str` — `Path::file_name`, `extension` and `file_stem`, where
+                // rustc answers `&OsStr` — so the `name.to_str()` a build script
+                // writes for rustc's sake reads the same bytes here, and copies
+                // nothing. rustc has no such method on `str`, and nothing else in
+                // this build does: it is the one spelling that lets a single
+                // source be compiled by both compilers and print the same table.
+                if let ("to_str", 0) = (name, args.len()) {
+                    let ty = self.expect(span, Ty::Option { elem: ElemTy::Str }, expected)?;
+                    return Ok(TExpr { ty, span, kind: TExprKind::Some(Box::new(receiver_expr)) });
                 }
                 if let ("parse", 0) = (name, args.len()) {
                     let Some(prelude) = self.store.prelude else { return Err(()) };

@@ -20,6 +20,10 @@ fn text(label: &str, value: Option<&str>) {
     }
 }
 
+// rustc's three answer `Option<&OsStr>`, borrowed from the path; this build's
+// answer `Option<&str>`, a view into the same text. Both hand the caller a value
+// that outlives the statement that made it, which is what a build script reading
+// `name.to_str()` out of a `PathBuf` field depends on.
 fn name_of(path: &Path) -> Option<&str> {
     match path.file_name() {
         Some(v) => v.to_str(),
@@ -34,6 +38,13 @@ fn ext_of(path: &Path) -> Option<&str> {
     }
 }
 
+fn stem_of(path: &Path) -> Option<&str> {
+    match path.file_stem() {
+        Some(v) => v.to_str(),
+        None => None,
+    }
+}
+
 fn row(source: &str) {
     let path = Path::new(source);
     println!("--- {:?}", source);
@@ -43,6 +54,7 @@ fn row(source: &str) {
     }
     text("name", name_of(&path));
     text("ext", ext_of(&path));
+    text("stem", stem_of(&path));
     println!("join={}", path.join("tail").display());
     println!("joinabs={}", path.join("/abs").display());
     println!("joinempty={}", path.join("").display());
@@ -126,6 +138,24 @@ fn main() {
     }
     println!("same-path={}", PathBuf::from("a/b") == PathBuf::from("a/b"));
     println!("differ-path={}", PathBuf::from("a/b") == PathBuf::from("a/c"));
+    match buf.file_stem() {
+        Some(stem) => text("buf-stem", stem.to_str()),
+        None => text("buf-stem", None),
+    }
+
+    // A view held across the statements after it, with two allocations in
+    // between: an answer that copied the name is dropped at the end of the
+    // statement that made it, and what `held` prints is then whatever reused the
+    // block the copy was freed from.
+    let held_path = Path::new("out/deps/libprobe.rlib");
+    let held = match held_path.file_name() {
+        Some(name) => name.to_str().unwrap_or("<not-utf8>"),
+        None => "<none>",
+    };
+    let mut noise = String::from("0123456789abcdef0123456789abcdef");
+    noise.push_str("0123456789abcdef0123456789abcdef");
+    println!("held={}", held);
+    println!("noise-len={}", noise.len());
 
     // `Stdio` on a `Command`: a probe over the compiler is `stderr(Stdio::null())`
     // and `status()`, and the captured form is `output()` over a pipe.
