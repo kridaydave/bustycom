@@ -2859,7 +2859,7 @@ impl Session {
                     // diagnostic object. It used to go out as a bare line of text,
                     // which is what a caller parsing this stream chokes on.
                     let summary = format!("aborting due to {} previous error(s)", self.diags.errors());
-                    let d = busty_diag::Diagnostic { level: busty_diag::Level::Error, code: None, labels: Vec::new(), message: summary.clone() };
+                    let d = busty_diag::Diagnostic { level: busty_diag::Level::Error, code: None, labels: Vec::new(), message: summary.clone(), notes: Vec::new() };
                     let rendered = format!("error: {summary}\n");
                     busty_diag::write_json_located(&mut out, &d, Some(&rendered), &|span| self.locate(span))?;
                 }
@@ -7543,11 +7543,10 @@ mod tests {
 
     /// `#[diagnostic::on_unimplemented(...)]` is the attribute serde_core writes on
     /// every trait it declares, and it is read here rather than refused: the text a
-    /// failed bound prints decides nothing about the program, and this build checks
-    /// trait-bound failure with its own text rather than the payload's, so the
-    /// message is carried and not applied — said out loud, since an accepted
-    /// attribute that is silently dropped is a weaker diagnostic and this build
-    /// does not do that in silence.
+    /// failed bound prints decides nothing about the program, so it is accepted
+    /// *and applied* — the failure site prints its message instead of the generic
+    /// sentence — and said out loud, since an attribute that changes a diagnostic
+    /// is a change a reader should be able to find in the output.
     ///
     /// What must NOT be accepted is an attribute this build cannot read: a member of
     /// the `diagnostic` namespace it has never heard of, a payload outside the
@@ -7587,7 +7586,7 @@ mod tests {
         assert_eq!(accepted.len(), 1, "{:?}", s.diags.items());
         assert_eq!(accepted[0].level, busty_diag::Level::Warning, "{}", accepted[0].message);
         assert!(accepted[0].message.contains("`Greet`"), "the first carrier is named: {}", accepted[0].message);
-        assert!(accepted[0].message.contains("read and not applied"), "{}", accepted[0].message);
+        assert!(accepted[0].message.contains("is applied"), "{}", accepted[0].message);
 
         for (source, phrase) in [
             ("#[diagnostic::frobnicate]\npub trait T { }\n", "the `diagnostic` namespace"),
@@ -7614,6 +7613,61 @@ mod tests {
                 first.message
             );
         }
+    }
+
+    /// The attribute's payload is what a *failed bound* prints, which is the half of
+    /// `#[diagnostic::on_unimplemented(...)]` serde_core asks for: its traits are
+    /// never implemented by a user's type by accident, and the message says what
+    /// the trait wanted rather than the compiler's generic sentence.
+    ///
+    /// What is pinned here is the substitution, not the code: the program is
+    /// `E0277` before and after (a trait bound is still a trait bound), and its
+    /// `message`, `label` and each `note` are the declaration's own text with
+    /// `{Self}` and a declared parameter filled. A payload whose placeholder names
+    /// nothing the instantiation has falls back to the generic sentence rather than
+    /// printing a brace.
+    #[test]
+    fn a_failed_bound_prints_the_traits_own_on_unimplemented_text() {
+        let source = concat!(
+            "#[diagnostic::on_unimplemented(\n",
+            "    message = \"`{Self}` cannot carry a `{K}`\",\n",
+            "    label = \"`{Self}` is not a carrier for `{K}`\",\n",
+            "    note = \"a `{{literal}}` brace survives, and `{Self}` is filled\",\n",
+            ")]\n",
+            "pub trait Carrier<K> { fn carry(&self) -> u8; }\n",
+            "pub struct Slot { pub n: u64 }\n",
+            "fn put<K, C: Carrier<K>>(c: C) -> u8 { c.carry() }\n",
+            "fn main() { println!(\"{}\", put::<u64, Slot>(Slot { n: 1 })); }\n",
+        );
+        let path = write_crate(source);
+        let inv = inv_for(&path, "");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Failure, "{:?}", s.diags.items());
+        let first = first_error(&s);
+        assert_eq!(first.code, Some(Code::TRAIT_NOT_IMPLEMENTED), "{:?}", s.diags.items());
+        assert_eq!(first.message, "`Slot` cannot carry a `u64`", "{:?}", s.diags.items());
+        assert_eq!(first.labels.first().map(|label| label.message.as_str()), Some("`Slot` is not a carrier for `u64`"));
+        assert_eq!(first.notes, vec!["a `{literal}` brace survives, and `Slot` is filled".to_owned()]);
+
+        // A trait with the attribute and a bound that holds prints nothing at all:
+        // the payload is text, and text decides no program.
+        let satisfied = concat!(
+            "#[diagnostic::on_unimplemented(message = \"`{Self}` cannot carry a `{K}`\")]\n",
+            "pub trait Carrier<K> { fn carry(&self) -> u8; }\n",
+            "pub struct Slot { pub n: u64 }\n",
+            "impl Carrier<u64> for Slot { fn carry(&self) -> u8 { 3 } }\n",
+            "fn put<K, C: Carrier<K>>(c: C) -> u8 { c.carry() }\n",
+            "fn main() { println!(\"{}\", put::<u64, Slot>(Slot { n: 1 })); }\n",
+        );
+        let path = write_crate(satisfied);
+        let inv = inv_for(&path, "");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
+        assert!(
+            s.diags.items().iter().all(|d| d.level == busty_diag::Level::Warning),
+            "the payload is text and prints nothing when the bound holds: {:?}",
+            s.diags.items()
+        );
     }
 
     /// A `#[cfg]` decides whether an item exists, so it is *evaluated* here — from

@@ -488,15 +488,20 @@ pub struct Diagnostic {
     pub code: Option<Code>,
     pub message: String,
     pub labels: Vec<Label>,
+    /// The `= note: …` lines below it, in the order they were written. rustc's
+    /// own children: an attribute that says what a failed bound prints
+    /// (`#[diagnostic::on_unimplemented]`) carries them, and a diagnostic with
+    /// none is rendered exactly as before.
+    pub notes: Vec<String>,
 }
 
 impl Diagnostic {
     pub fn error(code: Code, span: Span, message: impl Into<String>) -> Diagnostic {
-        Diagnostic { level: Level::Error, code: Some(code), message: message.into(), labels: vec![Label { span, message: String::new() }] }
+        Diagnostic { level: Level::Error, code: Some(code), message: message.into(), labels: vec![Label { span, message: String::new() }], notes: Vec::new() }
     }
 
     pub fn warning(code: Option<Code>, span: Span, message: impl Into<String>) -> Diagnostic {
-        Diagnostic { level: Level::Warning, code, message: message.into(), labels: vec![Label { span, message: String::new() }] }
+        Diagnostic { level: Level::Warning, code, message: message.into(), labels: vec![Label { span, message: String::new() }], notes: Vec::new() }
     }
 }
 
@@ -649,7 +654,16 @@ pub fn write_json_located(
             opt_str(&label.message)
         );
     }
-    json.push_str("],\"children\":[],\"rendered\":");
+    json.push_str("],\"children\":[");
+    for (i, note) in d.notes.iter().enumerate() {
+        if i > 0 {
+            json.push(',');
+        }
+        json.push_str("{\"message\":");
+        push_str(&mut json, note);
+        json.push_str(",\"code\":null,\"level\":\"note\",\"spans\":[],\"children\":[],\"rendered\":null}");
+    }
+    json.push_str("],\"rendered\":");
     match rendered {
         Some(text) => push_str(&mut json, text),
         None => json.push_str("null"),
@@ -692,9 +706,26 @@ fn push_str(out: &mut String, s: &str) {
 /// the file, line and column it stopped at. A diagnostic with no place in a file
 /// gets no arrow, because a span nothing can open is not a location.
 pub fn render_located(d: &Diagnostic, at: &Located) -> String {
-    let mut s = render_human(d, None);
+    let mut s = String::new();
+    let _ = write!(s, "{}", d.level.as_str());
+    if let Some(Code(c)) = d.code {
+        let _ = write!(s, "[{c}]");
+    }
+    let _ = writeln!(s, ": {}", d.message);
     if !at.file_name.is_empty() {
         let _ = write!(s, " --> {}:{}:{}\n", at.file_name, at.line_start, at.column_start);
+    }
+    // The primary label's text, when one carried: this build prints no source
+    // snippet to put a caret under, so the text a label would sit beside is named
+    // instead of dropped. `#[diagnostic::on_unimplemented(label = …)]` is where one
+    // comes from.
+    if let Some(label) = d.labels.first() {
+        if !label.message.is_empty() {
+            let _ = writeln!(s, "  = label: {}", label.message);
+        }
+    }
+    for note in &d.notes {
+        let _ = writeln!(s, "  = note: {note}");
     }
     s
 }
@@ -708,6 +739,9 @@ pub fn render_human(d: &Diagnostic, file_text: Option<&str>) -> String {
     let _ = writeln!(s, ": {}", d.message);
     if let (Some(label), Some(_text)) = (d.labels.first(), file_text) {
         let _ = writeln!(s, "  --> file {} bytes {}..{}", label.span.file.0, label.span.lo, label.span.hi());
+    }
+    for note in &d.notes {
+        let _ = writeln!(s, "  = note: {note}");
     }
     s
 }

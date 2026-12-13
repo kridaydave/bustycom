@@ -1106,8 +1106,10 @@ because they are runtime behaviour this layer deliberately does not implement:
   message = …, label = …, note = …)]`: on a trait declaration its payload is read,
   decoded and validated against that trait's own parameters — every `{…}` is `Self`
   or one of them, `{{`/`}}` are literal braces, no positional argument or format
-  specifier — and it is **not applied**, because this build prints its own text for
-  a failed trait bound. A member of the `diagnostic` namespace that is not that
+  specifier — and it is **applied**: a bound on that trait that fails prints its
+  `message` with `{Self}` and each declared parameter filled, its `label` as the
+  primary label and each `note` below, where a trait without one prints this
+  build's generic sentence. A member of the `diagnostic` namespace that is not that
   attribute, a payload outside the grammar, the attribute on an item that is not a
   trait, and the bare `#[diagnostic]` are each refused by name under `BUSTY002`
   where rustc only warns and compiles. `use core::…` and `use std::…` resolve against the modules the
