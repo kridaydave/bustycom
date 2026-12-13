@@ -4164,6 +4164,11 @@ impl<'a> Checker<'a> {
             // `first(&v)` reporting a type error against `&[{generic}]` where the
             // wall is the inference itself.
             Ty::Vec { elem } | Ty::Slice { elem, .. } | Ty::Array { elem, .. } | Ty::Option { elem } => {
+                // `GenVar` joins `Param`: a signature's generic element reaching a
+                // call unsettled can be either, and both are the same wall — a
+                // shape this build does not infer. **Stopgap:** the arm goes when
+                // the PR that makes `first(&v)` compile lands, because then there
+                // is no unsettled element to name.
                 matches!(elem, ElemTy::Param(_) | ElemTy::GenVar(_))
             }
             Ty::RefTo { pointee, .. } => {
