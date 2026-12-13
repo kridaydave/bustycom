@@ -7294,12 +7294,22 @@ pub fn register(
                     continue;
                 }
             };
-            let Some(found) = res.trait_path(store, *module, name) else {
-                if marker_bound(name) {
+            let found = match res.trait_path(store, *module, name) {
+                Some(def) => def,
+                None if marker_bound(name) => continue,
+                // A prelude trait that no `impl` or import has materialised yet gets
+                // its row here, exactly as it does in a parameter's bound: the
+                // supertraits are resolved before any body is, and `zmij`'s
+                // `trait UInt: Copy + From<u8> + … + PartialOrd + Into<u64>` names
+                // four the crate never imports because rustc's prelude does.
+                None if materialisable_builtin_bound(name) => {
+                    let bare = name.rsplit("::").next().unwrap_or(name.as_str());
+                    ensure_builtin_trait(store, &mut res, bare)
+                }
+                None => {
+                    diags.error(Code::TRAIT_NOT_FOUND, t.name_span, format!("cannot find trait `{name}` in this scope"));
                     continue;
                 }
-                diags.error(Code::TRAIT_NOT_FOUND, t.name_span, format!("cannot find trait `{name}` in this scope"));
-                continue;
             };
             let mut concrete: Vec<Ty> = Vec::with_capacity(written.len());
             let mut read = true;
