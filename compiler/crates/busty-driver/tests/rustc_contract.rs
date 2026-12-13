@@ -814,3 +814,50 @@ fn include_str_refuses_non_utf8() {
     assert!(text.contains("not valid UTF-8"), "the reason names the encoding: {text}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `main` may return `Result<(), E>`, and what a caller sees is rustc's
+/// `Termination for Result`: the `Ok(())` body exits 0, the `Err` body prints
+/// `Error: {err:?}` on stderr and exits 1.
+///
+/// Every expectation here was read off a rustc 1.99 build of the same program —
+/// `fn main() -> Result<(), String> { Err("x".to_string()) }` prints exactly
+/// `Error: "x"\n` and exits 1 — because the exit status is a value a program's
+/// caller reads, and an `Ok` that exited 1 (or an `Err` that exited 101, a panic's
+/// status) would be a wrong value with the right-looking words.
+#[test]
+fn main_returning_a_result_prints_the_err_and_exits_one() {
+    let dir = scratch("main-result");
+    let build = |name: &str, source: &str| {
+        std::fs::write(dir.join(format!("{name}.rs")), source).expect("a source file");
+        let output = Command::new(bustc())
+            .current_dir(&dir)
+            .args(["--crate-name", name, "--edition=2024", "--crate-type", "bin", "--emit=link", "-o"])
+            .arg(name)
+            .arg(format!("{name}.rs"))
+            .output()
+            .expect("bustc runs");
+        assert_eq!(output.status.code(), Some(0), "{name} builds: {}", String::from_utf8_lossy(&output.stderr));
+        Command::new(dir.join(name)).output().expect("the produced binary runs")
+    };
+
+    let ok = build("res_ok", "fn main() -> Result<(), String> {\n    println!(\"ran\");\n    Ok(())\n}\n");
+    assert_eq!((ok.status.code(), &ok.stdout, &ok.stderr), (Some(0), &b"ran\n".to_vec(), &Vec::new()), "an `Ok(())` body exits 0");
+
+    let err = build("res_err", "fn main() -> Result<(), String> {\n    Err(\"x\".to_string())\n}\n");
+    assert_eq!(err.status.code(), Some(1), "an `Err` body exits 1");
+    assert_eq!(String::from_utf8_lossy(&err.stderr), "Error: \"x\"\n", "rustc's own line, on stderr");
+    assert!(err.stdout.is_empty(), "and nothing on stdout");
+
+    // The body is still checked against the declared `Result`, so an early
+    // `return Err(..)` and a `?` are the same two paths they are in any function.
+    let early = build(
+        "res_early",
+        "fn step(n: i64) -> Result<i64, String> {\n    if n < 0 {\n        return Err(\"negative\".to_string());\n    }\n    Ok(n * 2)\n}\n\nfn main() -> Result<(), String> {\n    println!(\"{}\", step(4)?);\n    if 1 > 2 {\n        return Err(\"unreachable\".to_string());\n    }\n    step(-1)?;\n    Ok(())\n}\n",
+    );
+    assert_eq!(early.status.code(), Some(1), "the `?` that met the `Err` exits 1");
+    assert_eq!(String::from_utf8_lossy(&early.stdout), "8\n");
+    assert_eq!(String::from_utf8_lossy(&early.stderr), "Error: \"negative\"\n");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

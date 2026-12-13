@@ -310,7 +310,14 @@ DOC_LIB = (
     "/// A space-separated compile failure.\n"
     "/// ```rust compile_fail\n/// let x: i64 = \"not an integer\";\n/// ```\n\n"
     "/// A space-separated ignore.\n"
-    "/// ```rust ignore\n/// assert!(false);\n/// ```\n"
+    "/// ```rust ignore\n/// assert!(false);\n/// ```\n\n"
+
+    # `main` may return `Result<(), E>`; the `Ok` arm is the exit status 0. The
+    # `Err` arm prints `Error: {err:?}` and exits 1 — a failing fence, which this
+    # fixture cannot hold and `rustc_contract`'s `main_returning_a_result` pins.
+    "/// A `main` returning `Result<(), E>`, which rustdoc runs.\n"
+    "/// ```\n/// fn main() -> Result<(), String> {\n"
+    "///     println!(\"result main\");\n///     Ok(())\n/// }\n/// ```\n"
     "pub fn add(a: i64, b: i64) -> i64 {\n    a + b\n}\n\n"
     "#[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() {\n"
     "        assert_eq!(super::add(1, 1), 2);\n    }\n}\n"

@@ -2347,6 +2347,28 @@ struct CaptureAccess {
     by_ref: bool,
 }
 
+/// Whether `main` may end by returning this type.
+///
+/// rustc's rule is `impl<T: Termination, E: Debug> Termination for Result<T, E>`;
+/// this build has no `Termination` trait, so it implements the one arm a program
+/// actually writes — `Result<(), E>` — and the runtime prints `Error: {err:?}` on
+/// stderr and exits 1, as rustc's does. Everything else is E0277, including a
+/// `Result` of a user type that happens to be called `Result` and a `Result<i32,
+/// _>`, whose `T` is not `()`.
+pub fn terminates(res: &Resolution, ty: Ty) -> bool {
+    let Ty::Adt(def) = ty else { return false };
+    // The template, not the instance: `Result<(), String>` is an instantiation the
+    // resolver made, and the question is which type it is an instance *of*.
+    let template = res.instance(def).map_or(def, |row| row.template);
+    if res.builtins.std_result != Some(template) {
+        return false;
+    }
+    match res.inst_args(ty) {
+        Some(args) => args.len() == 2 && args[0] == Ty::Unit,
+        None => false,
+    }
+}
+
 /// Check one body against the complete registration. Returns `None` when the body
 /// is not checkable, with a coded diagnostic: a deferral is an error, never an
 /// acceptance.
@@ -2423,7 +2445,7 @@ pub fn check_body(
     }
 
     // `main`'s shape is rustc's, with rustc's codes: parameters are E0580 and a
-    // return type that is not `()` is E0277.
+    // return type that is neither `()` nor `Result<(), E>` is E0277.
     if res.main == Some(row.owner) {
         if !sig.params.is_empty() {
             diags.error(
@@ -2433,11 +2455,11 @@ pub fn check_body(
             );
             return None;
         }
-        if sig.ret != Ty::Unit {
+        if sig.ret != Ty::Unit && !terminates(res, sig.ret) {
             diags.error(
                 Code::INVALID_MAIN_RETURN,
                 item_span,
-                format!("`main` has invalid return type `{}`: `main` can only return `()` in this build", res.ty_name(sig.ret)),
+                format!("`main` has invalid return type `{}`: `main` can only return `()`, or a `Result<(), E>`", res.ty_name(sig.ret)),
             );
             return None;
         }

@@ -38,7 +38,8 @@ use busty_mono::InstanceIndex;
 use busty_span::{FileId, Footprint, SourceMap, Span};
 use busty_store::{def_kind, def_sig, hir_kind, BodyData, Counts, DefId, DefRow, ElemTy, HirNode, Store, Ty};
 use busty_syntax::{
-    BodyTree, Derive, Expand, ExprKind, FmtExpr, Frontend, ItemData, ItemTree, LetPatStmt, LetStmt, StmtForm,
+    BodyTree, CallExpr, Derive, Expand, ExprKind, ExprTree, FmtExpr, Frontend, ItemData, ItemTree, LetPatStmt, LetStmt,
+    StmtForm, TySrc,
 };
 use busty_typeck::{build_coherence, check_body, check_item_const, ParamName};
 
@@ -3123,7 +3124,17 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // The standard surface is this compiler's source too, so it is outside the
         // census for the same reason the prelude is: the rows are about the crate.
         busty_syntax::census::pause();
-        let spliced = crate::prelude::splice(sources, &**frontend, diags, &mut parsed.items, &floor);
+        // A `main` returning `Result<(), E>` is compiled through
+        // `std::process::__main_terminate`, and a call the compiler writes is not in
+        // the text the demand scan reads. Keep `process` when the shape is written:
+        // a `Result` the crate declares itself is resolved as something else and
+        // refused by the checker, so an over-keep costs one fragment and never a
+        // resolution.
+        let keep: &[&str] = match declared_main_returns_result(&parsed.items) {
+            true => &["process"],
+            false => &[],
+        };
+        let spliced = crate::prelude::splice(sources, &**frontend, diags, &mut parsed.items, &floor, keep);
         busty_syntax::census::resume();
         match spliced {
             Some((file, asked)) => {
@@ -3139,6 +3150,14 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     s.stamps.stamp(Phase::Parse, &s.store, &s.preludes());
     if s.stop_at(StopBoundary::Parse) {
         return finish(s, inv, input_path.as_deref());
+    }
+
+    // `fn main() -> Result<(), E>` is compiled as the two items rustc's `Termination`
+    // is: the body under its declared `Result`, and a `main` that reports an `Err`
+    // and exits 1. Before hoisting and before registration, so the `main` the resolver
+    // marks as the entry point is the one that reports.
+    if !inv.test {
+        rewrite_main_result(s, &mut parsed.items);
     }
 
     // Items declared inside function bodies (`enum WordMode { … }` in heck's
@@ -6286,6 +6305,73 @@ fn lower_body(
     Some(body_id as usize)
 }
 
+/// Whether the crate root declares a `main` whose written return type is
+/// `Result<(), E>` — the arm of rustc's `Termination` this build lowers.
+///
+/// Asked of the *written* signature rather than of a resolved type, because it is
+/// asked at the splice: the module the checker's desugaring names has to be in the
+/// surface before registration runs. The checker asks the same question of the
+/// resolved type ([`busty_typeck::terminates`]), and a `Result` the crate declares
+/// itself is answered differently by the two — the syntax says yes, the resolved
+/// template says no, and the checker's answer is the one that decides.
+fn declared_main_returns_result(items: &[ItemTree]) -> bool {
+    items.iter().any(|item| match &item.data {
+        ItemData::Fn(f) => f.name == "main" && returns_result(&f.ret),
+        _ => false,
+    })
+}
+
+fn returns_result(ret: &TySrc) -> bool {
+    match ret {
+        // The last segment, so `std::result::Result<(), E>` counts as well as a
+        // bare `Result`: the path `std::result::Result` is one `App` whose name
+        // keeps the whole path, and the module it names is resolution's question.
+        TySrc::App { name, args } => name.rsplit("::").next() == Some("Result") && args.len() == 2 && args[0] == TySrc::Unit,
+        _ => false,
+    }
+}
+
+/// `fn main() -> Result<(), E>` as the Rust rustc's `Termination` is.
+///
+/// The item written as `main` becomes `__main_body`, keeping its body and its
+/// declared return type — so a `?` or a `return Err(..)` inside it is the ordinary
+/// function path — and a `main` is appended that hands that value to
+/// `std::process::__main_terminate`, which prints `Error: {err:?}` and exits 1 on an
+/// `Err`.
+///
+/// A second item rather than the wrapper written around the body in place, because a
+/// `return` in the body would then leave the wrapper behind: with the call wrapped
+/// inside `main`'s own body, `fn main() -> Result<(), String> { step(-1)?; Ok(()) }`
+/// exited 0 on the `Err` — measured — which is a wrong value in the one place a
+/// program's caller reads it.
+fn rewrite_main_result(s: &mut Session, items: &mut Vec<ItemTree>) {
+    let Some(main) = items.iter_mut().find_map(|item| match &mut item.data {
+        ItemData::Fn(f) if f.name == "main" && returns_result(&f.ret) => Some(f),
+        _ => None,
+    }) else {
+        return;
+    };
+    main.name = "__main_body".to_owned();
+    let text = "fn main() {\n    std::process::__main_terminate(__main_body());\n}\n";
+    busty_syntax::census::pause();
+    let spliced = match s.sources.add("<main>".to_owned(), text.to_owned()) {
+        Some(file) => s.frontend.parse_file(file, text, &mut s.diags),
+        None => None,
+    };
+    busty_syntax::census::resume();
+    match spliced {
+        Some(parsed) => items.extend(parsed.items),
+        // The wrapper is this compiler's own source: a `main` it cannot write is a
+        // defect here, and it is reported as one rather than compiled as a program
+        // that exits 0 on an `Err`.
+        None => s.diags.error(
+            Code::NOT_BUILT,
+            Span::DUMMY,
+            "the wrapper for a `main` returning `Result<(), E>` did not build",
+        ),
+    }
+}
+
 /// Re-read one stripped body slice, by default with the zero-`syn` fast parser.
 ///
 /// `BUSTY_BODY_PARSER=syn` forces the `syn` front end (escape hatch). Otherwise
@@ -7810,7 +7896,7 @@ mod tests {
         let file = s.sources.add("probe.rs".to_owned(), source.to_owned()).expect("one source");
         let mut parsed = s.frontend.parse_file(file, source, &mut s.diags).expect("the crate parses");
         let (_, demanded) =
-            crate::prelude::splice(&mut s.sources, &*s.frontend, &mut s.diags, &mut parsed.items, CORE_PRELUDE)
+            crate::prelude::splice(&mut s.sources, &*s.frontend, &mut s.diags, &mut parsed.items, CORE_PRELUDE, &[])
                 .expect("the prelude splices");
         lower(s, &mut parsed.items);
         let mut res = busty_resolve::register(

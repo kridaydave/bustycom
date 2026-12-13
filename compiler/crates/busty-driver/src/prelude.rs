@@ -2129,6 +2129,7 @@ pub mod std {
 "#),
     // process
         ("process", r#"    pub mod process {
+        use crate::core::fmt::Debug;
         use crate::std::ffi::OsString;
         use crate::std::io::Error;
         use crate::std::result::Result;
@@ -2272,6 +2273,25 @@ pub mod std {
         /// the caller's.
         pub fn exit(code: i32) -> ! {
             __busty_process_exit(code)
+        }
+
+        /// What a `main` returning `Result<(), E>` hands the process when it is an
+        /// `Err`: rustc's `Termination for Result<T, E>`, which prints
+        /// `Error: {err:?}` on stderr and exits 1, and hands back the `Ok` it was
+        /// given so the program's own exit status is the body's.
+        ///
+        /// The checker's desugaring names it — a `main` of that shape is compiled
+        /// as `__main_terminate(<body>)` — the way a `for` loop over a `Rev<I>`
+        /// names `Rev::into_inner`, so a crate whose `main` returns a `Result`
+        /// keeps this module even when its own text never says `process`.
+        pub fn __main_terminate<E: Debug>(value: Result<(), E>) -> Result<(), E> {
+            match value {
+                Result::Ok(_) => Ok(()),
+                Result::Err(err) => {
+                    eprintln!("Error: {:?}", err);
+                    exit(1)
+                }
+            }
         }
 
         fn __busty_process_exit(code: i32) {
@@ -2649,6 +2669,7 @@ pub fn splice(
     diags: &mut Diags,
     items: &mut Vec<ItemTree>,
     floor: &str,
+    keep: &[&str],
 ) -> Option<(busty_span::FileId, Vec<&'static str>)> {
     // Every module, for now: the demand set is the next landing's job, and this one
     // changes only where the text comes from. The assembled copy is dropped as soon
@@ -2672,6 +2693,17 @@ pub fn splice(
         // the floor dropped `sync` and failed every case's resolution.
         demanded_by(&words, floor)
     };
+    // A module the compiler's own desugaring names, rather than the crate's text:
+    // the only one today is `process`, which a `main` returning `Result<(), E>` is
+    // compiled through, and the word scan cannot see a call that is not written.
+    let mut demanded = demanded;
+    for module in keep {
+        if !demanded.contains(module) {
+            if let Some((name, _)) = FRAGMENTS.iter().find(|(name, _)| name == module) {
+                demanded.push(*name);
+            }
+        }
+    }
     let Some(file) = sources.add(FILE_NAME, "") else {
         diags.error(busty_diag::Code::UNSUPPORTED, busty_span::Span::DUMMY, "more than 65,535 source files");
         return None;
