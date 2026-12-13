@@ -2621,10 +2621,15 @@ fn names_module(body: &str, module: &str) -> bool {
 /// both halves of the `std::rc` surface: the `"rc"` fragment and the floor's
 /// `alloc::rc` re-export that names it, which must be spliced together or not at
 /// all — see `core_prelude`.
-pub fn names_rc(sources: &busty_span::SourceMap) -> bool {
-    let mut words: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    for held in sources.iter().filter(|held| !held.name.starts_with('<')) {
-        collect_words(&held.src, &mut words);
+///
+/// The caller hands in the crate's own files, by text: the scan is of what the
+/// program wrote, not of every file the source map holds. A file's *name* is not a
+/// crate, and the stdin root is named `<stdin>`, so a scan that skipped names
+/// starting with `<` read nothing at all for a crate piped in on standard input.
+pub fn names_rc<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
     }
     words.contains("Rc") || words.contains("Weak")
 }
@@ -3067,6 +3072,24 @@ mod tests {
         assert!(with.contains("pub struct Rc<T>"), "`rc` is in the demand list but its text did not splice");
         assert!(with.contains("pub struct Weak<T>"), "`rc` spliced without `Weak`");
         assert!(with.len() > without.len());
+    }
+
+    /// The two halves of the `std::rc` decision — the `"rc"` fragment and the
+    /// floor's `alloc::rc` re-export — are answered by one scan of what the crate
+    /// wrote. Asked by text and not by file name: the stdin root is `<stdin>`, so a
+    /// scan that filtered names read nothing at all for a crate piped in, and `Rc`
+    /// was invisible to it.
+    #[test]
+    fn names_rc_reads_the_crate_text_whatever_the_file_is_called() {
+        assert!(names_rc(std::iter::once("use std::rc::Rc;\nfn main() {}\n")));
+        assert!(names_rc(std::iter::once("fn f(_: &Weak<u64>) {}\n")));
+        // proc-macro2's spelling at `src/marker.rs:1`, which is why the `alloc`
+        // re-export exists at all.
+        assert!(names_rc(std::iter::once("use alloc::rc::Rc;\nfn main() {}\n")));
+        assert!(!names_rc(std::iter::once("fn main() { println!(\"hi\"); }\n")));
+        // A crate is every file it pulled in, not only its root.
+        assert!(names_rc(["fn main() {}", "fn g() -> Weak<u8> { todo!() }"].into_iter()));
+        assert!(!names_rc(Vec::new().into_iter()));
     }
 
     /// A name in the demand list that no fragment answers would silently splice
