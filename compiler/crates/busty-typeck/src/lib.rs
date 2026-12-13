@@ -3089,6 +3089,26 @@ impl ComparisonOperand {
         }
     }
 
+    /// The operand as the `&str` leaf takes it. An owned `String` is looked at
+    /// through the buffer its header names, never read as the value: a value read
+    /// copies the header, and the copy's drop frees the text the place still
+    /// holds, which is how `a.name == b.name` came to empty both fields.
+    fn text(self, span: Span) -> TExpr {
+        match self {
+            ComparisonOperand::Place(place, ty) if matches!(ty, Ty::String) => TExpr {
+                ty: Ty::Str,
+                span,
+                kind: TExprKind::StringView { base: place, bytes: false },
+            },
+            ComparisonOperand::Value(expr, ty) if matches!(ty, Ty::String) => TExpr {
+                ty: Ty::Str,
+                span,
+                kind: TExprKind::StrViewOf { value: Box::new(expr), field: None },
+            },
+            other => other.value(Ty::Str, span),
+        }
+    }
+
     /// The operand as the reference the impl's method takes.
     fn reference(self, borrowed: Ty, span: Span) -> TExpr {
         match self {
@@ -6749,7 +6769,7 @@ self.is_place(base)
         let left = self.representative(left);
         let right = self.representative(right);
         match (left, right) {
-            (Ty::Str, Ty::Str) => true,
+            (Ty::Str, Ty::Str) | (Ty::Str, Ty::String) | (Ty::String, Ty::Str) | (Ty::String, Ty::String) => true,
             // Two slices of a byte-comparable element are compared by their bytes,
             // the same walk a `&str` comparison is: rustc's `PartialEq for [A]`
             // answers equality element by element, and for the integers, `bool`
@@ -6820,8 +6840,15 @@ self.is_place(base)
             return None;
         }
         // A `&str` comparison is one kernel-free byte walk, `memcmp`'s answer
-        // under a length check: rustc's `PartialEq<str>`.
-        if matches!((left_ty, right_ty), (Ty::Str, Ty::Str)) {
+        // under a length check: rustc's `PartialEq<str>`. An owned `String` is the
+        // same walk over the buffer its header names, and it is read as the view
+        // rather than as the value: reading a `String` operand by value copies its
+        // header, and the copy's drop frees the text the field still holds, so
+        // `a.name == b.name` left both fields empty.
+        if matches!(
+            (left_ty, right_ty),
+            (Ty::Str, Ty::Str) | (Ty::Str, Ty::String) | (Ty::String, Ty::Str) | (Ty::String, Ty::String)
+        ) {
             return match op {
                 BinOp::Eq | BinOp::Ne => {
                     let equal = TExpr {
@@ -6830,7 +6857,7 @@ self.is_place(base)
                         kind: TExprKind::Intrinsic {
                             id: busty_resolve::Intrinsic::StrEq,
                             receiver: None,
-                            args: vec![left.value(Ty::Str, span), right.value(Ty::Str, span)],
+                            args: vec![left.text(span), right.text(span)],
                         },
                     };
                     let kind = match op {
@@ -6855,7 +6882,7 @@ self.is_place(base)
                         kind: TExprKind::Intrinsic {
                             id: busty_resolve::Intrinsic::StrCmp,
                             receiver: None,
-                            args: vec![left.value(Ty::Str, span), right.value(Ty::Str, span)],
+                            args: vec![left.text(span), right.text(span)],
                         },
                     };
                     let zero = TExpr { ty: Ty::Int(IntTy::I64), span, kind: TExprKind::Int(0) };
@@ -7129,6 +7156,83 @@ self.is_place(base)
             ComparisonOperand::Place(right_place, right_ty),
             span,
         )
+    }
+
+    /// A comparison of two text operands where exactly one side is a place
+    /// (`a.name == "keepme"`): the place side is borrowed, the other is a value.
+    /// `None` when neither side is a place, or when the pair is not a text pair,
+    /// so every other shape keeps the path it had.
+    fn text_pair_comparison(
+        &mut self,
+        op: BinOp,
+        left: &ExprTree,
+        right: &ExprTree,
+        span: Span,
+    ) -> Option<Result<(Ty, TExprKind), ()>> {
+        let left_place = self.is_place(left);
+        let right_place = self.is_place(right);
+        if !left_place && !right_place {
+            return None;
+        }
+        if !matches!(op, BinOp::Eq | BinOp::Ne) {
+            return None;
+        }
+        let mark = self.diags.checkpoint();
+        let read_place = |checker: &mut Self, expr: &ExprTree| match checker.check_place(expr) {
+            Ok((place, ty)) if matches!(checker.representative(ty), Ty::String | Ty::Str) => Some(Some((place, ty))),
+            Ok(_) => Some(None),
+            Err(()) => None,
+        };
+        let left_side = if left_place {
+            match read_place(self, left) {
+                Some(Some(found)) => Some(found),
+                _ => {
+                    self.diags.rewind(mark);
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
+        let right_side = if right_place {
+            match read_place(self, right) {
+                Some(Some(found)) => Some(found),
+                _ => {
+                    self.diags.rewind(mark);
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
+        let value_of = |checker: &mut Self, expr: &ExprTree| match checker.check_expr(expr, None) {
+            Ok(checked) if matches!(checker.representative(checked.ty), Ty::String | Ty::Str) => Some(checked),
+            _ => None,
+        };
+        let left_operand = match left_side {
+            Some((place, ty)) => ComparisonOperand::Place(place, ty),
+            None => match value_of(self, left) {
+                Some(value) => ComparisonOperand::Value(value.clone(), value.ty),
+                None => {
+                    self.diags.rewind(mark);
+                    return None;
+                }
+            },
+        };
+        let right_operand = match right_side {
+            Some((place, ty)) => ComparisonOperand::Place(place, ty),
+            None => match value_of(self, right) {
+                Some(value) => {
+                    let ty = value.ty;
+                    ComparisonOperand::Value(value, ty)
+                }
+                None => {
+                    self.diags.rewind(mark);
+                    return None;
+                }
+            },
+        };
+        self.comparison_call(op, left_operand, right_operand, span)
     }
 
     /// The sentence a slice comparison this build cannot answer is refused with,
@@ -7845,6 +7949,14 @@ self.is_place(base)
         // at, which is what rustc's `==` does with two structs.
         if op.is_comparison() {
             if let Some(made) = self.place_comparison(op, left, right, span) {
+                return made;
+            }
+            // A text comparison with one side that is not a place — `a.name ==
+            // "keepme"`, where the literal is a value. It is still the place's
+            // buffer compared byte for byte, so the place side is borrowed rather
+            // than read: a value read copies the header and the copy's drop frees
+            // the text the field still holds.
+            if let Some(made) = self.text_pair_comparison(op, left, right, span) {
                 return made;
             }
         }
