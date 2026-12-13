@@ -646,6 +646,15 @@ pub enum TExprKind {
     /// `for (k, v) in &btree` / `btree.iter()`: the same pair bindings as
     /// `ForMap`, walked in key order over the runtime's sorted array.
     ForBTree { key_var: LocalId, value_var: LocalId, map: Box<TExpr>, body: TBlock },
+    /// `for item in &list`: one turn per node, front to back. The iterable is the
+    /// borrow the loop reads through, and the item is `&T` — the value where the
+    /// node holds it, never a copy.
+    ForList { var: LocalId, list: Box<TExpr>, body: TBlock },
+    /// `list.pop_front()` / `list.pop_back()`: the value at that end and the node
+    /// it came from, or `None` when the list is empty. The checker builds this
+    /// rather than a declared body, because an `Option` of a type parameter is not
+    /// a type a declaration can spell.
+    ListPop { list: TPlace, elem: Ty, from_front: bool },
     /// `m.iter()`: a borrow of the map, which is what a `for` loop walks and the
     /// only shape a `HashMap`'s iterator takes here (there is no `Iter` type).
     MapIter { map: TPlace, map_ty: Ty },
@@ -1558,6 +1567,11 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(map);
             shift_block(body);
         }
+        TExprKind::ForList { var, list, body } => {
+            shift_local(var);
+            shift_expr(list);
+            shift_block(body);
+        }
         TExprKind::Some(value) => shift_expr(value),
         TExprKind::OptionUnwrapOr { option, default } => {
             shift_expr(option);
@@ -1609,6 +1623,7 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(key);
         }
         TExprKind::BTreeLen(inner) => shift_expr(inner),
+        TExprKind::ListPop { list, .. } => shift_place(list),
         TExprKind::BTreeEntryNew { map, key, .. } => {
             shift_place(map);
             shift_expr(key);
@@ -11993,6 +12008,42 @@ self.is_place(base)
             _ => {}
         }
 
+        // What a `LinkedList<T>` can hold, refused at the first method the value
+        // meets: a node copies the element's own bytes, so anything the checker
+        // cannot bind as `&T` — or that owns a buffer behind those bytes — is a
+        // list the model cannot answer for. Element-glue is the same wall, named
+        // the same way, as a `BTreeMap`'s value.
+        if let Some(elem) = self.list_element_of(receiver_expr.ty) {
+            if let Some(held) = self.settled_element(elem) {
+                let owns = match held {
+                    Ty::Adt(def) => self.adt_owns_a_buffer(def),
+                    Ty::String | Ty::Vec { .. } | Ty::Box(_) => true,
+                    _ => false,
+                };
+                if owns {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!(
+                            "a `LinkedList` of `{}` elements (a node copies the element's bytes, and a value that owns a buffer needs element glue this build does not have)",
+                            self.shown(elem)
+                        ),
+                    );
+                    return Err(());
+                }
+                if ElemTy::of(held).is_none() {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!(
+                            "a `LinkedList` of `{}` elements (an element the walk binds is a number, a bool, a char, a struct or an enum here)",
+                            self.shown(elem)
+                        ),
+                    );
+                    return Err(());
+                }
+            }
+        }
         // A `HashMap`'s methods are the compiler's, exactly as a vector's are: the
         // table is a runtime's, and every answer it gives is a reference or an
         // `Option` over one, which a declared method could not name for a key and
@@ -12004,6 +12055,9 @@ self.is_place(base)
             return checked;
         }
         if let Some(checked) = self.check_btreeset_method(receiver_expr.clone(), name, args, span) {
+            return checked;
+        }
+        if let Some(checked) = self.check_list_method(receiver_expr.clone(), name, args, span) {
             return checked;
         }
         if let Some(checked) = self.check_cow_method(receiver_expr.clone(), name, args, span) {
@@ -14729,6 +14783,100 @@ self.is_place(base)
         }))
     }
 
+    /// The element type behind a `LinkedList<T>`, when `ty` is one or a borrow of
+    /// one — `None` for every other type, so a caller can ask this of any receiver.
+    /// A `&list` is a reference this build spells three ways while an instantiation
+    /// is still open (`Ref` once the value's type is settled, `AppRef`/`RefTo`
+    /// before), and the application is decomposed rather than expected to be an
+    /// `Adt`.
+    fn list_element_of(&self, ty: Ty) -> Option<Ty> {
+        let pointee = match self.representative(ty) {
+            Ty::Ref { def, .. } => Ty::Adt(def),
+            Ty::AppRef { app, .. } => Ty::App(app),
+            Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee)?,
+            other => other,
+        };
+        let (template, args) = self.res.decompose(pointee)?;
+        match self.res.builtin_kind(template) {
+            Some((busty_store::BuiltinKind::LinkedList, _)) => args.first().copied(),
+            _ => None,
+        }
+    }
+
+    /// The element type as far as it is decided here, or `None` while it is still
+    /// open: `let mut l = LinkedList::new();` leaves the element an inference
+    /// variable until the first push names it, and nothing about it is known then —
+    /// the loop and the pops refuse an element they cannot bind by name at the point
+    /// where it is decided. An application this build has not instantiated is read
+    /// as its template, which is what the buffer question is asked of.
+    fn settled_element(&self, elem: Ty) -> Option<Ty> {
+        match self.representative(elem) {
+            Ty::Param(_) | Ty::IntVar(_) | Ty::FloatVar(_) | Ty::GenVar(_) => None,
+            Ty::App(app) => Some(self.res.decompose(Ty::App(app)).map(|(template, _)| Ty::Adt(template)).unwrap_or(Ty::App(app))),
+            settled => Some(settled),
+        }
+    }
+
+    /// `for item in &list`: the one `LinkedList` walk this build has. The item is
+    /// `&T`, as rustc's `IntoIterator for &LinkedList<T>` yields, and the loop
+    /// reads each node where it is rather than copying the value out.
+    ///
+    /// The other two spellings refuse by name rather than answering a walk they
+    /// cannot match: `for item in &mut list` would have to hand out `&mut T` past
+    /// a node whose successor is only known through the node itself, and
+    /// `for item in list` would have to move every value out and leave the list
+    /// empty, which is a `drain` this build does not lower.
+    fn for_over_list_value(
+        &mut self,
+        binding: &Option<(String, Span, bool)>,
+        value: &TExpr,
+        span: Span,
+    ) -> Result<Option<TExpr>, ()> {
+        let ty = self.representative(value.ty);
+        let by_ref = matches!(ty, Ty::Ref { .. } | Ty::AppRef { .. } | Ty::RefTo { .. });
+        let mutable = matches!(
+            ty,
+            Ty::Ref { mutable: true, .. } | Ty::AppRef { mutable: true, .. } | Ty::RefTo { mutable: true, .. }
+        );
+        let Some(elem) = self.list_element_of(ty) else { return Ok(None) };
+        if !by_ref {
+            refusal(
+                self.diags,
+                span,
+                "a `for` loop over a `LinkedList` by value (this build walks `&list`; the by-value walk moves every element out and leaves the list empty, which is a `drain` it does not lower)",
+            );
+            return Err(());
+        }
+        if mutable {
+            refusal(
+                self.diags,
+                span,
+                "a `for` loop over a `&mut LinkedList<T>` (this build walks the list through `&list`; a mutable walk would hand out `&mut T` for a node the loop has already stepped past)",
+            );
+            return Err(());
+        }
+        let var_ty = match self.representative(elem) {
+            Ty::Adt(def) => Ty::Ref { def, mutable: false },
+            other => match ElemTy::of(other) {
+                Some(elem) => Ty::PrimRef { elem, mutable: false },
+                None => {
+                    refusal(self.diags, span, &format!("a `for` loop over a `LinkedList` of `{}`", self.shown(other)));
+                    return Err(());
+                }
+            },
+        };
+        let var = self.open_loop_binding(binding, var_ty, span, true);
+        Ok(Some(TExpr {
+            ty: Ty::Unit,
+            span,
+            kind: TExprKind::ForList {
+                var,
+                list: Box::new(value.clone()),
+                body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false },
+            },
+        }))
+    }
+
     /// `for x in arr` over an array by value. rustc moves the array and hands the
     /// loop its elements, so a `Copy` element is the same value either way and the
     /// loop binds it by value. An element that is not `Copy` would have to be *moved*
@@ -15215,6 +15363,8 @@ self.is_place(base)
                     walk.kind
                 } else if let Some(walk) = self.for_over_array_value(binding, &slice, span)? {
                     walk.kind
+                } else if let Some(walk) = self.for_over_list_value(binding, &slice, span)? {
+                    walk.kind
                 } else if let Some((result, ok, err)) = self.read_dir_result(self.representative(slice.ty)) {
                     // A directory is consumed by its loop, once: the iterator is
                     // moved before the first turn rather than borrowed, so what the
@@ -15325,6 +15475,14 @@ self.is_place(base)
                 TExprKind::BTreeSetIter { set, .. } => Some(set.clone()),
                 _ => None,
             },
+            // A list walked by its loop is borrowed for the body's check: a
+            // `push_back` inside the body would free no node the walk holds, but
+            // it can reallocate, and rustc refuses the write outright (E0502)
+            // rather than promise what a later turn sees.
+            TExprKind::ForList { list, .. } => match &list.kind {
+                TExprKind::Borrow { place, .. } => Some(place.clone()),
+                _ => None,
+            },
             TExprKind::ForSlice { slice, .. } => match &slice.kind {
                 TExprKind::MakeSlice { place, .. } | TExprKind::SliceRange { base: place, .. } => {
                     let mut ty = self.locals[place.local as usize].ty;
@@ -15385,6 +15543,10 @@ self.is_place(base)
                 rebound.extend([*key_var, *value_var]);
             }
             TExprKind::ForBTreeSet { body, var, .. } => {
+                *body = checked;
+                rebound.push(*var);
+            }
+            TExprKind::ForList { body, var, .. } => {
                 *body = checked;
                 rebound.push(*var);
             }
@@ -19474,6 +19636,56 @@ self.is_place(base)
             ty: Ty::Str,
             span,
             kind: TExprKind::CowView { value: Box::new(receiver_expr) },
+        }))
+    }
+
+    /// A `LinkedList`'s two pops, beside `check_btree_method`: the answer is the
+    /// element and an `Option` over it, and an `Option<T>` for a *type parameter*
+    /// is not a type this build can name in a declaration — so the checker builds
+    /// the instantiation at the call site where the element is concrete, exactly
+    /// as `BTreeMap::remove`'s answer is built.
+    ///
+    /// Every other list method is a body in the prelude's `impl` (or a name it
+    /// does not carry), so nothing else is answered here.
+    fn check_list_method(
+        &mut self,
+        receiver_expr: TExpr,
+        name: &str,
+        args: &[ExprTree],
+        span: Span,
+    ) -> Option<Result<TExpr, ()>> {
+        if !matches!(name, "pop_front" | "pop_back") {
+            return None;
+        }
+        // The receiver as a place a write can land in: `pop_front` takes
+        // `&mut self`, so the list is read through whatever borrow the call
+        // implies and written where it lives.
+        let ty = self.representative(receiver_expr.ty);
+        let by_ref = matches!(ty, Ty::Ref { .. } | Ty::AppRef { .. } | Ty::RefTo { .. });
+        let mut place = match &receiver_expr.kind {
+            TExprKind::Local(local) => TPlace { local: *local, projections: Vec::new() },
+            TExprKind::Read { place } => place.clone(),
+            _ => return None,
+        };
+        if by_ref {
+            place.projections.push(TProjection::Deref);
+        }
+        let Some(elem) = self.list_element_of(ty) else { return None };
+        if !args.is_empty() {
+            self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this method takes 0 arguments but {} were supplied", args.len()));
+            return Some(Err(()));
+        }
+        if self.check_place_can_write(&place, span, false).is_err() {
+            return Some(Err(()));
+        }
+        let Some(elem_ty) = ElemTy::of(self.representative(elem)) else {
+            refusal(self.diags, span, &format!("a `LinkedList` of `{}` elements (an `Option`'s payload is a number, a bool, a struct or an enum)", self.shown(elem)));
+            return Some(Err(()));
+        };
+        Some(Ok(TExpr {
+            ty: Ty::Option { elem: elem_ty },
+            span,
+            kind: TExprKind::ListPop { list: place, elem, from_front: name == "pop_front" },
         }))
     }
 
@@ -23882,6 +24094,7 @@ impl Finalize<'_> {
                 self.expr(key, false);
             }
             TExprKind::BTreeLen(inner) => self.expr(inner, false),
+            TExprKind::ListPop { .. } => {}
             TExprKind::BTreeEntryNew { map, key, .. } => {
                 // the map place itself carries no expression to finalize
                 self.expr(key, false);
@@ -23935,6 +24148,10 @@ impl Finalize<'_> {
             }
             TExprKind::ForBTree { map, body, .. } => {
                 self.expr(map, false);
+                self.block(body);
+            }
+            TExprKind::ForList { list, body, .. } => {
+                self.expr(list, false);
                 self.block(body);
             }
             TExprKind::BTreeNew { key, value } => {
