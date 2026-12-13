@@ -2291,20 +2291,10 @@ impl Resolution {
             // through `subst_ty` — the substitution `instantiate` uses for a
             // declared type — and a payload with no element shape (an option of an
             // option) is left as it stands rather than guessed at.
-            Ty::Option { elem } => {
-                // Only a settled argument re-instantiates the payload: building an
-                // instance from a variable the checker has not bound keys a clone on
-                // that variable, and the settled instance is a second def of the same
-                // template. The open answer is right here — unification binds the
-                // variable, and `Checker::resolve` re-instantiates from the template.
-                if args.iter().any(|arg| matches!(arg, Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_))) {
-                    return ty;
-                }
-                match self.subst_ty(store, elem.ty(), args) {
-                    Some(mapped) => ElemTy::of(mapped).map(|elem| Ty::Option { elem }).unwrap_or(ty),
-                    None => ty,
-                }
-            }
+            Ty::Option { elem } => match self.subst_ty(store, elem.ty(), args) {
+                Some(mapped) => ElemTy::of(mapped).map(|elem| Ty::Option { elem }).unwrap_or(ty),
+                None => ty,
+            },
             Ty::Ref { def, mutable } => match self.instance(def).cloned() {
                 Some(row) => {
                     let mapped: Vec<Ty> = row.args.iter().map(|arg| self.subst_shape(store, *arg, args)).collect();
