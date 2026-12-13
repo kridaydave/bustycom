@@ -45,14 +45,24 @@ class LlvmInstallTest(unittest.TestCase):
 
     def test_the_update_reads_only_the_lists_this_step_needs(self):
         step = install_step()
-        self.assertIn('scope="$RUNNER_TEMP/apt-scope.list"', step)
-        self.assertIn('-o Dir::Etc::sourcelist="$scope"', step,
+        self.assertIn('scope="$RUNNER_TEMP/apt-scope"', step)
+        self.assertIn('-o Dir::Etc::sourceparts="$scope"', step,
                       "`apt-get update` reads every source the image carries, and one unrelated third-party "
                       "repository answering 403 is enough to fail this lane (#473)")
-        self.assertIn('-o Dir::Etc::sourceparts="-"', step)
+        self.assertIn('-o Dir::Etc::sourcelist="$empty"', step,
+                      "the scoped update still reads its own `sources.list`, so it is pointed at an empty one")
+        self.assertIn('cp "$f" "$scope/$(basename "$f")"', step,
+                      "each list is copied under its own name, because apt reads the format off the extension: "
+                      "a `.sources` file appended to a `.list` is a source list apt refuses to parse")
         self.assertIn("llvm-23.list", step)
-        self.assertIn("ubuntu.sources", step,
+        self.assertIn("/etc/apt/sources.list.d/*ubuntu*", step,
                       "scoping to LLVM alone drops the distribution lists `llvm-23-dev` depends on")
+        self.assertNotIn('>> "$scope"', step,
+                         "the scope concatenates the lists into one file, and apt reads the format off the file "
+                         "it parses: a deb822 `ubuntu.sources` appended to a one-line `.list` is a list apt "
+                         "refuses outright — `E: Type 'Types:' is not known on line 1` — which is what this "
+                         "step's first head hit, and what its retry loop then reported as the mirror not "
+                         "answering")
 
     def test_a_mirror_failure_is_retried_and_named_as_the_mirror(self):
         step = install_step()

@@ -495,21 +495,31 @@ jobs:
             | sudo tee /etc/apt/sources.list.d/llvm-23.list
           # `apt-get update` with no scope reads every source the image carries, and an
           # unrelated third-party repository is enough to take this whole lane down:
-          # `packages.microsoft.com/ubuntu/24.04/prod` answered 403 "repository is no
-          # longer signed" and killed `in-process (helper)` on #473 before a line of
-          # this repository was read. So the update reads the LLVM list and the
-          # distribution's own lists — `llvm-23-dev` depends on those — and nothing
-          # else the image happens to carry.
-          scope="$RUNNER_TEMP/apt-scope.list"
-          : > "$scope"
-          cat /etc/apt/sources.list.d/llvm-23.list >> "$scope"
-          for f in /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources \
+          # `packages.microsoft.com/ubuntu/24.04/prod` answered 403 and killed
+          # `in-process (helper)` on #473 before a line of this repository was read. So
+          # the update reads the LLVM list and the distribution's own lists — the
+          # packages `llvm-23-dev` depends on live there — and nothing else the image
+          # carries.
+          #
+          # A directory of copies, not one concatenated file: this image's distro lists
+          # are deb822 (`ubuntu.sources`) and LLVM's is one-line, and apt reads the
+          # format off the file it is parsing. Concatenating them makes apt refuse the
+          # list outright — `E: Type 'Types:' is not known on line 1` — which the retry
+          # loop below then reported as three attempts in which the mirror never
+          # answered. That was this step's own first head, so each file keeps its name
+          # and its format.
+          scope="$RUNNER_TEMP/apt-scope"
+          rm -rf "$scope"
+          mkdir -p "$scope"
+          for f in /etc/apt/sources.list.d/llvm-23.list /etc/apt/sources.list \
                    /etc/apt/sources.list.d/*ubuntu*; do
-            if [ -f "$f" ]; then cat "$f" >> "$scope"; fi
+            if [ -f "$f" ]; then cp "$f" "$scope/$(basename "$f")"; fi
           done
-          echo "apt scope: $(grep -c '^[[:space:]]*deb' "$scope" || true) source line(s), llvm-23 plus this distribution's"
+          empty="$RUNNER_TEMP/apt-scope-empty.list"
+          : > "$empty"
+          echo "apt scope: $(cd "$scope" && ls | tr '\n' ' ')— llvm-23 plus this distribution's, and nothing else the image carries"
           scoped() {
-            sudo apt-get "$@" -o Dir::Etc::sourcelist="$scope" -o Dir::Etc::sourceparts="-" \
+            sudo apt-get "$@" -o Dir::Etc::sourcelist="$empty" -o Dir::Etc::sourceparts="$scope" \
               -o Acquire::Retries=3
           }
           # Three attempts each, because the mirror is a third party: the failover is
@@ -524,7 +534,7 @@ jobs:
             sleep $((attempt * 5))
           done
           if [ "$attempt" -gt "$attempts" ]; then
-            echo "::error::apt could not read https://apt.llvm.org/noble/ after $attempts attempts. This is the MIRROR, not your change: this lane needs llvm-23-dev and nothing in the repository can make a third party answer. Re-run when apt.llvm.org answers."
+            echo "::error::apt-get update over the scoped lists (llvm-23 plus this distribution's) failed after $attempts attempts; the errors above say what answered. If they name apt.llvm.org, this is the MIRROR, not your change: nothing in the repository can make a third party answer, and a re-run is the fix."
             exit 1
           fi
           attempt=1
