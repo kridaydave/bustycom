@@ -21,3 +21,4 @@ compiler/corpus/refusals/format_spec.rs	compiler/corpus/src/bin/format_spec.rs
 compiler/corpus/refusals/char_width.rs	compiler/corpus/src/bin/char_spec.rs
 compiler/corpus/refusals/ref_container_for_loop.rs	compiler/corpus/src/bin/p_ref_container_for_loop.rs
 compiler/corpus/refusals/ref_string_mut_untyped.rs	compiler/corpus/src/bin/p_ref_mut_string.rs
+compiler/corpus/refusals/vec_unimplemented_method.rs	compiler/corpus/src/bin/p_vec_len_temporary.rs
