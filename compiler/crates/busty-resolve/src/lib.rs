@@ -8677,7 +8677,14 @@ pub fn register(
                 match res.subst_ty(store, field.ty, &args) {
                     Some(ty) => fields.push(FieldDef { ty, ..field.clone() }),
                     None => {
-                        diags.error(
+// Unreachable from a program, and kept as a guard. Every route to a
+                        // projection that survives substitution either fails the template's bound
+                        // first — `Holder<u64>` with no `Sealed` impl is `E0277` at the
+                        // instantiation — or has an impl that binds the name, which settles it.
+                        // A corpus row asserting this sentence would need a program that satisfies
+                        // the bound without binding the projection, and there is none; the guard is
+                        // what makes that a refusal rather than a size read from an open type.
+                                                diags.error(
                             Code::UNSUPPORTED,
                             field.span,
                             format!(
@@ -8700,7 +8707,14 @@ pub fn register(
             .flat_map(|variant| variant.fields.iter())
             .find(|field| names_projection(store, &res, field.ty))
         {
-            diags.error(
+// Unreachable from a program, and kept as a guard. Every route to a
+            // projection that survives substitution either fails the template's bound
+            // first — `Holder<u64>` with no `Sealed` impl is `E0277` at the
+            // instantiation — or has an impl that binds the name, which settles it.
+            // A corpus row asserting this sentence would need a program that satisfies
+            // the bound without binding the projection, and there is none; the guard is
+            // what makes that a refusal rather than a size read from an open type.
+                        diags.error(
                 Code::UNSUPPORTED,
                 site,
                 format!(
@@ -11413,6 +11427,12 @@ fn len_intrinsic(
             }
         }
     }
+    // Unreachable from a program, kept as a guard: the length is only folded for a
+    // type whose layout is laid out on demand above, and that path is taken unless
+    // the type names a projection — which needs either an impl that binds it (the
+    // layout is then real) or a bound that fails first (`E0277`). A `phrase` row
+    // has no program to assert it; the guard is what keeps the alternative from
+    // being the width an open type reads as.
     if !layout_is_known(res, store, ty) {
         return Err(LenMiss::Refused(format!(
             "the size of `{}`, a type whose layout is not laid out before this length is folded",
@@ -12265,6 +12285,13 @@ pub fn report_instantiation_failure(store: &Store, res: &mut Resolution, templat
     }
     res.reported_instantiation = Some(template);
     if let Some(stuck) = res.stuck_projection.take() {
+// Unreachable from a program, and kept as a guard. Every route to a
+// projection that survives substitution either fails the template's bound
+// first — `Holder<u64>` with no `Sealed` impl is `E0277` at the
+// instantiation — or has an impl that binds the name, which settles it.
+// A corpus row asserting this sentence would need a program that satisfies
+// the bound without binding the projection, and there is none; the guard is
+// what makes that a refusal rather than a size read from an open type.
         let name = res.adt_name(stuck).map(str::to_owned).unwrap_or_else(|| "this type".to_owned());
         diags.error(
             Code::UNSUPPORTED,
@@ -14038,7 +14065,7 @@ fn register_impl(
     // `type Buffer = [u8; Self::N]`, `fn f(&self) -> [u8; Self::N]` — needs the
     // value here. Its initialiser is folded once, at registration.
     for constant in &tree.consts {
-        register_const(module, store, res, constant, self_ty, &params, trait_def, diags);
+        register_const(module, store, res, constant, self_ty, &params, trait_def, &tree.assoc_types, diags);
     }
 
     // `type Buffer = Count;`: the associated types the block binds. A trait this
@@ -15133,6 +15160,55 @@ fn check_coherence(store: &Store, res: &Resolution, diags: &mut Diags) {
 /// disagrees with is `E0326`, and a value that does not fit the type is `E0308` —
 /// because a constant is inlined at every use, and an unchecked one would put a
 /// `bool` where a length is read.
+/// A trait's declared type read through the impl block that is being registered:
+/// `const WIDTH: Self::T` with `type T = u32` beside it is `u32`. The block's
+/// bindings are declared after its constants, which is why the written
+/// `type T = …` is read here rather than looked up in a table that does not have
+/// it yet. `None` means the type names no projection this block binds.
+fn bound_by_the_block(
+    store: &mut Store,
+    res: &mut Resolution,
+    module: ModuleId,
+    ty: Ty,
+    block: &[busty_syntax::AssocTypeTree],
+    params: &[GenericParam],
+    self_ty: Ty,
+    diags: &mut Diags,
+) -> Option<Ty> {
+    match ty {
+        Ty::Assoc(id) => {
+            let row = res.projection_row(id)?;
+            let wanted = store.get_str(row.name)?;
+            let declared = block.iter().find(|binding| binding.name == wanted)?;
+            let scope = Scope::plain(params, Some(self_ty));
+            ty_of(store, res, module, &declared.ty, &scope, "the type of a binding", declared.span, diags)
+        }
+        Ty::AssocRef { assoc, mutable } => {
+            let inner = bound_by_the_block(store, res, module, Ty::Assoc(assoc), block, params, self_ty, diags)?;
+            match inner {
+                Ty::Adt(def) => Some(Ty::Ref { def, mutable }),
+                other => Some(other),
+            }
+        }
+        Ty::App(app) => {
+            let (def, args) = res.apps.get(app as usize).map(|(d, a)| (*d, a.to_vec()))?;
+            let mut out = Vec::with_capacity(args.len());
+            let mut changed = false;
+            for arg in args {
+                let read = bound_by_the_block(store, res, module, arg, block, params, self_ty, diags)?;
+                changed |= read != arg;
+                out.push(read);
+            }
+            if changed {
+                res.instantiate(store, def, &out).map(Ty::Adt)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 fn register_const(
     module: ModuleId,
     store: &mut Store,
@@ -15141,6 +15217,10 @@ fn register_const(
     self_ty: Ty,
     params: &[GenericParam],
     trait_def: Option<DefId>,
+    // The block's own `type T = u32` declarations. A constant is registered
+    // before them, because a binding's length may read one, so a declared type
+    // written as a projection is read through these rather than through the table.
+    block: &[busty_syntax::AssocTypeTree],
     diags: &mut Diags,
 ) {
     if res
@@ -15197,14 +15277,23 @@ fn register_const(
         return;
     };
     if let Some((_, declared_ty, _)) = &declared {
-        if *declared_ty != ty {
+        // The trait declares the constant's type in its own parameter space:
+        // `const WIDTH: Self::T` is a projection whose `Self` is the impl's type,
+        // so it is read through that type before the two are compared. Comparing
+        // the projection itself refused `impl Spec for S { type T = u32; const
+        // WIDTH: u32 = 4; }`, which rustc accepts.
+        let declared_ty = match bound_by_the_block(store, res, module, *declared_ty, block, params, self_ty, diags) {
+            Some(ty) => ty,
+            None => res.subst_ty(store, *declared_ty, &[self_ty]).unwrap_or(*declared_ty),
+        };
+        if declared_ty != ty {
             diags.error(
                 Code::IMPLEMENTED_CONST_TYPE,
                 constant.name_span,
                 format!(
                     "implemented const `{}` has an incompatible type for trait: expected `{}`, found `{}`",
                     constant.name,
-                    res.ty_name(*declared_ty),
+                    res.ty_name(declared_ty),
                     res.ty_name(ty)
                 ),
             );
