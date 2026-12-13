@@ -5382,10 +5382,7 @@ fn comparable_shape(store: &Store, res: &Resolution, ty: Ty) -> bool {
             .get(id as usize)
             .is_some_and(|parts| parts.iter().all(|part| comparable_shape(store, res, *part))),
         // `Option<Self::Item>` in a trait signature: the binding the impl supplies
-        // is what makes it `Option<u8>`, and that selection is not done here. An
-        // open generic argument, an inference variable or a parameter in an element
-        // slot is the same answer for the same reason: the shape still names a type
-        // something else decides, so the two sides are not comparable yet.
+        // is what makes it `Option<u8>`, and that selection is not done here.
         ElemTy::Assoc(_) | ElemTy::Param(_) | ElemTy::GenVar(_) | ElemTy::IntVar(_) | ElemTy::FloatVar(_) => false,
     };
     match ty {
