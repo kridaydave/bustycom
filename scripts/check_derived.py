@@ -775,12 +775,49 @@ def published_problems(root=ROOT, publisher=False, floor_only=False, changes=Non
     return problems
 
 
-def read(cwd, path):
+def read_bytes(cwd, path):
     try:
-        with open(os.path.join(cwd or ROOT, path), encoding="utf-8") as f:
+        with open(os.path.join(cwd or ROOT, path), "rb") as f:
             return f.read()
     except OSError:
         return None
+
+
+def read(cwd, path):
+    """One path's text, decoded as UTF-8 with replacement, or None when it is not there.
+
+    Replacement rather than strictness because the change set holds whatever the tree
+    holds: `git ls-files --others` lists a stray artifact -- a `.records.tmp` a
+    measurement left in `compiler/`, a `busty_out.objN` beside a corpus case -- as
+    readily as an added source file, and one of those is not text. Dying on it made
+    this gate read as broken when the tree was merely dirty; `not_text_problems` names
+    the path instead.
+    """
+    raw = read_bytes(cwd, path)
+    return None if raw is None else raw.decode("utf-8", errors="replace")
+
+
+def decodes(raw):
+    """Whether these bytes are UTF-8 text at all."""
+    try:
+        raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+def base_text(cwd, base, path):
+    """`git show <base>:<path>` decoded with replacement, or None when it is not there.
+
+    The base side of a changed path can be binary too -- a branch that deletes an
+    artifact has its previous bytes here -- and `git show` through a strict decode
+    would raise where the honest answer is 'not text'.
+    """
+    result = subprocess.run(["git", "show", "%s:%s" % (base, path)], cwd=cwd or ROOT,
+                            capture_output=True)
+    if result.returncode != 0:
+        return None
+    return result.stdout.decode("utf-8", errors="replace")
 
 
 def change_set(base, cwd=None):
@@ -792,8 +829,11 @@ def change_set(base, cwd=None):
         if len(fields) < 2:
             continue
         path = fields[-1]
-        out[path] = {"base_text": git("show", "%s:%s" % (base, path), cwd=cwd, check=False).stdout or None,
+        out[path] = {"base_text": base_text(cwd, base, path),
                      "head_text": read(cwd, path)}
+        raw = read_bytes(cwd, path)
+        if raw is not None and not decodes(raw):
+            out[path]["not_text"] = True
     # A file this branch added is part of its change set before anybody stages it:
     # `git diff` says nothing about an untracked path, so an added program table would
     # not license the region it renders.
@@ -801,7 +841,25 @@ def change_set(base, cwd=None):
     for path in untracked:
         if path and path not in out:
             out[path] = {"base_text": None, "head_text": read(cwd, path)}
+            raw = read_bytes(cwd, path)
+            if raw is not None and not decodes(raw):
+                out[path]["not_text"] = True
     return out
+
+
+def not_text_problems(changes):
+    """Every changed path that is not UTF-8 text, named as the file it is.
+
+    A change set is judged by what its paths contain, and a path with no text in it
+    cannot be compared with a generated file: comparing replacement characters would
+    report the artifact as edited when the truth is that something binary is sitting
+    in the tree. Naming it is the finding -- an untracked temporary is the tree's
+    problem and the gate says so, instead of raising `UnicodeDecodeError` and reading
+    as though the gate itself were broken.
+    """
+    return ["%s is in the change set and is not UTF-8 text; it cannot be compared with a "
+            "generated file, so remove it or keep it out of the change set" % path
+            for path, change in sorted(changes.items()) if change.get("not_text")]
 
 
 def tree_hygiene(root=ROOT):
@@ -863,6 +921,7 @@ def check(base=None, cwd=None, writer=False, master_push=False):
     resolved = git("merge-base", resolved, "HEAD", cwd=root, check=False).stdout.strip() or resolved
     changes = change_set(resolved, cwd=root)
     problems = judged(changes, publisher=writer, master_push=master_push)
+    problems.extend(not_text_problems(changes))
     # A push carrying the publisher's files, and nothing else, is the publisher's own
     # change; this asks whether each of the five on the tree is what its generator
     # produces, which is the difference between publishing and editing. It runs for a

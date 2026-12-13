@@ -126,10 +126,16 @@ named diagnostic, or was stopped at a named wall; 2 when an input produced
 neither (or rustc failed on it); 3 when the wall budget ran out; 4 when `bustc`
 is missing -- nothing measured.
 
-  ./scripts/head_to_head.py --tiers 10k,100k --text
-  ./scripts/head_to_head.py --portable 2k,20k --reps 5 --compact
-  ./scripts/head_to_head.py --bins hello --tiers 10k --reps 3 --text
-  ./scripts/head_to_head.py --tiers 10k --bustc compiler/target/debug/bustc
+  ./scripts/head_to_head.py --bustc compiler/target/release/bustc --tiers 10k,100k --text
+  ./scripts/head_to_head.py --bustc compiler/target/release/bustc --portable 2k,20k --reps 5
+  ./scripts/head_to_head.py --bustc compiler/target/release/bustc --bins hello --tiers 10k
+  ./scripts/head_to_head.py --bustc compiler/target/debug/bustc --tiers 10k
+
+`--bustc` is required and there is no default. It used to default to the debug build,
+and because two of the four CI calls passed nothing, the block published as the
+head-to-head sweep was a debug emitter -- whole-tree 6.49x where the gate, on the release
+binary, read 6.69x. A default that silently picks one is how that survived; an error that
+says `pass --bustc` cannot.
 """
 
 import argparse
@@ -148,7 +154,10 @@ sys.path.insert(0, ROOT)
 from harness.core import exec as ex  # noqa: E402
 from harness.core import fixture, host, util  # noqa: E402
 
-BUSTC = os.path.join(ROOT, "compiler", "target", "debug", "bustc")
+# The debug build, named rather than defaulted to. `head_to_head` has no default for
+# `--bustc`; the two instruments that import this (`shape_peak`, `phase_peak`) measure
+# the debug profile on purpose and say so at their own argument.
+DEBUG_BUSTC = os.path.join(ROOT, "compiler", "target", "debug", "bustc")
 # The cargo profile the measured binary was built with, read off its path: a
 # release build's peak is not a debug build's, and a payload that called both
 # "debug" would let two slopes be read as one number.
@@ -421,6 +430,62 @@ def argv_for(compiler, entry, out_path):
 def _out_suffix(entry):
     """`.bin` for a binary rung, `.rlib` for a library one: the artifact it makes."""
     return ".bin" if entry.get("crate_type") == "bin" else ".rlib"
+
+
+def transparent_hugepage():
+    """The host's hugepage policy: `enabled` and `defrag`, as the kernel spells them.
+
+    These are the two settings that make two hosts disagree about one binary. A `hello`
+    row on a kernel whose hugepage policy differs reads about 2 MB apart on a 7 MB
+    compiler (measured 13 Dec: `own 6.75 MB` at `madvise`, `8.89 MB` at `always`, five
+    reps each, spreads under 0.3 MB), and BUST-205 has the same effect for one binary
+    md5 on two boxes: `tier:10k` 23,360 kB on a 7.0.0-aws runner against 21,108 kB on a
+    6.1 VM. A row that does not say which policy it was taken under is not comparable
+    with one that does.
+    """
+    out = {}
+    for name in ("enabled", "defrag"):
+        try:
+            with open("/sys/kernel/mm/transparent_hugepage/%s" % name) as f:
+                text = f.read().strip()
+        except OSError:
+            continue
+        chosen = [m for m in text.split() if m.startswith("[")]
+        out[name] = chosen[0].strip("[]") if chosen else text
+    return out or None
+
+
+def page_probe_kb(size_kb=4096):
+    """What a fixed anonymous allocation costs in RSS on this host, kB.
+
+    Four MiB, faulted one page at a time and measured as a `VmRSS` delta. It is a
+    geometry check, not a hugepage test: a host whose pages collapse on fault reads
+    more than the size asked for, and one that hands out 4 KiB pages reads what it was
+    asked for. The policy above is the number that separates two hosts; this is the
+    number that says whether that policy is reaching an allocation at all.
+    """
+    def rss():
+        try:
+            with open("/proc/self/status") as f:
+                for line in f:
+                    if line.startswith("VmRSS:"):
+                        return int(line.split()[1])
+        except OSError:
+            return None
+        return None
+
+    import mmap as _mmap
+    before = rss()
+    if before is None:
+        return None
+    buf = _mmap.mmap(-1, size_kb * 1024)
+    try:
+        for offset in range(0, size_kb * 1024, 4096):
+            buf[offset] = 1
+        after = rss()
+    finally:
+        buf.close()
+    return None if after is None else after - before
 
 
 def _run_arm(compiler, entry, index, out_dir, timeout):
@@ -1128,7 +1193,7 @@ def _scaling_lines(payload):
         lines += ["", "**scaling**: %s" % s["refused"]]
         return lines
     lines += ["", "#### ratio against size (one shape, language narrowed to what bustc compiles)", "",
-              "| lines | ratio | claimable | rustc peak | bustc peak | bustc's own peak | "
+              "| lines | ratio | claimable | rustc tree | bustc tree | bustc's own peak | "
               "children bustc/rustc | peak phase | arenas, share of peak |",
               "|---:|---:|---|---:|---:|---:|---|---|---:|"]
     for row in s["series"]:
@@ -1210,13 +1275,46 @@ def render(payload):
                     noise.get("level"),
                     "true" if noise.get("can_claim_differences") else "false",
                     payload.get("reps"), payload.get("warmup")))
+    # A ratio is a claim against a binary and a reference. The block said neither, so
+    # the same tree read two different numbers on two hosts with nothing in the table to
+    # say which compiler produced each -- the md5 is the identity every report quotes,
+    # and the rustc version is what an own ratio is a multiple of.
+    host = payload.get("host") or {}
+    if host.get("transparent_hugepage") or host.get("page_probe_kb"):
+        huge = host.get("transparent_hugepage") or {}
+        lines.append("")
+        lines.append("kernel %s, transparent_hugepage `%s` (`defrag` `%s`), a fixed 4 MiB "
+                     "allocation costs %s kB of RSS."
+                     % (host.get("kernel") or "unrecorded",
+                        huge.get("enabled") or "unexposed", huge.get("defrag") or "unexposed",
+                        host.get("page_probe_kb") if host.get("page_probe_kb") is not None
+                        else "-"))
+    bustc_arm = payload.get("bustc") or {}
+    if bustc_arm.get("md5") or bustc_arm.get("path"):
+        lines.append("")
+        lines.append("bustc `%s` at %s; reference %s."
+                     % (bustc_arm.get("md5") or "-", bustc_arm.get("path") or "-",
+                        ((payload.get("rustc") or {}).get("vV") or "an unrecorded rustc")
+                        .splitlines()[0].strip() if (payload.get("rustc") or {}).get("vV")
+                        else "an unrecorded rustc"))
     lines.append("")
-    lines.append("| input | lines | rustc peak | bustc peak | ratio (own) | range | "
-                 "tree ratio | status |")
-    lines.append("|---|---:|---:|---:|---:|---|---:|---|")
+    # The cells a reader judges must be the quantity the ratio beside them was taken
+    # from. This header used to say `rustc peak | bustc peak` while both cells carried
+    # the whole-tree median, so an own ratio sat beside two tree numbers and a bystander
+    # deciding whether a row straddled the bar read a range that did not bracket the
+    # figure next to it. Both bases are printed now, each under its own name.
+    lines.append("| input | lines | rustc own | bustc own | ratio (own) | spread of paired ratios | "
+                 "tree ratio | tree rustc, bustc | status |")
+    lines.append("|---|---:|---:|---:|---:|---|---:|---:|---|")
     for row in rows:
-        rr = row["arms"]["rustc"].get("median_mb")
-        bb = None if row["arms"]["bustc"].get("partial") else row["arms"]["bustc"].get("median_mb")
+        own_basis = row.get("own_ratio") is not None
+        rustc_arm, bustc_arm = row["arms"]["rustc"], row["arms"]["bustc"]
+        partial = bustc_arm.get("partial")
+        rr = rustc_arm.get("process_median_mb") if own_basis else rustc_arm.get("median_mb")
+        bb = None if partial else (bustc_arm.get("process_median_mb") if own_basis
+                                   else bustc_arm.get("median_mb"))
+        rt = rustc_arm.get("median_mb")
+        bt = None if partial else bustc_arm.get("median_mb")
         ratio = (row.get("own_ratio") or row.get("ratio") or {}).get("value")
         rng = (row.get("own_ratio") or row.get("ratio") or {}).get("range")
         tree = (row.get("ratio") or {}).get("value")
@@ -1226,13 +1324,15 @@ def render(payload):
             status = status[:100] + "..." if len(status) > 100 else status
         elif ratio is None:
             status = "unmeasured"
-        lines.append("| %s | %d | %s | %s | %s | %s | %s | %s |"
+        tree_cells = "%s, %s" % ("-" if not rt else "%.1f MB" % rt, "-" if not bt else "%.1f MB" % bt)
+        lines.append("| %s | %d | %s | %s | %s | %s | %s | %s | %s |"
                      % (row["input"], row["lines"],
                         "-" if not rr else "%.1f MB" % rr,
                         "-" if not bb else "%.1f MB" % bb,
                         "-" if not ratio else "%.2fx" % ratio,
                         "-" if not rng else "%.2f-%.2f" % tuple(rng),
                         "-" if not tree else "%.2fx" % tree,
+                        tree_cells,
                         status))
     lines.extend(_scaling_lines(payload))
     lines.append("")
@@ -1318,7 +1418,9 @@ def main(argv=None):
                     help="comma-separated line counts for portable crates; empty to skip")
     ap.add_argument("--reps", type=int, default=3, help="measured reps per arm (default 3)")
     ap.add_argument("--warmup", type=int, default=1, help="warmup reps per arm (default 1)")
-    ap.add_argument("--bustc", default=BUSTC, help="the compiler under test")
+    ap.add_argument("--bustc", required=True,
+                    help="the compiler under test, by absolute path: there is no default, "
+                         "because a silent one published a debug build as the sweep")
     # Under `memory/`, which is gitignored: a local run never dirties the tree, and
     # it lands where the CI lane puts it.
     ap.add_argument("--out", default="memory/head-to-head")
@@ -1399,6 +1501,8 @@ def main(argv=None):
                  "cpu": info.get("cpu", {}).get("Model name"),
                  "threads": info.get("threads"),
                  "kernel": info.get("kernel"),
+                 "transparent_hugepage": transparent_hugepage(),
+                 "page_probe_kb": page_probe_kb(),
                  "noise": {"level": noise_after.get("level"),
                            "can_claim_differences": noise_after.get("claimable"),
                            "flags": noise_after.get("flags"),
