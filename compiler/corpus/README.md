@@ -164,12 +164,20 @@ comparison. Neither is a discovery.
 | `p_include_data` | `include_str!`/`include_bytes!` read files beside the source at compile time — text with and without a trailing newline, and a binary blob with a zero byte |
 | `p_include_stmt` | `include!` at statement position splices a single expression into the block |
 | `p_alias_import` | `use m::Pair;` binds a type alias and a use expands through it |
+| `p_vec_element_owns_a_buffer` | `Vec<Inner>` where `Inner` holds a `Vec` — the element's glue releases its buffer on `clear`, in a by-value `for`, and at the end of scope |
+| `p_vec_of_hashtables` | `Vec<HashMap<i64, i64>>` — each element's table block goes back where the vector gives the element up |
 | `p_ref_return_generic` | a function returning `&T`/`&mut T` for a type parameter, sourced from a reference parameter, with the writes going through the returned reference |
 | `p_zst_enum_payload` | a zero-sized payload in an enum variant (`Result<T, Unit>`, `Option<Unit>`), whose tag is the whole value |
 | `p_ref_return_plain` | `fn f(p: &P) -> &P { p }` — the concrete reference return a parameter supplies, which replaces the retired `ref_return` refusal |
 | `p40_user_iterator` | the user-implementable iterator protocol: a struct with its own `impl Iterator` walked by `for`, by `while let` and by `?`, a struct item, an empty iterator whose body never runs, `break`/`continue` inside a walk of the user's `next`, and `impl DoubleEndedIterator`/`FusedIterator` walked backwards by `it.rev()` — by hand and behind an `I: DoubleEndedIterator<Item = u32>` bound |
 | `p_alias_default_param` | `type Res<T, E = Boom> = Result<T, E>;` takes its default in a one-argument use, the obvious two-argument use writes it, and a bare `Row` defaults every parameter |
 | `p41_range_value_for` | a `for` over a range value held in a local (`r = 0..4`) walks the counter the range names, with the bounds read from two locals as well as written in place |
+| `asm_comment_barrier` | an `asm!` block whose template is only a comment, over one `inout(reg)` place — the optimisation barrier `zmij` writes, which the program reads back unchanged |
+| `p42_array_value_for` | a `for` over an array by value (`for x in a` binds a copy of each element) and the same array read again through `&`, which prints the numbers the walk left in place |
+| `p_duration_surface` | `Duration`: the width rustc lays out (16), the constructors and sub-second splits round-tripping through `as_secs`/`subsec_nanos`, and `ZERO`/`MAX` |
+| `p_supertrait_sized_through_copy` | a supertrait applied to `Self` by value (`Add<Output = Self>`) is discharged by the `Copy` bound beside it, which promises `Sized` |
+| `p_supertrait_prelude_traits_resolve` | a trait whose supertraits are prelude names the crate never imports (`From`, `PartialOrd`) resolves its rows, where before the declaration stopped at `E0405` |
+| `p_prelude_from_partialord_rows` | the prelude impl rows for the primitives an impl must discharge: `u32: From<u8>`, `u32: Into<u64>`, `u32: PartialOrd` |
 
 <!-- /corpus:programs -->
 
