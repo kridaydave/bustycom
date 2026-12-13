@@ -6228,9 +6228,12 @@ self.is_place(base)
         // an `i64`/`u64`, and rustc prints a 128-bit value's own digits. Widening
         // one to a leaf's width printed the low 64 bits — `{:x}` of `1i128 << 100`
         // was `0` — so it is refused rather than truncated, and `{}` (which this
-        // build prints with its own 128-bit routine) is unaffected.
+        // build prints with its own 128-bit routine) is unaffected. The name says
+        // flags rather than width and precision because a bare `{:e}` on a 128-bit
+        // integer is refused here too, and a message that names a width the program
+        // never wrote is the kind of sentence that costs an hour.
         if matches!(self.representative(ty), Ty::Int(int) if int.bits() == 128) {
-            refusal(self.diags, span, "a width or precision on a 128-bit integer");
+            refusal(self.diags, span, "a placeholder's flags on a 128-bit integer");
             return Err(());
         }
         let mut made = made;
