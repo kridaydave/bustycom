@@ -1524,6 +1524,117 @@ class DirectRunTest(unittest.TestCase):
         self.assertIn("MasterPushRuleTest", (done.stderr or "") + (done.stdout or ""))
 
 
+class SelfHostedLaneTest(unittest.TestCase):
+    """Pull requests run on the worker; master, the queue and the nightly stay hosted.
+
+    A hosted minute is the scarce thing: jobs were accepted and never assigned from 17:39Z
+    while 56 sat queued and the status page stayed clean. The worker is a warm disk and no
+    queue, and it needed one thing to be usable — a toolchain step that installs what the
+    box lacks instead of dying at step one with `rustup: command not found`.
+
+    Two properties are read out of the workflow rather than trusted: which lanes a pull
+    request puts on the worker, and that nothing a landing runs went with them. A third
+    is read out of the composite: that the toolchain step installs rustup when it is
+    absent, and does nothing when the box already answers.
+    """
+
+    LANES = ("build", "in-process", "selftest", "memory", "refuse-freshness")
+
+    def read(self, path):
+        with open(os.path.join(ROOT, path), encoding="utf-8") as f:
+            return f.read()
+
+    def jobs(self):
+        text = self.read(".github/workflows/busty.yml")
+        body = text[text.index("\njobs:\n"):]
+        marks = [(m.start(), m.group(1)) for m in re.finditer(r"(?m)^  ([A-Za-z][\w-]*):$", body)]
+        return {name: body[at:(marks[i + 1][0] if i + 1 < len(marks) else len(body))]
+                for i, (at, name) in enumerate(marks)}
+
+    def value(self, job, key):
+        found = re.search(r"(?m)^    %s: (.+)$" % key, job)
+        return found.group(1).strip() if found else None
+
+    def test_a_pull_request_lane_runs_on_the_worker(self):
+        jobs = self.jobs()
+        for name in self.LANES:
+            self.assertIn(name, jobs, "the workflow no longer has a `%s` job" % name)
+            selector = self.value(jobs[name], "runs-on") or ""
+            self.assertIn("self-hosted", selector,
+                          "`%s` does not run on the worker for a pull request, so it takes a hosted "
+                          "minute for work a paid-for box could do" % name)
+            self.assertIn("poopmachine", selector,
+                          "`%s` names no worker label, so a second self-hosted runner could take a "
+                          "job the box's warm disk was meant for" % name)
+            self.assertIn("github.event_name == 'pull_request'", selector,
+                          "`%s` runs on the worker for events that are not pull requests" % name)
+
+    def test_a_landing_and_the_nightly_stay_on_hosted(self):
+        """A landing is two jobs and the worker is not in them: it is a pull-request lane."""
+        jobs = self.jobs()
+        hosted = [name for name, job in jobs.items()
+                  if (self.value(job, "runs-on") or "").endswith("ubuntu-24.04")]
+        for name in ("distance", "compat", "codegen", "benchmark", "coverage"):
+            self.assertIn(name, hosted,
+                          "`%s` moved to the worker: it runs on the nightly, and the nightly is "
+                          "where the box is not asked for anything" % name)
+        # A push lane may name the worker, but only behind the guard that makes a push
+        # resolve to hosted: the expression `pull_request && worker || ubuntu-24.04` is
+        # the shape, and a selector without both halves is one where a landing can land
+        # on a box that is meant for pull requests.
+        push = [name for name, job in jobs.items()
+                if MergeQueueTest.runs(self, MergeQueueTest.condition(self, job, name), "push")]
+        self.assertIn("build", push)
+        for name in push:
+            selector = self.value(jobs[name], "runs-on") or ""
+            if "self-hosted" not in selector:
+                continue
+            self.assertIn("github.event_name == 'pull_request'", selector,
+                          "`%s` runs on a push and can resolve to the worker: the selector is not "
+                          "guarded on the event" % name)
+            self.assertIn("|| 'ubuntu-24.04'", selector,
+                          "`%s` runs on a push and has no hosted fallback in its selector" % name)
+
+    def test_an_offline_worker_is_named_and_not_a_silent_queue(self):
+        jobs = self.jobs()
+        self.assertIn("preflight", jobs, "no preflight: an offline worker is a queue that never "
+                                         "moves, and nothing says which label is missing")
+        preflight = jobs["preflight"]
+        self.assertNotIn("self-hosted", self.value(preflight, "runs-on") or "",
+                         "`preflight` runs on the worker it is meant to report on, so it is mute "
+                         "exactly when it is needed")
+        self.assertIn("github.event_name == 'pull_request'", self.value(preflight, "if") or "",
+                      "`preflight` runs on events with no worker lanes")
+        window = re.search(r"WATCH_S: '(\d+)'", preflight)
+        self.assertIsNotNone(window, "`preflight` has no watch window")
+        self.assertLessEqual(int(window.group(1)), 300,
+                             "the watch window is longer than five minutes, which is not a fast "
+                             "failure")
+        self.assertIn("poopmachine", preflight,
+                      "`preflight` does not name the label it is reporting on")
+        self.assertIn("$GITHUB_STEP_SUMMARY", preflight,
+                      "`preflight` decides in silence: the failure has to be readable beside the run")
+        self.assertNotIn("preflight", ("selftest", "memory"),
+                         "making `preflight` required would block every merge on a diagnostic")
+
+    def test_the_toolchain_step_installs_rustup_when_the_box_has_none(self):
+        composite = self.read(".github/actions/rust-env/action.yml")
+        step = composite[composite.index("Install rustup itself when the box has none"):]
+        step = step[:step.index("- name:", 10)]
+        self.assertIn("command -v rustup", step,
+                      "the toolchain step assumes rustup exists, which is `rustup: command not found`")
+        self.assertIn("sh.rustup.rs", step,
+                      "the toolchain step has no way to install rustup on a box that lacks it")
+        self.assertIn("$GITHUB_PATH", step,
+                      "a bootstrap install that does not reach `GITHUB_PATH` is invisible to the "
+                      "steps after it")
+        self.assertIn("exit 0", step,
+                      "the step does not no-op when the box already answers, so a warm worker pays "
+                      "a network round trip every job")
+        self.assertLess(step.index("command -v rustup"), step.index("sh.rustup.rs"),
+                        "the step installs before it checks whether it needs to")
+
+
 class MergeQueueTest(unittest.TestCase):
     """The `merge_group` half of the merge bar, walked from the YAML.
 

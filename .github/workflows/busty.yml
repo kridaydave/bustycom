@@ -76,21 +76,76 @@ permissions:
   actions: read
 
 jobs:
+  preflight:
+    # The worker going offline must read as a named failure, not as a queue that never
+    # moves. It cannot be asked of the runners API — `/actions/runners` is 403 for this
+    # App — so it is asked of this run: a pull-request lane that is still `queued` after
+    # `WATCH_S` is a label nobody answered. The window is short on purpose; when the box
+    # is healthy this job exits in the tens of seconds, as soon as every lane has left
+    # the queue.
+    #
+    # It is a diagnostic and not a gate: it runs on hosted so it can speak while the
+    # worker is mute, it names the label and the lanes in its failure, and it is not a
+    # required check — the lanes it is about are.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Watch the worker lanes and name the label if nobody answers
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WATCH_S: '240'
+        shell: bash
+        run: |
+          set -uo pipefail
+          started=$(date +%s)
+          while :; do
+            still=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" \
+              --jq '[.jobs[] | select(.status == "queued") | .name] | join(", ")' 2>/dev/null || echo "unreadable")
+            if [ -z "$still" ]; then
+              echo "every lane has left the queue after $(( $(date +%s) - started ))s: the worker answered"
+              exit 0
+            fi
+            elapsed=$(( $(date +%s) - started ))
+            echo "${elapsed}s: still queued: $still"
+            if [ "$elapsed" -ge "$WATCH_S" ] && [ "$still" = "unreadable" ]; then
+              echo "::error::the jobs API could not be read for run $GITHUB_RUN_ID after ${WATCH_S}s, so this job cannot say whether the worker answered. That is a token or API problem, not a verdict on the tree."
+              exit 1
+            fi
+            if [ "$elapsed" -ge "$WATCH_S" ]; then
+              echo "::error::runner label 'poopmachine' answered nothing in ${WATCH_S}s, so these lanes have no runner: $still. Either the box is offline (its session, the runner service, or its labels) or the queue is deeper than the box can serve. Merges are blocked until it returns; nothing about this tree is at fault."
+              {
+                echo "### runner label 'poopmachine' is not answering"
+                echo ""
+                echo "After ${WATCH_S}s these lanes were still queued with no runner assigned: **$still**."
+                echo "That is the worker, not the change: check the box's runner service and that its labels are still self-hosted and poopmachine."
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+            sleep 20
+          done
+
   build:
     # One compile, for every gate that runs the compiler. `cargo test --no-run`
     # builds the test binaries as well as `bustc`, so the gate below runs them
     # instead of building them.
     #
-    # Hosted `ubuntu-24.04` for master and pull requests alike: `poopmachine` is
-    # offline while Kriday records, and a job queued on it fails at step one with
-    # `rustup: command not found`. Restore the pull-request lane — a warm disk and
-    # no queue — with
-    # `runs-on: ${{ github.event_name == 'pull_request' && fromJSON('["self-hosted","poopmachine"]') || 'ubuntu-24.04' }}`.
+    # A pull request runs on `poopmachine`, master and the nightly on hosted
+    # `ubuntu-24.04`. The worker is a warm disk and no queue, and a hosted minute is
+    # the scarce thing tonight: jobs were accepted and never assigned from 17:39Z while
+    # 56 sat queued and the status page stayed clean.
+    #
+    # What kept this reverted was `rustup: command not found` on the box: the composite
+    # assumed a toolchain and exited at step one. It now installs rustup when it is
+    # absent (and treats a rustup whose shims point at nothing as absent), installs the
+    # pinned channel only when that channel is not already there, and never reaches the
+    # network for what is present — so the box is either usable or says which toolchain
+    # it could not get.
+    #
     # `timeout-minutes` is deliberately short: a hung build must fail the check in
-    # minutes, not hold a merge open. (It does not cover a worker that is offline —
-    # a queued job has no timeout — so an offline box is an alerting problem, not
-    # a workflow one.)
-    runs-on: ubuntu-24.04
+    # minutes, not hold a merge open. (It does not cover a worker that is offline — a
+    # queued job has no timeout — which is what `preflight` exists to name.)
+    runs-on: ${{ github.event_name == 'pull_request' && fromJSON('["self-hosted","poopmachine"]') || 'ubuntu-24.04' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -369,10 +424,10 @@ jobs:
     # label toggle would cancel this run and start it again — a reviewer labelling a
     # pull request mid-review would destroy its verdict and pay for it twice.
     #
-    # Restore the worker lane — and its warm disk — with `runs-on: ${{ github.event_name == 'pull_request' && fromJSON('["self-hosted","poopmachine"]') || 'ubuntu-24.04' }}`
-    # once `poopmachine` is back.
+    # A pull request runs on `poopmachine` for the same reason `build` does: a warm disk
+    # and a runner nobody else is queued behind.
     if: github.event_name == 'pull_request' && github.event.action != 'labeled' && github.event.action != 'unlabeled'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event_name == 'pull_request' && fromJSON('["self-hosted","poopmachine"]') || 'ubuntu-24.04' }}
     # The cold `--features llvm` build links `libLLVM-23`, then one corpus run.
     timeout-minutes: 30
     # `direct` is the in-process assembler, no helper involved; `helper` is the same
@@ -811,15 +866,14 @@ jobs:
     # at once on this runner — the wall is what a fold pays, and three runners
     # were three queues. The name is the required check; branch protection wants
     # exactly `selftest` and `memory`.
-    # Hosted for pull requests too while `poopmachine` is offline; restore
-    # `runs-on: ${{ github.event_name == 'pull_request' && fromJSON('["self-hosted","poopmachine"]') || 'ubuntu-24.04' }}`
-    # once the workers are back.
+    # A pull request runs on `poopmachine`; master, a merge-queue entry and the
+    # nightly stay on hosted `ubuntu-24.04`.
     # Not on `labeled`/`unlabeled`: those types exist for `memory`'s `heavy` ladder
     # and nothing here reads a label. With `cancel-in-progress`, a label toggle
     # cancels this run and starts it again, so a pull request labelled mid-review
     # loses the verdict it had and pays for a second one.
     if: github.event.action != 'labeled' && github.event.action != 'unlabeled'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event_name == 'pull_request' && fromJSON('["self-hosted","poopmachine"]') || 'ubuntu-24.04' }}
     needs: build
     timeout-minutes: 30
     env:
@@ -1371,7 +1425,7 @@ jobs:
     # measurement, and the box is where it must not be debugged. The full four-rung
     # ladder on master needs a memory ceiling the box does not have either.
     needs: build
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event_name == 'pull_request' && fromJSON('["self-hosted","poopmachine"]') || 'ubuntu-24.04' }}
     permissions:
       contents: read
       # The link-path row is posted on the pull request from this job now.
@@ -2348,7 +2402,7 @@ jobs:
     # touch the floor or the scoreboard: `scripts/conformance.py --gate` is still
     # the gate, and a row nobody declared is still the gate's business.
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event_name == 'pull_request' && fromJSON('["self-hosted","poopmachine"]') || 'ubuntu-24.04' }}
     # The build is the only slow part and it only happens when a `refuse` row is in
     # the diff. Generous, because a cold compiler build on a shared runner is not a
     # measurement and must not be a flake.
