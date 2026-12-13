@@ -40,6 +40,11 @@ pub enum BuiltinKind {
     /// `std::collections::BTreeSet`: the same sorted table with no value
     /// column, so its iteration order is its key order by construction.
     BTreeSet,
+    /// `std::collections::LinkedList`: the list is a value of three words — the
+    /// head node, the tail node and the length — and every node past it is a
+    /// separate allocation the std runtime makes. The value owns those nodes,
+    /// which is why the kind exists: the end of a binding's scope is where they go.
+    LinkedList,
 }
 
 /// One standard library type, template or instantiation. An instance carries the
