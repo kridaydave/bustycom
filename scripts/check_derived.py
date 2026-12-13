@@ -48,6 +48,8 @@ default: the check cannot tell what may regenerate it.
   ./scripts/check_derived.py --check --base HEAD~3
   ./scripts/check_derived.py --simulate           # two concurrent PRs, both merge orders
   ./scripts/check_derived.py --simulate --legacy  # ... as the repository was laid out before this
+  ./scripts/check_derived.py --raise-floors       # the writer: raise the corpus floors, never lower one
+  ./scripts/check_derived.py --writer-input       # the writer's precondition: the tree it is handed
   ./scripts/check_derived.py --mutate             # every rule proved to fail on its own mutation
   ./scripts/check_derived.py --text               # for humans; JSON is the default
 
@@ -94,6 +96,8 @@ MASTER_ONLY = {
 }
 
 CORPUS_FLOOR = "compiler/corpus/floor.tsv"
+RETIRED = "compiler/corpus/retirements.tsv"
+PROMOTED = "compiler/corpus/promotions.tsv"
 CORPUS = "compiler/corpus"
 
 # The corpus's cases: the files whose appearance or disappearance a floor is a promise
@@ -415,7 +419,162 @@ def floor_context(changes, master_push=False):
     return None
 
 
-def published_problems(root=ROOT, publisher=False, floor_only=False):
+def landed_retirements(root=ROOT):
+    """How many retirements the record and the tree agree have actually happened.
+
+    A row that is still present, or a replacement that is missing, is not a landed
+    retirement — it is a record the gate refuses, and it buys no lowering.
+    """
+    counted = 0
+    for entry in retirement_rows(root):
+        if not entry["case"] or not entry["replaced_by"]:
+            continue
+        if not os.path.exists(os.path.join(root, entry["case"])) and \
+                os.path.exists(os.path.join(root, entry["replaced_by"])):
+            counted += 1
+    return counted
+
+
+def retirement_rows(root=ROOT):
+    """The `retired` record: `compiler/corpus/retirements.tsv`, one trade per line.
+
+    Each line is `case<TAB>replaced_by`, naming a refusal row and the program that
+    answers the same question. The record is an *input* and not a derived file, because
+    the pull request that retires a row is the one that has to write it — and a branch
+    may not write anything generated.
+
+    It is what makes a falling `min_refusals` a derived value rather than a hand edit:
+    without it a retirement is a shrink, the branch rule refuses it, and the only way to
+    land one is to skip a gate.
+    """
+    path = os.path.join(root, RETIRED)
+    entries = []
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return entries
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        case, _, replacement = stripped.partition("\t")
+        entries.append({"case": case.strip(), "replaced_by": replacement.strip()})
+    return entries
+
+
+def promotion_rows(root=ROOT):
+    """`compiler/corpus/promotions.tsv`: the cases the compiler grew into.
+
+    One `case<TAB>now_passes` line each. A promotion is not a retirement and it explains
+    no floor: the refused tally is floored by nothing (`conformance.py` says so in as many
+    words), and a compiler-corpus row that becomes a program is a `retired` entry with its
+    replacement. What the record buys is the sentence in a diff that says why a case's
+    expectation moved, and the gate's answer is whether that sentence is still true.
+    """
+    path = os.path.join(root, PROMOTED)
+    cases = []
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return cases
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        case, _, verdict = stripped.partition("\t")
+        cases.append((case.strip(), verdict.strip()))
+    return cases
+
+
+def promotions(root=ROOT):
+    """Whether each promoted case still says what the record claims it says."""
+    problems = []
+    for case, verdict in promotion_rows(root):
+        if not case:
+            problems.append("%s holds a line with no case in it" % PROMOTED)
+            continue
+        if verdict != "now_passes":
+            problems.append("%s names %s with %r: a promotion records `now_passes`, and anything else is a "
+                            "claim this gate cannot read" % (PROMOTED, case, verdict))
+            continue
+        path = os.path.join(root, case)
+        if not os.path.exists(path):
+            problems.append("%s records %s as promoted and this tree does not hold it: a promotion is a case "
+                            "that stayed, so a missing one is a deleted one" % (PROMOTED, case))
+            continue
+        header = []
+        try:
+            with open(path, encoding="utf-8") as f:
+                for line in f:
+                    if line.strip() == "// ---":
+                        break
+                    header.append(line)
+        except OSError as e:
+            problems.append("%s cannot be read: %s" % (case, e))
+            continue
+        kinds = [line.split("=", 1)[1].strip().strip('"') for line in header
+                 if line.strip().startswith("// kind") and "=" in line]
+        if kinds and kinds[0] != "pass":
+            problems.append("%s is recorded as promoted and its header still says `kind = %s`: the record and "
+                            "the case disagree, and the case is the one that runs" % (case, kinds[0]))
+    return problems
+
+
+def retirements(root=ROOT, changes=None):
+    """What the record claims, and how much of it a branch may spend.
+
+    Returns `(spendable, problems)`. Two kinds of truth, kept apart on purpose:
+
+    - **the tree's**, which holds in every context — the retired row is gone (a
+      retirement is a deletion, so a row that came back means the record is stale) and
+      the replacement program is there (a retirement with no replacement is a shrink
+      wearing the word, and a floor lowered for it would be a floor over a corpus that
+      lost a question);
+    - **this change set's**, which is what a branch may spend — only an entry the change
+      set introduces can buy a branch the right to sit under master's floor, so a branch
+      cannot inherit an old retirement and spend it on a shrink of its own.
+    """
+    problems = []
+    entries = retirement_rows(root)
+    # A change set that does not carry the record introduces no entry, so it may spend
+    # none: master's own entries are already in the floor it published, and counting them
+    # again let a branch delete a row with no record of its own and sit under that floor by
+    # however many retirements master had ever landed. `changes is None` is a caller
+    # judging the tree alone, which is the same nothing-to-spend.
+    spendable = 0
+    spent_already = set()
+    recorded_here = bool(changes) and RETIRED in changes
+    if recorded_here:
+        base_text = (changes[RETIRED] or {}).get("base_text") or ""
+        for line in base_text.splitlines():
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#") and "\t" in stripped:
+                spent_already.add(stripped.partition("\t")[0].strip())
+    for entry in entries:
+        case, replacement = entry["case"], entry["replaced_by"]
+        if not case or not replacement:
+            problems.append("%s names %r, and every line must name both the case it retires and the program that "
+                            "replaced it, separated by a tab" % (RETIRED, case or replacement))
+            continue
+        if os.path.exists(os.path.join(root, case)):
+            problems.append("%s is recorded as retired in %s and this tree still holds it: either the case came "
+                            "back or the record is stale, and a floor lowered for it would be lower than the corpus "
+                            "needs" % (case, RETIRED))
+            continue
+        if not os.path.exists(os.path.join(root, replacement)):
+            problems.append("%s retires %s with no replacement program at %s: that is a shrink recorded as a "
+                            "retirement, and a floor lowered for it would be a floor over a corpus that lost a "
+                            "question. Restore the case, or name the program that answers it"
+                            % (case, case, replacement))
+            continue
+        if recorded_here and case not in spent_already:
+            spendable += 1
+    return spendable, problems
+
+
+def published_problems(root=ROOT, publisher=False, floor_only=False, changes=None, writer_input=False):
     """Whether each of the publisher's five files is what its generator produces.
 
     `judged` answers shape: which of the five a push carries. This answers content, and
@@ -430,6 +589,24 @@ def published_problems(root=ROOT, publisher=False, floor_only=False):
     removes them fails; in the publisher's context, which is a landing on master, the
     floor must have caught up to the measurement it ships with.
 
+    **The writer's input is a third question** (`writer_input`), and it is the question a
+    tree that has only grown its corpus can answer. A landing may not carry the floor
+    (it is master-only), so the first tree master holds after one is a corpus over its
+    floor and a page behind its corpus — the two things `--raise-floors` and
+    `scripts/compiler_corpus.py --write` exist to write. Asking that tree for the
+    publisher's five was circular: the assertion was false exactly when the writer had
+    not run yet, and a red `selftest` is what kept the writer from running (it needs one
+    green). So in this context the two directions of the floor split: a rung under its
+    corpus, or a key the corpus holds and the table does not state, is the writer's
+    input and is left to it — `--raise-floors` derives both from the directory. A rung
+    *above* its corpus is not: it falls only where the retired record accounts for the
+    fall (`landed_retirements`), and that is the same rule here as in any other context —
+    a corpus that honestly shrank with nothing to record it stays a diff a person makes,
+    and it is a finding even on the tree the writer is handed. The corpus page is the
+    writer's first step and is likewise skipped; the scoreboard, its block and the
+    conformance floor are not, because nothing this writer runs rewrites them from a
+    corpus count.
+
     **The boundary, stated rather than implied:** the scoreboard's rows themselves are
     trusted. Re-deriving a row means compiling its case twice, with `rustc` and with
     `bustc`, and running both — a compiler run this gate does not make and must not make,
@@ -441,6 +618,9 @@ def published_problems(root=ROOT, publisher=False, floor_only=False):
     """
     problems = []
     counts = corpus_counts(root)
+    spendable, retired_problems = retirements(root, changes)
+    problems.extend(retired_problems)
+    problems.extend(promotions(root))
     values, floor_rows = {}, []
     try:
         with open(os.path.join(root, CORPUS_FLOOR), encoding="utf-8") as f:
@@ -463,17 +643,38 @@ def published_problems(root=ROOT, publisher=False, floor_only=False):
     # the corpus (TBE-367). The anti-shrink guarantee on a branch is the other
     # direction — the corpus still holds at least what master's floor promised — and
     # the publisher is the one context where the floor must catch up to what it measured.
+    #
+    # Except on the tree the writer is handed, where the question is not "is this true"
+    # but "does the writer's own step make it true": `raised_floor` is the rung
+    # `--raise-floors` writes, so a tree whose every rung is already what that function
+    # derives is this job's input, and a tree whose rung it would *not* reach — a fall the
+    # retired record does not account for — is a finding here too.
+    #
+    # A fall is accounted for the same way in the branch context: a branch may spend only
+    # the retirement entries its own change set introduces.
     for key, count in sorted(counts.items()):
+        retired = landed_retirements(root) if key == "min_refusals" else 0
+        if writer_input:
+            derived = raised_floor(values[key], count, retired) if key in values else count
+            if derived != count:
+                problems.append("%s states `%s` %d and this tree holds %d: --raise-floors derives %d for it, so "
+                                "this is a fall the record does not account for — the writer raises a rung and "
+                                "lowers one only by what `%s` records"
+                                % (CORPUS_FLOOR, key, values[key], count, derived, RETIRED))
+            continue
         if key not in values:
             problems.append("%s does not state `%s`, so a corpus holding %d can shrink past it"
                             % (CORPUS_FLOOR, key, count))
         elif publisher and values[key] < count:
             problems.append("%s states `%s` %d and the corpus holds %d: that is not what --raise-floors derives "
                             "from the tree this landing measured" % (CORPUS_FLOOR, key, values[key], count))
-        elif not publisher and count < values[key]:
-            problems.append("%s states `%s` %d and this tree holds %d: the corpus shrank below the floor, and a "
+        elif not publisher and count < values[key] - (spendable if key == "min_refusals" else 0):
+            granted = ""
+            if spendable and key == "min_refusals":
+                granted = " after the %d retirement(s) this change set records" % spendable
+            problems.append("%s states `%s` %d and this tree holds %d%s: the corpus shrank below the floor, and a "
                             "floor only rises — a branch that adds programs cannot raise it, and one that removes "
-                            "them cannot pass it" % (CORPUS_FLOOR, key, values[key], count))
+                            "them cannot pass it" % (CORPUS_FLOOR, key, values[key], count, granted))
     if floor_only:
         return problems
 
@@ -513,19 +714,25 @@ def published_problems(root=ROOT, publisher=False, floor_only=False):
                 problems.append("conformance/floor.json's `%s` is %d and the record it ships with holds %s %d: a "
                                 "floor above its own record fails every branch"
                                 % (key, floor[key], other, totals[other]))
-    corpus = _script("compiler_corpus")
-    if corpus is None:
-        problems.append("scripts/compiler_corpus.py cannot be loaded, so the corpus page cannot be re-derived")
-    else:
-        try:
-            expected = corpus.render()
-        except Exception as e:
-            expected = None
-            problems.append("scripts/compiler_corpus.py cannot render its table from this tree: %s" % e)
-        if expected is not None:
-            problem = _region_problem(root, "compiler/corpus/README.md", expected, corpus.block_of, "corpus:programs")
-            if problem:
-                problems.append(problem)
+    # The corpus page is the writer's first step, not this gate's finding: the derive job
+    # runs `scripts/compiler_corpus.py --write`, which renders this table from the corpus
+    # it reads, so on the tree the writer is handed the table is one landing behind by
+    # construction — its staleness is the reason the writer runs.
+    if not writer_input:
+        corpus = _script("compiler_corpus")
+        if corpus is None:
+            problems.append("scripts/compiler_corpus.py cannot be loaded, so the corpus page cannot be re-derived")
+        else:
+            try:
+                expected = corpus.render()
+            except Exception as e:
+                expected = None
+                problems.append("scripts/compiler_corpus.py cannot render its table from this tree: %s" % e)
+            if expected is not None:
+                problem = _region_problem(root, "compiler/corpus/README.md", expected, corpus.block_of,
+                                          "corpus:programs")
+                if problem:
+                    problems.append(problem)
     return problems
 
 
@@ -556,6 +763,41 @@ def change_set(base, cwd=None):
         if path and path not in out:
             out[path] = {"base_text": None, "head_text": read(cwd, path)}
     return out
+
+
+def tree_hygiene(root=ROOT):
+    """The findings that belong to the tree rather than to a change set.
+
+    A marker a merge left behind is the same class arriving by hand: it is not code, it
+    is a resolution nobody finished, and it reads as prose in a table. A listed artifact
+    that no longer exists is a stale entry, and a stale entry is a file that is quietly
+    no longer checked. Both hold of any tree, so every context reads them.
+    """
+    problems = ["%s:%d carries a merge marker: %s" % (row["path"], row["line"], row["text"])
+                for row in marker_findings(root)]
+    for path in DERIVED_FILES:
+        if not os.path.exists(os.path.join(root, path)):
+            problems.append("%s is listed as a generated artifact and does not exist: this check's list is stale, "
+                            "so nothing is guarding whatever replaced it" % path)
+    return problems
+
+
+def writer_input_problems(root=ROOT):
+    """The publisher's five on the tree the `derive` job is handed, before it writes.
+
+    The writer's own precondition, and the one question a master that has only grown its
+    corpus can answer: are the five what their generators produce *apart from* the two
+    the writer's own steps rewrite? `--raise-floors` and `scripts/compiler_corpus.py
+    --write` are what make the floor and the corpus page true again, so this reads them
+    as its input (`writer_input`) and refuses everything else — a record that is not the
+    sum of its rows, a block behind its record, a rung above its corpus, a marker.
+
+    Its caller is the `derive` job, and the tree check in `harness/tests/test_derived.py`
+    asks the same question of a master whose corpus has grown: without it, the assertion
+    that master's five are re-derivable was false precisely while the writer had not run
+    yet, `selftest` was red on that, and `derive` needs a green `selftest`.
+    """
+    return published_problems(root, publisher=True, writer_input=True) + tree_hygiene(root)
 
 
 def check(base=None, cwd=None, writer=False, master_push=False):
@@ -594,17 +836,8 @@ def check(base=None, cwd=None, writer=False, master_push=False):
         # The floors and the cases they count, and nothing else: this tree may not carry
         # the page or the floor that lag behind a corpus it grew, so the branch arm reads
         # the counts and leaves the derived files to the landing.
-        problems.extend(published_problems(root, publisher=False, floor_only=True))
-    # A marker a merge left behind is the same class arriving by hand: it is not
-    # code, it is a resolution nobody finished, and it reads as prose in a table.
-    problems.extend("%s:%d carries a merge marker: %s" % (row["path"], row["line"], row["text"])
-                    for row in marker_findings(root))
-    # A listed artifact that no longer exists is a stale entry, and a stale entry is
-    # a file that is quietly no longer checked.
-    for path in DERIVED_FILES:
-        if not os.path.exists(os.path.join(root, path)):
-            problems.append("%s is listed as a generated artifact and does not exist: this check's list is stale, "
-                            "so nothing is guarding whatever replaced it" % path)
+        problems.extend(published_problems(root, publisher=False, floor_only=True, changes=changes))
+    problems.extend(tree_hygiene(root))
     return problems
 
 
@@ -630,12 +863,28 @@ def corpus_counts(root=ROOT):
     return {"min_programs": programs, "min_refusals": refusals, "min_rustc_rows": coded}
 
 
-def raise_corpus_floors(root=ROOT):
-    """Raise `compiler/corpus/floor.tsv` to what the corpus holds, and never lower it.
+def raised_floor(current, held, retired):
+    """The rung `--raise-floors` writes, from the rung, the count and the record.
 
-    Returns `(counts, changed)`. A floor only ever rises here: a corpus that
-    genuinely shrank is a decision with a diff of its own, and this leaves that diff
-    to the branch that makes it.
+    One function because the writer and the gate that judges the tree it is handed must
+    not be able to disagree about what the writer would write: a rung rises to the count
+    it measures, and falls only to a count the retired record accounts for exactly.
+    """
+    if held < current and current - held == retired:
+        return held
+    return max(current, held)
+
+
+def raise_corpus_floors(root=ROOT):
+    """Write `compiler/corpus/floor.tsv` from what the corpus holds.
+
+    Returns `(counts, changed)`. A rung rises to the count it measures. It falls only
+    where the record accounts for the fall: `min_refusals` may drop by exactly the number
+    of *landed* retirements in `compiler/corpus/retirements.tsv` (each one deletes a
+    refusal row and names the program that replaced it), because there the smaller count
+    is derived and the record says why. Any other fall is left alone — a corpus that
+    genuinely shrank is a decision with a diff of its own, and this writer does not make
+    it silently.
     """
     path = os.path.join(root, CORPUS_FLOOR)
     counts = corpus_counts(root)
@@ -655,7 +904,9 @@ def raise_corpus_floors(root=ROOT):
         except ValueError:
             lines.append(line)
             continue
-        raised = max(current, counts.get(key, current))
+        held = counts.get(key, current)
+        retired = landed_retirements(root) if key == "min_refusals" else 0
+        raised = raised_floor(current, held, retired)
         changed = changed or raised != current
         lines.append("%s\t%d" % (key, raised))
     for key in sorted(set(counts) - seen):
@@ -1084,6 +1335,11 @@ def main(argv=None):
                       help="tracked files a merge or a rebase left conflict markers in (the default of --check too)")
     what.add_argument("--raise-floors", action="store_true",
                       help="the writer: raise compiler/corpus/floor.tsv to what the corpus holds")
+    what.add_argument("--writer-input", action="store_true",
+                      help="the writer's precondition: judge this tree as the one the `derive` job is handed, where "
+                           "a floor under its corpus and a corpus page behind it are that job's own next steps and "
+                           "not findings. A rung above its corpus is still a finding, and no branch's gate runs "
+                           "this way")
     ap.add_argument("--legacy", action="store_true", help="with --simulate: add what a branch had to write before")
     ap.add_argument("--writer", action="store_true",
                     help="this caller is the `capy/derive` pull request the derive job opens when master refuses its "
@@ -1132,6 +1388,9 @@ def main(argv=None):
         if args.raise_floors:
             counts, changed = raise_corpus_floors()
             return report(True, [], args.text, {"corpus": counts, "raised": changed})
+        if args.writer_input:
+            problems = writer_input_problems(ROOT)
+            return report(not problems, problems, args.text, {"context": "writer-input"})
         if args.markers:
             findings = marker_findings(ROOT)
             problems = ["%s:%d carries a merge marker: %s" % (row["path"], row["line"], row["text"])

@@ -248,7 +248,7 @@ impl<'a> CodegenItem<'a> {
             // A `String` is the same three words in the same order: the buffer,
             // the live length and the capacity.
             Ty::String => "{ ptr, i64, i64 }".to_owned(),
-            Ty::Option { elem } => format!("{{ i1, {} }}", self.llvm(elem.ty())),
+            Ty::Option { elem } => format!("{{ i1, {} }}", self.value_llvm(elem.ty())),
             // A function pointer and a function item are one word; a captured
             // address is too.
             Ty::FnPtr(_) | Ty::FnItem(_) | Ty::Ptr(_) | Ty::Box(_) => "ptr".to_owned(),
@@ -273,7 +273,7 @@ impl<'a> CodegenItem<'a> {
             // shape rustc's tuple has: `(u128, u64)` is `{ i128, i64 }`.
             Ty::Tuple(index) => match self.tuples.get(index as usize) {
                 Some(elements) => {
-                    let listed: Vec<String> = elements.iter().map(|element| self.llvm(*element)).collect();
+                    let listed: Vec<String> = elements.iter().map(|element| self.value_llvm(*element)).collect();
                     format!("{{ {} }}", listed.join(", "))
                 }
                 None => "void".to_owned(),
@@ -305,6 +305,28 @@ impl<'a> CodegenItem<'a> {
             // bug: the item pass retries a body that met one, and a body
             // still carrying one after its retries is refused upstream.
             | Ty::Opaque(_) => "i32".to_owned(),
+        }
+    }
+
+    /// A value of no bytes where a value has to sit: `void` is allowed only as a
+    /// function result, so a struct member, a parameter or an argument of type
+    /// `()` is the empty struct `{}`. A `void` reaching any of those three is a
+    /// module every assembler rejects, which is why the text of a zero-sized
+    /// value and the text of a `()` result are two different questions.
+    fn value_llvm(&self, ty: Ty) -> String {
+        match self.llvm(ty) {
+            llvm if llvm == "void" => "{}".to_owned(),
+            llvm => llvm,
+        }
+    }
+
+    /// One operand in text — a call argument, an `insertvalue`'s inserted value:
+    /// its type beside its value. A value of no bytes has no constant to name, so
+    /// it is `{} zeroinitializer` rather than `{} 0`.
+    fn operand_llvm(&self, ty: Ty, value: &str) -> String {
+        match self.value_llvm(ty) {
+            ty if ty == "{}" => "{} zeroinitializer".to_owned(),
+            ty => format!("{ty} {value}"),
         }
     }
 
@@ -2602,7 +2624,7 @@ impl LlvmBackend {
                             other => (other, false),
                         };
                         let option_ty = match pointee {
-                            Ty::Option { elem } => format!("{{ i1, {} }}", item.llvm(elem.ty())),
+                            Ty::Option { elem } => format!("{{ i1, {} }}", item.value_llvm(elem.ty())),
                             Ty::OptRef { .. } => "{ i1, ptr }".to_owned(),
                             other => {
                                 return Err(format!("a tag read from a `{}`, which is not an option", other.name()));
@@ -2989,13 +3011,13 @@ impl LlvmBackend {
                         let tagged = temps.next();
                         ir.push_str(&format!("  %{tagged} = insertvalue {option} undef, i1 1, 0\n"));
                         let filled = temps.next();
-                        ir.push_str(&format!("  %{filled} = insertvalue {option} %{tagged}, {payload_ty} {payload}, 1\n",
-                            payload_ty = match dest_ty {
-                                Ty::Option { elem } => item.llvm(elem.ty()),
-                                // An `OptRef` is `{ i1, ptr }`: its payload is the address.
-                                Ty::OptRef { .. } => "ptr".to_owned(),
-                                _ => return Err(format!("`Some` into a `{}`", dest_ty.name())),
-                            }));
+                        let filled_operand = match dest_ty {
+                            Ty::Option { elem } => item.operand_llvm(elem.ty(), &payload),
+                            // An `OptRef` is `{ i1, ptr }`: its payload is the address.
+                            Ty::OptRef { .. } => format!("ptr {payload}"),
+                            _ => return Err(format!("`Some` into a `{}`", dest_ty.name())),
+                        };
+                        ir.push_str(&format!("  %{filled} = insertvalue {option} %{tagged}, {filled_operand}, 1\n"));
                         ir.push_str(&format!("  store {option} %{filled}, ptr %l{}\n", dest.0));
                     }
                     Rvalue::OptionNone { .. } => {
@@ -3026,7 +3048,7 @@ impl LlvmBackend {
                             Ty::OptRef { elem, .. } => (elem, true),
                             other => return Err(format!("a payload read from a `{}`", other.name())),
                         };
-                        let payload_ty = if pointee_is_optref { "ptr".to_owned() } else { item.llvm(elem.ty()) };
+                        let payload_ty = if pointee_is_optref { "ptr".to_owned() } else { item.value_llvm(elem.ty()) };
                         let temp = temps.next();
                         if through {
                             let at = temps.next();
@@ -4229,9 +4251,6 @@ fn pointee_of(item: &CodegenItem<'_>, ty: Ty) -> Option<Ty> {
     }
 }
 
-/// The LLVM type and alignment a load or a store of `ty` is written with, and
-/// `None` for a value with no bytes: an `i8`-less `void` is not a type LLVM will
-/// load, and a zero-sized value has nothing to move.
 /// Whether a parameter or an argument of `ty` carries a byte. `void` is legal
 /// only as a function result, so a zero-sized parameter written into a
 /// signature is a module LLVM's parser rejects outright — `declare void
@@ -4245,6 +4264,9 @@ fn moves_bytes(item: &CodegenItem<'_>, ty: Ty) -> bool {
     item.llvm(ty) != "void"
 }
 
+/// The LLVM type and alignment a load or a store of `ty` is written with, and
+/// `None` for a value with no bytes: an `i8`-less `void` is not a type LLVM will
+/// load, and a zero-sized value has nothing to move.
 fn sized_llvm(item: &CodegenItem<'_>, ty: Ty) -> Option<(String, u64)> {
     let text = item.llvm(ty);
     match text.as_str() {

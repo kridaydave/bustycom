@@ -998,6 +998,23 @@ jobs:
     # Only after `selftest` is green on this landing: a red master does not get its
     # artifacts rewritten, and `--write` is its own gate (tight floors, host failures
     # refused, the block re-rendered and checked).
+    #
+    # That precondition used to make this job unreachable exactly when it was needed. A
+    # landing may not carry the corpus floors (`compiler/corpus/floor.tsv` is master-only),
+    # so the tree master holds after one is a corpus over its floor and a page behind its
+    # corpus — and `harness/tests/test_derived.py`'s whole-tree check failed on it, inside
+    # `selftest`, and `needs: [build, selftest]` then skips this job: the writer that
+    # raises a stale floor could only run on a tree whose floor was not stale. Four
+    # `chore(derived):` cycles were run by hand in one night to break that loop, and every
+    # open pull request paid the red meanwhile (it re-derives on its own tree).
+    #
+    # The question was wrong, not the answer: re-derivability was being asked of a tree
+    # this job has not touched yet. It now asks the writer's question — `--writer-input`,
+    # which is also the first gate below — where a rung under its corpus and a corpus page
+    # behind it are what the next two steps write, while a rung *above* its corpus, a
+    # record that is not the sum of its rows and a block behind its record are findings
+    # here exactly as they were before. `needs:` is unchanged, deliberately: a master red
+    # for any other reason still gets no artifacts.
     # A master push, or a dispatch that says `derive: true` — the rehearsal that proves
     # the publishing path without waiting for a landing. A rehearsal never reaches
     # master: its direct push is refused like any other branch's, so it takes the
@@ -1054,6 +1071,14 @@ jobs:
         run: |
           test -x compiler/target/debug/bustc || { echo '::error::the restored build carries no bustc'; exit 2; }
           find compiler/target -exec touch {} +
+
+      - name: Gate the tree the writer was handed
+        # `--writer-input`: the floor's rungs and the corpus page are allowed to lag on
+        # this tree because the next two steps are what write them; everything else about
+        # the five must already agree with its generator. It is the same check `selftest`
+        # runs on a master that has only grown its corpus, and it is why that check can be
+        # green here: a stale floor is this job's input, not a reason to skip it.
+        run: ./scripts/check_derived.py --writer-input --text
 
       - name: Render the corpus page's table from its rows
         run: ./scripts/compiler_corpus.py --write --as-writer --json > corpus.json

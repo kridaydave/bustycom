@@ -48,14 +48,22 @@ def _row(name="tier:10k", kind="tier", label="10k", crate_type="lib", children=F
         "children": children, "lines": 10000, "status": status,
         "arms": {
             "rustc": {"median_kb": rustc_kb, "process_peak_kb": [rustc_own_kb],
+                      "cpu_ms": [120.0, 121.0], "cpu_median_ms": 120.5,
+                      "wall_ms": [130.0, 131.0], "wall_median_ms": 130.5,
                       "load1_before": {"min": 0.4, "max": 0.7, "values": [0.4, 0.7]}},
             "bustc": {"median_kb": bustc_kb, "process_peak_kb": [bustc_own_kb],
+                      "cpu_ms": [60.0, 61.0], "cpu_median_ms": 60.5,
+                      "wall_ms": [70.0, 71.0], "wall_median_ms": 70.5,
                       "load1_before": {"min": 0.4, "max": 0.4, "values": [0.4]}},
         },
     }
     if status == "measured":
         row["ratio"] = {"value": ratio, "range": [ratio - 0.1, ratio + 0.1],
                         "claimable": claimable, "refused": None if claimable else "inside the floor"}
+        row["cpu_ratio"] = {"value": 2.0, "range": [1.98, 2.02], "claimable": claimable,
+                            "refused": None if claimable else "inside the floor"}
+        row["wall_ratio"] = {"value": 1.85, "range": [1.83, 1.87], "claimable": claimable,
+                             "refused": None if claimable else "inside the floor"}
         row["own_ratio"] = {
             "value": ratio if own_ratio is None else own_ratio,
             "range": [(ratio if own_ratio is None else own_ratio) - 0.1,
@@ -177,6 +185,35 @@ class Rendering(unittest.TestCase):
         body = self.render(_payload([_row()]))
         self.assertIn("spawns no child", body)
         self.assertIn("second decimal", body)
+
+    def test_the_wall_row_names_both_time_bases_and_claims_neither_blindly(self):
+        body = self.render(_payload([_row()]))
+        self.assertIn("ratio (own)", body)
+        self.assertIn("Which time is which", body)
+        self.assertIn("own CPU", body)
+        self.assertIn("elapsed time", body)
+        self.assertIn("**2.00x**", body)
+        self.assertIn("1.85x", body)
+
+    def test_a_time_ratio_inside_its_floor_is_not_quoted(self):
+        row = _row()
+        row["cpu_ratio"] = {"value": 1.02, "range": [1.01, 1.03], "claimable": False,
+                            "refused": "inside the run-to-run floor"}
+        body = self.render(_payload([row]))
+        self.assertIn("inside the floor", body)
+        self.assertNotIn("**1.02x**", body)
+
+    def test_a_resolved_difference_against_bustc_is_never_called_noise(self):
+        """The repository has already paid for this one once: a difference bigger than
+        the floor, going the wrong way, is a measurement -- not an unresolvable one."""
+        for key, word in (("own_ratio", "rustc lower"), ("cpu_ratio", "rustc faster")):
+            row = _row()
+            row[key] = {"value": 0.82, "range": [0.81, 0.84], "claimable": False,
+                        "resolved": True, "refused": "the difference is resolved, and it "
+                                                     "is the wrong way"}
+            body = self.render(_payload([row]))
+            self.assertIn("0.82x (%s)" % word, body)
+            self.assertNotIn("inside the floor", body)
 
     def test_a_peak_that_was_not_read_is_an_em_dash_not_none(self):
         row = _row()

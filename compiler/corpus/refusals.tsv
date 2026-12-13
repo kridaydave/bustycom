@@ -44,7 +44,6 @@ deep_source_nesting.rs	BUSTY002	a source nested more than 2048 levels deep
 deep_unary_run.rs	BUSTY002	an expression built from a run of more than 512 prefix operators
 match_guard.rs	BUSTY002	a `match` arm with a guard
 recursive_type.rs	E0072	recursive type `Node` has infinite size
-ref_return.rs	BUSTY002	a function that returns a reference
 unknown_type.rs	E0425	cannot find type `Nope` in this scope
 missing_field.rs	E0063	missing field `y` in initializer of `P`
 unknown_field.rs	E0560	struct `P` has no field named `y`
@@ -86,7 +85,6 @@ blanket_overlap.rs	E0119	conflicting implementations
 two_traits_one_method.rs	E0034	multiple applicable items
 ambiguous_bare_type.rs	E0283	type annotations needed
 impl_header_bound.rs	E0277	T: Show` is not satisfied
-ref_param_return.rs	BUSTY002	a function that returns a reference
 macro_no_rule.rs	BUSTY004	has no rule matching
 macro_recursion_limit.rs	BUSTY004	reached this build's expansion depth of 128
 macro_before_definition.rs	BUSTY002	used before its `macro_rules!` definition
@@ -96,7 +94,6 @@ macro_brace_body.rs	BUSTY002	a macro call in a transcriber whose braces name `n`
 array_of_array.rs	BUSTY002	an array of
 for_over_array_value.rs	BUSTY002	a `for` loop over `[{integer}; 3]`
 for_over_mut_slice.rs	BUSTY002	a `for` loop over a `&mut [T]`
-for_over_range_value.rs	BUSTY002	a `for` loop over `Range<{generic}>`
 slice_not_borrowed.rs	BUSTY002	a slice that is not borrowed
 indexed_field_assign.rs	BUSTY002	an assignment to a field of an indexed value
 array_second_use.rs	E0382	moved value: `points`
@@ -223,6 +220,15 @@ alias_arity.rs	E0107	wrong number of type arguments for type alias
 include_str_missing.rs	BUSTY002	couldn't read
 type_alias_value_slot.rs	E0423	cannot find value `P` in this scope
 const_in_type_position.rs	E0573	cannot find type `C` in this scope
+returned_borrow_of_local.rs	BUSTY002	a returned borrow of a place this function owns
+ref_return_without_source.rs	BUSTY002	a function that returns a reference
+mutable_ref_from_shared.rs	BUSTY002	a function that returns a reference
 alias_default_names_param.rs	BUSTY002	a default on the type parameter `U` that names another parameter of the same item
 alias_default_generic_alias.rs	BUSTY002	a default on the type parameter `E` that applies a generic type alias
 alias_default_not_trailing.rs	BUSTY002	generic parameters with a default must be trailing
+refcell_try_borrow_mut_refused.rs	BUSTY002	a call to `RefCell::try_borrow_mut`
+refcell_borrow_mut_refused.rs	BUSTY002	a call to `RefCell::borrow_mut`
+refcell_replace_refused.rs	BUSTY002	a call to `RefCell::replace`
+refcell_into_inner_refused.rs	BUSTY002	a call to `RefCell::into_inner`
+guard_deref_refused.rs	BUSTY002	a dereference of a `RefCell` guard
+asm_options_refused.rs	BUSTY002	an `asm!` with `options(…)`

@@ -1253,6 +1253,48 @@ pub mod core {
             exhausted: bool,
         }
 
+        // The value half of `RangeInclusive`: rustc's own methods, over rustc's
+        // own three fields. `start`/`end` answer the endpoints the literal was
+        // written with, `is_empty` is rustc's `!(start <= end)` (not `start >
+        // end`, because the two differ for a `NaN` and rustc's is the first), and
+        // `contains` is the range check a kernel writes against a const bound —
+        // `Float::FIXED_DEC_EXP.contains(&dec_exp)` in `zmij` is this one.
+        //
+        // The bound is `PartialOrd + Copy` where rustc's `contains` is generic
+        // over the item's type too: this build has no generic comparison across
+        // two different types, so `contains` takes `&T` and a range over a type
+        // that is not `Copy` refuses at the bound rather than answering.
+        //
+        // `into_inner` is **not** here: its return is `(T, T)`, and a tuple of a
+        // generic parameter comes back from an inherent method unsubstituted in
+        // this build (`a` prints as `{type parameter}`), so declaring it would be
+        // a method that type-checks and answers the wrong type. It stays absent
+        // and is refused by its own name, which is the honest half of a
+        // `RangeInclusive`.
+        impl<T: PartialOrd + Copy> RangeInclusive<T> {
+            pub fn start(&self) -> &T {
+                &self.start
+            }
+
+            pub fn end(&self) -> &T {
+                &self.end
+            }
+
+            pub fn is_empty(&self) -> bool {
+                !(self.start <= self.end)
+            }
+
+            pub fn contains(&self, item: &T) -> bool {
+                !self.is_empty() && self.start <= *item && *item <= self.end
+            }
+        }
+
+        impl<T: Clone> Clone for RangeInclusive<T> {
+            fn clone(&self) -> RangeInclusive<T> {
+                RangeInclusive { start: self.start.clone(), end: self.end.clone(), exhausted: self.exhausted }
+            }
+        }
+
         pub struct RangeFull {}
 
         impl<T> RangeBounds<T> for Range<T> {
@@ -1644,17 +1686,16 @@ pub mod core {
         pub use crate::std::result::Result;
     }
 
-    // `core::option::Option` is deliberately *not* re-exported here yet, and the
-    // module is left to the floor table so the import refuses by name. This build
-    // carries `Option` twice — the prelude's declared enum and the builtin
-    // tag-and-payload `Ty::Option` that `Some`/`None` build — and importing the
-    // name binds the enum, so an annotation written with it does not unify with a
-    // `Some(..)` value: `let v: Option<i32> = Some(1);` after
-    // `use std::option::Option;` is `expected Option, found Option<_>`, which is a
-    // program rustc accepts. Resolving this path before that seam closes would hand
-    // a crate a name that is not the prelude's type (TBE-414). Once the one-`Option`
-    // change (kridaydave/bustycom#336) lands, this becomes the same one-line
-    // `pub use` `result` above is.
+    // `core::option::Option`: the same one-line re-export `result` above is. It
+    // needed `Option` to be *one* type first — this build carried the prelude's
+    // declared enum and the builtin tag-and-payload `Ty::Option` side by side, so
+    // importing the name bound a type a `Some(..)` value did not answer (TBE-414,
+    // closed by kridaydave/bustycom#336). With that seam gone the two spellings are
+    // the same type in both directions, which `conformance/corpus/crate/
+    // option_same_type.rs` holds.
+    pub mod option {
+        pub use crate::std::option::Option;
+    }
 
     /// `core::sync::atomic`: rustc's defining module for the atomics, of which
     /// this build models five plus `Ordering` — declared here under `std` for the

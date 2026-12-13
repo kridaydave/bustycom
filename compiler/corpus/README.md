@@ -164,7 +164,12 @@ comparison. Neither is a discovery.
 | `p_include_data` | `include_str!`/`include_bytes!` read files beside the source at compile time — text with and without a trailing newline, and a binary blob with a zero byte |
 | `p_include_stmt` | `include!` at statement position splices a single expression into the block |
 | `p_alias_import` | `use m::Pair;` binds a type alias and a use expands through it |
+| `p_ref_return_generic` | a function returning `&T`/`&mut T` for a type parameter, sourced from a reference parameter, with the writes going through the returned reference |
+| `p_zst_enum_payload` | a zero-sized payload in an enum variant (`Result<T, Unit>`, `Option<Unit>`), whose tag is the whole value |
+| `p_ref_return_plain` | `fn f(p: &P) -> &P { p }` — the concrete reference return a parameter supplies, which replaces the retired `ref_return` refusal |
+| `p40_user_iterator` | the user-implementable iterator protocol: a struct with its own `impl Iterator` walked by `for`, by `while let` and by `?`, a struct item, an empty iterator whose body never runs, `break`/`continue` inside a walk of the user's `next`, and `impl DoubleEndedIterator`/`FusedIterator` walked backwards by `it.rev()` — by hand and behind an `I: DoubleEndedIterator<Item = u32>` bound |
 | `p_alias_default_param` | `type Res<T, E = Boom> = Result<T, E>;` takes its default in a one-argument use, the obvious two-argument use writes it, and a bare `Row` defaults every parameter |
+| `p41_range_value_for` | a `for` over a range value held in a local (`r = 0..4`) walks the counter the range names, with the bounds read from two locals as well as written in place |
 
 <!-- /corpus:programs -->
 
@@ -854,7 +859,23 @@ because they are runtime behaviour this layer deliberately does not implement:
   generic function bounded by `RangeBounds<usize>` takes every form, and the
   bound's argument settles an unsuffixed literal's element type the way rustc's
   inference does); the reading that is still refused is iterating one, because a
-  `for` here is the lowering and not a call through `IntoIterator`. A non-`Copy`
+  `for` here is the lowering and not a call through `IntoIterator`.
+  **`RangeInclusive` carries rustc's value methods too**: `start`/`end` answer
+  `&T`, `is_empty` is rustc's `!(start <= end)` — not `start > end`, which differs
+  for a NaN — `contains(&T)` is `!is_empty() && start <= *item && *item <= end`,
+  and the type is `Clone` under `T: Clone`
+  (`core_ops_range_inclusive_value`, `core_ops_range_inclusive_narrow`). The bound
+  is `PartialOrd + Copy` where rustc's `contains` is generic over the item type
+  as well, so a `RangeInclusive<String>` is refused at the borrow rather than
+  compared, and `into_inner` is **absent**: its return is `(T, T)`, and a tuple of
+  a generic parameter comes back from an inherent method here unsubstituted, so
+  declaring it would be a method that type-checks and answers the wrong type; a
+  call to one is refused by its own name.
+  A borrow of an *unsuffixed* literal (`twice(&v)` for `let v = 7`, and
+  `(1..=3).contains(&2)`) is settled by the reference's expected type, which is
+  what makes those spellings compile (`borrow_settled_by_expected`); where both
+  sides are still open, rustc's fallback decides, as it would at the end of the
+  body. A non-`Copy`
   struct read out of an
   array (`let p = ps[0]`) is a *copy* here where rustc's `E0508` refuses to move
   one out, and an index or a range bound that is not `usize` (for one, `a[k]` or `&s[0..k]` with
@@ -1432,10 +1453,13 @@ because they are runtime behaviour this layer deliberately does not implement:
   alloc crate. A re-export names the same `DefId`; that is what makes
   `use core::result::Result;` bind the prelude's own `Result` rather than a second
   type spelled the same, and `conformance/corpus/crate/core_result_same_type.rs`
-  crosses the spellings in one program to hold it. `core::option::Option` is
-  deliberately still refused by name: `Option` exists here twice — the declared
-  enum and the builtin tag-and-payload — and importing the name binds the enum,
-  which does not unify with a `Some(..)` value (TBE-414).
+  crosses the spellings in one program to hold it.
+  `core::option::Option` was the last name to join them and joined by the same
+  `pub use`: until `Option` was one type (#336) the builtin tag-and-payload and the
+  declared enum sat side by side, so importing the name bound a type a `Some(..)`
+  value did not answer (TBE-414). `conformance/corpus/crate/option_same_type.rs`
+  now crosses that identity in both directions, and `crate/option_glob.rs` holds
+  the glob.
 - **`std::sync` excludes nothing and runs no destructors.** Every program in this
   corpus is single-threaded, so what the sync types buy here is ordering, not
   concurrency, and the build says so rather than pretending:

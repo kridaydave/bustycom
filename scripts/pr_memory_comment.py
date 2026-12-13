@@ -112,14 +112,26 @@ def _own_ratio(row):
     return row.get("own_ratio") or row.get("ratio") or {}
 
 
-def _ratio_cell(row):
-    """The ratio, only when this run's own floor allows it to be claimed."""
-    ratio = _own_ratio(row)
+def _claimed_cell(ratio, loser="against bustc"):
+    """A ratio, and — when it cannot be claimed — *why* it cannot.
+
+    Three states, and conflating the last two is the defect this repository already
+    paid for once: a value at or below the noise floor is not a measurement of anything,
+    while a resolved difference in rustc's favour is a measurement going the wrong way.
+    Calling the second "inside the floor" hides the one result a reader most needs.
+    """
     if ratio.get("value") is None:
         return "—"
-    if not ratio.get("claimable"):
-        return "— (inside the floor)"
-    return "**%.2fx**" % ratio["value"]
+    if ratio.get("claimable"):
+        return "**%.2fx**" % ratio["value"]
+    if ratio.get("resolved"):
+        return "%.2fx (%s)" % (ratio["value"], loser)
+    return "— (inside the floor)"
+
+
+def _ratio_cell(row):
+    """The ratio, only when this run's own floor allows it to be claimed."""
+    return _claimed_cell(_own_ratio(row), loser="rustc lower")
 
 
 def _range_cell(row):
@@ -133,12 +145,11 @@ def _range_cell(row):
 def _tree_ratio_cell(row):
     """The whole-tree ratio, beside the own one. Never a headline, never hidden."""
     ratio = row.get("ratio") or {}
-    if ratio.get("value") is None:
-        return "—"
-    if not ratio.get("claimable"):
-        return "— (inside the floor)"
-    return "%.2fx" % ratio["value"] if abs(ratio["value"] - _own_ratio(row).get("value", -1)) > 1e-9 \
-        else "same as own"
+    own = _own_ratio(row).get("value")
+    if ratio.get("value") is not None and own is not None and abs(ratio["value"] - own) <= 1e-9:
+        return "same as own"
+    cell = _claimed_cell(ratio, loser="rustc lower")
+    return cell.replace("**", "")
 
 
 def _own_median(arm):
@@ -255,6 +266,8 @@ def render(payload, facts, sha=None, run_url=None):
                  "own children. Both are recorded for every row and neither is derived from "
                  "the other.")
     lines.append("")
+    lines.append(_speed_table(rows))
+    lines.append("")
     if not measured:
         lines.append("**could not measure**: no rung produced a peak from both arms.")
         for row in rows:
@@ -278,6 +291,59 @@ def render(payload, facts, sha=None, run_url=None):
     lines.append("**The 10x bar.** " + _bar_paragraph(measured))
     lines.append("")
     return "\n".join(lines + _dependencies(facts, payload, sha, run_url)) + "\n"
+
+
+def _ms(ms):
+    return "—" if ms is None else ("%.0f ms" % ms if ms >= 100 else "%.1f ms" % ms)
+
+
+def _speed_cell(row, key):
+    """A time ratio, only when its own paired floor allows it to be claimed."""
+    return _claimed_cell(row.get(key) or {}, loser="rustc faster")
+
+
+def _speed_range(row, key):
+    ratio = row.get(key) or {}
+    rng = ratio.get("range")
+    if not rng or not ratio.get("claimable"):
+        return "—"
+    return "%.2f–%.2f" % (rng[0], rng[1])
+
+
+def _speed_table(rows):
+    """The wall row: the same rungs, the same two bases, measured in the same job.
+
+    Both arms are timed in the same sweep on the same host, which is the only way a
+    time ratio is claimable at all: a recorded millisecond figure belongs to the machine
+    it was taken on, and a shared runner's wall moves by several percent between reps.
+    Nothing here is gated -- the spread is published beside the ratio so a reader can
+    see how much of the difference the host could have made.
+    """
+    measured = [r for r in rows if r.get("status") == "measured"
+                and ((r.get("cpu_ratio") or {}).get("value") is not None)]
+    if not measured:
+        return ("**Wall time**: not measured on this sweep (a harness that reports no time "
+                "for both arms has nothing to divide).")
+    out = ["| rung | rustc own CPU | bustc own CPU | ratio (own) | range "
+           "| rustc wall | bustc wall | wall ratio | range |",
+           "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+    for row in measured:
+        arms = row.get("arms") or {}
+        rustc, bustc = arms.get("rustc") or {}, arms.get("bustc") or {}
+        out.append("| %s | %s | %s | %s | %s | %s | %s | %s | %s |"
+                   % (_rung_name(row),
+                      _ms(rustc.get("cpu_median_ms")), _ms(bustc.get("cpu_median_ms")),
+                      _speed_cell(row, "cpu_ratio"), _speed_range(row, "cpu_ratio"),
+                      _ms(rustc.get("wall_median_ms")), _ms(bustc.get("wall_median_ms")),
+                      _speed_cell(row, "wall_ratio"), _speed_range(row, "wall_ratio")))
+    out.append("")
+    out.append("**Which time is which.** *own CPU* is the compiler process's own "
+               "user+system time (every thread it ran, none of the children it waited "
+               "on) — the same basis the memory table leads with. *wall* is elapsed time "
+               "from spawn to exit, so on a rung that links it carries the system linker "
+               "both arms run. Both arms are timed in this job on this host: a recorded "
+               "millisecond figure belongs to the machine it was taken on.")
+    return "\n".join(out)
 
 
 def _children_paragraph(rows):
