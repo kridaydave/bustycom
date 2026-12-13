@@ -258,6 +258,27 @@ pub struct GenericParam {
     /// so the default itself is a `Ty::Param`). A trait's parameters are the
     /// only ones that may carry one.
     pub default: Option<Ty>,
+    /// `where &'a T: IntoIterator`, `where I::Item: Pair`: a bound whose subject
+    /// is a type *built from* this parameter rather than the parameter itself.
+    /// The subject is resolved where the clause is written, and each
+    /// instantiation judges it — the point a bound on the parameter is judged,
+    /// which is where rustc finds `&u8` is not an iterator.
+    pub subject: Vec<SubjectBound>,
+    pub span: Span,
+}
+
+/// One predicate of a `where` clause whose subject is not a parameter: the type
+/// it constrains, as the item's own parameters spell it, and the traits it asks
+/// of that type.
+#[derive(Clone, Debug)]
+pub struct SubjectBound {
+    /// The subject, resolved in the item's parameter space: `Ty::ParamRef { .. }`
+    /// for `&'a T`, a projection for `I::Item`.
+    pub ty: Ty,
+    /// What the clause asks of it, in `GenericParam::bounds`' own shape.
+    pub bounds: Vec<DefId>,
+    /// The argument list each bound was written at (`C: Carrier<K>`).
+    pub applied: Vec<(DefId, Vec<Ty>)>,
     pub span: Span,
 }
 
@@ -1243,6 +1264,11 @@ pub struct Resolution {
     /// diagnostic: the same break is reached from the call and from the type it
     /// names.
     pub reported_assoc: Option<(Ty, DefId, String)>,
+    /// `where u8: Show`, `where Self::Item: Clone` in an `impl`: predicates whose
+    /// subject names none of the item's parameters, so they are settled by the
+    /// declaration alone. Carried to the end of registration, where the impls they
+    /// ask about exist, and judged there whether or not anything uses the item.
+    pub closed_subjects: Vec<SubjectBound>,
     /// The templates currently being instantiated, so a type that contains itself
     /// with no indirection is caught before its layout is an infinite walk.
     building: Vec<DefId>,
@@ -3652,9 +3678,17 @@ impl Resolution {
     /// twice at two argument lists is two entries, which is what makes
     /// `T: Carrier<u8> + Carrier<i64>` two obligations rather than one.
     pub fn param_bounds<'a>(&'a self, param: &'a GenericParam) -> Vec<(DefId, &'a [Ty])> {
+        Self::bounds_written(&param.bounds, &param.applied)
+    }
+
+    /// The `(trait, arguments)` pairs a written bound set names: each trait once
+    /// per argument list it was written at, and with no argument list for a bare
+    /// name. A parameter's bounds and a `where` subject's are the same shape, and
+    /// are read the same way.
+    pub fn bounds_written<'a>(bounds: &'a [DefId], applied: &'a [(DefId, Vec<Ty>)]) -> Vec<(DefId, &'a [Ty])> {
         let mut out: Vec<(DefId, &'a [Ty])> = Vec::new();
-        for def in &param.bounds {
-            let mut wrote = param.applied.iter().filter(|entry| entry.0 == *def).peekable();
+        for def in bounds {
+            let mut wrote = applied.iter().filter(|entry| entry.0 == *def).peekable();
             if wrote.peek().is_none() {
                 out.push((*def, &[][..]));
                 continue;
@@ -4140,6 +4174,72 @@ impl Resolution {
         broken
     }
 
+    /// The `where` predicates whose subject names none of the item's parameters,
+    /// judged: `where i64: Show` is settled by the declaration, so rustc refuses a
+    /// failing one whether or not anything calls the item. This runs after
+    /// registration because both halves of the question need it — the impls that
+    /// answer `i64: Show`, and the binding that turns `<W as Items>::Item` into the
+    /// `u8` its `impl` wrote. Answers whether every carried predicate holds.
+    pub fn check_closed_subjects(&mut self, store: &mut Store, diags: &mut Diags) -> bool {
+        let mut ok = true;
+        for predicate in std::mem::take(&mut self.closed_subjects) {
+            // A projection settles here or not at all: if nothing binds it, the
+            // clause is about a type this build cannot name, which is refused by
+            // name rather than judged as an open type.
+            let ty = match predicate.ty {
+                Ty::Assoc(_) | Ty::AssocRef { .. } => self.subst_ty(store, predicate.ty, &[]).unwrap_or(predicate.ty),
+                other => other,
+            };
+            if !subject_settled(self, ty) {
+                refusal(diags, predicate.span, &format!("a `where` clause on `{}`, whose type this build cannot settle", self.ty_name(ty)));
+                ok = false;
+                continue;
+            }
+            for (bound, bound_args) in Self::bounds_written(&predicate.bounds, &predicate.applied) {
+                if self.bound_holds_in(ty, bound, bound_args, &[]) {
+                    continue;
+                }
+                let wanted = self.bound_name(bound, bound_args, &[]);
+                diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    predicate.span,
+                    format!("the trait bound `{}: {wanted}` is not satisfied", self.ty_name(ty)),
+                );
+                ok = false;
+            }
+        }
+        ok
+    }
+
+    /// The `where` predicates an instantiation breaks whose subject is a type
+    /// built from a parameter: `where &'a T: IntoIterator` asks the reference the
+    /// instantiation names to be an iterator, and `where I::Item: Pair` asks its
+    /// item. Each is judged under the argument list the same way a bound on the
+    /// parameter is, and a subject that is still open — an argument that is itself
+    /// a parameter — says nothing decidable yet and is left alone.
+    pub fn broken_subject_bounds(
+        &mut self,
+        store: &mut Store,
+        params: &[GenericParam],
+        args: &[Ty],
+    ) -> Vec<(Ty, DefId, Vec<Ty>)> {
+        let mut broken = Vec::new();
+        for param in params {
+            for predicate in &param.subject {
+                let Some(subject) = self.subst_ty(store, predicate.ty, args) else { continue };
+                if !subject_settled(self, subject) {
+                    continue;
+                }
+                for (bound, bound_args) in Self::bounds_written(&predicate.bounds, &predicate.applied) {
+                    if !self.bound_holds_in(subject, bound, bound_args, args) {
+                        broken.push((subject, bound, bound_args.to_vec()));
+                    }
+                }
+            }
+        }
+        broken
+    }
+
     /// The template a name's def is, for a method table lookup.
     pub fn template_of(&self, def: DefId) -> DefId {
         self.instance(def).map(|row| row.template).unwrap_or(def)
@@ -4537,7 +4637,7 @@ impl Resolution {
                     let stripped: Vec<GenericParam> = self
                         .params(template)
                         .iter()
-                        .map(|param| GenericParam { bounds: Vec::new(), markers: Vec::new(), assoc: Vec::new(), ..param.clone() })
+                        .map(|param| GenericParam { bounds: Vec::new(), markers: Vec::new(), assoc: Vec::new(), subject: Vec::new(), ..param.clone() })
                         .collect();
                     self.instance_params.insert(template, stripped);
                 }
@@ -6611,6 +6711,7 @@ fn ensure_builtin_trait(store: &mut Store, res: &mut Resolution, name: &str) -> 
         assoc: Vec::new(),
         applied: Vec::new(),
         higher_ranked: Vec::new(),
+        subject: Vec::new(),
         is_const: false,
         const_ty: None,
         default: None,
@@ -7941,6 +8042,7 @@ pub fn register(
         recursing: None,
         reported_instantiation: None,
         reported_assoc: None,
+        closed_subjects: Vec::new(),
         building: Vec::new(),
         infinite: None,
         stuck_projection: None,
@@ -8034,7 +8136,7 @@ pub fn register(
                 // the parameters stay registered so the signature below names the
                 // one mistake rather than adding a second complaint about them.
                 Some(mut params) => {
-                    where_bounds(store, &mut res, *module, &f.generics, &mut params, None, diags);
+                    where_bounds(store, &mut res, *module, &f.generics, &mut params, None, None, &[], diags);
                     Some(params)
                 }
                 None => None,
@@ -8063,6 +8165,7 @@ pub fn register(
                             assoc: Vec::new(),
                             applied: Vec::new(),
                             higher_ranked: Vec::new(),
+                            subject: Vec::new(),
                             is_const: false,
                             const_ty: None,
                             default: None,
@@ -8071,7 +8174,7 @@ pub fn register(
                     );
                     // After `Self` is in place, so a clause's subject names the
                     // parameter at the position the finished list gives it.
-                    where_bounds(store, &mut res, *module, &t.generics, &mut params, None, diags);
+                    where_bounds(store, &mut res, *module, &t.generics, &mut params, None, None, &[], diags);
                     // `trait Add<Rhs = Self>`: a default is a type the trait's
                     // own parameters name, so it is read here, in the scope with
                     // `Self` at position 0 — the same position the trait's own
@@ -8087,6 +8190,7 @@ pub fn register(
                     assoc: Vec::new(),
                     applied: Vec::new(),
                     higher_ranked: Vec::new(),
+                    subject: Vec::new(),
                     is_const: false,
                     const_ty: None,
                     default: None,
@@ -9565,6 +9669,7 @@ fn generic_params(
             assoc: Vec::new(),
             applied: Vec::new(),
             higher_ranked: Vec::new(),
+            subject: Vec::new(),
             is_const: false,
             const_ty: None,
             default: None,
@@ -9579,6 +9684,7 @@ fn generic_params(
         assoc: Vec::new(),
         applied: Vec::new(),
         higher_ranked: Vec::new(),
+        subject: Vec::new(),
         is_const: param.is_const,
         const_ty: None,
         default: None,
@@ -9623,6 +9729,7 @@ fn generic_params(
             assoc,
             applied,
             higher_ranked,
+            subject: Vec::new(),
             default: None,
             is_const: param.is_const,
             const_ty: param.const_ty.as_ref().and_then(|written| match written {
@@ -9943,9 +10050,9 @@ fn apply_bound(
 
 /// Fold a `where` clause into the parameter set it constrains: `where T: Clone,
 /// U: Iterator` and `<T: Clone, U: Iterator>` are one bound set in rustc, so they
-/// are one here too. A subject that is not a parameter of the item — `Self`, a
-/// concrete type, a higher-ranked predicate — is refused by name with the shape,
-/// rather than dropped.
+/// are one here too. A subject that is not a parameter — `Self::Item`, `&'a T`,
+/// `u8` — is a type of its own and is judged as one: settled here when it names
+/// no parameter, carried on the parameter it is built from when it does.
 fn where_bounds(
     store: &mut Store,
     res: &mut Resolution,
@@ -9953,33 +10060,32 @@ fn where_bounds(
     generics: &busty_syntax::GenericsTree,
     params: &mut [GenericParam],
     self_ty: Option<Ty>,
+    // The trait an `impl` block implements and the bindings it writes: `where
+    // Self::Item: Clone` on one of its methods reads both, the way the method's
+    // signature does.
+    self_trait: Option<DefId>,
+    bindings: &[(String, Ty)],
     diags: &mut Diags,
 ) -> Option<()> {
     use busty_syntax::{WherePredTree, WhereTarget};
     for predicate in &generics.where_preds {
-        let WherePredTree { target, bounds, span } = predicate;
+        let WherePredTree { target, bounds, span, .. } = predicate;
         let index = match target {
             // A bare name the clause constrains: one of the item's parameters is
-            // the shape this build folds. A name that is not one is a bound on a
-            // type written outright (`where Foo: Clone`), which rustc checks at the
-            // instantiation and this build has no place to put.
-            WhereTarget::Param(name) => match params.iter().position(|param| &param.name == name) {
-                Some(index) => index,
-                None => {
-                    refusal(diags, *span, &format!("a `where` clause on `{name}`, which is not a parameter of the item,"));
-                    return None;
-                }
-            },
+            // the shape this build folds. A name that is not one is a type written
+            // outright (`where u8: Show`), and is read as the type it names below.
+            WhereTarget::Param(name) => params.iter().position(|param| &param.name == name),
             // `where Self: Sized` is a predicate about the implementing type, and
             // an impl's bound on its own `Self` is not a parameter of this build.
             WhereTarget::SelfType => {
                 refusal(diags, *span, "a `where` clause on `Self` (`where Self: …`)");
                 return None;
             }
-            WhereTarget::Other(text) => {
-                refusal(diags, *span, &format!("a `where` clause on a type that is not a parameter of the item (`{text}`)"));
-                return None;
-            }
+            WhereTarget::Other(_) => None,
+        };
+        let Some(index) = index else {
+            where_subject_bound(store, res, module, predicate, params, self_ty, self_trait, bindings, diags)?;
+            continue;
         };
         let all: Vec<GenericParam> = params.to_vec();
         let mut bound_ids = std::mem::take(&mut params[index].bounds);
@@ -10017,6 +10123,211 @@ fn where_bounds(
     Some(())
 }
 
+/// One `where` predicate whose subject is a type rather than a parameter:
+/// `where Self::Item: Clone`, `where &'a T: IntoIterator`, `where u8: Show`.
+///
+/// rustc decides these where the type is known, and the two halves of that are
+/// two different questions. A subject that names no parameter is as settled here
+/// as it is at the end of the crate — `u8: Show` either holds or the declaration
+/// is ill-formed — so it is carried to the end of registration, where the impls
+/// it asks about exist, and refused there with the E0277 rustc reports at the
+/// clause. A subject built from a parameter (`&'a T`, `I::Item`) is a promise
+/// about each instantiation, so it is carried on that parameter and judged where
+/// the parameter's own bounds are judged: at the call.
+fn where_subject_bound(
+    store: &mut Store,
+    res: &mut Resolution,
+    module: ModuleId,
+    predicate: &busty_syntax::WherePredTree,
+    params: &mut [GenericParam],
+    self_ty: Option<Ty>,
+    self_trait: Option<DefId>,
+    bindings: &[(String, Ty)],
+    diags: &mut Diags,
+) -> Option<()> {
+    let span = predicate.span;
+    let text = match &predicate.target {
+        busty_syntax::WhereTarget::Param(name) => name.clone(),
+        busty_syntax::WhereTarget::Other(text) => text.clone(),
+        busty_syntax::WhereTarget::SelfType => return None,
+    };
+    let Some(subject_src) = &predicate.subject else {
+        // The one subject shape carried without a type: a reference whose lifetime
+        // was elided, which rustc answers with E0637 at the same span.
+        refusal(
+            diags,
+            span,
+            &format!("a `where` clause on `{text}`, whose reference has no lifetime (write `where &'a T: …`)"),
+        );
+        return None;
+    };
+    // A subject this build cannot read as a type at all is refused by name, with
+    // the spelling the source wrote: nothing here can judge a bound on a type no
+    // phase reads.
+    let mark = diags.checkpoint();
+    let subject = {
+        let scope = Scope { params, self_ty, self_trait, bindings, owner: None };
+        ty_of(store, res, module, subject_src, &scope, "a `where` clause's subject", span, diags)
+    };
+    let Some(subject) = subject else {
+        diags.rewind(mark);
+        refusal(diags, span, &format!("a `where` clause on a type that is not a parameter of the item (`{text}`)"));
+        return None;
+    };
+    // A projection over a self type the crate settles is the binding its `impl`
+    // wrote: `<W as Items>::Item` is that impl's `type Item = u8`. The `impl` that
+    // answers it is registered after the clause is folded, so the projection is
+    // carried and settled with the predicate at the end of registration.
+    // The traits the clause asks of it, read by the machinery a parameter's
+    // bounds go through, so `Copy` and a trait written at arguments mean here
+    // what they mean there.
+    let all: Vec<GenericParam> = params.to_vec();
+    let mut bound_ids = Vec::new();
+    // `Send`, `Sync`, `Sized` and `Unpin` land here and nowhere else: no call is
+    // judged by them on a parameter either, and `Copy` — the one marker this build
+    // does enforce — also lands in `bound_ids`, which is what is read.
+    let mut markers = Vec::new();
+    let mut call = None;
+    let mut assoc = Vec::new();
+    let mut applied = Vec::new();
+    let mut higher_ranked = Vec::new();
+    for bound in &predicate.bounds {
+        apply_bound(
+            store,
+            res,
+            module,
+            &all,
+            self_ty,
+            Some(subject),
+            span,
+            bound,
+            &mut bound_ids,
+            &mut markers,
+            &mut call,
+            &mut assoc,
+            &mut applied,
+            &mut higher_ranked,
+            diags,
+        )?;
+    }
+    // A call signature or an associated binding on a subject that is not a
+    // parameter asks something this build has no row to judge per instantiation:
+    // `where &'a T: Fn(i64)` and `where I::Item: Pair<A = u8>` are refused by
+    // name rather than accepted and never checked. So is a lifetime binder: the
+    // record `for<'de> Deserialize<'de>` leaves is asked at a call against the
+    // parameter it was written on, and a subject that is not one has no slot.
+    if call.is_some() || !assoc.is_empty() || !higher_ranked.is_empty() {
+        refusal(diags, span, &format!("a `where` clause on `{text}` whose bound asks a call signature or an associated type"));
+        return None;
+    }
+    let mut roots = Vec::new();
+    subject_roots(store, res, subject, &mut roots);
+    match roots.as_slice() {
+        // Nothing of the item's to substitute: the predicate is either true or the
+        // declaration is wrong, and rustc says which at the clause — once the
+        // crate's impls are registered, which is why it is carried to the end of
+        // registration rather than judged here.
+        [] => {
+            res.closed_subjects.push(SubjectBound { ty: subject, bounds: bound_ids, applied, span });
+            Some(())
+        }
+        // One parameter to carry it: the predicate is judged again under each
+        // instantiation's arguments.
+        [index] => {
+            let index = *index as usize;
+            params.get_mut(index)?.subject.push(SubjectBound { ty: subject, bounds: bound_ids, applied, span });
+            Some(())
+        }
+        // `where Result<T, E>: Show`: a subject over two parameters has no one
+        // parameter to carry it, and dropping the promise would accept a call
+        // rustc refuses.
+        _ => {
+            refusal(diags, span, &format!("a `where` clause on `{text}`, whose subject names more than one parameter"));
+            None
+        }
+    }
+}
+
+/// The positions of the parameters a subject is built from, in order and without
+/// repeats: `&'a T` names 0, `I::Item` names whichever position `I` holds, and
+/// `Self::Item` in an `impl` names none at all because `Self` is settled there.
+fn subject_roots(store: &Store, res: &Resolution, ty: Ty, out: &mut Vec<u32>) {
+    let mut push = |index: u32, out: &mut Vec<u32>| {
+        if !out.contains(&index) {
+            out.push(index);
+        }
+    };
+    match ty {
+        Ty::Param(index) => push(index, out),
+        Ty::ParamRef { index, .. } => push(index, out),
+        Ty::GenVar(_) | Ty::GenRef { .. } | Ty::IntVar(_) | Ty::FloatVar(_) | Ty::ConstParam(_) => {}
+        Ty::App(app) => {
+            if let Some((_, args)) = res.apps.get(app as usize) {
+                for arg in args {
+                    subject_roots(store, res, *arg, out);
+                }
+            }
+        }
+        Ty::AppRef { app, .. } => {
+            if let Some((_, args)) = res.apps.get(app as usize) {
+                for arg in args {
+                    subject_roots(store, res, *arg, out);
+                }
+            }
+        }
+        Ty::Adt(def) => {
+            if let Some(row) = res.instance(def) {
+                for arg in &row.args {
+                    subject_roots(store, res, *arg, out);
+                }
+            }
+        }
+        Ty::Ref { def, .. } => subject_roots(store, res, Ty::Adt(def), out),
+        // `&Self::Buffer`, `&mut T::Item`: the projection's self type is what the
+        // reference is built from, and the projection itself is settled by the
+        // instantiation that names it.
+        Ty::Assoc(id) => {
+            if let Some(row) = res.projection_row(id) {
+                subject_roots(store, res, row.self_ty, out);
+            }
+        }
+        Ty::AssocRef { assoc, .. } => {
+            if let Some(row) = res.projection_row(assoc) {
+                subject_roots(store, res, row.self_ty, out);
+            }
+        }
+        Ty::RefTo { pointee, .. } | Ty::Ptr(pointee) | Ty::Box(pointee) => {
+            if let Some(row) = store.pointee_of(pointee) {
+                subject_roots(store, res, row, out);
+            }
+        }
+        Ty::OptRef { elem, .. } => subject_roots(store, res, elem.ty(), out),
+        Ty::Tuple(id) => {
+            if let Some(elements) = store.tuple_of(id) {
+                for element in elements {
+                    subject_roots(store, res, *element, out);
+                }
+            }
+        }
+        Ty::Array { elem, .. } | Ty::Vec { elem } | Ty::Option { elem } => subject_roots(store, res, elem.ty(), out),
+        Ty::ArrayParam { elem, param } => {
+            push(param, out);
+            subject_roots(store, res, elem.ty(), out);
+        }
+        Ty::Slice { elem, .. } => subject_roots(store, res, elem.ty(), out),
+        _ => {}
+    }
+}
+
+/// Whether a subject is worth judging as it stands. A reference to a scalar or
+/// to `str` is — a bound on it is answered by what it points at — and so is
+/// everything `is_closed` settles; a variable, a parameter or an unsettled
+/// projection is not, and a predicate about one is left unjudged rather than
+/// refused on a guess.
+fn subject_settled(res: &Resolution, ty: Ty) -> bool {
+    matches!(ty, Ty::PrimRef { .. } | Ty::Str) || res.is_closed(ty)
+}
+
 /// A struct's or an enum's parameter list, with its `where` clause folded in.
 /// The folded bound lives in the parameter row, which is what every later
 /// question about the type reads: a field's type, a body's instantiation, and
@@ -10032,7 +10343,7 @@ fn adt_params(
     diags: &mut Diags,
 ) -> Option<Vec<GenericParam>> {
     let mut params = generic_params(store, res, module, generics, None, false, diags)?;
-    where_bounds(store, res, module, generics, &mut params, None, diags);
+    where_bounds(store, res, module, generics, &mut params, None, None, &[], diags);
     Some(params)
 }
 
@@ -13039,6 +13350,7 @@ fn operator_trait(store: &mut Store, res: &mut Resolution, name: &str) -> Option
         assoc: Vec::new(),
         applied: Vec::new(),
         higher_ranked: Vec::new(),
+        subject: Vec::new(),
         is_const: false,
         const_ty: None,
         default,
@@ -13401,7 +13713,7 @@ fn register_impl(
     };
     // `impl<T> Show for S<T> where T: Clone` is `impl<T: Clone> Show for S<T>`:
     // the clause adds to the parameters the header wrote, it does not replace them.
-    if where_bounds(store, res, module, &tree.generics, &mut params, None, diags).is_none() {
+    if where_bounds(store, res, module, &tree.generics, &mut params, None, None, &[], diags).is_none() {
         return;
     }
     res.generics.push(impl_def, params.clone());
@@ -14062,7 +14374,7 @@ fn register_impl(
         // A method's `where` clause constrains its own parameters and the impl's
         // alike — `fn f<I>(iter: I) where I: IntoIterator` on an `impl<T>` block —
         // so it folds into the parameter set the call is instantiated from.
-        if where_bounds(store, res, module, &f.generics, &mut method_params, Some(self_ty), diags).is_none() {
+        if where_bounds(store, res, module, &f.generics, &mut method_params, Some(self_ty), trait_def, &bindings, diags).is_none() {
             continue;
         }
         // A prelude `Deref`/`DerefMut` impl binds `Target` into the dereference row
