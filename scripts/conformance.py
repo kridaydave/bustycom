@@ -1248,6 +1248,62 @@ def digest_of(path):
         return None
 
 
+# Where a compiler's sources live, for the staleness half of `binary_identity`.
+# `cargo` decides what to rebuild from mtimes and fingerprints, so an artifact
+# survives a tree it no longer matches: a branch that changes one crate's source
+# rebuilds that crate, and the verdict can still be about a binary whose other
+# crates are the ones it inherited — or, when the tree does not compile at all,
+# about a binary nothing in this tree could have produced.
+SOURCE_ROOTS = ("compiler/crates", "compiler/Cargo.toml", "compiler/Cargo.lock")
+
+
+def source_mtimes():
+    """Every `.rs` file and manifest under the compiler, with its mtime."""
+    stamps = []
+    for root in SOURCE_ROOTS:
+        full = os.path.join(ROOT, root)
+        if os.path.isfile(full):
+            stamps.append(os.path.getmtime(full))
+            continue
+        for base, dirs, files in os.walk(full):
+            dirs[:] = [d for d in dirs if d != "target"]
+            for name in files:
+                if name.endswith(".rs") or name == "Cargo.toml":
+                    stamps.append(os.path.getmtime(os.path.join(base, name)))
+    return stamps
+
+
+def binary_identity(bustc):
+    """What a verdict was computed by: the binary's path, its md5, when it was
+    written, and whether the tree holds a source newer than it.
+
+    A build that printed `Finished` can hand back a binary built before the last
+    edit, and a gate whose numbers did not move cannot tell an author which tree
+    they are about. Naming the binary beside the verdict answers that in one line;
+    `stale` is the other half, because a source newer than the binary means the
+    build covered a tree this verdict is not about. It is a note, never a failure:
+    a shard that reuses a published artifact is honest about reading work somebody
+    else built, and the field is outside `MEASUREMENT` so a re-run on the same tree
+    does not restamp the committed record.
+    """
+    try:
+        with open(bustc, "rb") as f:
+            digest = hashlib.md5(f.read()).hexdigest()
+        written = os.path.getmtime(bustc)
+    except OSError:
+        return None
+    stamps = source_mtimes()
+    newest = max(stamps) if stamps else None
+    return {
+        "path": repo_path(bustc),
+        "md5": digest,
+        "written": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(written)),
+        "newest_source": (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(newest))
+                          if newest is not None else None),
+        "stale": newest is not None and newest > written,
+    }
+
+
 def gate_of(floor, totals, rows=(), floor_path=FLOOR, tight=False):
     """The floor, applied to one run's totals and to the rows behind them.
 
@@ -2453,6 +2509,14 @@ def report(ok, problems, artifact=None, mutations_caught=None, text=False, extra
             print("reference: recorded %s, live %s — %s"
                   % (reference["recorded"], reference["live"],
                      "the same" if reference["same"] else "a different rustc, which the row comparison accounts for"))
+        if (extra or {}).get("binary"):
+            binary = extra["binary"]
+            print("binary: %s md5 %s, written %s — %s"
+                  % (binary["path"], binary["md5"], binary["written"],
+                     "older than the newest source in this tree, so it may predate the change this verdict is "
+                     "asked about: touch the crate you changed, rebuild, and check the md5 moves"
+                     if binary.get("stale") else
+                     "newer than every source in this tree"))
         if not ok:
             # The summary names `problems[0]` and printed it; repeating it here read as
             # two problems where there was one.
@@ -2705,7 +2769,8 @@ def main(argv=None):
                 artifact["reference"] = {"recorded": reference, "live": live, "same": reference == live}
                 if args.text:
                     return report(not problems, problems, artifact, text=True,
-                                  extra={"reference": artifact["reference"]})
+                                  extra={"reference": artifact["reference"],
+                                         "binary": binary_identity(subject_path(args.bustc))})
                 print(json.dumps(artifact, indent=2))
                 return 0 if not problems else 2
             changed = not same_measurement(artifact, before)
@@ -2764,7 +2829,8 @@ def main(argv=None):
                 artifact["reference"] = {"recorded": reference, "live": live, "same": reference == live}
                 if args.text:
                     return report(not problems, problems, artifact, text=True,
-                                  extra={"reference": artifact["reference"]})
+                                  extra={"reference": artifact["reference"],
+                                         "binary": binary_identity(subject_path(args.bustc))})
                 print(json.dumps(artifact, indent=2))
                 return 0 if not problems else 2
             if args.text:
