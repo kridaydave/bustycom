@@ -3165,8 +3165,8 @@ pub fn classify(
     let os_str = item(ffi_mod, "OsStr", true);
     let cstring = item(ffi_mod, "CString", true);
     // `core::ffi::CStr` is the one type here whose body has no size. rustc spells
-    // it as a slice of `c_char` behind a reference, and a slice field is `E0106` in
-    // this build, so the declaration cannot say it and the driver says it instead:
+    // it as a slice of `c_char` behind a reference, which is a body this build has
+    // no declaration for, so the driver says it instead:
     // a reference to it is then the wide pointer rustc's is.
     let cstr = item(ffi_mod, "CStr", true);
     let path = item(path_mod, "Path", true);
@@ -3414,8 +3414,8 @@ pub fn classify(
     };
     store.bytes_view = bytes_view;
     // `core::ffi::CStr` is the one type in this build whose body has no size.
-    // rustc spells it as a slice of `c_char` behind a reference and a slice field
-    // is `E0106` here, so the declaration cannot say it and the driver says it:
+    // rustc spells it as a slice of `c_char` behind a reference, which is a body
+    // this build has no declaration for, so the driver says it:
     // a reference to it is then the wide pointer rustc's is, and its own size
     // queries are refused rather than answered.
     if let Some(layout) = res.layouts.get_mut(cstr) {

@@ -11713,20 +11713,14 @@ fn resolve_fields(
         // that rustc refuses with `E0106`. Nothing checks how long the referent
         // lives, which is the divergence the corpus README names: a reference field
         // is a borrowed pointer this build stores and reads like any other.
-        if matches!(ty, Ty::Slice { .. }) {
-            // A slice is a fat pointer, and as a *field* it is a shape this build
-            // has no storage for — a different question from the lifetime the field
-            // would also need.
-            diags.error(
-                Code::MISSING_LIFETIME,
-                field.span,
-                format!(
-                    "missing lifetime specifier: {what} `{}` is a slice, and a slice field needs a lifetime and a length this build does not store",
-                    field.describe()
-                ),
-            );
-            return None;
-        }
+        //
+        // A *slice* field is the same answer with one more word: `&'a [T]` is
+        // `Ty::Slice`, a fat `{ptr, i64}` that `size_of` already measures at 16 and
+        // whose length `sequence_parts` already reads from the second slot, exactly
+        // as it does for the two-word `Ty::Str` a field has long accepted. It was
+        // refused here with `E0106` on the claim that the length had nowhere to go;
+        // `conformance/corpus/slice/field_slice.rs` is the shape that falsifies it
+        // (`memchr`'s `enum Imp<'a> { Borrowed(&'a [u8]) }` is the same field).
         if field.name.is_some() && resolved.iter().any(|seen| seen.name == field.name) {
             diags.error(
                 Code::DUPLICATE_FIELD_DECL,

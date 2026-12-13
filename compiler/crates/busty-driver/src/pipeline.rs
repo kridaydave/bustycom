@@ -461,9 +461,9 @@ pub mod core {
     ///
     /// `CStr` is a nominal type and resolves, so a signature that names `&CStr`
     /// reads exactly as rustc's does. It is a name and not a value: rustc's is an
-    /// unsized slice of bytes behind a reference, and a slice field is refused by
-    /// name here ("a slice field needs a lifetime and a length this build does not
-    /// store"), so nothing in this build can hold a `CStr`'s body. Its operations
+    /// unsized slice of bytes behind a reference, and a struct whose last field is
+    /// an unsized slice is not a declaration this build can spell, so nothing in it
+    /// can hold a `CStr`'s body. Its operations
     /// — `to_bytes`, `from_bytes_with_nul`, `from_ptr` — are absent, and the one
     /// surface that could produce a value, the `c"…"` literal and the pointer
     /// constructor, is absent too, so nothing can reach an operation on one.
