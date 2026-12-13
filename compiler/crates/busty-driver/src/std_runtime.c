@@ -1279,7 +1279,9 @@ __attribute__((noreturn)) void busty_catch_longjmp(busty_catch *record) {
  * (`kind` is width, or width | 0x80 for a signed key), and the comparison
  * flips the sign bit of the first byte before comparing, which is the byte
  * order of a two's-complement value read big-endian. A `&str` orders by its
- * bytes, then by length, which is rustc's `str` order. */
+ * bytes, then by length, which is rustc's `str` order. A `BTreeSet` is this
+ * table at `vsize == 0`: there is no value column, `key_at` is the whole
+ * iteration, and every value-column touch below is skipped. */
 typedef struct {
     size_t len;
     size_t cap;
@@ -1393,9 +1395,14 @@ static void busty_btree_grow(busty_btree *m, size_t need) {
     if (m->keys == NULL) {
         busty_std_oom();
     }
-    m->vals = (unsigned char *)realloc(m->vals, cap * m->vsize);
-    if (m->vals == NULL) {
-        busty_std_oom();
+    /* A `BTreeSet` is this table at value width 0: there is no value column to
+     * grow, and `realloc(p, 0)` would free the buffer and answer NULL, which
+     * reads as a failed allocation. The column stays null. */
+    if (m->vsize != 0) {
+        m->vals = (unsigned char *)realloc(m->vals, cap * m->vsize);
+        if (m->vals == NULL) {
+            busty_std_oom();
+        }
     }
     m->cap = cap;
 }
@@ -1407,6 +1414,10 @@ int busty_btree_insert(void *mp, const void *key, const void *value, void *old) 
     int found = 0;
     size_t at = busty_btree_at(m, key, &found);
     if (found) {
+        /* No value column is a set: nothing to read out and nothing to write. */
+        if (m->vsize == 0) {
+            return 1;
+        }
         if (old != NULL) {
             memcpy(old, m->vals + at * m->vsize, m->vsize);
         }
@@ -1415,9 +1426,11 @@ int busty_btree_insert(void *mp, const void *key, const void *value, void *old) 
     }
     busty_btree_grow(m, m->len + 1);
     memmove(m->keys + (at + 1) * m->ksize, m->keys + at * m->ksize, (m->len - at) * m->ksize);
-    memmove(m->vals + (at + 1) * m->vsize, m->vals + at * m->vsize, (m->len - at) * m->vsize);
     memcpy(m->keys + at * m->ksize, key, m->ksize);
-    memcpy(m->vals + at * m->vsize, value, m->vsize);
+    if (m->vsize != 0) {
+        memmove(m->vals + (at + 1) * m->vsize, m->vals + at * m->vsize, (m->len - at) * m->vsize);
+        memcpy(m->vals + at * m->vsize, value, m->vsize);
+    }
     m->len++;
     return 0;
 }
@@ -1454,13 +1467,27 @@ int busty_btree_remove(void *mp, const void *key, void *old) {
     if (!found) {
         return 0;
     }
-    if (old != NULL) {
-        memcpy(old, m->vals + at * m->vsize, m->vsize);
+    if (m->vsize != 0) {
+        if (old != NULL) {
+            memcpy(old, m->vals + at * m->vsize, m->vsize);
+        }
+        memmove(m->vals + at * m->vsize, m->vals + (at + 1) * m->vsize, (m->len - at - 1) * m->vsize);
     }
     memmove(m->keys + at * m->ksize, m->keys + (at + 1) * m->ksize, (m->len - at - 1) * m->ksize);
-    memmove(m->vals + at * m->vsize, m->vals + (at + 1) * m->vsize, (m->len - at - 1) * m->vsize);
     m->len--;
     return 1;
+}
+
+/* `BTreeSet::clear`: the table forgets its length and keeps its buffer, which
+ * is rustc's `clear` — it drops the values and retains the capacity. A set has
+ * no value column and this table's keys are scalars or borrowed text, so there
+ * is nothing to drop either way. */
+void busty_btree_clear(void *mp) {
+    busty_btree *m = (busty_btree *)mp;
+    if (m == NULL) {
+        return;
+    }
+    m->len = 0;
 }
 
 /* The key's and value's addresses at the `i`th entry in key order. The map

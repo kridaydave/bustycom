@@ -416,6 +416,9 @@ impl<'a> CodegenItem<'a> {
                     Rvalue::BTreeInsert { key, value, .. } => vec![key, value],
                     Rvalue::BTreeGet { key, .. } | Rvalue::BTreeContains { key, .. } | Rvalue::BTreeRemove { key, .. } | Rvalue::BTreeEntryNew { key, .. } => vec![key],
                     Rvalue::BTreeOrInsert { entry, value } => vec![entry, value],
+                    Rvalue::BTreeSetInsert { elem, .. }
+                    | Rvalue::BTreeSetContains { elem, .. }
+                    | Rvalue::BTreeSetRemove { elem, .. } => vec![elem],
                     Rvalue::CatchUnwind { callee, .. } => vec![callee],
                     Rvalue::Read(_)
                     | Rvalue::Borrow(_)
@@ -434,6 +437,7 @@ impl<'a> CodegenItem<'a> {
                     | Rvalue::BTreeNew { .. }
                     | Rvalue::BTreeLen(_)
                     | Rvalue::BTreeNext { .. }
+                    | Rvalue::BTreeClear(_)
                     | Rvalue::ListStep { .. }
                     | Rvalue::ListPop { .. }
                     | Rvalue::OptionNone { .. } => Vec::new(),
@@ -2585,7 +2589,7 @@ impl LlvmBackend {
                     }
                     Rvalue::BTreeLen(map) => {
                         let block = Operand::Copy(map.local);
-                        btree::emit(item, Intrinsic::BTreeLen, &[block], *dest, dest_ty, &mut temps, &mut ir)?;
+                        btree::emit(item, Intrinsic::BTreeLen, None, &[block], *dest, dest_ty, &mut temps, &mut ir)?;
                     }
                     Rvalue::StrToString(source) => {
                         emit_string_from(item, &Place { local: *dest, projections: Vec::new() }, source, &mut temps, &mut ir)?;
@@ -2628,20 +2632,20 @@ impl LlvmBackend {
                         let _ = (llvm_ty, cast_to);
                     }
                     Rvalue::BTreeNew { .. } => {
-                        btree::emit(item, Intrinsic::BTreeNew, &[], *dest, dest_ty, &mut temps, &mut ir)?;
+                        btree::emit(item, Intrinsic::BTreeNew, None, &[], *dest, dest_ty, &mut temps, &mut ir)?;
                     }
                     Rvalue::BTreeInsert { map, key, value } => {
-                        btree::emit(item, Intrinsic::BTreeInsert, &[Operand::Copy(map.local), key.clone(), value.clone()], *dest, dest_ty, &mut temps, &mut ir)?;
+                        btree::emit(item, Intrinsic::BTreeInsert, Some(map), &[key.clone(), value.clone()], *dest, dest_ty, &mut temps, &mut ir)?;
                     }
                     Rvalue::BTreeGet { map, key, mutable } => {
                         let _ = mutable;
-                        btree::emit(item, Intrinsic::BTreeGet, &[Operand::Copy(map.local), key.clone()], *dest, dest_ty, &mut temps, &mut ir)?;
+                        btree::emit(item, Intrinsic::BTreeGet, Some(map), &[key.clone()], *dest, dest_ty, &mut temps, &mut ir)?;
                     }
                     Rvalue::BTreeContains { map, key } => {
-                        btree::emit(item, Intrinsic::BTreeContains, &[Operand::Copy(map.local), key.clone()], *dest, dest_ty, &mut temps, &mut ir)?;
+                        btree::emit(item, Intrinsic::BTreeContains, Some(map), &[key.clone()], *dest, dest_ty, &mut temps, &mut ir)?;
                     }
                     Rvalue::BTreeRemove { map, key } => {
-                        btree::emit(item, Intrinsic::BTreeRemove, &[Operand::Copy(map.local), key.clone()], *dest, dest_ty, &mut temps, &mut ir)?;
+                        btree::emit(item, Intrinsic::BTreeRemove, Some(map), &[key.clone()], *dest, dest_ty, &mut temps, &mut ir)?;
                     }
                     Rvalue::BTreeEntryNew { map, key } => {
                         emit_btree_entry(item, *dest, map, key, &mut temps, &mut ir)?;
@@ -2660,6 +2664,18 @@ impl LlvmBackend {
                     }
                     Rvalue::ListPop { list: list_place, elem, from_front } => {
                         list::emit_pop(item, list_place, *elem, *from_front, *dest, &mut temps, &mut ir)?;
+                    }
+                    Rvalue::BTreeSetInsert { set, elem } => {
+                        btree::emit(item, Intrinsic::BTreeSetInsert, Some(set), &[elem.clone()], *dest, dest_ty, &mut temps, &mut ir)?;
+                    }
+                    Rvalue::BTreeSetContains { set, elem } => {
+                        btree::emit(item, Intrinsic::BTreeSetContains, Some(set), &[elem.clone()], *dest, dest_ty, &mut temps, &mut ir)?;
+                    }
+                    Rvalue::BTreeSetRemove { set, elem } => {
+                        btree::emit(item, Intrinsic::BTreeSetRemove, Some(set), &[elem.clone()], *dest, dest_ty, &mut temps, &mut ir)?;
+                    }
+                    Rvalue::BTreeClear(set) => {
+                        btree::emit(item, Intrinsic::BTreeClear, Some(set), &[], *dest, dest_ty, &mut temps, &mut ir)?;
                     }
                     Rvalue::CowView(value) => {
                         emit_cow_view(item, *dest, value, &mut temps, &mut ir)?;
@@ -3440,7 +3456,7 @@ impl LlvmBackend {
                                 hashmap::emit(item, *intrinsic, args, *dest, dest_ty, &mut temps, &mut ir)?;
                             }
                             Callee::Intrinsic(intrinsic) if btree::is_btree(*intrinsic) => {
-                                btree::emit(item, *intrinsic, args, *dest, dest_ty, &mut temps, &mut ir)?;
+                                btree::emit(item, *intrinsic, None, args, *dest, dest_ty, &mut temps, &mut ir)?;
                             }
                             // A dispatch through a trait object. The receiver's own
                             // two words are the first argument: the value's address
@@ -5480,7 +5496,7 @@ fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
             if item.builtin_row(def).is_some_and(|row| row.kind == busty_store::BuiltinKind::HashMap) {
                 return true;
             }
-            if item.builtin_kind(def) == Some(busty_store::BuiltinKind::BTreeMap) {
+            if matches!(item.builtin_kind(def), Some(busty_store::BuiltinKind::BTreeMap | busty_store::BuiltinKind::BTreeSet)) {
                 return true;
             }
             // A list owns every node it holds, whatever they contain: the three
@@ -6152,7 +6168,7 @@ fn emit_adt_glue(
         ir.push_str(&format!("  %{block} = load ptr, ptr {pointer}\n"));
         ir.push_str(&format!("  call void @busty_map_free(ptr noundef %{block})\n"));
     }
-    if item.builtin_kind(def) == Some(busty_store::BuiltinKind::BTreeMap) {
+    if matches!(item.builtin_kind(def), Some(busty_store::BuiltinKind::BTreeMap | busty_store::BuiltinKind::BTreeSet)) {
         let block = temps.next();
         ir.push_str(&format!("  %{block} = load ptr, ptr {pointer}\n"));
         ir.push_str(&format!("  call void @busty_btree_free(ptr noundef %{block})\n"));
@@ -7193,10 +7209,7 @@ fn emit_btree_entry(
         (Some(k), Some(v)) => (k, v),
         _ => return Err("a `BTreeEntry` instantiation with no key or value".to_owned()),
     };
-    let (map_value, map_ty) = value_of(item, &Operand::Copy(map.local), temps, ir)?;
-    let block = temps.next();
-    let map_llvm = item.llvm(map_ty);
-    ir.push_str(&format!("  %{block} = extractvalue {map_llvm} {map_value}, 0\n"));
+    let (block, _) = btree::block_of_place(item, map, temps, ir)?;
     let (key_value, key_actual) = value_of(item, key, temps, ir)?;
     let adt_ty = item.llvm(dest_ty);
     let with_block = temps.next();
