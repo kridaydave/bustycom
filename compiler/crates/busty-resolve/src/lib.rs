@@ -12783,10 +12783,18 @@ fn register_impl(
         return;
     }
     if tree.other_items > 0 {
-        // A macro item in an `impl` is a different item shape, and this build has
-        // no macro that writes items here: dropping the invocation would leave the
-        // methods it meant to write silently gone.
-        refusal(diags, span, "a macro item inside an `impl` block");
+        // An item of a kind this build does not read inside an `impl` block:
+        // dropping it would leave the items it meant to write silently gone.
+        refusal(diags, span, "an `impl` item this build does not read");
+        return;
+    }
+    if !tree.macro_items.is_empty() {
+        // A macro item inside an `impl` block is expanded by the syntax pass,
+        // which splices what it writes into this tree. One arriving here means
+        // the block was never expanded — a path this build does not run — and
+        // reading it with the invocations dropped would compile a different
+        // program than the one written.
+        refusal(diags, span, "a macro item inside an `impl` block this build did not expand");
         return;
     }
     let mut params = match generic_params(store, res, module, &tree.generics, None, false, diags) {
