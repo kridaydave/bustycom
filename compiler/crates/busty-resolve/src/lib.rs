@@ -3943,11 +3943,15 @@ impl Resolution {
             // load and a store of that scalar, so dropping this case made every
             // `&mut T` generic item unusable for the type a program is most likely
             // to pass it.
-            Ty::ParamRef { index, mutable } => match args.get(index as usize).copied()? {
-                Ty::Adt(def) => Some(Ty::Ref { def, mutable }),
-                Ty::App(id) => Some(Ty::AppRef { app: id, mutable }),
-                Ty::Param(index) => Some(Ty::ParamRef { index, mutable }),
-                other => ElemTy::of(other).map(|elem| Ty::PrimRef { elem, mutable }),
+            // `&U` at `U = String` or `U = Vec<u8>`: the reference is the `RefTo`
+            // row a written `&String` resolves to, which is what `register_impl`
+            // already builds for a `&self` receiver on a builtin. It used to answer
+            // `None` — the instantiation failed and the caller reported a definition
+            // that "is not a function or a type this build instantiates" about a
+            // call the program wrote correctly.
+            Ty::ParamRef { index, mutable } => {
+                let arg = args.get(index as usize).copied()?;
+                referenced(store, arg, mutable)
             },
             // `fn(T) -> T` under an instantiation is a different signature, so it
             // is substituted inside and interned as its own row. A closure and a
@@ -8443,6 +8447,15 @@ enum PendingItem<'a> {
 /// an `Adt`, `Ty::PrimRef`, `Ty::ParamRef`, `Ty::AssocRef`, `Ty::Slice`,
 /// `Ty::Str`, `Ty::Dyn`) and except a type still holding an inference variable,
 /// whose size nothing has settled.
+/// Whether this build can form a reference to `ty` at all. A `&U` parameter of a
+/// generic item is instantiated at `U = arg` only when this answers `true`: a
+/// `String`, a `Vec<T>` or a tuple is the `RefTo` row a written `&String` already
+/// resolves to, a number is its own `PrimRef`, and a `str` is the value this build
+/// already spells for it.
+fn referenced_shape(ty: Ty) -> bool {
+    matches!(ty, Ty::Adt(_) | Ty::App(_) | Ty::Param(_) | Ty::Str) || ElemTy::of(ty).is_some() || reference_pointee(ty)
+}
+
 fn reference_pointee(ty: Ty) -> bool {
     !matches!(
         ty,
@@ -11000,6 +11013,24 @@ fn ty_of(
 fn shipped_result(store: &Store, res: &Resolution, module: ModuleId, span: Span) -> Option<DefId> {
     let path: Vec<String> = ["std", "result", "Result"].iter().map(|name| (*name).to_owned()).collect();
     res.item_path(store, module, &path, false, Namespace::Type, span).ok()
+}
+
+/// The type a `&U` parameter becomes at `U = arg`: the row a written reference to
+/// `arg` resolves to, or `None` for an argument this build has no reference to at
+/// all — a `&U` at such an argument cannot be instantiated rather than silently
+/// wrong.
+fn referenced(store: &mut Store, arg: Ty, mutable: bool) -> Option<Ty> {
+    Some(match arg {
+        Ty::Adt(def) => Ty::Ref { def, mutable },
+        Ty::App(id) => Ty::AppRef { app: id, mutable },
+        Ty::Param(index) => Ty::ParamRef { index, mutable },
+        Ty::Str => Ty::Str,
+        other => match ElemTy::of(other) {
+            Some(elem) => Ty::PrimRef { elem, mutable },
+            None if reference_pointee(other) => Ty::RefTo { pointee: store.intern_pointee(other), mutable },
+            None => return None,
+        },
+    })
 }
 
 pub fn report_instantiation_failure(store: &Store, res: &mut Resolution, template: DefId, span: Span, diags: &mut Diags) {
