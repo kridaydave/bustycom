@@ -241,9 +241,15 @@ because they are runtime behaviour this layer deliberately does not implement:
   on it, so `struct Holder { node: &N }` — rustc's `E0106` — compiles here too, and
   the field is a pointer this build stores and reads. Mutability is not a lifetime
   and is not erased: `&` and `&mut` stay different types, so a write through a `&`
-  is `E0594` here as it is in rustc, and a function that returns a reference is still
-  refused by name (`refusals/ref_return.rs`) because the referent it would hand back
-  may be a local.
+  is `E0594` here as it is in rustc, and a function that returns a reference is
+  accepted only when a `&` parameter or the receiver can supply it — `Deref`'s
+  `fn deref(&self) -> &Target`, `fn id<T>(x: &T) -> &T`, and the slice form of the
+  same rule, `fn as_bytes(&self) -> &[u8]`, which is one pair where a `&str` is
+  (`items/slice_return_views`). A slice return whose source is a local is refused by
+  name at the body's tail (`refusals/slice_view_of_local`,
+  `refusals/slice_view_of_temporary`), and so is one with no source at all
+  (`refusals/slice_return_without_source`) or a `&mut` one through a `&self` receiver
+  (`refusals/slice_mutable_return_from_shared`).
 
 - **The `alloc`/`core` import surface, and what it does not carry.** `extern crate
   alloc;` binds a shipped `alloc` module (`__busty_alloc_crate` in
