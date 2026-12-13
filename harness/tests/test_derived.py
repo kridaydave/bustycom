@@ -1525,6 +1525,257 @@ class DirectRunTest(unittest.TestCase):
         self.assertIn("MasterPushRuleTest", (done.stderr or "") + (done.stdout or ""))
 
 
+class SelfHostedLaneTest(unittest.TestCase):
+    """Pull requests run on the worker; master, the queue and the nightly stay hosted.
+
+    A hosted minute is the scarce thing: jobs were accepted and never assigned from 17:39Z
+    while 56 sat queued and the status page stayed clean. The worker is a warm disk and no
+    queue, and it needed one thing to be usable — a toolchain step that installs what the
+    box lacks instead of dying at step one with `rustup: command not found`.
+
+    Two properties are read out of the workflow rather than trusted: which lanes a pull
+    request puts on the worker, and that nothing a landing runs went with them. A third
+    is read out of the composite: that the toolchain step installs rustup when it is
+    absent, and does nothing when the box already answers.
+    """
+
+    LANES = ("build", "in-process", "memory", "refuse-freshness")
+
+    # `selftest` came back to hosted after the first worker run, and the reason belongs in
+    # the workflow rather than in that run's history: it reads the allocator through
+    # valgrind, and the box has neither valgrind nor passwordless sudo to install one. It
+    # failed there with `::error::valgrind is not on this runner and it has no passwordless
+    # sudo to install it` — a named failure, and a lane that needs a root package is not a
+    # lane a laptop can host. It moves when the box has the tool.
+    HOSTED = ("selftest",)
+
+    def read(self, path):
+        with open(os.path.join(ROOT, path), encoding="utf-8") as f:
+            return f.read()
+
+    def jobs(self):
+        text = self.read(".github/workflows/busty.yml")
+        body = text[text.index("\njobs:\n"):]
+        marks = [(m.start(), m.group(1)) for m in re.finditer(r"(?m)^  ([A-Za-z][\w-]*):$", body)]
+        return {name: body[at:(marks[i + 1][0] if i + 1 < len(marks) else len(body))]
+                for i, (at, name) in enumerate(marks)}
+
+    def value(self, job, key):
+        found = re.search(r"(?m)^    %s: (.+)$" % key, job)
+        return found.group(1).strip() if found else None
+
+    def test_a_pull_request_lane_runs_on_the_worker(self):
+        jobs = self.jobs()
+        for name in self.LANES:
+            self.assertIn(name, jobs, "the workflow no longer has a `%s` job" % name)
+            selector = self.value(jobs[name], "runs-on") or ""
+            self.assertIn("self-hosted", selector,
+                          "`%s` does not run on the worker for a pull request, so it takes a hosted "
+                          "minute for work a paid-for box could do" % name)
+            self.assertIn("poopmachine", selector,
+                          "`%s` names no worker label, so a second self-hosted runner could take a "
+                          "job the box's warm disk was meant for" % name)
+            self.assertIn("github.event_name == 'pull_request'", selector,
+                          "`%s` runs on the worker for events that are not pull requests" % name)
+
+    def test_the_lane_the_box_cannot_carry_stays_hosted(self):
+        """`selftest` reads the allocator through valgrind, and the box cannot install one.
+
+        It was on the worker for the first run and failed at that step, by name: `valgrind is
+        not on this runner and it has no passwordless sudo to install it`. The other four
+        lanes ran there — `memory` finished its row in 614 s — so the split is one lane, and
+        it is the lane whose gate cannot run on the box rather than a retreat from the box.
+        """
+        jobs = self.jobs()
+        for name in self.HOSTED:
+            self.assertIn(name, jobs, "the workflow no longer has a `%s` job" % name)
+            selector = self.value(jobs[name], "runs-on") or ""
+            self.assertEqual(selector, "ubuntu-24.04",
+                             "`%s` runs on the worker, where valgrind cannot be installed and "
+                             "its allocator check cannot run" % name)
+        self.assertNotIn("selftest", self.LANES)
+        self.assertIn("memory", self.LANES,
+                      "`memory` finished its row on the worker in 614 s; a lane that runs there "
+                      "is a hosted minute nobody has to queue for")
+
+    def test_a_landing_and_the_nightly_stay_on_hosted(self):
+        """A landing is two jobs and the worker is not in them: it is a pull-request lane."""
+        jobs = self.jobs()
+        hosted = [name for name, job in jobs.items()
+                  if (self.value(job, "runs-on") or "").endswith("ubuntu-24.04")]
+        for name in ("distance", "compat", "codegen", "benchmark", "coverage"):
+            self.assertIn(name, hosted,
+                          "`%s` moved to the worker: it runs on the nightly, and the nightly is "
+                          "where the box is not asked for anything" % name)
+        # A push lane may name the worker, but only behind the guard that makes a push
+        # resolve to hosted: the expression `pull_request && worker || ubuntu-24.04` is
+        # the shape, and a selector without both halves is one where a landing can land
+        # on a box that is meant for pull requests.
+        # `build` now asks `settle` whether this landing still owns the tip, so the walk
+        # supplies the answer a verified landing gets: the question here is which lanes a
+        # push starts at all, not which of them the gate stood down.
+        verified = {"settle": {"verify": "yes"}}
+        push = [name for name, job in jobs.items()
+                if MergeQueueTest.runs(self, MergeQueueTest.condition(self, job, name), "push",
+                                       needs=verified)]
+        self.assertIn("build", push)
+        for name in push:
+            selector = self.value(jobs[name], "runs-on") or ""
+            if "self-hosted" not in selector:
+                continue
+            self.assertIn("github.event_name == 'pull_request'", selector,
+                          "`%s` runs on a push and can resolve to the worker: the selector is not "
+                          "guarded on the event" % name)
+            self.assertIn("|| 'ubuntu-24.04'", selector,
+                          "`%s` runs on a push and has no hosted fallback in its selector" % name)
+
+    def test_an_offline_worker_is_named_and_not_a_silent_queue(self):
+        jobs = self.jobs()
+        self.assertIn("preflight", jobs, "no preflight: an offline worker is a queue that never "
+                                         "moves, and nothing says which label is missing")
+        preflight = jobs["preflight"]
+        self.assertNotIn("self-hosted", self.value(preflight, "runs-on") or "",
+                         "`preflight` runs on the worker it is meant to report on, so it is mute "
+                         "exactly when it is needed")
+        self.assertIn("github.event_name == 'pull_request'", self.value(preflight, "if") or "",
+                      "`preflight` runs on events with no worker lanes")
+        window = re.search(r"WATCH_S: '(\d+)'", preflight)
+        self.assertIsNotNone(window, "`preflight` has no watch window")
+        self.assertLessEqual(int(window.group(1)), 300,
+                             "the watch window is longer than five minutes, which is not a fast "
+                             "failure")
+        self.assertIn("poopmachine", preflight,
+                      "`preflight` does not name the label it is reporting on")
+        self.assertIn("$GITHUB_STEP_SUMMARY", preflight,
+                      "`preflight` decides in silence: the failure has to be readable beside the run")
+        self.assertNotIn("preflight", ("selftest", "memory"),
+                         "making `preflight` required would block every merge on a diagnostic")
+
+    def test_the_watchdog_is_silent_while_the_box_is_busy(self):
+        """A one-runner box answers one lane at a time; the rest queue behind it.
+
+        The first version asked "is every lane off the queue" and failed at 18:40Z, while
+        `memory` was 600 s into a step on the box: an offline-worker alarm about a worker
+        that was working. The question a watchdog can actually answer is "did anything
+        start", so this runs the step itself against three snapshots — busy, idle, offline —
+        with a stubbed clock, and reads its exit code.
+        """
+        jobs = self.jobs()
+        preflight = jobs["preflight"]
+        at = preflight.index("gh api")
+        self.assertIn("answered", preflight[at:],
+                      "`preflight` judges the box by whether every lane left the queue, which a "
+                      "one-runner box makes false whenever a lane waits behind another")
+        block = preflight[preflight.index("run: |") + len("run: |"):]
+        stop = re.search(r"(?m)^  [A-Za-z][\w-]*:$", block)
+        if stop:
+            block = block[:stop.start()]
+        script = textwrap.dedent("\n".join(
+            line for line in block.split("\n") if line.strip()))
+        snapshots = {
+            "busy": """{"jobs": [
+                {"name": "build", "status": "completed", "conclusion": "success"},
+                {"name": "in-process", "status": "in_progress", "conclusion": null},
+                {"name": "refuse-freshness", "status": "queued", "conclusion": null},
+                {"name": "memory", "status": "in_progress", "conclusion": null},
+                {"name": "selftest", "status": "queued", "conclusion": null}]}""",
+            "idle": """{"jobs": [
+                {"name": "build", "status": "completed", "conclusion": "success"},
+                {"name": "in-process", "status": "completed", "conclusion": "success"},
+                {"name": "memory", "status": "completed", "conclusion": "success"},
+                {"name": "refuse-freshness", "status": "completed", "conclusion": "success"},
+                {"name": "preflight", "status": "queued", "conclusion": null}]}""",
+            "offline": """{"jobs": [
+                {"name": "build", "status": "queued", "conclusion": null},
+                {"name": "in-process", "status": "queued", "conclusion": null},
+                {"name": "memory", "status": "queued", "conclusion": null},
+                {"name": "refuse-freshness", "status": "queued", "conclusion": null}]}""",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            bindir = os.path.join(tmp, "bin")
+            os.mkdir(bindir)
+            jobs_json = os.path.join(tmp, "jobs.json")
+            clock = os.path.join(tmp, "clock")
+            with open(clock, "w", encoding="utf-8") as f:
+                f.write("0\n")
+            gh = os.path.join(bindir, "gh")
+            open(gh, "w").write(
+                "#!/bin/sh\n"
+                "cat \"$FAKE_JOBS\"\n")
+            for name, body in (("sleep", "#!/bin/sh\nexit 0\n"),
+                               ("date", "#!/bin/sh\nn=$(cat \"$FAKE_CLOCK\")\n"
+                                        "n=$((n + 60))\necho $n > \"$FAKE_CLOCK\"\necho $n\n")):
+                path = os.path.join(bindir, name)
+                open(path, "w").write(body)
+            for name in ("gh", "sleep", "date"):
+                os.chmod(os.path.join(bindir, name), 0o755)
+            env = {"PATH": bindir + ":/usr/bin:/bin", "HOME": tmp,
+                   "FAKE_JOBS": jobs_json, "FAKE_CLOCK": clock, "WATCH_S": "240",
+                   "WATCHED": "build in-process memory refuse-freshness",
+                   "GITHUB_REPOSITORY": "o/r", "GITHUB_RUN_ID": "1",
+                   "GITHUB_STEP_SUMMARY": os.devnull}
+            outcomes = {}
+            def write(path, body):
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(body)
+            for name, body in snapshots.items():
+                write(jobs_json, body)
+                write(clock, "0\n")
+                done = subprocess.run(["bash", "-c", script], env=env,
+                                      capture_output=True, text=True, timeout=120)
+                outcomes[name] = (done.returncode, done.stdout + done.stderr)
+            self.assertEqual(outcomes["idle"][0], 0,
+                             "`preflight` fails a run whose lanes all finished: %s" % outcomes["idle"][1])
+            self.assertEqual(outcomes["busy"][0], 0,
+                             "`preflight` fails while the box is working through another lane: %s"
+                             % outcomes["busy"][1])
+            self.assertEqual(outcomes["offline"][0], 1,
+                             "`preflight` passes a run whose lanes were never picked up: %s"
+                             % outcomes["offline"][1])
+            self.assertIn("poopmachine", outcomes["offline"][1],
+                          "the offline failure does not name the label")
+
+    def test_a_tool_the_box_may_lack_is_named_rather_than_apt_failing(self):
+        """`selftest` installs valgrind for one test, and on a box without sudo that fails.
+
+        The first worker run died with `sudo: a terminal is required to read the password;
+        … a password is required`, which names neither the tool nor the cause. A lane that
+        needs a package installs it only when it is absent, and when it cannot, says which
+        package and why in one sentence.
+        """
+        jobs = self.jobs()
+        selftest = jobs["selftest"]
+        step = selftest[selftest.index("Install valgrind"):]
+        step = step[:step.index("- name:", 10)]
+        self.assertIn("command -v valgrind", step,
+                      "the step runs apt unconditionally, so a box that already has valgrind "
+                      "still needs sudo and a network for nothing")
+        self.assertIn("sudo -n true", step,
+                      "the step does not probe sudo, so a box without it fails with `a terminal is "
+                      "required to read the password` instead of naming valgrind")
+        self.assertLess(step.index("command -v valgrind"), step.index("apt-get"),
+                        "the step installs before it checks")
+        self.assertIn("::error::valgrind is not on this runner", step,
+                      "the failure does not name the tool the lane needs")
+
+    def test_the_toolchain_step_installs_rustup_when_the_box_has_none(self):
+        composite = self.read(".github/actions/rust-env/action.yml")
+        step = composite[composite.index("Install rustup itself when the box has none"):]
+        step = step[:step.index("- name:", 10)]
+        self.assertIn("command -v rustup", step,
+                      "the toolchain step assumes rustup exists, which is `rustup: command not found`")
+        self.assertIn("sh.rustup.rs", step,
+                      "the toolchain step has no way to install rustup on a box that lacks it")
+        self.assertIn("$GITHUB_PATH", step,
+                      "a bootstrap install that does not reach `GITHUB_PATH` is invisible to the "
+                      "steps after it")
+        self.assertIn("exit 0", step,
+                      "the step does not no-op when the box already answers, so a warm worker pays "
+                      "a network round trip every job")
+        self.assertLess(step.index("command -v rustup"), step.index("sh.rustup.rs"),
+                        "the step installs before it checks whether it needs to")
+
+
 class DiagnosticArtifactTest(unittest.TestCase):
     """A diagnostic artifact must not be able to refuse a verdict the log already contains.
 
