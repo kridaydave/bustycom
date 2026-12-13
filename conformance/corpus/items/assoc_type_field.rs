@@ -1,11 +1,10 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = "3\n"
 // exit = 0
 //
-// A struct field whose type is an associated type: its layout exists only at an
-// instantiation, and this build reads a template's field types once. Refused by
-// name rather than read as a field that has no type.
+// A struct field whose type is an associated type: the field type moves into
+// the instantiation, which is where the layout is laid out, so the declaration
+// is read as written and the instantiation is what gets a size.
 // ---
 trait Sealed {
     type Buffer;
