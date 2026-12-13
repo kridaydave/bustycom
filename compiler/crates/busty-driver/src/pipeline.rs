@@ -461,9 +461,9 @@ pub mod core {
     ///
     /// `CStr` is a nominal type and resolves, so a signature that names `&CStr`
     /// reads exactly as rustc's does. It is a name and not a value: rustc's is an
-    /// unsized slice of bytes behind a reference, and a slice field is refused by
-    /// name here ("a slice field needs a lifetime and a length this build does not
-    /// store"), so nothing in this build can hold a `CStr`'s body. Its operations
+    /// unsized slice of bytes behind a reference, and a struct whose last field is
+    /// an unsized slice is not a declaration this build can spell, so nothing in it
+    /// can hold a `CStr`'s body. Its operations
     /// — `to_bytes`, `from_bytes_with_nul`, `from_ptr` — are absent, and the one
     /// surface that could produce a value, the `c"…"` literal and the pointer
     /// constructor, is absent too, so nothing can reach an operation on one.
@@ -1877,6 +1877,16 @@ const ALLOC_CRATE_SYNC: &str = r#"
 const ALLOC_CRATE_COLLECTIONS: &str = r#"
     pub mod collections {
         pub use crate::std::collections::{BTreeMap, BTreeSet, LinkedList, VecDeque};
+
+        /// `alloc::collections::btree_map`: the submodule `BTreeMap`'s entry lives in.
+        /// serde_json imports the path itself — `use alloc::collections::{btree_map,
+        /// BTreeMap};`, `src/map.rs:29` — and the four re-exports above do not make
+        /// the module reachable. `btree_map::Entry` and the iterators are still not
+        /// built, so a program naming one is refused by name rather than answered
+        /// with a type that is not the one it asked for.
+        pub mod btree_map {
+            pub use crate::std::collections::btree_map::BTreeEntry;
+        }
     }
 
 "#;
@@ -1961,6 +1971,27 @@ const CORE_PRELUDE_TAIL: &str = r#"
             }
         }
 
+        /// `alloc::borrow::Borrow`: rustc declares the trait in `core::borrow` and
+        /// re-exports it here and at `std::borrow`, so `std::borrow::Borrow` is
+        /// the path a crate reads. Its parameter is `Borrowed: ?Sized` there; this
+        /// build has no `?Sized` relaxation, so the parameter is written plain and
+        /// the impls below are the sized ones it can lay out.
+        pub trait Borrow<Borrowed> {
+            fn borrow(&self) -> &Borrowed;
+        }
+
+        /// The slice half — rustc's `impl<T> Borrow<[T]> for Vec<T>`, written for
+        /// the byte vector: `&self[..]` is the buffer's own view, which is the
+        /// source `fn borrow(&self) -> &[u8]` needs and now has. The general
+        /// `impl<T>` form is not spellable here because an `impl` header cannot
+        /// name a generic element's slice, and the `str` half
+        /// (`impl Borrow<str> for String`) is refused at its header for the same
+        /// reason rustc's needs `?Sized` on the parameter.
+        impl Borrow<[u8]> for Vec<u8> {
+            fn borrow(&self) -> &[u8] {
+                &self[..]
+            }
+        }
     }
 
     /// `alloc::alloc`: the raw allocator a crate that manages its own bytes calls.
@@ -3067,11 +3098,9 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
 
     // Flags that were accepted by the parser and cannot be honoured here are
     // refused before any phase runs: an artifact a build asked for and did not
-    // get is worse than a build that stops.
-    if inv.emit.llvm_ir || inv.emit.asm {
-        s.diags.error(Code::UNSUPPORTED, Span::DUMMY, "--emit=llvm-ir|asm is not implemented in this build");
-        return finish(s, inv, None);
-    }
+    // get is worse than a build that stops. `--emit` kinds this build does not
+    // write are refused at the parse (see `EmitSet::parse`), so nothing is left
+    // to check here for them.
     if let Some(request) = s.stop_request.clone() {
         match StopBoundary::from_name(&request) {
             Some(boundary) => s.stop_after = Some(boundary),
@@ -6391,6 +6420,42 @@ fn apply_inner_attrs(s: &mut Session, file: FileId, attrs: &[String], site: &str
     accepted
 }
 
+/// Decide a body's inner attributes, one at a time.
+///
+/// The same table a file's header is judged by, because rustc's rule is the same
+/// rule one scope in: a lint level is accepted and said out loud — this build has no
+/// lint levels to move — and an attribute that decides what the code means is refused
+/// by name. `#![cfg(…)]` is in the second group: at block scope rustc answers it by
+/// removing the enclosing item, so accepting it here would compile a function the
+/// program does not have.
+fn apply_block_inner_attrs(diags: &mut Diags, attrs: &[busty_syntax::BlockAttr]) -> bool {
+    let mut accepted = true;
+    for attr in attrs {
+        let subject = format!("the `#![{}]` in a block", attr.path);
+        match classify_inner_attr(&attr.path) {
+            // No span on the warning, as its crate-level twin has none: a
+            // successful build frees every crate file's text before diagnostics are
+            // emitted (`SourceMap::drop_text`), so a span here would resolve to line
+            // 1 column 1 — a wrong place, which is worse than none. The refusal below
+            // keeps its span because an error stops the build before that point.
+            InnerAttr::Ignored(why) => diags.push(busty_diag::Diagnostic::warning(
+                None,
+                Span::DUMMY,
+                format!("{subject} is accepted and not emitted: {why}"),
+            )),
+            InnerAttr::Refused => {
+                diags.error(
+                    Code::UNSUPPORTED,
+                    attr.span,
+                    format!("{subject} is not implemented in this build: it decides what the code means"),
+                );
+                accepted = false;
+            }
+        }
+    }
+    accepted
+}
+
 /// Whether this crate can name anything the two synthesised preludes declare.
 ///
 /// The preludes are 84 kB of Rust read through the same front end as the crate,
@@ -6829,6 +6894,17 @@ fn lower_body(
 /// and `syn` is consulted only when the fast parser refuses, in which case its
 /// relative spans are rebased by `base` exactly as before.
 fn parse_deferred_body(file: FileId, slice: &str, base: u32, cfgs: &busty_syntax::CfgSet, diags: &mut Diags) -> Option<BodyTree> {
+    // A body may open with inner attributes — `fn main() { #![allow(unused_variables)] … }`,
+    // which is what a doc fence's wrapper is when the fence opens with one — and
+    // neither front end's block can hold one (`syn::Block` has no field for it). They
+    // are taken off the text before either parser reads it and decided here, as a
+    // file header's are; the text keeps its length, so every span in the tree is
+    // still the source's own.
+    let stripped = busty_syntax::strip_block_inner_attrs(slice, file, base);
+    if !apply_block_inner_attrs(diags, &stripped.1) {
+        return None;
+    }
+    let slice = stripped.0.as_str();
     static FORCE_SYN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let force_syn = *FORCE_SYN.get_or_init(|| std::env::var("BUSTY_BODY_PARSER").as_deref() == Ok("syn"));
     if !force_syn {
@@ -9154,13 +9230,34 @@ mod tests {
     #[test]
     fn an_unhonourable_emit_or_lto_is_refused_before_any_phase() {
         let path = write_crate("");
-        for extra in ["--emit=llvm-ir", "--emit=asm", "-C lto=fat"] {
-            let inv = inv_for(&path, extra);
-            let mut s = session_with(&inv);
-            assert_eq!(compile(&inv, &mut s), Status::Failure, "{extra}");
-            assert!(s.trace.is_empty(), "{extra} must be refused before a phase runs");
-            assert_eq!(first_error(&s).code, Some(Code::UNSUPPORTED), "{extra}");
+        // A `--emit` kind this build does not write is refused where the flags are
+        // parsed: there is no invocation to run a phase from, which is the same
+        // guarantee one step earlier than a phase-boundary check.
+        for extra in ["--emit=llvm-ir", "--emit=asm"] {
+            let out = path.parent().map(|d| d.join("out")).unwrap();
+            let argv: Vec<OsString> = vec![
+                "--crate-name".into(),
+                "hello".into(),
+                "--edition=2024".into(),
+                "--crate-type".into(),
+                "bin".into(),
+                "--out-dir".into(),
+                out.to_string_lossy().into_owned().into(),
+                extra.into(),
+                path.as_os_str().to_owned(),
+            ];
+            let problem = parse_args(argv).err().unwrap_or_else(|| panic!("{extra} parsed"));
+            let kind = extra.trim_start_matches("--emit=");
+            assert!(problem.message.contains(&format!("`--emit={kind}`")), "{extra}: {}", problem.message);
+            assert_eq!(problem.diags.items()[0].code, Some(Code::UNSUPPORTED), "{extra}");
         }
+        // `-C lto=fat` is a flag the parser accepts and the pipeline refuses, so it
+        // is the row that still proves a refusal before a phase runs.
+        let inv = inv_for(&path, "-C lto=fat");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Failure, "-C lto=fat");
+        assert!(s.trace.is_empty(), "-C lto=fat must be refused before a phase runs");
+        assert_eq!(first_error(&s).code, Some(Code::UNSUPPORTED), "-C lto=fat");
     }
 
     /// `-C incremental` is honoured as far as this build can honour it: accepted,

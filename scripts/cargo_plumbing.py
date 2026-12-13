@@ -323,7 +323,14 @@ DOC_LIB = (
     "/// A space-separated compile failure.\n"
     "/// ```rust compile_fail\n/// let x: i64 = \"not an integer\";\n/// ```\n\n"
     "/// A space-separated ignore.\n"
-    "/// ```rust ignore\n/// assert!(false);\n/// ```\n"
+    "/// ```rust ignore\n/// assert!(false);\n/// ```\n\n"
+    # rustc permits inner attributes at the start of a function body, so a fence
+    # that opens with one is a fence rustdoc runs. The wrapper this stage wraps it in
+    # is that body, so the attribute has to be taken at block scope; a stage that
+    # cannot parse it reports rustdoc's passing snippet as a failure.
+    "/// An inner attribute at the start of the wrapper's block.\n"
+    "/// ```\n/// #![allow(unused_variables)]\n/// let unread = 1;\n/// ```\n\n"
+
     "pub fn add(a: i64, b: i64) -> i64 {\n    a + b\n}\n\n"
     "#[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() {\n"
     "        assert_eq!(super::add(1, 1), 2);\n    }\n}\n"

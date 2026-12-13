@@ -2323,6 +2323,15 @@ jobs:
     # pull request's binary cannot see a concurrent landing, which is the whole
     # point — and red here, on the pull request, instead of red on the tree later.
     #
+    # It compares **behaviour, not refusal status**, because "master builds it" and
+    # "master is right" are different facts. A shape that compiles and loses memory
+    # is exactly why the refusal exists: BUST-262's `LinkedList` rows build on
+    # master, print the right bytes and lose 2 bytes, so those refusals are correct
+    # and this check passes them. A row is stale only when master's program matches
+    # the case *and* `valgrind` finds no definite loss — hence the install below, and
+    # `--leak-oracle require`, so a missing oracle fails this job rather than passing
+    # it quietly.
+    #
     # This is a *pull-request-time* check and nothing more. It selects at most the
     # handful of rows a head touches, it does not run the corpus, and it does not
     # touch the floor or the scoreboard: `scripts/conformance.py --gate` is still
@@ -2353,11 +2362,22 @@ jobs:
                    done | paste -sd, -)
           echo "base=$base" >> "$GITHUB_OUTPUT"
           echo "rows=$rows" >> "$GITHUB_OUTPUT"
-          if [ -z "$rows" ]; then
-            echo "::notice::refuse freshness: this head adds or changes no \`refuse\` row, so there is no claim about master's build to check."
-          else
-            echo "::notice::refuse freshness: checking $rows against master's own compiler (base ${base:0:8})."
+          if [ -n "$rows" ]; then
+            echo "::notice::refuse freshness: checking $rows with master's own compiler (base ${base:0:8}) and this head's."
+            exit 0
           fi
+          # A head that changes the check itself must not pass it vacuously: PR #551's
+          # lane went green in 8 s having selected no rows, so none of its new code ran
+          # and the tick proved nothing. When the diff touches the check and there is no
+          # row to exercise it, the lane runs the check's own tests instead and says so,
+          # so the tick always means something was executed.
+          if git diff --name-only --diff-filter=d "$base"...HEAD \
+               | grep -qE '^scripts/(refuse_freshness|test_refuse_freshness)\.py$'; then
+            echo "::warning::refuse freshness: this head changes the check but adds no \`refuse\` row, so the row path is not exercised here. Running the check's own tests instead -- that is what this tick means."
+            python3 scripts/test_refuse_freshness.py -v
+            exit 0
+          fi
+          echo "::notice::refuse freshness: this head adds or changes no \`refuse\` row, so there is no claim about master's build to check."
 
       - name: Build master's own compiler
         if: steps.rows.outputs.rows != ''
@@ -2372,11 +2392,46 @@ jobs:
               cargo build --release -p busty-driver --bin bustc
           )
 
+      - name: Build this head's own compiler
+        if: steps.rows.outputs.rows != ''
+        # The second arm. Master's behaviour decides the verdict; the head's is
+        # printed beside it so a reader can tell "the branch still refuses it" from
+        # "neither compiler refuses it, so this row cannot be satisfied here". One
+        # extra cold build, paid only by a pull request that touches a `refuse` row.
+        run: |
+          (
+            cd compiler
+            CARGO_TARGET_DIR="$RUNNER_TEMP/head-target" \
+              cargo build --release -p busty-driver --bin bustc
+          )
+          echo "HEAD_BUSTC=$RUNNER_TEMP/head-target/release/bustc" >> "$GITHUB_ENV"
+
+      - name: Install the leak oracle
+        if: steps.rows.outputs.rows != ''
+        # A program that compiles and leaks is why the refusal was written. Without
+        # an oracle this check cannot tell it from a correct implementation, so the
+        # oracle is not optional here: `--leak-oracle require` fails rather than pass.
+        # Scoped, never an unscoped `apt-get update`: that fetch is what took the
+        # `in-process` job down twice today, because the shared list directory is
+        # rewritten under every other job on the box. A private lists and cache
+        # directory touches nothing another job reads.
+        run: |
+          if ! command -v valgrind >/dev/null; then
+            sudo install -d -m 755 "$RUNNER_TEMP/apt/lists/partial" "$RUNNER_TEMP/apt/cache/archives/partial"
+            sudo apt-get -o Dir::State::Lists="$RUNNER_TEMP/apt/lists" \
+                         -o Dir::Cache="$RUNNER_TEMP/apt/cache" update -qq
+            sudo apt-get -o Dir::State::Lists="$RUNNER_TEMP/apt/lists" \
+                         -o Dir::Cache="$RUNNER_TEMP/apt/cache" install -y -qq valgrind
+          fi
+          valgrind --version
+
       - name: Fail if master already builds a refusal this head declares
         if: steps.rows.outputs.rows != ''
         run: |
           set -o pipefail
           ./scripts/refuse_freshness.py \
             --master-bustc "$GITHUB_WORKSPACE/compiler/target/release/bustc" \
-            --base "${{ steps.rows.outputs.base }}" --text 2>&1 | tee refuse-freshness.txt
+            --base "${{ steps.rows.outputs.base }}" --leak-oracle require \
+            --head-bustc "$HEAD_BUSTC" --text 2>&1 \
+            | tee refuse-freshness.txt
           cat refuse-freshness.txt >> "$GITHUB_STEP_SUMMARY"
