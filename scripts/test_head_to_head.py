@@ -334,6 +334,17 @@ class BinRungLabels(unittest.TestCase):
         entries = h2h.bin_inputs(["hello"])
         self.assertEqual(entries[0]["name"], "bin:hello")
 
+    def test_every_entry_point_in_bench_is_known_by_its_directory_name(self):
+        # `check_bar.py` prices `bench/<name>/main.rs` by path for every crate it
+        # finds, so a spec this script cannot resolve by name is a rung two
+        # instruments disagree about: the bar prices it, `--bins` refuses it.
+        bench = os.path.join(h2h.ROOT, "bench")
+        expected = {name for name in os.listdir(bench)
+                    if os.path.isfile(os.path.join(bench, name, "main.rs"))}
+        self.assertEqual(expected - set(h2h.BIN_SOURCES), set())
+        entries = h2h.bin_inputs(sorted(h2h.BIN_SOURCES))
+        self.assertEqual(len(entries), len(h2h.BIN_SOURCES))
+
 
 class ScalingFromMeasuredRungs(unittest.TestCase):
     """A slope is one arm against size; a ratio is the arms against each other.

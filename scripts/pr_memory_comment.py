@@ -242,8 +242,9 @@ def render(payload, facts, sha=None, run_url=None):
 
     rows = payload.get("rows") or []
     measured = [r for r in rows if r.get("status") == "measured"]
-    lines.append("The link-path rung, both compilers, one host, one job, interleaved. "
-                 "Informational: not a required check, and it never blocks a merge.")
+    lines.append("The link-path rung%s, both compilers, one host, one job, interleaved. "
+                 "Informational: not a required check, and it never blocks a merge."
+                 % ("" if len(measured) == 1 else "s"))
     lines.append("")
     lines.append("| rung | `--crate-type` | rustc own | bustc own | **ratio (own)** "
                  "| ratio range | whole tree (rustc / bustc) | tree ratio | spawns children |")
