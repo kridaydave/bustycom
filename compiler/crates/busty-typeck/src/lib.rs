@@ -2449,6 +2449,12 @@ struct Checker<'a> {
     /// printed through `&self` stays a read there, and every other read behind a
     /// reference is a move this build refuses.
     in_format_arg: bool,
+    /// How many field reads are currently checking their base because the base is
+    /// a place they will project into. An index of a container whose element owns
+    /// a buffer is not a value to copy there — rustc projects it in place — and
+    /// this build has no indexed place, so the read is refused with that reason
+    /// rather than with the move code rustc would give a program it refuses.
+    place_base: u32,
     /// Set when this body is a closure's. Its captures are places inside the
     /// environment, and a name that is not a local of this body is one of them.
     closure: Option<ClosureBody>,
@@ -3059,6 +3065,7 @@ impl<'a> Checker<'a> {
             frozen_roots: Vec::new(),
             borrows: Vec::new(),
             in_format_arg: false,
+            place_base: 0,
             closure: None,
             inner_closures: Vec::new(),
             suppressed: false,
@@ -11243,7 +11250,7 @@ self.is_place(base)
                 let ty = self.expect(span, subslice.ty, expected)?;
                 return Ok(TExpr { ty, ..subslice });
             }
-            let (place, elem) = self.check_index_base(receiver, span)?;
+            let (place, elem, _) = self.check_index_base(receiver, span)?;
             let usize_ty = Ty::Int(IntTy::Usize);
             let index = self.check_expr(&args[0], Some(usize_ty))?;
             let index = self.coerce(span, usize_ty, index)?;
@@ -13811,14 +13818,15 @@ self.is_place(base)
     }
 
     /// The place an index reads and the element type it produces.
-    fn check_index_base(&mut self, base: &ExprTree, span: Span) -> Result<(TPlace, ElemTy), ()> {
+    fn check_index_base(&mut self, base: &ExprTree, span: Span) -> Result<(TPlace, ElemTy, Ty), ()> {
         if !self.is_place(base) {
             refusal(self.diags, span, "an index into a temporary value");
             return Err(());
         }
         let (mut place, ty) = self.read_through_reference(base)?;
-        match self.representative(ty) {
-            Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Vec { elem } => Ok((place, elem)),
+        let sequence = self.representative(ty);
+        match sequence {
+            Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Vec { elem } => Ok((place, elem, sequence)),
             other => {
                 // A smart pointer's word holds its value, so indexing one reads
                 // its pointee's index: `arc[1]` is `(*arc)[1]`, the same two
@@ -13833,7 +13841,7 @@ self.is_place(base)
                         {
                             place.projections.push(TProjection::Field(0));
                             place.projections.push(TProjection::Deref);
-                            return Ok((place, elem));
+                            return Ok((place, elem, self.representative(target)));
                         }
                     }
                 }
@@ -16814,6 +16822,7 @@ self.is_place(base)
             frozen_roots: Vec::new(),
             borrows: Vec::new(),
             in_format_arg: false,
+            place_base: 0,
             suppressed: false,
             bound_failure: None,
             no_move: false,
@@ -17176,31 +17185,6 @@ self.is_place(base)
     /// Whether a value of this type can be used twice: a number, a `bool`, a
     /// reference and a function pointer are copies, a struct or an enum is not, and
     /// a closure is a copy exactly when everything it captured is.
-    /// Whether a value of this type owns something a drop releases: a box, or a
-    /// struct or enum that is or contains a `Drop` type. The same question codegen
-    /// asks of a type's layout, asked here of the registration tables.
-    fn owns_a_droppable(&self, ty: Ty) -> bool {
-        match self.representative(ty) {
-            Ty::Box(_) => true,
-            // An object that owns its value releases the allocation behind it
-            // through slot 0 of its own table.
-            Ty::Dyn { owned: true, .. } => true,
-            Ty::Adt(def) => self.adt_owns_a_droppable(def),
-            // A tuple owns whatever its elements own, released in declaration
-            // order — the same rule a struct's glue follows. An element that owns
-            // a buffer is asked with `owns_a_read_value`: a `Vec` or a `String` is
-            // released by the runtime rather than by a glue this function knows,
-            // and asking the narrower question made `(Vec<u8>, i64)` look inert
-            // while `(Inner, i64)` — an element whose own field holds a buffer —
-            // did not.
-            Ty::Tuple(index) => match self.store.tuple_of(index).map(|elements| elements.to_vec()) {
-                Some(elements) => elements.iter().any(|element| self.owns_a_read_value(*element)),
-                None => false,
-            },
-            _ => false,
-        }
-    }
-
     /// Whether this place's last step dereferences a shared handle: `*arc`, and
     /// a field read through its word, rather than a box the star takes a value
     /// out of.
@@ -17223,17 +17207,30 @@ self.is_place(base)
         None
     }
 
-    /// Whether a value read as a copy would leave two owners of one allocation:
-    /// the aggregates whose glue releases something, and the two builtin heap
-    /// values whose buffer a field of them would be a second owner of. An
-    /// `Option` and an array own what their payload owns, and rustc moves a
-    /// field of either for the same reason.
+    /// Whether a value of this type owns an allocation, so that a copy of it — an
+    /// index read, a field read, a destructuring read — would leave two owners of
+    /// one buffer. It is the one recursive predicate every caller shares, and it
+    /// **recurses through containers rather than listing the ones it knows**: every
+    /// container variant this build grows (`Box`, `Vec`, `Option`, an aggregate
+    /// field, an array, a tuple) is otherwise a silent leak until somebody
+    /// remembers its arm, which is how `(Vec<u8>, i64)` came to be copied out of a
+    /// struct and freed twice.
     fn owns_a_read_value(&self, ty: Ty) -> bool {
         match self.representative(ty) {
+            // The two builtin heap values release their buffer through the
+            // runtime, which is why a glue-shaped question missed them.
             Ty::String | Ty::Vec { .. } => true,
+            // A box owns its allocation; an object that owns its value releases it
+            // through slot 0 of its own table.
+            Ty::Box(_) | Ty::Dyn { owned: true, .. } => true,
             Ty::Option { elem } => self.owns_a_read_value(elem.ty()),
             Ty::Array { elem, .. } => self.owns_a_read_value(elem.ty()),
-            other => self.owns_a_droppable(other),
+            Ty::Tuple(index) => match self.store.tuple_of(index).map(|elements| elements.to_vec()) {
+                Some(elements) => elements.iter().any(|element| self.owns_a_read_value(*element)),
+                None => false,
+            },
+            Ty::Adt(def) => self.adt_owns_a_read_value(def),
+            _ => false,
         }
     }
 
@@ -17358,7 +17355,7 @@ self.is_place(base)
         None
     }
 
-    fn adt_owns_a_droppable(&self, def: DefId) -> bool {
+    fn adt_owns_a_read_value(&self, def: DefId) -> bool {
         if self.res.drop_method(Ty::Adt(def)).is_some() {
             return true;
         }
@@ -22653,7 +22650,7 @@ self.function_item_of(segments)
                                     return Err(());
                                 };
                                 let (index, ty) = self.field_of(self.representative(target), field, *field_span)?;
-                                if self.owns_a_droppable(ty) {
+                                if self.owns_a_read_value(ty) {
                                     refusal(self.diags, span, &format!("moving a field out of a struct (`{}`)", field_text(base, field)));
                                     return Err(());
                                 }
@@ -22739,7 +22736,12 @@ self.function_item_of(segments)
                     // A field of a temporary: rustc allows `P { x: 1 }.x`, so the
                     // base's value is read once and the field out of that.
                     let read_text = field_text(base, field);
-                    let base = self.check_expr(base, None)?;
+                    let base = {
+                        self.place_base += 1;
+                        let checked = self.check_expr(base, None);
+                        self.place_base -= 1;
+                        checked?
+                    };
                     self.refuse_opaque_field(base.ty, field, *field_span)?;
                     let base_ty = self.representative(base.ty);
                     let (base_ty, deref) = match self.pattern_pointee(base_ty) {
@@ -22763,7 +22765,7 @@ self.function_item_of(segments)
                     // move the place case refuses: rustc's `W { n: N { .. } }.n`
                     // is E0509 and a `Box` field here would be freed twice (once
                     // by this read's copy, once by the base's glue).
-                    if self.owns_a_droppable(ty) {
+                    if self.owns_a_read_value(ty) {
                         refusal(
                             self.diags,
                             span,
@@ -22802,7 +22804,7 @@ self.function_item_of(segments)
                 // its own shape, bounds checked exactly as an index read is.
                 if let ExprKind::Index { base, index } = &inner.kind {
                     if !matches!(index.kind, ExprKind::Range { .. }) && self.is_place(base) {
-                        let (place, elem) = self.check_index_base(base, span)?;
+                        let (place, elem, _) = self.check_index_base(base, span)?;
                         if *mutable {
                             self.check_place_can_write(&place, inner.span, false)?;
                         }
@@ -23326,13 +23328,38 @@ self.function_item_of(segments)
                     );
                     return Err(());
                 }
-                let (base, elem) = self.check_index_base(base, span)?;
-                // Reading an element that owns something out of an array is a
-                // partial move of the array in rustc; this build copies the
-                // element and would release it twice, so the shape is refused by
-                // name — the same rule as a field read of an owning value.
-                if self.owns_a_droppable(elem.ty()) {
-                    refusal(self.diags, span, "reading an element that owns something out of an array (`a[0]`)");
+                let (base, elem, sequence) = self.check_index_base(base, span)?;
+                // An index reads *through* the sequence, so an element that owns
+                // an allocation is not this read's to take: rustc refuses it, with
+                // E0507 for a vector or a slice and E0508 for an array, and this
+                // build would otherwise copy the element and release it twice.
+                // The question is asked with the one recursive predicate, so a
+                // tuple or an `Option` element is answered the same way.
+                if self.owns_a_read_value(elem.ty()) {
+                    if self.place_base > 0 {
+                        refusal(
+                            self.diags,
+                            span,
+                            &format!(
+                                "a field read through an index of `{}`, whose element owns a buffer: \
+                                 an indexed place this build does not project",
+                                self.shown(sequence)
+                            ),
+                        );
+                        return Err(());
+                    }
+                    match sequence {
+                        Ty::Array { .. } => self.diags.error(
+                            Code::MOVE_OUT_OF_ARRAY,
+                            span,
+                            format!("cannot move out of type `{}`, a non-copy array", self.shown(sequence)),
+                        ),
+                        other => self.diags.error(
+                            Code::MOVE_OUT_OF_REF,
+                            span,
+                            format!("cannot move out of index of `{}`", self.shown(other)),
+                        ),
+                    }
                     return Err(());
                 }
                 let index = self.check_expr(index, Some(Ty::Int(IntTy::Usize)))?;
@@ -23349,7 +23376,7 @@ self.function_item_of(segments)
                     refusal(self.diags, span, "a slice assignment (`a[1..3] = …`)");
                     return Err(());
                 }
-                let (base, elem) = self.check_index_base(base, span)?;
+                let (base, elem, _) = self.check_index_base(base, span)?;
                 self.check_place_can_write(&base, span, true)?;
                 let index = self.check_expr(index, Some(Ty::Int(IntTy::Usize)))?;
                 let value = self.check_expr(value, Some(elem.ty()))?;
