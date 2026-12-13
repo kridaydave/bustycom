@@ -161,9 +161,21 @@ def _row_line(row):
                "—" if tree.get("value") is None else "%.2fx" % tree["value"],
                _mb(((row.get("arms") or {}).get("rustc") or {}).get("median_kb")),
                _mb(((row.get("arms") or {}).get("bustc") or {}).get("median_kb")),
-               own.get("paired_reps")
-               or (row.get("arms") or {}).get("bustc", {}).get("reps") or "?",
-               BASIS, gap))
+               _reps_phrase(row, own), BASIS, gap))
+
+
+def _reps_phrase(row, own):
+    """How many reps the ratio was paired over, and how many were dropped as unobserved.
+
+    A rep whose page peak never reached the kernel's water mark did not see the peak, and
+    is left out rather than lowering the low edge. The phrase says so, because "8 reps"
+    and "10 reps, 2 dropped" are different claims about the same measurement.
+    """
+    arms = row.get("arms") or {}
+    dropped = max(int((arms.get(arm) or {}).get("process_rss_dropped_reps") or 0)
+                  for arm in ("rustc", "bustc")) + 0
+    reps = own.get("paired_reps") or (arms.get("bustc") or {}).get("reps") or "?"
+    return "%s reps (%d dropped as unobserved)" % (reps, dropped) if dropped else "%s reps" % reps
 
 
 def _basis_gap(row):

@@ -451,6 +451,14 @@ class TheRowHasToNameItsProvenance(unittest.TestCase):
         self.assertTrue(verdict["ok"], verdict["problems"])
 
 
+class TheDroppedRepsAreSaid(unittest.TestCase):
+    def test_a_row_says_how_many_reps_it_dropped(self):
+        row = _row(own=9.4, own_range=(9.3, 9.5))
+        row["arms"]["rustc"]["process_rss_dropped_reps"] = 2
+        message = " ".join(check_bar.judge(_payload([row]))["problems"] or [""])
+        self.assertIn("dropped", message.lower(), "a dropped rep has to be visible on the row")
+
+
 class TheSampleSizeIsPartOfTheVerdict(unittest.TestCase):
     """A gate whose margin is smaller than its own spread is measuring the allocator.
 

@@ -353,7 +353,14 @@ class HwmSampler(threading.Thread):
         resident = self.read_rss(self.pid)
         fresh_hwm = value > self.frozen_at_hwm
         fresh_resident = bool(resident) and resident > self.vm_rss_peak
-        if fresh_hwm or fresh_resident:
+        # A third trigger, for the top of the trajectory: while the resident set is
+        # within 3% of the water mark, freeze on every tick. The peak of a compile that
+        # lasts a few hundred milliseconds can sit flat for less than one sampling
+        # interval, and a row whose low edge is set by whether the poller landed on it is
+        # a row about the poller -- measured on CI, 2 reps in 10 read rustc 4.5 MB low and
+        # the range's low edge went from 10.2 to 9.58.
+        at_the_top = bool(resident) and value and resident >= 0.97 * value
+        if fresh_hwm or fresh_resident or at_the_top:
             if fresh_hwm:
                 self.frozen_at_hwm = value
             if fresh_resident:

@@ -511,8 +511,15 @@ def _run_arm(compiler, entry, index, out_dir, timeout):
         "process_peak_kb": hwm if hwm else rec.get("maxrss_kb"),
         "process_hwm_kb": hwm,
         # The page-table resident peak: `smaps_rollup`'s Rss at its highest, which is
-        # the basis the bar is judged on. `process_hwm_kb` rides beside it.
+        # the basis the bar is judged on. `process_hwm_kb` rides beside it. A peak is
+        # only "observed" when it reached the kernel's water mark for that rep: a poller
+        # that missed the top reads a few MB low, and a ratio built from a missed peak is
+        # a number about the poller (measured on CI, 2 reps in 10 missed rustc by 4.5 MB
+        # and moved the row's low edge from 10.2 to 9.58).
         "process_rss_kb": rec.get("process_rss_peak_kb"),
+        "process_rss_observed": bool(
+            rec.get("process_rss_peak_kb") and rec.get("process_hwm_kb")
+            and rec["process_rss_peak_kb"] >= 0.98 * rec["process_hwm_kb"]),
         "process_rss_detail": rec.get("process_rss_detail"),
         "process_rss_classes": rec.get("process_rss_classes"),
         "process_maxrss_kb": rec.get("maxrss_kb"),
@@ -611,6 +618,13 @@ def _arm_summary(runs):
         # Both the child's own peak and the parent-inclusive `ru_maxrss`, so a
         # reader can see which one the row is and how big the harness was.
         "process_rss_kb": [r.get("process_rss_kb") for r in kept],
+        # A rep whose page peak never reached the water mark did not observe the peak,
+        # and is left out of the series the ratio is paired over rather than dragging a
+        # low edge into it. How many were kept is on the row.
+        "process_rss_observed": [r.get("process_rss_kb") for r in kept
+                                 if r.get("process_rss_observed")],
+        "process_rss_observed_reps": len([r for r in kept if r.get("process_rss_observed")]),
+        "process_rss_dropped_reps": len([r for r in kept if not r.get("process_rss_observed")]),
         "process_rss_median_kb": _median([r.get("process_rss_kb") for r in kept]),
         # The class split of the rep whose page peak is the median one, so the classes
         # describe the same rep the median does rather than a different one.
@@ -939,7 +953,7 @@ def _peaks(arms, basis):
     beside it. An artifact measured before `page` existed has no series for it, and
     falls back rather than publishing a ratio over an absence.
     """
-    key = {"tree": "tree_peak_kb", "process": "process_peak_kb", "page": "process_rss_kb"}[basis]
+    key = {"tree": "tree_peak_kb", "process": "process_peak_kb", "page": "process_rss_observed"}[basis]
     if basis == "page" and not any(arms[arm].get(key) for arm in ("rustc", "bustc")):
         key = "process_peak_kb"
     return arms["rustc"][key], arms["bustc"][key]

@@ -508,6 +508,27 @@ class TheCompilerIsNamed(unittest.TestCase):
             self.assertIn("--bustc", call, "a published sweep without a named compiler: %r" % call[:120])
 
 
+class TheUnobservedPeak(unittest.TestCase):
+    """A rep whose page peak never reached the water mark is left out, not averaged in.
+
+    A poller that misses the top reads a few MB low. On CI that happened on 2 reps in 10
+    and moved the row's low edge from 10.2 to 9.58 — a bar verdict decided by whether a
+    sampling thread landed on the peak. The series the ratio is paired over keeps only the
+    reps that reached it, and the count is on the row.
+    """
+
+    def test_the_page_series_is_the_observed_one(self):
+        arms = {"rustc": {"process_rss_observed": [80_000, 81_000],
+                          "process_rss_kb": [80_000, 81_000, 68_000]},
+                "bustc": {"process_rss_observed": [8_000, 8_100],
+                          "process_rss_kb": [8_000, 8_100, 8_050]}}
+        self.assertEqual(h2h._peaks(arms, "page"), ([80_000, 81_000], [8_000, 8_100]))
+
+    def test_a_hwm_only_artifact_falls_back_rather_than_refusing(self):
+        arms = {"rustc": {"process_peak_kb": [80_000]}, "bustc": {"process_peak_kb": [8_000]}}
+        self.assertEqual(h2h._peaks(arms, "page"), ([80_000], [8_000]))
+
+
 class LaneWiring(unittest.TestCase):
     def test_the_gate_runs_in_the_lane_every_merge_waits_on(self):
         with open(LANES) as f:
