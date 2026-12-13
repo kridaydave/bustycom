@@ -1106,10 +1106,12 @@ because they are runtime behaviour this layer deliberately does not implement:
   message = …, label = …, note = …)]`: on a trait declaration its payload is read,
   decoded and validated against that trait's own parameters — every `{…}` is `Self`
   or one of them, `{{`/`}}` are literal braces, no positional argument or format
-  specifier — and it is **applied**: a bound on that trait that fails prints its
-  `message` with `{Self}` and each declared parameter filled, its `label` as the
-  primary label and each `note` below, where a trait without one prints this
-  build's generic sentence. A member of the `diagnostic` namespace that is not that
+  specifier — and it is **applied at a call**: a call whose argument breaks a bound
+  on that trait prints the `message` with `{Self}` and each declared parameter
+  filled, its `label` as the primary label and each `note` below, where a trait
+  without one prints this build's generic sentence. The other obligation sites —
+  an `impl` header that omits a bound the trait declares, and a bound whose
+  associated type does not settle — still print the generic sentence. A member of the `diagnostic` namespace that is not that
   attribute, a payload outside the grammar, the attribute on an item that is not a
   trait, and the bare `#[diagnostic]` are each refused by name under `BUSTY002`
   where rustc only warns and compiles. `use core::…` and `use std::…` resolve against the modules the
@@ -1479,6 +1481,19 @@ because they are runtime behaviour this layer deliberately does not implement:
   `use core::result::Result;` bind the prelude's own `Result` rather than a second
   type spelled the same, and `conformance/corpus/crate/core_result_same_type.rs`
   crosses the spellings in one program to hold it.
+  Three names a crate re-exports are **refused on purpose**, each with a case:
+  `core::num::Saturating` (its whole usable surface is operator impls on its
+  instantiations, and neither shape std uses is expressible here: a concrete
+  `impl Add for W<u8>` is `E0369` under bustc, a bound `T: Add<Output = T>` is
+  `E0405`, and the one unbound impl that does dispatch prints `4` where rustc
+  prints `255` — a saturating add that wraps), `std::ffi::CString`
+  (an allocation wrapper whose buffer, address and destructor this build has none of:
+  `Vec::as_ptr` and `ptr::null_mut` are both absent), and `std::sync::RwLock` (a
+  read/write lock with no locking to do, refused rather than shipped as the shape of
+  one). `std::hash::BuildHasher` is *modelled*, and to make that honest `Hasher`'s
+  member set was aligned to rustc's: `write_bool` and `write_str` are `Fnv`'s own
+  methods now, because a hasher implementing them failed rustc's `E0407` and no crate
+  could write a hasher that compiled under both.
   `core::option::Option` was the last name to join them and joined by the same
   `pub use`: until `Option` was one type (#336) the builtin tag-and-payload and the
   declared enum sat side by side, so importing the name bound a type a `Some(..)`

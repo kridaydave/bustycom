@@ -13,6 +13,20 @@
 //! and the header attributes. Files neither front end accepts (the refusals in the
 //! corpus are exactly those) must agree on *that* too, or the split has changed
 //! which programs this compiler reads.
+//!
+//! Two token streams are blanked before the trees are compared, and they are not
+//! blanked for the same reason any more:
+//!
+//! - An **item's own** stream still has to go: it is the whole item as token trees,
+//!   its spans are `proc_macro2`'s rather than this front end's, and 74 of the 1314
+//!   sources above differ when it is kept. Its text is compared instead, which is
+//!   what a reader of the tree wanted from it anyway.
+//! - A **retained invocation's** stream no longer has to. It is stamped at the call
+//!   site where it is kept (see `retained` in the front end), so no shipped source
+//!   moves on its account: three did before that stamping — `p_include_data`,
+//!   `bytes/include_bytes` and `macros/invocation_in_initialiser` — and none does
+//!   now. Blanking it would be a guard against a class that no longer occurs, kept
+//!   only because the class existed and a new case could bring it back.
 
 use std::path::{Path, PathBuf};
 
