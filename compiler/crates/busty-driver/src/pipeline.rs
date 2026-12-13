@@ -1859,6 +1859,35 @@ const ALLOC_CRATE_RC: &str = r#"
 
 "#;
 
+/// The `alloc` crate's `sync`, `collections` and `ffi` modules: each re-exports the
+/// `std` module's own items and declares nothing, so a crate that writes
+/// `use alloc::sync::Arc;` binds the one `Arc` this build has. rustc declares these
+/// types in `alloc` and re-exports them from `std`; this build declares them in
+/// `std`, so the direction is the reverse and the identity is a `pub use` either way.
+///
+/// Spliced only when the crate names something in them, and only together with the
+/// `std` fragment they name — see `crate::prelude::alloc_modules`.
+const ALLOC_CRATE_SYNC: &str = r#"
+    pub mod sync {
+        pub use crate::std::sync::Arc;
+    }
+
+"#;
+
+const ALLOC_CRATE_COLLECTIONS: &str = r#"
+    pub mod collections {
+        pub use crate::std::collections::{BTreeMap, BTreeSet, LinkedList, VecDeque};
+    }
+
+"#;
+
+const ALLOC_CRATE_FFI: &str = r#"
+    pub mod ffi {
+        pub use crate::std::ffi::CString;
+    }
+
+"#;
+
 /// The floor text this crate is built with: the `alloc` crate's `rc` module is
 /// spliced only when the crate reaches `std::rc`.
 ///
@@ -1867,11 +1896,27 @@ const ALLOC_CRATE_RC: &str = r#"
 /// whether or not a program wrote it — so the re-export and the module it
 /// reaches have to be decided together, by the same word scan that decides the
 /// `"rc"` fragment. A crate that never names `Rc` or `Weak` pays for neither.
-pub(crate) fn core_prelude(with_alloc_rc: bool) -> String {
-    let mut text = String::with_capacity(CORE_PRELUDE.len() + if with_alloc_rc { ALLOC_CRATE_RC.len() } else { 0 } + CORE_PRELUDE_TAIL.len());
+pub(crate) fn core_prelude(with_alloc_rc: bool, alloc: crate::prelude::AllocModules) -> String {
+    let mut text = String::with_capacity(
+        CORE_PRELUDE.len()
+            + if with_alloc_rc { ALLOC_CRATE_RC.len() } else { 0 }
+            + if alloc.sync { ALLOC_CRATE_SYNC.len() } else { 0 }
+            + if alloc.collections { ALLOC_CRATE_COLLECTIONS.len() } else { 0 }
+            + if alloc.ffi { ALLOC_CRATE_FFI.len() } else { 0 }
+            + CORE_PRELUDE_TAIL.len(),
+    );
     text.push_str(CORE_PRELUDE);
     if with_alloc_rc {
         text.push_str(ALLOC_CRATE_RC);
+    }
+    if alloc.sync {
+        text.push_str(ALLOC_CRATE_SYNC);
+    }
+    if alloc.collections {
+        text.push_str(ALLOC_CRATE_COLLECTIONS);
+    }
+    if alloc.ffi {
+        text.push_str(ALLOC_CRATE_FFI);
     }
     text.push_str(CORE_PRELUDE_TAIL);
     text
@@ -1889,6 +1934,11 @@ const CORE_PRELUDE_TAIL: &str = r#"
     /// one owned answer this surface needs is text: a `str` owns a `String`,
     /// and a `String` owns itself by copy.
     pub mod borrow {
+        /// `alloc::borrow::Cow`: rustc declares it here and re-exports it in `std`,
+        /// and this build declares it in `std`, so the spelling in a crate's
+        /// `use alloc::borrow::Cow;` binds the one `Cow` there is.
+        pub use crate::std::borrow::Cow;
+
         pub trait ToOwned {
             type Owned;
             fn to_owned(&self) -> Self::Owned;
@@ -2675,7 +2725,13 @@ pub struct Session {
     /// item pass and dropped with its object, which is the residency rule the
     /// measured per-body cost is a statement about; `None` is a body already
     /// emitted.
-    pub bodies: Vec<Option<LoweredBody>>,
+    ///
+    /// Boxed, because the slot table is one row per *body* and the pass empties it
+    /// as it goes: an inline `LoweredBody` is 88 bytes a slot, so `tier:100k` paid
+    /// 1,234 kB for 14,027 slots that are `None` for almost the whole pass. A slot
+    /// is 8 bytes when it holds a pointer, and the 88-byte payload exists only
+    /// while the body does — the same lifetime the take-and-drop rule gives it.
+    pub bodies: Vec<Option<Box<LoweredBody>>>,
     /// Every item a function body declared — its span, and the span the def of the
     /// item that declared it was written with. rustc gives a block's items the
     /// block's scope, and resolution keeps that scope from this list: two functions
@@ -2917,7 +2973,7 @@ impl Session {
                 .bodies
                 .iter()
                 .flatten()
-                .map(LoweredBody::resident_bytes)
+                .map(|body| body.resident_bytes())
                 .sum::<u64>()
     }
 
@@ -3193,7 +3249,15 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // which is what this conditional takes away. What the conditional must not do
         // is decide from a file's name — the stdin root is `<stdin>`, and a scan that
         // filtered names read no text at all for a crate piped in.
-        let floor = core_prelude(crate_texts(s).map_or(true, |texts| crate::prelude::names_rc(texts.into_iter())));
+        let (alloc_rc, alloc_modules) = match crate_texts(s) {
+            Some(texts) => {
+                let mut texts = texts.into_iter();
+                let rc = crate::prelude::names_rc(texts.clone());
+                (rc, crate::prelude::alloc_modules(texts))
+            }
+            None => (true, crate::prelude::AllocModules { sync: true, collections: true, ffi: true }),
+        };
+        let floor = core_prelude(alloc_rc, alloc_modules);
         if let Some(prelude_file) = s.sources.add("<core>".to_owned(), floor.clone()) {
             s.core_file = Some(prelude_file);
             let before_prelude = crate::accounting::live();
@@ -3468,6 +3532,15 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         return stop_at(s, inv, Phase::Resolve, input_path.as_deref());
     }
 
+    // A `where` clause whose subject names no parameter — `where i64: Show`,
+    // `where Self::Item: Clone` in an `impl` — is settled by the declaration
+    // itself, and rustc refuses a failing one whether or not anything calls the
+    // item. Registration is where the impls it asks about are finished, so it is
+    // judged here and not where the clause was read.
+    if !resolution.check_closed_subjects(&mut s.store, &mut s.diags) {
+        return stop_at(s, inv, Phase::Resolve, input_path.as_deref());
+    }
+
     // 6. Coherence: crate-wide, once. This layer's `impl` blocks are inherent and
     //    their methods share one namespace per type, which registration has
     //    already refused a duplicate in — so the index holds no trait impl and no
@@ -3689,6 +3762,9 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                 // that wrote them — the expansion the crate-wide pass used to
                 // do while every tree was resident.
                 s.expansion.set_scope(scope);
+                // A deferred body was re-read from a real file, whose directory the
+                // engine already holds by `FileId`; nothing was spliced.
+                s.expansion.set_item_dir(None);
                 match s.expansion.expand_body(&body, &mut s.diags) {
                     Some(expanded) => expanded,
                     None => return finish(s, inv, input_path.as_deref()),
@@ -5053,7 +5129,7 @@ fn ty_to_meta(ty: Ty, adt_name: &impl Fn(DefId) -> Option<String>) -> Option<bus
                 elem: Box::new(MetaTy::Primitive("u8".to_owned())),
                 mutable: false,
             }),
-            ElemTy::IntVar(_) | ElemTy::FloatVar(_) => None,
+            ElemTy::IntVar(_) | ElemTy::FloatVar(_) | ElemTy::GenVar(_) => None,
             // The image has no spelling for a tuple; a signature that names one is
             // kept out of the public surface rather than written down wrong.
             ElemTy::Tuple(_) => None,
@@ -6144,8 +6220,12 @@ fn walk_items<'a>(items: &'a [ItemTree], visit: &mut impl FnMut(&'a ItemTree)) {
 fn expand_bodies(items: &mut [ItemTree], expansion: &mut dyn Expand, diags: &mut Diags) -> bool {
     let mut ok = true;
     for item in items.iter_mut() {
-        // The item's place is the scope its body's calls resolve in.
+        // The item's place is the scope its body's calls resolve in, and the
+        // directory it was read from is where its own relative paths resolve: an
+        // item spliced out of another file by `include!` carries that file's
+        // directory, because the spliced text keeps the invocation's span.
         expansion.set_scope(item.scope.clone());
+        expansion.set_item_dir(item.dir.as_deref().map(|dir| dir.as_path()));
         match &mut item.data {
             // A deferred body has no tree to expand yet: the item pass
             // re-reads it and expands it there, under this item's scope.
@@ -6678,7 +6758,7 @@ fn lower_body(
         let end_hir = s.store.hir.len() as u32;
         let body_id = s.store.add_body(BodyData { owner: def, first_hir, end_hir, stmts: 0 });
         debug_assert_eq!(body_id as usize, s.bodies.len());
-        s.bodies.push(Some(LoweredBody { span: Some(span), ast: BodyTree::default(), params, scope }));
+        s.bodies.push(Some(Box::new(LoweredBody { span: Some(span), ast: BodyTree::default(), params, scope })));
         return Some(body_id as usize);
     }
     let body = std::mem::take(&mut f.body);
@@ -6735,7 +6815,7 @@ fn lower_body(
     // The table and the store's body rows are the same length by construction;
     // a body the item pass cannot find is this compiler's own bug and says so.
     debug_assert_eq!(body_id as usize, s.bodies.len());
-    s.bodies.push(Some(LoweredBody { span: None, ast: body, params, scope }));
+    s.bodies.push(Some(Box::new(LoweredBody { span: None, ast: body, params, scope })));
     Some(body_id as usize)
 }
 
@@ -6897,6 +6977,7 @@ fn materialise_const_fns(s: &mut Session, items: &mut [ItemTree]) -> bool {
             return false;
         };
         s.expansion.set_scope(scope.clone());
+        s.expansion.set_item_dir(None);
         let expanded = s.expansion.expand_body(&body, &mut s.diags);
         match expanded {
             Some(expanded) => {
@@ -7357,8 +7438,8 @@ mod tests {
     /// keep the module it names, and a crate that names neither pays for neither.
     #[test]
     fn the_rc_re_export_and_the_rc_module_are_spliced_together() {
-        let with = core_prelude(true);
-        let without = core_prelude(false);
+        let with = core_prelude(true, crate::prelude::AllocModules::default());
+        let without = core_prelude(false, crate::prelude::AllocModules::default());
         assert!(with.contains("pub use crate::std::rc::Rc"), "the demanded floor lacks the `alloc::rc` re-export");
         assert!(!without.contains("crate::std::rc"), "the elided floor still names `std::rc`");
 
@@ -7369,7 +7450,7 @@ mod tests {
         let mut words = std::collections::HashSet::new();
         crate::prelude::collect_words(crate_text, &mut words);
         assert!(
-            crate::prelude::demanded_by(&words, &core_prelude(true)).contains(&"rc"),
+            crate::prelude::demanded_by(&words, &core_prelude(true, crate::prelude::AllocModules::default())).contains(&"rc"),
             "the floor re-exports `crate::std::rc` but `rc` was demanded away"
         );
 
@@ -7378,7 +7459,48 @@ mod tests {
         assert!(!crate::prelude::names_rc(std::iter::once(plain)));
         let mut none = std::collections::HashSet::new();
         crate::prelude::collect_words(plain, &mut none);
-        assert!(!crate::prelude::demanded_by(&none, &core_prelude(false)).contains(&"rc"));
+        assert!(!crate::prelude::demanded_by(&none, &core_prelude(false, crate::prelude::AllocModules::default())).contains(&"rc"));
+    }
+
+    /// Three more re-exports that name a demand-only `std` fragment, under the same
+    /// rule as `alloc::rc`: spliced when the crate names something in them, elided
+    /// when it does not, so a crate that never mentions a map pays for no map.
+    #[test]
+    fn the_alloc_module_re_exports_ride_their_std_fragment() {
+        use crate::prelude::AllocModules;
+        let none = AllocModules::default();
+        // Marked by each re-export's own line: the floor's head already names
+        // `std::sync::atomic`, so the module path alone would prove nothing.
+        let elided = [
+            "pub use crate::std::sync::Arc;",
+            "pub use crate::std::collections::{BTreeMap, BTreeSet, LinkedList, VecDeque};",
+            "pub use crate::std::ffi::CString;",
+        ];
+        let floor = core_prelude(false, none);
+        for line in elided {
+            assert!(!floor.contains(line), "the elided floor still carries `{line}`");
+        }
+
+        let floor = core_prelude(false, AllocModules { sync: true, collections: true, ffi: true });
+        for line in elided {
+            assert!(floor.contains(line), "the demanded floor lacks `{line}`");
+        }
+
+        // The crate's own spelling is what decides it, exactly as `names_rc` does: a
+        // program that imports `alloc::sync::Arc` names `Arc`, and `Arc` is what keeps
+        // `std::sync` -- so the re-export and the fragment are kept together.
+        let crate_text = "extern crate alloc;\nuse alloc::sync::Arc;\nfn main() { let _a = Arc::new(1u8); }\n";
+        let wanted = crate::prelude::alloc_modules(std::iter::once(crate_text));
+        assert!(wanted.sync, "`alloc::sync::Arc` is not seen by the alloc-module scan");
+        let mut words = std::collections::HashSet::new();
+        crate::prelude::collect_words(crate_text, &mut words);
+        assert!(
+            crate::prelude::demanded_by(&words, &core_prelude(false, wanted)).contains(&"sync"),
+            "the floor re-exports `crate::std::sync` but `sync` was demanded away"
+        );
+        let plain = "fn main() { println!(\"hi\"); }\n";
+        let quiet = crate::prelude::alloc_modules(std::iter::once(plain));
+        assert_eq!(quiet, AllocModules::default(), "a crate naming none of them asks for one");
     }
 
     /// The word list is what a program's identifiers are matched against, and a name
@@ -7904,6 +8026,7 @@ mod tests {
         let at = Span::new(busty_span::FileId(0), 0, 1);
         let leaf = ItemTree {
             attrs: Default::default(),
+            dir: None,
             span: at,
             kind: busty_syntax::ItemKind::Fn,
             tokens: Default::default(),
@@ -7913,6 +8036,7 @@ mod tests {
         };
         let mut written = ItemTree {
             attrs: Default::default(),
+            dir: None,
             span: at,
             kind: busty_syntax::ItemKind::Mod,
             tokens: Default::default(),
@@ -7939,6 +8063,7 @@ mod tests {
         let at = Span::new(busty_span::FileId(0), 0, 1);
         let produced = ItemTree {
             attrs: Default::default(),
+            dir: None,
             span: at,
             kind: busty_syntax::ItemKind::Union,
             tokens: Default::default(),
@@ -7980,11 +8105,6 @@ mod tests {
             // statement still carries its attribute into the body and is
             // refused by name.
             ("fn main() { #[cfg(all())] println!(\"x\"); }", "a statement attribute"),
-            // A `where` clause constrains an item exactly as a parameter does, and
-            // it was the one fact the front end still dropped: this exact program
-            // built and printed while rustc rejects it with E0277.
-            ("fn main() where Vec<u8>: Copy { println!(\"x\"); }", "`where` clause"),
-            ("fn helper() where Vec<u8>: Copy { }\nfn main() { println!(\"x\"); }", "`where` clause"),
         ] {
             let path = write_crate(source);
             let inv = inv_for(&path, "--emit=metadata");
@@ -7993,6 +8113,32 @@ mod tests {
             let first = first_error(&s);
             assert_eq!(first.code, Some(Code::UNSUPPORTED), "{source}");
             assert!(first.message.contains(named), "{source}: {}", first.message);
+        }
+    }
+
+    /// A `where` clause whose subject is a type of its own is judged rather than
+    /// dropped, and judged against rustc's code: both of these programs built and
+    /// printed here once while rustc rejects them with E0277. The subject is read
+    /// as the type it names, and the clause is settled once registration has every
+    /// impl — whether or not anything calls the item, which is why the unused
+    /// `helper` is here.
+    #[test]
+    fn a_where_clause_on_a_concrete_type_is_judged() {
+        for source in [
+            "fn main() where Vec<u8>: Copy { println!(\"x\"); }",
+            "fn helper() where Vec<u8>: Copy { }\nfn main() { println!(\"x\"); }",
+        ] {
+            let path = write_crate(source);
+            let inv = inv_for(&path, "--emit=metadata");
+            let mut s = session_with(&inv);
+            assert_eq!(compile(&inv, &mut s), Status::Failure, "{source}");
+            let first = first_error(&s);
+            assert_eq!(first.code, Some(Code::TRAIT_NOT_IMPLEMENTED), "{source}: {:?}", s.diags.items());
+            assert!(
+                first.message.contains("the trait bound `Vec<u8>: Copy` is not satisfied"),
+                "{source}: {}",
+                first.message
+            );
         }
     }
 
