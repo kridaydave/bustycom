@@ -21,8 +21,8 @@ use crate::{align_of, size_of, value_of, CodegenItem, TempCounter};
 
 /// The runtime functions a module that names a `BTreeMap` or a `BTreeSet`
 /// declares.
-pub const DECLARATIONS: [&'static str; 10] = [
-    "declare ptr @busty_btree_new(i64 noundef, i64 noundef, i64 noundef)",
+pub const DECLARATIONS: [&'static str; 11] = [
+    "declare ptr @busty_btree_new(i64 noundef, i64 noundef, i64 noundef, i64 noundef)",
     "declare i32 @busty_btree_insert(ptr noundef, ptr noundef, ptr noundef, ptr noundef)",
     "declare ptr @busty_btree_get(ptr noundef, ptr noundef)",
     "declare i32 @busty_btree_contains(ptr noundef, ptr noundef)",
@@ -32,6 +32,7 @@ pub const DECLARATIONS: [&'static str; 10] = [
     "declare ptr @busty_btree_val_at(ptr noundef, i64 noundef)",
     "declare void @busty_btree_free(ptr noundef)",
     "declare void @busty_btree_clear(ptr noundef)",
+    "declare i64 @busty_btree_bound(ptr noundef, ptr noundef, i64 noundef)",
 ];
 
 pub fn is_btree(intrinsic: Intrinsic) -> bool {
@@ -60,6 +61,17 @@ fn map_parts(item: &CodegenItem<'_>, ty: Ty) -> Result<(Ty, Ty), String> {
         (BuiltinKind::BTreeSet, Some(elem), _) => Ok((elem, Ty::Unit)),
         _ => Err("a map instantiation with no key or no value".to_owned()),
     }
+}
+
+/// Whether the table owns the buffer each key's words point at.
+///
+/// The checker admits exactly five key types — an integer, a `bool`, a `char`, a
+/// `&str` and a `String` (`btree_key_width`) — and of those only `String` owns a
+/// buffer: a `&str` borrows what someone else owns and a scalar holds nothing.
+/// So this is total over the keys that can reach it, and a `String` nested in a
+/// struct cannot, because a struct is refused as a key.
+fn key_is_owned(key: Ty) -> bool {
+    key == Ty::String
 }
 
 /// Widths for the runtime: the key's slot width (its layout size; a `&str`
@@ -176,7 +188,12 @@ pub fn emit(
             | Intrinsic::BTreeSetRemove
             | Intrinsic::BTreeClear
     );
-    let (map_ty, block) = if place_shaped {
+    let value_shaped = matches!(intrinsic, Intrinsic::BTreeBound);
+    let (map_ty, block) = if value_shaped {
+        let (map_value, ty) = value_of(item, &args[0], temps, ir)?;
+        let block = block_of(item, ty, &map_value, temps, ir)?;
+        (ty, Some(block))
+    } else if place_shaped {
         let Some(place) = map else {
             return Err(format!("{intrinsic:?}, whose map place did not arrive"));
         };
@@ -203,8 +220,12 @@ pub fn emit(
     };
     match intrinsic {
         Intrinsic::BTreeNew => {
+            // A `String` key's buffer is the table's: it is given back when the
+            // key is replaced, removed, cleared or freed. A `&str` key borrows
+            // what someone else owns, so its table owns nothing.
+            let owned = u64::from(key_is_owned(key_ty));
             let block = temps.next();
-            ir.push_str(&format!("  %{block} = call ptr @busty_btree_new(i64 {ksize}, i64 {vsize}, i64 {kind})\n"));
+            ir.push_str(&format!("  %{block} = call ptr @busty_btree_new(i64 {ksize}, i64 {vsize}, i64 {kind}, i64 {owned})\n"));
             let adt_ty = item.llvm(dest_ty);
             let value = temps.next();
             ir.push_str(&format!("  %{value} = insertvalue {adt_ty} undef, ptr %{block}, 0\n"));
@@ -317,7 +338,18 @@ pub fn emit(
             store_result(ir, "i1", &format!("%{present}"));
         }
         Intrinsic::BTreeClear => {
+            // `clear` is a drop, and the table gives back the keys it owned.
             ir.push_str(&format!("  call void @busty_btree_clear(ptr noundef %{block})\n"));
+        }
+        // `key` is the bound's key by value, and `after` is 1 for the exclusive
+        // end (`a..b`) and 0 for the inclusive one (`a..=b`) of an upper bound;
+        // a lower bound always passes 0.
+        Intrinsic::BTreeBound => {
+            let key_addr = key_address(item, &args[1], temps, ir)?;
+            let (after, _) = value_of(item, &args[2], temps, ir)?;
+            let at = temps.next();
+            ir.push_str(&format!("  %{at} = call i64 @busty_btree_bound(ptr noundef %{block}, ptr noundef {key_addr}, i64 {after})\n"));
+            store_result(ir, "i64", &format!("%{at}"));
         }
         Intrinsic::BTreeKeyAt | Intrinsic::BTreeValAt => {
             let (index, _) = value_of(item, &args[1], temps, ir)?;

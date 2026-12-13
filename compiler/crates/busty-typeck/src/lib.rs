@@ -599,6 +599,10 @@ pub enum TExprKind {
     BTreeClear(TPlace),
     /// `s.iter()`: a borrow of the set, which a `for` loop walks in key order.
     BTreeSetIter { set: TPlace, set_ty: Ty },
+    /// `s.range(a..b)`: a walk over the entries between two bounds, which for a
+    /// set is the same order narrowed to the range. The ends are keys by value;
+    /// an absent one is the table's own start or end.
+    BTreeSetRange { set: TPlace, set_ty: Ty, from: Option<Box<TExpr>>, to: Option<Box<TExpr>>, inclusive: bool },
     /// `for v in &set` / `set.iter()`: one turn per value, in key order.
     ForBTreeSet { var: LocalId, set: Box<TExpr>, body: TBlock },
     /// A `Cow` view (`as_ref`): the borrowed text, or the owned text's view.
@@ -1792,6 +1796,12 @@ fn shift_expr(expr: &mut TExpr) {
         }
         TExprKind::BTreeClear(set) => shift_place(set),
         TExprKind::BTreeSetIter { set, .. } => shift_place(set),
+        TExprKind::BTreeSetRange { set, from, to, .. } => {
+            shift_place(set);
+            for end in [from, to].into_iter().flatten() {
+                shift_expr(end);
+            }
+        }
         TExprKind::ForBTreeSet { var, set, body } => {
             shift_local(var);
             shift_expr(set);
@@ -15541,9 +15551,11 @@ self.is_place(base)
                     refusal(self.diags, span, "a `BTreeMap` instantiation with no key or no value");
                     return Err(());
                 };
+                // A `String` key is bound as the borrowed view of its text, as
+                // rustc binds `&String`: the binding owns nothing, so ending a
+                // turn cannot free the buffer the table still holds.
                 let key_ty = match self.representative(key) {
-                    Ty::Str => Ty::Str,
-                    Ty::String => Ty::String,
+                    Ty::Str | Ty::String => Ty::Str,
                     other => match ElemTy::of(other) {
                         Some(elem) => Ty::PrimRef { elem, mutable: false },
                         None => {
@@ -15786,7 +15798,7 @@ self.is_place(base)
                         }
                         _ => None,
                     },
-                    TExprKind::BTreeSetIter { set, .. } => match self.representative(slice.ty) {
+                    TExprKind::BTreeSetIter { set, .. } | TExprKind::BTreeSetRange { set, .. } => match self.representative(slice.ty) {
                         Ty::Adt(def) | Ty::Ref { def, .. } => Some((set.clone(), def)),
                         _ => None,
                     },
@@ -15807,9 +15819,12 @@ self.is_place(base)
                         refusal(self.diags, span, "a `BTreeSet` instantiation with no element");
                         return Err(());
                     };
+                    // A `String` element is bound as the borrowed view of its
+                    // text, which is what rustc's `&String` is: the words in the
+                    // table are a borrow, and a binding that owned them would
+                    // free the table's own buffer when the turn ends.
                     let var_ty = match self.representative(elem) {
-                        Ty::Str => Ty::Str,
-                        Ty::String => Ty::String,
+                        Ty::Str | Ty::String => Ty::Str,
                         other => match ElemTy::of(other) {
                             Some(elem) => Ty::PrimRef { elem, mutable: false },
                             None => {
@@ -15819,9 +15834,13 @@ self.is_place(base)
                         },
                     };
                     let var = self.open_loop_binding(binding, var_ty, span, true);
+                    let walk = match slice.kind {
+                        TExprKind::BTreeSetRange { .. } => slice,
+                        _ => TExpr { ty: Ty::Adt(def), span: slice.span, kind: TExprKind::BTreeSetIter { set: place, set_ty: Ty::Adt(def) } },
+                    };
                     TExprKind::ForBTreeSet {
                         var,
-                        set: Box::new(TExpr { ty: Ty::Adt(def), span: slice.span, kind: TExprKind::BTreeSetIter { set: place, set_ty: Ty::Adt(def) } }),
+                        set: Box::new(walk),
                         body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false },
                     }
                 } else if let Some(walk) = value_walk {
@@ -15953,7 +15972,7 @@ self.is_place(base)
                 _ => None,
             },
             TExprKind::ForBTreeSet { set, .. } => match &set.kind {
-                TExprKind::BTreeSetIter { set, .. } => Some(set.clone()),
+                TExprKind::BTreeSetIter { set, .. } | TExprKind::BTreeSetRange { set, .. } => Some(set.clone()),
                 _ => None,
             },
             // A deque walked by its loop is borrowed for the body's check, for the
@@ -20590,6 +20609,43 @@ self.is_place(base)
                 let ty = Ty::Ref { def, mutable: false };
                 Some(Ok(TExpr { ty, span, kind: TExprKind::BTreeSetIter { set: place, set_ty: Ty::Adt(def) } }))
             }
+            // `s.range(a..b)`, and the three ends rustc's `RangeBounds` gives it
+            // — `a..`, `..b`, `..`. The bounds are keys by value, which is what
+            // makes the two binary searches the table's own comparisons; a
+            // range held in a local is refused by name rather than guessed.
+            "range" => {
+                if !arity(1, self) {
+                    return Some(Err(()));
+                }
+                let ExprKind::Range { start, end, inclusive } = &args[0].kind else {
+                    refusal(self.diags, span, "a `BTreeSet::range` over a range this build does not read (write `a..b`, `a..`, `..b` or `..` at the call)");
+                    return Some(Err(()));
+                };
+                let bound = |checker: &mut Self, tree: &ExprTree| -> Result<TExpr, ()> {
+                    let checked = checker.check_expr(tree, Some(elem))?;
+                    checker.coerce(span, elem, checked)
+                };
+                let from = match start {
+                    Some(start) => Some(Box::new(match bound(self, start) {
+                        Ok(bound) => bound,
+                        Err(()) => return Some(Err(())),
+                    })),
+                    None => None,
+                };
+                let to = match end {
+                    Some(end) => Some(Box::new(match bound(self, end) {
+                        Ok(bound) => bound,
+                        Err(()) => return Some(Err(())),
+                    })),
+                    None => None,
+                };
+                let ty = Ty::Ref { def, mutable: false };
+                Some(Ok(TExpr {
+                    ty,
+                    span,
+                    kind: TExprKind::BTreeSetRange { set: place, set_ty: Ty::Adt(def), from, to, inclusive: *inclusive },
+                }))
+            }
             other => {
                 refusal(self.diags, span, &format!("a `BTreeSet` method this build does not implement (`{other}`)"));
                 Some(Err(()))
@@ -24973,6 +25029,11 @@ impl Finalize<'_> {
                 self.expr(elem, false);
             }
             TExprKind::BTreeClear(_) | TExprKind::BTreeSetIter { .. } => {}
+            TExprKind::BTreeSetRange { from, to, .. } => {
+                for end in [from, to].into_iter().flatten() {
+                    self.expr(end, false);
+                }
+            }
             TExprKind::ForBTreeSet { set, body, .. } => {
                 self.expr(set, false);
                 self.block(body);

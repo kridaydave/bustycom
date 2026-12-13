@@ -2783,9 +2783,9 @@ impl Builder<'_> {
                 self.assign(dest, Rvalue::BTreeOrInsert { entry, value });
                 Ok(Operand::Copy(dest))
             }
-            TExprKind::BTreeIter { map, map_ty, .. } | TExprKind::BTreeSetIter { set: map, set_ty: map_ty } => {
-                Ok(self.map_block(map, *map_ty))
-            }
+            TExprKind::BTreeIter { map, map_ty, .. }
+            | TExprKind::BTreeSetIter { set: map, set_ty: map_ty }
+            | TExprKind::BTreeSetRange { set: map, set_ty: map_ty, .. } => Ok(self.map_block(map, *map_ty)),
             TExprKind::BTreeSetInsert { set, elem, .. } => {
                 let elem = self.lower_expr(elem)?;
                 let dest = self.temp(expr.ty);
@@ -4620,7 +4620,9 @@ impl Builder<'_> {
     fn map_block_expr(&mut self, expr: &TExpr) -> Result<Operand, ()> {
         match &expr.kind {
             TExprKind::MapIter { map, map_ty: ty } | TExprKind::BTreeIter { map, map_ty: ty, .. } => Ok(self.map_block(map, *ty)),
-            TExprKind::BTreeSetIter { set, set_ty } => Ok(self.map_block(set, *set_ty)),
+            TExprKind::BTreeSetIter { set, set_ty } | TExprKind::BTreeSetRange { set, set_ty, .. } => {
+                Ok(self.map_block(set, *set_ty))
+            }
             TExprKind::Read { place } => {
                 let ty = self.mir.locals.get(place.local as usize).copied().unwrap_or(Ty::Unit);
                 Ok(self.map_block(place, ty))
@@ -4803,23 +4805,43 @@ impl Builder<'_> {
         Ok(Operand::Unit)
     }
 
-    /// `for v in &set`: one turn per value in key order, which for a set is its
-    /// iteration order. The walk is the map's, with the value column dropped.
+    /// `for v in &set` / `for v in set.range(a..b)`: one turn per value in key
+    /// order, which for a set is its iteration order. The walk is the map's,
+    /// with the value column dropped; a range's two ends are the index each
+    /// bound's key would be inserted at, so the walk is the table's own binary
+    /// search twice and then the same `key_at` steps.
     fn lower_for_btree_set(&mut self, var: u32, set: &TExpr, body: &TBlock) -> Result<Operand, ()> {
         let block = self.map_block_expr(set)?;
         let usize_ty = Ty::Int(IntTy::Usize);
+        let (from, to, inclusive) = match &set.kind {
+            TExprKind::BTreeSetRange { from, to, inclusive, .. } => (from.as_deref(), to.as_deref(), *inclusive),
+            _ => (None, None, false),
+        };
         let index = self.temp(usize_ty);
-        self.assign(index, Rvalue::Use(Operand::Int(0, usize_ty)));
+        match from {
+            Some(from) => {
+                let key = self.lower_expr(from)?;
+                self.assign(index, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::BTreeBound), args: vec![block.clone(), key, Operand::Int(0, usize_ty)] });
+            }
+            None => self.assign(index, Rvalue::Use(Operand::Int(0, usize_ty))),
+        }
+        let stop = self.temp(usize_ty);
+        match to {
+            Some(to) => {
+                let key = self.lower_expr(to)?;
+                let after = if inclusive { 1 } else { 0 };
+                self.assign(stop, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::BTreeBound), args: vec![block.clone(), key, Operand::Int(after, usize_ty)] });
+            }
+            None => self.assign(stop, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::BTreeLen), args: vec![block.clone()] }),
+        }
         let head = self.new_block();
         let body_bb = self.new_block();
         let step = self.new_block();
         let exit = self.new_block();
         self.terminate(Terminator::Goto(head));
         self.switch_to(head);
-        let len = self.temp(usize_ty);
-        self.assign(len, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::BTreeLen), args: vec![block.clone()] });
         let more = self.temp(Ty::Bool);
-        self.assign(more, Rvalue::Binary(BinOp::Lt, Operand::Copy(index), Operand::Copy(len)));
+        self.assign(more, Rvalue::Binary(BinOp::Lt, Operand::Copy(index), Operand::Copy(stop)));
         self.terminate(Terminator::Switch { cond: Operand::Copy(more), then_bb: body_bb, else_bb: exit });
         self.switch_to(body_bb);
         let elem_ty = self.mir.locals.get(var as usize).copied().unwrap_or(Ty::Unit);

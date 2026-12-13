@@ -496,6 +496,11 @@ pub enum Intrinsic {
     /// The element's address at the `i`th position in front-to-back order, or
     /// null past the end.
     DequeAt,
+    /// The index a bound's key would be inserted at — the first entry that is
+    /// not less than the key, or, with the flag set, the first that is greater
+    /// than it. `BTreeSet::range`'s two ends are this call twice on one table.
+    /// Appended last so no existing id moves.
+    BTreeBound,
 }
 
 impl Intrinsic {
@@ -516,6 +521,7 @@ impl Intrinsic {
                 | Intrinsic::BTreeSetContains
                 | Intrinsic::BTreeSetRemove
                 | Intrinsic::BTreeClear
+                | Intrinsic::BTreeBound
         )
     }
 

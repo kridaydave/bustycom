@@ -1328,10 +1328,45 @@ typedef struct {
     size_t ksize;
     size_t vsize;
     size_t kind;
+    /* 1 when each key's slot begins with a buffer the table owns — a `String`
+     * key. The table then gives each key's buffer back the moment it stops
+     * holding that key: an insert that finds the key present, a remove, a
+     * clear, and its own free. A `&str` key borrows what someone else owns and
+     * a scalar key holds nothing, so both are created with this clear. */
+    int owned;
     unsigned char *keys;
     unsigned char *vals;
 } busty_btree;
 
+/* The buffer an owned key's slot points at. A text key's slot begins with that
+ * pointer — `busty_btree_cmp` reads the same first word — and only a table the
+ * compiler created as owning has one to give back. */
+static void busty_btree_release_at(busty_btree *m, size_t at) {
+    if (!m->owned) {
+        return;
+    }
+    void *buffer = NULL;
+    memcpy(&buffer, m->keys + at * m->ksize, sizeof buffer);
+    free(buffer);
+}
+
+/* The buffer a key argument points at, for the answers that do not store it: an
+ * insert that finds the key present, and a key this build refuses to insert. */
+static void busty_btree_release_key(busty_btree *m, const void *key) {
+    if (!m->owned) {
+        return;
+    }
+    void *buffer = NULL;
+    memcpy(&buffer, key, sizeof buffer);
+    free(buffer);
+}
+
+static void busty_btree_release_all(busty_btree *m) {
+    for (size_t i = 0; i < m->len; i++) {
+        busty_btree_release_at(m, i);
+    }
+    m->len = 0;
+}
 static int busty_btree_cmp_scalar(const unsigned char *a, const unsigned char *b, size_t width, int is_signed) {
     if (!is_signed) {
         return memcmp(a, b, width);
@@ -1396,13 +1431,14 @@ static size_t busty_btree_at(const busty_btree *m, const void *key, int *found) 
     return lo;
 }
 
-void *busty_btree_new(size_t ksize, size_t vsize, size_t kind) {
+void *busty_btree_new(size_t ksize, size_t vsize, size_t kind, long owned) {
     busty_btree *m = (busty_btree *)busty_std_alloc(sizeof(busty_btree));
     m->len = 0;
     m->cap = 0;
     m->ksize = ksize;
     m->vsize = vsize;
     m->kind = kind;
+    m->owned = owned != 0;
     m->keys = NULL;
     m->vals = NULL;
     return m;
@@ -1418,6 +1454,7 @@ void busty_btree_free(void *mp) {
     if (m == NULL) {
         return;
     }
+    busty_btree_release_all(m);
     free(m->keys);
     free(m->vals);
     free(m);
@@ -1454,6 +1491,9 @@ int busty_btree_insert(void *mp, const void *key, const void *value, void *old) 
     int found = 0;
     size_t at = busty_btree_at(m, key, &found);
     if (found) {
+        /* The key was already here, so the argument was not stored: rustc's
+         * `insert` drops it, and this table gives back what it owns. */
+        busty_btree_release_key(m, key);
         /* No value column is a set: nothing to read out and nothing to write. */
         if (m->vsize == 0) {
             return 1;
@@ -1513,10 +1553,12 @@ int busty_btree_remove(void *mp, const void *key, void *old) {
         }
         memmove(m->vals + at * m->vsize, m->vals + (at + 1) * m->vsize, (m->len - at - 1) * m->vsize);
     }
+    busty_btree_release_at(m, at);
     memmove(m->keys + at * m->ksize, m->keys + (at + 1) * m->ksize, (m->len - at - 1) * m->ksize);
     m->len--;
     return 1;
 }
+
 
 /* `BTreeSet::clear`: the table forgets its length and keeps its buffer, which
  * is rustc's `clear` — it drops the values and retains the capacity. A set has
@@ -1527,7 +1569,21 @@ void busty_btree_clear(void *mp) {
     if (m == NULL) {
         return;
     }
-    m->len = 0;
+    busty_btree_release_all(m);
+}
+
+/* `BTreeSet::range`'s ends: the index the key would occupy — the first entry
+ * that is not less than `key`, or, with `after` set, the first that is greater
+ * than it. `busty_btree_at` already answers that insertion point, so a range is
+ * two binary searches on the same table and its walk is the table's own order. */
+size_t busty_btree_bound(void *mp, const void *key, long after) {
+    const busty_btree *m = (const busty_btree *)mp;
+    int found = 0;
+    size_t at = busty_btree_at(m, key, &found);
+    if (after && found) {
+        return at + 1;
+    }
+    return at;
 }
 
 /* The key's and value's addresses at the `i`th entry in key order. The map

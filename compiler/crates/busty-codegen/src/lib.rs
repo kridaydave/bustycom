@@ -6197,6 +6197,10 @@ fn emit_adt_glue(
     if matches!(item.builtin_kind(def), Some(busty_store::BuiltinKind::BTreeMap | busty_store::BuiltinKind::BTreeSet)) {
         let block = temps.next();
         ir.push_str(&format!("  %{block} = load ptr, ptr {pointer}\n"));
+        // The table gives back the key buffers it owns before its own blocks go:
+        // ownership was decided where the table was created, so the glue needs
+        // no per-key loop and no knowledge of the key's shape.
+        let key_ty = item.builtin_row(def).and_then(|row| row.args.first().copied());
         ir.push_str(&format!("  call void @busty_btree_free(ptr noundef %{block})\n"));
     }
     // A list's glue frees its nodes, and only its nodes: the three words are the
