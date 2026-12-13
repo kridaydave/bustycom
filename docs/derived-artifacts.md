@@ -108,7 +108,18 @@ completions in one night, and the workaround was the manual freeze-and-refresh c
 `derive.yml` has a group keyed on the sha it measures —
 `derive-${{ github.event.workflow_run.head_sha }}` — with `cancel-in-progress: false`, so
 a later landing queues behind a measurement instead of discarding it and two events for
-one tree collapse into one run. `harness/tests/test_derived.py`'s `WriterWorkflowTest`
+one tree collapse into one run.
+
+**One writer lane, serialised, never cancelled.** The group is `derive-master`, not one
+group per measured sha. Per sha, a landing night started a self-building writer for every
+cancelled push — four were queued or running at 10:18Z, fifteen minutes each, all writing to
+the same pull request. GitHub keeps exactly one *pending* run per group, so with one group a
+newer trigger replaces the pending run and the newest tree is always the one measured, while
+a measurement already in flight is never discarded. Skipping a run whose sha master had
+already moved past was the other candidate, and it can starve exactly like the tail job this
+unit removed; queueing costs latency and converges.
+
+`harness/tests/test_derived.py`'s `WriterWorkflowTest`
 walks both workflow files and holds that shape: nothing else can assert it, since no
 test in this repository can raise a `workflow_run`.
 

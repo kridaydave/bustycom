@@ -36,7 +36,15 @@ on:
         required: false
 
 concurrency:
-  group: derive-${{ github.event.workflow_run.head_sha || inputs.sha || 'master' }}
+  # One writer at a time, and no cancellation. Keyed on the sha it measured, a busy
+  # landing night started a self-building writer per cancelled push -- four were queued or
+  # running at 10:18Z, fifteen minutes each, all writing to the same pull request. One
+  # group serialises them and GitHub keeps exactly one pending run per group: a newer
+  # trigger replaces the *pending* one and the newest tree is therefore always the one
+  # measured, while a measurement already running is never discarded. Skipping a run whose
+  # sha master had moved past was the other candidate and it can starve exactly like the
+  # behaviour this unit removed; queueing only costs latency and converges.
+  group: derive-master
   cancel-in-progress: false
 
 permissions:
