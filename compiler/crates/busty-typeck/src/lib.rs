@@ -2545,6 +2545,14 @@ struct Checker<'a> {
     /// block last. rustc hoists a block's `use` to the whole block, so they are
     /// resolved when the block opens and consulted before the module's names.
     use_scopes: Vec<BlockUse>,
+    /// The loop bindings a pair-destructured `for` declared as the *element* of a
+    /// sequence: `for (i, b) in s.as_bytes().iter().enumerate()` binds `b` to what
+    /// rustc hands it as a reference, and this build carries the item by value —
+    /// the same copy `for b in s.as_bytes().iter()` already reads. `*b` is therefore
+    /// the value itself rather than a dereference (see the `UnOp::Deref` arm), and
+    /// nothing can escape the iteration: what the body holds is a `u8`, so storing
+    /// it anywhere is a copy and taking a mutable borrow through it is impossible.
+    item_views: Vec<LocalId>,
 }
 
 /// The names one block's `use` declarations brought into scope.
@@ -3116,6 +3124,7 @@ impl<'a> Checker<'a> {
             in_const: false,
             qualified_consts: Vec::new(),
             use_scopes: Vec::new(),
+            item_views: Vec::new(),
         }
     }
 
@@ -4197,10 +4206,15 @@ impl<'a> Checker<'a> {
     /// `Vec<T>`, `&[T]` or `[T; N]` whose `T` no substitution replaced. It is the
     /// one thing a type error is never about — the parameter is the signature's,
     /// not the program's.
+    ///
+    /// The entry point looks for an element position, and everything below it is
+    /// one recursive walk (`names_open_parameter`) rather than a list of the
+    /// containers this build happens to have: a shape added later is covered by the
+    /// recursion instead of reopening the hole.
     fn unsettled_element(&self, ty: Ty) -> bool {
         match self.representative(ty) {
             Ty::Vec { elem } | Ty::Slice { elem, .. } | Ty::Array { elem, .. } | Ty::Option { elem } => {
-                matches!(elem, ElemTy::Param(_))
+                self.names_open_parameter(elem.ty())
             }
             Ty::RefTo { pointee, .. } => {
                 self.store.pointee_of(pointee).is_some_and(|inner| self.unsettled_element(inner))
@@ -4209,6 +4223,47 @@ impl<'a> Checker<'a> {
                 .res
                 .instance(def)
                 .is_some_and(|row| row.args.iter().any(|arg| self.unsettled_element(*arg))),
+            Ty::App(id) => self
+                .res
+                .apps
+                .get(id as usize)
+                .is_some_and(|(_, args)| args.iter().any(|arg| self.unsettled_element(*arg))),
+            Ty::Tuple(index) => {
+                self.store.tuple_of(index).is_some_and(|elements| elements.iter().any(|e| self.unsettled_element(*e)))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether a type is, or holds anywhere inside it, a type parameter no
+    /// substitution replaced.
+    fn names_open_parameter(&self, ty: Ty) -> bool {
+        match self.representative(ty) {
+            // A type parameter, and the open variable an argument list that
+            // named no argument leaves in its place: both are the signature's, and
+            // neither is a type the program wrote.
+            Ty::Param(_) | Ty::GenVar(_) => true,
+            Ty::Vec { elem } | Ty::Slice { elem, .. } | Ty::Array { elem, .. } | Ty::Option { elem } => {
+                self.names_open_parameter(elem.ty())
+            }
+            Ty::RefTo { pointee, .. } | Ty::Ptr(pointee) | Ty::Box(pointee) => {
+                self.store.pointee_of(pointee).is_some_and(|inner| self.names_open_parameter(inner))
+            }
+            Ty::Ref { def, .. } | Ty::Adt(def) => self
+                .res
+                .instance(def)
+                .is_some_and(|row| row.args.iter().any(|arg| self.names_open_parameter(*arg))),
+            Ty::App(id) => self
+                .res
+                .apps
+                .get(id as usize)
+                .is_some_and(|(_, args)| args.iter().any(|arg| self.names_open_parameter(*arg))),
+            Ty::Tuple(index) => {
+                self.store.tuple_of(index).is_some_and(|elements| elements.iter().any(|e| self.names_open_parameter(*e)))
+            }
+            Ty::FnPtr(id) => self.store.fn_ptrs.get(id as usize).is_some_and(|sig| {
+                sig.params.iter().any(|param| self.names_open_parameter(*param)) || self.names_open_parameter(sig.ret)
+            }),
             _ => false,
         }
     }
@@ -16110,6 +16165,66 @@ self.is_place(base)
         }))
     }
 
+    /// `for (i, b) in xs.iter().enumerate()`: a sequence whose elements are pairs.
+    ///
+    /// The chain surface already builds the pair — `enumerate`'s item is
+    /// `(usize, T)` and `for p in …` reads it whole — so what is missing for two
+    /// names is only the split. The loop walks the sequence once, binds the pair to
+    /// a name of its own, and the body opens with the two reads: the index by value
+    /// and the element as the copy `iter()` hands this build. That copy is why the
+    /// second binding is an `item_view`: `*b` reads the value the binding holds, and
+    /// nothing can outlive the turn or be written through it.
+    ///
+    /// `Ok(None)` when the iterable is not a sequence of pairs, so the map shapes
+    /// and the refusal below still answer for everything else.
+    fn for_over_pair_sequence(
+        &mut self,
+        iter: &ExprTree,
+        binding: &Option<(String, Span, bool)>,
+        second: &(String, Span, bool),
+        span: Span,
+    ) -> Result<Option<(TExprKind, Vec<TStmt>)>, ()> {
+        let probed = self.probe_rolled_back(|checker| checker.check_expr(iter, None));
+        let Ok(probed) = probed else { return Ok(None) };
+        let ty = self.representative(probed.ty);
+        let elem = match ty {
+            Ty::Vec { elem } => elem,
+            Ty::Slice { elem, mutable: false } => elem,
+            _ => return Ok(None),
+        };
+        let ElemTy::Tuple(row) = elem else { return Ok(None) };
+        let Some(fields) = self.store.tuple_of(row).map(<[Ty]>::to_vec) else { return Ok(None) };
+        if fields.len() != 2 {
+            refusal(
+                self.diags,
+                span,
+                &format!("a `for` loop destructuring a {}-element pair", fields.len()),
+            );
+            return Err(());
+        }
+        let (first_ty, second_ty) = (fields[0], fields[1]);
+        let value = self.check_expr(iter, None)?;
+        let pair = self.open_loop_binding(&None, Ty::Tuple(row), span, false);
+        let first_var = self.open_loop_binding(binding, first_ty, span, false);
+        let second_var = self.open_loop_binding(&Some(second.clone()), second_ty, span, false);
+        self.item_views.push(second_var);
+        let field = |at: u32, ty: Ty| TExpr {
+            ty,
+            span,
+            kind: TExprKind::Read { place: TPlace { local: pair, projections: vec![TProjection::Field(at)] } },
+        };
+        let destructure = vec![
+            TStmt::Let { local: first_var, init: Some(field(0, first_ty)) },
+            TStmt::Let { local: second_var, init: Some(field(1, second_ty)) },
+        ];
+        let body = TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false };
+        let kind = match ty {
+            Ty::Vec { .. } => TExprKind::ForVec { var: pair, vec: Box::new(value), body },
+            _ => TExprKind::ForSlice { var: pair, slice: Box::new(value), by_ref: false, body },
+        };
+        Ok(Some((kind, destructure)))
+    }
+
     fn check_for(
         &mut self,
         binding: &Option<(String, Span, bool)>,
@@ -16119,7 +16234,16 @@ self.is_place(base)
         span: Span,
     ) -> Result<TExpr, ()> {
         let mut before = self.move_flags();
+        let item_views_before = self.item_views.len();
+        let mut destructure: Vec<TStmt> = Vec::new();
         let mut kind = if let Some(second) = second {
+            // `for (i, b) in xs.iter().enumerate()`: the chain's item is already the
+            // pair `(usize, T)`, so the loop binds two names — the index by value and
+            // the element the way `iter()` hands it — from one walk of the sequence.
+            if let Some((pair_kind, prefix)) = self.for_over_pair_sequence(iter, binding, second, span)? {
+                destructure = prefix;
+                pair_kind
+            } else {
             // `for (k, v) in &map`: a map is the one iterable whose element is a
             // pair, and the pair is bound as two references into the table. The
             // iterable is `&map` (`into_iter` on a reference) or `map.iter()`,
@@ -16228,6 +16352,7 @@ self.is_place(base)
                 value_var,
                 map: Box::new(TExpr { ty: Ty::Adt(def), span: iterable.span, kind: TExprKind::MapIter { map: place, map_ty: Ty::Adt(def) } }),
                 body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false },
+            }
             }
             }
         } else {
@@ -16640,7 +16765,19 @@ self.is_place(base)
         let exits = info.as_ref().and_then(|info| info.break_flags.clone());
         let exit_inits = info.and_then(|info| info.break_inits);
         self.scopes.pop();
+        self.item_views.truncate(item_views_before);
         let checked = checked?;
+        // A pair-destructured loop reads its two names out of the item the walk
+        // handed it: the statements go in front of the body the crate wrote, so
+        // they run once per element and the names are ordinary bindings from there.
+        let checked = match destructure.is_empty() {
+            true => checked,
+            false => {
+                let mut body = checked;
+                body.stmts.splice(0..0, destructure);
+                body
+            }
+        };
         let mut rebound: Vec<LocalId> = Vec::new();
         match &mut kind {
             TExprKind::ForRange { body, var, .. }
@@ -17199,6 +17336,7 @@ self.is_place(base)
                 .iter()
                 .map(|use_scope| BlockUse { scope: 0, ..use_scope.clone() })
                 .collect(),
+            item_views: Vec::new(),
             closure: Some(ClosureBody {
                 id,
                 env,
@@ -18301,6 +18439,13 @@ self.is_place(base)
             // point at.
             ExprKind::Unary(UnOp::Deref, inner) => {
                 let (mut place, ty) = self.check_place(inner)?;
+                // `*b` where `b` is a pair-destructured item: rustc's item is a
+                // `&u8` and this build carries the same byte by value, so the
+                // dereference is the value the binding already holds rather than a
+                // second read through an address nobody made.
+                if place.projections.is_empty() && self.item_views.contains(&place.local) {
+                    return Ok((place, ty));
+                }
                 let starred = self.representative(ty);
                 if let Ty::Box(id) = starred {
                     let Some(pointee) = self.store.pointee_of(id) else {

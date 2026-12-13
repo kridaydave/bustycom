@@ -1532,6 +1532,38 @@ because they are runtime behaviour this layer deliberately does not implement:
     the byte the flag occupies. Every `Ordering` is accepted and every operation is
     emitted `seq_cst`: the strongest ordering is a legal implementation of each of
     the five, and this build does not claim a weaker one it has not measured.
+  - **The widths below eight bytes** — `AtomicU8`, `AtomicI8`, `AtomicU16`,
+    `AtomicI16`, `AtomicU32`, `AtomicI32` — are the same five operations at the
+    width's own LLVM type and alignment: `load atomic i8|i16|i32` at `align 1|2|4`,
+    `store atomic` at the same, `atomicrmw add|sub` and `cmpxchg` at the width's
+    integer type. The alignment is not decoration — an `i32` atomic written at
+    `align 8` is text LLVM's verifier refuses — and the width is the type's, not a
+    machine word's, so a load of an `AtomicU16` moves two bytes and a `fetch_add`
+    on an `AtomicU8` wraps at 256 the way rustc's does. `sync_atomic_widths` pins
+    the layout and all five operations for the six, and
+    `conformance/corpus/items/atomic_widths_shape.rs` is the same claim at the
+    conformance floor. `swap` is absent at every width, as it is for the 8-byte
+    family: rustc's is `atomicrmw xchg`, and this build has no arm for it.
+  - **An atomic's width is its pointee's, at every operation, and that is a rule rather
+    than three matches.** The native backend lowers `load atomic`, `store atomic`,
+    `cmpxchg`, `xadd` and `xchg` through one `atomic_width` enum, because the three
+    operation arms used to dispatch on `Ty` by hand and `Ty::I16` was missing from two:
+    a 16-bit `compare_exchange` ran as the 64-bit form, compared bytes the program never
+    wrote, failed, and still answered `Ok` with the old value, and a 16-bit
+    `fetch_add(1)` on 0xFFFF carried into the cell beside it.
+    `atomic_cas_{u16,i16,u8}_alone` instantiate one width each and
+    `atomic_u16_neighbour_untouched` holds 65535 and 7 in adjacent cells, so no row here
+    can pass on a neighbour's zeros.
+  - **Every operation is `seq_cst`, whatever `Ordering` the program passes.** The
+    `Ordering` argument is accepted and ignored **on purpose**: `seq_cst` is a legal
+    implementation of every request, so ignoring the argument can only ever strengthen, and
+    a strengthening is unobservable on the single thread these programs run. That is the
+    direction the omission is allowed to err in; a weaker ordering this build has not
+    measured is not claimed.
+  - **`static K: AtomicU8 = AtomicU8::new(3)` is refused** as a non-constant initialiser,
+    the same wall `AtomicUsize` has, because a `const fn new` over an inline cell is not
+    a constant this build folds. That is the natural next unit for this family rather
+    than a correctness gap, and the refusal names the initialiser.
   - `Arc<T>` is one pointer to a heap block laid out `{ value: T, strong: i64 }`,
     so `*arc` is one load. `Arc::new` allocates, `Arc::clone` adds to a real atomic
     count, and `std::mem::drop` subtracts and frees at zero; `strong_count` and
