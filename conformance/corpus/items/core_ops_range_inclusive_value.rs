@@ -9,11 +9,9 @@
 // a trait's associated const, which is how `Float::FIXED_DEC_EXP` is declared.
 // rustc and this build answer the same eight lines.
 // The element is written in every range below — a typed local, an element written
-// in the literal, or the const-bound trait's own type — because a range literal
-// built at the call with an open element is refused on this tree with a
-// mismatched-type error rather than answered; that shape regressed after `295af993`
-// and is tracked by BUST-223, not claimed here. It is `zmij`'s shape that matters
-// and its bound is a typed const.
+// in the literal, or the const-bound trait's own type. The untyped range built at
+// the call, which regressed after `295af993`, is pinned end to end by
+// `items/core_ops_range_contains_open_element`.
 // ---
 use core::ops::RangeInclusive;
 
