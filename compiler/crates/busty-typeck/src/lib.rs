@@ -12402,6 +12402,24 @@ self.is_place(base)
                     }
                     "push" => {
                         writer(self)?;
+                        // A receiver whose element is still the signature's parameter
+                        // settles it from the value it is handed: `&mut Vec<T>` is a
+                        // reference to the *declaration's* row, so the by-value
+                        // receiver's substitution never reached this `elem` and a
+                        // generic `fn f<T>(v: &mut Vec<T>, a: T) { v.push(a) }` was
+                        // `E0308` against `{type parameter}` at the instantiation
+                        // that made the argument concrete. The value is checked
+                        // without an expectation first, and binding the element to
+                        // what arrived is what makes the receiver's row and the
+                        // argument one type.
+                        if elem.is_open() {
+                            let value = self.check_expr(&args[0], None)?;
+                            let settled = ElemTy::of(self.representative(value.ty))
+                                .and_then(|argument| self.unify_elem(elem, argument))
+                                .unwrap_or(elem);
+                            let value = self.coerce(span, settled.ty(), value)?;
+                            return Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::VecPush { base: place, value: Box::new(value) } });
+                        }
                         let value = self.check_expr(&args[0], Some(elem.ty()))?;
                         let value = self.coerce(span, elem.ty(), value)?;
                         return Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::VecPush { base: place, value: Box::new(value) } });
