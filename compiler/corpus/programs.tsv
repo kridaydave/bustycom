@@ -165,3 +165,4 @@ p_struct_literal_turbofish	a struct literal with a turbofish on its template (`W
 char_spec	a `char` at a placeholder's flags: a width with a fill and each alignment, and a precision that truncates the scalar — the program that took the question `refusals/char_width.rs` used to answer
 p_ref_mut_string	a `&mut String` borrowed with no expected type, passed to a `&mut String` parameter
 p_ref_container_for_loop	a `for` loop over `&Vec<T>`, walking the vector's slice
+generic_ref_builtin	`&U` at `String`, `Vec<u8>` and a struct by turbofish — a reference to a builtin argument

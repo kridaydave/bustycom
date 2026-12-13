@@ -1539,6 +1539,10 @@ pub mod core {
     //
     // Every method is required rather than defaulted: this build refuses a trait
     // method with a body, so a crate implementing `Hasher` writes each of them.
+    // The set is rustc's — `write`, `finish` and the narrower writers — because an
+    // impl has to compile under both compilers for a corpus case to exist, and a
+    // member rustc's `Hasher` does not declare (`write_bool`, `write_str`, which
+    // `Fnv` keeps as its own) made every user-written hasher fail there.
     pub mod hash {
         pub trait Hasher {
             fn write(&mut self, bytes: &[u8]);
@@ -1552,8 +1556,6 @@ pub mod core {
             fn write_i32(&mut self, value: i32);
             fn write_i64(&mut self, value: i64);
             fn write_isize(&mut self, value: isize);
-            fn write_bool(&mut self, value: bool);
-            fn write_str(&mut self, text: &str);
             fn finish(&self) -> u64;
         }
 
@@ -1564,6 +1566,46 @@ pub mod core {
         impl Fnv {
             pub fn new() -> Fnv {
                 Fnv { state: 14695981039346656037 }
+            }
+
+            /// `Fnv`'s own bool and text folds. rustc's `Hasher` declares neither
+            /// method — a hasher written for this build used to have to implement
+            /// them, which no crate could do and still compile under rustc — so they
+            /// live here, where a caller holding an `Fnv` can still reach them.
+            pub fn write_bool(&mut self, value: bool) {
+                if value {
+                    self.write_u64(1);
+                } else {
+                    self.write_u64(0);
+                }
+            }
+
+            pub fn write_str(&mut self, text: &str) {
+                let mut count: u64 = 0;
+                for byte in text.bytes() {
+                    self.state = (self.state ^ (byte as u64)).wrapping_mul(1099511628211);
+                    count = count + 1;
+                }
+                self.state = (self.state ^ count).wrapping_mul(1099511628211);
+            }
+        }
+
+        /// `core::hash::BuildHasher`: what a table is generic over when the caller
+        /// supplies the hash. rustc declares two methods and provides `hash_one`
+        /// from `build_hasher`; this build refuses a trait method with a body, so
+        /// `hash_one` is absent and a crate that wants one hashes through
+        /// `build_hasher` itself.
+        pub trait BuildHasher {
+            type Hasher: Hasher;
+
+            fn build_hasher(&self) -> Self::Hasher;
+        }
+
+        impl BuildHasher for Fnv {
+            type Hasher = Fnv;
+
+            fn build_hasher(&self) -> Fnv {
+                Fnv::new()
             }
         }
 
@@ -1622,23 +1664,6 @@ pub mod core {
 
             fn write_isize(&mut self, value: isize) {
                 self.write_u64(value as u64);
-            }
-
-            fn write_bool(&mut self, value: bool) {
-                if value {
-                    self.write_u64(1);
-                } else {
-                    self.write_u64(0);
-                }
-            }
-
-            fn write_str(&mut self, text: &str) {
-                let mut count: u64 = 0;
-                for byte in text.bytes() {
-                    self.state = (self.state ^ (byte as u64)).wrapping_mul(1099511628211);
-                    count = count + 1;
-                }
-                self.state = (self.state ^ count).wrapping_mul(1099511628211);
             }
 
             fn finish(&self) -> u64 {
@@ -1732,6 +1757,23 @@ pub mod core {
         pub trait Error: Debug + Display {
             fn description(&self) -> &str;
         }
+    }
+
+    // `core::panic`'s two unwind markers, and what they are here: names, not a
+    // model of unwinding. proc-macro2 gives its own zero-sized marker the
+    // auto-traits rustc's `proc_macro` types have (`impl UnwindSafe for …`), and
+    // an import or an empty impl is all this crate asks of them.
+    //
+    // There are no blanket impls. rustc's `UnwindSafe` is an auto trait satisfied
+    // by everything but `&mut T` and `UnsafeCell`, so `f::<&u8>` compiles there and
+    // is `E0277` here — a refusal by name where a program is legal, which is the
+    // direction to be wrong in. The opposite (a blanket `impl<T> UnwindSafe for T`)
+    // would compile `catch_unwind(&mut x)`, which rustc refuses; a bound this build
+    // cannot prove is refused rather than answered.
+    pub mod panic {
+        pub trait UnwindSafe {}
+
+        pub trait RefUnwindSafe {}
     }
 
     // The names a crate reaches through `core` that this build declares elsewhere.
@@ -7693,6 +7735,24 @@ mod tests {
         assert_eq!(first.message, "`Slot` cannot carry a `u64`", "{:?}", s.diags.items());
         assert_eq!(first.labels.first().map(|label| label.message.as_str()), Some("`Slot` is not a carrier for `u64`"));
         assert_eq!(first.notes, vec!["a `{literal}` brace survives, and `Slot` is filled".to_owned()]);
+
+        // A trait *without* the attribute prints this build's own sentence, and its
+        // parameters are settled the way rustc settles them: `put::<u64, Slot>`
+        // breaks `C: Carrier<K>` at `K = u64`, so the sentence names `Carrier<u64>`
+        // and not the declaration's `Carrier<K>`.
+        let plain = concat!(
+            "pub trait Carrier<K> { fn carry(&self) -> u8; }\n",
+            "pub struct Slot { pub n: u64 }\n",
+            "fn put<K, C: Carrier<K>>(c: C) -> u8 { c.carry() }\n",
+            "fn main() { println!(\"{}\", put::<u64, Slot>(Slot { n: 1 })); }\n",
+        );
+        let path = write_crate(plain);
+        let inv = inv_for(&path, "");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Failure, "{:?}", s.diags.items());
+        let first = first_error(&s);
+        assert_eq!(first.code, Some(Code::TRAIT_NOT_IMPLEMENTED), "{:?}", s.diags.items());
+        assert_eq!(first.message, "the trait bound `Slot: Carrier<u64>` is not satisfied", "{:?}", s.diags.items());
 
         // A trait with the attribute and a bound that holds prints nothing at all:
         // the payload is text, and text decides no program.

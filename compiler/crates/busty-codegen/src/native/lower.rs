@@ -125,13 +125,18 @@ pub enum ConstExpr { PtrToInt(Box<ConstExpr>), Gep(Ty, String, Vec<i128>) }
 // ---------- type layout ----------
 pub struct Layouts { pub named: FxHashMap<String, Ty> }
 impl Layouts {
-    pub fn size_align(&self, t: &Ty, seen: &mut Vec<String>) -> (u64, u64) {
+    pub fn size_align<'s>(&'s self, t: &'s Ty, seen: &mut Vec<&'s str>) -> (u64, u64) {
         match t {
             Ty::Void => (0,1), Ty::I1|Ty::I8 => (1,1), Ty::I16 => (2,2), Ty::I32|Ty::Float => (4,4),
             Ty::I64|Ty::Double|Ty::Ptr => (8,8), Ty::I128 => (16,16),
             Ty::Named(n) => {
-                if seen.contains(n) { return (8,8); }
-                seen.push(n.clone());
+                // `seen` is the recursion's guard against a self-referential
+                // alias, and it is walked once per named layer of every size
+                // query: borrowing the name keeps that guard free of the
+                // allocation a `String` per layer would cost.
+                let n = n.as_str();
+                if seen.contains(&n) { return (8,8); }
+                seen.push(n);
                 // Borrow the registered type instead of deep-cloning it on
                 // every size query: both borrows are shared, so the
                 // recursion can walk the map entry in place.
@@ -878,6 +883,16 @@ fn parse_typed_value_full(s: &str) -> Result<(Ty, Operand, String), String> {
     let op = parse_value_str(vstr, &ty)?;
     Ok((ty, op, after))
 }
+/// The name a `%var` or `@global` token carries, as a slice of the token.
+///
+/// One allocation per operand is the floor (the `Operand` owns its name), so
+/// this exists to make it exactly one: collecting from a `char` iterator
+/// grows the `String` from empty instead, which is several allocations and a
+/// memcpy per character for a name the length of which is already known.
+fn operand_name(s: &str) -> &str {
+    let end = s[1..].find(|c: char| !(c.is_ascii_alphanumeric()||c=='_'||c=='.'||c=='$'||c=='-')).map(|i| i+1).unwrap_or(s.len());
+    &s[1..end]
+}
 fn parse_value_str(s: &str, ty: &Ty) -> Result<Operand, String> {
     let s = s.trim_ascii();
     if s == "undef" { return Ok(Operand::Undef); }
@@ -887,12 +902,10 @@ fn parse_value_str(s: &str, ty: &Ty) -> Result<Operand, String> {
     if s == "true" { return Ok(Operand::Bool(true)); }
     if s == "false" { return Ok(Operand::Bool(false)); }
     if s.starts_with('%') {
-        let name: String = s[1..].chars().take_while(|c| c.is_ascii_alphanumeric()||*c=='_'||*c=='.'||*c=='$'||*c=='-').collect();
-        return Ok(Operand::Var(name));
+        return Ok(Operand::Var(operand_name(s).to_string()));
     }
     if s.starts_with('@') {
-        let name: String = s[1..].chars().take_while(|c| c.is_ascii_alphanumeric()||*c=='_'||*c=='.'||*c=='$'||*c=='-').collect();
-        return Ok(Operand::Global(name));
+        return Ok(Operand::Global(operand_name(s).to_string()));
     }
     if s.starts_with('{') {
         // struct literal { ty val, ... } possibly nested; parse fields
@@ -1006,13 +1019,13 @@ pub fn parse_type_prefix(s: &str) -> Result<(Ty, &str), String> {
         return Ok((Ty::Array(n, Box::new(et)), &s[e+1..]));
     }
     if s.starts_with('%') {
-        let name: String = s[1..].chars().take_while(|c| c.is_ascii_alphanumeric()||*c=='_'||*c=='.').collect();
+        let name = s[1..].split(|c: char| !(c.is_ascii_alphanumeric()||c=='_'||c=='.')).next().unwrap_or("");
         // named types may be quoted? not in this emitter
-        return Ok((Ty::Named(name.clone()), &s[1+name.len()..]));
+        return Ok((Ty::Named(name.to_string()), &s[1+name.len()..]));
     }
-    let word: String = s.chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
-    let rest = &s[word.len()..];
-    let ty = match word.as_str() {
+    let end = s.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(s.len());
+    let (word, rest) = s.split_at(end);
+    let ty = match word {
         "void" => Ty::Void, "ptr" => Ty::Ptr, "float" => Ty::Float, "double" => Ty::Double,
         "i1" => Ty::I1, "i8" => Ty::I8, "i16" => Ty::I16, "i32" => Ty::I32, "i64" => Ty::I64, "i128" => Ty::I128,
         "half" => Ty::I16, // not expected
@@ -1574,7 +1587,13 @@ fn lower_define_pass(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str,
     ctx.asm.finish_fixups()?;
     Ok((LoweredFn{ code: std::mem::take(&mut ctx.asm.code), relocs: ctx.asm.relocs.clone(), func_size: fsz }, needed, std::mem::take(&mut ctx.tmp_sizes)))
 }
-fn sanitize_label(s: &str) -> String { s.chars().map(|c| if c.is_ascii_alphanumeric()||c=='_'||c=='.' {c} else {'_'}).collect() }
+fn sanitize_label(s: &str) -> String {
+    // One byte out per byte in, so the capacity is known: `collect` would grow
+    // from empty and reallocate, and this runs on every phi edge.
+    let mut out = String::with_capacity(s.len());
+    out.extend(s.chars().map(|c| if c.is_ascii_alphanumeric()||c=='_'||c=='.' {c} else {'_'}));
+    out
+}
 pub fn is_agg_ty(t: &Ty, layouts: &Layouts) -> bool {
     match t { Ty::Void|Ty::Float|Ty::Double|Ty::Ptr => false, Ty::I64|Ty::I32|Ty::I16|Ty::I8|Ty::I1 => false, Ty::I128 => true, Ty::EmptyStruct => false, _ => { let mut s=Vec::new(); layouts.size_align(t,&mut s).0 > 8 } }
 }
