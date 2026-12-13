@@ -9347,10 +9347,20 @@ impl BuiltinExpansion {
         // Remember this file's directory, so an `include_str!`/`include_bytes!`
         // whose body/expression is expanded in a later pass still resolves its
         // relative path beside the file that wrote it.
+        // Remember this file's directory, so an `include_str!`/`include_bytes!`
+        // whose body/expression is expanded in a later pass still resolves its
+        // relative path beside the file that wrote it.
+        //
+        // **A spliced list records nothing here, on purpose.** `splice_include`
+        // parses the fragment with the invocation's span, so every item it produced
+        // carries the *includer's* `FileId`; writing `dir` (the fragment's) against
+        // that id would move every later relative path in the including file beside
+        // the fragment — `include!("sub/mods.rs")` then `static S: &str =
+        // include_str!("expr.rs")` printed `sub/expr.rs`, with no diagnostic. The
+        // fragment's directory travels on the items instead ([`ItemTree::dir`]),
+        // which is also the only place it can live: the includer's own bodies need
+        // the includer's directory from this map at the same time.
         if let (Some(d), Some(first)) = (dir, items.first()) {
-            // A spliced list shares the *includer's* file, so recording `dir`
-            // against that id would point the includer's own bodies at the
-            // fragment's directory. A fragment's items carry their own directory.
             if first.dir.is_none() {
                 self.file_dirs.entry(first.span.file).or_insert_with(|| d.to_path_buf());
             }
