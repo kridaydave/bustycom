@@ -8861,6 +8861,21 @@ fn generic_params(
 /// Fold one written bound into the parameter it constrains. A parameter list and a
 /// `where` clause write the same bound set — `fn f<T: Clone>` and
 /// `fn f<T>() where T: Clone` are the same function — so both come through here.
+/// The trait a bound names: the ordinary path lookup first, then the traits this
+/// build materialises on first use. `core::ops::Add` has no row in the floor — an
+/// operator trait is synthesised at its first use — and until now the only use that
+/// materialised it was an impl head, so `impl<T: core::ops::Add> Add for W<T>`
+/// refused its own bound with `E0405` while the identical path resolved in the `for`
+/// that follows it. rustc lets a generic wrapper promise `T: Add<Output = T>` (every
+/// arithmetic wrapper in the ecosystem does), so both positions have to reach the
+/// same row.
+fn bound_trait(store: &mut Store, res: &mut Resolution, module: ModuleId, name: &str) -> Option<DefId> {
+    match res.trait_path(store, module, name) {
+        Some(def) => Some(def),
+        None => prelude_trait(store, res, name),
+    }
+}
+
 fn apply_bound(
     store: &mut Store,
     res: &mut Resolution,
@@ -8881,7 +8896,7 @@ fn apply_bound(
     diags: &mut Diags,
 ) -> Option<()> {
     match bound {
-        BoundTree::Trait(name) => match res.trait_path(store, module, name) {
+        BoundTree::Trait(name) => match bound_trait(store, res, module, name) {
             Some(def) => {
                 bounds.push(def);
                 // `T: Add` where the trait writes `trait Add<Rhs = Self>` is
@@ -8954,7 +8969,7 @@ fn apply_bound(
         // `I: IntoIterator<Item = Comparator>`: the trait bound is the ordinary one,
         // and each written argument is a fact about the instantiation's associated
         // type, resolved here in the scope that holds every parameter of the item.
-        BoundTree::Assoc { name, bindings } => match res.trait_path(store, module, name) {
+        BoundTree::Assoc { name, bindings } => match bound_trait(store, res, module, name) {
             // As in the bare-trait arm: a prelude trait named with a binding
             // (`T: Iterator<Item = u8>` shape) materialises its row first.
             None if materialisable_builtin_bound(name) => {
@@ -8995,7 +9010,7 @@ fn apply_bound(
         // arguments are half of what the bound asks — `Carrier<u8>` and
         // `Carrier<i64>` are different promises — so they are resolved here in the
         // scope of the whole parameter list and carried beside the trait.
-        BoundTree::Applied { name, args, bindings } => match res.trait_path(store, module, name) {
+        BoundTree::Applied { name, args, bindings } => match bound_trait(store, res, module, name) {
             // A prelude trait applied to its argument (`T: Into<U>`,
             // `T: AsRef<str>`) is read exactly as a declared trait's applied
             // bound is: the materialised row carries the parameters, the
@@ -12214,7 +12229,7 @@ fn register_trait(
                     refusal(diags, assoc.span, "a bound on an associated type that names type arguments (`Carrier<K>`)");
                     return;
                 }
-                BoundTree::Trait(name) => match res.trait_path(store, module, name) {
+                BoundTree::Trait(name) => match bound_trait(store, res, module, name) {
                     Some(def) => bounds.push(def),
                     None if marker_bound(name) => {}
                     None => {
