@@ -1,4 +1,4 @@
-//! The `BTreeMap` table's calls.
+//! The `BTreeMap` and `BTreeSet` table's calls.
 //!
 //! The table itself is in `std_runtime.c`: a sorted array, ordered by the
 //! key's bytes for a scalar width (with the sign bit flipped for a signed
@@ -14,13 +14,14 @@
 //! hands lookups a `&str` there, and the runtime hashes and compares the
 //! content the same way.
 
-use busty_mir::{Local, Operand};
+use busty_mir::{Local, Operand, Place};
 use busty_store::{BuiltinKind, Intrinsic, Ty};
 
 use crate::{align_of, size_of, value_of, CodegenItem, TempCounter};
 
-/// The runtime functions a module that names a `BTreeMap` declares.
-pub const DECLARATIONS: [&'static str; 9] = [
+/// The runtime functions a module that names a `BTreeMap` or a `BTreeSet`
+/// declares.
+pub const DECLARATIONS: [&'static str; 10] = [
     "declare ptr @busty_btree_new(i64 noundef, i64 noundef, i64 noundef)",
     "declare i32 @busty_btree_insert(ptr noundef, ptr noundef, ptr noundef, ptr noundef)",
     "declare ptr @busty_btree_get(ptr noundef, ptr noundef)",
@@ -30,6 +31,7 @@ pub const DECLARATIONS: [&'static str; 9] = [
     "declare ptr @busty_btree_key_at(ptr noundef, i64 noundef)",
     "declare ptr @busty_btree_val_at(ptr noundef, i64 noundef)",
     "declare void @busty_btree_free(ptr noundef)",
+    "declare void @busty_btree_clear(ptr noundef)",
 ];
 
 pub fn is_btree(intrinsic: Intrinsic) -> bool {
@@ -37,20 +39,25 @@ pub fn is_btree(intrinsic: Intrinsic) -> bool {
 }
 
 pub fn is_btree_adt(item: &CodegenItem<'_>, def: busty_store::DefId) -> bool {
-    item.builtin_kind(def) == Some(BuiltinKind::BTreeMap)
+    matches!(item.builtin_kind(def), Some(BuiltinKind::BTreeMap | BuiltinKind::BTreeSet))
 }
 
-/// The key's and value's types behind a `BTreeMap<K, V>`.
+/// The key's and value's types behind a `BTreeMap<K, V>`, and the element and
+/// the empty value slot behind a `BTreeSet<T>` — the two are one table, and a
+/// set is the same row at value width 0.
 fn map_parts(item: &CodegenItem<'_>, ty: Ty) -> Result<(Ty, Ty), String> {
     let Ty::Adt(def) = ty else {
         return Err(format!("a map operation over `{}`, which is not a map", ty.name()));
     };
-    let row = item.builtin_row(def).filter(|row| row.kind == BuiltinKind::BTreeMap);
+    let row = item
+        .builtin_row(def)
+        .filter(|row| matches!(row.kind, BuiltinKind::BTreeMap | BuiltinKind::BTreeSet));
     let Some(row) = row else {
-        return Err("a map operation over a type that is not the prelude's `BTreeMap`".to_owned());
+        return Err("a map operation over a type that is not the prelude's `BTreeMap` or `BTreeSet`".to_owned());
     };
-    match (row.args.first().copied(), row.args.get(1).copied()) {
-        (Some(key), Some(value)) => Ok((key, value)),
+    match (row.kind, row.args.first().copied(), row.args.get(1).copied()) {
+        (BuiltinKind::BTreeMap, Some(key), Some(value)) => Ok((key, value)),
+        (BuiltinKind::BTreeSet, Some(elem), _) => Ok((elem, Ty::Unit)),
         _ => Err("a map instantiation with no key or no value".to_owned()),
     }
 }
@@ -123,29 +130,70 @@ fn key_address(
     }
 }
 
-/// Emit one `BTreeMap` operation. `dest_ty` is the answer's type: an
-/// `Option<V>` for `insert`/`remove`, an `Option<&V>` for `get`, a `bool`
-/// for `contains_key`, a `usize` for `len`, the entry struct for `entry`,
-/// and a `&V` for `or_insert`.
+/// The block behind a place: a receiver that is a local, a field of one, or a
+/// reference to either. The runtime takes the block the struct holds, so the
+/// place's own projections are what find the struct — `&BTreeSet` and
+/// `&mut BTreeMap` are both a pointer to one, and a method called through
+/// either is the same table.
+pub(crate) fn block_of_place(
+    item: &CodegenItem<'_>,
+    place: &Place,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(String, Ty), String> {
+    let (pointer, ty) = crate::place_address(item, place, temps, ir)?;
+    let value = temps.next();
+    ir.push_str(&format!("  %{value} = load {}, ptr {pointer}\n", item.llvm(ty)));
+    let block = temps.next();
+    ir.push_str(&format!("  %{block} = extractvalue {} %{value}, 0\n", item.llvm(ty)));
+    Ok((block, ty))
+}
+
+/// Emit one `BTreeMap` or `BTreeSet` operation. `dest_ty` is the answer's type:
+/// an `Option<V>` for `insert`/`remove`, an `Option<&V>` for `get`, a `bool`
+/// for `contains_key`, a `usize` for `len`, the entry struct for `entry`, and a
+/// `&V` for `or_insert`. `map` is the receiver's place for the operations that
+/// name one — every operation but `new`, whose answer is the map, and `len`
+/// and the iteration steps, which take the map value.
 pub fn emit(
     item: &CodegenItem<'_>,
     intrinsic: Intrinsic,
+    map: Option<&Place>,
     args: &[Operand],
     dest: Local,
     dest_ty: Ty,
     temps: &mut TempCounter,
     ir: &mut String,
 ) -> Result<(), String> {
-    // The map type comes from the first argument's place type for the
-    // place-shaped operations; the rvalue carries the map as an operand
-    // whose type is the map's. For `len`/`iter` the operand is the map
-    // value itself.
-    let map_ty = match intrinsic {
-        Intrinsic::BTreeNew => dest_ty,
-        _ => {
-            let (_, ty) = value_of(item, &args[0], temps, ir)?;
-            ty
-        }
+    let place_shaped = matches!(
+        intrinsic,
+        Intrinsic::BTreeInsert
+            | Intrinsic::BTreeGet
+            | Intrinsic::BTreeContains
+            | Intrinsic::BTreeRemove
+            | Intrinsic::BTreeSetInsert
+            | Intrinsic::BTreeSetContains
+            | Intrinsic::BTreeSetRemove
+            | Intrinsic::BTreeClear
+    );
+    let (map_ty, block) = if place_shaped {
+        let Some(place) = map else {
+            return Err(format!("{intrinsic:?}, whose map place did not arrive"));
+        };
+        let (block, ty) = block_of_place(item, place, temps, ir)?;
+        (ty, Some(block))
+    } else if matches!(intrinsic, Intrinsic::BTreeNew) {
+        (dest_ty, None)
+    } else {
+        let (map_value, ty) = value_of(item, &args[0], temps, ir)?;
+        let block = block_of(item, ty, &map_value, temps, ir)?;
+        (ty, Some(block))
+    };
+    // `BTreeNew` is the one arm that builds its block rather than reading one.
+    let block = match block {
+        Some(block) => block,
+        None if matches!(intrinsic, Intrinsic::BTreeNew) => String::new(),
+        None => return Err(format!("{intrinsic:?}, whose map place did not arrive")),
     };
     let (key_ty, value_ty) = map_parts(item, map_ty)?;
     let (ksize, kind) = key_shape(key_ty)?;
@@ -163,10 +211,8 @@ pub fn emit(
             store_result(ir, &adt_ty, &format!("%{value}"));
         }
         Intrinsic::BTreeInsert => {
-            let (map_value, _) = value_of(item, &args[0], temps, ir)?;
-            let block = block_of(item, map_ty, &map_value, temps, ir)?;
-            let (key_addr, _) = address_of(item, &args[1], temps, ir)?;
-            let (value_addr, _) = address_of(item, &args[2], temps, ir)?;
+            let (key_addr, _) = address_of(item, &args[0], temps, ir)?;
+            let (value_addr, _) = address_of(item, &args[1], temps, ir)?;
             let old = temps.slot(&item.llvm(value_ty));
             let replaced = temps.next();
             ir.push_str(&format!(
@@ -191,9 +237,7 @@ pub fn emit(
             store_result(ir, &dest_ty_text, &format!("%{with_payload}"));
         }
         Intrinsic::BTreeGet => {
-            let (map_value, _) = value_of(item, &args[0], temps, ir)?;
-            let block = block_of(item, map_ty, &map_value, temps, ir)?;
-            let key_addr = key_address(item, &args[1], temps, ir)?;
+            let key_addr = key_address(item, &args[0], temps, ir)?;
             let at = temps.next();
             ir.push_str(&format!("  %{at} = call ptr @busty_btree_get(ptr noundef %{block}, ptr noundef {key_addr})\n"));
             // `Option<&V>`: `OptRef` is `{ i1, ptr }`.
@@ -207,9 +251,7 @@ pub fn emit(
             store_result(ir, &dest_ty_text, &format!("%{with_payload}"));
         }
         Intrinsic::BTreeContains => {
-            let (map_value, _) = value_of(item, &args[0], temps, ir)?;
-            let block = block_of(item, map_ty, &map_value, temps, ir)?;
-            let key_addr = key_address(item, &args[1], temps, ir)?;
+            let key_addr = key_address(item, &args[0], temps, ir)?;
             let hit = temps.next();
             ir.push_str(&format!("  %{hit} = call i32 @busty_btree_contains(ptr noundef %{block}, ptr noundef {key_addr})\n"));
             let present = temps.next();
@@ -217,9 +259,7 @@ pub fn emit(
             store_result(ir, "i1", &format!("%{present}"));
         }
         Intrinsic::BTreeRemove => {
-            let (map_value, _) = value_of(item, &args[0], temps, ir)?;
-            let block = block_of(item, map_ty, &map_value, temps, ir)?;
-            let key_addr = key_address(item, &args[1], temps, ir)?;
+            let key_addr = key_address(item, &args[0], temps, ir)?;
             let old = temps.slot(&item.llvm(value_ty));
             let taken = temps.next();
             ir.push_str(&format!(
@@ -240,15 +280,46 @@ pub fn emit(
             store_result(ir, &dest_ty_text, &format!("%{with_payload}"));
         }
         Intrinsic::BTreeLen => {
-            let (map_value, _) = value_of(item, &args[0], temps, ir)?;
-            let block = block_of(item, map_ty, &map_value, temps, ir)?;
             let len = temps.next();
             ir.push_str(&format!("  %{len} = call i64 @busty_btree_len(ptr noundef %{block})\n"));
             store_result(ir, "i64", &format!("%{len}"));
         }
+        // A set's three operations are the map's with no value: `insert`
+        // answers whether the key was already there (1) inverted into rustc's
+        // "was it new", and `clear` forgets the length without giving the
+        // buffer back, as rustc's keeps its allocation.
+        Intrinsic::BTreeSetInsert => {
+            let key_addr = key_address(item, &args[0], temps, ir)?;
+            let present = temps.next();
+            ir.push_str(&format!(
+                "  %{present} = call i32 @busty_btree_insert(ptr noundef %{block}, ptr noundef {key_addr}, ptr noundef {key_addr}, ptr null)\n"
+            ));
+            let fresh = temps.next();
+            ir.push_str(&format!("  %{fresh} = icmp eq i32 %{present}, 0\n"));
+            store_result(ir, "i1", &format!("%{fresh}"));
+        }
+        Intrinsic::BTreeSetContains => {
+            let key_addr = key_address(item, &args[0], temps, ir)?;
+            let hit = temps.next();
+            ir.push_str(&format!("  %{hit} = call i32 @busty_btree_contains(ptr noundef %{block}, ptr noundef {key_addr})\n"));
+            let present = temps.next();
+            ir.push_str(&format!("  %{present} = icmp ne i32 %{hit}, 0\n"));
+            store_result(ir, "i1", &format!("%{present}"));
+        }
+        Intrinsic::BTreeSetRemove => {
+            let key_addr = key_address(item, &args[0], temps, ir)?;
+            let taken = temps.next();
+            ir.push_str(&format!(
+                "  %{taken} = call i32 @busty_btree_remove(ptr noundef %{block}, ptr noundef {key_addr}, ptr null)\n"
+            ));
+            let present = temps.next();
+            ir.push_str(&format!("  %{present} = icmp ne i32 %{taken}, 0\n"));
+            store_result(ir, "i1", &format!("%{present}"));
+        }
+        Intrinsic::BTreeClear => {
+            ir.push_str(&format!("  call void @busty_btree_clear(ptr noundef %{block})\n"));
+        }
         Intrinsic::BTreeKeyAt | Intrinsic::BTreeValAt => {
-            let (map_value, _) = value_of(item, &args[0], temps, ir)?;
-            let block = block_of(item, map_ty, &map_value, temps, ir)?;
             let (index, _) = value_of(item, &args[1], temps, ir)?;
             let symbol = if matches!(intrinsic, Intrinsic::BTreeKeyAt) {
                 "busty_btree_key_at"
