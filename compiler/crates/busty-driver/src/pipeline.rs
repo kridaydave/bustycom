@@ -3466,18 +3466,11 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     let mut drops_seen = resolution.layouts.len();
     let mut builtin_index: busty_codegen::ByDef<busty_store::BuiltinAdt> =
         resolution.builtin_adts().into_iter().map(|row| (row.def, row)).collect();
-    // Only the instantiations codegen can ask about: an ADT's (the `BTreeEntry`
-    // emitters read a key and a value type) and an intrinsic instance's
-    // (`size_of`/`align_of` read the type they were instantiated at). A function
-    // instantiation nothing reads the arguments of was ~3.7 MB of a
-    // `ByDef<Vec<Ty>>` at `tier:100k`: one allocation and one row per instance for
-    // a lookup no emitter makes.
-    let mut instance_args_index: busty_codegen::ByDef<Vec<Ty>> = resolution
-        .instances
-        .iter()
-        .filter(|row| instance_args_are_read(stored_def_kind(&s.store, row.def), intrinsics_index.get(row.template).is_some()))
-        .map(|row| (row.def, row.args.to_vec()))
-        .collect();
+    // The emitters that read an instantiation's arguments (`BTreeEntry`'s key and
+    // value, `size_of`/`align_of`'s type) read them from `resolution.instances`
+    // itself, which already holds one row per instantiation: an index built beside
+    // it was a second `Box<[Ty]>` per ADT instance — 956 kB at `tier:100k` — and a
+    // per-item fold to keep it current, for a lookup that table answers.
     let mut drops_index: busty_codegen::ByDef<busty_store::DefId> = resolution
         .layouts
         .iter()
@@ -3766,20 +3759,18 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // identifier, and a Rust identifier's meaning is not a linker's business.
         // An instantiation is a def of its own, so its symbol is its own too.
         let prefix = symbol_prefix(inv);
-        // These three crate-wide tables used to be rebuilt from scratch for
-        // every item — `builtin_adts` walks every instantiation, `instance_args`
-        // clones every instance's arguments, and `drops` walks every layout —
-        // which is quadratic in the crate size and is where `tier:100k` spent
-        // its codegen wall time. They only grow as the item pass creates new
-        // instantiations, so they are folded in incrementally: `builtin` and
-        // `instance_args` gain the rows this body created (the same
-        // `rows_since` fold `intrinsics` already uses), and `drops` gains the
-        // layouts registered since the last item. The tables themselves are
-        // read-only inputs to codegen, so hoisting them changes no answer.
+        // These two crate-wide tables used to be rebuilt from scratch for
+        // every item — `builtin_adts` walks every instantiation and `drops`
+        // walks every layout — which is quadratic in the crate size and is where
+        // `tier:100k` spent its codegen wall time. They only grow as the item pass
+        // creates new instantiations, so they are folded in incrementally:
+        // `builtin` gains the rows this body created (the same `rows_since` fold
+        // `intrinsics` already uses), and `drops` gains the layouts registered
+        // since the last item. The tables themselves are read-only inputs to
+        // codegen, so hoisting them changes no answer. An instantiation's
+        // arguments need no fold at all: codegen reads the resolver's own
+        // instance table, which the pass appends to.
         for row in resolution.instances.rows_since(codegen_instances_seen) {
-            if instance_args_are_read(stored_def_kind(&s.store, row.def), intrinsics_index.get(row.template).is_some()) {
-                instance_args_index.push(row.def, row.args.to_vec());
-            }
             if let Some(kind) = builtin_kind_of_template(&resolution, row.template) {
                 let row_builtin = busty_store::BuiltinAdt { def: row.def, kind, args: row.args.to_vec() };
                 builtin_index.push(row.def, row_builtin);
@@ -3798,7 +3789,8 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             drops_index.push(def, method);
         }
         drops_seen = resolution.layouts.len();
-        let (builtin, instance_args, drops) = (&builtin_index, &instance_args_index, &drops_index);
+        let (builtin, drops) = (&builtin_index, &drops_index);
+        let instance_args = &resolution.instances;
         let symbol = match resolution.main == Some(job.instance) {
             true => "main".to_owned(),
             false => busty_codegen::item_symbol(&prefix, job.instance),
@@ -3899,7 +3891,6 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     intrinsics.shrink_to_fit();
     intrinsics_index.clear();
     builtin_index.clear();
-    instance_args_index.clear();
     drops_index.clear();
     externs_index.clear();
     // The item pass freed every body's tree as it went; returning those
@@ -4622,23 +4613,6 @@ fn symbol_prefix(inv: &Invocation) -> String {
         });
     }
     prefix
-}
-
-/// The kind the def row carries, and `OTHER` for a def the store does not hold.
-fn stored_def_kind(store: &Store, def: DefId) -> u8 {
-    store.defs.get(def as usize).map(|row| row.kind).unwrap_or(def_kind::OTHER)
-}
-
-/// Whether codegen can ever ask for one instantiation's type arguments.
-///
-/// Two emitters read them and no others: `core::mem`'s `size_of`/`align_of`, which
-/// answer from the type the call was instantiated at, and the `BTreeEntry`
-/// emitters, which read a key and a value type from an ADT instantiation. A
-/// function or method instantiation that is not one of those intrinsics has no
-/// reader, so its arguments are not kept: at `tier:100k` they were all but a few
-/// hundred of ~38,000 instance rows.
-fn instance_args_are_read(kind: u8, template_is_intrinsic: bool) -> bool {
-    template_is_intrinsic || !matches!(kind, def_kind::FN | def_kind::METHOD)
 }
 
 fn bodies_without_objects(

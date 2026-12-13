@@ -178,12 +178,15 @@ pub struct CodegenItem<'a> {
     /// dependency exported each under. A symbol cannot be derived here: it was
     /// chosen when the dependency was compiled, from that crate's own def ids.
     pub externs: &'a ByDef<String>,
-    /// The type arguments each instantiation was built with, by the instantiated
-    /// def. A crate intrinsic is emitted at its call site, so the size of a `T`
-    /// is not a number a signature can carry — `size_of::<[u8; 24]>` and
-    /// `size_of::<u8>` have the same shape — and the argument the instantiation
-    /// recorded is where the type is written down.
-    pub instance_args: &'a ByDef<Vec<Ty>>,
+    /// The instantiations the crate built, by the def each one became: the type
+    /// arguments a `size_of`/`align_of`/`BTreeEntry` emitter needs. A crate
+    /// intrinsic is emitted at its call site, so the size of a `T` is not a number
+    /// a signature can carry — `size_of::<[u8; 24]>` and `size_of::<u8>` have the
+    /// same shape — and the resolver's row for the instantiation is where the type
+    /// is written down. It is the resolver's own table rather than an index built
+    /// beside it: a second `ByDef<Vec<Ty>>` was one allocation per ADT instance to
+    /// restate arguments this table already holds.
+    pub instance_args: &'a busty_resolve::Instances,
 }
 
 impl<'a> CodegenItem<'a> {
@@ -193,7 +196,7 @@ impl<'a> CodegenItem<'a> {
 
     /// The type arguments an instantiation was built with, when the def is one.
     fn instance_types(&self, def: DefId) -> Option<&[Ty]> {
-        self.instance_args.get(def).map(|args| args.as_slice())
+        self.instance_args.get(def).map(|row| row.args.as_ref())
     }
 
     /// The intrinsic name a callee was declared with, when it is one.
@@ -898,9 +901,9 @@ fn empty_drops() -> &'static ByDef<DefId> {
     ONCE.get_or_init(ByDef::new)
 }
 
-fn empty_instance_args() -> &'static ByDef<Vec<Ty>> {
-    static ONCE: std::sync::OnceLock<ByDef<Vec<Ty>>> = std::sync::OnceLock::new();
-    ONCE.get_or_init(ByDef::new)
+fn empty_instance_args() -> &'static busty_resolve::Instances {
+    static ONCE: std::sync::OnceLock<busty_resolve::Instances> = std::sync::OnceLock::new();
+    ONCE.get_or_init(busty_resolve::Instances::new)
 }
 
 fn empty_layouts() -> &'static busty_resolve::Table<AdtLayout> {
