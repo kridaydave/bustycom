@@ -13387,6 +13387,19 @@ self.is_place(base)
                 self.vars[i as usize].bound = Some(Ty::Float(t));
                 Some(b)
             }
+            // An open generic argument meets whatever the element is, and the
+            // binding is the one `unify` makes for the same variable at type
+            // level — a settled variable has to agree with what it meets.
+            (ElemTy::GenVar(i), other) | (other, ElemTy::GenVar(i)) => match self.generic[i as usize].0 {
+                Some(bound) => match self.unify(bound, other.ty()) {
+                    Some(_) => ElemTy::of(self.representative(other.ty())).or(Some(other)),
+                    None => None,
+                },
+                None => {
+                    self.generic[i as usize].0 = Some(other.ty());
+                    Some(other)
+                }
+            },
             (ElemTy::Float(t), ElemTy::FloatVar(i)) => {
                 self.vars[i as usize].bound = Some(Ty::Float(t));
                 Some(a)
@@ -24283,6 +24296,15 @@ impl Finalize<'_> {
     /// One element after inference: a bound variable's type, or rustc's fallback
     /// for a variable nothing settled.
     fn resolve_elem(&mut self, elem: ElemTy) -> ElemTy {
+        // A generic argument settles on what it was bound to, or reports E0282 and
+        // falls back the way `resolve` does for the same variable.
+        if let ElemTy::GenVar(_) = elem {
+            let settled = self.resolve(elem.ty());
+            return match ElemTy::of(settled) {
+                Some(settled) if !settled.is_open() => settled,
+                _ => elem,
+            };
+        }
         let fallback = match elem {
             ElemTy::FloatVar(_) => ElemTy::Float(FloatTy::F64),
             ElemTy::IntVar(_) => ElemTy::Int(IntTy::I32),

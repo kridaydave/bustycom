@@ -2707,6 +2707,14 @@ impl Resolution {
                 }
                 None => ty,
             },
+            // A container whose payload is an `ElemTy`: `Vec<T>`, `[T; N]`, `&[T]`
+            // and `*const T` all carried the callee's own `T` into the shape, so an
+            // argument met the parameter itself and was refused — `fn vec_len<T>(v:
+            // Vec<T>)` at `vec_len(vec![1i64, 2])` is one of the four.
+            Ty::Vec { elem } => Ty::Vec { elem: self.subst_elem(store, elem, args) },
+            Ty::Array { elem, len } => Ty::Array { elem: self.subst_elem(store, elem, args), len },
+            Ty::Slice { elem, mutable } => Ty::Slice { elem: self.subst_elem(store, elem, args), mutable },
+            Ty::RawPtr { elem, mutable } => Ty::RawPtr { elem: self.subst_elem(store, elem, args), mutable },
             // A signature over a parameter is a different signature once the
             // parameter has one: `fn() -> T` under `T = Config` is `fn() -> Config`,
             // which is what `OnceLock::get_or_init` is called with.
@@ -2717,6 +2725,51 @@ impl Resolution {
                     Ty::FnPtr(store.intern_fn_ptr(FnSig { params, ret }))
                 }
                 None => ty,
+            },
+            other => other,
+        }
+    }
+
+    /// One element of a container, under an instantiation: the same walk
+    /// `subst_shape` does for a type, for the containers whose payload is an
+    /// [`ElemTy`] rather than a [`Ty`]. An element the shape cannot name — a payload
+    /// that is an open application — is left as it stands rather than guessed at.
+    fn subst_elem(&mut self, store: &mut Store, elem: ElemTy, args: &[Ty]) -> ElemTy {
+        match elem {
+            ElemTy::Param(index) => match args.get(index as usize).copied() {
+                Some(arg) => ElemTy::of(arg).unwrap_or(elem),
+                None => elem,
+            },
+            ElemTy::Adt(def) => match self.instance(def).cloned() {
+                Some(row) => {
+                    let mapped: Vec<Ty> = row.args.iter().map(|arg| self.subst_shape(store, *arg, args)).collect();
+                    match self.instantiate(store, row.template, &mapped) {
+                        Some(clone) => ElemTy::Adt(clone),
+                        None => elem,
+                    }
+                }
+                None => elem,
+            },
+            ElemTy::Tuple(index) => match store.tuple_of(index) {
+                Some(elements) => {
+                    let elements = elements.to_vec();
+                    let mapped: Vec<Ty> = elements.iter().map(|element| self.subst_shape(store, *element, args)).collect();
+                    ElemTy::Tuple(store.intern_tuple(&mapped))
+                }
+                None => elem,
+            },
+            // `T::Item` as a payload: the binding the `impl` gives it at the self
+            // type this instantiation names — the normalisation `subst_ty` already
+            // performs for a declared type.
+            ElemTy::Assoc(id) => match self.projection_row(id) {
+                Some(row) => {
+                    let self_ty = self.subst_shape(store, row.self_ty, args);
+                    match self.normalise_assoc(store, row, self_ty) {
+                        Some(other) => ElemTy::of(other).unwrap_or(elem),
+                        None => elem,
+                    }
+                }
+                None => elem,
             },
             other => other,
         }
@@ -4233,6 +4286,14 @@ impl Resolution {
             },
             // A tuple substitutes element by element and re-interns, so
             // `fn first<T>(p: (T, u8)) -> T` is one signature per `T`.
+            // A container whose payload is an `ElemTy`, the same four shapes the
+            // call-shape walk now substitutes: a *declared* `Vec<T>` left `T` in
+            // place, so `fn vec_len<T>(xs: Vec<T>)` instantiated at `Vec<i64>` held
+            // the callee's own parameter in its body and reached codegen open.
+            Ty::Vec { elem } => Some(Ty::Vec { elem: self.subst_elem(store, elem, args) }),
+            Ty::Array { elem, len } => Some(Ty::Array { elem: self.subst_elem(store, elem, args), len }),
+            Ty::Slice { elem, mutable } => Some(Ty::Slice { elem: self.subst_elem(store, elem, args), mutable }),
+            Ty::RawPtr { elem, mutable } => Some(Ty::RawPtr { elem: self.subst_elem(store, elem, args), mutable }),
             Ty::Tuple(index) => {
                 let elements = store.tuple_of(index)?.to_vec();
                 let mapped = self.subst_all(store, &elements, args)?;
@@ -11661,8 +11722,13 @@ fn ty_of(
             Some(Ty::Str) => Some(Ty::Str),
             // A pointer to an array is thin, its pointee the array itself.
             Some(array @ Ty::Array { .. }) => Some(Ty::Ptr(store.intern_pointee(array))),
+            // A declaration may name a parameter: `fn peek<T>(p: *const T)` is a
+            // pointer whose pointee the instantiation supplies, and both
+            // substitutions now walk an `ElemTy`, so what reaches a body at a call is
+            // the settled pointee. An element inference has not settled is a
+            // different question — nothing supplies it — and stays refused.
             Some(other) => match ElemTy::of(other) {
-                Some(elem) if !elem.is_open() => Some(Ty::RawPtr { elem, mutable: *mutable }),
+                Some(elem) if !matches!(elem, ElemTy::IntVar(_) | ElemTy::FloatVar(_)) => Some(Ty::RawPtr { elem, mutable: *mutable }),
                 _ => {
                     refusal(
                         diags,
