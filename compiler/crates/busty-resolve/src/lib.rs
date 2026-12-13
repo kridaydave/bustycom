@@ -430,6 +430,15 @@ pub struct TraitDef {
     /// implementation the compiler derives and which only an `unsafe impl` may
     /// write. Set for the floor's two, never for a trait the crate declares.
     pub auto: bool,
+    /// The text this declaration's `#[diagnostic::on_unimplemented(…)]` said a
+    /// failed bound on it prints, read from the attribute and left with its
+    /// placeholders unfilled: `{Self}` and a declared parameter stand for what the
+    /// instantiation gave them, and only the failure site knows that.
+    ///
+    /// It decides nothing about the program — rustc's own reading — so it is
+    /// carried and never checked here. Only a `trait` item has one: the rows
+    /// synthesised for the prelude's markers are not declarations anyone wrote.
+    pub on_unimplemented: Option<busty_syntax::OnUnimplemented>,
 }
 
 /// One `impl` block's header: the type it is for (a template), the trait it
@@ -3328,6 +3337,37 @@ impl Resolution {
         text
     }
 
+    /// The text a failed `subject: Trait<args>` obligation prints, when the trait's
+    /// declaration wrote a `#[diagnostic::on_unimplemented(…)]`: its `message`,
+    /// `label` and `note`s with `{Self}` and each declared parameter replaced by
+    /// what this instantiation gave them.
+    ///
+    /// `args` are the arguments the bound wrote, in the parameter space `subst`
+    /// maps to the instantiation's own types, and `subject` is how the failing type
+    /// already reads in a diagnostic. `None` when the declaration wrote no payload,
+    /// or when a placeholder names an argument this instantiation cannot spell —
+    /// rustc's grammar has no placeholder it leaves in the text, and a caller with
+    /// no text falls back to its own generic sentence.
+    pub fn unimplemented_text(&self, trait_def: DefId, subject: &str, args: &[Ty], subst: &[Ty]) -> Option<busty_syntax::OnUnimplemented> {
+        let declared = self.params(trait_def);
+        let payload = self.trait_of(trait_def)?.on_unimplemented.clone()?;
+        payload.applied(|name| {
+            if name == "Self" {
+                return Some(subject.to_owned());
+            }
+            // `Self` holds position 0 of a trait's parameter list, so the n-th
+            // written argument is the name at position n+1 — the same offset
+            // `bound_name` reads.
+            let index = declared.iter().position(|param| param.name == name)?;
+            let arg = *args.get(index.checked_sub(1)?)?;
+            let settled = match arg {
+                Ty::Param(open) => *subst.get(open as usize)?,
+                other => other,
+            };
+            self.is_closed(settled).then(|| self.ty_name(settled))
+        })
+    }
+
     /// The methods a `dyn Trait` value has, in vtable order: the trait's own, in
     /// declaration order, then each supertrait's — depth first, in the order the
     /// declaration wrote the bounds. Each entry is `(declaring trait, method
@@ -4682,6 +4722,7 @@ fn register_items<'a>(
                         prelude: false,
                         builtin: false,
                         auto: false,
+                        on_unimplemented: on_unimplemented_of(&t.attrs),
                     });
                     pending.push((def, PendingItem::Trait(t), module));
                 }
@@ -5870,6 +5911,7 @@ fn ensure_builtin_trait(store: &mut Store, res: &mut Resolution, name: &str) -> 
         prelude: false,
         builtin: true,
         auto: false,
+        on_unimplemented: None,
     });
     // The trait's own parameters, `Self` first — then the one type argument
     // `From`/`Into`/`AsRef`… carry, so an applied bound (`T: Into<U>`) counts
@@ -6688,6 +6730,17 @@ impl Shape<'_> {
     }
 }
 
+/// The payload a trait declaration's `#[diagnostic::on_unimplemented(…)]` carries,
+/// read from the attribute the item was written with.
+///
+/// Read here rather than at the failure site because `register_trait` is where the
+/// declaration is still whole: the payload has already been judged by [`classify`]
+/// (the grammar, and each `{…}` against the trait's own parameters), so anything
+/// this returns is a payload this build can print.
+fn on_unimplemented_of(attrs: &busty_syntax::Attrs) -> Option<busty_syntax::OnUnimplemented> {
+    attrs.get("diagnostic::on_unimplemented").and_then(busty_syntax::Attr::on_unimplemented)
+}
+
 /// What this build does with one attribute. The rule is what the attribute
 /// *decides*, not what it is called:
 ///
@@ -6702,9 +6755,17 @@ impl Shape<'_> {
 ///   attribute nobody classified is exactly the class refusal that used to stop
 ///   every crate at its first `#[inline]` — and dropping one would compile a
 ///   program the source did not write.
+///
+/// `Applied` is the third answer for an attribute that decides nothing about the
+/// program and is *used* anyway: the one member of the `diagnostic` namespace that
+/// carries what a failed bound prints. It is reported rather than kept quiet —
+/// a diagnostic that changed text is a thing a reader should be able to find in
+/// the output — and it is not `Ignored`, whose own line would then claim the
+/// payload was read and not applied while it was.
 enum Verdict {
     Honoured,
     Ignored(&'static str),
+    Applied(&'static str),
     Refused(&'static str),
 }
 
@@ -6727,9 +6788,9 @@ fn classify(attr: &busty_syntax::Attr, shape: Shape<'_>) -> Verdict {
     if let Some(member) = path.strip_prefix("diagnostic::") {
         return match (member, shape) {
             ("on_unimplemented", Shape::Trait { params }) => match attr.on_unimplemented() {
-                Some(payload) if payload.placeholders_are_known(params) => Verdict::Ignored(
-                    "this build prints its own text for a failed trait bound, so the message it carries is read and not applied",
-                ),
+                Some(payload) if payload.placeholders_are_known(params) => {
+                    Verdict::Applied("the text it carries is what a failed bound on this trait prints")
+                }
                 Some(_) => Verdict::Refused(
                     "a payload whose `{…}` is not `Self` or one of this trait's own parameters",
                 ),
@@ -6965,6 +7026,16 @@ fn judge_attrs(
                 ),
             ),
             Verdict::Ignored(_) => {}
+            // The same one-line-per-reason rule: `serde_core` writes this on 21
+            // traits and one line says they print their own text.
+            Verdict::Applied(reason) if res.reported_attr_reasons.insert(reason) => diags.push(
+                busty_diag::Diagnostic::warning(
+                    None,
+                    span,
+                    format!("{} on {subject} is applied: {}", attr.describe(), reason),
+                ),
+            ),
+            Verdict::Applied(_) => {}
             Verdict::Refused(reason) => {
                 diags.error(
                     Code::UNSUPPORTED,
@@ -11894,6 +11965,7 @@ fn operator_trait(store: &mut Store, res: &mut Resolution, name: &str) -> Option
         prelude: false,
         builtin: true,
         auto: false,
+        on_unimplemented: None,
     });
     let param = |pname: &str, default: Option<Ty>| GenericParam {
         name: pname.to_owned(),
@@ -11979,6 +12051,7 @@ fn prelude_trait(store: &mut Store, res: &mut Resolution, path: &str) -> Option<
         prelude: true,
         builtin: false,
         auto: false,
+        on_unimplemented: None,
     });
     res.generics.push(def, Vec::new());
     Some(def)
@@ -12088,6 +12161,7 @@ fn register_trait(
             prelude: false,
             builtin: false,
             auto: false,
+            on_unimplemented: on_unimplemented_of(&tree.attrs),
         }),
     }
 
@@ -12204,6 +12278,7 @@ fn register_trait(
             prelude: false,
             builtin: false,
             auto: false,
+            on_unimplemented: on_unimplemented_of(&tree.attrs),
         }),
     }
 }

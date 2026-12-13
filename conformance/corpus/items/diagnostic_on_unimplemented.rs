@@ -6,13 +6,16 @@
 // writes on every trait it declares (through its `crate_root!()` macro, so the
 // refusal that stopped it pointed at a macro-generated line). It carries the text
 // a *failed bound* prints and decides nothing the program does, so it is accepted
-// here and said out loud: this build prints its own text for a failed bound, so the
-// payload is read, checked against the trait's parameters, and not applied.
+// here and said out loud: the payload is read, checked against the trait's
+// parameters, and applied at the failure site (`items/diagnostic_on_unimplemented_bound.rs`,
+// where a bound that does not hold prints it). Here every bound holds, so the only
+// thing that could show is nothing: the program prints `7 3`, exactly as rustc does.
 //
-// What is pinned is that the payload is READ, not merely tolerated: `message`
-// with `{Self}` and with a generic parameter (`{K}` on `Carrier`), a `label`, and
-// `note` written twice — the four options rustc's grammar has — and the program
-// runs to the same `7 3` rustc prints. A build that dropped the attribute as an
+// What is pinned is that the payload is READ, not merely tolerated, and that
+// carrying it decides no program: `message` with `{Self}` and with a generic
+// parameter (`{K}` on `Carrier`), a `label`, and `note` written twice — the four
+// options rustc's grammar has — and the program runs to the same `7 3` rustc
+// prints. A build that dropped the attribute as an
 // unknown name refused the crate at its declaration instead; the refusals that
 // stay are the two beside this case (an unknown member of the namespace, and a
 // payload outside that grammar).

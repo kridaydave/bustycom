@@ -4089,13 +4089,7 @@ impl<'a> Checker<'a> {
         let Some((arg, bound, bound_args)) = found else {
             return true;
         };
-        let trait_name = self.res.bound_name(bound, &bound_args, &params);
-        let arg_name = self.res.ty_name(arg);
-        self.diags.error(
-            Code::TRAIT_NOT_IMPLEMENTED,
-            span,
-            format!("the trait bound `{arg_name}: {trait_name}` is not satisfied"),
-        );
+        report_unmet_bound(self.res, self.diags, span, arg, bound, &bound_args, args, &params);
         false
     }
 
@@ -22452,13 +22446,7 @@ impl Finalize<'_> {
                 if !self.res.bound_holds_in(*arg, bound, bound_args, &args)
                     && bound_really_broken(self.res, self.store, *arg, bound)
                 {
-                    let trait_name = self.res.bound_name(bound, bound_args, &params);
-                    let arg_name = self.res.ty_name(*arg);
-                    self.diags.error(
-                        Code::TRAIT_NOT_IMPLEMENTED,
-                        span,
-                        format!("the trait bound `{arg_name}: {trait_name}` is not satisfied"),
-                    );
+                    report_unmet_bound(self.res, self.diags, span, *arg, bound, bound_args, &args, &params);
                     self.ok = false;
                 }
             }
@@ -23909,6 +23897,45 @@ mod tests {
         assert_eq!(trait_name(FmtKind::UpperExp), "UpperExp");
         assert_eq!(trait_name(FmtKind::Octal), "Octal");
     }
+}
+
+/// One unmet bound, as the diagnostic rustc's `E0277` carries: the trait
+/// declaration's own `#[diagnostic::on_unimplemented(…)]` text when it wrote one,
+/// and the generic sentence when it did not.
+///
+/// The three parts travel together — rustc puts `message` where this puts it,
+/// `label` under the span, and each `note` below the message — because a
+/// declaration that wrote `{Self}` and got only its message printed would be
+/// given two thirds of what it asked for, silently. `subst` is what the
+/// instantiation gave the item's parameters, which is how a placeholder naming one
+/// of them is spelled.
+fn report_unmet_bound(
+    res: &busty_resolve::Resolution,
+    diags: &mut Diags,
+    span: Span,
+    arg: Ty,
+    bound: DefId,
+    bound_args: &[Ty],
+    subst: &[Ty],
+    params: &[busty_resolve::GenericParam],
+) {
+    let arg_name = res.ty_name(arg);
+    let generic = || {
+        format!(
+            "the trait bound `{arg_name}: {}` is not satisfied",
+            res.bound_name(bound, bound_args, params)
+        )
+    };
+    let Some(text) = res.unimplemented_text(bound, &arg_name, bound_args, subst) else {
+        diags.error(Code::TRAIT_NOT_IMPLEMENTED, span, generic());
+        return;
+    };
+    let mut diag = busty_diag::Diagnostic::error(Code::TRAIT_NOT_IMPLEMENTED, span, text.message.unwrap_or_else(generic));
+    if let (Some(label), Some(primary)) = (text.label, diag.labels.first_mut()) {
+        primary.message = label;
+    }
+    diag.notes = text.notes;
+    diags.push(diag);
 }
 
 /// Whether a bound `broken_bounds` reported is really broken. `Copy` is answered

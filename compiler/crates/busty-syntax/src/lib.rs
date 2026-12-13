@@ -237,9 +237,9 @@ impl Attr {
     /// `message`, `label` and `note`, `message` and `label` at most once each and
     /// `note` as often as it likes, and at least one of the three.
     ///
-    /// The payload decides nothing on its own — it is the text a *failed bound*
-    /// prints — so what matters here is the difference between a payload this build
-    /// read and one it could not: a caller that accepted the second would be
+    /// The payload decides nothing about the program — it is the text a *failed
+    /// bound* prints — so what matters here is the difference between a payload this
+    /// build read and one it could not: a caller that accepted the second would be
     /// accepting a message it would later have to guess at. rustc's own reader is
     /// the grammar this one follows, and its `message = "…"` is decoded by the same
     /// string-literal rules every other literal in the crate gets.
@@ -308,6 +308,64 @@ impl OnUnimplemented {
             .chain(self.notes.iter())
             .map(String::as_str)
     }
+
+    /// The payload as the text a failed bound prints, with every `{name}` replaced
+    /// by what `name_of` says that name stands for at one instantiation.
+    ///
+    /// `None` when a placeholder is one this instantiation cannot name — a subject
+    /// still open, or an argument the instantiation never wrote — because a message
+    /// with `{…}` left in it is a message printed wrongly, and the caller's own
+    /// generic sentence is the honest fallback.
+    pub fn applied(&self, name_of: impl Fn(&str) -> Option<String>) -> Option<OnUnimplemented> {
+        Some(OnUnimplemented {
+            message: match self.message.as_deref() {
+                Some(text) => Some(fill_placeholders(text, &name_of)?),
+                None => None,
+            },
+            label: match self.label.as_deref() {
+                Some(text) => Some(fill_placeholders(text, &name_of)?),
+                None => None,
+            },
+            notes: self
+                .notes
+                .iter()
+                .map(|text| fill_placeholders(text, &name_of))
+                .collect::<Option<Vec<String>>>()?,
+        })
+    }
+}
+
+/// One payload string with its placeholders filled, or `None` when a `{name}` is
+/// one `name_of` cannot answer. The grammar is [`text_is_known`]'s: `{{` and `}}`
+/// are one literal brace each, and a `{name}` is a whole placeholder with nothing
+/// around it — a payload that reached here was validated against that grammar, and
+/// a string outside it is refused rather than filled halfway.
+fn fill_placeholders(text: &str, name_of: &impl Fn(&str) -> Option<String>) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(['{', '}']) {
+        out.push_str(&rest[..at]);
+        let bytes = &rest[at..];
+        let mut chars = bytes.chars();
+        match chars.next() {
+            Some('{') if chars.as_str().starts_with('{') => {
+                out.push('{');
+                rest = &chars.as_str()[1..];
+            }
+            Some('}') if chars.as_str().starts_with('}') => {
+                out.push('}');
+                rest = &chars.as_str()[1..];
+            }
+            Some('{') => {
+                let close = bytes.find('}')?;
+                out.push_str(&name_of(&bytes[1..close])?);
+                rest = &bytes[close + 1..];
+            }
+            _ => return None,
+        }
+    }
+    out.push_str(rest);
+    Some(out)
 }
 
 /// Whether one payload string interpolates only `Self` and `params`, and its braces
@@ -11636,6 +11694,36 @@ mod tests {
             let attr = t.attrs.get("diagnostic::on_unimplemented").expect("the attribute is carried");
             assert!(attr.on_unimplemented().is_none(), "{src} is not the grammar this attribute has");
         }
+    }
+
+    /// The payload is the text a failed bound prints, so it has to be filled: every
+    /// `{name}` stands for something at one instantiation, and a string left with a
+    /// brace in it is a message printed wrongly. `{{`/`}}` are the one literal brace
+    /// the grammar allows and survive as one; a placeholder the caller cannot name
+    /// answers `None` rather than a half-filled message.
+    #[test]
+    fn an_applied_payload_fills_every_placeholder_and_refuses_the_ones_it_cannot() {
+        let payload = OnUnimplemented {
+            message: Some("`{Self}` cannot carry a `{K}`".to_owned()),
+            label: Some("`{Self}` is not a carrier for `{K}`".to_owned()),
+            notes: vec!["a `{{literal}}` and `{Self}`".to_owned()],
+        };
+        let named = |name: &str| match name {
+            "Self" => Some("Slot".to_owned()),
+            "K" => Some("u8".to_owned()),
+            _ => None,
+        };
+        let applied = payload.applied(named).expect("every placeholder can be named");
+        assert_eq!(applied.message.as_deref(), Some("`Slot` cannot carry a `u8`"));
+        assert_eq!(applied.label.as_deref(), Some("`Slot` is not a carrier for `u8`"));
+        assert_eq!(applied.notes, vec!["a `{literal}` and `Slot`".to_owned()], "an escaped brace is one brace");
+
+        // A placeholder this instantiation cannot spell is `None`, never `{}` or the
+        // name itself: `{K}` survives in a message that printed nothing for it.
+        let open = |name: &str| (name == "Self").then(|| "Slot".to_owned());
+        assert!(payload.applied(open).is_none(), "`{{K}}` cannot be left unfilled");
+        let only_self = OnUnimplemented { message: Some("`{Self}` is not a carrier".to_owned()), ..OnUnimplemented::default() };
+        assert_eq!(only_self.applied(open).and_then(|text| text.message).as_deref(), Some("`Slot` is not a carrier"));
     }
 
     /// `#[cfg_attr]` writes attributes on the item when its predicate holds and
