@@ -1035,9 +1035,9 @@ pub mod std {
             /// answers this build's `&B` for the borrowed half and the owned
             /// half's view for the other. `B` is `str` in every use this
             /// build can lay out; the owned half carries a `String`.
-            pub struct Cow<B> {
+            pub struct Cow<B: ?Sized> {
                 owned_tag: bool,
-                borrowed: B,
+                borrowed: &B,
                 owned: String,
             }
 
@@ -1045,8 +1045,8 @@ pub mod std {
             // borrowed field's default is the one value no source body can
             // write for a bare `B`. The other constructors and views are the
             // checker's, on this type by name.
-            impl<B> Cow<B> {
-                pub fn Borrowed(value: B) -> Cow<B> {
+            impl<B: ?Sized> Cow<B> {
+                pub fn Borrowed(value: &B) -> Cow<B> {
                     Cow { owned_tag: false, borrowed: value, owned: String::new() }
                 }
 
@@ -1055,7 +1055,7 @@ pub mod std {
                 }
             }
 
-            fn __busty_cow_owned<B>(value: String) -> Cow<B> {
+            fn __busty_cow_owned<B: ?Sized>(value: String) -> Cow<B> {
                 loop {}
             }
         }

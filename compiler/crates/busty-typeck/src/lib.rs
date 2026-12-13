@@ -1777,6 +1777,28 @@ fn castable(from: Ty, to: Ty) -> bool {
     }
 }
 
+/// `Sized`: every type parameter promises one unless it is written `?Sized`, and
+/// the unsized type this build names is `str`. Binding `str` to a parameter that
+/// kept the default is rustc's E0277 at the call, and it is the reason
+/// `fn need<T>(x: &T)` cannot take a `&str` while `need<T: ?Sized>` can.
+fn unsized_argument<'p>(params: &'p [busty_resolve::GenericParam], args: &[Ty]) -> Option<&'p str> {
+    params
+        .iter()
+        .zip(args.iter())
+        .find(|(param, arg)| **arg == Ty::StrPointee && !param.markers.iter().any(|marker| marker == "?Sized"))
+        .map(|(param, _)| param.name.as_str())
+}
+
+fn report_unsized(diags: &mut Diags, span: Span, name: &str) {
+    diags.error(
+        Code::TRAIT_NOT_IMPLEMENTED,
+        span,
+        format!(
+            "the size for values of type `str` cannot be known at compilation time: `{name}` is `Sized` unless it is written `?Sized`, and `str` is not"
+        ),
+    );
+}
+
 /// The call-trait bounds an instantiation breaks, as a message and — when the
 /// failure is a closure whose own kind is too weak — the kind rustc names with its
 /// own code. Shared by the call site that checks a bound against the arguments it
@@ -3569,6 +3591,12 @@ impl<'a> Checker<'a> {
                     Ty::RefTo { pointee, mutable: mutability } if mutability == mutable => {
                         *self.store.pointees.get(pointee as usize)?
                     }
+                    // `&str` and `&mut str` are references to the unsized `str`, so
+                    // `fn need<T: ?Sized>(x: &T)` called with one binds `T = str`.
+                    // The mutability has to agree: `&mut str` does not satisfy a
+                    // `&T`, which is rustc's E0308.
+                    Ty::Str if !mutable => Ty::StrPointee,
+                    Ty::StrMut if mutable => Ty::StrPointee,
                     _ => return None,
                 };
                 match self.generic[var as usize].0 {
@@ -3941,7 +3969,7 @@ impl<'a> Checker<'a> {
                 if let Ty::RefTo { pointee, .. } = self.representative(ty) {
                     let pointee = self.store.pointee_of(pointee).map(|inner| self.representative(inner));
                     let converts = match (self.representative(expected), pointee) {
-                        (Ty::Str, Some(Ty::String)) => true,
+                        (Ty::Str | Ty::StrMut, Some(Ty::String)) => true,
                         (Ty::Slice { elem: want, mutable: false }, Some(Ty::Vec { elem: got })) => want == got,
                         _ => false,
                     };
@@ -4292,7 +4320,24 @@ impl<'a> Checker<'a> {
         true
     }
 
+    /// The parameter an unsized argument would bind to when it kept the `Sized`
+    /// default. [`unsized_argument`] has the rule; this is the report.
+    fn report_unsized_args(&mut self, template: DefId, args: &[Ty], span: Span) -> bool {
+        let params = self.res.params(template).to_vec();
+        let args: Vec<Ty> = args.iter().map(|arg| self.representative(*arg)).collect();
+        match unsized_argument(&params, &args) {
+            Some(name) => {
+                report_unsized(self.diags, span, name);
+                false
+            }
+            None => true,
+        }
+    }
+
     fn instantiate_checked(&mut self, template: DefId, args: &[Ty], span: Span) -> Option<DefId> {
+        if !self.report_unsized_args(template, args, span) {
+            return None;
+        }
         if !self.instantiation_bounds_hold(template, args, span) {
             return None;
         }
@@ -5110,6 +5155,14 @@ self.is_place(base)
                     return Ok(TStmt::Let { local: (self.locals.len() - 1) as LocalId, init: None });
                 };
                 let init = self.check_expr(init, declared)?;
+                // A `let` that writes a type is a coercion site: `let r: &mut str =
+                // &mut s` holds a `&mut str`, not the `&mut String` the initializer
+                // had. rustc reads the annotation as the binding's type, and so does
+                // this — the value is converted rather than stored as it was written.
+                let init = match declared {
+                    Some(want) => self.coerce(stmt.span, want, init)?,
+                    None => init,
+                };
                 let ty = match declared {
                     Some(_) => init.ty,
                     None => match self.representative(init.ty) {
@@ -5483,28 +5536,22 @@ self.is_place(base)
                 }
                 Some(Ty::Tuple(self.store.intern_tuple(&members)))
             }
-            // `&str` is two words — a pointer and a length — and its own type, not
-            // a reference to a sized pointee. `&mut str` has no write here.
+            // `&str` and `&mut str` are two words — a pointer and a length — and
+            // their own types, not references to a sized pointee.
             TySrc::Ref { mutable: false, of } if matches!(of.as_ref(), TySrc::Str) => Some(Ty::Str),
-            TySrc::Ref { mutable: true, of } if matches!(of.as_ref(), TySrc::Str) => {
-                refusal(self.diags, span, "a `&mut str`");
-                None
-            }
+            TySrc::Ref { mutable: true, of } if matches!(of.as_ref(), TySrc::Str) => Some(Ty::StrMut),
             TySrc::Int(int) => Some(Ty::Int(*int)),
             TySrc::Float(float) => Some(Ty::Float(*float)),
             TySrc::Bool => Some(Ty::Bool),
             TySrc::Char => Some(Ty::Char),
-            // A bare `str` names this build's fat text type — the two-word
-            // `{ptr, len}` a `&str` is — not an unsized `str` value: every
-            // place a bare `str` can be *written* is a generic argument
-            // (`Cow<str>`, `Vec<str>` by reference semantics) or behind a
-            // reference, and the fat pair is the only layout either needs.
-            // Refusing it here made `Cow<str>` unnameable even though its
-            // value shape (tag, borrowed pair, owned `String`) is fully
-            // laid out. A by-value `str` local still has no layout the
-            // checker would accept downstream — `size_of` answers the fat
-            // pair, which is what `Cow`'s field holds.
-            TySrc::Str => Some(Ty::Str),
+            // A bare `str` is the unsized string type itself. It is not a value —
+            // `let x: str` and `fn f(x: str)` are rustc's E0277 — so the places it
+            // survives are a generic argument (`Cow<str>`, `need::<str>`) and an
+            // impl's self type, and in both the reference round `&T`/`&'a B` is the
+            // two-word pair the layout needs. Naming it as its own type is what
+            // makes `T = str` the same fact as `&str`, instead of a second spelling
+            // of the reference.
+            TySrc::Str => Some(Ty::StrPointee),
             TySrc::Named(name) if name == "Self" => match self.self_ty {
                 Some(self_ty) => Some(self_ty),
                 None => {
@@ -6539,11 +6586,11 @@ self.is_place(base)
         // `Cow<str>`'s `Display` is its view's: `Cow::Borrowed(s)` prints `s`,
         // `Cow::Owned(s)` prints `s`'s text. The view is a `CowView` value,
         // shaped exactly like the `&str` it answers, so format that.
-        Ty::Adt(def) if !debug && builtins.cow.is_some_and(|cow| self.res.decompose(Ty::Adt(def)).is_some_and(|(template, args)| template == cow && args.len() == 1 && self.representative(args[0]) == Ty::Str)) => {
+        Ty::Adt(def) if !debug && builtins.cow.is_some_and(|cow| self.res.decompose(Ty::Adt(def)).is_some_and(|(template, args)| template == cow && args.len() == 1 && matches!(self.representative(args[0]), Ty::Str | Ty::StrPointee))) => {
             let view = TExpr { ty: Ty::Str, span: arg.span, kind: TExprKind::CowView { value: Box::new(arg) } };
             TFmtPart::Str(Box::new(view))
         }
-        Ty::App(app) if !debug && builtins.cow.is_some_and(|cow| self.res.decompose(Ty::App(app)).is_some_and(|(template, args)| template == cow && args.len() == 1 && self.representative(args[0]) == Ty::Str)) => {
+        Ty::App(app) if !debug && builtins.cow.is_some_and(|cow| self.res.decompose(Ty::App(app)).is_some_and(|(template, args)| template == cow && args.len() == 1 && matches!(self.representative(args[0]), Ty::Str | Ty::StrPointee))) => {
             let view = TExpr { ty: Ty::Str, span: arg.span, kind: TExprKind::CowView { value: Box::new(arg) } };
             TFmtPart::Str(Box::new(view))
         }
@@ -8700,6 +8747,18 @@ self.is_place(base)
                     kind: TExprKind::MakeSlice { place, mutable: want_mut, elem: want, len },
                 })
             }
+            // `&mut String` where a `&mut str` is wanted: rustc's `DerefMut`, the
+            // same two words the shared view reads, with a write allowed. A
+            // `&mut String` where a `&str` is wanted is the reborrow below.
+            (Ty::StrMut, Ty::RefTo { pointee, mutable: true }) => {
+                let text = self.store.pointee_of(pointee).map(|inner| self.representative(inner)) == Some(Ty::String);
+                match (text, self.text_view(span, found.clone())) {
+                    (true, Some(view)) => Ok(TExpr { ty: Ty::StrMut, ..view }),
+                    _ => Ok(found),
+                }
+            }
+            // A `&mut str` where a `&str` is wanted: the same two words, read only.
+            (Ty::Str, Ty::StrMut) => Ok(TExpr { ty: Ty::Str, ..found }),
             // A `&str` is the same two words a `&[u8]` slice is, so it passes where
             // a slice of bytes is wanted: `core::fmt`'s own `write_str` takes the
             // bytes, and a literal is source's way of writing them.
@@ -9888,14 +9947,20 @@ self.is_place(base)
     /// Whether a candidate applies to `ty`: its self type unifies with the receiver
     /// and its own parameters' bounds hold for the types they took.
     fn candidate_fits(&mut self, method: &busty_resolve::Method, ty: Ty, span: Span) -> bool {
+        // An impl written `for str` answers every way of holding a `str`: rustc's
+        // `impl` on the pointee is found by a `&str` receiver and by a `&mut str`
+        // one alike. Both sides are compared at the pointee, which is the type the
+        // impl is for.
+        let ty = self.str_pointee_of(ty);
         if method.impl_params.is_empty() {
             // An impl with no parameters is one type, and it applies to that type
             // and no other: `impl Show for Wrap<bool>` is not a candidate for a
             // `Wrap<i64>` receiver.
-            return self.unify(ty, method.self_ty).is_some();
+            return self.unify(ty, self.str_pointee_of(method.self_ty)).is_some();
         }
         let vars: Vec<Ty> = method.impl_params.iter().map(|_| self.fresh_generic(span)).collect();
         let expected = self.res.subst_shape(&mut *self.store, method.self_ty, &vars);
+        let expected = self.str_pointee_of(expected);
         if self.unify(ty, expected).is_none() {
             return false;
         }
@@ -9922,6 +9987,16 @@ self.is_place(base)
             }
         }
         false
+    }
+
+    /// The `str` a receiver's reference points at: `&str` and `&mut str` are one
+    /// type to an impl written `for str`, which is how rustc's `impl str` block is
+    /// reached through either reference.
+    fn str_pointee_of(&self, ty: Ty) -> Ty {
+        match self.representative(ty) {
+            Ty::Str | Ty::StrMut => Ty::StrPointee,
+            other => other,
+        }
     }
 
     /// Whether this type is a template named without its arguments — `Outer` rather
@@ -11450,7 +11525,27 @@ self.is_place(base)
             // of, and the two views a parser reads text with. `str` is a
             // primitive here and no impl declares these, so they are resolved
             // beside `len()` and a `Vec`'s methods.
-            Ty::Str => {
+            Ty::Str | Ty::StrMut => {
+                // `as_bytes_mut` is the one `str` method whose answer is mutable:
+                // rustc takes it only through a `&mut str` (a `&str` is E0596) and
+                // it is how a program writes a string's bytes in place. The value
+                // is the same pair `as_bytes` reads, with the type saying a write
+                // is allowed.
+                if let ("as_bytes_mut", 0) = (name, args.len()) {
+                    if !matches!(self.representative(receiver_expr.ty), Ty::StrMut) {
+                        self.diags.error(
+                            Code::BORROW_AS_MUTABLE,
+                            span,
+                            "cannot borrow as mutable: `as_bytes_mut` takes `&mut self` and this receiver is a `&str`".to_owned(),
+                        );
+                        return Err(());
+                    }
+                    return Ok(TExpr {
+                        ty: Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: true },
+                        span,
+                        kind: TExprKind::StrAsBytes(Box::new(receiver_expr)),
+                    });
+                }
                 if let ("as_bytes", 0) = (name, args.len()) {
                     return Ok(TExpr {
                         ty: Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false },
@@ -12571,6 +12666,34 @@ self.is_place(base)
                 busty_syntax::ReceiverKind::Ref => (receiver_expr, None),
                 busty_syntax::ReceiverKind::MutRef => {
                     if !mutable {
+                        self.diags.error(
+                            Code::BORROW_AS_MUTABLE,
+                            span,
+                            format!("cannot borrow the receiver as mutable, as it is behind a `&` reference"),
+                        );
+                        return Err(());
+                    }
+                    (receiver_expr, None)
+                }
+            },
+            // A `&str` / `&mut str` receiver is a reference like any other: the
+            // method's own `&self`/`&mut self` borrow is a reborrow through it, so
+            // nothing is written to the binding and it need not be `mut`.
+            Ty::Str | Ty::StrMut => match kind {
+                busty_syntax::ReceiverKind::Value => {
+                    self.diags.error(
+                        Code::MOVE_OUT_OF_REF,
+                        span,
+                        format!(
+                            "cannot move out of a reference in a call to `{name}`: `{}` is not `Copy`",
+                            self.shown(receiver_ty)
+                        ),
+                    );
+                    return Err(());
+                }
+                busty_syntax::ReceiverKind::Ref => (receiver_expr, None),
+                busty_syntax::ReceiverKind::MutRef => {
+                    if !matches!(receiver_ty, Ty::StrMut) {
                         self.diags.error(
                             Code::BORROW_AS_MUTABLE,
                             span,
@@ -14581,7 +14704,10 @@ self.is_place(base)
         if !matches!(name, "len" | "is_empty") {
             return None;
         }
-        if !matches!(self.representative(receiver_expr.ty), Ty::Array { .. } | Ty::Slice { .. } | Ty::Str | Ty::String) {
+        if !matches!(
+            self.representative(receiver_expr.ty),
+            Ty::Array { .. } | Ty::Slice { .. } | Ty::Str | Ty::StrMut | Ty::String
+        ) {
             return None;
         }
         let at = receiver_expr.span;
@@ -19821,7 +19947,10 @@ self.is_place(base)
         if name == "into_owned" && args.is_empty() {
             let cow = self.res.builtins.cow?;
             let (template, cargs) = self.res.decompose(self.representative(receiver_expr.ty))?;
-            if template != cow || cargs.len() != 1 || self.representative(cargs[0]) != Ty::Str {
+            if template != cow
+                || cargs.len() != 1
+                || !matches!(self.representative(cargs[0]), Ty::Str | Ty::StrPointee)
+            {
                 return None;
             }
             return Some(Ok(TExpr { ty: Ty::String, span, kind: TExprKind::CowIntoOwned(Box::new(receiver_expr)) }));
@@ -19834,7 +19963,7 @@ self.is_place(base)
         // than expecting an `Adt` def.
         let cow = self.res.builtins.cow?;
         let (template, cargs) = self.res.decompose(self.representative(receiver_expr.ty))?;
-        if template != cow || cargs.len() != 1 || self.representative(cargs[0]) != Ty::Str {
+        if template != cow || cargs.len() != 1 || !matches!(self.representative(cargs[0]), Ty::Str | Ty::StrPointee) {
             return None;
         }
         Some(Ok(TExpr {
@@ -23461,6 +23590,10 @@ impl Finalize<'_> {
                 None => Code::TRAIT_NOT_IMPLEMENTED,
             };
             self.diags.error(code, span, message);
+            self.ok = false;
+        }
+        if let Some(name) = unsized_argument(&params, &args) {
+            report_unsized(self.diags, span, name);
             self.ok = false;
         }
         for (param, arg) in params.iter().zip(args.iter()) {

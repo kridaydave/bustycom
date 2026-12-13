@@ -2000,6 +2000,13 @@ impl Resolution {
     /// The bound is what `implements` checks, so the second question is asked
     /// there.
     pub fn is_copy(&self, ty: Ty) -> bool {
+        // The text family shares one head, so the head cannot answer this: `&str` is
+        // a copyable pair, `&mut str` is a mutable borrow like any other, and the
+        // bare `str` is unsized — rustc's E0277 for `fn f<T: Copy>(x: &T)` given a
+        // `&str` is about the pointee, not the reference.
+        if matches!(ty, Ty::StrMut | Ty::StrPointee) {
+            return false;
+        }
         match self.head(ty) {
             Ty::Adt(def) => match self.builtin_trait_def("Copy") {
                 Some(copy_marker) => self.copies.contains(&def) && self.implements(ty, copy_marker),
@@ -2037,6 +2044,9 @@ impl Resolution {
     /// implementation a `derive` wrote, and everything else that is not an `Adt` —
     /// a number, a reference, a function pointer — is.
     pub fn copy_holds(&self, store: &Store, ty: Ty) -> bool {
+        if matches!(ty, Ty::StrMut | Ty::StrPointee) {
+            return false;
+        }
         match self.head(ty) {
             Ty::String | Ty::Vec { .. } => false,
             Ty::Adt(_) => self.is_copy(ty),
@@ -2263,7 +2273,10 @@ impl Resolution {
             // parameter, and a `Vec<u8>`'s element is written at the head. They
             // were "open" here, so `fn g<T: Copy>(x: T)` given a `String` skipped
             // the bound question altogether.
-            Ty::String | Ty::Str | Ty::Slice { .. } | Ty::Vec { .. } | Ty::Option { .. } | Ty::Array { .. } => true,
+            // `str` and its two references are concrete: a `&mut str` holds no
+            // parameter, so an obligation on one is decided now rather than left for
+            // an argument to settle — `need::<str>` under a `Copy` bound included.
+            Ty::String | Ty::Str | Ty::StrMut | Ty::StrPointee | Ty::Slice { .. } | Ty::Vec { .. } | Ty::Option { .. } | Ty::Array { .. } => true,
             Ty::Tuple(_) | Ty::RawPtr { .. } | Ty::OptRef { .. } => true,
             // The pointee's row lives in the store, which this method cannot read;
             // a reference to a container is settled as far as a bound is concerned,
@@ -2452,6 +2465,14 @@ impl Resolution {
                 // the pointee stayed `ParamRef` and every read of it was E0308
                 // "expected `&i32`, found `&{type parameter}`", which is what kept
                 // `RefCell`'s guard unusable.
+                // `&T` at `T = str` is the fat pair, and which of the two it is
+                // comes from the `&` this parameter was written with. It is the
+                // one argument a `reference_pointee` row cannot carry: that row is
+                // a thin one-word pointer.
+                Some(Ty::StrPointee) => match mutable {
+                    true => Ty::StrMut,
+                    false => Ty::Str,
+                },
                 Some(other) => match ElemTy::of(other) {
                     // A closed element — a number, a `bool`, a `char` — is the
                     // reference a written `&i32` resolves to, and an element
@@ -2561,6 +2582,11 @@ impl Resolution {
                 Some((def, _)) => Ty::Ref { def: *def, mutable },
                 None => ty,
             },
+            // A `str` method is declared on `str`, and both references to it find
+            // it: `&str` and `&mut str` are the two ways to hold the same pointee,
+            // so they share one head — otherwise an `impl Mk for str` would answer
+            // only the spelling its receiver happened to be registered under.
+            Ty::Str | Ty::StrMut => Ty::StrPointee,
             other => other,
         }
     }
@@ -2802,7 +2828,10 @@ impl Resolution {
     /// because the primitive is copyable, and nothing writes `impl Copy for u64` —
     /// and everything else is asked of the impls.
     fn bound_holds(&self, arg: Ty, bound: DefId) -> bool {
-        let marker = self.trait_of(bound).is_some_and(|decl| decl.builtin);
+        // The text family answers a marker by its spelling and not by its head, the
+        // same way `implements_args` does: `&str` is `Copy`, the bare `str` is not,
+        // and a `Copy` bound is the one thing that tells the two apart here.
+        let marker = self.trait_of(bound).is_some_and(|decl| decl.builtin && marker_on_text(&decl.name, arg));
         if marker && self.scalar(arg) {
             return true;
         }
@@ -2824,7 +2853,13 @@ impl Resolution {
                 | Ty::FloatVar(_)
                 | Ty::Unit
                 | Ty::Never
+                // The text family's head is the pointee `str`, and all three of its
+                // spellings arrive here: `&str`, `&mut str` and the bare `str` an
+                // `impl` or a generic argument names. Which marker each one takes is
+                // the reference's business, not the head's — `marker_on_text` says so.
                 | Ty::Str
+                | Ty::StrMut
+                | Ty::StrPointee
                 | Ty::Ref { mutable: false, .. }
                 | Ty::PrimRef { mutable: false, .. }
         )
@@ -3152,7 +3187,9 @@ impl Resolution {
         if args.is_empty()
             && self.scalar(ty)
             && self.trait_of(trait_def).is_some_and(|decl| {
-                decl.builtin && matches!(decl.name.as_str(), "Copy" | "Clone" | "Sized" | "Send" | "Sync" | "Unpin")
+                decl.builtin
+                    && matches!(decl.name.as_str(), "Copy" | "Clone" | "Sized" | "Send" | "Sync" | "Unpin")
+                    && marker_on_text(decl.name.as_str(), ty)
             })
         {
             return true;
@@ -3415,7 +3452,7 @@ impl Resolution {
         if bound_args.iter().any(|written| !self.closed_under(*written, subst)) {
             return true;
         }
-        let marker = self.trait_of(bound).is_some_and(|decl| decl.builtin);
+        let marker = self.trait_of(bound).is_some_and(|decl| decl.builtin && marker_on_text(&decl.name, arg));
         // The scalar shortcut answers a bare marker bound only: an applied
         // one (`T: Into<U>`, `T: AsRef<str>`) is a real question about the
         // argued types, and `implements_args` answers it below.
@@ -7596,7 +7633,7 @@ pub fn register(
                 // `trait Foo: 'static` promises a borrow this build does not track,
                 // so the bound is erased with the lifetime it names. A parenthesised
                 // call-trait bound is not a supertrait shape this build has.
-                BoundTree::Static | BoundTree::Lifetime(_) => continue,
+                BoundTree::Static | BoundTree::Lifetime(_) | BoundTree::Maybe(_) => continue,
                 BoundTree::Call { .. } => {
                     refusal(diags, t.name_span, "a supertrait that is not a trait this build declares");
                     continue;
@@ -8437,6 +8474,9 @@ enum FieldCopy {
 fn copyable_field(store: &Store, res: &Resolution, def: DefId, ty: Ty, args: &[Ty], params: &[GenericParam]) -> FieldCopy {
     match ty {
         Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Float(_) | Ty::Unit | Ty::Never | Ty::Str => FieldCopy::Copy,
+        // `&mut str` is a mutable borrow and `str` has no size to copy: rustc's
+        // marker bounds agree, and a `?Sized` field is refused before this.
+        Ty::StrMut | Ty::StrPointee => FieldCopy::NotCopy,
         Ty::Opaque(_) => FieldCopy::Unreadable("an opaque `impl Trait` type".to_owned()),
         Ty::Assoc(_) | Ty::AssocRef { .. } => FieldCopy::NotCopy,
         // A shared borrow is a value with no owner; a mutable one is not `Copy` in
@@ -8628,6 +8668,10 @@ fn reference_pointee(ty: Ty) -> bool {
             | Ty::RefTo { .. }
             | Ty::Slice { .. }
             | Ty::Str
+            | Ty::StrMut
+            // `str` is unsized, and the reference to it is the fat pair `Ty::Str`
+            // names — never a one-word `RefTo` row.
+            | Ty::StrPointee
             | Ty::Dyn { .. }
     )
 }
@@ -9341,6 +9385,10 @@ fn apply_bound(
         // an associated type `'static` is still walked (`is_static_ty`), because
         // there the promise is about a concrete binding rather than a parameter.
         BoundTree::Static | BoundTree::Lifetime(_) => {}
+        // `T: ?Sized`: a parameter is `Sized` unless this is written, and the one
+        // unsized type this build names is `str` — so the relaxation is recorded
+        // and the call that binds `T = str` reads it.
+        BoundTree::Maybe(name) => markers.push(format!("?{name}")),
         BoundTree::Unsupported(text) => {
             refusal(diags, span, text);
             return None;
@@ -11094,10 +11142,10 @@ fn ty_of(
         TySrc::Ref { mutable: false, of } if matches!(of.as_ref(), TySrc::Str) => {
             Some(Ty::Str)
         }
-        TySrc::Ref { mutable: true, of } if matches!(of.as_ref(), TySrc::Str) => {
-            refusal(diags, span, "a `&mut str`");
-            None
-        }
+        // `&mut str`: the two words `&str` is, with the right to write them. It is
+        // the shape `DerefMut` on a `String` answers, so a program that changes a
+        // string's bytes in place spells it here rather than being refused.
+        TySrc::Ref { mutable: true, of } if matches!(of.as_ref(), TySrc::Str) => Some(Ty::StrMut),
         TySrc::Ref { mutable, of } => match ty_of(store, res, module, of, scope, what, span, diags) {
             Some(Ty::Adt(def)) => Some(Ty::Ref { def, mutable: *mutable }),
             Some(Ty::Param(index)) => Some(Ty::ParamRef { index, mutable: *mutable }),
@@ -11110,10 +11158,7 @@ fn ty_of(
             // `&Self::Target` where the block bound `Target = str`: the reference is
             // the `&str` view itself, which is this build's spelling of the type.
             Some(Ty::Str) if !*mutable => Some(Ty::Str),
-            Some(Ty::Str) => {
-                refusal(diags, span, "a `&mut str`");
-                None
-            }
+            Some(Ty::Str) => Some(Ty::StrMut),
             Some(other) => match ElemTy::of(other) {
                 Some(elem) if !elem.is_open() => Some(Ty::PrimRef { elem, mutable: *mutable }),
                 // `&Vec<T>`, `&String`, `&Option<T>`, `&[u8; 4]`: a reference to a
@@ -11302,6 +11347,13 @@ fn referenced(store: &mut Store, arg: Ty, mutable: bool) -> Option<Ty> {
         Ty::App(id) => Ty::AppRef { app: id, mutable },
         Ty::Param(index) => Ty::ParamRef { index, mutable },
         Ty::Str => Ty::Str,
+        // `&T` / `&mut T` at `T = str`: the reference is the fat pair, and which
+        // of the two it is comes from the `&` the parameter was written with —
+        // this is what makes `fn need<T: ?Sized>(x: &T)` callable at `&str`.
+        Ty::StrPointee => match mutable {
+            true => Ty::StrMut,
+            false => Ty::Str,
+        },
         other => match ElemTy::of(other) {
             Some(elem) => Ty::PrimRef { elem, mutable },
             None if reference_pointee(other) => Ty::RefTo { pointee: store.intern_pointee(other), mutable },
@@ -12236,7 +12288,20 @@ const UNARY_TRAITS: &[(&str, &str)] = &[("Neg", "neg"), ("Not", "not")];
 /// the length — so the list is the whole of what a format argument can be that
 /// has no impl row of its own.
 fn builtin_format(ty: Ty) -> bool {
-    matches!(ty, Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Str | Ty::String)
+    matches!(ty, Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Str | Ty::String | Ty::StrPointee)
+}
+
+/// The marker bounds each spelling of the text family takes, since they all share
+/// one head (`str`) and one `scalar` answer. `&str` is a `Sized`, `Copy`, `Send`
+/// value. `&mut str` promises a size on the borrow itself and is neither `Copy` nor
+/// `Clone`, as no `&mut T` is. The bare `str` is unsized and copyable by nothing:
+/// `Sized` there is rustc's E0277 for `fn f<T>(x: &T)` given a `&str`.
+fn marker_on_text(marker: &str, ty: Ty) -> bool {
+    match ty {
+        Ty::StrMut => !matches!(marker, "Copy" | "Clone"),
+        Ty::StrPointee => !matches!(marker, "Copy" | "Clone" | "Sized"),
+        _ => true,
+    }
 }
 
 /// Whether rustc implements `From<from> for to` for two primitive types: the
@@ -12518,7 +12583,7 @@ fn register_trait(
         for bound in &assoc.bounds {
             match bound {
                 BoundTree::Static => static_bound = true,
-                BoundTree::Lifetime(_) => {}
+                BoundTree::Lifetime(_) | BoundTree::Maybe(_) => {}
                 // `type Buffer: Encode<Item = u8>`: a binding inside the bound on an
                 // associated type is one level further than a call settles, and is
                 // refused by name rather than accepted as the bare trait.
@@ -12899,7 +12964,12 @@ fn register_impl(
     // default (`trait Add<Rhs = Self>`) is written in the trait's own scope with
     // `Self` standing for this type: `impl Add for N` is `impl Add<N> for N`.
     let header_ty = match (&tree.self_ty, trait_def.is_some()) {
-        (TySrc::Str, true) => Some(Ty::Str),
+        // `impl Trait for str`: the impl is for `str` itself, and its methods'
+        // receivers are the two references to it — `&self` is `Ty::Str` and
+        // `&mut self` is `Ty::StrMut`, which `register_impl` reads from the
+        // receiver. Naming the reference here keyed the impl under one of the two
+        // and left the other spelling unable to find it.
+        (TySrc::Str, true) => Some(Ty::StrPointee),
         _ => ty_of(
             store,
             res,
@@ -13316,11 +13386,9 @@ fn register_impl(
                     // is refused by name — so an impl whose receiver is one could
                     // never be called, and the numbers below would give it a `&str`
                     // that its body cannot write through.
-                    (ReceiverKind::Ref, Ty::Str) => Ty::Str,
-                    (ReceiverKind::MutRef, Ty::Str) => {
-                        refusal(diags, f.name_span, "a `&mut str` receiver");
-                        return;
-                    }
+                    (ReceiverKind::Ref, Ty::Str) | (ReceiverKind::Ref, Ty::StrMut) | (ReceiverKind::Ref, Ty::StrPointee) => Ty::Str,
+                    (ReceiverKind::MutRef, Ty::StrPointee) => Ty::StrMut,
+                    (ReceiverKind::MutRef, Ty::Str) | (ReceiverKind::MutRef, Ty::StrMut) => Ty::StrMut,
                     // `impl<K: Kernel> Carrier<K> for u64` with `fn carry(&self)`:
                     // a borrow of a number, a `bool`, a `char` or a tuple is the
                     // address of the value, which is what `&0` already is here

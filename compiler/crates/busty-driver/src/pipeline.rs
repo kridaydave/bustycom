@@ -5620,7 +5620,9 @@ fn compact_bounds(bounds: &mut Vec<busty_syntax::BoundTree>) {
     bounds.shrink_to_fit();
     for bound in bounds.iter_mut() {
         match bound {
-            busty_syntax::BoundTree::Trait(name) | busty_syntax::BoundTree::Lifetime(name) => {
+            busty_syntax::BoundTree::Trait(name)
+            | busty_syntax::BoundTree::Lifetime(name)
+            | busty_syntax::BoundTree::Maybe(name) => {
                 name.shrink_to_fit();
             }
             busty_syntax::BoundTree::Call { name, params, ret } => {

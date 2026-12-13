@@ -1,14 +1,11 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = "3\n"
 // exit = 0
-//
-// A `&mut self` receiver on `str`. rustc accepts the impl and the call through a
-// `&mut str`, but no `&mut str` value exists in this build — a parameter of that
-// type, an ascription and a call argument are each refused by name — so an impl
-// whose receiver is one could never be called. Refused where the receiver is
-// written, rather than registered and then unusable at every call site.
 // ---
+// A `&mut self` receiver on `str`, called through a `&mut str`. `&mut str` is a
+// type this build has now — the two words `&str` is, with the right to write them
+// — so the impl is registered on `str` and both references to it find it. This
+// case was a by-name refusal until the `str` pointee was modelled.
 trait Mk {
     fn mk(&mut self) -> usize;
 }
