@@ -74,6 +74,9 @@ pub enum MetaTy {
     Primitive(String),
     /// `&str`, in both moods: `str` never appears bare.
     Str,
+    /// `String`: an owned buffer, spelled so a `Vec<String>` in a public
+    /// signature crosses a crate boundary as itself.
+    String,
     Slice { elem: Box<MetaTy>, mutable: bool },
     Array { elem: Box<MetaTy>, len: u64 },
     Vec { elem: Box<MetaTy> },
@@ -94,6 +97,7 @@ impl MetaTy {
             MetaTy::Char => "char".to_owned(),
             MetaTy::Primitive(name) => name.clone(),
             MetaTy::Str => "str".to_owned(),
+            MetaTy::String => "String".to_owned(),
             MetaTy::Slice { elem, mutable: false } => format!("[{}]", elem.encode()),
             MetaTy::Slice { elem, mutable: true } => format!("[mut {}]", elem.encode()),
             MetaTy::Array { elem, len } => format!("[{};{len}]", elem.encode()),
@@ -118,6 +122,7 @@ fn decode_ty(text: &str) -> Option<MetaTy> {
         "bool" => Some(MetaTy::Bool),
         "char" => Some(MetaTy::Char),
         "str" => Some(MetaTy::Str),
+        "String" => Some(MetaTy::String),
         "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize"
         | "f32" | "f64" => Some(MetaTy::Primitive(text.to_owned())),
         _ => {

@@ -544,7 +544,7 @@ jobs:
           while [ "$attempt" -le "$attempts" ]; do
             echo "attempt $attempt/$attempts: apt-get install llvm-23-dev"
             scoped install -y --no-install-recommends \
-              llvm-23-dev libpolly-23-dev libzstd-dev zlib1g-dev && break
+              llvm-23-dev libpolly-23-dev libzstd-dev zlib1g-dev valgrind && break
             attempt=$((attempt + 1))
             sleep $((attempt * 5))
           done
@@ -555,7 +555,7 @@ jobs:
           # `llvm-sys 231` looks for `llvm-config` on `PATH`, and the package
           # installs `llvm-config-23`, so the 23 binary is what the name resolves to.
           sudo ln -sfn /usr/lib/llvm-23/bin/llvm-config /usr/local/bin/llvm-config
-          dpkg-query -W -f='${Package} ${Version}\n' llvm-23-dev libpolly-23-dev
+          dpkg-query -W -f='${Package} ${Version}\n' llvm-23-dev libpolly-23-dev valgrind
           command -v llvm-config
           llvm-config --version
 
@@ -1034,6 +1034,17 @@ jobs:
           python3 scripts/check_derived.py --simulate --text
           python3 scripts/check_derived.py --simulate --legacy 2>&1 | tee /tmp/legacy.txt || true
           grep -q 'conflicted in' /tmp/legacy.txt
+
+      - name: Install valgrind, which one test reads the allocator with
+        # `vec_string_release` reads valgrind's own accounting rather than a
+        # program's stdout, because a `Vec<String>` whose elements are never
+        # released prints exactly the bytes rustc prints. The test requires the
+        # tool instead of skipping when it is absent — a check that cannot be
+        # required is not a gate — so this lane installs it.
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends valgrind
+          command -v valgrind
 
       - name: The gate, three lanes at once
         # Each lane writes its own log, so a failure is readable and the other two
