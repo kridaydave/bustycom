@@ -1042,13 +1042,19 @@ fn item_rows_are_named_the_way_rustdoc_names_them() {
 /// lint (`conformance/corpus/README.md`). Answering `ok` here would be a verdict
 /// about a program rustc never built.
 ///
-/// Allowing the lint moves the failure in rustc rather than removing it: the fence
-/// then compiles and the binary panics when it runs, exit 101, so the fence is
-/// still FAILED. This build honours `-A unconditional_panic` on the command line
-/// the same way (the trap has no message and status 132 rather than 101) and its
-/// crate attributes carry no lint levels, so `#![allow(unconditional_panic)]` at a
-/// fence's top leaves the refusal standing. The fence fails either way, which is
-/// the half a doctest verdict reads.
+/// Two neighbouring facts, so the next reader does not take this pin for more than
+/// it holds. **The lint is not reachable from a fence's attribute at all**: an inner
+/// attribute written in a snippet is a parse refusal here — `#![allow(..)]` alone,
+/// with no division in the fence, is `BUSTY002: expected square brackets` — and the
+/// stage refuses `-A` on its line outright (`-A` is "not a flag this doc-test stage
+/// understands", exit 2), because a flag that can change what a snippet means has
+/// to take effect or be named. So the two stages cannot be compared
+/// through that path: allowing the lint is a *compiler-level* observation, where
+/// rustc downgrades the error to a panic (exit 101, with a message) and this build
+/// traps with an illegal instruction (status 132, no message). Both fail, which is
+/// what this test holds. A crate-level `#![allow]` is accepted and emits nothing
+/// (measured on a file, where `1 / 0` is still `BUSTY003`), so a stage that hoists a
+/// fence's attributes — #473 — reaches the same refusal rather than a downgrade.
 #[test]
 fn a_fence_that_divides_by_zero_fails_in_both_stages() {
     let dir = scratch("doctest-divide-by-zero");
