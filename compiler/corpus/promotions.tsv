@@ -18,5 +18,6 @@ conformance/corpus/fmt/inline_arg_width.rs	now_passes
 conformance/corpus/fmt/int_exp_refused.rs	now_passes
 conformance/corpus/arrays/len_if_self_cond.rs	now_passes
 conformance/corpus/fmt/char_width_refused.rs	now_passes
+conformance/corpus/fmt/debug_hex_refused.rs	now_passes
 conformance/corpus/str/impl_receiver_mut_str.rs	now_passes
 conformance/corpus/string/ref_mut_str_call.rs	now_passes

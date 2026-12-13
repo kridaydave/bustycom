@@ -496,6 +496,11 @@ pub enum Intrinsic {
     /// The element's address at the `i`th position in front-to-back order, or
     /// null past the end.
     DequeAt,
+    /// `busty_fmt_char_debug`: a `char`'s quoted, escaped `Debug`, through the
+    /// formatter — the shape a payload writes (`Some('a')`, `['a', '\n']`), where
+    /// there is no placeholder to carry a spec record. Appended last so no
+    /// existing id moves.
+    WriteCharDebug,
 }
 
 impl Intrinsic {
