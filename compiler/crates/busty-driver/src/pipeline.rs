@@ -5871,7 +5871,8 @@ fn prelude_words() -> &'static std::collections::HashSet<&'static str> {
     static WORDS: std::sync::OnceLock<std::collections::HashSet<&'static str>> = std::sync::OnceLock::new();
     WORDS.get_or_init(|| {
         let mut words = std::collections::HashSet::new();
-        for source in [CORE_PRELUDE, crate::prelude::SOURCE] {
+        let surface = std::iter::once(CORE_PRELUDE).chain(crate::prelude::every_fragment());
+        for source in surface {
             let bytes = source.as_bytes();
             let mut index = 0;
             while index < bytes.len() {

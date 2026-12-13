@@ -32,7 +32,17 @@ pub const FILE_NAME: &str = "<std>";
 
 /// The prelude's source. Every item is `pub`: a program reaches them through
 /// `use std::…`, exactly as it reaches the real library's.
-pub const SOURCE: &str = r#"
+/// The standard-library surface this build declares, as fragments the splice can
+/// leave out.
+///
+/// A fragment's first field is the module it holds when the crate may not need it
+/// (`path`, `sync`, `ffi`, ...) and the empty string when every crate needs it. The
+/// text is the same text one string used to hold: joined in this order it is the
+/// surface this build shipped before the split, so a fragment boundary is a place
+/// the splice may cut, never a change of what a crate sees.
+const FRAGMENTS: &[(&str, &str)] = &[
+    // always
+    ("", r#"
 pub mod std {
     // The `core::fmt` floor is its own synthesised source; a program reaches it
     // through `std::fmt` exactly as it reaches rustc's.
@@ -115,7 +125,9 @@ pub mod std {
     /// declares `unreachable_unchecked`.
     pub use crate::core::hint;
 
-    pub mod sync {
+"#),
+    // sync
+    ("sync", r#"    pub mod sync {
         pub mod atomic {
             pub use crate::std::result::Result;
 
@@ -621,7 +633,9 @@ pub mod std {
     /// `BorrowError`/`BorrowMutError` are one byte where rustc's are zero-sized: a
     /// zero-sized payload in a `Result` is a shape this build refuses, and nothing
     /// in a program can observe the difference (both are matched as `Err(_)`).
-    pub mod cell {
+"#),
+    // cell
+    ("cell", r#"    pub mod cell {
         pub struct Cell<T> {
             value: T,
         }
@@ -751,7 +765,9 @@ pub mod std {
     }
 
 
-    pub mod result {
+"#),
+    // always
+    ("", r#"    pub mod result {
         pub enum Result<T, E> {
             Ok(T),
             Err(E),
@@ -802,7 +818,9 @@ pub mod std {
         }
     }
 
-    pub mod collections {
+"#),
+    // collections
+    ("collections", r#"    pub mod collections {
         // rustc keeps its default hasher here, so a program that wants one names
         // this path; the type is this build's one `Hasher`, FNV-1a.
         pub mod hash_map {
@@ -848,7 +866,9 @@ pub mod std {
         }
     }
 
-    pub mod alloc {
+"#),
+    // always
+    ("", r#"    pub mod alloc {
         /// `std::alloc::Layout`: rustc declares it in `core::alloc` and re-exports
         /// it here and in `alloc::alloc`; this build declares it once, beside the
         /// allocator that allocates with it, so the three paths are one type.
@@ -906,7 +926,9 @@ pub mod std {
         pub use crate::__busty_alloc_crate::string::ToString;
     }
 
-    pub mod io {
+"#),
+    // io
+    ("io", r#"    pub mod io {
         /// `std::io::Result<T>`: the `Result` this module's functions return, with
         /// the io `Error` fixed as its error type. rustc models it as a public type
         /// alias exactly here, so a signature writes `std::io::Result<()>` and names
@@ -1038,7 +1060,9 @@ pub mod std {
         }
     }
 
-    pub mod fs {
+"#),
+    // fs
+    ("fs", r#"    pub mod fs {
         use crate::std::io::Error;
         use crate::std::io::Read;
         use crate::std::io::Seek;
@@ -1177,7 +1201,9 @@ pub mod std {
         }
     }
 
-    pub mod env {
+"#),
+    // env
+    ("env", r#"    pub mod env {
         use crate::core::fmt;
         use crate::core::fmt::Debug;
         use crate::core::fmt::Display;
@@ -1284,7 +1310,9 @@ pub mod std {
         }
     }
 
-    pub mod ffi {
+"#),
+    // ffi
+    ("ffi", r#"    pub mod ffi {
         use crate::core::fmt;
         use crate::core::fmt::Debug;
         use crate::core::fmt::Display;
@@ -1496,7 +1524,9 @@ pub mod std {
         }
     }
 
-    pub mod path {
+"#),
+    // path
+    ("path", r#"    pub mod path {
         use crate::core::fmt;
         use crate::core::fmt::Debug;
         use crate::core::fmt::Display;
@@ -1888,7 +1918,9 @@ pub mod std {
         }
     }
 
-    pub mod str {
+"#),
+    // always
+    ("", r#"    pub mod str {
         // The trait `str::FromStr` is the floor's; `String` implements it, and a
         // crate that imports the trait by name is how it reaches `parse`.
         pub use crate::core::str::{CharIndices, Chars, FromStr, ParseError, PeekableCharIndices, PeekableChars};
@@ -1950,7 +1982,9 @@ pub mod std {
         }
     }
 
-    pub mod process {
+"#),
+    // process
+    ("process", r#"    pub mod process {
         use crate::std::ffi::OsString;
         use crate::std::io::Error;
         use crate::std::result::Result;
@@ -2120,7 +2154,46 @@ pub mod std {
         }
     }
 }
-"#;
+"#),
+];
+
+/// Every module a crate may reach without needing: the nine `std` modules this
+/// build declares that a program which never names them pays nothing for.
+pub const DEMANDED: [&str; 9] = ["sync", "cell", "collections", "io", "fs", "env", "ffi", "path", "process"];
+
+/// Write the surface one crate sees into `into`: every fragment every crate needs,
+/// plus the ones the crate was found to reach.
+///
+/// Built in place rather than returned, because the source map is where the text
+/// ends up: assembling an owned string and adding it copied the surface twice at
+/// once and took the peak *up* by 150 kB, which is the whole point of the split
+/// spent in the wrong direction.
+pub fn splice_text(into: &mut String, demanded: &[&str]) {
+    into.reserve(SOURCE_BYTES);
+    for (name, body) in FRAGMENTS {
+        if name.is_empty() || demanded.contains(name) {
+            into.push_str(body);
+        }
+    }
+}
+
+/// The same text as a value, for a caller that has no map to write into.
+pub fn source(demanded: &[&str]) -> String {
+    let mut text = String::new();
+    splice_text(&mut text, demanded);
+    text
+}
+
+/// Every fragment's text, whatever a crate needs: the word list a program's
+/// identifiers are matched against must not depend on the demand set, because a
+/// name this build declares is a name a program is allowed to write.
+pub fn every_fragment() -> impl Iterator<Item = &'static str> {
+    FRAGMENTS.iter().map(|(_, body)| *body)
+}
+
+/// The whole surface's length, which is what every crate paid before the split.
+pub const SOURCE_BYTES: usize = 75227;
+
 
 /// Parse the prelude and put it in front of the crate root's items.
 ///
@@ -2133,11 +2206,18 @@ pub fn splice(
     diags: &mut Diags,
     items: &mut Vec<ItemTree>,
 ) -> Option<busty_span::FileId> {
-    let Some(file) = sources.add(FILE_NAME, SOURCE) else {
+    // Every module, for now: the demand set is the next landing's job, and this one
+    // changes only where the text comes from. The assembled copy is dropped as soon
+    // as the source map holds it, so a crate's peak is the map's text and not two
+    // copies of the surface.
+    let Some(file) = sources.add(FILE_NAME, "") else {
         diags.error(busty_diag::Code::UNSUPPORTED, busty_span::Span::DUMMY, "more than 65,535 source files");
         return None;
     };
-    let ParsedFile { items: mut declared, .. } = match frontend.parse_file(file, SOURCE, diags) {
+    let Some(held) = sources.get_mut(file) else { return None };
+    splice_text(&mut held.src, &DEMANDED);
+    let Some(text) = sources.get(file).map(|held| held.src.as_str()) else { return None };
+    let ParsedFile { items: mut declared, .. } = match frontend.parse_file(file, text, diags) {
         Some(parsed) => parsed,
         None => return None,
     };
