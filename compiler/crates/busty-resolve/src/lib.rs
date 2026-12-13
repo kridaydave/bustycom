@@ -10462,8 +10462,13 @@ fn len_path_value(
                             // read with its impls, after this pass: the field is
                             // reported by the retry that runs once they are, which
                             // is the same road a field naming a `const` below it
-                            // takes.
-                            return Err(LenMiss::Waiting);
+                            // takes. A `Self` with no type in hand is not that
+                            // case — there is nothing to retry against, and
+                            // waiting would leave the reader with an internal
+                            // invariant instead of the refusal it can read.
+                            if !matches!(owner, Ty::Unit) {
+                                return Err(LenMiss::Waiting);
+                            }
                         }
                     }
                     return Err(LenMiss::Refused(format!(
