@@ -7858,11 +7858,41 @@ self.is_place(base)
             _ => self.check_expr(right, None)?,
         };
         let right_ty = self.representative(right.ty);
+        // A literal nothing has constrained yet falls back to `i32`, which is rustc's
+        // rule and the reason `M { v: 1 } + 2` beside `Add<u8>` and `Add<i64>` is
+        // `E0277: cannot add i32 to M` rather than a silent pick of whichever impl
+        // was declared first: two impls leave the operand open, and an open integer
+        // is an `i32`. One impl is not this question — its own parameter settles the
+        // literal (`Add<u8>` alone makes `2` a `u8`, which rustc accepts) — so the
+        // fallback is asked only where the operand decides.
+        let operand_ty = match right_ty {
+            Ty::IntVar(_) if by_operand => Ty::Int(IntTy::I32),
+            other => other,
+        };
         // The operand is known now, so the impl is: `m + 2i64` on a type with an
         // `Add<u8>` and an `Add<i64>` answers the second one's method and `Output`,
         // in either declaration order.
         let dispatched = if by_operand {
-            self.operator_dispatch_by_operand(op, left_ty, right_ty).or(dispatched)
+            match self.operator_dispatch_by_operand(op, left_ty, operand_ty) {
+                Some(found) => Some(found),
+                // The fallback named a right-hand type the crate does not implement:
+                // rustc's `E0277` on a program it refuses, never a picked impl.
+                None if operand_ty != right_ty => {
+                    let (trait_name, _) = Self::operator_trait_of(op).unwrap_or(("", ""));
+                    self.diags.error(
+                        Code::BAD_OPERATOR_OPERAND,
+                        span,
+                        format!(
+                            "binary operation `{}` cannot be applied to `{}`: an unsuffixed integer operand falls back to `i32`, and `{}` has no `{trait_name}<i32>` impl (write the operand's type, e.g. `2i64`)",
+                            op.symbol(),
+                            self.shown(left_ty),
+                            self.shown(left_ty),
+                        ),
+                    );
+                    return Err(());
+                }
+                None => dispatched,
+            }
         } else {
             dispatched
         };
