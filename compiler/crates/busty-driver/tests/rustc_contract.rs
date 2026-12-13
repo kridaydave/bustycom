@@ -358,6 +358,111 @@ fn dash_o_names_the_object_and_the_dep_info() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `--emit=obj -o` names one object for the crate, and this compiler's objects
+/// are one per item: every item has to reach that one file. It used to write
+/// each item's object to the same path, so the file carried only the last
+/// item's symbols and a link of it was missing every other item's code.
+///
+/// The comparison is the symbol sets, not the bytes: the compilers mangle
+/// differently, and rustc monomorphises `std` into the object where this build
+/// links an archive, so the two files can never be equal. What both must do is
+/// answer with a symbol for each item of the source, and the object must link.
+#[test]
+fn dash_o_over_a_multi_item_crate_holds_every_item_like_rustc() {
+    let dir = scratch("dash-o-many");
+    let source = "fn alpha() -> u64 { 1 }\n\
+                  fn beta() -> u64 { 2 }\n\
+                  fn gamma() -> u64 { 3 }\n\n\
+                  fn main() {\n    let sum = alpha() + beta() + gamma();\n    let _ = sum;\n}\n";
+    std::fs::write(dir.join("m.rs"), source).expect("a source file");
+
+    // rustc's answer to the same command: one object, an item in it each.
+    let rustc_object = Command::new("rustc")
+        .current_dir(&dir)
+        .args(["--crate-name", "m", "--edition=2024", "--emit=obj", "-o", "rustc.o", "m.rs"])
+        .output()
+        .expect("rustc runs");
+    assert_eq!(
+        rustc_object.status.code(),
+        Some(0),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&rustc_object.stderr)
+    );
+    let rustc_symbols = defined_functions(&dir.join("rustc.o"));
+    for item in ["alpha", "beta", "gamma"] {
+        assert!(
+            rustc_symbols.iter().any(|sym| sym.contains(item)),
+            "rustc's one object has no `{item}`: {rustc_symbols:?}"
+        );
+    }
+
+    let merged = Command::new(bustc())
+        .current_dir(&dir)
+        .args(["--crate-name", "m", "--edition=2024", "--emit=obj", "-o", "named.o", "m.rs"])
+        .output()
+        .expect("bustc runs");
+    assert_eq!(merged.status.code(), Some(0), "stderr:\n{}", String::from_utf8_lossy(&merged.stderr));
+    let named = dir.join("named.o");
+    assert!(named.is_file(), "`-o named.o` wrote no such object");
+
+    // One defined function per item beside the entry point. Before the merge the
+    // same command left exactly one, the last item's — the defect this pins.
+    let symbols = defined_functions(&named);
+    assert_eq!(
+        symbols.iter().filter(|sym| sym.as_str() == "main").count(),
+        1,
+        "the entry point is in the one object: {symbols:?}"
+    );
+    assert_eq!(
+        symbols.iter().filter(|sym| sym.starts_with("busty_m_")).count(),
+        3,
+        "one defined function per item beside `main`: {symbols:?}"
+    );
+
+    // The object is whole: every call `main` makes resolves inside it.
+    let exe = dir.join("prog");
+    let linked = Command::new("cc").current_dir(&dir).arg("named.o").arg("-o").arg(&exe).arg("-lm").output();
+    let linked = linked.expect("cc runs");
+    assert!(
+        linked.status.success(),
+        "the merged object does not link: {}",
+        String::from_utf8_lossy(&linked.stderr)
+    );
+    assert_eq!(Command::new(&exe).status().expect("the program runs").code(), Some(0));
+
+    // The per-item objects it was merged from are scratch, not artifacts.
+    let leftovers: Vec<String> = std::fs::read_dir(&dir)
+        .expect("the scratch directory lists")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".busty-one-object-"))
+        .collect();
+    assert!(leftovers.is_empty(), "the merge left its inputs behind: {leftovers:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The defined functions of an object, by `nm`, which is how a reader checks what
+/// a compiler put in one. `T` is `.text`, `t` is a local one.
+fn defined_functions(object: &Path) -> Vec<String> {
+    let output = Command::new("nm").arg("--defined-only").arg(object).output().expect("nm runs");
+    assert!(output.status.success(), "nm refused {}: {}", object.display(), String::from_utf8_lossy(&output.stderr));
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            // `nm` prints `<value> <kind> <name>`; a name of `.text` is the
+            // section symbol, which is a place rather than a function.
+            let mut fields = line.split_whitespace();
+            let _value = fields.next()?;
+            match fields.next()? {
+                "T" | "t" => fields.next().map(str::to_owned),
+                _ => None,
+            }
+        })
+        .filter(|name| !name.starts_with('.'))
+        .collect()
+}
+
 /// Two functions of one name is rustc's `E0428`, and the body lists it among the
 /// refusals this build names: nothing tested the claim until the round-7 review
 /// went looking for the code.
@@ -815,5 +920,100 @@ fn include_str_refuses_non_utf8() {
     assert!(text.contains("BUSTY002"), "refused by name (BUSTY002): {text}");
     assert!(text.contains("bad.txt"), "the refusal names the file it read: {text}");
     assert!(text.contains("not valid UTF-8"), "the reason names the encoding: {text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `--emit` kinds this build does not write are refused by name, exit 1, and
+/// write nothing: an artifact a build asked for and did not get is worse than a
+/// build that stops. The four kinds rustc plans and this compiler does not are
+/// each asked for alone and inside a comma-joined set — the set is where a
+/// refusal that named the whole spec instead of the offending kind hid.
+#[test]
+fn emit_kinds_this_build_does_not_produce_are_refused_by_name() {
+    let dir = scratch("emit-kinds");
+    let source = dir.join("e.rs");
+    std::fs::write(&source, "fn main() {\n    println!(\"ok\");\n}\n").expect("a source file");
+    let asked = [
+        ("--emit=asm", "asm"),
+        ("--emit=llvm-ir", "llvm-ir"),
+        ("--emit=llvm-bc", "llvm-bc"),
+        ("--emit=link,llvm-ir", "llvm-ir"),
+        ("--emit=", ""),
+    ];
+    for (index, (flag, kind)) in asked.iter().enumerate() {
+        let out_dir = dir.join(format!("case-{index}"));
+        std::fs::create_dir_all(&out_dir).expect("a per-case scratch directory");
+        let out = Command::new(bustc())
+            .args(["--crate-name", "e", "--edition=2024", "--crate-type", "bin", flag])
+            .args(["--error-format=json", "--out-dir"])
+            .arg(&out_dir)
+            .arg(&source)
+            .output()
+            .expect("bustc runs");
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{flag} exits 1: {text}");
+        assert!(text.contains("\"code\":{\"code\":\"BUSTY002\""), "{flag}: refused by code: {text}");
+        let named = if kind.is_empty() {
+            "unknown emit kind: ``".to_owned()
+        } else {
+            format!("`--emit={kind}`")
+        };
+        assert!(text.contains(&named), "{flag} names the kind it cannot produce: {text}");
+        let wrote: Vec<String> = std::fs::read_dir(&out_dir)
+            .expect("the scratch directory reads")
+            .map(|entry| entry.expect("a directory entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(wrote.is_empty(), "{flag} wrote {wrote:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A call's result is unified with the caller's expectation **before** its arguments
+/// are checked, which is rustc's order and the only one that settles a parameter the
+/// arguments cannot name.
+///
+/// Measured on rustc 1.99: `let s: String = id("x".into())` builds, because the
+/// `String` on the left reaches `id`'s `T` and so reaches the argument. Reading the
+/// arguments first checks `"x".into()` against an open variable and refuses it with
+/// E0599 — a refusal of a program rustc builds. The mismatch a *wrong* expectation
+/// makes is still rustc's E0308 at the binding.
+#[test]
+fn a_callers_expectation_settles_the_callee_parameter() {
+    let dir = scratch("into-hint");
+    let build = |name: &str, source: &str| {
+        std::fs::write(dir.join(format!("{name}.rs")), source).expect("a source file");
+        let output = Command::new(bustc())
+            .current_dir(&dir)
+            .args(["--crate-name", name, "--edition=2024", "--crate-type", "bin", "--emit=link", "-o"])
+            .arg(name)
+            .arg(format!("{name}.rs"))
+            .output()
+            .expect("bustc runs");
+        (output.status.code(), String::from_utf8_lossy(&output.stderr).into_owned())
+    };
+
+    let (code, text) = build(
+        "identity",
+        "fn id<T>(value: T) -> T {\n    value\n}\n\nfn main() {\n    let text: String = id(\"x\".into());\n    println!(\"[{}]\", text);\n}\n",
+    );
+    assert_eq!(code, Some(0), "rustc builds `id(\"x\".into())` at a `String`: {text}");
+    let ran = Command::new(dir.join("identity")).output().expect("the produced binary runs");
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), "[x]\n");
+
+    // The same through a bounded parameter, a struct field, an `Option` payload and a
+    // `Result` payload: one rule, five positions.
+    let (code, text) = build(
+        "positions",
+        "fn wide<T: From<u8>>(value: T) -> T {\n    value\n}\n\nstruct Wrap {\n    value: u16,\n}\n\nfn main() {\n    let n: u16 = wide(1u8.into());\n    let w = Wrap { value: 1u8.into() };\n    let o: Option<u16> = Some(1u8.into());\n    let r: Result<(), String> = Err(\"bad\".into());\n    println!(\"{} {} {} {}\", n, w.value, o.is_some(), r.is_err());\n}\n",
+    );
+    assert_eq!(code, Some(0), "every position settles from its own expectation: {text}");
+    let ran = Command::new(dir.join("positions")).output().expect("the produced binary runs");
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), "1 1 true true\n");
+
+    // A wrong expectation is still reported where the program wrote it.
+    let (code, text) = build("mismatch", "fn id<T>(value: T) -> T {\n    value\n}\n\nfn main() {\n    let text: String = id(1u8);\n    println!(\"{}\", text);\n}\n");
+    assert_eq!(code, Some(1), "a `u8` where a `String` is expected is refused: {text}");
+    assert!(text.contains("E0308"), "with rustc's code: {text}");
+
     let _ = std::fs::remove_dir_all(&dir);
 }

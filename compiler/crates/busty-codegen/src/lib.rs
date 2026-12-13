@@ -56,6 +56,7 @@ mod btree;
 mod hashmap;
 mod list;
 mod os;
+mod vecdeque;
 pub mod native;
 pub use native::NativeBackend;
 
@@ -440,6 +441,7 @@ impl<'a> CodegenItem<'a> {
                     | Rvalue::BTreeClear(_)
                     | Rvalue::ListStep { .. }
                     | Rvalue::ListPop { .. }
+                    | Rvalue::ListClear { .. }
                     | Rvalue::OptionNone { .. } => Vec::new(),
                 };
                 for operand in operands {
@@ -564,6 +566,17 @@ impl<'a> CodegenItem<'a> {
         }
         for member in layout.members() {
             self.collect_adts_into(member, order, seen);
+        }
+        // A `LinkedList`'s element is not one of its members — the value is three
+        // words (head, tail, len) — but it is a type this module names all the same:
+        // the slot a pop or a drain releases through is an `alloca` of it, and the
+        // element's glue is defined here beside the list's. A module that skipped it
+        // assembles under the native encoder, which needs only the width, and is
+        // rejected by clang as an `alloca` of a type the module never defines.
+        if self.builtin_kind(def) == Some(busty_store::BuiltinKind::LinkedList) {
+            if let Some(elem) = self.builtin_row(def).and_then(|row| row.args.first().copied()) {
+                self.collect_adts_into(elem, order, seen);
+            }
         }
         order.push(def);
     }
@@ -1470,7 +1483,12 @@ impl LlvmBackend {
             block
                 .statements
                 .iter()
-                .any(|s| matches!(s, Statement::Assign(_, Rvalue::ListStep { .. } | Rvalue::ListPop { .. })))
+                .any(|s| {
+                    matches!(
+                        s,
+                        Statement::Assign(_, Rvalue::ListStep { .. } | Rvalue::ListPop { .. } | Rvalue::ListClear { .. })
+                    )
+                })
         });
         let used_str_test = item.mir.blocks.iter().any(|block| block.statements.iter().any(|s| matches!(s, Statement::Assign(_, Rvalue::StrTest { .. }))));
         let uses_char_decode = item.mir.blocks.iter().any(|block| {
@@ -1825,6 +1843,25 @@ impl LlvmBackend {
                     defs.push(def);
                 }
             }
+            // A list drains its nodes by releasing each element out of the slot it
+            // was popped into, so the element's own glue is this module's even when
+            // the body never names the element: `LinkedList<H>` names `H` only
+            // through the list's argument. The walk is a worklist because the
+            // element can be a list itself.
+            let mut at = 0;
+            while at < defs.len() {
+                let def = defs[at];
+                at += 1;
+                if item.builtin_kind(def) != Some(busty_store::BuiltinKind::LinkedList) {
+                    continue;
+                }
+                let Some(elem) = item.builtin_row(def).and_then(|row| row.args.first().copied()) else { continue };
+                if let Ty::Adt(inner) = elem {
+                    if !defs.contains(&inner) && needs_glue(item, elem) {
+                        defs.push(inner);
+                    }
+                }
+            }
             // A vtable's dropper runs the concrete type's glue, so the type a table
             // in this module is built for needs its glue here whether or not the
             // body names it: an object built and passed away is dropped elsewhere.
@@ -1910,6 +1947,14 @@ impl LlvmBackend {
         }
         if uses_list || glue_defs.iter().any(|def| list::is_list_adt(item, *def)) {
             for declaration in list::DECLARATIONS {
+                declares.push_str(declaration);
+                declares.push('\n');
+            }
+        }
+        if used_intrinsics.iter().copied().any(vecdeque::is_deque)
+            || glue_defs.iter().any(|def| vecdeque::is_deque_adt(item, *def))
+        {
+            for declaration in vecdeque::DECLARATIONS {
                 declares.push_str(declaration);
                 declares.push('\n');
             }
@@ -2664,6 +2709,12 @@ impl LlvmBackend {
                     }
                     Rvalue::ListPop { list: list_place, elem, from_front } => {
                         list::emit_pop(item, list_place, *elem, *from_front, *dest, &mut temps, &mut ir)?;
+                    }
+                    // `list.clear()`: the caller's own module empties the list, so
+                    // the element's destructor is a call this body can make.
+                    Rvalue::ListClear { list: list_place, elem } => {
+                        let (address, _) = place_address(item, list_place, &mut temps, &mut ir)?;
+                        list::emit_drain(item, &address, *elem, &mut temps, &mut ir, &mut glues)?;
                     }
                     Rvalue::BTreeSetInsert { set, elem } => {
                         btree::emit(item, Intrinsic::BTreeSetInsert, Some(set), &[elem.clone()], *dest, dest_ty, &mut temps, &mut ir)?;
@@ -3458,6 +3509,12 @@ impl LlvmBackend {
                             Callee::Intrinsic(intrinsic) if btree::is_btree(*intrinsic) => {
                                 btree::emit(item, *intrinsic, None, args, *dest, dest_ty, &mut temps, &mut ir)?;
                             }
+                            // The `VecDeque` ring's calls: the runtime owns the
+                            // slots, and what the backend decides is the
+                            // element's width from the instantiation.
+                            Callee::Intrinsic(intrinsic) if vecdeque::is_deque(*intrinsic) => {
+                                vecdeque::emit(item, *intrinsic, args, *dest, dest_ty, &mut temps, &mut ir)?;
+                            }
                             // A dispatch through a trait object. The receiver's own
                             // two words are the first argument: the value's address
                             // is what the method takes for `&self`, and its table is
@@ -3780,6 +3837,13 @@ impl LlvmBackend {
                                         let spec = spec_record(&args[2..], 0, &mut temps, &mut ir)?;
                                         ir.push_str(&format!(
                                             "  call void @busty_fmt_write_char_spec(ptr {f}, i32 {value}, ptr {spec})\n"
+                                        ));
+                                    }
+                                    Intrinsic::WriteCharDebug => {
+                                        let (f, _) = value_of(item, &args[0], &mut temps, &mut ir)?;
+                                        let (value, _) = value_of(item, &args[1], &mut temps, &mut ir)?;
+                                        ir.push_str(&format!(
+                                            "  call void @busty_fmt_write_char_debug(ptr {f}, i32 {value})\n"
                                         ));
                                     }
                                     Intrinsic::WriteBoolSpec => {
@@ -5465,7 +5529,7 @@ fn drop_method(item: &CodegenItem<'_>, def: DefId) -> Option<DefId> {
 
 /// Whether a value of this type owns anything a drop has to release: a box, or a
 /// struct or enum with a `Drop` impl or a field that has one.
-fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
+pub(crate) fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
     match ty {
         Ty::Box(_) => true,
         // An object that owns its value is released through the vtable's own drop
@@ -5492,11 +5556,22 @@ fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
                 return true;
             }
             // A map owns the block its table lives in, so the end of the binding's
-            // scope releases it.
+            // scope releases it. A deque is the same case and the one that showed
+            // the cost of forgetting it: its only declared field is the pointer to
+            // the ring, so the layout walk below calls it inert and every ring
+            // leaks whole. Nothing a conformance gate looks at can see that; a
+            // valgrind run on one program can.
             if item.builtin_row(def).is_some_and(|row| row.kind == busty_store::BuiltinKind::HashMap) {
                 return true;
             }
-            if matches!(item.builtin_kind(def), Some(busty_store::BuiltinKind::BTreeMap | busty_store::BuiltinKind::BTreeSet)) {
+            if matches!(
+                item.builtin_kind(def),
+                Some(
+                    busty_store::BuiltinKind::BTreeMap
+                        | busty_store::BuiltinKind::BTreeSet
+                        | busty_store::BuiltinKind::VecDeque
+                )
+            ) {
                 return true;
             }
             // A list owns every node it holds, whatever they contain: the three
@@ -5587,7 +5662,7 @@ fn adt_frees(item: &CodegenItem<'_>, def: DefId, seen: &mut Vec<DefId>) -> bool 
 
 /// Run a value's drop glue, given a pointer to it. A type with no glue emits
 /// nothing, so a `Drop` statement is always safe to lower.
-fn emit_drop(
+pub(crate) fn emit_drop(
     item: &CodegenItem<'_>,
     ty: Ty,
     pointer: String,
@@ -6176,7 +6251,15 @@ fn emit_adt_glue(
     // A list's glue frees its nodes, and only its nodes: the three words are the
     // program's own value, and `clear` empties them.
     if item.builtin_kind(def) == Some(busty_store::BuiltinKind::LinkedList) {
-        list::emit_glue(item, def, pointer, ir);
+        list::emit_glue(item, def, pointer, temps, ir, glues)?;
+    }
+    // A deque's glue gives the ring back. The elements are bytes the ring owns,
+    // and the checker admits only elements that own nothing, so the block is the
+    // whole of what goes.
+    if item.builtin_kind(def) == Some(busty_store::BuiltinKind::VecDeque) {
+        let block = temps.next();
+        ir.push_str(&format!("  %{block} = load ptr, ptr {pointer}\n"));
+        ir.push_str(&format!("  call void @busty_deque_free(ptr noundef %{block})\n"));
     }
     // An `Rc` and a `Weak` are one counted handle: the block they name is the
     // allocation, and the count that comes off here is the handle's.
@@ -9610,6 +9693,10 @@ fn fmt_runtime(used: &[Intrinsic], wide_int: bool) -> String {
         out.push_str("declare ptr @busty_fmt_char_spec(i32, ptr, ptr)\n");
         out.push_str(FMT_WRITE_CHAR_SPEC);
     }
+    if has(Intrinsic::WriteCharDebug) {
+        out.push_str("declare ptr @busty_fmt_char_debug(i32, ptr)\n");
+        out.push_str(FMT_WRITE_CHAR_DEBUG);
+    }
     if has(Intrinsic::WriteStrDebug) || has(Intrinsic::WriteStringDebug) || has(Intrinsic::WriteStrSpec) {
         // One `busty_spec` record for `{:?}` of a string: no width, no precision,
         // a space fill, radix ten and `debug` set, the rest zero. Twelve
@@ -10238,6 +10325,17 @@ const FMT_WRITE_CHAR_SPEC: &str = r#"define internal void @busty_fmt_write_char_
 entry:
   %outlen = alloca i64
   %text = call ptr @busty_fmt_char_spec(i32 %c, ptr %outlen, ptr %spec)
+  %n = load i64, ptr %outlen
+  call void @busty_fmt_append_raw(ptr %f, ptr %text, i64 %n)
+  call void @free(ptr %text)
+  ret void
+}
+"#;
+
+const FMT_WRITE_CHAR_DEBUG: &str = r#"define internal void @busty_fmt_write_char_debug(ptr %f, i32 %c) {
+entry:
+  %outlen = alloca i64
+  %text = call ptr @busty_fmt_char_debug(i32 %c, ptr %outlen)
   %n = load i64, ptr %outlen
   call void @busty_fmt_append_raw(ptr %f, ptr %text, i64 %n)
   call void @free(ptr %text)

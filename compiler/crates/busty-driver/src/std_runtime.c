@@ -242,9 +242,19 @@ static size_t busty_write_debug(double value, int is_f32, char *out) {
     return busty_write_plain(digits, ndigits, exp10, 1, out);
 }
 
-/* The buffer `sprintf`-style writers below fill: a plain decimal of the
- * largest finite double is 309 digits plus a sign and a point; 400 covers
- * every spelling both shapes take. */
+/* The buffer `sprintf`-style writers below fill, and the *only* block in this
+ * file a caller sizes: its reader is codegen's `alloca [400 x i8]`, emitted at
+ * four call sites for `{}` and `{:?}` of an `f64`/`f32` (`busty-codegen/src/lib.rs`,
+ * the `busty_fmt_f64`/`f32` declarations). The bound is not the integer part
+ * alone. A plain decimal of the largest finite double is 309 digits, but the
+ * fraction side is longer: Display never uses an exponent, so the smallest
+ * subnormal is written out as `0.` and 323 zeros and its digit — `{}` of
+ * `-5e-324` is 327 bytes, the widest spelling either shape takes, and Debug adds
+ * `.0` only to a whole number rather than widening a fraction. So the bound is
+ * 328 including the NUL, and the headroom is 72 bytes. A caller that shrinks this
+ * constant, or a writer that starts spelling a fraction out to more places than
+ * it does today, is what breaks it: nothing in this file checks the length
+ * against the block, because the length is the caller's. */
 #define BUSTY_FLOAT_BUF 400
 
 /* `f64` Display: the digits written plain, never an exponent. */
@@ -629,6 +639,12 @@ static const char *busty_spec_integer(uint64_t magnitude, int negative, const bu
     char digits[72];
     size_t ndigits = 0;
     const char *body = busty_spec_digits(magnitude, spec, digits, &ndigits);
+    /* `-` or `+`, then `0x`/`0o`/`0b` when `#` named a radix: exactly three bytes
+     * at `{:#x}` of a value that takes a sign, which is the worst case and fills
+     * the block. It stays safe because the prefix's length is two literals plus
+     * one sign, all decided here; what would break it is a fourth prefix byte —
+     * a `0b`/`0o`/`0x` widened to a word, or a sign written separately from the
+     * radix — and nothing else in the function writes `prefix`. */
     char prefix[3];
     size_t prefix_len = 0;
     if (negative) {
@@ -956,6 +972,12 @@ static int busty_escaped(uint32_t code) {
  * caller declared, and a size argument that is merely large enough for the
  * digits — not for the whole block — aborts the process. */
 static size_t busty_write_hex(char *out, uint32_t value) {
+    /* Exactly full at a `u32`'s worst case: `\u{ffffffff}` is eight hex digits,
+     * and the loop shifts until the value is zero, so it cannot write a ninth.
+     * The caller's block has room for the escape it was sized for (`len * 6 + 2`,
+     * where one escaped scalar spends at most eleven of its twenty-four bytes),
+     * so this block is the only thing that would break if the shift ever stopped
+     * early. */
     char digits[8];
     size_t n = 0;
     do {
@@ -1061,16 +1083,13 @@ const char *busty_fmt_str_spec(const char *text, size_t len, size_t *out_len, co
     return busty_spec_pad("", 0, text, shown, busty_utf8_len(text, shown), spec, 0, 0, out_len);
 }
 
-/* A `char` at the placeholder's flags: its UTF-8 bytes through the string leaf,
- * which is where rustc's own `Display for char` lands — `pad` measures the
- * scalar's encoded bytes in characters, so a width pads around it, a precision
- * truncates it (`{:.0}` of a `char` is the empty string) and a fill character
- * surrounds it. The leaf copies the bytes before it answers, so the stack buffer
- * is only this call's. */
-const char *busty_fmt_char_spec(int32_t code, size_t *out_len, const busty_spec *spec) {
-    char text[4];
+/* The scalar's own UTF-8 bytes, and how many there were. Exactly full at a
+ * four-byte scalar — the widest UTF-8 encoding a `char` has — and the four
+ * branches below write 1, 2, 3 or 4 bytes with no path that exceeds `text[4]`.
+ * What would break it is a fifth branch, or an encoder that wrote a replacement
+ * character instead of the scalar it was handed. */
+static size_t busty_scalar_utf8(uint32_t scalar, char *text) {
     size_t len = 0;
-    uint32_t scalar = (uint32_t)code;
     if (scalar < 0x80) {
         text[len++] = (char)scalar;
     } else if (scalar < 0x800) {
@@ -1086,6 +1105,74 @@ const char *busty_fmt_char_spec(int32_t code, size_t *out_len, const busty_spec 
         text[len++] = (char)(0x80 | ((scalar >> 6) & 0x3F));
         text[len++] = (char)(0x80 | (scalar & 0x3F));
     }
+    return len;
+}
+
+/* `{:?}` of a `char`: the scalar quoted, with rustc's `Debug for char` escapes.
+ * That set is the string leaf's with one character swapped — `\'` is escaped here
+ * and `"` is not, the mirror image of a string's `Debug`, and the defect a
+ * shared leaf would introduce. Neither pads: rustc writes the quotes and the
+ * escapes itself, so `{:5?}` of `'a'` is `'a'` whatever the spec says.
+ *
+ * The room is the two quotes and the ten bytes of the longest escape,
+ * `\u{10ffff}` — sized from the escape set rather than from an ASCII intuition,
+ * which is the mistake that cost a P0 in this file. */
+const char *busty_fmt_char_debug(int32_t code, size_t *out_len) {
+    char *out = (char *)busty_std_alloc(2 + 10);
+    size_t at = 0;
+    uint32_t scalar = (uint32_t)code;
+    out[at++] = '\'';
+    if (scalar == 0x09) {
+        out[at++] = '\\';
+        out[at++] = 't';
+    } else if (scalar == 0x0A) {
+        out[at++] = '\\';
+        out[at++] = 'n';
+    } else if (scalar == 0x0D) {
+        out[at++] = '\\';
+        out[at++] = 'r';
+    } else if (scalar == 0x5C) {
+        out[at++] = '\\';
+        out[at++] = '\\';
+    } else if (scalar == 0x27) {
+        out[at++] = '\\';
+        out[at++] = '\'';
+    } else if (scalar == 0x22) {
+        /* The escape table carries `"` because the string leaf escapes it; a
+         * character's `Debug` prints it, which is why the two cannot share one
+         * writer and this branch exists. */
+        out[at++] = '"';
+    } else if (scalar == 0) {
+        out[at++] = '\\';
+        out[at++] = '0';
+    } else if (busty_escaped(scalar)) {
+        out[at++] = '\\';
+        out[at++] = 'u';
+        out[at++] = '{';
+        at += busty_write_hex(out + at, scalar);
+        out[at++] = '}';
+    } else {
+        at += busty_scalar_utf8(scalar, out + at);
+    }
+    out[at++] = '\'';
+    *out_len = at;
+    return out;
+}
+
+/* A `char` at the placeholder's flags: its UTF-8 bytes through the string leaf,
+ * which is where rustc's own `Display for char` lands — `pad` measures the
+ * scalar's encoded bytes in characters, so a width pads around it, a precision
+ * truncates it (`{:.0}` of a `char` is the empty string) and a fill character
+ * surrounds it. The leaf copies the bytes before it answers, so the stack buffer
+ * is only this call's. The record's `debug` word sends it to the quoted form
+ * instead, which is a leaf rather than an impl because this build has no
+ * `Debug for char`. */
+const char *busty_fmt_char_spec(int32_t code, size_t *out_len, const busty_spec *spec) {
+    if (spec->debug) {
+        return busty_fmt_char_debug(code, out_len);
+    }
+    char text[4];
+    size_t len = busty_scalar_utf8((uint32_t)code, text);
     return busty_fmt_str_spec(text, len, out_len, spec);
 }
 
@@ -1710,6 +1797,24 @@ int main(void) {
     long list[3] = { 0, 0, 0 };
     long size = (long)sizeof(long);
 
+    /* The node's shape, as numbers: the value's own bytes at the node's address,
+     * then the two links at the size rounded up to eight. These are the figures
+     * codegen agrees with — it passes the value's *size* and nothing else — so a
+     * stride rounded to sixteen, or a node allocated one link short, fails here
+     * before anything walks a chain and passes a stride test that only reads the
+     * public entry points. */
+    list_want((long)busty_list_next_at(1), 8, "the link offset of a one-byte value");
+    list_want((long)busty_list_node_bytes(1), 24, "the node size of a one-byte value");
+    list_want((long)busty_list_next_at(8), 8, "the link offset of an eight-byte value");
+    list_want((long)busty_list_node_bytes(8), 24, "the node size of an eight-byte value");
+    list_want((long)busty_list_next_at(9), 16, "the link offset of a nine-byte value");
+    list_want((long)busty_list_node_bytes(9), 32, "the node size of a nine-byte value");
+    list_want((long)busty_list_next_at(24), 24, "the link offset of a three-word value");
+    list_want((long)busty_list_node_bytes(24), 40, "the node size of a three-word value");
+    /* A value wider than a word is where a stride of `size` alone and a stride of
+     * `align8(size)` differ by nothing — both are 24 here — so the nine-byte case
+     * above is the one that pins the rounding. */
+
     /* push_back appends: the walk is the push order. */
     for (long i = 1; i <= 3; i++) {
         long value = i;
@@ -1798,3 +1903,175 @@ int main(void) {
     return 0;
 }
 #endif
+
+/* ------------------------------------------------------------------ VecDeque */
+
+/* A `VecDeque`, as a ring: `head` is the slot the logical front sits in and
+ * every position `i` in front-to-back order is slot `(head + i) % cap`. The
+ * ring is what makes `push_front` a decrement (modulo the capacity) rather
+ * than a shift of every element, so the order a program observes is the order
+ * the elements entered and nothing about the storage is observable at all —
+ * `len` counts the live elements and the front is whatever `head` names.
+ *
+ * Growth copies the elements out in logical order into a fresh, linear block
+ * with `head = 0`; that is the one place a wrap is undone. The elements are
+ * bytes: the width is the compiler's argument, and the ring frees nothing
+ * inside them, which is why the checker admits no element that owns a buffer.
+ * The `esize` guards below keep `malloc(0)` and a `memcpy` of nothing out of
+ * the path; no element the checker admits is zero-width today. */
+typedef struct {
+    size_t len;
+    size_t cap;
+    size_t head;
+    size_t esize;
+    unsigned char *slots;
+} busty_deque;
+
+static unsigned char *busty_deque_slot(const busty_deque *d, size_t i) {
+    return d->slots + ((d->head + i) % d->cap) * d->esize;
+}
+
+void *busty_deque_new(size_t esize, size_t cap) {
+    busty_deque *d = (busty_deque *)busty_std_alloc(sizeof(busty_deque));
+    d->len = 0;
+    d->cap = cap;
+    d->head = 0;
+    d->esize = esize;
+    d->slots = NULL;
+    if (cap != 0 && esize != 0) {
+        d->slots = (unsigned char *)busty_std_alloc(cap * esize);
+    }
+    return d;
+}
+
+size_t busty_deque_len(void *dp) {
+    const busty_deque *d = (const busty_deque *)dp;
+    return d == NULL ? 0 : d->len;
+}
+
+void busty_deque_free(void *dp) {
+    busty_deque *d = (busty_deque *)dp;
+    if (d == NULL) {
+        return;
+    }
+    free(d->slots);
+    free(d);
+}
+
+/* Room for `need` elements, keeping the live ones in order. */
+static void busty_deque_room(busty_deque *d, size_t need) {
+    if (need <= d->cap) {
+        return;
+    }
+    size_t cap = d->cap == 0 ? 4 : d->cap;
+    while (cap < need) {
+        cap *= 2;
+    }
+    unsigned char *slots = NULL;
+    if (d->esize != 0) {
+        slots = (unsigned char *)busty_std_alloc(cap * d->esize);
+        for (size_t i = 0; i < d->len; i++) {
+            memcpy(slots + i * d->esize, busty_deque_slot(d, i), d->esize);
+        }
+        free(d->slots);
+    }
+    d->slots = slots;
+    d->cap = cap;
+    d->head = 0;
+}
+
+void busty_deque_push_back(void *dp, const void *value) {
+    busty_deque *d = (busty_deque *)dp;
+    busty_deque_room(d, d->len + 1);
+    if (d->esize != 0) {
+        memcpy(busty_deque_slot(d, d->len), value, d->esize);
+    }
+    d->len++;
+}
+
+void busty_deque_push_front(void *dp, const void *value) {
+    busty_deque *d = (busty_deque *)dp;
+    busty_deque_room(d, d->len + 1);
+    d->head = (d->head + d->cap - 1) % d->cap;
+    if (d->esize != 0) {
+        memcpy(busty_deque_slot(d, 0), value, d->esize);
+    }
+    d->len++;
+}
+
+/* 1 and the element written to `out` at the back when there was one, 0
+ * otherwise. */
+int busty_deque_pop_back(void *dp, void *out) {
+    busty_deque *d = (busty_deque *)dp;
+    if (d == NULL || d->len == 0) {
+        return 0;
+    }
+    d->len--;
+    if (d->esize != 0 && out != NULL) {
+        memcpy(out, busty_deque_slot(d, d->len), d->esize);
+    }
+    return 1;
+}
+
+int busty_deque_pop_front(void *dp, void *out) {
+    busty_deque *d = (busty_deque *)dp;
+    if (d == NULL || d->len == 0) {
+        return 0;
+    }
+    if (d->esize != 0 && out != NULL) {
+        memcpy(out, busty_deque_slot(d, 0), d->esize);
+    }
+    d->head = (d->head + 1) % d->cap;
+    d->len--;
+    return 1;
+}
+
+/* The length back to zero. The slots stay: rustc's `clear` keeps the
+ * capacity, and a later push reuses the same block. */
+void busty_deque_clear(void *dp) {
+    busty_deque *d = (busty_deque *)dp;
+    if (d == NULL) {
+        return;
+    }
+    d->len = 0;
+    d->head = 0;
+}
+
+void busty_deque_reserve(void *dp, size_t additional) {
+    busty_deque *d = (busty_deque *)dp;
+    if (d == NULL) {
+        return;
+    }
+    size_t need = d->len + additional;
+    if (need < d->len) {
+        busty_std_oom();
+    }
+    if (need <= d->cap) {
+        return;
+    }
+    /* `reserve` asks for `additional` past the length, not for a doubling:
+     * the room is the length plus the ask, and it is taken in one block. */
+    size_t cap = need;
+    unsigned char *slots = NULL;
+    if (d->esize != 0) {
+        slots = (unsigned char *)busty_std_alloc(cap * d->esize);
+        for (size_t i = 0; i < d->len; i++) {
+            memcpy(slots + i * d->esize, busty_deque_slot(d, i), d->esize);
+        }
+        free(d->slots);
+    }
+    d->slots = slots;
+    d->cap = cap;
+    d->head = 0;
+}
+
+/* The element's address at the `i`th position in front-to-back order, or NULL
+ * past the end. A push or a pop moves what a later index names — the same
+ * contract `BTreeMap`'s `key_at` carries. */
+void *busty_deque_at(void *dp, size_t i) {
+    busty_deque *d = (busty_deque *)dp;
+    if (d == NULL || i >= d->len || d->esize == 0) {
+        return NULL;
+    }
+    return (void *)busty_deque_slot(d, i);
+}

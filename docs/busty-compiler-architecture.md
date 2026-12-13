@@ -504,6 +504,20 @@ because a build that asked for an artifact and got none is worse than one that
 stopped. `-L` and `-l` are recorded and handed to the linker driver, so a project
 that already pins a native library keeps it.
 
+`--emit=obj -o <path>` on a crate of more than one item is the fourth shape this
+file used to get wrong, and it is answered rather than refused. The crate's objects
+are per item — the residency rule of §10 — so the items still go to disk one at a
+time, into a scratch directory, and a relocatable link (`cc -r`) merges them into
+the path once the pass is over. rustc answers the same command by collapsing the
+crate into a single codegen unit and warning that it reset `-C codegen-units`; the
+artifact is the same one object holding every item. The merge is why a
+concatenation was never an option: each item's module names its own string literals
+`.str.0`, so joining the objects would resolve item B's relocations against item
+A's literals, where a partial link keeps item-local symbols distinct by identity. A
+crate of one object is copied and needs no linker, so `hello` writes byte-for-byte
+what it wrote before; a host without one refuses the merged shape and names
+`--emit=obj --out-dir`, which writes one object per item and needs none.
+
 ## 9. The link step
 
 Objects, then the system `cc`. `bustc` produces one object per item, writes it
