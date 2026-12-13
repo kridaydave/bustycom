@@ -1727,11 +1727,18 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Keep the measurement
+        # Both of this job's uploads go through `keep-artifact`, because neither one is
+        # what a merge waits on: the bar is `Assert the 10x bar` above, and an upload is
+        # how a reviewer reads the numbers afterwards. On #582 the peaks upload stalled at
+        # 58 MB after every measuring step had passed and `check_bar` had printed `hello`
+        # 10.21x, `workload` 11.51x and `tier:10k` 14.51x — a red required check refusing a
+        # verdict its own log already contained. A stalled network is not a measurement, so
+        # it may cost the artifact and not the PR; the action retries once and says in the
+        # summary when nothing was kept.
         if: github.event_name == 'pull_request'
-        uses: actions/upload-artifact@v4
+        uses: ./.github/actions/keep-artifact
         with:
           name: busty-pr-memory-${{ github.run_id }}
-          overwrite: true
           path: memory/pr-head-to-head/
           retention-days: 30
 
@@ -2017,15 +2024,15 @@ jobs:
 
       - name: Keep the peaks
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: ./.github/actions/keep-artifact
         with:
           name: busty-memory-${{ github.sha }}
-          overwrite: true
           path: |
             memory/
             runs/
             doctor.json
           retention-days: 90
+          why: every rung this job gated was measured, gated and printed above, and the summary already carries the row
 
       - name: Summarize
         if: always()
