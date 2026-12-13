@@ -4068,20 +4068,43 @@ impl<'a> Checker<'a> {
         self.instantiate_checked(def, &concrete, span).map(Ty::Adt)
     }
 
-    fn instantiate_checked(&mut self, template: DefId, args: &[Ty], span: Span) -> Option<DefId> {
+    /// Whether `args` satisfies `template`'s bounds, reporting the first one that
+    /// is broken as rustc does. Answers the *obligations* only — a caller that also
+    /// needs the instance asks [`Self::instantiate_checked`].
+    ///
+    /// A struct literal asked this until now only through `instantiate_checked`, and
+    /// a literal whose arguments came from its expected type never reached it: `let
+    /// a: S<String> = S { … }` with `struct S<T: Copy>` compiled here where rustc
+    /// says `E0277`, which is a wrong accept rather than a missing feature — the
+    /// program ran with a bound nothing had checked.
+    /// The first declared bound the instantiation breaks, reported as rustc's
+    /// `E0277`. A call settles the callee's parameters from its arguments and asks
+    /// nothing else, so this is where `fn g<T: Copy>(x: T)` answers for a `String`
+    /// — the same question `instantiate_checked` asks when a type needs the
+    /// instance, which a call to a function never does.
+    fn report_broken_bounds(&mut self, template: DefId, args: &[Ty], span: Span) -> bool {
         let params = self.res.params(template).to_vec();
-        for (arg, bound, bound_args) in self.res.broken_bounds(template, args) {
-            let trait_name = self.res.bound_name(bound, &bound_args, &params);
-            let arg_name = self.res.ty_name(arg);
-            self.diags.error(
-                Code::TRAIT_NOT_IMPLEMENTED,
-                span,
-                format!("the trait bound `{arg_name}: {trait_name}` is not satisfied"),
-            );
-            return None;
+        let broken = self.res.broken_bounds(template, args);
+        let found = broken.into_iter().find(|(arg, bound, _)| bound_really_broken(self.res, self.store, *arg, *bound));
+        let Some((arg, bound, bound_args)) = found else {
+            return true;
+        };
+        let trait_name = self.res.bound_name(bound, &bound_args, &params);
+        let arg_name = self.res.ty_name(arg);
+        self.diags.error(
+            Code::TRAIT_NOT_IMPLEMENTED,
+            span,
+            format!("the trait bound `{arg_name}: {trait_name}` is not satisfied"),
+        );
+        false
+    }
+
+    fn instantiation_bounds_hold(&mut self, template: DefId, args: &[Ty], span: Span) -> bool {
+        if !self.report_broken_bounds(template, args, span) {
+            return false;
         }
         if !self.report_assoc_bounds(template, args, span) {
-            return None;
+            return false;
         }
         if let Some((kind, message)) = self.broken_call_bound(template, args, span) {
             let code = match kind {
@@ -4091,6 +4114,13 @@ impl<'a> Checker<'a> {
                 None => Code::TRAIT_NOT_IMPLEMENTED,
             };
             self.diags.error(code, span, message);
+            return false;
+        }
+        true
+    }
+
+    fn instantiate_checked(&mut self, template: DefId, args: &[Ty], span: Span) -> Option<DefId> {
+        if !self.instantiation_bounds_hold(template, args, span) {
             return None;
         }
         match self.res.instantiate(self.store, template, args) {
@@ -7828,6 +7858,9 @@ self.is_place(base)
         // instantiation's associated type is, and the call is where that is settled:
         // an argument that is still a variable here is the type it stands for.
         let settled_inst: Vec<Ty> = settled.2.iter().map(|ty| self.settled(*ty)).collect();
+        if !self.report_broken_bounds(def, &settled_inst, span) {
+            return Err(());
+        }
         if !self.report_assoc_bounds(def, &settled_inst, span) {
             return Err(());
         }
@@ -20973,6 +21006,13 @@ self.function_item_of(segments)
                 if inst.len() != param_count {
                     inst = (0..param_count).map(|_| self.fresh_generic(span)).collect();
                 }
+                // The arguments a literal builds at are obligations like any other:
+                // a closed argument that breaks one of the template's bounds is
+                // rustc's `E0277`, and an open one (fresh inference, a parameter)
+                // says nothing decidable and is skipped by the check itself.
+                if !self.report_broken_bounds(def, &inst, span) {
+                    return Err(());
+                }
                 let mut variant_def = variant_def;
                 for field in &mut variant_def.fields {
                     field.ty = self.res.subst_shape(&mut *self.store, field.ty, &inst);
@@ -21036,6 +21076,14 @@ self.function_item_of(segments)
                             return Err(());
                         }
                     }
+                }
+                // The arguments the fields just settled are obligations too: an
+                // inference variable that became `String` at a `T: Copy` template is
+                // rustc's `E0277` here, and before this check the literal compiled
+                // with a bound nothing had asked about.
+                let settled: Vec<Ty> = inst.iter().map(|arg| self.representative(*arg)).collect();
+                if settled != inst && !self.report_broken_bounds(def, &settled, span) {
+                    return Err(());
                 }
                 let variant_kind = match adt.kind {
                     AdtKind::Struct => None,
@@ -22012,6 +22060,9 @@ impl Finalize<'_> {
                     return ty;
                 }
                 for (arg, bound, bound_args) in self.res.broken_bounds(def, &args) {
+                    if !bound_really_broken(self.res, self.store, arg, bound) {
+                        continue;
+                    }
                     let trait_name = self.res.bound_name(bound, &bound_args, &params);
                     let arg_name = self.res.ty_name(arg);
                     self.diags.error(
@@ -22189,7 +22240,9 @@ impl Finalize<'_> {
         }
         for (param, arg) in params.iter().zip(args.iter()) {
             for (bound, bound_args) in self.res.param_bounds(param) {
-                if !self.res.bound_holds_in(*arg, bound, bound_args, &args) {
+                if !self.res.bound_holds_in(*arg, bound, bound_args, &args)
+                    && bound_really_broken(self.res, self.store, *arg, bound)
+                {
                     let trait_name = self.res.bound_name(bound, bound_args, &params);
                     let arg_name = self.res.ty_name(*arg);
                     self.diags.error(
@@ -23647,4 +23700,13 @@ mod tests {
         assert_eq!(trait_name(FmtKind::UpperExp), "UpperExp");
         assert_eq!(trait_name(FmtKind::Octal), "Octal");
     }
+}
+
+/// Whether a bound `broken_bounds` reported is really broken. `Copy` is answered
+/// by the store-aware rule rather than by an implementation row: a `String`
+/// breaks it and a tuple or an array of numbers keeps it, and only the first of
+/// those two has a row a lookup could find.
+fn bound_really_broken(res: &busty_resolve::Resolution, store: &busty_store::Store, arg: Ty, bound: DefId) -> bool {
+    let copy = res.trait_of(bound).is_some_and(|decl| decl.builtin && decl.name == "Copy");
+    !copy || !res.copy_holds(store, arg)
 }
