@@ -10196,9 +10196,12 @@ self.is_place(base)
             let saved_locals = self.locals.clone();
             let vars: Vec<Ty> = method.impl_params.iter().map(|_| self.fresh_generic(span)).collect();
             let shape = self.shape_of_sig(&method.sig, &vars);
-            let mut ok = shape.params.len() == args.len();
+            // A method's signature carries its receiver first; the arguments this
+            // call wrote are the ones after it.
+            let params = if needs_receiver { shape.params.get(1..).unwrap_or(&[]) } else { shape.params.as_slice() };
+            let mut ok = params.len() == args.len();
             if ok {
-                for (arg, param) in args.iter().zip(shape.params.iter()) {
+                for (arg, param) in args.iter().zip(params.iter()) {
                     if self.check_expr(arg, Some(*param)).is_err() {
                         ok = false;
                         break;
