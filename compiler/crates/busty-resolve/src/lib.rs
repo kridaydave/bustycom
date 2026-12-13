@@ -15091,7 +15091,16 @@ fn register_impl(
                 // The block's own names, not the type's: one type may implement
                 // one trait at two argument lists, and the other impl's method is
                 // not this block's answer.
-                if !declared.iter().any(|name| name == &required.name) {
+                //
+                // A method rustc *provides* is one an impl may leave out, and this
+                // build's own declaration of the trait names it only because it has
+                // no default body to carry instead: `std::error::Error`'s
+                // `description` is the pre-1.42 spelling of `source` and every impl
+                // of the trait in rustc is empty. The same table licenses an impl to
+                // *write* one (E0407), so it decides membership in both directions.
+                if !declared.iter().any(|name| name == &required.name)
+                    && !trait_provided_members(&trait_decl.name).contains(&required.name.as_str())
+                {
                     diags.error(
                         Code::MISSING_TRAIT_ITEM,
                         tree.self_ty_span,
