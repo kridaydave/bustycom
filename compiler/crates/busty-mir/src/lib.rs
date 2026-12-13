@@ -1373,6 +1373,20 @@ impl Builder<'_> {
                 let operand = self.lower_expr(expr)?;
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Use(operand));
+                // **A value read out of storage is not this statement's to
+                // release.** `{:?}` of a `&` lowers to a deref of the borrow, and
+                // the deref's copy carries the pointee's words — for a `Vec`, an
+                // `Option<String>` or a tuple holding a `String`, the words of the
+                // buffer the storage still owns. Registering that copy emptied the
+                // storage when the print finished: `println!("{:?}", &v)` printed
+                // the list and then aborted with `free(): double free detected in
+                // tcache 2`, and the `&Option<String>` and `&(String, i32)` shapes
+                // the same way. The copy is read-only here and its flag says so,
+                // exactly as the tuple payload arm's copy does.
+                if self.place_of_expr(expr).is_some() {
+                    self.set_flag(temp, false);
+                    return Ok((Operand::Copy(temp), None));
+                }
                 Ok((Operand::Copy(temp), Some(temp)))
             }
         }
@@ -2117,6 +2131,18 @@ impl Builder<'_> {
                     place.projections.push(Projection::Deref);
                 }
                 place.projections.push(Projection::Field(*index));
+                Some(place)
+            }
+            // `*(&v)` is `v`: the borrow's place is the storage, not a value of
+            // its own, so a deref of one names that storage directly. Anything
+            // else a deref reads through — a `&Vec` parameter, a `Box` — is its
+            // base's place walked through the pointer.
+            TExprKind::Deref(inner) => {
+                if let TExprKind::Borrow { place, .. } = &inner.kind {
+                    return Some(self.place(place));
+                }
+                let mut place = self.place_of_expr(inner)?;
+                place.projections.push(Projection::Deref);
                 Some(place)
             }
             _ => None,
