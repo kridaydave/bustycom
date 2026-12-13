@@ -16744,6 +16744,9 @@ self.is_place(base)
                 span,
                 kind: ExprKind::Assign(Box::new(AssignExpr {
                     place: PlaceTree { base: count_name.to_owned(), base_span: span, derefs: 0, fields: Vec::new(), span },
+                    // The count's step is the desugaring's own `n = n + 1`, not a
+                    // written `+=`: there is no operator for a checker to call.
+                    compound: None,
                     value: Box::new(ExprTree {
                         span,
                         kind: ExprKind::Binary(
