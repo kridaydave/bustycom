@@ -89,6 +89,39 @@ jobs:
           echo "action=${{ github.event.action }}"
           echo "label_count=${{ join(github.event.pull_request.labels.*.name, ',') }}"
 
+  probe-skipped:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    outputs:
+      verify: ${{ steps.answer.outputs.verify }}
+    steps:
+      - id: answer
+        run: echo "verify=yes" >> "$GITHUB_OUTPUT"
+
+  probe-mid:
+    needs: [probe-skipped]
+    if: always() && (github.event_name != 'push' || needs.probe-skipped.outputs.verify == 'yes')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Middle ran despite a skipped need
+        run: echo "mid ran on ${{ github.event_name }}"
+
+  probe-leaf:
+    needs: [probe-mid]
+    if: github.event_name != 'push'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Leaf started after a mid that ran on always()
+        run: echo "leaf ran"
+
+  probe-leaf-always:
+    needs: [probe-mid]
+    if: always() && github.event_name != 'push'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Leaf with always() started
+        run: echo "leaf with always ran"
+
   probe-child:
     needs: [probe-event]
     if: github.event_name != 'push'
