@@ -30,7 +30,9 @@
 //!   path names are not renamed (they are not bindings), and a name bound in a
 //!   *pattern* is refused by name rather than renamed, because renaming it means
 //!   rewriting the arm it belongs to. `compiler/corpus/README.md` says which.
-//! - **`$crate`** is refused by name: this build has no crate-relative path.
+//! - **`$crate`** is the defining crate's root: the `crate` keyword for a
+//!   definition of this crate, and the defining crate's name for one whose arms
+//!   were re-read out of another crate's metadata.
 
 use std::collections::BTreeMap;
 
@@ -182,6 +184,11 @@ enum Transcriber {
     Token(TokenTree),
     Group { delim: Delimiter, items: Vec<Transcriber> },
     Var(String),
+    /// `$crate`: the root of the crate the definition was written in. A definition
+    /// of this crate writes the `crate` keyword; one re-read from another crate's
+    /// metadata writes that crate's name, because `$crate` in a macro expanded in
+    /// a dependent still means the crate that defined it.
+    CrateRoot,
     Repeat { items: Vec<Transcriber>, sep: Option<Vec<TokenTree>>, op: RepeatOp },
 }
 
@@ -225,13 +232,36 @@ pub struct Definition {
     /// as a diagnostic on the first use rather than at the definition: a macro
     /// nothing invokes asks for no work.
     arms: Result<Vec<Arm>, String>,
+    /// The crate whose `#[macro_export]` this definition came from, when it was
+    /// re-read out of another crate's metadata: `$crate` in its arms is that
+    /// crate's root. `None` is a definition written in this crate.
+    origin: Option<String>,
 }
 
 impl Definition {
     /// Read one definition out of the token stream of a `macro_rules!` item —
     /// `macro_rules ! name { (matcher) => { transcriber}; … }`.
     pub fn read(name: &str, span: Span, tokens: TokenStream) -> Definition {
-        Definition { name: name.to_owned(), span, arms: read_arms(tokens) }
+        Definition { name: name.to_owned(), span, arms: read_arms(tokens), origin: None }
+    }
+
+    /// Read one definition a dependency's metadata carried: the same arms, with
+    /// `$crate` bound to the crate that wrote them.
+    pub fn imported(name: &str, span: Span, tokens: TokenStream, krate: &str) -> Definition {
+        Definition { name: name.to_owned(), span, arms: read_arms(tokens), origin: Some(krate.to_owned()) }
+    }
+
+    /// The same definition bound under another name: `use dep::shout as yell;`
+    /// makes `yell!` the name an invocation is written with, and the arms are the
+    /// ones `shout` expands with.
+    pub fn renamed(mut self, name: &str) -> Definition {
+        self.name = name.to_owned();
+        self
+    }
+
+    /// The crate whose `$crate` this definition names, or `None` for this one.
+    pub fn origin(&self) -> Option<&str> {
+        self.origin.as_deref()
     }
 
     /// Expand one invocation whose tokens are already stripped of the delimiter
@@ -282,7 +312,7 @@ impl Definition {
                 return Err(Failure::Unsupported(message));
             }
             let mut out = Vec::new();
-            transcribe(&transcriber, &bindings, &kinds, &mut out)?;
+            transcribe(&transcriber, &bindings, &kinds, self.origin.as_deref(), &mut out)?;
             return Ok(out.into_iter().collect());
         }
         Err(Failure::NoRule { expected, found: found.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(" ") })
@@ -420,11 +450,12 @@ fn transcriber_seq(stream: TokenStream, literal: bool) -> Result<Vec<Transcriber
                     return Err("a transcriber ends with a `$`".to_owned());
                 };
                 match next {
-                    // `$crate` is the defining crate's own root. A definition is
-                    // resolved only inside its own crate here, so that root is the
-                    // `crate` keyword's path; `$crate::a::b` is `crate::a::b`.
+                    // `$crate` is the defining crate's own root, which the
+                    // expansion resolves: the `crate` keyword for a definition of
+                    // this crate, the defining crate's name for one re-read from
+                    // another crate's metadata.
                     TokenTree::Ident(name) if name == "crate" => {
-                        items.push(Transcriber::Token(next.clone()));
+                        items.push(Transcriber::CrateRoot);
                         at += 2;
                     }
                     TokenTree::Ident(name) => {
@@ -849,7 +880,7 @@ fn transcriber_literals(items: &[Transcriber], out: &mut Vec<String>) {
             // transcriber wrote: what a repetition repeats is its template, so its
             // arm is walked like any other.
             Transcriber::Repeat { items, .. } => transcriber_literals(items, out),
-            Transcriber::Token(_) | Transcriber::Var(_) => {}
+            Transcriber::Token(_) | Transcriber::Var(_) | Transcriber::CrateRoot => {}
         }
     }
 }
@@ -967,14 +998,29 @@ fn transcribe(
     items: &[Transcriber],
     bindings: &Bindings,
     kinds: &std::collections::HashMap<String, Fragment>,
+    origin: Option<&str>,
     out: &mut Vec<TokenTree>,
 ) -> Result<(), Failure> {
     for (at, item) in items.iter().enumerate() {
         match item {
             Transcriber::Token(token) => out.push(token.clone()),
+            // `$crate` is the root of the crate that wrote the definition. A
+            // definition of this crate writes the `crate` keyword, which every
+            // later phase already understands; one re-read from another crate's
+            // metadata writes `::` and that crate's name, which is the path the
+            // dependent can spell to the same items. The leading `::` is what makes
+            // it the crate and not a module the call site happens to declare.
+            Transcriber::CrateRoot => match origin {
+                None => out.push(TokenTree::Ident(proc_macro2::Ident::new("crate", proc_macro2::Span::call_site()))),
+                Some(krate) => {
+                    out.push(TokenTree::Punct(proc_macro2::Punct::new(':', Spacing::Joint)));
+                    out.push(TokenTree::Punct(proc_macro2::Punct::new(':', Spacing::Alone)));
+                    out.push(TokenTree::Ident(proc_macro2::Ident::new(krate, proc_macro2::Span::call_site())));
+                }
+            },
             Transcriber::Group { delim, items } => {
                 let mut inner = Vec::new();
-                transcribe(items, bindings, kinds, &mut inner)?;
+                transcribe(items, bindings, kinds, origin, &mut inner)?;
                 out.push(TokenTree::Group(Group::new(*delim, inner.into_iter().collect())));
             }
             Transcriber::Var(name) => match bindings.get(name) {
@@ -1039,7 +1085,7 @@ fn transcribe(
                         };
                         one.insert(name.clone(), value);
                     }
-                    transcribe(items, &one, kinds, out)?;
+                    transcribe(items, &one, kinds, origin, out)?;
                     if let Some(separator) = sep {
                         if index + 1 < count {
                             out.extend(separator.iter().cloned());
@@ -1061,7 +1107,7 @@ fn repetition_count(items: &[Transcriber], bindings: &Bindings) -> Option<usize>
                 Transcriber::Var(name) => names.push(name.clone()),
                 Transcriber::Group { items, .. } => names_of(items, names),
                 Transcriber::Repeat { items, .. } => names_of(items, names),
-                Transcriber::Token(_) => {}
+                Transcriber::Token(_) | Transcriber::CrateRoot => {}
             }
         }
     }
@@ -2231,6 +2277,25 @@ mod tests {
         assert_eq!(expand("macro_rules! m { () => { $crate::f() } }", "").unwrap(), "crate :: f ()");
         // `$crate` alone is the bare crate root, not a metavariable reference.
         assert_eq!(expand("macro_rules! m { () => { $crate } }", "").unwrap(), "crate");
+    }
+
+    #[test]
+    fn dollar_crate_of_an_imported_definition_names_the_crate_that_wrote_it() {
+        // A definition re-read from another crate's metadata expands in this crate,
+        // but `$crate` still means the crate that wrote it: `::a::f()` is the path
+        // this crate can spell to the same item, and the leading `::` is what keeps
+        // a module named `a` at the call site from answering it.
+        let file: syn::File = syn::parse_str("macro_rules! m { () => { $crate::f($crate::X) } }").expect("parses");
+        let syn::Item::Macro(item) = &file.items[0] else { panic!("a macro item") };
+        let imported = Definition::imported("m", Span::DUMMY, item.mac.tokens.clone(), "a");
+        let out = imported.expand(TokenStream::new(), 0, &mut Vec::new()).expect("expands");
+        assert_eq!(out.to_string(), ":: a :: f (:: a :: X)");
+        // A repetition and a nested group keep it too.
+        let file: syn::File = syn::parse_str("macro_rules! m { ($($t:tt)*) => { [ $($crate::g($t))* ] } }").expect("parses");
+        let syn::Item::Macro(item) = &file.items[0] else { panic!("a macro item") };
+        let imported = Definition::imported("m", Span::DUMMY, item.mac.tokens.clone(), "a");
+        let out = imported.expand("1 2".parse().expect("tokenizes"), 0, &mut Vec::new()).expect("expands");
+        assert_eq!(out.to_string(), "[:: a :: g (1) :: a :: g (2)]");
     }
 
     #[test]
