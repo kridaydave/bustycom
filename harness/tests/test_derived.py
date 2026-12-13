@@ -884,12 +884,16 @@ class WriterWorkflowTest(unittest.TestCase):
 
     def test_a_landing_queues_behind_the_measurement_instead_of_cancelling_it(self):
         # The whole point of the move: `busty` is `busty-${{ github.ref }}` with
-        # `cancel-in-progress: true`, and the writer sat inside it. Keyed on the measured
-        # sha and never cancelling, a second landing waits rather than discards.
+        # `cancel-in-progress: true`, and the writer sat inside it. One group, never
+        # cancelling: a second landing waits rather than discards. One group and not one
+        # per sha, because a self-building writer per cancelled push is fifteen minutes
+        # each and a landing night queued four of them at once -- GitHub keeps one pending
+        # run per group, so the newest trigger replaces the pending one and a measurement
+        # already running is never touched.
         text = self.read("derive.yml")
         group = self.section(text, "concurrency:", "\npermissions:")
-        self.assertIn("group: derive-${{ github.event.workflow_run.head_sha", group,
-                      "the group is not keyed on the tree being measured")
+        self.assertIn("group: derive-master", group,
+                      "the writer is no longer one serialised lane")
         self.assertIn("cancel-in-progress: false", group,
                       "a later landing can cancel a measurement again")
         keys = [line.strip() for line in text.splitlines()
