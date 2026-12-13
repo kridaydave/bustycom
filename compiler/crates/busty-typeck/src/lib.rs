@@ -4294,6 +4294,23 @@ impl<'a> Checker<'a> {
     /// a: S<String> = S { … }` with `struct S<T: Copy>` compiled here where rustc
     /// says `E0277`, which is a wrong accept rather than a missing feature — the
     /// program ran with a bound nothing had checked.
+    /// The `where` predicates an instantiation breaks whose subject is a type built
+    /// from a parameter: `where &'a T: IntoIterator` asks the reference the
+    /// instantiation names to be an iterator, and `where I::Item: Pair` asks its
+    /// item. Reported as rustc's `E0277` at the same place a bound on the
+    /// parameter is, because that is the question it is.
+    fn report_subject_bounds(&mut self, template: DefId, args: &[Ty], span: Span) -> bool {
+        let params = self.res.params(template).to_vec();
+        self.report_subject_bounds_in(&params, args, span)
+    }
+
+    fn report_subject_bounds_in(&mut self, params: &[busty_resolve::GenericParam], args: &[Ty], span: Span) -> bool {
+        let broken = self.res.broken_subject_bounds(self.store, params, args);
+        let Some((subject, bound, bound_args)) = broken.into_iter().next() else { return true };
+        report_unmet_bound(self.res, self.diags, span, subject, bound, &bound_args, args, params);
+        false
+    }
+
     /// The first declared bound the instantiation breaks, reported as rustc's
     /// `E0277`. A call settles the callee's parameters from its arguments and asks
     /// nothing else, so this is where `fn g<T: Copy>(x: T)` answers for a `String`
@@ -4315,6 +4332,9 @@ impl<'a> Checker<'a> {
             return false;
         }
         if !self.report_assoc_bounds(template, args, span) {
+            return false;
+        }
+        if !self.report_subject_bounds(template, args, span) {
             return false;
         }
         if let Some((kind, message)) = self.broken_call_bound(template, args, span) {
@@ -8032,6 +8052,9 @@ self.is_place(base)
             self.diags.error(code, span, message);
             return Err(());
         }
+        if !self.report_subject_bounds(def, &settled_inst, span) {
+            return Err(());
+        }
         let ty = self.call_answer(def, sig.ret);
         Ok(TExpr { ty, span, kind: TExprKind::Call { callee: def, inst, args: checked } })
     }
@@ -10104,6 +10127,11 @@ self.is_place(base)
             self.res.reported_assoc = Some((arg, trait_def, name.clone()));
             let (code, message) = self.assoc_bound_error(arg, trait_def, &name, want, found);
             self.diags.error(code, span, message);
+            return Err(());
+        }
+        // `where &'a T: IntoIterator` on the method: the reference the call's
+        // argument names is judged here, beside the bounds on the parameter.
+        if !self.report_subject_bounds_in(&method.own_params, &settled, span) {
             return Err(());
         }
         if self.res.bounds_hold(&method.own_params, &settled) {
@@ -23699,6 +23727,19 @@ impl Finalize<'_> {
                         None => format!("the trait bound `{arg_name}: {trait_name}` is not satisfied: nothing here binds the associated type `{name}`, and the bound asks for `{want_name}`"),
                     };
                     self.diags.error(Code::ASSOC_TYPE_MISMATCH, self.span, message);
+                    self.ok = false;
+                    return ty;
+                }
+                // `where &'a T: IntoIterator` on the declaration: the type this
+                // instantiation names is what the reference is judged at.
+                if let Some((subject, bound, bound_args)) = self.res.broken_subject_bounds(self.store, &params, &args).into_iter().next() {
+                    let trait_name = self.res.bound_name(bound, &bound_args, &params);
+                    let subject_name = self.res.ty_name(subject);
+                    self.diags.error(
+                        Code::TRAIT_NOT_IMPLEMENTED,
+                        self.span,
+                        format!("the trait bound `{subject_name}: {trait_name}` is not satisfied"),
+                    );
                     self.ok = false;
                     return ty;
                 }

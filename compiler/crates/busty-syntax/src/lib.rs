@@ -785,6 +785,13 @@ pub struct WherePredTree {
     pub target: WhereTarget,
     pub bounds: Vec<BoundTree>,
     pub span: Span,
+    /// The subject as the type grammar read it, for a subject that is a type of
+    /// its own — `Self::Item`, `&'a T`, `u8`. Resolution reads it like any other
+    /// type, so a bound on one is judged rather than carried as its spelling.
+    /// A bare name is here too (`TySrc::Named`), which is how a name the
+    /// parameter list does not hold (`where u8: Show`) is read as a type. `None`
+    /// for a predicate whose subject is not a type at all (a lifetime bound).
+    pub subject: Option<TySrc>,
 }
 
 /// A generic parameter list: its parameters, and a parameter kind this build
@@ -5891,8 +5898,14 @@ fn where_preds_tree<S: SpanSource>(
                     // clause names outright. Whether it is one of the item's
                     // parameters is a fact about the item — a method's clause may
                     // name one of its impl's — so the name is carried and resolution
-                    // decides.
-                    syn::Type::Path(path) if path.qself.is_none() && path.path.segments.len() == 1 => {
+                    // decides. A name applied to arguments is not a bare name: it is
+                    // a type built from others, and the refusal about one has to
+                    // quote the arguments it was written at.
+                    syn::Type::Path(path)
+                        if path.qself.is_none()
+                            && path.path.segments.len() == 1
+                            && matches!(path.path.segments[0].arguments, syn::PathArguments::None) =>
+                    {
                         let name = path.path.segments[0].ident.to_string();
                         if name == "Self" {
                             WhereTarget::SelfType
@@ -5906,6 +5919,14 @@ fn where_preds_tree<S: SpanSource>(
                     span: lines.span_of(predicate.bounded_ty.span(), file),
                     target,
                     bounds,
+                    // A reference in a `where` clause has no elision context —
+                    // rustc's E0637 — so `where &T: Clone` is not a predicate about
+                    // a type this build reads; it is refused by name rather than
+                    // read as the `&'static T` elision would guess.
+                    subject: match &predicate.bounded_ty {
+                        syn::Type::Reference(reference) if reference.lifetime.is_none() => None,
+                        other => Some(ty_src(other)),
+                    },
                 }
             }
             // `for<'a> F: Fn(&'a str)` writes a binder over the predicate rather
@@ -5917,6 +5938,7 @@ fn where_preds_tree<S: SpanSource>(
                 span: lines.span_of(other.span(), file),
                 target: WhereTarget::Other(quote::quote!(#other).to_string()),
                 bounds: Vec::new(),
+                subject: None,
             },
         })
         .collect()

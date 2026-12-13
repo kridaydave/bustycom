@@ -3415,6 +3415,15 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         return stop_at(s, inv, Phase::Resolve, input_path.as_deref());
     }
 
+    // A `where` clause whose subject names no parameter — `where i64: Show`,
+    // `where Self::Item: Clone` in an `impl` — is settled by the declaration
+    // itself, and rustc refuses a failing one whether or not anything calls the
+    // item. Registration is where the impls it asks about are finished, so it is
+    // judged here and not where the clause was read.
+    if !resolution.check_closed_subjects(&mut s.store, &mut s.diags) {
+        return stop_at(s, inv, Phase::Resolve, input_path.as_deref());
+    }
+
     // 6. Coherence: crate-wide, once. This layer's `impl` blocks are inherent and
     //    their methods share one namespace per type, which registration has
     //    already refused a duplicate in — so the index holds no trait impl and no
@@ -7483,11 +7492,6 @@ mod tests {
             // statement still carries its attribute into the body and is
             // refused by name.
             ("fn main() { #[cfg(all())] println!(\"x\"); }", "a statement attribute"),
-            // A `where` clause constrains an item exactly as a parameter does, and
-            // it was the one fact the front end still dropped: this exact program
-            // built and printed while rustc rejects it with E0277.
-            ("fn main() where Vec<u8>: Copy { println!(\"x\"); }", "`where` clause"),
-            ("fn helper() where Vec<u8>: Copy { }\nfn main() { println!(\"x\"); }", "`where` clause"),
         ] {
             let path = write_crate(source);
             let inv = inv_for(&path, "--emit=metadata");
@@ -7496,6 +7500,32 @@ mod tests {
             let first = first_error(&s);
             assert_eq!(first.code, Some(Code::UNSUPPORTED), "{source}");
             assert!(first.message.contains(named), "{source}: {}", first.message);
+        }
+    }
+
+    /// A `where` clause whose subject is a type of its own is judged rather than
+    /// dropped, and judged against rustc's code: both of these programs built and
+    /// printed here once while rustc rejects them with E0277. The subject is read
+    /// as the type it names, and the clause is settled once registration has every
+    /// impl — whether or not anything calls the item, which is why the unused
+    /// `helper` is here.
+    #[test]
+    fn a_where_clause_on_a_concrete_type_is_judged() {
+        for source in [
+            "fn main() where Vec<u8>: Copy { println!(\"x\"); }",
+            "fn helper() where Vec<u8>: Copy { }\nfn main() { println!(\"x\"); }",
+        ] {
+            let path = write_crate(source);
+            let inv = inv_for(&path, "--emit=metadata");
+            let mut s = session_with(&inv);
+            assert_eq!(compile(&inv, &mut s), Status::Failure, "{source}");
+            let first = first_error(&s);
+            assert_eq!(first.code, Some(Code::TRAIT_NOT_IMPLEMENTED), "{source}: {:?}", s.diags.items());
+            assert!(
+                first.message.contains("the trait bound `Vec<u8>: Copy` is not satisfied"),
+                "{source}: {}",
+                first.message
+            );
         }
     }
 
