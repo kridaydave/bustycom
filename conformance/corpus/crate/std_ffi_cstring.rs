@@ -1,18 +1,13 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = "3\n"
 // exit = 0
+// ---
 //
 // `std::ffi::CString` is an allocation wrapper: `new` copies bytes behind a trailing
-// NUL, `as_ptr` hands out the address, and a destructor frees the block. This build
-// has no destructor, builds no container that owns a buffer, and cannot even reach
-// the pointer half — `Vec::as_ptr` and `ptr::null_mut` are both absent, so the buffer
-// and the address cannot be written in Rust it accepts. Refused by name rather than
-// declared as a name whose methods would have to guess.
-//
-// The `stdout` and `exit` lines are what rustc does with this program; bustc stops at
-// the import and never reaches it.
-// ---
+// NUL, `as_ptr` hands out the address, and a destructor frees the block. It was
+// refused by name while this build had no destructor and no container that owns a
+// buffer; #459 modelled the buffer, the address and the destructor, so the program
+// is the case now and the refusal became a promotion in place.
 use std::ffi::CString;
 
 fn main() {
