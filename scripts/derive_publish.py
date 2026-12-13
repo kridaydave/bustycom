@@ -42,6 +42,11 @@ ROOT = os.path.dirname(HERE)
 FILES = ("conformance/scoreboard.json", "conformance/floor.json", "README.md",
          "compiler/corpus/floor.tsv", "compiler/corpus/README.md")
 
+# The corpus's own record of what the compiler grew into. It travels with a promotion,
+# because the row is the sentence explaining the header the writer just flipped, and
+# because a branch that wrote it would conflict with every other branch that did.
+RECORD = "compiler/corpus/promotions.tsv"
+
 BRANCH = "capy/derive"
 SUBJECT = "chore(derived): re-measure the conformance corpus and raise the floors"
 
@@ -98,7 +103,8 @@ def publish(run, note, subject=SUBJECT, branch=BRANCH, moved=None, run_url=None,
     # The five, plus every corpus case this run promoted: a `refuse` row the compiler
     # outgrew is a `pass` row now, and the commit that raises `min_passed` over it is the
     # same commit that says so in the case's header.
-    files = list(FILES) + [path for path in promoted if path not in FILES]
+    saved = list(FILES) + ([RECORD] if promoted else [])
+    files = saved + [path for path in promoted if path not in saved]
     if promoted:
         note("promoted %d row(s) the compiler outgrew: %s" % (len(promoted), ", ".join(promoted)))
     # Scoped to that set: a working tree carrying someone else's untracked scratch is not a
@@ -148,7 +154,7 @@ def publish(run, note, subject=SUBJECT, branch=BRANCH, moved=None, run_url=None,
     # The ordinary door: the same files, one branch, one pull request.
     keep = tempfile.mkdtemp(prefix="derive-")
     try:
-        for path in FILES:
+        for path in saved:
             code, body = run(["git", "show", "%s:%s" % (head, path)])
             if code != 0 or not body.strip():
                 note("::error::cannot read %s at %s: %s"
@@ -189,7 +195,7 @@ def publish(run, note, subject=SUBJECT, branch=BRANCH, moved=None, run_url=None,
         # made this pull request read CONFLICTING while its numbers were the run's own —
         # a correct measurement nobody can land.
         run(["git", "checkout", "-B", branch, head])
-        for path in FILES:
+        for path in saved:
             shutil.copyfile(os.path.join(keep, path), os.path.join(root, path))
         # A promoted case is already in this working tree from the measurement; the five
         # are copied from the commit for the same reason they always were.
