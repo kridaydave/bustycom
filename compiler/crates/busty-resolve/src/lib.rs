@@ -439,6 +439,14 @@ pub struct TraitMethod {
     /// own: `trait Hash { fn hash<H: Hasher>(&self, state: &mut H); }` is one
     /// parameter at position 1, and an impl settles it at each call.
     pub own_params: Vec<GenericParam>,
+    /// Whether the declaration wrote `where Self: Sized` on this method.
+    ///
+    /// rustc's rule: a method that asks for a sized `Self` is not one a trait
+    /// object carries — it holds for every type an impl can be written for and for
+    /// none that `dyn` stands for — so it occupies no vtable slot, and a call to it
+    /// through one is refused rather than dispatched. Without the bound a body may
+    /// not assume `Self` is sized, which is the other half of the same rule.
+    pub sized_self: bool,
     /// The def the declaration's own body was lowered to, when it wrote one.
     ///
     /// A method with a body is *provided*: an impl may leave it out and the
@@ -4171,6 +4179,14 @@ impl Resolution {
         seen.push(def);
         let Some(declared) = self.trait_of(def) else { return };
         for index in 0..declared.methods.len() as u32 {
+            // A method the declaration restricted with `where Self: Sized` is not
+            // one a trait object carries: it holds for every type an impl can be
+            // written for and for none that `dyn` stands for, so it takes no slot.
+            // The trait stays object-safe on its other methods, which is what
+            // makes the restriction useful rather than fatal.
+            if declared.methods[index as usize].sized_self {
+                continue;
+            }
             out.push((def, index));
         }
         for supertrait in declared.supertraits.clone() {
@@ -4205,6 +4221,21 @@ impl Resolution {
             let method = self.trait_method(trait_def, index)?;
             (method.name == name).then_some((slot as u32, trait_def, index))
         })
+    }
+
+    /// The method `name` that `trait_def` or one of its supertraits declares,
+    /// whether or not a trait object carries it: the question a `dyn` call asks
+    /// when the vtable has no slot for the name, so the refusal can say *why*
+    /// rather than report a method that exists as missing.
+    pub fn trait_method_named(&self, def: DefId, name: &str) -> Option<&TraitMethod> {
+        let declared = self.trait_of(def)?;
+        if let Some(method) = declared.methods.iter().find(|method| method.name == name) {
+            return Some(method);
+        }
+        declared
+            .supertraits
+            .iter()
+            .find_map(|supertrait| self.trait_method_named(supertrait.def, name))
     }
 
     /// Why `dyn Trait` cannot be a trait object here, or `None` when it can.
@@ -4242,6 +4273,13 @@ impl Resolution {
             return Some((Code::OBJECT_UNSAFE, "a trait this crate does not declare".to_owned()));
         };
         for method in &declared.methods {
+            // A method the declaration restricted with `where Self: Sized` is not
+            // one a trait object carries, so nothing about it makes the trait
+            // unsafe to put behind `dyn` — a returned `Self` included, which is
+            // the shape `fn make(&self) -> Self where Self: Sized` writes.
+            if method.sized_self {
+                continue;
+            }
             if method.receiver.is_none() {
                 return Some((
                     Code::OBJECT_UNSAFE,
@@ -7253,6 +7291,7 @@ fn builtin_trait_methods(store: &Store, res: &Resolution, name: &str) -> Vec<Tra
         params,
         ret,
         own_params: Vec::new(),
+        sized_self: false,
         default: None,
         span: Span::DUMMY,
     };
@@ -14032,6 +14071,7 @@ fn operator_trait(store: &mut Store, res: &mut Resolution, name: &str) -> Option
             params,
             ret,
             own_params: Vec::new(),
+            sized_self: false,
             default: None,
             span: Span::DUMMY,
         }],
@@ -14123,6 +14163,7 @@ fn prelude_trait(store: &mut Store, res: &mut Resolution, path: &str) -> Option<
             params: Vec::new(),
             ret: Ty::Unit,
             own_params: Vec::new(),
+            sized_self: false,
             default: None,
             span: Span::DUMMY,
         }],
@@ -14329,6 +14370,13 @@ fn register_trait(
         // impl's own header answers, and this build reads no obligations off a
         // declaration's `Self`. Dropping it here is what lets the method exist at
         // all; keeping it refused the declaration whole.
+        let sized_self = method.f.generics.where_preds.iter().any(|predicate| {
+            matches!(predicate.target, busty_syntax::WhereTarget::SelfType)
+                && predicate.bounds.iter().any(|bound| match bound {
+                    busty_syntax::BoundTree::Trait(name) => name.rsplit("::").next() == Some("Sized"),
+                    _ => false,
+                })
+        });
         let mut generics = method.f.generics.clone();
         generics.where_preds.retain(|predicate| !matches!(predicate.target, busty_syntax::WhereTarget::SelfType));
         if where_bounds(store, res, module, &generics, &mut method_params, Some(self_ty), Some(def), &[], diags).is_none() {
@@ -14403,6 +14451,7 @@ fn register_trait(
             params,
             ret,
             own_params,
+            sized_self,
             default,
             span: method.f.name_span,
         });

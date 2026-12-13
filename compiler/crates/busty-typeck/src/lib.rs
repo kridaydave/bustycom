@@ -9746,6 +9746,19 @@ self.is_place(base)
     ) -> Result<TExpr, ()> {
         let Some((slot, declaring, index)) = self.res.vtable_slot(trait_def, name) else {
             let trait_name = self.res.trait_name(self.store, trait_def);
+            // A method the trait declares but a trait object does not carry: the
+            // declaration restricted it with `where Self: Sized`, so it holds for
+            // every type an impl can be written for and for none that `dyn` stands
+            // for. rustc's sentence, and its reason — the method exists and this
+            // is the one receiver it cannot be called on.
+            if self.res.trait_method_named(trait_def, name).is_some_and(|method| method.sized_self) {
+                self.diags.error(
+                    Code::OBJECT_UNSAFE,
+                    name_span,
+                    format!("the `{name}` method cannot be invoked on a trait object"),
+                );
+                return Err(());
+            }
             self.diags.error(
                 Code::NO_METHOD,
                 name_span,
