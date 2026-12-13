@@ -2983,7 +2983,15 @@ impl Builder<'_> {
                             },
                             other => match ElemTy::of(other) {
                                 Some(elem) if !elem.is_open() => Ty::PrimRef { elem, mutable },
-                                _ => return Err(()),
+                                // `impl Mk for String` with `fn mk(&self)`: the
+                                // borrow of a container is the `RefTo` row the
+                                // checker already spells a written `&String` with,
+                                // so the callee is handed the reference its own
+                                // receiver names.
+                                _ => match self.store.pointee_index(other) {
+                                    Some(pointee) => Ty::RefTo { pointee, mutable },
+                                    None => return Err(()),
+                                },
                             },
                         };
                         let temp = self.temp(ty);
