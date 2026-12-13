@@ -878,6 +878,16 @@ pub mod std {
             key: K,
         }
 
+        // `BTreeSet`: the same sorted table with no value column, which is
+        // what makes a set's iteration order its key order. The block is the
+        // map runtime's (`std_runtime.c`), created at value width 0, and every
+        // method a program calls is the compiler's — `new`, `insert`,
+        // `contains`, `len`, `is_empty`, `remove`, `clear`, `iter` — so no body
+        // here is reached. A set rides as one pointer, exactly as a map does.
+        pub struct BTreeSet<T> {
+            p: __ptr<u8>,
+        }
+
         pub mod btree_map {
             pub use crate::std::collections::BTreeEntry;
         }
