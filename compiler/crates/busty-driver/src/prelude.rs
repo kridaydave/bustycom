@@ -1643,14 +1643,6 @@ pub mod std {
             pub fn to_str(&self) -> Option<&str> {
                 Some(self.s.as_str())
             }
-
-            /// The OS string these bytes spell. Not rustc's API: it is how
-            /// `std::path` hands a segment across, because a field is private to
-            /// the module that declares it and rustc's path code lives in the same
-            /// crate as its `OsString`.
-            pub fn from_string(value: String) -> OsString {
-                OsString { s: value }
-            }
         }
 
         impl OsStr {
@@ -1993,11 +1985,19 @@ pub mod std {
         ///
         /// **The divergence, the same one `std::ffi` carries.** rustc's `Path` is
         /// unsized and `&Path` borrows someone else's bytes; here `Path` is a
-        /// sized value holding its own, so `Path::new` copies and `parent` /
-        /// `file_name` / `extension` answer values instead of borrows. Every
-        /// answer below is rustc's for a UTF-8 path — the corpus compares the two
-        /// compilers' output on a table of edge cases — and what changes is
-        /// ownership, not text.
+        /// sized value holding its own, so `Path::new` copies and `parent` answers
+        /// a value instead of a borrow. Every answer below is rustc's for a UTF-8
+        /// path — the corpus compares the two compilers' output on a table of edge
+        /// cases — and what changes is ownership, not text.
+        ///
+        /// `file_name`, `extension` and `file_stem` are rustc's *borrows*:
+        /// `Option<&str>` here, a view into this path's own text, answering
+        /// `Option<&OsStr>` there. A name borrowed from the receiver is what lets
+        /// `path.file_name().and_then(|s| s.to_str())` hand a `&str` back to the
+        /// caller; the copy this build answered with was a value the statement
+        /// dropped, so the view read a released block. `&str` is this build's
+        /// spelling of a borrowed OS name, the same divergence `DirEntry::file_name`
+        /// already carries.
         pub struct Path {
             s: String,
         }
@@ -2026,22 +2026,48 @@ pub mod std {
                 }
             }
 
-            pub fn file_name(&self) -> Option<OsString> {
-                match last_component(self.s.as_str()) {
+            /// rustc's `Option<&OsStr>`, borrowed from this path: the text of the
+            /// last component, or nothing for `..`, `.` and `/`, whose last
+            /// component is not a file name.
+            pub fn file_name(&self) -> Option<&str> {
+                let text = self.s.as_str();
+                match last_component(text) {
                     Some(part) => match part.kind == 0 {
-                        true => Some(OsString::from_string(segment(self.s.as_str(), part.start, part.end))),
+                        true => Some(text_between(text, part.start, part.end)),
                         false => None,
                     },
                     None => None,
                 }
             }
 
-            pub fn extension(&self) -> Option<OsString> {
-                match last_component(self.s.as_str()) {
+            /// rustc's `Option<&OsStr>`, borrowed: the text after the last `.` of
+            /// the file name, nothing when there is no `.` or the only one is the
+            /// name's first byte (`.hidden`), and nothing when the name is empty
+            /// after the dot (`a.`) — which answers `Some("")`, as rustc does.
+            pub fn extension(&self) -> Option<&str> {
+                let text = self.s.as_str();
+                match last_component(text) {
                     Some(part) => match part.kind == 0 {
-                        true => match dot_in(self.s.as_str(), part.start, part.end) {
-                            Some(dot) => Some(OsString::from_string(segment(self.s.as_str(), dot + 1, part.end))),
+                        true => match dot_in(text, part.start, part.end) {
+                            Some(dot) => Some(text_between(text, dot + 1, part.end)),
                             None => None,
+                        },
+                        false => None,
+                    },
+                    None => None,
+                }
+            }
+
+            /// rustc's `Option<&OsStr>`, borrowed: the file name without its
+            /// extension, and the whole name when `extension` answers nothing —
+            /// `.hidden` is its own stem.
+            pub fn file_stem(&self) -> Option<&str> {
+                let text = self.s.as_str();
+                match last_component(text) {
+                    Some(part) => match part.kind == 0 {
+                        true => match dot_in(text, part.start, part.end) {
+                            Some(dot) => Some(text_between(text, part.start, dot)),
+                            None => Some(text_between(text, part.start, part.end)),
                         },
                         false => None,
                     },
@@ -2098,22 +2124,41 @@ pub mod std {
                 }
             }
 
-            pub fn file_name(&self) -> Option<OsString> {
-                match last_component(self.s.as_str()) {
+            /// See [`Path::file_name`]: the same view, borrowed from this buffer.
+            pub fn file_name(&self) -> Option<&str> {
+                let text = self.s.as_str();
+                match last_component(text) {
                     Some(part) => match part.kind == 0 {
-                        true => Some(OsString::from_string(segment(self.s.as_str(), part.start, part.end))),
+                        true => Some(text_between(text, part.start, part.end)),
                         false => None,
                     },
                     None => None,
                 }
             }
 
-            pub fn extension(&self) -> Option<OsString> {
-                match last_component(self.s.as_str()) {
+            /// See [`Path::extension`]: the same view, borrowed from this buffer.
+            pub fn extension(&self) -> Option<&str> {
+                let text = self.s.as_str();
+                match last_component(text) {
                     Some(part) => match part.kind == 0 {
-                        true => match dot_in(self.s.as_str(), part.start, part.end) {
-                            Some(dot) => Some(OsString::from_string(segment(self.s.as_str(), dot + 1, part.end))),
+                        true => match dot_in(text, part.start, part.end) {
+                            Some(dot) => Some(text_between(text, dot + 1, part.end)),
                             None => None,
+                        },
+                        false => None,
+                    },
+                    None => None,
+                }
+            }
+
+            /// See [`Path::file_stem`]: the same view, borrowed from this buffer.
+            pub fn file_stem(&self) -> Option<&str> {
+                let text = self.s.as_str();
+                match last_component(text) {
+                    Some(part) => match part.kind == 0 {
+                        true => match dot_in(text, part.start, part.end) {
+                            Some(dot) => Some(text_between(text, part.start, dot)),
+                            None => Some(text_between(text, part.start, part.end)),
                         },
                         false => None,
                     },
@@ -2228,6 +2273,18 @@ pub mod std {
             match crate::std::str::from_utf8(&bytes[start..end]) {
                 Ok(view) => String::from(view),
                 Err(_) => String::new(),
+            }
+        }
+
+        /// The text `text[start..end]` itself, borrowed from `text`: the view
+        /// `Path::file_name` and its two siblings answer. `from_utf8` hands back
+        /// the slice's own pointer and length, so this points into `text`'s buffer
+        /// and copies nothing — which is what makes the answer outlive the call.
+        fn text_between(text: &str, start: usize, end: usize) -> &str {
+            let bytes = text.as_bytes();
+            match crate::std::str::from_utf8(&bytes[start..end]) {
+                Ok(view) => view,
+                Err(_) => "",
             }
         }
 
