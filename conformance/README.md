@@ -106,9 +106,21 @@ Nothing under `corpus/` is invisible. A `.rs` file anywhere but
 one directory too deep — is an error, and so is any other file in the tree except a
 `README.md` at `corpus/` or at a category directory: a case saved as `case.rs.bak` or
 a stray note is a corpus whose contents are only partly counted. A case directory is
-stricter still — it holds the `.rs` files of the crates it builds and the directories
-their modules live in, and nothing else, not even a `README.md`, except the
-`Cargo.toml` of each crate it builds. An unknown key, a key declared twice, a key the
+stricter still — it holds the `.rs` files of the crates it builds, the directories
+their modules live in, the `Cargo.toml` of each crate it builds, and a **fixture**:
+a file that is not UTF-8 text and that a file the case reaches names in `include!`,
+`include_str!` or `include_bytes!`. Nothing else, not even a `README.md`. A fixture
+is staged byte for byte, so a case can fold a real binary blob rather than an escape
+sequence inside a source, and a `.bin` or `.txt` the case does not name is refused
+like any other file nothing reads:
+
+```
+corpus/macros/include_bytes_binary/
+├── main.rs            the header, then `let b = include_bytes!("blob.bin");`
+└── blob.bin           `80 ff 41`, which a text round trip would have widened
+```
+
+An unknown key, a key declared twice, a key the
 `kind` cannot use, and a quoted value that is not a JSON string are errors too.
 
 | key | required | what it is |
@@ -117,7 +129,7 @@ their modules live in, and nothing else, not even a `README.md`, except the
 | `stdout` | `pass`, `refuse` | the exact bytes rustc's binary writes, JSON-escaped |
 | `exit` | `pass`, `refuse` | the status rustc's binary returns: a non-negative exit code, or the negative number a run reports for a signal (`-6` for `SIGABRT`, which a panic inside a destructor during unwinding produces) |
 | `code` | `refuse`, `error` | the diagnostic code busty must emit: `BUSTY002` for a `refuse`, or the code rustc emits (`E0601`, …) for an `error` |
-| `rustc_code` | no | `error` only: the code rustc must emit, when it differs from `code` |
+| `rustc_code` | no | `error` only: the code rustc must emit, when it differs from `code` — or `none` for a diagnostic rustc emits with no code at all, which is what `include_str!` of a non-UTF-8 file produces |
 | `notes` | no | a sentence for the reader; never read by the rig |
 
 Every value but `exit` is a quoted JSON string — a bare token is an error, not a
