@@ -1528,6 +1528,24 @@ because they are runtime behaviour this layer deliberately does not implement:
     `conformance/corpus/items/atomic_widths_shape.rs` is the same claim at the
     conformance floor. `swap` is absent at every width, as it is for the 8-byte
     family: rustc's is `atomicrmw xchg`, and this build has no arm for it.
+  - **An atomic's width is its pointee's, at every operation, and that is a rule rather
+    than three matches.** The native backend lowers `load atomic`, `store atomic`,
+    `cmpxchg`, `xadd` and `xchg` through one `atomic_width` enum, because the three
+    operation arms used to dispatch on `Ty` by hand and `Ty::I16` was missing from two:
+    a 16-bit `compare_exchange` ran as the 64-bit form, compared bytes the program never
+    wrote, failed, and still answered `Ok` with the old value, and a 16-bit
+    `fetch_add(1)` on 0xFFFF carried into the cell beside it.
+    `atomic_cas_{u16,i16,u8}_alone` instantiate one width each and
+    `atomic_u16_neighbour_untouched` holds 65535 and 7 in adjacent cells, so no row here
+    can pass on a neighbour's zeros.
+  - **Every operation is `seq_cst`, whatever `Ordering` the program passes.** That is a
+    *strengthening* of the request, not a weakening, and it is unobservable on the single
+    thread these programs run. A weaker ordering this build has not measured is not
+    claimed.
+  - **`static K: AtomicU8 = AtomicU8::new(3)` is refused** as a non-constant initialiser,
+    the same wall `AtomicUsize` has, because a `const fn new` over an inline cell is not
+    a constant this build folds. That is the natural next unit for this family rather
+    than a correctness gap, and the refusal names the initialiser.
   - `Arc<T>` is one pointer to a heap block laid out `{ value: T, strong: i64 }`,
     so `*arc` is one load. `Arc::new` allocates, `Arc::clone` adds to a real atomic
     count, and `std::mem::drop` subtracts and frees at zero; `strong_count` and
