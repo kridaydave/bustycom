@@ -32,7 +32,17 @@ pub const FILE_NAME: &str = "<std>";
 
 /// The prelude's source. Every item is `pub`: a program reaches them through
 /// `use std::…`, exactly as it reaches the real library's.
-pub const SOURCE: &str = r#"
+/// The standard-library surface this build declares, as fragments the splice can
+/// leave out.
+///
+/// A fragment's first field is the module it holds when the crate may not need it
+/// (`path`, `sync`, `ffi`, ...) and the empty string when every crate needs it. The
+/// text is the same text one string used to hold: joined in this order it is the
+/// surface this build shipped before the split, so a fragment boundary is a place
+/// the splice may cut, never a change of what a crate sees.
+const FRAGMENTS: &[(&str, &str)] = &[
+    // always
+    ("", r#"
 pub mod std {
     // The `core::fmt` floor is its own synthesised source; a program reaches it
     // through `std::fmt` exactly as it reaches rustc's.
@@ -243,7 +253,9 @@ pub mod std {
     /// declares `unreachable_unchecked`.
     pub use crate::core::hint;
 
-    pub mod sync {
+"#),
+    // sync
+    ("sync", r#"    pub mod sync {
         pub mod atomic {
             pub use crate::std::result::Result;
 
@@ -749,7 +761,9 @@ pub mod std {
     /// `BorrowError`/`BorrowMutError` are one byte where rustc's are zero-sized: a
     /// zero-sized payload in a `Result` is a shape this build refuses, and nothing
     /// in a program can observe the difference (both are matched as `Err(_)`).
-    pub mod cell {
+"#),
+    // cell
+    ("cell", r#"    pub mod cell {
         pub struct Cell<T> {
             value: T,
         }
@@ -1032,7 +1046,9 @@ pub mod std {
     }
 
 
-    pub mod result {
+"#),
+    // always
+    ("", r#"    pub mod result {
         pub enum Result<T, E> {
             Ok(T),
             Err(E),
@@ -1083,7 +1099,9 @@ pub mod std {
         }
     }
 
-    pub mod collections {
+"#),
+    // collections
+    ("collections", r#"    pub mod collections {
         // rustc keeps its default hasher here, so a program that wants one names
         // this path; the type is this build's one `Hasher`, FNV-1a.
         pub mod hash_map {
@@ -1129,7 +1147,9 @@ pub mod std {
         }
     }
 
-    pub mod alloc {
+"#),
+    // always
+    ("", r#"    pub mod alloc {
         /// `std::alloc::Layout`: rustc declares it in `core::alloc` and re-exports
         /// it here and in `alloc::alloc`; this build declares it once, beside the
         /// allocator that allocates with it, so the three paths are one type.
@@ -1187,7 +1207,9 @@ pub mod std {
         pub use crate::__busty_alloc_crate::string::ToString;
     }
 
-    pub mod io {
+"#),
+    // io
+    ("io", r#"    pub mod io {
         /// `std::io::Result<T>`: the `Result` this module's functions return, with
         /// the io `Error` fixed as its error type. rustc models it as a public type
         /// alias exactly here, so a signature writes `std::io::Result<()>` and names
@@ -1319,7 +1341,9 @@ pub mod std {
         }
     }
 
-    pub mod fs {
+"#),
+    // fs
+    ("fs", r#"    pub mod fs {
         use crate::std::io::Error;
         use crate::std::io::Read;
         use crate::std::io::Seek;
@@ -1458,7 +1482,9 @@ pub mod std {
         }
     }
 
-    pub mod env {
+"#),
+    // env
+    ("env", r#"    pub mod env {
         use crate::core::fmt;
         use crate::core::fmt::Debug;
         use crate::core::fmt::Display;
@@ -1565,7 +1591,9 @@ pub mod std {
         }
     }
 
-    pub mod ffi {
+"#),
+    // ffi
+    ("ffi", r#"    pub mod ffi {
         use crate::core::fmt;
         use crate::core::fmt::Debug;
         use crate::core::fmt::Display;
@@ -1777,7 +1805,9 @@ pub mod std {
         }
     }
 
-    pub mod path {
+"#),
+    // path
+    ("path", r#"    pub mod path {
         use crate::core::fmt;
         use crate::core::fmt::Debug;
         use crate::core::fmt::Display;
@@ -2169,7 +2199,9 @@ pub mod std {
         }
     }
 
-    pub mod str {
+"#),
+    // always
+    ("", r#"    pub mod str {
         // The trait `str::FromStr` is the floor's; `String` implements it, and a
         // crate that imports the trait by name is how it reaches `parse`.
         pub use crate::core::str::{CharIndices, Chars, FromStr, ParseError, PeekableCharIndices, PeekableChars};
@@ -2231,7 +2263,9 @@ pub mod std {
         }
     }
 
-    pub mod process {
+"#),
+    // process
+        ("process", r#"    pub mod process {
         use crate::std::ffi::OsString;
         use crate::std::io::Error;
         use crate::std::result::Result;
@@ -2400,8 +2434,149 @@ pub mod std {
             }
         }
     }
+"#),
+    ("", "}"),
+
+];
+
+/// Every module a crate may reach without needing: the nine `std` modules this
+/// build declares that a program which never names them pays nothing for.
+pub const DEMANDED: [&str; 9] = ["sync", "cell", "collections", "io", "fs", "env", "ffi", "path", "process"];
+
+/// Write the surface one crate sees into `into`: every fragment every crate needs,
+/// plus the ones the crate was found to reach.
+///
+/// Built in place rather than returned, because the source map is where the text
+/// ends up: assembling an owned string and adding it copied the surface twice at
+/// once and took the peak *up* by 150 kB, which is the whole point of the split
+/// spent in the wrong direction.
+pub fn splice_text(into: &mut String, demanded: &[&str]) {
+    // The whole surface's length, summed from the fragments rather than written
+    // down: a hand-maintained byte count of a UTF-8 text goes stale the moment
+    // someone adds a declaration (and one did, within the hour, on a merge), and a
+    // reservation 82 bytes short costs a doubling that stays resident for the
+    // whole compile — 70 kB of the peak for a refactor that was meant to change
+    // nothing.
+    let wanted = |name: &str| name.is_empty() || demanded.contains(&name);
+    let total = FRAGMENTS.iter().filter(|(name, _)| wanted(name)).map(|(_, body)| body.len()).sum();
+    into.reserve(total);
+    for (name, body) in FRAGMENTS {
+        if wanted(name) {
+            into.push_str(body);
+        }
+    }
 }
-"#;
+
+/// The same text as a value, for a caller that has no map to write into.
+pub fn source(demanded: &[&str]) -> String {
+    let mut text = String::new();
+    splice_text(&mut text, demanded);
+    text
+}
+
+/// Every fragment's text, whatever a crate needs: the word list a program's
+/// identifiers are matched against must not depend on the demand set, because a
+/// name this build declares is a name a program is allowed to write.
+pub fn every_fragment() -> impl Iterator<Item = &'static str> {
+    FRAGMENTS.iter().map(|(_, body)| *body)
+}
+
+/// What a fragment offers a crate: the types and free functions its own text
+/// declares `pub`. Scanned from the text it describes, so a module cannot gain a
+/// public type without the demand rule learning its name.
+fn declared_names(body: &'static str) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    for line in body.lines() {
+        let line = line.trim_start();
+        let rest = ["pub struct ", "pub enum ", "pub trait ", "pub type ", "pub fn ", "pub const ", "pub mod "]
+            .iter()
+            .find_map(|head| line.strip_prefix(head));
+        let Some(rest) = rest else { continue };
+        let len = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len());
+        if len > 0 {
+            let name = &rest[..len];
+            if !out.contains(&name) {
+                out.push(name);
+            }
+        }
+    }
+    out
+}
+
+/// The demandable modules this crate's own text names.
+///
+/// A module is kept when the crate writes one of the names it declares — `Path`
+/// or `PathBuf` keeps `path`, `Command` or `exit` keeps `process`. The match is
+/// deliberately eager: a program with a local called `exit` keeps a module it did
+/// not need, which costs memory and never costs a resolution. It must be eager in
+/// that direction, because the opposite mistake — skipping a module a program
+/// names — turns a program that would have compiled into one that cannot resolve.
+pub fn demanded_by(words: &std::collections::HashSet<&str>, floor: &str) -> Vec<&'static str> {
+    let mut kept: Vec<&'static str> = FRAGMENTS
+        .iter()
+        .filter(|(name, body)| !name.is_empty() && declared_names(body).iter().any(|declared| words.contains(declared)))
+        .map(|(name, _)| *name)
+        .collect();
+    // A fragment that will be spliced keeps the modules its own text names. The
+    // floor re-exports `crate::std::sync::atomic::{..}` and names
+    // `crate::std::io::Utf8Error`, so a program that keeps the floor keeps both —
+    // and that is the point: the rule is what a kept text names, not a list of
+    // exemptions somebody maintained once. One pass suffices because the fragments
+    // are one layer deep, but it runs to a fixed point so a future nesting cannot
+    // silently stop short.
+    for module in DEMANDED {
+        if !kept.contains(&module) && names_module(floor, module) {
+            kept.push(module);
+        }
+    }
+    loop {
+        let mut grew = false;
+        for (name, body) in FRAGMENTS {
+            if !(name.is_empty() || kept.contains(name)) {
+                continue;
+            }
+            for (other, _) in FRAGMENTS {
+                if other.is_empty() || kept.contains(other) || !names_module(body, other) {
+                    continue;
+                }
+                kept.push(other);
+                grew = true;
+            }
+        }
+        if !grew {
+            return kept;
+        }
+    }
+}
+
+/// Whether this text names `module` by a qualified path: `crate::std::io::Error`,
+/// `std::sync::Once`, `path::Path`.
+fn names_module(body: &str, module: &str) -> bool {
+    body.match_indices(module).any(|(at, _)| {
+        let before = &body[..at];
+        let after = &body[at + module.len()..];
+        before.ends_with("::") && after.starts_with("::")
+    })
+}
+
+/// Every identifier in one file's text, borrowed from it.
+pub fn collect_words<'a>(text: &'a str, out: &mut std::collections::HashSet<&'a str>) {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_' {
+            let start = index;
+            while index < bytes.len() && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_') {
+                index += 1;
+            }
+            out.insert(&text[start..index]);
+            continue;
+        }
+        index += 1;
+    }
+}
+
+
 
 /// Parse the prelude and put it in front of the crate root's items.
 ///
@@ -2413,18 +2588,46 @@ pub fn splice(
     frontend: &dyn Frontend,
     diags: &mut Diags,
     items: &mut Vec<ItemTree>,
-) -> Option<busty_span::FileId> {
-    let Some(file) = sources.add(FILE_NAME, SOURCE) else {
+    floor: &str,
+) -> Option<(busty_span::FileId, Vec<&'static str>)> {
+    // Every module, for now: the demand set is the next landing's job, and this one
+    // changes only where the text comes from. The assembled copy is dropped as soon
+    // as the source map holds it, so a crate's peak is the map's text and not two
+    // copies of the surface.
+    // What the crate reaches, read from the crate's own text before the surface
+    // joins the map: a module the program never names is text this compile does
+    // not have to parse, and the parse is where the peak is.
+    let demanded = {
+        let mut words: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        // The crate's own files only. A synthesised source is named in angle
+        // brackets, and the floor's own re-exports name half the modules this
+        // rule would otherwise be deciding about — reading them would make every
+        // crate demand everything, which is how the first version reclaimed 1.9 kB.
+        for held in sources.iter().filter(|held| !held.name.starts_with('<')) {
+            collect_words(&held.src, &mut words);
+        }
+        // The floor is spliced whether or not a module is demanded, so the modules
+        // its own text names are demanded by it: `crate::std::sync::atomic::{..}`
+        // is a re-export the floor cannot do without, and a closure that ignored
+        // the floor dropped `sync` and failed every case's resolution.
+        demanded_by(&words, floor)
+    };
+    let Some(file) = sources.add(FILE_NAME, "") else {
         diags.error(busty_diag::Code::UNSUPPORTED, busty_span::Span::DUMMY, "more than 65,535 source files");
         return None;
     };
-    let ParsedFile { items: mut declared, .. } = match frontend.parse_file(file, SOURCE, diags) {
+    let Some(held) = sources.get_mut(file) else { return None };
+    splice_text(&mut held.src, &demanded);
+    let Some(text) = sources.get(file).map(|held| held.src.as_str()) else { return None };
+    let ParsedFile { items: mut declared, .. } = match frontend.parse_file(file, text, diags) {
         Some(parsed) => parsed,
         None => return None,
     };
     declared.append(items);
     *items = declared;
-    Some(file)
+    // The demand set travels back with the file: `classify` asserts its invariant
+    // over the modules the splice promised, and the promise is this list.
+    Some((file, demanded))
 }
 
 /// Record what each prelude routine is, now that registration has given every one
@@ -2433,7 +2636,12 @@ pub fn splice(
 /// A name that does not resolve is this compiler's own defect, not the program's,
 /// so it is reported with the internal code and the build stops: a prelude that
 /// half-resolved would compile a call to a stub.
-pub fn classify(store: &mut busty_store::Store, res: &mut busty_resolve::Resolution, diags: &mut Diags) -> bool {
+pub fn classify(
+    store: &mut busty_store::Store,
+    res: &mut busty_resolve::Resolution,
+    diags: &mut Diags,
+    demanded: &[&str],
+) -> bool {
     use busty_store::Intrinsic;
     let span = busty_span::Span::DUMMY;
     let mut ok = true;
@@ -2445,23 +2653,43 @@ pub fn classify(store: &mut busty_store::Store, res: &mut busty_resolve::Resolut
         diags.not_built(span, "the prelude's `std` module did not register");
         return false;
     };
-    let (Some(fs), Some(io), Some(str_mod), Some(result_mod), Some(option_mod), Some(env_mod), Some(iter_mod)) = (
-        module(std_mod, "fs"),
-        module(std_mod, "io"),
-        module(std_mod, "str"),
-        module(std_mod, "result"),
-        module(std_mod, "option"),
-        module(std_mod, "env"),
-        module(std_mod, "iter"),
+    // A module the crate never reached is not spliced into the surface, and its
+    // absence is the demand set's answer rather than a defect — unless the demand
+    // set asked for it, in which case a missing module is still this compiler's
+    // fault. The invariant is unchanged in strength; it is stated over the modules
+    // the splice promised instead of over the table.
+    let spliced = |name: &str| -> Result<Option<busty_resolve::ModuleId>, ()> {
+        // Asked of the splice's own promise first: a module the crate does not
+        // reach was left out of the surface, and whether a name for it still
+        // resolves somewhere is not the question this check asks.
+        if DEMANDED.contains(&name) && !demanded.contains(&name) {
+            return Ok(None);
+        }
+        match module(std_mod, name) {
+            Some(found) => Ok(Some(found)),
+            None => Err(()),
+        }
+    };
+    let (Ok(fs), Ok(io), Ok(str_mod), Ok(result_mod), Ok(option_mod), Ok(env_mod), Ok(iter_mod)) = (
+        spliced("fs"),
+        spliced("io"),
+        spliced("str"),
+        spliced("result"),
+        spliced("option"),
+        spliced("env"),
+        spliced("iter"),
     ) else {
-        diags.not_built(span, "a prelude module did not register");
+        diags.not_built(span, "a prelude module the crate reaches did not register");
         return false;
     };
 
     // Every name, in one pass with nothing borrowed mutably: a miss is reported
     // once and the build stops rather than compiling a call to a stub.
     let mut missing = Vec::new();
-    let mut item = |module: busty_resolve::ModuleId, name: &str, ty: bool| {
+    let mut item = |module: Option<busty_resolve::ModuleId>, name: &str, ty: bool| {
+        // Not spliced: the item does not exist, and nothing is missing. A program
+        // that named it would have demanded its module, so it cannot reach this.
+        let Some(module) = module else { return 0 };
         let found = match ty {
             true => res.lookup_type(store, module, name),
             false => res.lookup_value(store, module, name),
@@ -2497,12 +2725,8 @@ pub fn classify(store: &mut busty_store::Store, res: &mut busty_resolve::Resolut
     let str_from_utf8_unchecked = item(str_mod, "from_utf8_unchecked", false);
     let env_var_os = item(env_mod, "var_os", false);
     let env_args_os = item(env_mod, "args_os", false);
-    let Some(process_mod) = module(std_mod, "process") else {
-        diags.not_built(span, "the prelude module `std::process` did not register");
-        return false;
-    };
-    let (Some(ffi_mod), Some(path_mod)) = (module(std_mod, "ffi"), module(std_mod, "path")) else {
-        diags.not_built(span, "the prelude module `std::ffi` or `std::path` did not register");
+    let (Ok(process_mod), Ok(ffi_mod), Ok(path_mod)) = (spliced("process"), spliced("ffi"), spliced("path")) else {
+        diags.not_built(span, "a prelude module the crate reaches did not register");
         return false;
     };
     let split = item(str_mod, "Split", true);
@@ -2523,7 +2747,7 @@ pub fn classify(store: &mut busty_store::Store, res: &mut busty_resolve::Resolut
     let path_buf = item(path_mod, "PathBuf", true);
     let maybe_uninit = module(0, "core")
         .and_then(|core| module(core, "mem"))
-        .map(|mem_mod| item(mem_mod, "MaybeUninit", true))
+        .map(|mem_mod| item(Some(mem_mod), "MaybeUninit", true))
         .unwrap_or(0);
     // `core::cell`'s two operations are the backend's: a load and a store through a
     // shared reference. The other two names in that module are declared and left
@@ -2531,8 +2755,8 @@ pub fn classify(store: &mut busty_store::Store, res: &mut busty_resolve::Resolut
     // `core::cell` and `std::cell` are one module: the spliced one hangs off `std`,
     // and a crate's `use core::cell::Cell` reaches it through the floor's core
     // root, which is why the names are looked up where the splice put them.
-    let cell_mod = module(std_mod, "cell");
-    let (cell_get, cell_set) = match cell_mod.and_then(|cell| Some((item(cell, "__busty_cell_get", false), item(cell, "__busty_cell_set", false)))) {
+    let cell_mod = spliced("cell").ok().flatten();
+    let (cell_get, cell_set) = match cell_mod.map(|cell| (item(Some(cell), "__busty_cell_get", false), item(Some(cell), "__busty_cell_set", false))) {
         Some((get, set)) if get != 0 && set != 0 => (get, set),
         _ => (0, 0),
     };
@@ -2541,7 +2765,7 @@ pub fn classify(store: &mut busty_store::Store, res: &mut busty_resolve::Resolut
     // meets is this table: a call is refused at the call site with the method's own
     // name, which is the surface the program wrote.
     let (ref_cell, ref_cell_ref, ref_cell_ref_mut) = match cell_mod {
-        Some(cell) => (item(cell, "RefCell", true), item(cell, "Ref", true), item(cell, "RefMut", true)),
+        Some(cell) => (item(Some(cell), "RefCell", true), item(Some(cell), "Ref", true), item(Some(cell), "RefMut", true)),
         None => (0, 0, 0),
     };
     let mut not_built: Vec<(busty_store::DefId, &'static str, &'static str, &'static str)> = Vec::new();
@@ -2593,9 +2817,9 @@ pub fn classify(store: &mut busty_store::Store, res: &mut busty_resolve::Resolut
         .and_then(|alloc| module(alloc, "alloc"))
         .map(|alloc_alloc| {
             [
-                item(alloc_alloc, "__busty_raw_alloc", false),
-                item(alloc_alloc, "__busty_raw_dealloc", false),
-                item(alloc_alloc, "__busty_raw_alloc_error", false),
+                item(Some(alloc_alloc), "__busty_raw_alloc", false),
+                item(Some(alloc_alloc), "__busty_raw_dealloc", false),
+                item(Some(alloc_alloc), "__busty_raw_alloc_error", false),
             ]
         });
     drop(item);
@@ -2673,13 +2897,23 @@ pub fn classify(store: &mut busty_store::Store, res: &mut busty_resolve::Resolut
         (path_exists, Intrinsic::PathExists.code()),
         (path_is_dir, Intrinsic::PathIsDir.code()),
         (path_is_file, Intrinsic::PathIsFile.code()),
-    ];
+    ]
+    .into_iter()
+    // A pair whose item was not spliced names no def, and a def of zero is not a
+    // row: registration is for items that exist.
+    .filter(|(def, _)| *def != 0)
+    .collect();
     if let Some([raw_alloc, raw_dealloc, raw_alloc_error]) = alloc_raw {
         intrinsics.push((raw_alloc, Intrinsic::RawAlloc.code()));
         intrinsics.push((raw_dealloc, Intrinsic::RawDealloc.code()));
         intrinsics.push((raw_alloc_error, Intrinsic::RawAllocError.code()));
     }
     for (self_def, name, intrinsic) in routines {
+        // A method of an item the crate does not reach has no def to register, and
+        // absent is not missing: nothing can call it, so nothing is owed a row.
+        if self_def == 0 {
+            continue;
+        }
         let Some(def) = method(self_def, name) else {
             diags.not_built(span, &format!("the prelude method `{name}`, which did not register"));
             ok = false;
@@ -2733,4 +2967,39 @@ pub fn classify(store: &mut busty_store::Store, res: &mut busty_resolve::Resolut
         layout.no_size = true;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A reservation that is not the text's own length grows the buffer once more,
+    /// and the over-allocation stays resident for the whole compile: 82 bytes short
+    /// cost 75 kB of the peak, and a hand-written byte count went stale on a merge
+    /// within the hour. The sum is what ships, and this is the test that keeps it
+    /// the sum.
+    #[test]
+    fn the_splice_reserves_exactly_the_text_it_writes() {
+        for demanded in [&DEMANDED[..], &DEMANDED[..0], &DEMANDED[..3]] {
+            let mut text = String::new();
+            splice_text(&mut text, demanded);
+            assert_eq!(text.capacity(), text.len(), "the splice reserved {} bytes for {} of text", text.capacity(), text.len());
+        }
+    }
+
+    /// A name in the demand list that no fragment answers would silently splice
+    /// nothing; a fragment that is neither always-on nor demandable would splice
+    /// always while looking optional.
+    #[test]
+    fn every_demand_name_is_a_fragment_and_every_fragment_says_whether_it_is_demanded() {
+        for name in DEMANDED {
+            assert!(FRAGMENTS.iter().any(|(fragment, _)| *fragment == name), "`{name}` names no fragment");
+        }
+        for (name, _) in FRAGMENTS {
+            assert!(
+                name.is_empty() || DEMANDED.contains(name),
+                "fragment `{name}` is neither always-on nor in the demand list"
+            );
+        }
+    }
 }

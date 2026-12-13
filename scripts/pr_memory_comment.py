@@ -56,9 +56,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MARKER = "<!-- busty-memory-comment: v1 -->"
 
 # The command the job runs, and the one the comment prints. `--bustc` is named
-# rather than defaulted: the harness's own default is the debug binary, and a row
-# measured on a debug `bustc` answers a question nobody asked (see the job's own
-# note in `.github/workflows/busty.yml`).
+# because `head_to_head.py` has no default for it: a row measured on a debug `bustc`
+# answers a question nobody asked, and the harness's silent default to one is how the
+# `memory/head-to-head` block published a debug emitter as the sweep.
 COMMAND = ("./scripts/head_to_head.py --bins hello --tiers '' --portable '' "
            "--bustc \"$PWD/compiler/target/release/bustc\" "
            "--reps 5 --warmup 1 --budget-s 240 --input-timeout 120 "

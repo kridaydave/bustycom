@@ -183,7 +183,7 @@ def main(argv=None):
     ap.add_argument("--boundaries", default=DEFAULT_BOUNDARIES)
     ap.add_argument("--size", default=DEFAULT_SIZE, help="one size: the shapes are compared, "
                                                          "not the sizes")
-    ap.add_argument("--bustc", default=h2h.BUSTC)
+    ap.add_argument("--bustc", default=h2h.DEBUG_BUSTC)
     ap.add_argument("--out", default="memory/phases")
     ap.add_argument("--timeout-s", type=float, default=1800)
     ap.add_argument("--text", action="store_true")

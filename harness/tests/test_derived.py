@@ -203,6 +203,21 @@ class GateEndToEndTest(unittest.TestCase):
         self.assertTrue(any("conformance/scoreboard.json is written on master" in problem for problem in problems),
                         problems)
 
+    def test_an_untracked_non_utf8_artifact_is_named_and_not_fatal(self):
+        """A stray binary in the tree is a finding about the tree, not a traceback.
+
+        `git ls-files --others` lists whatever a measurement left behind as readily as
+        an added source file -- on 13 Dec a `.records.tmp` written by a compiler run
+        whose cwd was `compiler/` crashed this gate with a `UnicodeDecodeError`, which
+        reads as "the gate is broken" when the truth is "something binary is in your
+        tree". The finding has to name the path.
+        """
+        with open(os.path.join(self.dir, "compiler", ".records.tmp"), "wb") as f:
+            f.write(b"\xff\xfe\x00\x00peak")
+        problems = check_derived.check(base="HEAD", cwd=self.dir)
+        self.assertTrue(any("compiler/.records.tmp is in the change set and is not UTF-8 text"
+                            in problem for problem in problems), problems)
+
     def test_a_branch_behind_the_base_does_not_read_as_a_base_change(self):
         """The diff is from where the branch diverged, not from the base's tip.
 

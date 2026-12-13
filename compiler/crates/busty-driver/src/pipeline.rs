@@ -63,7 +63,7 @@ use crate::Status;
 /// different `DefId` — can never satisfy it and the reverse holds too. The two
 /// share a shape and not an identity, which is exactly the rule the acceptance has
 /// to keep.
-const CORE_PRELUDE: &str = r#"
+pub(crate) const CORE_PRELUDE: &str = r#"
 pub mod core {
     /// `core::mem`: the leaves that read, write and forget a value's bytes.
     ///
@@ -3023,6 +3023,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // skipped for it as well: building that set faults in the preludes' own
     // text (a few hundred kB of rodata) on the one crate shape that can never
     // use it, and the empty crate's peak is exactly that faulting.
+    let mut demanded: Vec<&'static str> = Vec::new();
     if inv.test || (!parsed.items.is_empty() && names_the_prelude(s)) {
         if let Some(prelude_file) = s.sources.add("<core>".to_owned(), CORE_PRELUDE.to_owned()) {
             s.core_file = Some(prelude_file);
@@ -3062,10 +3063,13 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // The standard surface is this compiler's source too, so it is outside the
         // census for the same reason the prelude is: the rows are about the crate.
         busty_syntax::census::pause();
-        let spliced = crate::prelude::splice(sources, &**frontend, diags, &mut parsed.items);
+        let spliced = crate::prelude::splice(sources, &**frontend, diags, &mut parsed.items, CORE_PRELUDE);
         busty_syntax::census::resume();
         match spliced {
-            Some(file) => s.prelude_file = Some(file),
+            Some((file, asked)) => {
+                s.prelude_file = Some(file);
+                demanded = asked;
+            }
             None => {
                 s.stamps.stamp(Phase::Parse, &s.store, &s.preludes());
                 return stop_at(s, inv, Phase::Parse, input_path.as_deref());
@@ -3208,7 +3212,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // `Store::prelude`, which is `None`.
     if !s.diags.has_errors()
         && !s.preludes().is_empty()
-        && !crate::prelude::classify(&mut s.store, &mut resolution, &mut s.diags)
+        && !crate::prelude::classify(&mut s.store, &mut resolution, &mut s.diags, &demanded)
     {
         return stop_at(s, inv, Phase::Resolve, input_path.as_deref());
     }
@@ -3504,14 +3508,12 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                 };
                 let body = match parse_deferred_body(span.file, &src, span.lo, &s.cfgs, &mut s.diags) {
                     Some(body) => body,
-                    None => {
-                        s.diags.error(
-                            Code::NOT_BUILT,
-                            Span::DUMMY,
-                            format!("body {} does not re-read from its span: stripping and the item pass disagree", job.body),
-                        );
-                        return finish(s, inv, input_path.as_deref());
-                    }
+                    // The refusal is already the diagnostic: the body parser
+                    // named the program's own syntax at the byte that failed,
+                    // and a second error blaming the item pass would be this
+                    // compiler reporting its own reading of text it has the
+                    // span of.
+                    None => return finish(s, inv, input_path.as_deref()),
                 };
                 // The body's macros expand here, under the scope of the item
                 // that wrote them — the expansion the crate-wide pass used to
@@ -5914,7 +5916,8 @@ fn prelude_words() -> &'static std::collections::HashSet<&'static str> {
     static WORDS: std::sync::OnceLock<std::collections::HashSet<&'static str>> = std::sync::OnceLock::new();
     WORDS.get_or_init(|| {
         let mut words = std::collections::HashSet::new();
-        for source in [CORE_PRELUDE, crate::prelude::SOURCE] {
+        let surface = std::iter::once(CORE_PRELUDE).chain(crate::prelude::every_fragment());
+        for source in surface {
             let bytes = source.as_bytes();
             let mut index = 0;
             while index < bytes.len() {
@@ -6260,7 +6263,7 @@ fn parse_deferred_body(file: FileId, slice: &str, base: u32, cfgs: &busty_syntax
             Err(_) => {}
         }
     }
-    let mut body = busty_syntax::parse_body_in(file, slice, cfgs, diags)?;
+    let mut body = busty_syntax::parse_body_in(file, slice, base, cfgs, diags)?;
     busty_syntax::rebase_body(&mut body, base);
     Some(body)
 }
@@ -8053,7 +8056,7 @@ mod tests {
         let span = slot.span.expect("a deferred body");
         let slice = &text[span.lo as usize..span.hi as usize];
         assert!(slice.starts_with('{') && slice.ends_with('}'), "the span is the body's braces: {slice:?}");
-        let mut body = busty_syntax::parse_body(span.file, slice, &mut s.diags).expect("the body re-reads");
+        let mut body = busty_syntax::parse_body(span.file, slice, span.lo, &mut s.diags).expect("the body re-reads");
         busty_syntax::rebase_body(&mut body, span.lo);
         let tail_lo = body.tail.as_ref().map(|tail| tail.span.lo).expect("`x * 2` is the tail");
         assert!(tail_lo > span.lo && tail_lo < span.hi, "the tail lands inside the file span, not the slice's");
