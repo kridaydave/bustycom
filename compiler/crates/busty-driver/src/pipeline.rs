@@ -489,9 +489,12 @@ pub mod core {
             Err(Error),
         }
 
-        pub struct Error {
-            pub code: i64,
-        }
+        /// `core::fmt::Error`: rustc's unit struct, the value `fmt::Result`'s `Err`
+        /// carries and the one a program writes as `fmt::Error`. It was declared
+        /// here with a `code` field no program and no part of the runtime read,
+        /// which left `fmt::Error` unspellable as a value — serde's `custom` for it
+        /// returns exactly that.
+        pub struct Error;
 
         pub struct Formatter {
             pub handle: i64,
@@ -543,6 +546,30 @@ pub mod core {
         impl Display for char {
             fn fmt(&self, f: &mut Formatter) -> Result {
                 f.write_char(*self)
+            }
+        }
+
+        // `fmt::Error` is an error type a program carries around: rustc derives
+        // `Debug`, writes `Display` and implements `std::error::Error` for it, so a
+        // trait whose supertrait is `Error` — every data format's own error trait is
+        // one — can be implemented for it. Its `Display` is rustc's sentence.
+        impl Debug for Error {
+            fn fmt(&self, f: &mut Formatter) -> Result {
+                f.write_str("Error");
+                Result::Ok(())
+            }
+        }
+
+        impl Display for Error {
+            fn fmt(&self, f: &mut Formatter) -> Result {
+                f.write_str("an error occurred when formatting an argument");
+                Result::Ok(())
+            }
+        }
+
+        impl crate::core::error::Error for Error {
+            fn description(&self) -> &str {
+                "an error occurred when formatting an argument"
             }
         }
 
@@ -5185,6 +5212,7 @@ fn ty_to_meta(ty: Ty, adt_name: &impl Fn(DefId) -> Option<String>) -> Option<bus
             ElemTy::Float(float) => Some(MetaTy::Primitive(float.name().to_owned())),
             ElemTy::Adt(def) => adt_name(def).map(MetaTy::Adt),
             ElemTy::Str => Some(MetaTy::Str),
+            ElemTy::String => Some(MetaTy::String),
             // A byte-slice payload is written as the slice it is, so a cross-crate
             // `Option<&[u8]>` records as one rather than as an `Option<&str>`.
             ElemTy::Bytes => Some(MetaTy::Slice {
@@ -5207,6 +5235,7 @@ fn ty_to_meta(ty: Ty, adt_name: &impl Fn(DefId) -> Option<String>) -> Option<bus
         Ty::Int(int) => Some(MetaTy::Primitive(int.name().to_owned())),
         Ty::Float(float) => Some(MetaTy::Primitive(float.name().to_owned())),
         Ty::Str => Some(MetaTy::Str),
+        Ty::String => Some(MetaTy::String),
         Ty::Adt(def) => adt_name(def).map(MetaTy::Adt),
         Ty::Ref { def, mutable } => adt_name(def).map(|path| MetaTy::Ref { path, mutable }),
         Ty::Slice { elem: element, mutable } => Some(MetaTy::Slice { elem: Box::new(elem(element)?), mutable }),

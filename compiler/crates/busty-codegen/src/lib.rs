@@ -416,6 +416,8 @@ impl<'a> CodegenItem<'a> {
                     Rvalue::OptionUnwrapOr { option, default } => vec![option, default],
                     Rvalue::FloatMethod { value, .. } | Rvalue::FloatFromBits { value, .. } => vec![value],
                     Rvalue::StrReplace { base, from, to } => vec![base, from, to],
+                    Rvalue::StrJoin { sep, .. } => vec![sep],
+                    Rvalue::VecEq { .. } => Vec::new(),
                     Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim(operand) | Rvalue::CowIntoOwned(operand) => vec![operand],
                     Rvalue::StrTest { base, pat, .. } => vec![base, pat],
                     Rvalue::BTreeInsert { key, value, .. } => vec![key, value],
@@ -1500,6 +1502,8 @@ impl LlvmBackend {
         let mut declared: Vec<DefId> = Vec::new();
         let mut used_intrinsics: Vec<Intrinsic> = Vec::new();
         let mut uses_str_replace = false;
+        let mut uses_str_join = false;
+        let mut uses_vec_eq = false;
         // `for c in s.chars()` decodes UTF-8, and the decoder is one function of
         // this module's, emitted below when a turn of a loop uses it.
         let used_str_trim = item.mir.blocks.iter().any(|block| block.statements.iter().any(|s| matches!(s, Statement::Assign(_, Rvalue::StrTrim(_)))));
@@ -1615,6 +1619,12 @@ impl LlvmBackend {
                 }
                 if matches!(rvalue, Rvalue::PopFront(_)) && !needed_libc.contains(&"llvm.memcpy") {
                     needed_libc.push("llvm.memcpy");
+                }
+                if matches!(rvalue, Rvalue::StrJoin { .. }) {
+                    uses_str_join = true;
+                }
+                if matches!(rvalue, Rvalue::VecEq { .. }) {
+                    uses_vec_eq = true;
                 }
                 if matches!(rvalue, Rvalue::StrReplace { .. }) {
                     // `str::replace` reaches the emitter as this rvalue, not as
@@ -1988,6 +1998,12 @@ impl LlvmBackend {
                 declares.push_str(declaration);
                 declares.push('\n');
             }
+        }
+        if uses_vec_eq {
+            declares.push_str("declare i32 @busty_vec_eq(ptr noundef, i64 noundef, ptr noundef, i64 noundef, i64 noundef, i64 noundef)\n");
+        }
+        if uses_str_join {
+            declares.push_str("declare ptr @busty_str_join(ptr noundef, i64 noundef, i64 noundef, ptr noundef, i64 noundef, ptr noundef, ptr noundef)\n");
         }
         if used_intrinsics.contains(&Intrinsic::StrReplace) || uses_str_replace {
             declares.push_str("declare ptr @busty_str_replace(ptr noundef, i64 noundef, ptr noundef, i64 noundef, ptr noundef, i64 noundef, ptr noundef, ptr noundef)\n");
@@ -2416,8 +2432,10 @@ impl LlvmBackend {
                     Statement::StoreIndex { base, index, value } => {
                         let (pointer, element_ty) = checked_element(item, base, index, &mut temps, &mut ir)?;
                         // The element the store overwrites is released first, as
-                        // an assignment to a local releases what it held.
-                        if needs_glue(item, element_ty) {
+                        // an assignment to a local releases what it held. An
+                        // element is released by the owner of the slot, so a
+                        // `String` the slot holds gives its buffer back here.
+                        if sequence_element_glue(item, element_ty) {
                             emit_drop(item, element_ty, pointer.clone(), &mut temps, &mut ir, &mut glues)?;
                         }
                         let (written, ty) = value_of(item, value, &mut temps, &mut ir)?;
@@ -2685,6 +2703,12 @@ impl LlvmBackend {
                     }
                     Rvalue::StrReplace { base, from, to } => {
                         emit_str_replace(item, *dest, base, from, to, &mut temps, &mut ir)?;
+                    }
+                    Rvalue::StrJoin { base, sep, stride } => {
+                        emit_str_join(item, *dest, base, sep, *stride, &mut temps, &mut ir)?;
+                    }
+                    Rvalue::VecEq { left, right, stride, kind } => {
+                        emit_vec_eq(item, *dest, left, right, *stride, *kind, &mut temps, &mut ir)?;
                     }
                     Rvalue::StrTrim(base) => {
                         emit_str_trim(item, *dest, base, &mut temps, &mut ir)?;
@@ -5656,12 +5680,13 @@ pub(crate) fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
         // slot: the site does not know the concrete type, so the question "is there
         // anything to do" is answered by the table and not here.
         Ty::Dyn { owned: true, .. } => true,
-        // An array releases every element that owns something.
-        Ty::Array { elem, len } => len > 0 && needs_glue(item, elem.ty()),
+        // An array releases every element that owns something, and a `String`
+        // element owns the buffer its first word names.
+        Ty::Array { elem, len } => len > 0 && sequence_element_glue(item, elem.ty()),
         // An `Option` releases the payload its tag says it holds, so it owns what
         // the payload owns — inside a struct, a tuple or a variant, where the
         // payload has no binding of its own to be dropped at the end of.
-        Ty::Option { elem } => needs_glue(item, elem.ty()),
+        Ty::Option { elem } => sequence_element_glue(item, elem.ty()),
         // A vector always owns a buffer the allocator has to get back, whatever its
         // elements are; the live elements' own glue is asked for inside the
         // release, one element at a time.
@@ -5699,6 +5724,15 @@ pub(crate) fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether a *sequence element* of this type gives up something when the
+/// sequence does. A `String` is the one type whose own release is its owner's
+/// statement rather than a glue function, so `needs_glue` answers false for it —
+/// but a live element of a vector or an array has no statement of its own, and
+/// the release that walks the elements is the one that gives its buffer back.
+fn sequence_element_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
+    matches!(ty, Ty::String) || needs_glue(item, ty)
 }
 
 /// Whether `emit_drop` calls `free` for this type itself rather than through
@@ -5832,7 +5866,7 @@ pub(crate) fn emit_drop(
         // whatever the slot happens to contain.
         Ty::Option { elem } => {
             let element = elem.ty();
-            if needs_glue(item, element) {
+            if sequence_element_glue(item, element) {
                 let shape = item.llvm(ty);
                 let tag_at = temps.next();
                 ir.push_str(&format!("  %{tag_at} = getelementptr inbounds {shape}, ptr {pointer}, i64 0, i32 0\n"));
@@ -5866,6 +5900,19 @@ pub(crate) fn emit_drop(
                 "  call void @{}(ptr noundef {pointer})\n",
                 glue_symbol(item.prefix, def)
             ));
+        }
+        // A `String` is a buffer and its length: the first word is the
+        // allocation, and the words are zeroed after it so a second release of
+        // this slot — the unwind walk over a value whose glue already ran —
+        // finds nothing rather than memory somebody else owns.
+        Ty::String => {
+            let (data_slot, len_slot, cap_slot) = vec_words_at(&pointer, temps, ir);
+            let data = temps.next();
+            ir.push_str(&format!("  %{data} = load ptr, ptr {data_slot}\n"));
+            ir.push_str(&format!("  call void @free(ptr noundef %{data})\n"));
+            ir.push_str(&format!("  store ptr null, ptr {data_slot}\n"));
+            ir.push_str(&format!("  store i64 0, ptr {len_slot}\n"));
+            ir.push_str(&format!("  store i64 0, ptr {cap_slot}\n"));
         }
         _ => {}
     }
@@ -6842,6 +6889,15 @@ fn sequence_parts(
             ir.push_str(&format!("  %{length} = load i64, ptr {len_slot}\n"));
             Ok((format!("%{data}"), format!("%{length}"), elem.ty()))
         }
+        // A place that is itself an address — `&v[i]`, `for x in &v`, a method
+        // receiver taken of an element — names its bytes one step away: the
+        // pointee's own shape is what a length or an index reads.
+        Ty::PrimRef { elem, .. } | Ty::RawPtr { elem, .. } => {
+            let mut pointee = Place { local: place.local, projections: place.projections.clone() };
+            pointee.projections.push(Projection::Deref);
+            let _ = elem;
+            sequence_parts(item, &pointee, temps, ir)
+        }
         // A `String` is a buffer and a length exactly as a `u8` vector is.
         Ty::String => {
             let (_, len_slot, _, ptr_slot) = vec_words(item, place, temps, ir)?;
@@ -6956,7 +7012,7 @@ fn emit_vec_element_drops(
     ir: &mut String,
     glues: &mut Glues,
 ) -> Result<(), String> {
-    if !needs_glue(item, elem_ty) {
+    if !sequence_element_glue(item, elem_ty) {
         return Ok(());
     }
     let (data_slot, len_slot, _) = vec_words_at(pointer, temps, ir);
@@ -7016,7 +7072,7 @@ fn emit_array_element_drops(
     ir: &mut String,
     glues: &mut Glues,
 ) -> Result<(), String> {
-    if !needs_glue(item, elem_ty) || len == 0 {
+    if !sequence_element_glue(item, elem_ty) || len == 0 {
         return Ok(());
     }
     // A frame that reaches here with no cursor of its own starts at the first
@@ -7206,6 +7262,19 @@ fn emit_vec_extend(
     ir.push_str(&format!("  store i64 %{nidx}, ptr %{idx_slot}\n"));
     ir.push_str(&format!("  br label %{head}\n"));
     ir.push_str(&format!("{done}:\n"));
+    // Each element the loop copied into `v` is now `v`'s, so the sequence they
+    // came from gives up its words: its release runs over an empty vector rather
+    // than freeing the buffers the copy's new owner still holds.
+    if sequence_element_glue(item, elem_ty) {
+        let pointer = place_address(item, other, temps, ir)?.0;
+        let (data_slot, len_slot, cap_slot) = vec_words_at(&pointer, temps, ir);
+        let data = temps.next();
+        ir.push_str(&format!("  %{data} = load ptr, ptr {data_slot}\n"));
+        ir.push_str(&format!("  call void @free(ptr noundef %{data})\n"));
+        ir.push_str(&format!("  store ptr null, ptr {data_slot}\n"));
+        ir.push_str(&format!("  store i64 0, ptr {len_slot}\n"));
+        ir.push_str(&format!("  store i64 0, ptr {cap_slot}\n"));
+    }
     let _ = base_ptr;
     Ok(())
 }
@@ -7334,6 +7403,69 @@ fn emit_str_replace(
     let buffer = temps.next();
     ir.push_str(&format!(
         "  %{buffer} = call ptr @busty_str_replace(ptr noundef {text_data}, i64 {text_len}, ptr noundef {from_data}, i64 {from_len}, ptr noundef {to_data}, i64 {to_len}, ptr noundef %{len_slot}, ptr noundef %{cap_slot})\n"
+    ));
+    let len = temps.next();
+    ir.push_str(&format!("  %{len} = load i64, ptr %{len_slot}\n"));
+    let cap = temps.next();
+    ir.push_str(&format!("  %{cap} = load i64, ptr %{cap_slot}\n"));
+    let whole = temps.next();
+    ir.push_str(&format!("  %{whole} = insertvalue {{ ptr, i64, i64 }} undef, ptr %{buffer}, 0\n"));
+    let with_len = temps.next();
+    ir.push_str(&format!("  %{with_len} = insertvalue {{ ptr, i64, i64 }} %{whole}, i64 %{len}, 1\n"));
+    let with_cap = temps.next();
+    ir.push_str(&format!("  %{with_cap} = insertvalue {{ ptr, i64, i64 }} %{with_len}, i64 %{cap}, 2\n"));
+    ir.push_str(&format!("  store {{ ptr, i64, i64 }} %{with_cap}, ptr %l{}\n", dest.0));
+    Ok(())
+}
+
+/// `a == b` over two sequences of one element type: the runtime compares the
+/// lengths and then the elements by their kind, which is what rustc's derived
+/// `PartialEq for Vec<T>` does.
+fn emit_vec_eq(
+    item: &CodegenItem<'_>,
+    dest: Local,
+    left: &Place,
+    right: &Place,
+    stride: u64,
+    kind: u8,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let (a, a_len, _) = sequence_parts(item, left, temps, ir)?;
+    let (b, b_len, _) = sequence_parts(item, right, temps, ir)?;
+    let equal = temps.next();
+    ir.push_str(&format!(
+        "  %{equal} = call i32 @busty_vec_eq(ptr noundef {a}, i64 {a_len}, ptr noundef {b}, i64 {b_len}, i64 {stride}, i64 {kind})\n"
+    ));
+    let answer = temps.next();
+    ir.push_str(&format!("  %{answer} = icmp ne i32 %{equal}, 0\n"));
+    ir.push_str(&format!("  store i1 %{answer}, ptr %l{}\n", dest.0));
+    Ok(())
+}
+
+/// `v.join(sep)` over text elements: the runtime reads each element's own bytes
+/// — the stride and the count come from the sequence — and answers a fresh
+/// `String`'s buffer, length and capacity. Nothing in the sequence is copied or
+/// released here, and the answer owns only its own buffer.
+fn emit_str_join(
+    item: &CodegenItem<'_>,
+    dest: Local,
+    base: &Place,
+    sep: &Operand,
+    stride: u64,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let (items, count, _) = sequence_parts(item, base, temps, ir)?;
+    let (sep_data, sep_len, sep_ty) = sequence_parts_of_value(item, sep, temps, ir)?;
+    if !matches!(sep_ty, Ty::Str) {
+        return Err(format!("`join` separator `{}`", sep_ty.name()));
+    }
+    let len_slot = temps.slot("i64");
+    let cap_slot = temps.slot("i64");
+    let buffer = temps.next();
+    ir.push_str(&format!(
+        "  %{buffer} = call ptr @busty_str_join(ptr noundef {items}, i64 {count}, i64 {stride}, ptr noundef {sep_data}, i64 {sep_len}, ptr noundef %{len_slot}, ptr noundef %{cap_slot})\n"
     ));
     let len = temps.next();
     ir.push_str(&format!("  %{len} = load i64, ptr %{len_slot}\n"));
