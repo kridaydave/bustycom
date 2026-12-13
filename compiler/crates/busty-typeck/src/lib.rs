@@ -2192,6 +2192,18 @@ struct Checker<'a> {
     /// writes — so it is refused where a direct write to a sibling field is not,
     /// which is the granularity rustc's borrow checker reaches too.
     frozen_roots: Vec<LocalId>,
+    /// Every borrow of a place this body has taken, with the scope that keeps it
+    /// alive. A move empties storage a live borrow promised would stay where it
+    /// is — zeroing a field a reference still points at is the one thing a cut
+    /// must never do — so the borrow's scope is asked before a field is cut.
+    /// Liveness is the block rather than the last use: a borrow that ends earlier
+    /// costs a refusal someone reports, and the other error writes memory.
+    borrows: Vec<(TPlace, usize)>,
+    /// Set while a format argument is being checked. The formatter reads a place
+    /// and prints it without taking it — its copy is never dropped — so a field
+    /// printed through `&self` stays a read there, and every other read behind a
+    /// reference is a move this build refuses.
+    in_format_arg: bool,
     /// Set when this body is a closure's. Its captures are places inside the
     /// environment, and a name that is not a local of this body is one of them.
     closure: Option<ClosureBody>,
@@ -2727,6 +2739,8 @@ impl<'a> Checker<'a> {
             loops: Vec::new(),
             frozen: Vec::new(),
             frozen_roots: Vec::new(),
+            borrows: Vec::new(),
+            in_format_arg: false,
             closure: None,
             inner_closures: Vec::new(),
             suppressed: false,
@@ -4152,6 +4166,45 @@ impl<'a> Checker<'a> {
             }
             None => Ok(()),
         }
+    }
+
+    /// Remember that this expression's place was borrowed, with the scope that
+    /// keeps the borrow alive. A place that is not one (`&compute()`) owns
+    /// nothing any move could empty.
+    fn note_borrow_of(&mut self, inner: &ExprTree) {
+        if self.is_place(inner) {
+            if let Ok((place, _)) = self.check_place_quietly(inner) {
+                let scope = *self.scopes.last().unwrap_or(&0);
+                self.borrows.push((place, scope));
+            }
+        }
+    }
+
+    /// `check_place` without the diagnostics: the borrow question is asked about a
+    /// place the arm is about to check properly, and answering it must not report
+    /// a second time.
+    fn check_place_quietly(&mut self, expr: &ExprTree) -> Result<(TPlace, Ty), ()> {
+        let mark = self.diags.checkpoint();
+        let answer = self.check_place(expr);
+        self.diags.rewind(mark);
+        answer
+    }
+
+    /// The live borrow whose place overlaps this one, if any: `&s.v` meets a cut
+    /// of `s.v` or of `s`, and a borrow of a sibling field meets neither. A
+    /// borrow is live while the block that took it is still open, which is the
+    /// one lifetime question this build can answer without a borrow checker.
+    fn live_borrow_of(&self, place: &TPlace) -> Option<&TPlace> {
+        self.borrows.iter().find_map(|(borrowed, scope)| {
+            if borrowed.local != place.local || !self.scopes.contains(scope) {
+                return None;
+            }
+            let inside = borrowed.projections.len() <= place.projections.len()
+                && place.projections[..borrowed.projections.len()] == borrowed.projections[..];
+            let holds = place.projections.len() <= borrowed.projections.len()
+                && borrowed.projections[..place.projections.len()] == place.projections[..];
+            (inside || holds).then_some(borrowed)
+        })
     }
 
     /// Record that a field left its binding: the parent keeps everything the move
@@ -6417,6 +6470,29 @@ self.is_place(base)
         _ => None,
     };
     if let Some((pointee_ty, _)) = derefed {
+        // Behind a reference there is no value of this frame's to format: the
+        // read that this build lowers copies the referent out and the copy is
+        // released, which frees what the reference's owner still holds. rustc
+        // formats through `Display for &T`; this build has no such forwarding for
+        // a value that owns an allocation, so it says so instead of freeing the
+        // buffer twice.
+        // The two builtin heap values are the ones this build's format reads *by
+        // value*: the view it builds is a copy of the three words, and the copy is
+        // released, which frees the buffer the reference's owner still holds. A
+        // user type formats through its own `Debug`/`Display`, which takes the
+        // value by reference and releases nothing, so it stays as it was.
+        if matches!(pointee_ty, Ty::String | Ty::Vec { .. }) {
+            refusal(
+                self.diags,
+                span,
+                &format!(
+                    "`{{}}`/`{{:?}}` of a `{}` (the formatter reads a built-in heap value by value, \
+                     so the copy it would release is the reference owner's buffer)",
+                    self.shown(ty)
+                ),
+            );
+            return Err(());
+        }
         let inner = TExpr { ty: pointee_ty, span, kind: TExprKind::Deref(Box::new(arg)) };
         // `&&str`'s pointee is `&str` (`Ty::Str`): Deref of a `&str` value is
         // the text itself, which formats as `Str`/`StrDebug` below via the
@@ -10301,6 +10377,13 @@ self.is_place(base)
     /// formatted twice. A bare local is read without a move; everything else is
     /// checked as an ordinary expression.
     fn check_format_arg(&mut self, expr: &ExprTree) -> Result<TExpr, ()> {
+        let outer = std::mem::replace(&mut self.in_format_arg, true);
+        let checked = self.check_format_arg_inner(expr);
+        self.in_format_arg = outer;
+        checked
+    }
+
+    fn check_format_arg_inner(&mut self, expr: &ExprTree) -> Result<TExpr, ()> {
         if let ExprKind::Path(payload) = &expr.kind {
             let segments = &payload.segments;
             if segments.len() == 1 {
@@ -15886,6 +15969,8 @@ self.is_place(base)
             loops: Vec::new(),
             frozen: Vec::new(),
             frozen_roots: Vec::new(),
+            borrows: Vec::new(),
+            in_format_arg: false,
             suppressed: false,
             bound_failure: None,
             no_move: false,
@@ -21224,23 +21309,41 @@ self.function_item_of(segments)
                     // move* in rustc: the parent's glue must not release it a
                     // second time. The read takes the value, and the slot it came
                     // from is cut — zeroed — so the glue that walks the parent
-                    // later finds nothing there to release. A value whose glue
-                    // would still follow a pointer the zeroes leave null, or run
-                    // a destructor that reads those fields, is refused by name
-                    // rather than cut.
-                    if !place.projections.is_empty()
-                        && self.owns_a_read_value(ty)
-                        && self.place_behind_ref(&place).is_none()
-                    {
+                    // later finds nothing there to release. What the cut may not
+                    // do is empty storage someone else was promised: a value whose
+                    // glue would follow a pointer the zeroes leave null, or run a
+                    // destructor that reads those fields, is refused by name; so is
+                    // a place reached through a reference.
+                    let owns = !place.projections.is_empty() && self.owns_a_read_value(ty);
+                    if owns && self.place_through_env(&place) {
+                        refusal(
+                            self.diags,
+                            span,
+                            &format!(
+                                "moving a field out of a value a closure captured (`{}`)",
+                                field_text(base, field)
+                            ),
+                        );
+                        return Err(());
+                    }
+                    if owns && !self.in_format_arg && self.place_behind_ref(&place).is_some() {
+                        self.diags.error(
+                            Code::MOVE_OUT_OF_REF,
+                            span,
+                            format!(
+                                "cannot move out of `{}` which is behind a reference: the borrow promises \
+                                 the storage stays where it is, and a move would empty it",
+                                field_text(base, field)
+                            ),
+                        );
+                        return Err(());
+                    }
+                    // A borrowed place stays a copy: the formatter reads a field
+                    // through `&self` to print it and never takes it, and that is
+                    // the only read behind a reference left.
+                    let cut = owns && self.place_behind_ref(&place).is_none();
+                    if cut {
                         let written = field_text(base, field);
-                        if self.place_through_env(&place) {
-                            refusal(
-                                self.diags,
-                                span,
-                                &format!("moving a field out of a value a closure captured (`{written}`)"),
-                            );
-                            return Err(());
-                        }
                         if let Some(parent) = self.parent_with_drop(&place) {
                             self.diags.error(
                                 Code::MOVE_OUT_OF_DROP,
@@ -21257,6 +21360,14 @@ self.function_item_of(segments)
                                 self.diags,
                                 span,
                                 &format!("moving a field out of a struct (`{written}`)"),
+                            );
+                            return Err(());
+                        }
+                        if self.live_borrow_of(&place).is_some() {
+                            self.diags.error(
+                                Code::MOVE_WHILE_BORROWED,
+                                span,
+                                format!("cannot move out of `{written}` because it is borrowed"),
                             );
                             return Err(());
                         }
@@ -21306,6 +21417,10 @@ self.function_item_of(segments)
             }
             }
             ExprKind::Ref { mutable, inner } => {
+                // A borrow a cut could empty under: `let r = &s; let x = s.v;` is
+                // rustc's E0505, and the scope that holds the borrow is what says
+                // whether it is still live when the move happens.
+                self.note_borrow_of(inner);
                 // `&v` where `v`'s own type is a literal still waiting for its
                 // fallback (`let v = 7; f(&v)`, and `(1..=3).contains(&2)`): the
                 // reference's expected type settles it here, which is the same

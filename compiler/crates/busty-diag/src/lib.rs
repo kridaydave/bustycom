@@ -378,6 +378,9 @@ impl Code {
     /// A field moved out of a type that implements `Drop`: rustc refuses it
     /// because the destructor would run on a value with a hole in it.
     pub const MOVE_OUT_OF_DROP: Code = Code("E0509");
+    /// A value moved while a borrow of the place that holds it is live: the
+    /// borrow promises the storage stays where it is, and a move empties it.
+    pub const MOVE_WHILE_BORROWED: Code = Code("E0505");
     /// The left side of an `=` that is not an assignable place.
     pub const NOT_ASSIGNABLE: Code = Code("E0070");
     /// A struct field of reference type with no lifetime parameter.
