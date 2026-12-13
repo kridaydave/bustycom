@@ -43,7 +43,7 @@ use busty_store::{
 use busty_syntax::{
     AssignExpr, ArmTree, BinOp, BodyTree, CallExpr, CastExpr, ClosureExpr, ExprKind, ExprTree, FieldExpr, FmtExpr,
     FmtKind, FmtPiece, FmtSpec, FmtTarget, ForExpr, IfExpr, LetPatStmt, LetStmt, LoopExpr, MacroExpr, MatchExpr,
-    MethodCallExpr, PatTree,
+    MethodCallExpr, PatTree, PlaceTree,
     PathExpr, QualifiedPathExpr, StmtForm, StmtTree, StructLitExpr, TySrc, UnOp, Vis, WhileExpr,
 };
 
@@ -16481,6 +16481,164 @@ self.is_place(base)
         Ok(Some(self.check_expr(&desugared, Some(Ty::Unit))?))
     }
 
+    /// `for (i, x) in it.enumerate()` where `it` is a value with its own `impl
+    /// Iterator`: rustc's `Enumerate` hands out each item with the count taken
+    /// before it, and this build has no adapter value to hold that pair, so the
+    /// pair is built where the loop reads it. The desugaring is rustc's, spelled
+    /// out — the count held before the increment, and the body run after it, so a
+    /// `continue` in the body cannot skip a number:
+    ///
+    /// ```text
+    /// {
+    ///     let mut <iter> = it;
+    ///     let mut <n> = 0;
+    ///     loop {
+    ///         match <iter>.next() {
+    ///             Some(<item>) => { let <a> = <n>; <n> = <n> + 1; let <b> = <item>; body }
+    ///             _ => break,
+    ///         }
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// One name in the pattern takes the pair whole, as the tuple it is. The tree
+    /// is checked as source, so `next` is the user's own impl — `&mut self` and
+    /// all — and the element type is the one its `type Item` binding names, with
+    /// no builtin iterator path to fall back on.
+    ///
+    /// `Ok(None)` for anything that is not `.enumerate()` on such a value, with the
+    /// probe's state put back, so every other loop shape still answers below.
+    fn for_over_enumerate_value(
+        &mut self,
+        binding: &Option<(String, Span, bool)>,
+        second: Option<&(String, Span, bool)>,
+        iter: &ExprTree,
+        body: &BodyTree,
+        span: Span,
+    ) -> Result<Option<TExpr>, ()> {
+        let ExprKind::MethodCall(call) = &iter.kind else { return Ok(None) };
+        if call.name != "enumerate" || !call.args.is_empty() || !call.type_args.is_empty() {
+            return Ok(None);
+        }
+        let Some(iterator) = self.iterator_trait() else { return Ok(None) };
+        let probed = self.probe_rolled_back(|checker| match checker.is_place(&call.receiver) {
+            true => checker.check_place(&call.receiver).map(|(_, ty)| ty),
+            false => checker.check_expr(&call.receiver, None).map(|value| value.ty),
+        });
+        let Ok(probed) = probed else { return Ok(None) };
+        let source = self.representative(probed);
+        if !matches!(source, Ty::Adt(_) | Ty::App(_)) || self.res.impl_method(source, iterator, "next").is_none() {
+            return Ok(None);
+        }
+        // The element is the impl's own `Item`; one whose binding does not resolve
+        // is refused where it is written, and one that never resolves has no
+        // element type to bind here.
+        if self.assoc_binding_in(source, iterator, "Item", span).is_none() {
+            return Ok(None);
+        }
+        let iter_name = "<the iterator of this for loop>";
+        let count_name = "<the count of this for loop>";
+        let item_name = "<the item of this for loop>";
+        let read = |name: &str| ExprTree {
+            span,
+            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], span })),
+        };
+        let next_call = ExprTree {
+            span,
+            kind: ExprKind::MethodCall(Box::new(MethodCallExpr {
+                receiver: Box::new(read(iter_name)),
+                name: "next".to_owned(),
+                name_span: span,
+                type_args: Vec::new(),
+                args: Vec::new(),
+            })),
+        };
+        let bind = |name: &str, at: Span, mutable: bool, init: ExprTree| StmtTree {
+            span: at,
+            form: StmtForm::Let(Box::new(LetStmt { name: name.to_owned(), name_span: at, mutable, ty: None, init: Some(init) })),
+        };
+        let mut stmts = Vec::new();
+        match (binding, second) {
+            // `for p in it.enumerate()`: the pair is the tuple rustc's adapter
+            // would have carried, and the binding owns it.
+            (Some((name, at, mutable)), None) => {
+                let pair = ExprTree {
+                    span,
+                    kind: ExprKind::Tuple(vec![read(count_name), read(item_name)]),
+                };
+                stmts.push(bind(name, *at, *mutable, pair));
+            }
+            (first, second) => {
+                if let Some((name, at, mutable)) = first {
+                    stmts.push(bind(name, *at, *mutable, read(count_name)));
+                }
+                if let Some((name, at, mutable)) = second {
+                    stmts.push(bind(name, *at, *mutable, read(item_name)));
+                }
+            }
+        }
+        // The count moves on before the body runs, so a `continue` in a crate's
+        // loop cannot make two turns share a number.
+        stmts.push(StmtTree {
+            span,
+            form: StmtForm::Expr(ExprTree {
+                span,
+                kind: ExprKind::Assign(Box::new(AssignExpr {
+                    place: PlaceTree { base: count_name.to_owned(), base_span: span, derefs: 0, fields: Vec::new(), span },
+                    value: Box::new(ExprTree {
+                        span,
+                        kind: ExprKind::Binary(
+                            BinOp::Add,
+                            Box::new(read(count_name)),
+                            Box::new(ExprTree { span, kind: ExprKind::Int { value: 1i128.into(), suffix: Some(IntTy::Usize) } }),
+                        ),
+                    }),
+                })),
+            }),
+        });
+        let arm_body = ExprTree {
+            span,
+            kind: ExprKind::Block(Box::new(BodyTree {
+                stmts,
+                tail: Some(Box::new(ExprTree { span, kind: ExprKind::Block(Box::new(body.clone())) })),
+            })),
+        };
+        let arms = vec![
+            ArmTree {
+                pattern: PatTree::Variant {
+                    path: vec!["Some".to_owned()],
+                    path_span: span,
+                    args: vec![PatTree::Binding { name: item_name.to_owned(), mutable: false, span }],
+                    parens: true,
+                },
+                guard: None,
+                body: arm_body,
+                span,
+            },
+            ArmTree { pattern: PatTree::Wild, guard: None, body: ExprTree { span, kind: ExprKind::Break }, span },
+        ];
+        let turn = ExprTree {
+            span,
+            kind: ExprKind::Match(Box::new(MatchExpr { scrutinee: Box::new(next_call), arms })),
+        };
+        let desugared = ExprTree {
+            span,
+            kind: ExprKind::Block(Box::new(BodyTree {
+                stmts: vec![
+                    bind(iter_name, span, true, (*call.receiver).clone()),
+                    bind(count_name, span, true, ExprTree { span, kind: ExprKind::Int { value: 0i128.into(), suffix: Some(IntTy::Usize) } }),
+                ],
+                tail: Some(Box::new(ExprTree {
+                    span,
+                    kind: ExprKind::Loop(Box::new(LoopExpr {
+                        body: BodyTree { stmts: Vec::new(), tail: Some(Box::new(turn)) },
+                    })),
+                })),
+            })),
+        };
+        Ok(Some(self.check_expr(&desugared, Some(Ty::Unit))?))
+    }
+
     /// `for x in bag` over a container with its own `impl IntoIterator`: the loop is
     /// the `into_iter` call desugared, and the iterator it answers is walked by the
     /// user's own `next`. `None` when the container has no such impl at all, so the
@@ -17017,6 +17175,13 @@ self.is_place(base)
         body: &BodyTree,
         span: Span,
     ) -> Result<TExpr, ()> {
+        // `for (i, x) in it.enumerate()` over a value with its own `impl Iterator`:
+        // there is no adapter value to hold the pair, so the loop is the pair built
+        // where it reads it. Answered before any builtin shape, because the receiver
+        // is the user's iterator and not a sequence this build walks.
+        if let Some(loop_expr) = self.for_over_enumerate_value(binding, second.as_ref(), iter, body, span)? {
+            return Ok(loop_expr);
+        }
         let mut before = self.move_flags();
         let item_views_before = self.item_views.len();
         let mut destructure: Vec<TStmt> = Vec::new();
