@@ -5672,43 +5672,18 @@ pub(crate) fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
             if drop_method(item, def).is_some() {
                 return true;
             }
-            // A map owns the block its table lives in, so the end of the binding's
-            // scope releases it. A deque is the same case and the one that showed
-            // the cost of forgetting it: its only declared field is the pointer to
-            // the ring, so the layout walk below calls it inert and every ring
-            // leaks whole. Nothing a conformance gate looks at can see that; a
-            // valgrind run on one program can.
-            if item.builtin_row(def).is_some_and(|row| row.kind == busty_store::BuiltinKind::HashMap) {
-                return true;
-            }
-            if matches!(
-                item.builtin_kind(def),
-                Some(
-                    busty_store::BuiltinKind::BTreeMap
-                        | busty_store::BuiltinKind::BTreeSet
-                        | busty_store::BuiltinKind::VecDeque
-                )
-            ) {
-                return true;
-            }
-            // A list owns every node it holds, whatever they contain: the three
-            // words are the head and tail of a chain the allocator lent it.
-            if item.builtin_kind(def) == Some(busty_store::BuiltinKind::LinkedList) {
-                return true;
-            }
-            // A counted handle owns the block its count lives in, so the end of
-            // the binding's scope is where the count comes off.
-            if matches!(
-                item.builtin_kind(def),
-                Some(busty_store::BuiltinKind::Arc | busty_store::BuiltinKind::Rc | busty_store::BuiltinKind::Weak)
-            ) {
-                return true;
-            }
-            // A `Mutex` owns the cell its value lives in and whatever that value
-            // owns. Its one declared field is the cell's address, which the layout
-            // walk below reads as inert, so without this arm a locked value — its
-            // text, its buffer, the cell itself — leaks whole at every drop.
-            if item.builtin_kind(def) == Some(busty_store::BuiltinKind::Mutex) {
+            // A builtin that owns storage of its own answers for every kind at once:
+            // `BuiltinKind::owns_storage` is the one place that says which those are,
+            // and it is exhaustive, so a new kind cannot be added without a decision.
+            //
+            // This used to be a list here — a map, a deque, a list, a counted handle
+            // — and a list is the defect: a deque whose ring nothing freed, a `Mutex`
+            // whose cell nothing freed and a `OnceLock` in the same state were each
+            // one kind this walk had not been told about. A kind's own field is a
+            // pointer, so the layout walk below reads it as inert and the value leaks
+            // whole; nothing a conformance gate looks at can see that, and a valgrind
+            // run on one program can.
+            if item.builtin_kind(def).is_some_and(busty_store::BuiltinKind::owns_storage) {
                 return true;
             }
             match item.layout(def) {
@@ -5758,19 +5733,21 @@ fn adt_frees(item: &CodegenItem<'_>, def: DefId, seen: &mut Vec<DefId>) -> bool 
         return false;
     }
     seen.push(def);
-    // A counted handle frees its block from the glue itself, not from a field:
-    // `Rc`, `Weak` and `Arc` are the allocations this build owns, and their
-    // module must declare `free` even when its body never allocates.
-    if matches!(
-        item.builtin_kind(def),
-        Some(busty_store::BuiltinKind::Arc | busty_store::BuiltinKind::Rc | busty_store::BuiltinKind::Weak)
-    ) {
-        return true;
-    }
-    // A `Mutex` frees its cell from the glue itself and the value's glue runs in
-    // it: the pointer field is an address this module has to give back, so the
-    // module declares `free` even when its body never allocates.
-    if item.builtin_kind(def) == Some(busty_store::BuiltinKind::Mutex) {
+    // The kinds whose release calls `free` from the glue itself rather than from a
+    // field — a counted handle's block, a `Mutex`'s or a `OnceLock`'s cell — ask the
+    // register, so this module declares `free` for exactly them even when its body
+    // never allocates. Asking `builtin_release` rather than listing the kinds keeps
+    // this question and the release it is about from drifting apart.
+    if item
+        .builtin_kind(def)
+        .map(builtin_release)
+        .is_some_and(|release| {
+            matches!(
+                release,
+                BuiltinRelease::Cell | BuiltinRelease::CellIfSet | BuiltinRelease::Counted { .. }
+            )
+        })
+    {
         return true;
     }
     let Some(layout) = item.layout(def) else { return false };
@@ -6333,6 +6310,61 @@ fn emit_field_release(
     Ok(())
 }
 
+/// Where a builtin's storage goes back when the value drops.
+///
+/// This is the only register of its kind in the compiler, and it is one exhaustive
+/// match over the kind on purpose. The two leaks it was written after — a `Mutex`
+/// and a `OnceLock`, each owning a block nothing reclaimed — were both kinds that
+/// existed in `busty-store`, both had a codegen arm for their constructor, and
+/// neither appeared here, because "here" was a chain of `if`s that answered false
+/// for everything it had not been told about. A chain of `if`s cannot be complete
+/// by construction; a match can, and a new `BuiltinKind` now fails this build
+/// until its author says which arm it takes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BuiltinRelease {
+    /// The kind owns no storage of its own. Whatever its *fields* own is still
+    /// released: the layout walk below is what runs them, which is why an `Option`
+    /// of a `String` needs no arm here and a `Mutex` of an `i64` does.
+    Nothing,
+    /// A table `busty_map_free` takes from the value's one word.
+    Map,
+    /// A sorted table `busty_btree_free` takes from the value's one word.
+    BTree,
+    /// A chain of nodes the list's own glue walks.
+    List,
+    /// A ring `busty_deque_free` takes from the value's one word.
+    Deque,
+    /// A counted block: the count comes off, and the block goes back at zero.
+    Counted { arc: bool },
+    /// One block holding the value at offset 0, freed after the value's glue.
+    Cell,
+    /// The same block, allocated on the first write rather than at construction, so
+    /// a value that was never written holds null and there is nothing to release.
+    CellIfSet,
+}
+
+fn builtin_release(kind: busty_store::BuiltinKind) -> BuiltinRelease {
+    use busty_store::BuiltinKind;
+    match kind {
+        BuiltinKind::Ordering
+        | BuiltinKind::MutexGuard
+        | BuiltinKind::PoisonError
+        | BuiltinKind::Result
+        | BuiltinKind::Option
+        | BuiltinKind::MapEntry => BuiltinRelease::Nothing,
+        BuiltinKind::HashMap => BuiltinRelease::Map,
+        BuiltinKind::BTreeMap | BuiltinKind::BTreeSet => BuiltinRelease::BTree,
+        BuiltinKind::LinkedList => BuiltinRelease::List,
+        BuiltinKind::VecDeque => BuiltinRelease::Deque,
+        BuiltinKind::Rc | BuiltinKind::Weak => BuiltinRelease::Counted { arc: false },
+        BuiltinKind::Arc => BuiltinRelease::Counted { arc: true },
+        BuiltinKind::Mutex => BuiltinRelease::Cell,
+        // A `OnceLock` is the same cell, and null until `set` writes one: `new()`
+        // allocates nothing, so the release must ask before it frees.
+        BuiltinKind::OnceLock => BuiltinRelease::CellIfSet,
+    }
+}
+
 /// The body of one type's own glue: the type's `Drop::drop` first, then its
 /// fields, or the live variant's payload for an enum. Every nested owner is
 /// released through `emit_drop`, which calls into another type's glue function.
@@ -6368,78 +6400,110 @@ fn emit_adt_glue(
     }
     // A map's glue frees the table: the block is the struct's one word, and the
     // runtime takes it from there.
-    if item.builtin_row(def).is_some_and(|row| row.kind == busty_store::BuiltinKind::HashMap) {
-        let block = temps.next();
-        ir.push_str(&format!("  %{block} = load ptr, ptr {pointer}\n"));
-        ir.push_str(&format!("  call void @busty_map_free(ptr noundef %{block})\n"));
-    }
-    if matches!(item.builtin_kind(def), Some(busty_store::BuiltinKind::BTreeMap | busty_store::BuiltinKind::BTreeSet)) {
-        let block = temps.next();
-        ir.push_str(&format!("  %{block} = load ptr, ptr {pointer}\n"));
-        // The table gives back the key buffers it owns before its own blocks go:
-        // ownership was decided where the table was created, so the glue needs
-        // no per-key loop and no knowledge of the key's shape.
-        let key_ty = item.builtin_row(def).and_then(|row| row.args.first().copied());
-        ir.push_str(&format!("  call void @busty_btree_free(ptr noundef %{block})\n"));
-    }
-    // A list's glue frees its nodes, and only its nodes: the three words are the
-    // program's own value, and `clear` empties them.
-    if item.builtin_kind(def) == Some(busty_store::BuiltinKind::LinkedList) {
-        list::emit_glue(item, def, pointer, temps, ir, glues)?;
-    }
-    // A deque's glue gives the ring back. The elements are bytes the ring owns,
-    // and the checker admits only elements that own nothing, so the block is the
-    // whole of what goes.
-    if item.builtin_kind(def) == Some(busty_store::BuiltinKind::VecDeque) {
-        let block = temps.next();
-        ir.push_str(&format!("  %{block} = load ptr, ptr {pointer}\n"));
-        ir.push_str(&format!("  call void @busty_deque_free(ptr noundef %{block})\n"));
-    }
-    // An `Rc` and a `Weak` are one counted handle: the block they name is the
-    // allocation, and the count that comes off here is the handle's.
-    if let Some(kind @ (busty_store::BuiltinKind::Rc | busty_store::BuiltinKind::Weak)) = item.builtin_kind(def) {
-        let value_ty = item.builtin_row(def).and_then(|row| row.args.first().copied()).unwrap_or(Ty::Unit);
-        emit_refcount_release(item, kind, value_ty, pointer, temps, ir, glues, plan)?;
-        return Ok(());
-    }
-    // An `Arc` is one counted handle: the block it names is the allocation, and
-    // the count that comes off here is the handle's.
-    if item.builtin_kind(def) == Some(busty_store::BuiltinKind::Arc) {
-        let value_ty = item.builtin_row(def).and_then(|row| row.args.first().copied()).unwrap_or(Ty::Unit);
-        emit_arc_release(item, value_ty, pointer, temps, ir, glues, plan)?;
-        return Ok(());
-    }
-    // A `Mutex` is one pointer to a cell `Mutex::new` allocated and the value it
-    // put in it. The pointer is inert to the field walk below, which is the whole
-    // of the leak: the cell and everything the value owns outlive the program that
-    // dropped it. The value's own glue runs at the cell's address first, then the
-    // cell goes back — the order and the shape a `Box` release already takes, so a
-    // panicking destructor still leaves the cell to the caller.
-    if item.builtin_kind(def) == Some(busty_store::BuiltinKind::Mutex) {
-        let value_ty = item.builtin_row(def).and_then(|row| row.args.first().copied()).unwrap_or(Ty::Unit);
-        let block = temps.next();
-        ir.push_str(&format!("  %{block} = load ptr, ptr {pointer}\n"));
-        // A `String` payload is a buffer and nothing else, so its release is one
-        // `free` of the word the cell starts with — the same arm the counted
-        // handle's release carries, and the same reason: there is no binding to
-        // free it at and the cell itself holds no glue of its own.
-        if matches!(value_ty, Ty::String) {
-            let data = temps.next();
-            ir.push_str(&format!("  %{data} = load ptr, ptr %{block}\n"));
-            ir.push_str(&format!("  call void @free(ptr noundef %{data})\n"));
-        } else if needs_glue(item, value_ty) && size_of(item, value_ty) > 0 {
-            emit_drop(item, value_ty, format!("%{block}"), temps, ir, glues)?;
+    let builtin = item.builtin_kind(def);
+    match builtin.map(builtin_release).unwrap_or(BuiltinRelease::Nothing) {
+        BuiltinRelease::Nothing => {}
+        BuiltinRelease::Map => {
+            let block = temps.next();
+            ir.push_str(&format!("  %{block} = load ptr, ptr {pointer}\n"));
+            ir.push_str(&format!("  call void @busty_map_free(ptr noundef %{block})\n"));
         }
-        ir.push_str(&format!("  call void @free(ptr %{block})\n"));
-        // The cell's word is emptied once the block is gone, so a second release of
-        // this slot frees a null — the same empty handle a guard-less lock has —
-        // rather than a block somebody else now owns. The address is taken as a
-        // byte cursor: what is cleared is this one word, not the header the value
-        // used to sit in.
-        let cell = temps.next();
-        ir.push_str(&format!("  %{cell} = getelementptr i8, ptr {pointer}, i64 0\n"));
-        ir.push_str(&format!("  store ptr null, ptr %{cell}\n"));
-        return Ok(());
+        BuiltinRelease::BTree => {
+            let block = temps.next();
+            ir.push_str(&format!("  %{block} = load ptr, ptr {pointer}\n"));
+            // The table gives back the key buffers it owns before its own blocks go:
+            // ownership was decided where the table was created, so the glue needs
+            // no per-key loop and no knowledge of the key's shape.
+            let key_ty = item.builtin_row(def).and_then(|row| row.args.first().copied());
+            let _ = key_ty;
+            ir.push_str(&format!("  call void @busty_btree_free(ptr noundef %{block})\n"));
+        }
+        // A list's glue frees its nodes, and only its nodes: the three words are the
+        // program's own value, and `clear` empties them.
+        BuiltinRelease::List => list::emit_glue(item, def, pointer, temps, ir, glues)?,
+        // A deque's glue gives the ring back. The elements are bytes the ring owns,
+        // and the checker admits only elements that own nothing, so the block is the
+        // whole of what goes.
+        BuiltinRelease::Deque => {
+            let block = temps.next();
+            ir.push_str(&format!("  %{block} = load ptr, ptr {pointer}\n"));
+            ir.push_str(&format!("  call void @busty_deque_free(ptr noundef %{block})\n"));
+        }
+        // An `Rc` and a `Weak` are one counted handle: the block they name is the
+        // allocation, and the count that comes off here is the handle's.
+        BuiltinRelease::Counted { arc: false } => {
+            let kind = builtin.ok_or("a counted handle with no kind")?;
+            let value_ty = item.builtin_row(def).and_then(|row| row.args.first().copied()).unwrap_or(Ty::Unit);
+            emit_refcount_release(item, kind, value_ty, pointer, temps, ir, glues, plan)?;
+            return Ok(());
+        }
+        // An `Arc` is one counted handle: the block it names is the allocation, and
+        // the count that comes off here is the handle's.
+        BuiltinRelease::Counted { arc: true } => {
+            let value_ty = item.builtin_row(def).and_then(|row| row.args.first().copied()).unwrap_or(Ty::Unit);
+            emit_arc_release(item, value_ty, pointer, temps, ir, glues, plan)?;
+            return Ok(());
+        }
+        // A `Mutex` is one pointer to a cell `Mutex::new` allocated and the value it
+        // put in it. The pointer is inert to the field walk below, which is the whole
+        // of the leak: the cell and everything the value owns outlive the program that
+        // dropped it. The value's own glue runs at the cell's address first, then the
+        // cell goes back — the order and the shape a `Box` release already takes, so a
+        // panicking destructor still leaves the cell to the caller.
+        BuiltinRelease::Cell => {
+            let value_ty = item.builtin_row(def).and_then(|row| row.args.first().copied()).unwrap_or(Ty::Unit);
+            let block = temps.next();
+            ir.push_str(&format!("  %{block} = load ptr, ptr {pointer}\n"));
+            // A `String` payload is a buffer and nothing else, so its release is one
+            // `free` of the word the cell starts with — the same arm the counted
+            // handle's release carries, and the same reason: there is no binding to
+            // free it at and the cell itself holds no glue of its own.
+            if matches!(value_ty, Ty::String) {
+                let data = temps.next();
+                ir.push_str(&format!("  %{data} = load ptr, ptr %{block}\n"));
+                ir.push_str(&format!("  call void @free(ptr noundef %{data})\n"));
+            } else if needs_glue(item, value_ty) && size_of(item, value_ty) > 0 {
+                emit_drop(item, value_ty, format!("%{block}"), temps, ir, glues)?;
+            }
+            ir.push_str(&format!("  call void @free(ptr %{block})\n"));
+            // The cell's word is emptied once the block is gone, so a second release
+            // of this slot frees a null — the same empty handle a guard-less lock has
+            // — rather than a block somebody else now owns. The address is taken as a
+            // byte cursor: what is cleared is this one word, not the header the value
+            // used to sit in.
+            let cell = temps.next();
+            ir.push_str(&format!("  %{cell} = getelementptr i8, ptr {pointer}, i64 0\n"));
+            ir.push_str(&format!("  store ptr null, ptr %{cell}\n"));
+            return Ok(());
+        }
+        // A `OnceLock`'s cell is allocated by the first `set` and not by `new`, so
+        // a value nobody wrote holds null and the release has to ask. Everything
+        // past the read is the `Cell` arm above: the value's glue at the cell, then
+        // the cell back, then the word cleared — which is also what makes the
+        // release idempotent for a slot that ran twice.
+        BuiltinRelease::CellIfSet => {
+            let value_ty = item.builtin_row(def).and_then(|row| row.args.first().copied()).unwrap_or(Ty::Unit);
+            let block = temps.next();
+            ir.push_str(&format!("  %{block} = load ptr, ptr {pointer}\n"));
+            let absent = temps.next();
+            let held = temps.label();
+            let done = temps.label();
+            ir.push_str(&format!("  %{absent} = icmp eq ptr %{block}, null\n"));
+            ir.push_str(&format!("  br i1 %{absent}, label %{done}, label %{held}\n{held}:\n"));
+            if matches!(value_ty, Ty::String) {
+                let data = temps.next();
+                ir.push_str(&format!("  %{data} = load ptr, ptr %{block}\n"));
+                ir.push_str(&format!("  call void @free(ptr noundef %{data})\n"));
+            } else if needs_glue(item, value_ty) && size_of(item, value_ty) > 0 {
+                emit_drop(item, value_ty, format!("%{block}"), temps, ir, glues)?;
+            }
+            ir.push_str(&format!("  call void @free(ptr %{block})\n"));
+            let cell = temps.next();
+            ir.push_str(&format!("  %{cell} = getelementptr i8, ptr {pointer}, i64 0\n"));
+            ir.push_str(&format!("  store ptr null, ptr %{cell}\n"));
+            ir.push_str(&format!("  br label %{done}\n{done}:\n"));
+            return Ok(());
+        }
     }
     if layout.is_zst() {
         return Ok(());
@@ -11314,5 +11378,46 @@ mod tests {
     fn a_float_is_written_as_its_bit_pattern() {
         assert_eq!(float_literal(1.5, Ty::Float(busty_store::FloatTy::F64)), "1.50000000000000000e0");
         assert_eq!(float_literal(1.5, Ty::Float(busty_store::FloatTy::F32)), "0x3FF8000000000000");
+    }
+}
+
+#[cfg(test)]
+mod builtin_release_tests {
+    use super::*;
+    use busty_store::BuiltinKind;
+
+    /// Kinds whose `owns_storage` and release register disagree today, each with the
+    /// unit that closes the gap.
+    ///
+    /// The list can only shrink: an entry whose two answers have agreed — because the
+    /// release landed — fails the test until it is removed, which is the floor's
+    /// `refused_exempt` rule applied to a register.
+    const KNOWN_UNRELEASED: &[(BuiltinKind, &str)] = &[];
+
+    /// Every kind that owns storage names the arm that gives it back, and every kind
+    /// that does not answers `Nothing`. The two answers are written in two crates —
+    /// `busty-store`'s `owns_storage` and this file's register — so a kind added to
+    /// one and forgotten in the other is a test failure that names it, and a kind
+    /// added to neither is a build failure in both.
+    #[test]
+    fn every_builtin_kind_says_where_its_storage_goes() {
+        for &kind in BuiltinKind::ALL {
+            let owns = kind.owns_storage();
+            let release = builtin_release(kind);
+            let released = release != BuiltinRelease::Nothing;
+            let exemption = KNOWN_UNRELEASED.iter().find(|(known, _)| *known == kind);
+            match (owns == released, exemption) {
+                (false, None) => panic!(
+                    "{kind:?} owns storage ({owns}) and its release is {release:?}: a kind that allocates a \
+                     block must name the arm that gives it back, and a kind that does not must answer \
+                     `Nothing` with a comment saying why"
+                ),
+                (true, Some((_, why))) => panic!(
+                    "{kind:?} is exempted but `owns_storage` and the register now agree ({owns}, {release:?}); \
+                     remove the entry: {why}"
+                ),
+                _ => {}
+            }
+        }
     }
 }

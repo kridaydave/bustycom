@@ -264,7 +264,11 @@ because they are runtime behaviour this layer deliberately does not implement:
   `alloc::boxed` and `alloc::alloc` resolve from the crate root and from any module.
   `Vec`, `String` and `Box` are builtins of this compiler rather than
   declarations, so `use alloc::vec::Vec;` binds a name the prelude already
-  provides and the three keep the shapes `p32_vec` pins. `alloc::alloc` is real:
+  provides and the three keep the shapes `p32_vec` pins. `Box` and `Vec` also
+  resolve written as a path — `alloc::boxed::Box<u8>` in a field or a return type
+  is the same type, which is how `memchr`'s `cow.rs` spells one — and `String`
+  does not, because it takes no arguments and a written path to it is resolved by a
+  different site. `alloc::alloc` is real:
   `Layout` is a `(size, align)` pair, `alloc`/`dealloc` are one `malloc`/`free`,
   and `handle_alloc_error` ends the process at 101 where rustc aborts.
   `core::fmt::Alignment` is an ordinary three-variant enum and `core::fmt::Write`
@@ -558,6 +562,12 @@ because they are runtime behaviour this layer deliberately does not implement:
   is not an exception to that: the frames above it release what they own on the way
   out, a `Box<dyn Trait>` among them through slot 0 of its own table.
   What is narrower than rustc, and why the corpus keeps to these shapes:
+  - **A boxed slice is refused.** rustc's `Box<[T]>` is two words — the data beside
+    its length — and this build's `Box<T>` is one word with no allocator of its own,
+    so `Box<[T]>` written anywhere (a field, a parameter, a return type) is refused
+    by name rather than laid out at 8, and `Vec::into_boxed_slice`, which is how one
+    is built, is absent with it. `conformance/corpus/items/box_of_slice_refused.rs`
+    pins the refusal and `box_path_spelling.rs` the path spelling beside it.
   - **Moves are tracked by a drop flag per binding.** Every binding whose type has
     glue carries a runtime `bool` — true while it holds a value, cleared where the
     value moves out and set again where one is stored — and every drop, at a scope

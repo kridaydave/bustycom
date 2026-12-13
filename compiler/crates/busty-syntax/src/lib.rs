@@ -2549,6 +2549,23 @@ pub trait Expand {
     /// an item spliced out of another file by `include!`, which keeps the
     /// fragment's own relative paths. `None` for an item written in its own file.
     fn set_item_dir(&mut self, _dir: Option<&std::path::Path>) {}
+
+    /// The `#[macro_export]` definitions this crate wrote, by the name a dependent
+    /// invokes one by, as the token text of the arms a dependent re-reads.
+    ///
+    /// This is what the metadata image carries, and it is answered after the whole
+    /// walk rather than while an item is visited: a definition written below its
+    /// use in the defining file is still one a dependent can invoke, so the image
+    /// must not depend on the order the file wrote them in.
+    fn exported_macros(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    /// Hand the engine a dependency's exported macros, as the token text its
+    /// metadata image carried: `use dep::name;` binds one, and the arms of one of
+    /// `dep`'s macros may invoke another of `dep`'s by name, which is the scope
+    /// the definition was written in.
+    fn import_macros(&mut self, _krate: &str, _macros: &[(String, String)]) {}
 }
 
 /// The v1 front end.
@@ -8562,6 +8579,30 @@ pub struct BuiltinExpansion {
     /// from, when that is not the directory of its span's file: the driver sets it
     /// from [`ItemTree::dir`] for each item it hands over.
     item_dir: Option<std::sync::Arc<std::path::PathBuf>>,
+    /// The `#[macro_export]` definitions the walk has read, by name, as the token
+    /// text a dependent's metadata image carries. This is the *whole* crate's set
+    /// once `expand_file` has walked it, which is what makes a dependent's image
+    /// independent of where in the defining file the definition sits.
+    exported_bodies: Vec<(String, String)>,
+    /// The macros each `--extern` crate exports, as the engine was handed them:
+    /// by crate name, and each one already read as a [`macro_rules::Definition`]
+    /// whose `$crate` is that crate. A `use dep::name;` binds one for this crate,
+    /// and an expansion of one of `dep`'s macros may invoke another by name.
+    foreign: Vec<(String, Vec<macro_rules::Definition>)>,
+    /// The names a `use` asked a dependency for, where that dependency exports no
+    /// macro of that name. A call of one is refused with the import it came from
+    /// rather than as a macro this file never defined.
+    failed_imports: Vec<(String, String)>,
+    /// Every `#[macro_export]` definition the crate writes, registered before the
+    /// walk so a call above its definition — in this file, in another one, or in a
+    /// module below — reaches it: `#[macro_export]` puts the name in the crate
+    /// root's macro namespace, which is not textual scope.
+    root_exports: Vec<macro_rules::Definition>,
+    /// Set while the walk is inside the output of a macro that came from another
+    /// crate: that crate's name. A macro invocation the output writes by bare name
+    /// is resolved in the defining crate's macro namespace, which is what rustc's
+    /// hygiene gives it, so that crate's exported macros answer it.
+    origin: Option<String>,
 }
 
 /// One name a `use` item brings into scope: the name it binds, the path as
@@ -8610,7 +8651,8 @@ impl BuiltinExpansion {
     /// The definition in scope for a call at `at`: the last `macro_rules!` of that
     /// name written before it in the same file.
     fn definition(&self, name: &str, at: Span) -> Option<&macro_rules::Definition> {
-        self.definitions
+        let written = self
+            .definitions
             .iter()
             .zip(self.definition_scopes.iter())
             .zip(self.definition_imported.iter())
@@ -8623,7 +8665,19 @@ impl BuiltinExpansion {
                         None => true,
                     }
             })
-            .map(|((def, _), _)| def)
+            .map(|((def, _), _)| def);
+        written
+            // `#[macro_export]` is crate-root scope, not textual scope: a call
+            // above its definition, or in another file, reaches it.
+            .or_else(|| self.root_exports.iter().find(|def| def.name == name))
+            // An invocation written by another crate's macro resolves in *that*
+            // crate's macro namespace, which is the scope the definition was
+            // written in — `serde`'s exported macro invoking a second exported one
+            // of its own by bare name.
+            .or_else(|| match &self.origin {
+                Some(krate) => self.foreign.iter().find(|(name, _)| name == krate)?.1.iter().find(|def| def.name == name),
+                None => None,
+            })
     }
 
     /// The macro named `name` that `#[macro_export]` put in the crate root, for a
@@ -8641,6 +8695,157 @@ impl BuiltinExpansion {
                     && (def.span.file == at.file || self.definition_imported.iter().any(|_| true))
             })
             .map(|(def, _)| def)
+            // An exported macro is at the crate root from the moment the crate is
+            // read, whatever the file order says: a `crate::name!` above the
+            // definition reaches it in rustc.
+            .or_else(|| self.root_exports.iter().find(|def| def.name == name))
+    }
+
+    /// Register every `#[macro_export]` definition the crate writes, before the
+    /// walk, so a call above its definition reaches it.
+    ///
+    /// `#[macro_export]` does not extend a definition's textual scope; it puts the
+    /// name in the crate root's macro namespace, and rustc resolves a bare
+    /// invocation through that namespace wherever it is written. The walk registers
+    /// definitions in source order, which is right for a plain `macro_rules!` and
+    /// wrong for an exported one, so the exported ones are read here — through
+    /// nested modules and inline modules alike, since an export inside `mod inner`
+    /// is still at the crate root.
+    fn register_root_exports(&mut self, items: &[ItemTree]) {
+        for item in items {
+            match item.kind {
+                ItemKind::MacroDef if item.attrs.has("macro_export") => {
+                    let ItemData::Macro(name) = &item.data else { continue };
+                    if self.root_exports.iter().any(|def| def.name == *name) {
+                        continue;
+                    }
+                    let Ok(parsed) = syn::parse2::<syn::ItemMacro>(item.tokens.clone()) else { continue };
+                    self.root_exports
+                        .push(macro_rules::Definition::read(name, item.span, parsed.mac.tokens));
+                }
+                ItemKind::Mod => {
+                    if let ItemData::Mod(tree) = &item.data {
+                        if let Some(nested) = &tree.items {
+                            self.register_root_exports(nested);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Bind the macros a module's `use` declarations ask a dependency for.
+    ///
+    /// A `use dep::name;` is how a dependent reaches a macro another crate
+    /// `#[macro_export]`ed, and `use dep::name as other;` is the same binding under
+    /// a second name. An import is not textual scope — rustc resolves it for the
+    /// whole module — so this runs before the module's walk rather than where the
+    /// `use` is written. A glob (`use dep::*;`) brings in every macro `dep`
+    /// exports, which is the reading rustc gives it.
+    fn bind_imports(&mut self, items: &[ItemTree]) {
+        if self.foreign.is_empty() {
+            return;
+        }
+        let mut bound = Vec::new();
+        for item in items {
+            let ItemData::Use(tree) = &item.data else { continue };
+            self.imported_leaves(&tree.leaves, &mut bound);
+        }
+        self.bind_at_module_scope(bound);
+    }
+
+    /// The macros one `use` declaration's leaves ask a dependency for: each as the
+    /// name the leaf binds and the definition its arms belong to.
+    fn imported_leaves(&mut self, leaves: &[UseLeaf], bound: &mut Vec<(String, macro_rules::Definition)>) {
+        for leaf in leaves {
+            let Some(first) = leaf.segments.first() else { continue };
+            let Some((krate, macros)) = self.foreign.iter().find(|(krate, _)| krate == first) else { continue };
+            let rest = &leaf.segments[1..];
+            if leaf.glob {
+                if rest.is_empty() {
+                    bound.extend(macros.iter().map(|def| (def.name.clone(), def.clone())));
+                }
+                continue;
+            }
+            let Some(last) = rest.last() else { continue };
+            match macros.iter().find(|def| def.name == *last) {
+                Some(def) => {
+                    // The name the import binds, not the name the dependency
+                    // exports it under: `use dep::shout as yell;` is invoked as
+                    // `yell!`, and the arms are still `shout`'s.
+                    let bound_as = leaf.alias.clone().unwrap_or_else(|| last.clone());
+                    bound.push((bound_as.clone(), def.clone().renamed(&bound_as)));
+                }
+                // A name `dep` exports no macro by. The import is not this phase's
+                // to refuse — resolution owns the `use` — but a *call* of the name
+                // must say which import it came from rather than that this file
+                // never defined it.
+                None if rest.len() == 1 => {
+                    let bound_as = leaf.alias.clone().unwrap_or_else(|| last.clone());
+                    let seen = self.failed_imports.iter().any(|(name, _)| name == &bound_as);
+                    if !seen {
+                        self.failed_imports.push((bound_as, krate.clone()));
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
+    /// Bind imported macros for the module the walk is in. Each module binds its
+    /// own copies: two modules that both `use dep::shout;` each get their own
+    /// binding, because a binding is visible in the module that wrote it and the
+    /// later `use` in a *sibling* must not shadow the earlier one.
+    fn bind_at_module_scope(&mut self, bound: Vec<(String, macro_rules::Definition)>) {
+        if bound.is_empty() {
+            return;
+        }
+        let modules = self.module_path();
+        let seq = self.position;
+        for (_, def) in bound {
+            self.definitions.push(def);
+            self.definition_scopes.push(MacroScope { modules: std::sync::Arc::clone(&modules), seq });
+            self.definition_imported.push(true);
+        }
+    }
+
+    /// Bind the macros a block's own `use` statements bring in, for the length of
+    /// that block, and answer how many this pushed so the walk can take them back.
+    ///
+    /// A `use` written inside a body is scoped to the block: rustc hoists it to the
+    /// whole block and nothing outside sees it. The binding is pushed under the
+    /// scope the block is walked in and popped when the block ends, so a later item
+    /// of the same module cannot reach it.
+    fn bind_block_imports(&mut self, body: &BodyTree) -> usize {
+        if self.foreign.is_empty() {
+            return 0;
+        }
+        let mut bound = Vec::new();
+        for stmt in &body.stmts {
+            if let StmtForm::Use(leaves) = &stmt.form {
+                self.imported_leaves(leaves, &mut bound);
+            }
+        }
+        let Some(scope) = self.context.clone() else { return 0 };
+        let count = bound.len();
+        for (_, def) in bound {
+            self.definitions.push(def);
+            self.definition_scopes.push(scope.clone());
+            self.definition_imported.push(true);
+        }
+        count
+    }
+
+    /// Take back the bindings one block pushed.
+    fn unbind_block_imports(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let keep = self.definitions.len() - count;
+        self.definitions.truncate(keep);
+        self.definition_scopes.truncate(keep);
+        self.definition_imported.truncate(keep);
     }
 
     /// The place the next item the walk reaches holds.
@@ -8699,7 +8904,24 @@ impl BuiltinExpansion {
                     );
                     return;
                 }
-                self.definitions.push(macro_rules::Definition::read(name, item.span, parsed.mac.tokens));
+                // A definition a macro wrote is written *in that macro's crate*: a
+                // `$crate` inside its arms means the crate that wrote them, which is
+                // the outer definition's crate and not this one.
+                self.definitions.push(match &self.origin {
+                    Some(krate) => macro_rules::Definition::imported(name, item.span, parsed.mac.tokens.clone(), krate),
+                    None => macro_rules::Definition::read(name, item.span, parsed.mac.tokens.clone()),
+                });
+                // The arms as written, for a dependent's metadata image: the same
+                // tokens the reader here will be handed back, so a macro re-read
+                // from an image matches and transcribes exactly as this one does.
+                if exported {
+                    let body = parsed.mac.tokens.to_string();
+                    match self.exported_bodies.iter_mut().find(|(recorded, _)| recorded == name) {
+                        Some(slot) => slot.1 = body,
+                        None => self.exported_bodies.push((name.clone(), body)),
+                    }
+                }
+
                 // A definition written directly in a `#[macro_use]` module is
                 // imported into the parent module at the `mod` item's place —
                 // that is what the attribute means — so it is recorded under
@@ -8769,6 +8991,9 @@ impl BuiltinExpansion {
         let Some(expanded) = self.expand_tokens(name, &definition, tokens, item.span, depth, diags) else {
             return made;
         };
+        // What this expansion writes is written *in the defining crate*: a macro call
+        // among it resolves there, not here.
+        let caller_origin = std::mem::replace(&mut self.origin, definition.origin().map(str::to_owned));
         // An expansion is items at an item-level call site, so it is parsed as a
         // file: an arm that writes a function writes a function.
         // Parsed under the expansion count, for the same reason a body is: an
@@ -8879,6 +9104,7 @@ impl BuiltinExpansion {
                 _ => made.push(item),
             }
         }
+        self.origin = caller_origin;
         made
     }
 
@@ -8909,6 +9135,9 @@ impl BuiltinExpansion {
             else {
                 continue;
             };
+            // The block this macro writes is written in the defining crate, so a
+            // macro call in it resolves there.
+            let caller_origin = std::mem::replace(&mut self.origin, definition.origin().map(str::to_owned));
             // Parsed under the expansion count for the same reason an item-level
             // expansion is: an inline format argument in a body the macro wrote is
             // written in the macro's context, not the caller's.
@@ -8937,6 +9166,7 @@ impl BuiltinExpansion {
             for nested in read.macro_items {
                 queue.push_back(nested);
             }
+            self.origin = caller_origin;
         }
     }
 
@@ -9103,7 +9333,25 @@ impl BuiltinExpansion {
     }
 
     fn no_definition(&self, name: &str, span: Span, diags: &mut Diags, at: &str) {
-        let elsewhere = self.definitions.iter().any(|def| def.name == name && def.span.file != span.file);
+        // A name a `use` asked a dependency for, where that dependency exports no
+        // macro of that name. "Not in scope" would blame this file for a name it
+        // imported; the import is the thing that does not resolve, and it says
+        // which one.
+        if let Some((_, krate)) = self.failed_imports.iter().find(|(failed, _)| failed == name) {
+            diags.error(
+                busty_diag::Code::UNSUPPORTED,
+                span,
+                format!(
+                    "`{name}!` is imported from crate `{krate}`, and `{krate}` exports no macro by that name:                      a `#[macro_export]` macro is reachable by `use`, and this `use` names something else"
+                ),
+            );
+            return;
+        }
+        let elsewhere = self
+            .definitions
+            .iter()
+            .zip(self.definition_imported.iter())
+            .any(|(def, imported)| !*imported && def.name == name && def.span.file != span.file);
         // A definition of that name the caller cannot see, and whether it is one of
         // its own module's — written after the call, or written into the same module
         // by an expansion that has finished. Those are different mistakes from a
@@ -9112,12 +9360,14 @@ impl BuiltinExpansion {
             .definitions
             .iter()
             .zip(self.definition_scopes.iter())
-            .filter(|(def, scope)| {
-                def.name == name
+            .zip(self.definition_imported.iter())
+            .filter(|((def, scope), imported)| {
+                !**imported
+                    && def.name == name
                     && def.span.file == span.file
                     && !matches!(&self.context, Some(caller) if scope.visible_in(caller))
             })
-            .map(|(_, scope)| scope)
+            .map(|((_, scope), _)| scope)
             .collect();
         // A definition the caller's own module chain wrote, only later: `mod a`'s
         // body calling a macro the file writes below it.
@@ -9132,12 +9382,13 @@ impl BuiltinExpansion {
             (false, false, false) => format!(
                 "`{name}!` is defined in another module of this file, and a macro_rules macro is in scope only inside the module that writes it"
             ),
-            // The definition exists, in another file. rustc reaches it through
-            // `use`/`#[macro_export]` and path-based macro resolution, which this
-            // build does not read: refused by name rather than as a macro that does
-            // not exist at all.
+            // The definition exists, in another file, and nothing imported it:
+            // rustc reaches it through a `use` of a plain `macro_rules!`
+            // definition, which this build does not read. An `#[macro_export]`
+            // definition is not this case — it is crate-root scope and is found
+            // wherever it is written.
             (true, _, _) => format!(
-                "`{name}!` is defined in another file of this crate, and this build expands a macro_rules macro only in the file that writes it: a `use` path or `#[macro_export]` that would reach it is not read"
+                "`{name}!` is defined in another file of this crate, and this build expands a macro_rules macro only in the file that writes it and in a `#[macro_use]` module: a `use` of a plain definition is not read"
             ),
             // No definition the walk has reached is in scope: either none is
             // written where the call can see it, or one is written below it —
@@ -9263,6 +9514,26 @@ impl BuiltinExpansion {
                             keep(ExprKind::Unsupported(kind_name(&expr.kind)))
                         }
                     };
+                }
+                // `dep::name!` reaches a macro `dep` `#[macro_export]`ed without an
+                // import: an exported macro is at its crate's root, and rustc
+                // resolves a path there as readily as an imported name.
+                if !*leading_colon && path.len() == 2 {
+                    let foreign = self
+                        .foreign
+                        .iter()
+                        .find(|(krate, _)| *krate == path[0])
+                        .and_then(|(_, macros)| macros.iter().find(|def| def.name == path[1]))
+                        .cloned();
+                    if let Some(definition) = foreign {
+                        return match self.expand_expression(&path[1], &definition, tokens.clone(), expr.span, diags, depth) {
+                            Some(expanded) => expanded,
+                            None => {
+                                *failed = true;
+                                keep(ExprKind::Unsupported(kind_name(&expr.kind)))
+                            }
+                        };
+                    }
                 }
                 if !*leading_colon && path.len() == 1 {
                     if let Some(definition) = self.definition(&path[0], expr.span).cloned() {
@@ -9606,7 +9877,10 @@ impl BuiltinExpansion {
         depth: usize,
     ) -> Option<ExprTree> {
         let expanded = self.expand_tokens(name, definition, tokens, at, depth, diags)?;
-        match syn::parse_str::<syn::Expr>(&expanded.to_string()) {
+        // The expression this macro writes is written in the defining crate: a
+        // macro call among its tokens resolves there.
+        let caller_origin = std::mem::replace(&mut self.origin, definition.origin().map(str::to_owned));
+        let walked = match syn::parse_str::<syn::Expr>(&expanded.to_string()) {
             Ok(parsed) => {
                 let literals = std::mem::take(&mut self.expansion_literals);
                 let tree = as_expansion(literals.clone(), || expr_tree(&parsed, &SpanMap(at), at.file));
@@ -9631,7 +9905,9 @@ impl BuiltinExpansion {
                 );
                 None
             }
-        }
+        };
+        self.origin = caller_origin;
+        walked
     }
 
     /// Expand one invocation written as a statement. A statement is the one place
@@ -9855,8 +10131,9 @@ impl BuiltinExpansion {
         depth: usize,
     ) -> Option<Vec<StmtTree>> {
         let expanded = self.expand_tokens(name, definition, tokens, at, depth, diags)?;
+        let caller_origin = std::mem::replace(&mut self.origin, definition.origin().map(str::to_owned));
         let wrapped = format!("{{ {} }}", expanded);
-        match syn::parse_str::<syn::Block>(&wrapped) {
+        let made = match syn::parse_str::<syn::Block>(&wrapped) {
             Ok(block) => {
                 let literals = std::mem::take(&mut self.expansion_literals);
                 let tree = as_expansion(literals.clone(), || block_tree(&block, &SpanMap(at), at.file));
@@ -9878,10 +10155,21 @@ impl BuiltinExpansion {
                 );
                 None
             }
-        }
+        };
+        self.origin = caller_origin;
+        made
     }
 
     fn block(&mut self, body: &BodyTree, diags: &mut Diags, failed: &mut bool, depth: usize) -> BodyTree {
+        // A `use` written in this block is in scope for the whole block and for
+        // nothing outside it, so its bindings are pushed for this walk only.
+        let block_imports = self.bind_block_imports(body);
+        let walked = self.block_statements(body, diags, failed, depth);
+        self.unbind_block_imports(block_imports);
+        walked
+    }
+
+    fn block_statements(&mut self, body: &BodyTree, diags: &mut Diags, failed: &mut bool, depth: usize) -> BodyTree {
         let mut stmts = Vec::with_capacity(body.stmts.len());
         for stmt in &body.stmts {
             match &stmt.form {
@@ -10066,6 +10354,10 @@ impl BuiltinExpansion {
                 self.file_dirs.entry(first.span.file).or_insert_with(|| d.to_path_buf());
             }
         }
+        // A `use dep::name;` is in scope for the whole of its module, whatever
+        // order the module writes it in, so the module's imports register before
+        // its items are walked.
+        self.bind_imports(items);
         let mut at = 0usize;
         while at < items.len() {
             // Every item records the scope it is in, so a call in its body — expanded
@@ -10298,10 +10590,29 @@ impl Expand for BuiltinExpansion {
         // Out of the engine for the walk, which takes `&mut self`, and back after:
         // the root's directory is read once per crate, not per item.
         let root = self.root.take();
+        self.register_root_exports(items);
         // The crate root is not a module: `include!` and `mod name;` both resolve in
         // its own directory, so the two are the same here.
         self.expand_items(items, diags, 0, root.as_deref(), root.as_deref());
         self.root = root;
+    }
+
+    fn exported_macros(&self) -> Vec<(String, String)> {
+        self.exported_bodies.clone()
+    }
+
+    fn import_macros(&mut self, krate: &str, macros: &[(String, String)]) {
+        let read = macros
+            .iter()
+            .filter(|(_, body)| !body.is_empty())
+            .filter_map(|(name, body)| {
+                let tokens: TokenStream = body.parse().ok()?;
+                Some(macro_rules::Definition::imported(name, Span::DUMMY, tokens, krate))
+            })
+            .collect::<Vec<_>>();
+        if !read.is_empty() {
+            self.foreign.push((krate.to_owned(), read));
+        }
     }
 
     fn set_scope(&mut self, scope: Option<MacroScope>) {
@@ -12784,6 +13095,128 @@ mod tests {
         assert_eq!(body.stmts.len(), 2, "{:?}", body.stmts);
         assert_eq!(init_int(&body, 0), 1);
         assert_eq!(init_int(&body, 1), 2);
+    }
+
+    /// A `use dep::name;` binds a dependency's `#[macro_export]` macro for the
+    /// whole module, and `use dep::name as other;` binds it under the name the
+    /// import writes — the arms stay the dependency's.
+    #[test]
+    fn an_import_binds_a_dependency_macro_under_the_name_the_import_writes() {
+        let source = "use dep::shout as yell;\nyell!(seven);\nfn main() {}\n";
+        let defs = vec![("shout".to_owned(), "($e:ident) => { pub fn $e() -> i64 { 1 } }".to_owned())];
+        let mut diags = Diags::new();
+        let mut parsed = parsed(source);
+        let mut engine = BuiltinExpansion::default();
+        engine.import_macros("dep", &defs);
+        engine.expand_file(&mut parsed.items, &mut diags);
+        assert!(!diags.has_errors(), "{:?}", diags.items().iter().map(|d| d.message.clone()).collect::<Vec<_>>());
+        let wrote_seven = parsed.items.iter().any(|item| {
+            matches!(&item.data, ItemData::Fn(f) if f.name == "seven")
+        });
+        assert!(wrote_seven, "the expansion wrote the function: {:?}", parsed.items.len());
+    }
+
+    /// Expand a whole file with a dependency's macros handed to the engine first,
+    /// and every body in it expanded the way the item pass re-reads one — module
+    /// bodies included, because that is where an imported macro is called.
+    fn expand_with_imports(src: &str, krate: &str, macros: &[(&str, &str)]) -> (Vec<ItemTree>, Diags) {
+        fn walk(engine: &mut BuiltinExpansion, src: &str, items: &mut [ItemTree], diags: &mut Diags) {
+            for item in items.iter_mut() {
+                let scope = item.scope.clone();
+                match &mut item.data {
+                    ItemData::Fn(f) => {
+                        engine.set_scope(scope);
+                        let source_body = match f.body_span {
+                            Some(span) => {
+                                let slice = &src[span.lo as usize..span.hi as usize];
+                                let mut body = parse_body(span.file, slice, span.lo, diags).expect("the body re-reads");
+                                rebase_body(&mut body, span.lo);
+                                body
+                            }
+                            None => f.body.clone(),
+                        };
+                        if let Some(body) = engine.expand_body(&source_body, diags) {
+                            f.body = body;
+                        }
+                    }
+                    ItemData::Mod(tree) => {
+                        if let Some(nested) = &mut tree.items {
+                            walk(engine, src, nested, diags);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut diags = Diags::new();
+        let mut parsed = parsed(src);
+        let mut engine = BuiltinExpansion::default();
+        let owned: Vec<(String, String)> =
+            macros.iter().map(|(name, body)| ((*name).to_owned(), (*body).to_owned())).collect();
+        engine.import_macros(krate, &owned);
+        engine.expand_file(&mut parsed.items, &mut diags);
+        walk(&mut engine, src, &mut parsed.items, &mut diags);
+        (parsed.items, diags)
+    }
+
+    /// Two modules importing one macro each bind their own copy: a later `use` in a
+    /// sibling module must not shadow the earlier module's binding. A `use` written
+    /// inside a block binds for that block, and not past it.
+    #[test]
+    fn each_module_and_each_block_binds_its_own_import() {
+        let defs = [("shout", "($e:expr) => { $e + 1 }")];
+        let both_modules = "mod first { use dep::shout; pub fn f() -> i64 { shout!(1) } }\n\
+                            mod second { use dep::shout; pub fn f() -> i64 { shout!(2) } }\n\
+                            fn in_a_block() -> i64 { use dep::shout; shout!(3) }\n";
+        let (_, diags) = expand_with_imports(both_modules, "dep", &defs);
+        let written: Vec<String> = diags.items().iter().map(|d| d.message.clone()).collect();
+        assert!(written.is_empty(), "{written:?}");
+
+        // The block's binding is gone once the block is: a call after it is the
+        // same "cannot find" it would be without the import.
+        let leaky = "fn in_a_block() -> i64 { use dep::shout; shout!(3) }\n\
+                     fn outside() -> i64 { shout!(9) }\n";
+        let (_, diags) = expand_with_imports(leaky, "dep", &defs);
+        let written: Vec<String> = diags.items().iter().map(|d| d.message.clone()).collect();
+        assert_eq!(written.len(), 1, "{written:?}");
+        assert!(written[0].contains("`shout!` is not defined"), "{written:?}");
+    }
+
+    /// An import of a name the dependency exports no macro by is not this file's
+    /// mistake: a call of it names the import rather than blaming a definition the
+    /// file never wrote.
+    #[test]
+    fn a_call_of_a_macro_the_dependency_does_not_export_names_the_import() {
+        let source = "use dep::hush;\nhush!(1);\nfn main() {}\n";
+        let defs = vec![("shout".to_owned(), "() => { 7 }".to_owned())];
+        let mut diags = Diags::new();
+        let mut parsed = parsed(source);
+        let mut engine = BuiltinExpansion::default();
+        engine.import_macros("dep", &defs);
+        engine.expand_file(&mut parsed.items, &mut diags);
+        let written: Vec<String> = diags.items().iter().map(|d| d.message.clone()).collect();
+        assert!(
+            written.iter().any(|m| m.contains("is imported from crate `dep`, and `dep` exports no macro by that name")),
+            "{written:?}"
+        );
+    }
+
+    /// `#[macro_export]` puts a name in the crate root's macro namespace, which is
+    /// not textual scope: a call above the definition reaches it, and the image a
+    /// dependent reads carries the arms whatever order the file wrote them in.
+    #[test]
+    fn an_exported_macro_is_in_scope_above_its_definition_and_carried_whole() {
+        let source = "loud!(made);\n#[macro_export]\nmacro_rules! loud {\n    ($e:ident) => { pub fn $e() -> i64 { 7 } }\n}\nfn main() {}\n";
+        let mut diags = Diags::new();
+        let mut parsed = parsed(source);
+        let mut engine = BuiltinExpansion::default();
+        engine.expand_file(&mut parsed.items, &mut diags);
+        assert!(!diags.has_errors(), "{:?}", diags.items().iter().map(|d| d.message.clone()).collect::<Vec<_>>());
+        assert!(parsed.items.iter().any(|item| matches!(&item.data, ItemData::Fn(f) if f.name == "made")));
+        let carried = engine.exported_macros();
+        assert_eq!(carried.len(), 1, "{carried:?}");
+        assert_eq!(carried[0].0, "loud");
+        assert!(carried[0].1.contains("$ e : ident"), "the arms are the written ones: {}", carried[0].1);
     }
 
     #[test]

@@ -1,0 +1,13 @@
+[package]
+name = "cross_crate_macro_export"
+version = "0.0.0"
+edition = "2024"
+
+[[bin]]
+name = "cross_crate_macro_export"
+path = "main.rs"
+
+[dependencies]
+voice = { path = "voice" }
+
+[workspace]
