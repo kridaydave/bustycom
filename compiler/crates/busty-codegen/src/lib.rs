@@ -5728,6 +5728,13 @@ fn emit_record_push(
             plan.record_ty, plan.record
         ));
         ir.push_str(&format!("  store ptr %{}, ptr %{flag_slot}\n", entry.flag));
+        // Every flag starts false where the record is pushed, not where the release
+        // reaches it: the cleanup branches on a flag, and an enum whose own
+        // `Drop::drop` panics before its tag is read never reaches the arm that
+        // writes them. An `alloca` holds whatever the last frame left there, so
+        // without this the branch is on an uninitialised word — true in every run so
+        // far, and no more than the stack's history either way.
+        ir.push_str(&format!("  store i1 false, ptr %{}\n", entry.flag));
         let cursor_slot = temps.next();
         ir.push_str(&format!(
             "  %{cursor_slot} = getelementptr inbounds {}, ptr %{}, i32 0, i32 4, i32 {index}\n",
