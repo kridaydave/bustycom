@@ -8576,6 +8576,19 @@ fn reference_pointee(ty: Ty) -> bool {
     )
 }
 
+/// Whether this type is a container whose element is one of the enclosing item's
+/// parameters: `Vec<A>`, `Option<A>` or `[A; N]` written in an `impl<A>` header. The
+/// element is an [`ElemTy`], which holds a parameter but no instantiation slot, so
+/// such a self type cannot be keyed against a concrete receiver (see the refusal in
+/// [`register_impl`]).
+fn open_container_element(ty: Ty) -> bool {
+    match ty {
+        Ty::Vec { elem } | Ty::Option { elem } | Ty::Slice { elem, .. } => elem.is_open(),
+        Ty::Array { elem, .. } | Ty::ArrayParam { elem, .. } => elem.is_open(),
+        _ => false,
+    }
+}
+
 /// Whether a reference type names a type parameter anywhere inside it: `S<T>` does,
 /// `S<i32>` does not. It is the structural half of the elision rule — the lifetime a
 /// returned borrow has is the one of the reference whose pointee mentions it.
@@ -12790,6 +12803,18 @@ fn register_impl(
         }
         None => return,
     };
+    // `impl<A> Mk for Vec<A>`: a trait impl whose self type is a container naming
+    // the impl's own parameter as its element. A method is reached through the head
+    // of its self type, and a container has no template row to key an open shape
+    // against — the element is an `ElemTy`, which holds a parameter but no
+    // instantiation slot — so no call settles this block and every caller of it is
+    // told the method does not exist (`E0599`). Refused at the header, naming the
+    // shape: `impl<T: Clone> ToOwned for Vec<T>` is exactly this and is the one
+    // this build cannot answer.
+    if trait_def.is_some() && open_container_element(self_ty) {
+        refusal(diags, tree.self_ty_span, &format!("a trait `impl` for {}", res.ty_name(self_ty)));
+        return;
+    }
     // `impl<K> Carrier<K> for u64`: the header's own type arguments, resolved in
     // the block's parameter scope so `K` is the impl's parameter. A trait that
     // takes none is `impl Show<u8> for X` — rustc's `E0107` — and a trait that
