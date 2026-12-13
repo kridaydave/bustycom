@@ -114,13 +114,12 @@ const UNIMPLEMENTED_COMMAND_METHODS: [&str; 5] = [
 /// the reader no such method exists on a type that has it in rustc's library: a
 /// call to one is `BUSTY002`, "not built yet", which is what a build system reads
 /// as a gap rather than a mistake.
-const UNIMPLEMENTED_TEXT_METHODS: [&str; 19] = [
+const UNIMPLEMENTED_TEXT_METHODS: [&str; 18] = [
     "as_os_str",
     "to_path_buf",
     "components",
     "iter",
     "ancestors",
-    "file_stem",
     "set_extension",
     "with_file_name",
     "push",
@@ -678,6 +677,9 @@ pub enum TExprKind {
     /// rather than a declared body, because an `Option` of a type parameter is not
     /// a type a declaration can spell.
     ListPop { list: TPlace, elem: Ty, from_front: bool },
+    /// `list.clear()`: an empty list and every node's element released. The checker
+    /// builds it because the element's destructor is the caller's code.
+    ListClear { list: TPlace, elem: Ty },
     /// `m.iter()`: a borrow of the map, which is what a `for` loop walks and the
     /// only shape a `HashMap`'s iterator takes here (there is no `Iter` type).
     MapIter { map: TPlace, map_ty: Ty },
@@ -821,7 +823,9 @@ pub enum TFmtPart {
     Spec { spec: FmtSpec, inner: Box<TFmtPart> },
     /// A `char` at a placeholder's flags: its UTF-8 bytes through the string leaf,
     /// which is where rustc's `Display for char` lands. The value is the scalar
-    /// itself, so the spec never needs the impl's cooperation.
+    /// itself, so the spec never needs the impl's cooperation. The record's
+    /// `debug` word sends the same leaf to the quoted, escaped form rustc's
+    /// `Debug for char` writes, and that form ignores every other flag.
     Char { expr: Box<TExpr>, spec: FmtSpec },
 }
 
@@ -1143,6 +1147,21 @@ pub enum TPat {
     OptionTuple { payload: LocalId, elements: Vec<LocalId> },
     /// `None`.
     OptionNone,
+    /// `A | B`: the value matches when any alternative does. Every alternative
+    /// binds the same names — the same locals, once the checker has retargeted
+    /// them — so an arm's body has one set of bindings whichever way it matched.
+    Or(Vec<TPat>),
+    /// `Some(A | B)`: the payload is read out of the option into a local, and the
+    /// nested pattern is matched against that local. The payload stays this
+    /// local's, so a nested pattern that binds names would give one value two
+    /// owners; the checker refuses those by name.
+    ///
+    /// `covers_all` is whether the nested pattern covers every value of the
+    /// payload's own type, which is the only case in which the whole pattern
+    /// covers the `Some` tag. Without it the exhaustiveness walk would count
+    /// `Some(A | B)` as covering every `Some(_)` and compile a `match` that falls
+    /// through on the payload it does not name — a crash, not a diagnostic.
+    OptionNested { payload: LocalId, inner: Box<TPat>, covers_all: bool },
 }
 
 /// What a slice pattern tests before it binds: rustc's length check.
@@ -1162,6 +1181,9 @@ pub enum SliceTest {
 pub fn pattern_always(pattern: &TPat) -> bool {
     match pattern {
         TPat::Wild | TPat::Bind(_) => true,
+        // An or-pattern covers every value when one of its alternatives does,
+        // whatever the type is.
+        TPat::Or(alternatives) => alternatives.iter().any(pattern_always),
         // A slice pattern's elements are bindings or wilds only, so a length test
         // the type already answers covers everything — and `[..]` matches every
         // slice there is, whatever its length.
@@ -1175,22 +1197,113 @@ pub fn pattern_always(pattern: &TPat) -> bool {
 }
 
 /// Whether a `let` covers every value of its scrutinee's type, so its clause can
-/// never run: the shapes `pattern_always` accepts, and a variant pattern over an
-/// enum that has only that variant. The checker and the constant folder both ask
-/// this one, so the two cannot disagree about which clauses are reachable.
+/// never run: the shapes `pattern_always` accepts, a variant pattern over an
+/// enum that has only that variant, and an or-pattern whose alternatives between
+/// them cover the type. The checker and the constant folder both ask this one, so
+/// the two cannot disagree about which clauses are reachable, and `match` asks the
+/// same question through `uncovered_value`.
 pub fn covers_every_value(res: &busty_resolve::Resolution, pattern: &TPat, ty: Ty) -> bool {
-    if pattern_always(pattern) {
-        return true;
-    }
-    let TPat::Variant { variant, .. } = pattern else { return false };
+    let mut covered = Vec::new();
+    note_cover(&mut covered, pattern);
     let ty = match ty {
         Ty::Ref { def, .. } => Ty::Adt(def),
         Ty::AppRef { app, .. } => Ty::App(app),
         other => other,
     };
-    let Some((def, _)) = res.decompose(ty) else { return false };
-    let Some(adt) = res.adt(def) else { return false };
-    adt.kind == AdtKind::Enum && adt.variants.len() == 1 && *variant == 0
+    let ty = match res.decompose(ty) {
+        Some((def, _)) => Ty::Adt(def),
+        None => ty,
+    };
+    uncovered_value(res, &covered, ty).is_none()
+}
+
+/// The first value of `ty` these covers leave unmatched, if any: `None` when they
+/// cover every value, and the name the diagnostic prints when they do not. `match`
+/// and a `let` both ask this, so an or-pattern an arm may match is one a `let` may
+/// bind.
+fn uncovered_value(res: &busty_resolve::Resolution, covered: &[Cover], ty: Ty) -> Option<String> {
+    if covered.iter().any(|cover| matches!(cover, Cover::All)) {
+        return None;
+    }
+    match ty {
+        Ty::Adt(def) => {
+            let Some(adt) = res.adt(def) else { return None };
+            if adt.kind != AdtKind::Enum {
+                // A `_` arm covers a struct: it has no variants to enumerate.
+                return Some("_".to_owned());
+            }
+            for (index, variant) in adt.variants.iter().enumerate() {
+                let hit = covered.iter().any(|cover| matches!(cover, Cover::Variant(v) if *v == index as u32));
+                if !hit {
+                    return Some(format!("{}::{}", adt.name, variant.name));
+                }
+            }
+            // An enum with no variants at all is uninhabited: every match over it
+            // is exhaustive, and the loop above proves it.
+            None
+        }
+        // An `Option` is two tags and has no `adt` row to enumerate.
+        Ty::Option { .. } => {
+            let some = covered.iter().any(|cover| matches!(cover, Cover::Variant(0)));
+            let none = covered.iter().any(|cover| matches!(cover, Cover::Variant(1)));
+            match (some, none) {
+                (true, true) => None,
+                (true, false) => Some("None".to_owned()),
+                (false, _) => Some("Some(_)".to_owned()),
+            }
+        }
+        Ty::Bool => {
+            let yes = covered.iter().any(|cover| matches!(cover, Cover::Bool(true)));
+            let no = covered.iter().any(|cover| matches!(cover, Cover::Bool(false)));
+            match (yes, no) {
+                (true, true) => None,
+                (true, false) => Some("false".to_owned()),
+                (false, _) => Some("true".to_owned()),
+            }
+        }
+        // An integer has a range this build cannot enumerate, and no other type
+        // has a literal or a variant to name: a `_` is what covers them.
+        _ => Some("_".to_owned()),
+    }
+}
+
+/// What one pattern covers, for the exhaustiveness check: the arm's covers are
+/// pushed in the order its alternatives are written, so an or-pattern covers the
+/// union of its alternatives and nothing more.
+fn note_cover(covered: &mut Vec<Cover>, pattern: &TPat) {
+    match pattern {
+        TPat::Wild | TPat::Bind(_) => covered.push(Cover::All),
+        TPat::Variant { tagged: false, .. } => covered.push(Cover::All),
+        TPat::Variant { variant, .. } => covered.push(Cover::Variant(*variant)),
+        TPat::OptionSome(_) | TPat::OptionTuple { .. } => covered.push(Cover::Variant(0)),
+        TPat::OptionNone => covered.push(Cover::Variant(1)),
+        // A slice pattern covers everything only when its type fixes the
+        // length and the pattern names every element possible — an array with
+        // a rest — or when it asks for no particular length (`[..]`, which is
+        // `AtLeast(0)`). Any other arm covers one length and never all of them.
+        TPat::Slice { test: SliceTest::Always, .. } | TPat::Slice { test: SliceTest::AtLeast(0), .. } => {
+            covered.push(Cover::All)
+        }
+        TPat::Slice { .. } => {}
+        TPat::Bool(value) => covered.push(Cover::Bool(*value)),
+        // A tuple pattern binds every element, so it matches every value of
+        // its type. A tuple pattern holding a literal in a slot is refused by
+        // name below, which is what keeps this true.
+        // An integer literal on an integer scrutinee covers one value, and
+        // this build cannot enumerate an integer's range: the `_` arm is what
+        // makes such a match exhaustive.
+        TPat::Int { .. } => {}
+        TPat::OptionNested { covers_all, .. } => {
+            if *covers_all {
+                covered.push(Cover::Variant(0))
+            }
+        }
+        TPat::Or(alternatives) => {
+            for alternative in alternatives {
+                note_cover(covered, alternative);
+            }
+        }
+    }
 }
 
 /// Lay out a closure's environment: one field per capture, holding either the value
@@ -1667,7 +1780,7 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(key);
         }
         TExprKind::BTreeLen(inner) => shift_expr(inner),
-        TExprKind::ListPop { list, .. } => shift_place(list),
+        TExprKind::ListPop { list, .. } | TExprKind::ListClear { list, .. } => shift_place(list),
         TExprKind::BTreeEntryNew { map, key, .. } => {
             shift_place(map);
             shift_expr(key);
@@ -1712,6 +1825,15 @@ fn shift_expr(expr: &mut TExpr) {
 fn shift_pat(pattern: &mut TPat) {
     match pattern {
         TPat::Bind(local) => shift_local(local),
+        TPat::OptionNested { payload, inner, .. } => {
+            shift_local(payload);
+            shift_pat(inner);
+        }
+        TPat::Or(alternatives) => {
+            for alternative in alternatives.iter_mut() {
+                shift_pat(alternative);
+            }
+        }
         TPat::Variant { bindings, .. } => {
             for (_, local, _) in bindings.iter_mut() {
                 shift_local(local);
@@ -1742,8 +1864,59 @@ pub fn is_place_read(expr: &TExpr) -> bool {
     matches!(expr.kind, TExprKind::Local(_) | TExprKind::Read { .. } | TExprKind::BoxTake { .. })
 }
 
-/// Every local a pattern binds.
-fn pattern_locals(pattern: &TPat) -> Vec<LocalId> {
+/// Point every local in `pattern` at the local `map` gives it: an or-pattern's
+/// later alternatives bind the first alternative's names, not their own.
+fn retarget_locals(pattern: &mut TPat, map: &[(LocalId, LocalId)]) {
+    let retarget = |local: &mut LocalId| {
+        if let Some((_, replace)) = map.iter().find(|(from, _)| from == local) {
+            *local = *replace;
+        }
+    };
+    match pattern {
+        TPat::Bind(local) | TPat::OptionSome(local) => retarget(local),
+        TPat::OptionTuple { payload, elements } => {
+            retarget(payload);
+            for local in elements.iter_mut() {
+                retarget(local);
+            }
+        }
+        TPat::Variant { bindings, .. } => {
+            for (_, local, _) in bindings.iter_mut() {
+                retarget(local);
+            }
+        }
+        TPat::Slice { bindings, .. } => {
+            for (_, local) in bindings.iter_mut() {
+                retarget(local);
+            }
+        }
+        TPat::OptionNested { payload, inner, .. } => {
+            retarget(payload);
+            retarget_locals(inner, map);
+        }
+        TPat::Or(alternatives) => {
+            for alternative in alternatives.iter_mut() {
+                retarget_locals(alternative, map);
+            }
+        }
+        TPat::Wild | TPat::OptionNone | TPat::Bool(_) | TPat::Int { .. } => {}
+    }
+}
+
+/// Every integer literal a pattern tests, with the span it is written at: an
+/// or-pattern's alternatives are all of them, because the scrutinee is checked
+/// against each.
+fn pattern_literals(pattern: &TPat) -> Vec<(i128, Span)> {
+    match pattern {
+        TPat::Int { value, span } => vec![(*value, *span)],
+        TPat::Or(alternatives) => alternatives.iter().flat_map(pattern_literals).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Every local a pattern binds, once each: an or-pattern's alternatives write the
+/// same locals, so the local they share is one binding.
+pub fn pattern_locals(pattern: &TPat) -> Vec<LocalId> {
     let mut out = Vec::new();
     match pattern {
         TPat::Bind(local) | TPat::OptionSome(local) => out.push(*local),
@@ -1753,6 +1926,23 @@ fn pattern_locals(pattern: &TPat) -> Vec<LocalId> {
         }
         TPat::Variant { bindings, .. } => out.extend(bindings.iter().map(|(_, local, _)| *local)),
         TPat::Slice { bindings, .. } => out.extend(bindings.iter().map(|(_, local)| *local)),
+        TPat::OptionNested { payload, inner, .. } => {
+            out.push(*payload);
+            out.extend(pattern_locals(inner));
+        }
+        TPat::Or(alternatives) => {
+            // Every alternative writes the same locals once the checker has
+            // retargeted them, so a local two alternatives name is one binding:
+            // dropped once and flagged once. A duplicate *inside* one alternative
+            // is kept, because that is the `E0416` the uniqueness walk looks for.
+            for alternative in alternatives {
+                for local in pattern_locals(alternative) {
+                    if !out.contains(&local) {
+                        out.push(local);
+                    }
+                }
+            }
+        }
         TPat::Wild | TPat::OptionNone | TPat::Bool(_) | TPat::Int { .. } => {}
     }
     out
@@ -3919,9 +4109,44 @@ impl<'a> Checker<'a> {
     }
 
     fn mismatch<T>(&mut self, span: Span, expected: Ty, found: Ty) -> Result<T, ()> {
+        // A parameter still open inside an element — `Vec<T>`, `&[T]`, `[T; N]` —
+        // is a signature's generic element that nothing settled: rustc infers `T`
+        // from the argument, and this build cannot, because an element has no
+        // shape for an inference variable. The program is legal and rustc compiles
+        // it, so it is refused by naming the surface rather than reported as a
+        // type error against a type the program never wrote.
+        if self.unsettled_element(expected) {
+            refusal(self.diags, span, "a type parameter inferred from a vector, slice or array element");
+            return Err(());
+        }
         let message = format!("mismatched types: expected `{}`, found `{}`", self.shown(expected), self.shown(found));
         self.diags.error(Code::TYPE_MISMATCH, span, message);
         Err(())
+    }
+
+    /// Whether a type names an element this build has no open shape for: a
+    /// `Vec<T>`, `&[T]` or `[T; N]` whose `T` no substitution replaced. It is the
+    /// one thing a type error is never about — the parameter is the signature's,
+    /// not the program's.
+    fn unsettled_element(&self, ty: Ty) -> bool {
+        match self.representative(ty) {
+            Ty::Vec { elem } | Ty::Slice { elem, .. } | Ty::Array { elem, .. } | Ty::Option { elem } => {
+                // `GenVar` joins `Param`: a signature's generic element reaching a
+                // call unsettled can be either, and both are the same wall — a
+                // shape this build does not infer. **Stopgap:** the arm goes when
+                // the PR that makes `first(&v)` compile lands, because then there
+                // is no unsettled element to name.
+                matches!(elem, ElemTy::Param(_) | ElemTy::GenVar(_))
+            }
+            Ty::RefTo { pointee, .. } => {
+                self.store.pointee_of(pointee).is_some_and(|inner| self.unsettled_element(inner))
+            }
+            Ty::Ref { def, .. } | Ty::Adt(def) => self
+                .res
+                .instance(def)
+                .is_some_and(|row| row.args.iter().any(|arg| self.unsettled_element(*arg))),
+            _ => false,
+        }
     }
 
     fn expect(&mut self, span: Span, ty: Ty, expected: Option<Ty>) -> Result<Ty, ()> {
@@ -4294,6 +4519,23 @@ impl<'a> Checker<'a> {
     /// a: S<String> = S { … }` with `struct S<T: Copy>` compiled here where rustc
     /// says `E0277`, which is a wrong accept rather than a missing feature — the
     /// program ran with a bound nothing had checked.
+    /// The `where` predicates an instantiation breaks whose subject is a type built
+    /// from a parameter: `where &'a T: IntoIterator` asks the reference the
+    /// instantiation names to be an iterator, and `where I::Item: Pair` asks its
+    /// item. Reported as rustc's `E0277` at the same place a bound on the
+    /// parameter is, because that is the question it is.
+    fn report_subject_bounds(&mut self, template: DefId, args: &[Ty], span: Span) -> bool {
+        let params = self.res.params(template).to_vec();
+        self.report_subject_bounds_in(&params, args, span)
+    }
+
+    fn report_subject_bounds_in(&mut self, params: &[busty_resolve::GenericParam], args: &[Ty], span: Span) -> bool {
+        let broken = self.res.broken_subject_bounds(self.store, params, args);
+        let Some((subject, bound, bound_args)) = broken.into_iter().next() else { return true };
+        report_unmet_bound(self.res, self.diags, span, subject, bound, &bound_args, args, params);
+        false
+    }
+
     /// The first declared bound the instantiation breaks, reported as rustc's
     /// `E0277`. A call settles the callee's parameters from its arguments and asks
     /// nothing else, so this is where `fn g<T: Copy>(x: T)` answers for a `String`
@@ -4315,6 +4557,9 @@ impl<'a> Checker<'a> {
             return false;
         }
         if !self.report_assoc_bounds(template, args, span) {
+            return false;
+        }
+        if !self.report_subject_bounds(template, args, span) {
             return false;
         }
         if let Some((kind, message)) = self.broken_call_bound(template, args, span) {
@@ -6125,6 +6370,11 @@ self.is_place(base)
         let right = self.representative(right);
         match (left, right) {
             (Ty::Str, Ty::Str) => true,
+            // Two slices of a byte-comparable element are compared by their bytes,
+            // the same walk a `&str` comparison is: rustc's `PartialEq for [A]`
+            // answers equality element by element, and for the integers, `bool`
+            // and `char` an element's bytes are the element.
+            (Ty::Slice { elem: a, .. }, Ty::Slice { elem: b, .. }) => byte_comparable(a) && byte_comparable(b),
             (Ty::Adt(a), Ty::Adt(b)) => a == b,
             // Both sides behind a reference, which is what an enum's payload has
             // after a match through `&self`. `T == &T` is rustc's E0308 and is not
@@ -6220,6 +6470,37 @@ self.is_place(base)
                     let zero = TExpr { ty: Ty::Int(IntTy::I64), span, kind: TExprKind::Int(0) };
                     Some(Ok((Ty::Bool, TExprKind::Binary(op, Box::new(order), Box::new(zero)))))
                 }
+            };
+        }
+        // A slice pair is the same byte walk: `&[u8] == &[u8]` is what a byte
+        // view is read against, and equality of the integers, `bool` and `char`
+        // is equality of their bytes. `byte_comparable` is what admitted the pair,
+        // so an element whose bytes are not the element, and every ordering, keeps
+        // rustc's `E0277` — this arm answers `==` and `!=` only.
+        if matches!((left_ty, right_ty), (Ty::Slice { .. }, Ty::Slice { .. })) {
+            return match op {
+                BinOp::Eq | BinOp::Ne => {
+                    let operand = left_ty;
+                    let equal = TExpr {
+                        ty: Ty::Bool,
+                        span,
+                        kind: TExprKind::Intrinsic {
+                            id: busty_resolve::Intrinsic::StrEq,
+                            receiver: None,
+                            args: vec![left.value(operand, span), right.value(operand, span)],
+                        },
+                    };
+                    let kind = match op {
+                        BinOp::Ne => TExprKind::Binary(
+                            BinOp::Eq,
+                            Box::new(equal),
+                            Box::new(TExpr { ty: Ty::Bool, span, kind: TExprKind::Bool(false) }),
+                        ),
+                        _ => equal.kind,
+                    };
+                    Some(Ok((Ty::Bool, kind)))
+                }
+                _ => None,
             };
         }
         // The subject the impl is looked up on and the reference the operands
@@ -6435,6 +6716,14 @@ self.is_place(base)
         }
         let mut made = made;
         let part = made.remove(0);
+        // `Debug for char` pads nothing: rustc writes the quotes and the escapes
+        // and hands the formatter nothing to pad, so `{:5?}` and `{:.1?}` of `'a'`
+        // are `'a'`. The spec is dropped here rather than refused, which is the
+        // difference between ignoring a flag rustc ignores and printing a value
+        // it would not.
+        if matches!(&part, TFmtPart::Char { .. }) {
+            return Ok(vec![part]);
+        }
         let wrapped = match &part {
             TFmtPart::Int { .. }
             | TFmtPart::Bool(_)
@@ -6744,6 +7033,14 @@ self.is_place(base)
                     return Err(());
                 }
             }
+        }
+        // `{:?}` of a `char`: rustc's `Debug for char` writes the quotes and the
+        // escapes itself, so there is no impl to reach — the leaf is asked
+        // directly, and the record's `debug` word is what tells it. The escapes
+        // are the string leaf's with `\'` and `\"` swapped, which is the one place
+        // the two must not share a writer.
+        Ty::Char if debug => {
+            TFmtPart::Char { expr: Box::new(arg), spec: FmtSpec { debug: true, ..FmtSpec::default() } }
         }
         // An applied type (`Wrap<i64>` still open at the format) formats
         // through its template's impl exactly as the instance def does: the
@@ -7896,7 +8193,7 @@ self.is_place(base)
                     return Ok(rw);
                 }
                 self.require_unsafe_callee(def, span)?;
-                let (shape, checked, inst) = self.bind_generics(&sig, def, type_args, args, span)?;
+                let (shape, checked, inst) = self.bind_generics(&sig, def, type_args, args, span, hint)?;
                 let ty = self.call_answer(def, shape.ret);
                 return Ok(TExpr { ty, span, kind: TExprKind::Call { callee: def, inst, args: checked } });
             }
@@ -8015,7 +8312,7 @@ self.is_place(base)
             refusal(self.diags, callee_span, &format!("calling `{callee}`, which is not a function"));
             return Err(());
         };
-        let (sig, checked, inst) = self.bind_generics(&sig, def, type_args, args, span)?;
+        let (sig, checked, inst) = self.bind_generics(&sig, def, type_args, args, span, hint)?;
         // `where F: Feed<Item = i64>` asks what the argument's associated type is.
         // The argument's own type is settled here even when the instantiation's
         // parameter is not yet, so the binding is judged against what the call
@@ -8030,6 +8327,9 @@ self.is_place(base)
             let (code, message) = self.assoc_bound_error(arg, trait_def, &name, want, found);
             self.res.reported_assoc = Some((arg, trait_def, name));
             self.diags.error(code, span, message);
+            return Err(());
+        }
+        if !self.report_subject_bounds(def, &settled_inst, span) {
             return Err(());
         }
         let ty = self.call_answer(def, sig.ret);
@@ -8174,8 +8474,9 @@ self.is_place(base)
         written: &[TySrc],
         args: &[ExprTree],
         span: Span,
+        hint: Option<Ty>,
     ) -> Result<(FnSig, Vec<TExpr>, Vec<Ty>), ()> {
-        let settled = self.bind_generics_inner(sig, def, written, args, span)?;
+        let settled = self.bind_generics_inner(sig, def, written, args, span, hint)?;
         // A bound that pins an associated type to another parameter
         // (`I: IntoIterator<Item = T>`, the nested-`impl Trait` shape) is
         // settled by the argument itself: the impl's binding for the
@@ -8311,6 +8612,7 @@ self.is_place(base)
         written: &[TySrc],
         args: &[ExprTree],
         span: Span,
+        hint: Option<Ty>,
     ) -> Result<(FnSig, Vec<TExpr>, Vec<Ty>), ()> {
         let params = self.res.params(def).to_vec();
         if !written.is_empty() {
@@ -8383,6 +8685,23 @@ self.is_place(base)
                 _ => None,
             };
             hints.push(hint);
+        }
+        // rustc unifies a call's result with the caller's expectation *before* the
+        // arguments are checked, and that is what settles a parameter the arguments
+        // cannot: in `let s: String = id("x".into())` the `String` reaches `id`'s `T`
+        // and so reaches the argument, where reading the arguments first checks it
+        // against an open variable and refuses the `into` with E0599 for a program
+        // rustc builds. Measured on `id("x".into())` and `g::<T: From<u8>>(1u8.into())`.
+        // A mismatch is not reported from here: the call's own `expect` reports it
+        // against the type the program wrote.
+        if let Some(expected) = hint {
+            if self.unify(shape.ret, expected).is_some() {
+                let settled_now: Vec<Ty> = inst.iter().map(|ty| self.settled(*ty)).collect();
+                for (slot, param) in shape.params.iter_mut().zip(sig.params.iter()) {
+                    *slot = self.res.subst_shape(&mut *self.store, *param, &settled_now);
+                }
+                shape.ret = self.res.subst_shape(&mut *self.store, sig.ret, &settled_now);
+            }
         }
         let checked = self.check_args(&shape, args, span, &hints, Some(def))?;
         // The arguments are what settle the call's own parameters, so the answer is
@@ -8966,6 +9285,25 @@ self.is_place(base)
             Ty::Adt(def) => self.is_text_def(def),
             Ty::Ref { def, .. } => self.is_text_def(def),
             _ => false,
+        }
+    }
+
+    /// The place a receiver's own text lives in, for a view that borrows it: a
+    /// binding, a read of one, a borrow already taken — each stepped through the
+    /// receiver's reference so the view starts at the text. `None` is a receiver
+    /// with no place at all, a temporary, which nothing may borrow.
+    fn receiver_place(&self, receiver: &TExpr) -> Option<TPlace> {
+        let step = |mut place: TPlace| {
+            if matches!(self.representative(receiver.ty), Ty::Ref { .. }) {
+                place.projections.push(TProjection::Deref);
+            }
+            place
+        };
+        match &receiver.kind {
+            TExprKind::Local(local) => Some(step(TPlace { local: *local, projections: Vec::new() })),
+            TExprKind::Read { place } => Some(step(place.clone())),
+            TExprKind::Borrow { place, .. } => Some(place.clone()),
+            _ => None,
         }
     }
 
@@ -9938,6 +10276,21 @@ self.is_place(base)
             return false;
         }
         let resolved: Vec<Ty> = vars.iter().map(|var| self.settled(*var)).collect();
+        // A `where` clause whose subject is a type built from one of the impl's
+        // parameters constrains the impl as much as a bound on the parameter does:
+        // `impl<T: Has> H<T> where T::Item: Pair` is not a block a `H<u32>` whose
+        // item is no `Pair` can reach, which rustc answers by saying the method
+        // exists and its bounds do not hold.
+        if let Some((subject, bound, bound_args)) = self.res.broken_subject_bounds(self.store, &method.impl_params(), &resolved).into_iter().next() {
+            if self.bound_failure.is_none() {
+                self.bound_failure = Some((
+                    method.name.clone(),
+                    self.res.ty_name(subject),
+                    self.res.bound_name(bound, &bound_args, &method.impl_params()),
+                ));
+            }
+            return false;
+        }
         if self.res.bounds_hold(&method.impl_params(), &resolved) {
             return true;
         }
@@ -10104,6 +10457,11 @@ self.is_place(base)
             self.res.reported_assoc = Some((arg, trait_def, name.clone()));
             let (code, message) = self.assoc_bound_error(arg, trait_def, &name, want, found);
             self.diags.error(code, span, message);
+            return Err(());
+        }
+        // `where &'a T: IntoIterator` on the method: the reference the call's
+        // argument names is judged here, beside the bounds on the parameter.
+        if !self.report_subject_bounds_in(&method.own_params(), &settled, span) {
             return Err(());
         }
         if self.res.bounds_hold(&method.own_params(), &settled) {
@@ -10847,6 +11205,29 @@ self.is_place(base)
             let text = self.check_method_call(receiver, "as_str", name_span, &[], &[], span, Some(Ty::Str))?;
             return Ok(TExpr { ty: Ty::String, span, kind: TExprKind::StrToString(Box::new(text)) });
         }
+        // `Path::file_name` / `extension` / `file_stem` answer a view of the
+        // path's own text — `Option<&str>` here, rustc's `Option<&OsStr>` — so a
+        // receiver with no place of its own has nothing to borrow from: the view
+        // would point into a path the statement drops, which is rustc's E0716.
+        // Refused by name, with the reason, rather than compiled into a dangling
+        // borrow; this build checks no lifetimes, so the shapes rustc's temporary
+        // rule would still allow are refused with it — the rule
+        // `CString::as_bytes` already follows for its own view.
+        if matches!(name, "file_name" | "extension" | "file_stem")
+            && args.is_empty()
+            && self
+                .store
+                .prelude
+                .is_some_and(|prelude| matches!(base_ty, Ty::Adt(def) if def == prelude.path || def == prelude.path_buf))
+            && self.receiver_place(&receiver_expr).is_none()
+        {
+            refusal(
+                self.diags,
+                span,
+                &format!("a `{name}` of a temporary path (the answer borrows the path's own text, and a temporary path is dropped at the end of the statement)"),
+            );
+            return Err(());
+        }
         // `as_os_str` on an `OsString`, a `Path` or a `PathBuf`: rustc's
         // `Deref` answer (`&OsStr`), which this build does not declare. All
         // four text types have one layout — a single `String` — so the
@@ -10858,25 +11239,7 @@ self.is_place(base)
         if name == "as_os_str" && args.is_empty() {
             if let Some(prelude) = self.store.prelude {
                 if matches!(base_ty, Ty::Adt(def) if def == prelude.os_string || def == prelude.path || def == prelude.path_buf) {
-                    let place = match &receiver_expr.kind {
-                        TExprKind::Local(local) => {
-                            let mut place = TPlace { local: *local, projections: Vec::new() };
-                            if matches!(self.representative(receiver_expr.ty), Ty::Ref { .. }) {
-                                place.projections.push(TProjection::Deref);
-                            }
-                            Some(place)
-                        }
-                        TExprKind::Read { place } => {
-                            let mut place = place.clone();
-                            if matches!(self.representative(receiver_expr.ty), Ty::Ref { .. }) {
-                                place.projections.push(TProjection::Deref);
-                            }
-                            Some(place)
-                        }
-                        TExprKind::Borrow { place, .. } => Some(place.clone()),
-                        _ => None,
-                    };
-                    if let Some(place) = place {
+                    if let Some(place) = self.receiver_place(&receiver_expr) {
                         let borrowed = Ty::Ref { def: prelude.os_str, mutable: false };
                         let ty = self.expect(span, borrowed, expected)?;
                         return Ok(TExpr { ty, span, kind: TExprKind::Borrow { place, mutable: false } });
@@ -10942,9 +11305,10 @@ self.is_place(base)
             }
         }
         // `as_encoded_bytes` on an `OsStr`/`OsString`: the byte view of the
-        // text field, exactly `String::as_bytes` over field 0. A declared
-        // method cannot spell it: a `&[u8]` return is refused at
-        // registration beside a bare reference return.
+        // text field, exactly `String::as_bytes` over field 0. The return type is
+        // not what stops a declared method spelling it — a `-> &[u8]` is accepted
+        // now — but the body: no signature here can view a field of a built-in
+        // container as a slice, so the checker reads the bytes off the place.
         if name == "as_encoded_bytes" && args.is_empty() {
             if let Some(prelude) = self.store.prelude {
                 if matches!(base_ty, Ty::Adt(def) if def == prelude.os_str || def == prelude.os_string) {
@@ -10980,13 +11344,14 @@ self.is_place(base)
                 }
             }
         }
-        // `CString::as_bytes` / `to_bytes`: the payload as a `&[u8]`, which no
-        // signature in the prelude can spell — a slice return is refused at
-        // registration beside a bare reference return — so the checker reads them
-        // off the value's own buffer, as it reads `OsStr::as_encoded_bytes`. The
-        // vector's live bytes are the payload (the payload's NUL sits in its spare
-        // capacity), so the view is the whole vector, taken of the receiver's
-        // place because a view of a temporary would outlive it.
+        // `CString::as_bytes` / `to_bytes`: the payload as a `&[u8]`. A declared
+        // method can spell the return type now, but not the body — the payload is a
+        // `Vec<u8>` field and no signature here views one as a slice — so the
+        // checker reads the bytes off the value's own buffer, as it reads
+        // `OsStr::as_encoded_bytes`. The vector's live bytes are the payload (the
+        // payload's NUL sits in its spare capacity), so the view is the whole
+        // vector, taken of the receiver's place because a view of a temporary would
+        // outlive it.
         if matches!(name, "as_bytes" | "to_bytes") && args.is_empty() {
             if let Some(prelude) = self.store.prelude {
                 if prelude.cstring != 0 && matches!(base_ty, Ty::Adt(def) if def == prelude.cstring) {
@@ -11539,6 +11904,17 @@ self.is_place(base)
                 if let ("to_string", 0) = (name, args.len()) {
                     return Ok(TExpr { ty: Ty::String, span, kind: TExprKind::StrToString(Box::new(receiver_expr)) });
 
+                }
+                // `to_str` on a `&str`: this build spells a borrowed OS name as a
+                // `&str` — `Path::file_name`, `extension` and `file_stem`, where
+                // rustc answers `&OsStr` — so the `name.to_str()` a build script
+                // writes for rustc's sake reads the same bytes here, and copies
+                // nothing. rustc has no such method on `str`, and nothing else in
+                // this build does: it is the one spelling that lets a single
+                // source be compiled by both compilers and print the same table.
+                if let ("to_str", 0) = (name, args.len()) {
+                    let ty = self.expect(span, Ty::Option { elem: ElemTy::Str }, expected)?;
+                    return Ok(TExpr { ty, span, kind: TExprKind::Some(Box::new(receiver_expr)) });
                 }
                 if let ("parse", 0) = (name, args.len()) {
                     let Some(prelude) = self.store.prelude else { return Err(()) };
@@ -12239,35 +12615,39 @@ self.is_place(base)
         }
 
         // What a `LinkedList<T>` can hold, refused at the first method the value
-        // meets: a node copies the element's own bytes, so anything the checker
-        // cannot bind as `&T` — or that owns a buffer behind those bytes — is a
-        // list the model cannot answer for. Element-glue is the same wall, named
-        // the same way, as a `BTreeMap`'s value.
+        // meets. Two questions, both about the element's own shape rather than a
+        // list of types that own something:
+        //
+        // - the walk binds `&T` and a pop answers `Option<T>`, so an element that is
+        //   neither (`Option`, `Vec`, an array, a slice) is a list nobody can read;
+        // - a node's value is released where the list empties, through the emitter's
+        //   own release, so an element whose layout holds a `String` is refused —
+        //   this build's struct release does not free a `String` field anywhere yet,
+        //   and a list would be the one place that leak was quietly reachable.
+        //
+        // An element that owns a `Box`, a `Vec`, an `Rc` or a `Drop` of its own is
+        // **not** refused: the drain pops a node and releases the value out of the
+        // slot, which is that glue, so the destructor runs and nothing leaks.
         if let Some(elem) = self.list_element_of(receiver_expr.ty) {
             if let Some(held) = self.settled_element(elem) {
-                let owns = match held {
-                    Ty::Adt(def) => self.adt_owns_a_buffer(def),
-                    Ty::String | Ty::Vec { .. } | Ty::Box(_) => true,
-                    _ => false,
-                };
-                if owns {
-                    refusal(
-                        self.diags,
-                        span,
-                        &format!(
-                            "a `LinkedList` of `{}` elements (a node copies the element's bytes, and a value that owns a buffer needs element glue this build does not have)",
-                            self.shown(elem)
-                        ),
-                    );
-                    return Err(());
-                }
                 if ElemTy::of(held).is_none() {
                     refusal(
                         self.diags,
                         span,
                         &format!(
-                            "a `LinkedList` of `{}` elements (an element the walk binds is a number, a bool, a char, a struct or an enum here)",
+                            "a `LinkedList` of `{}` elements (an element here is a number, a bool, a char, a struct or an enum: the walk binds `&T` and a pop answers `Option<T>`)",
                             self.shown(elem)
+                        ),
+                    );
+                    return Err(());
+                }
+                if self.layout_holds_a_string(held, 0) {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!(
+                            "a `LinkedList` of `{}` elements (a node's value is released when the list empties, and this build's struct release does not free a `String` field yet — the element would leak it)"
+                            , self.shown(elem)
                         ),
                     );
                     return Err(());
@@ -12507,6 +12887,21 @@ self.is_place(base)
                         );
                         return Err(());
                     }
+                    // A method of a trait a dependency declared: the impl the call
+                    // would run is in that crate and the image carries no impls, so
+                    // E0599 would name a method rustc finds. Refused by name instead,
+                    // with the trait and the crate it came from.
+                    if let Some((trait_def, krate)) = self.res.foreign_method(self.store, name, self.module) {
+                        let declared = self.res.trait_name(self.store, trait_def);
+                        refusal(
+                            self.diags,
+                            name_span,
+                            &format!(
+                                "a call to `{name}`, a method of the trait `{declared}` that `{krate}` declares and implements: the impl such a call runs is that crate's own, so a trait method called across a crate boundary"
+                            ),
+                        );
+                        return Err(());
+                    }
                     let out_of_scope = self.res.out_of_scope_trait(self.store, base_ty, name, self.module);
                     let hint = match out_of_scope {
                         Some(trait_def) => format!(
@@ -12681,6 +13076,22 @@ self.is_place(base)
                 }
             },
         };
+        // A declared method that hands out a *view* (`-> &[u8]`) is held to the
+        // rule `String::as_bytes` and `CString::as_bytes` already state: the view
+        // is a pointer into the receiver, and a receiver that is not a place is a
+        // temporary this build has no lifetime rule to keep alive, so the shape is
+        // refused by name rather than given a pointer into a slot that may be gone
+        // when the view is read — rustc's E0716 for the same program. A slice
+        // return is where that mistake would be easiest to make, because the two
+        // words it hands back are just an address and a length.
+        if matches!(args_sig.ret, Ty::Slice { .. }) && receiver_local.is_none() && !self.is_place(receiver) {
+            refusal(
+                self.diags,
+                span,
+                &format!("`{name}` on a temporary (the view would outlive it)"),
+            );
+            return Err(());
+        }
         let checked = self.check_args(&args_sig, args, span, &[], None)?;
         // A method that declares its own parameters carries its own bounds, and
         // they are answerable only now that the arguments have settled the types:
@@ -13079,6 +13490,19 @@ self.is_place(base)
                 self.vars[i as usize].bound = Some(Ty::Float(t));
                 Some(b)
             }
+            // An open generic argument meets whatever the element is, and the
+            // binding is the one `unify` makes for the same variable at type
+            // level — a settled variable has to agree with what it meets.
+            (ElemTy::GenVar(i), other) | (other, ElemTy::GenVar(i)) => match self.generic[i as usize].0 {
+                Some(bound) => match self.unify(bound, other.ty()) {
+                    Some(_) => ElemTy::of(self.representative(other.ty())).or(Some(other)),
+                    None => None,
+                },
+                None => {
+                    self.generic[i as usize].0 = Some(other.ty());
+                    Some(other)
+                }
+            },
             (ElemTy::Float(t), ElemTy::FloatVar(i)) => {
                 self.vars[i as usize].bound = Some(Ty::Float(t));
                 Some(a)
@@ -15050,6 +15474,35 @@ self.is_place(base)
         }
     }
 
+    /// Whether a value of this type holds a `String` anywhere in its layout. Asked
+    /// of an element because this build's struct release has no `String` arm: the
+    /// question is about the layout, so a struct inside a struct inside a `String`
+    /// is the same answer as the `String` itself, and nothing here enumerates the
+    /// types that own buffers. A chain too deep to walk answers `true`: an element
+    /// this checker cannot see the bottom of is refused rather than trusted.
+    fn layout_holds_a_string(&self, ty: Ty, depth: usize) -> bool {
+        if depth > 16 {
+            return true;
+        }
+        match self.representative(ty) {
+            Ty::String => true,
+            Ty::Adt(def) => self.res.layout(def).is_none_or(|layout| {
+                layout
+                    .variants
+                    .iter()
+                    .any(|variant| variant.fields.iter().any(|field| self.layout_holds_a_string(*field, depth + 1)))
+            }),
+            Ty::Option { elem } => self.layout_holds_a_string(elem.ty(), depth + 1),
+            Ty::Array { elem, .. } => self.layout_holds_a_string(elem.ty(), depth + 1),
+            Ty::Vec { elem } => self.layout_holds_a_string(elem.ty(), depth + 1),
+            Ty::Tuple(index) => self
+                .store
+                .tuple_of(index)
+                .is_none_or(|elements| elements.iter().any(|element| self.layout_holds_a_string(*element, depth + 1))),
+            _ => false,
+        }
+    }
+
     /// `for item in &list`: the one `LinkedList` walk this build has. The item is
     /// `&T`, as rustc's `IntoIterator for &LinkedList<T>` yields, and the loop
     /// reads each node where it is rather than copying the value out.
@@ -16877,6 +17330,18 @@ self.is_place(base)
         match self.representative(ty) {
             Ty::Ref { def, .. } => Ok((false, Ty::Adt(def))),
             Ty::AppRef { app, .. } => Ok((false, Ty::App(app))),
+            // `*x` through a `&String`/`&Vec<T>`/`&Option<T>`: the reference this
+            // build spells a written `&Container` with, whose pointee is the
+            // container itself. The projection is the one MIR already carries for
+            // it — `TProjection::Deref` over a `RefTo` names this same type — so
+            // the star is a read of the caller's value and not a copy of the word.
+            Ty::RefTo { pointee, .. } => match self.store.pointee_of(pointee) {
+                Some(target) => Ok((false, target)),
+                None => {
+                    refusal(self.diags, span, "a dereference of an address this build has no type for");
+                    Err(())
+                }
+            },
             // A thin raw pointer dereferences to its element: `&mut *buf_ptr`
             // over a `*mut [MaybeUninit<u8>; N]` cast is the array's place.
             Ty::RawPtr { elem, .. } => Ok((false, elem.ty())),
@@ -18004,7 +18469,7 @@ self.is_place(base)
                 self.scopes.pop();
                 return Err(());
             }
-            self.note_cover(&mut covered, &pattern);
+            note_cover(&mut covered, &pattern);
             // The arm's body sees the scrutinee whether or not this pattern moved
             // something out of it.
             if !self.pattern_moves(&pattern) {
@@ -18114,6 +18579,12 @@ self.is_place(base)
             TPat::OptionSome(local) => !self.is_copy(*local),
             TPat::OptionTuple { elements, .. } => elements.iter().any(|local| !self.is_copy(*local)),
             TPat::OptionNone => false,
+            // Whichever alternative matched, the same locals were assigned out of
+            // the same value, so any alternative that moves is a path that moves.
+            TPat::Or(alternatives) => alternatives.iter().any(|alternative| self.pattern_moves(alternative)),
+            // The payload is moved out of the option whatever it holds, as
+            // `Some(x)` moves it; the nested pattern binds no names.
+            TPat::OptionNested { payload, .. } => !self.is_copy(*payload),
         }
     }
 
@@ -18263,31 +18734,6 @@ self.is_place(base)
         }
     }
 
-    fn note_cover(&self, covered: &mut Vec<Cover>, pattern: &TPat) {
-        match pattern {
-            TPat::Wild | TPat::Bind(_) => covered.push(Cover::All),
-            TPat::Variant { tagged: false, .. } => covered.push(Cover::All),
-            TPat::Variant { variant, .. } => covered.push(Cover::Variant(*variant)),
-            TPat::OptionSome(_) | TPat::OptionTuple { .. } => covered.push(Cover::Variant(0)),
-            TPat::OptionNone => covered.push(Cover::Variant(1)),
-            // A slice pattern covers everything only when its type fixes the
-            // length and the pattern names every element possible — an array with
-            // a rest — or when it asks for no particular length (`[..]`, which is
-            // `AtLeast(0)`). Any other arm covers one length and never all of them.
-            TPat::Slice { test: SliceTest::Always, .. } | TPat::Slice { test: SliceTest::AtLeast(0), .. } => {
-                covered.push(Cover::All)
-            }
-            TPat::Slice { .. } => {}
-            TPat::Bool(value) => covered.push(Cover::Bool(*value)),
-            // A tuple pattern binds every element, so it matches every value of
-            // its type. A tuple pattern holding a literal in a slot is refused by
-            // name below, which is what keeps this true.
-            // An integer literal on an integer scrutinee covers one value, and
-            // this build cannot enumerate an integer's range: the `_` arm is what
-            // makes such a match exhaustive.
-            TPat::Int { .. } => {}
-        }
-    }
 
     /// Every arm's pattern against the scrutinee's type; bindings become locals.
     /// One pattern against the scrutinee. `scrutinee_ty` is the type the pattern
@@ -18602,6 +19048,69 @@ self.is_place(base)
                                 }
                                 let _ = place;
                                 return Ok(TPat::OptionTuple { payload: payload_local, elements });
+                            }
+                            // `Some(A | B)`: an or-pattern in the payload's own
+                            // position. The payload is read into a local and the
+                            // alternatives are matched against it, so the value
+                            // keeps one owner and the alternatives bind nothing —
+                            // a nested pattern that binds a name would give the
+                            // payload and the binding one value between them.
+                            PatTree::Or { alternatives, span } if !deref => {
+                                let _ = alternatives;
+                                let _ = span;
+                                let payload_local = {
+                                    self.locals.push(LocalDecl {
+                                        name: String::new(),
+                                        ty: payload,
+                                        mutable: false,
+                                        param: false,
+                                        span: *path_span,
+                                        scope: *self.scopes.last().unwrap_or(&0),
+                                        moved: false,
+                                        init: true,
+                                        assigned: true,
+                                        untyped: false,
+                                    });
+                                    (self.locals.len() - 1) as LocalId
+                                };
+                                let mark = self.locals.len();
+                                let inner = self.check_pattern(
+                                    &args[0],
+                                    payload,
+                                    payload,
+                                    scrutinee_local,
+                                    false,
+                                    None,
+                                )?;
+                                if let Some(local) = pattern_locals(&inner)
+                                    .into_iter()
+                                    .find(|local| !self.locals[*local as usize].name.is_empty())
+                                {
+                                    let at = self.locals[local as usize].span;
+                                    self.locals.truncate(mark);
+                                    refusal(self.diags, at, "an or-pattern inside a `Some` that binds a name");
+                                    return Err(());
+                                }
+                                // Does the nested pattern cover every value of the
+                                // payload's own type? Only then does the whole
+                                // pattern cover `Some(_)`, and the walk that answers
+                                // a `match`'s exhaustiveness and a `let`'s
+                                // irrefutability is the one that decides it.
+                                let mut nested = Vec::new();
+                                note_cover(&mut nested, &inner);
+                                let covers_all = uncovered_value(self.res, &nested, payload).is_none();
+                                return Ok(TPat::OptionNested {
+                                    payload: payload_local,
+                                    inner: Box::new(inner),
+                                    covers_all,
+                                });
+                            }
+                            // The payload of a `Some` read through a reference is
+                            // the reference itself, and this build has no place to
+                            // match an alternative pattern through it.
+                            PatTree::Or { .. } => {
+                                refusal(self.diags, *path_span, "an or-pattern inside a `Some` payload read through a reference");
+                                return Err(());
                             }
                             other => {
                                 let (what, span) = match other {
@@ -19151,6 +19660,101 @@ self.is_place(base)
                 }
                 Ok(TPat::Slice { test, bindings })
             }
+
+            // `A | B`: each alternative is checked against the same value, and
+            // the arm's body reads one set of bindings — the first alternative's
+            // locals, with every later alternative retargeted onto them.
+            PatTree::Or { alternatives, span } => {
+                if let [only] = alternatives.as_slice() {
+                    return self.check_pattern(only, scrutinee_ty, whole_ty, scrutinee_local, deref, known_len);
+                }
+                let mut checked: Vec<TPat> = Vec::with_capacity(alternatives.len());
+                // The names the first alternative bound, with the local each one
+                // became. Every later alternative has to bind exactly these.
+                let mut shared: Vec<(String, LocalId)> = Vec::new();
+                for (index, alternative) in alternatives.iter().enumerate() {
+                    let mark = self.locals.len();
+                    let pattern =
+                        self.check_pattern(alternative, scrutinee_ty, whole_ty, scrutinee_local, deref, known_len)?;
+                    // A name bound twice inside one alternative is `E0416` before
+                    // the alternatives are compared with each other: it is the
+                    // alternative that is impossible, whatever its neighbours do.
+                    self.check_pattern_bindings_unique(&pattern)?;
+                    let bound: Vec<(String, LocalId)> = pattern_locals(&pattern)
+                        .into_iter()
+                        .filter_map(|local| {
+                            let decl = &self.locals[local as usize];
+                            // A synthetic slot (`Some(_)`'s payload, a `_` in a
+                            // tuple) binds no name, so it is nothing to agree on.
+                            (!decl.name.is_empty()).then(|| (decl.name.clone(), local))
+                        })
+                        .collect();
+                    if index == 0 {
+                        shared = bound;
+                        checked.push(pattern);
+                        continue;
+                    }
+                    // rustc's `E0408`: every alternative binds the same names, or
+                    // the body reads a binding the path it took never assigned.
+                    // Both directions: a name this alternative binds and the
+                    // first did not, and a name the first bound and this one
+                    // leaves out. Either way the body can read a binding one of
+                    // the paths never assigned.
+                    let missing = bound
+                        .iter()
+                        .map(|(name, _)| name)
+                        .chain(shared.iter().map(|(name, _)| name))
+                        .find(|name| {
+                            bound.iter().any(|(other, _)| other == *name)
+                                != shared.iter().any(|(other, _)| other == *name)
+                        });
+                    if let Some(name) = missing {
+                        self.diags.error(
+                            Code::PATTERN_BINDING_NOT_IN_ALL,
+                            *span,
+                            format!("variable `{name}` is not bound in all patterns"),
+                        );
+                        return Err(());
+                    }
+                    // The names agree, so this alternative's bindings become the
+                    // first alternative's locals — one binding per name, whatever
+                    // pattern wrote it. A name can only mean one thing, which is
+                    // rustc's `E0308` when two alternatives give it two types.
+                    let mut retarget: Vec<(LocalId, LocalId)> = Vec::with_capacity(bound.len());
+                    for (name, local) in &bound {
+                        let Some((_, canonical)) = shared.iter().find(|(other, _)| other == name) else {
+                            unreachable!("every name was checked against the first alternative")
+                        };
+                        let expected = self.locals[*canonical as usize].ty;
+                        let found = self.locals[*local as usize].ty;
+                        match self.unify(expected, found) {
+                            Some(ty) => self.locals[*canonical as usize].ty = ty,
+                            None => {
+                                let at = self.locals[*local as usize].span;
+                                self.diags.error(
+                                    Code::TYPE_MISMATCH,
+                                    at,
+                                    format!(
+                                        "mismatched types: expected `{}`, found `{}` (in the same arm, a binding must \
+                                         have the same type in all alternatives)",
+                                        self.shown(expected),
+                                        self.shown(found)
+                                    ),
+                                );
+                                return Err(());
+                            }
+                        }
+                        retarget.push((*local, *canonical));
+                    }
+                    let mut pattern = pattern;
+                    retarget_locals(&mut pattern, &retarget);
+                    // The alternative's own locals are gone: nothing reads them,
+                    // and the body resolves each name to the shared local.
+                    self.locals.truncate(mark);
+                    checked.push(pattern);
+                }
+                Ok(TPat::Or(checked))
+            }
         }
     }
 
@@ -19158,6 +19762,16 @@ self.is_place(base)
     /// meaning, and the second binding would quietly win — `[x, x]` would read
     /// the last element through a name the reader takes for the first.
     fn check_pattern_bindings_unique(&mut self, pattern: &TPat) -> Result<(), ()> {
+        // An or-pattern's alternatives each bind the same names on purpose, so
+        // only a name twice *within* one alternative is rustc's `E0416`; a name
+        // twice across alternatives is the `E0408` the alternatives are compared
+        // for, and a repeat within the same alternative is caught here.
+        if let TPat::Or(alternatives) = pattern {
+            for alternative in alternatives {
+                self.check_pattern_bindings_unique(alternative)?;
+            }
+            return Ok(());
+        }
         let mut seen: Vec<String> = Vec::new();
         for local in pattern_locals(pattern) {
             let decl = &self.locals[local as usize];
@@ -19235,86 +19849,21 @@ self.is_place(base)
     }
 
     fn check_exhaustive(&mut self, covered: &[Cover], scrutinee_ty: Ty, span: Span) -> Result<(), ()> {
-        let all = covered.iter().any(|cover| matches!(cover, Cover::All));
         // An instantiation that is still an application names the declaration its
         // variants come from, the same way the clone does.
         let scrutinee_ty = match self.decompose(scrutinee_ty) {
             Some((def, _)) => Ty::Adt(def),
             None => scrutinee_ty,
         };
-        match scrutinee_ty {
-            _ if all => Ok(()),
-            Ty::Adt(def) => {
-                let Some(adt) = self.res.adt(def) else { return Ok(()) };
-                if adt.kind != AdtKind::Enum {
-                    // A `_` arm covers a struct: it has no variants to enumerate.
-                    self.diags.error(
-                        Code::NON_EXHAUSTIVE_MATCH,
-                        span,
-                        "non-exhaustive patterns: `_` not covered".to_owned(),
-                    );
-                    return Err(());
-                }
-                for (index, variant) in adt.variants.iter().enumerate() {
-                    let hit = covered.iter().any(|cover| matches!(cover, Cover::Variant(v) if *v == index as u32));
-                    if !hit {
-                        self.diags.error(
-                            Code::NON_EXHAUSTIVE_MATCH,
-                            span,
-                            format!("non-exhaustive patterns: `{}::{}` not covered", adt.name, variant.name),
-                        );
-                        return Err(());
-                    }
-                }
-                // An enum with no variants at all is uninhabited: every match over
-                // it is exhaustive, and the loop above proves it.
-                Ok(())
-            }
-            // An `Option` is two tags and has no `adt` row to enumerate.
-            Ty::Option { .. } => {
-                let some = covered.iter().any(|cover| matches!(cover, Cover::Variant(0)));
-                let none = covered.iter().any(|cover| matches!(cover, Cover::Variant(1)));
-                match some && none {
-                    true => Ok(()),
-                    false => {
-                        let missing = if some { "None" } else { "Some(_)" };
-                        self.diags.error(
-                            Code::NON_EXHAUSTIVE_MATCH,
-                            span,
-                            format!("non-exhaustive patterns: `{missing}` not covered"),
-                        );
-                        Err(())
-                    }
-                }
-            }
-            Ty::Bool => {
-                let yes = covered.iter().any(|cover| matches!(cover, Cover::Bool(true)));
-                let no = covered.iter().any(|cover| matches!(cover, Cover::Bool(false)));
-                match yes && no {
-                    true => Ok(()),
-                    false => {
-                        let missing = if yes { "false" } else { "true" };
-                        self.diags.error(
-                            Code::NON_EXHAUSTIVE_MATCH,
-                            span,
-                            format!("non-exhaustive patterns: `{missing}` not covered"),
-                        );
-                        Err(())
-                    }
-                }
-            }
-            Ty::Int(_) => {
-                self.diags.error(Code::NON_EXHAUSTIVE_MATCH, span, "non-exhaustive patterns: `_` not covered");
-                Err(())
-            }
-            other => {
-                let _ = other;
-                // No literal and no variant can be the only pattern here: a `_`
-                // is what makes the match exhaustive.
+        // One question, asked by `match` here and by a `let` through
+        // `covers_every_value`: what does this set of covers leave out?
+        match uncovered_value(self.res, covered, scrutinee_ty) {
+            None => Ok(()),
+            Some(missing) => {
                 self.diags.error(
                     Code::NON_EXHAUSTIVE_MATCH,
                     span,
-                    "non-exhaustive patterns: `_` not covered".to_owned(),
+                    format!("non-exhaustive patterns: `{missing}` not covered"),
                 );
                 Err(())
             }
@@ -19943,11 +20492,13 @@ self.is_place(base)
         }))
     }
 
-    /// A `LinkedList`'s two pops, beside `check_btree_method`: the answer is the
-    /// element and an `Option` over it, and an `Option<T>` for a *type parameter*
-    /// is not a type this build can name in a declaration — so the checker builds
-    /// the instantiation at the call site where the element is concrete, exactly
-    /// as `BTreeMap::remove`'s answer is built.
+    /// A `LinkedList`'s two pops and its `clear`, beside `check_btree_method`: a
+    /// pop's answer is the element inside an `Option`, and an `Option<T>` for a
+    /// *type parameter* is not a type this build can name in a declaration — so the
+    /// checker builds the instantiation at the call site where the element is
+    /// concrete, exactly as `BTreeMap::remove`'s answer is built. `clear` joins them
+    /// because emptying a list runs the element's destructor, and that is code the
+    /// calling body emits.
     ///
     /// Every other list method is a body in the prelude's `impl` (or a name it
     /// does not carry), so nothing else is answered here.
@@ -19958,7 +20509,7 @@ self.is_place(base)
         args: &[ExprTree],
         span: Span,
     ) -> Option<Result<TExpr, ()>> {
-        if !matches!(name, "pop_front" | "pop_back") {
+        if !matches!(name, "pop_front" | "pop_back" | "clear") {
             return None;
         }
         // The receiver as a place a write can land in: `pop_front` takes
@@ -19981,6 +20532,11 @@ self.is_place(base)
         }
         if self.check_place_can_write(&place, span, false).is_err() {
             return Some(Err(()));
+        }
+        // `clear` answers nothing and drops every element, so it is a statement
+        // whose release is the caller's own glue.
+        if name == "clear" {
+            return Some(Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::ListClear { list: place, elem } }));
         }
         let Some(elem_ty) = ElemTy::of(self.representative(elem)) else {
             refusal(self.diags, span, &format!("a `LinkedList` of `{}` elements (an `Option`'s payload is a number, a bool, a struct or an enum)", self.shown(elem)));
@@ -21333,6 +21889,16 @@ self.function_item_of(segments)
                     // `*r = v` through a `&mut Struct`: the same store a field
                     // write is, one projection further in.
                     Ty::Ref { def, mutable } => (Ty::Adt(def), mutable),
+                    // `*x = v` through a `&mut String`/`&mut Vec<T>`/`&mut
+                    // Option<T>`: the store replaces the caller's three words, so
+                    // the star names the container the reference points at.
+                    Ty::RefTo { pointee, mutable } => match self.store.pointee_of(pointee) {
+                        Some(target) => (target, mutable),
+                        None => {
+                            refusal(self.diags, span, "a write through a reference this build has no type for");
+                            return Err(());
+                        }
+                    },
                     other => {
                         // A user `Deref` with no `DerefMut` (or a place that is not a
                         // binding, so the `DerefMut` write above did not take it): the
@@ -21630,8 +22196,34 @@ self.function_item_of(segments)
                             refusal(self.diags, span, &format!("using `{written}` as a value (a function pointer)"));
                             return Err(());
                         }
-                        // Nothing at all: the qualifier's own error is the one to
-                        // print, with the code the resolver gave it.
+                        // Nothing at all under a *module*: the name that does not
+                        // exist is the last segment, and rustc names it — `cannot
+                        // find value `NOPE` in crate `dep``. Printing the
+                        // qualifier's own error instead reported a type named
+                        // `dep`, which is a module.
+                        if let Ok(module) =
+                            self.res.module_path(self.store, self.module, qualifier, false, span)
+                        {
+                            if let Some(reason) = self.res.extern_reason(module, &name) {
+                                self.diags.error(Code::UNSUPPORTED, span, reason);
+                                return Err(());
+                            }
+                            // rustc names the enclosing crate or module: a
+                            // dependency's root is a crate, a `mod` is a module.
+                            let outer = self.res.module_name(module);
+                            let what = match self.res.extern_image_of(module) {
+                                Some((..)) => format!("crate `{outer}`"),
+                                None => format!("module `{outer}`"),
+                            };
+                            self.diags.error(
+                                Code::NAME_NOT_FOUND,
+                                span,
+                                format!("cannot find value `{name}` in {what}"),
+                            );
+                            return Err(());
+                        }
+                        // Otherwise the qualifier's own error is the one to print,
+                        // with the code the resolver gave it.
                         self.type_path_of(qualifier, span);
                         return Err(());
                     }
@@ -22367,6 +22959,9 @@ self.function_item_of(segments)
             ExprKind::Array { elements } => self.check_array_literal(elements, expected, span)?,
             ExprKind::VecLit { elements, repeat } => self.check_vec_lit(elements, repeat.as_deref(), expected, span)?,
             ExprKind::Repeat { value, len, len_span } => {
+                // A length written as `Self::N` is the enclosing item's own
+                // constant, which the folder cannot know from the path alone.
+                let saved_len_self = std::mem::replace(&mut self.res.len_self_ty, self.self_ty);
                 let count = match &len.kind {
                     ExprKind::Int { value: count, suffix: None } => count.get(),
                     // `[v; Self::N]`, `[v; Prim::N]`, `[v; I::N]`: a length the
@@ -22442,6 +23037,7 @@ self.function_item_of(segments)
                         }
                     },
                 };
+                self.res.len_self_ty = saved_len_self;
                 if count < 0 {
                     refusal(self.diags, *len_span, "a repeat length that is negative");
                     return Err(());
@@ -22739,6 +23335,20 @@ self.function_item_of(segments)
                 }
                 if self.is_place(expr) {
                     let (place, ty) = self.check_place(expr)?;
+                    // A container read whole out of a borrow — `let w = *x;` where
+                    // `x: &Vec<u8>` — is rustc's E0507: the borrower still owns the
+                    // buffer, so the value cannot move. `is_copy_ty` answers
+                    // "copyable" for a container (its buffer is
+                    // `owns_a_read_value`'s question), so the two owners a copy
+                    // would create are caught here, with the sentence a struct
+                    // behind a reference already gets.
+                    let starred_borrow = self
+                        .place_type_before_last_deref(&place)
+                        .is_some_and(|held| matches!(self.representative(held), Ty::RefTo { .. }));
+                    if starred_borrow && self.owns_a_read_value(ty) {
+                        refusal(self.diags, span, "a value read through a reference (`let x = *r;`, `match *r`)");
+                        return Err(());
+                    }
                     // A read through a shared handle copies the word the pointer
                     // holds, which is what `*arc` on a `Copy` payload is. A payload
                     // that owns an allocation is a move in rustc — E0507, because
@@ -23342,6 +23952,14 @@ self.function_item_of(segments)
     }
 }
 
+/// Whether a slice element is compared correctly by comparing the bytes it is
+/// made of: the integers, `bool` and the byte view. A float's `NaN` and `-0.0`
+/// answer differently from their bytes, and a struct's `PartialEq` is a method
+/// this build would have to call, so those elements keep rustc's `E0277`.
+fn byte_comparable(elem: ElemTy) -> bool {
+    matches!(elem, ElemTy::Int(_) | ElemTy::Bool | ElemTy::Char | ElemTy::Bytes)
+}
+
 /// Whether a type is a reference: one of the shapes `&T` / `&mut T` resolves to.
 /// A raw pointer is not one — `*const T` promises nothing about who owns the
 /// pointee — and neither is an owning container.
@@ -23702,6 +24320,19 @@ impl Finalize<'_> {
                     self.ok = false;
                     return ty;
                 }
+                // `where &'a T: IntoIterator` on the declaration: the type this
+                // instantiation names is what the reference is judged at.
+                if let Some((subject, bound, bound_args)) = self.res.broken_subject_bounds(self.store, &params, &args).into_iter().next() {
+                    let trait_name = self.res.bound_name(bound, &bound_args, &params);
+                    let subject_name = self.res.ty_name(subject);
+                    self.diags.error(
+                        Code::TRAIT_NOT_IMPLEMENTED,
+                        self.span,
+                        format!("the trait bound `{subject_name}: {trait_name}` is not satisfied"),
+                    );
+                    self.ok = false;
+                    return ty;
+                }
                 match self.res.instantiate(self.store, def, &args) {
                     Some(clone) => {
                         // Inference is what settles this instance, so this is where a
@@ -23817,6 +24448,15 @@ impl Finalize<'_> {
     /// One element after inference: a bound variable's type, or rustc's fallback
     /// for a variable nothing settled.
     fn resolve_elem(&mut self, elem: ElemTy) -> ElemTy {
+        // A generic argument settles on what it was bound to, or reports E0282 and
+        // falls back the way `resolve` does for the same variable.
+        if let ElemTy::GenVar(_) = elem {
+            let settled = self.resolve(elem.ty());
+            return match ElemTy::of(settled) {
+                Some(settled) if !settled.is_open() => settled,
+                _ => elem,
+            };
+        }
         let fallback = match elem {
             ElemTy::FloatVar(_) => ElemTy::Float(FloatTy::F64),
             ElemTy::IntVar(_) => ElemTy::Int(IntTy::I32),
@@ -23854,6 +24494,13 @@ impl Finalize<'_> {
                     self.ok = false;
                 }
             }
+        }
+        // `where T::Item: Pair` folded into the callee's own parameter list asks
+        // what the instantiation's item is: judged here, where every argument the
+        // call settled is in hand, which is the same point the bounds above are.
+        if let Some((subject, bound, bound_args)) = self.res.broken_subject_bounds(self.store, &params, &args).into_iter().next() {
+            report_unmet_bound(self.res, self.diags, span, subject, bound, &bound_args, &args, &params);
+            self.ok = false;
         }
         match self.res.instantiate(self.store, *callee, &args) {
             Some(def) => {
@@ -24689,7 +25336,7 @@ impl Finalize<'_> {
                 self.expr(key, false);
             }
             TExprKind::BTreeLen(inner) => self.expr(inner, false),
-            TExprKind::ListPop { .. } => {}
+            TExprKind::ListPop { .. } | TExprKind::ListClear { .. } => {}
             TExprKind::BTreeEntryNew { map, key, .. } => {
                 // the map place itself carries no expression to finalize
                 self.expr(key, false);
@@ -24794,11 +25441,11 @@ impl Finalize<'_> {
                     // variable at check time is range-checked here, where the type
                     // it resolved to is known: rustc's `overflowing_literals` is a
                     // deny-by-default error.
-                    if let TPat::Int { value, span } = &arm.pattern {
-                        if let Ty::Int(int) = self.representative(scrutinee_ty) {
-                            if *value < int.min() || *value > int.max() {
+                    if let Ty::Int(int) = self.representative(scrutinee_ty) {
+                        for (value, span) in pattern_literals(&arm.pattern) {
+                            if value < int.min() || value > int.max() {
                                 let message = format!("literal out of range for `{}`: {value}", int.name());
-                                self.lint(self.lints.overflowing_literals, Code::LITERAL_OUT_OF_RANGE, *span, message);
+                                self.lint(self.lints.overflowing_literals, Code::LITERAL_OUT_OF_RANGE, span, message);
                             }
                         }
                     }

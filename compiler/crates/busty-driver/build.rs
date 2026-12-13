@@ -21,6 +21,13 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// The digest the compiler reports for each runtime, from the same file the
+/// crate's `sha256` module compiles: one implementation, so the number `build.rs`
+/// records and the number a reader can recompute cannot drift apart.
+mod sha256 {
+    include!("src/sha256.rs");
+}
+
 /// The runtimes, by stem: `src/<stem>.c` in, `<stem>.o` in `OUT_DIR` out.
 const RUNTIMES: [&str; 2] = ["hashmap_runtime", "std_runtime"];
 
@@ -37,9 +44,65 @@ fn main() {
     let (program, words) = cc_words();
     let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
     let src_dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets it")).join("src");
+    // What each runtime's object was built from, written beside it and embedded in
+    // the compiler. Cargo decides whether this script runs again by *mtime*, so a
+    // `std_runtime.c` that is edited, built and then restored from an older copy
+    // leaves the mutated object here while the tree reads pristine — a compiler
+    // that prints the wrong value from a clean checkout, with `cargo build` saying
+    // nothing (BUST-271: a list push that copied 8 bytes of a 16-byte element).
+    // The digest makes that state visible instead of silent: `-vV` reports it and
+    // `tests/runtime_provenance.rs` holds it against the tree. It is also what
+    // decides whether the object present is kept, so any run of this script
+    // repairs a runtime whose source no longer matches it.
+    let mut provenance = String::from("// Written by build.rs: the C each embedded runtime object was built from.\n");
     for stem in RUNTIMES {
-        compile(&program, &words, &src_dir, &out_dir, stem);
+        let source = std::fs::read(src_dir.join(format!("{stem}.c")))
+            .unwrap_or_else(|e| panic!("could not read src/{stem}.c: {e}"));
+        let digest = sha256::hex(&source);
+        if !kept_object(&out_dir, stem, &digest) {
+            compile(&program, &words, &src_dir, &out_dir, stem);
+            record(&out_dir, stem, &digest);
+        }
+        provenance.push_str(&format!(
+            "/// `{stem}.c`, as it was when the `{stem}.o` beside this file was built.\n\
+             pub const {}_SOURCE_SHA256: &str = \"{digest}\";\n",
+            stem.to_uppercase()
+        ));
     }
+    std::fs::write(out_dir.join("runtime_provenance.rs"), provenance)
+        .unwrap_or_else(|e| panic!("could not write the runtime provenance: {e}"));
+}
+
+/// Whether the object an earlier run left in `OUT_DIR` is the one *this* source
+/// compiles to: its recorded source digest is this source's, and the object beside
+/// the record still has the bytes that run wrote.
+fn kept_object(out_dir: &Path, stem: &str, source_digest: &str) -> bool {
+    let Ok(recorded) = std::fs::read_to_string(out_dir.join(format!("{stem}.provenance"))) else {
+        return false;
+    };
+    let (Some(source), Some(object)) = (field(&recorded, "source"), field(&recorded, "object")) else {
+        return false;
+    };
+    let Ok(bytes) = std::fs::read(out_dir.join(format!("{stem}.o"))) else {
+        return false;
+    };
+    source == source_digest && object == sha256::hex(&bytes)
+}
+
+/// The digests of the source an object was compiled from and of the object itself,
+/// written only after `cc` exited 0 — a truncated object from a killed build
+/// therefore never carries a record that would keep it.
+fn record(out_dir: &Path, stem: &str, source_digest: &str) {
+    let object = std::fs::read(out_dir.join(format!("{stem}.o")))
+        .unwrap_or_else(|e| panic!("could not read the {stem}.o it just built: {e}"));
+    let record = format!("source {source_digest}\nobject {}\n", sha256::hex(&object));
+    std::fs::write(out_dir.join(format!("{stem}.provenance")), record)
+        .unwrap_or_else(|e| panic!("could not record the provenance of {stem}.o: {e}"));
+}
+
+/// One `name <hex>` line of a record.
+fn field<'a>(record: &'a str, name: &str) -> Option<&'a str> {
+    record.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
 }
 
 /// `CC` as the program to run and the words before its flags, split on whitespace
