@@ -4104,9 +4104,39 @@ impl<'a> Checker<'a> {
     }
 
     fn mismatch<T>(&mut self, span: Span, expected: Ty, found: Ty) -> Result<T, ()> {
+        // A parameter still open inside an element — `Vec<T>`, `&[T]`, `[T; N]` —
+        // is a signature's generic element that nothing settled: rustc infers `T`
+        // from the argument, and this build cannot, because an element has no
+        // shape for an inference variable. The program is legal and rustc compiles
+        // it, so it is refused by naming the surface rather than reported as a
+        // type error against a type the program never wrote.
+        if self.unsettled_element(expected) {
+            refusal(self.diags, span, "a type parameter inferred from a vector, slice or array element");
+            return Err(());
+        }
         let message = format!("mismatched types: expected `{}`, found `{}`", self.shown(expected), self.shown(found));
         self.diags.error(Code::TYPE_MISMATCH, span, message);
         Err(())
+    }
+
+    /// Whether a type names an element this build has no open shape for: a
+    /// `Vec<T>`, `&[T]` or `[T; N]` whose `T` no substitution replaced. It is the
+    /// one thing a type error is never about — the parameter is the signature's,
+    /// not the program's.
+    fn unsettled_element(&self, ty: Ty) -> bool {
+        match self.representative(ty) {
+            Ty::Vec { elem } | Ty::Slice { elem, .. } | Ty::Array { elem, .. } | Ty::Option { elem } => {
+                matches!(elem, ElemTy::Param(_))
+            }
+            Ty::RefTo { pointee, .. } => {
+                self.store.pointee_of(pointee).is_some_and(|inner| self.unsettled_element(inner))
+            }
+            Ty::Ref { def, .. } | Ty::Adt(def) => self
+                .res
+                .instance(def)
+                .is_some_and(|row| row.args.iter().any(|arg| self.unsettled_element(*arg))),
+            _ => false,
+        }
     }
 
     fn expect(&mut self, span: Span, ty: Ty, expected: Option<Ty>) -> Result<Ty, ()> {
