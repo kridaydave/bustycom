@@ -1,13 +1,15 @@
-// kind = "refuse"
+// kind = "pass"
 // stdout = "6\n"
 // exit = 0
-// code = "BUSTY002"
 //
 // A container whose only walk is its own `impl IntoIterator`: rustc's prelude puts
-// the trait in scope, so the loop desugars to the container's `into_iter` and steps
-// the iterator it answers. This build declares `IntoIterator` without the prelude's
-// scope, so that call does not resolve — refused by name here, where the loop would
-// otherwise report the container is not an iterator, which is not what is missing.
+// the trait in scope, so `for x in bag` desugars to the container's `into_iter` and
+// steps the iterator that call answers. This build declares `IntoIterator` without
+// the prelude's scope, so the loop refused by name; the shipped trait now has the
+// prelude's scope, the desugared call resolves, and the loop prints what rustc does.
+// The case keeps its path because a case is removed by a decision recorded on
+// master, never by a branch: the derivation raises it to a pass in place, and its
+// `use`d pair is `expr/for_user_into_iterator_used.rs`.
 // ---
 struct Countdown {
     n: u32,

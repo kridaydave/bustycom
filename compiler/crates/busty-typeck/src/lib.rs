@@ -14229,33 +14229,23 @@ self.is_place(base)
                 args: Vec::new(),
             })),
         };
-        // Both probes roll back: the container's type, and whether the desugared call
-        // resolves. Neither is a diagnostic the program should see — the type decides
-        // which path runs, and the path that runs reports on its own.
-        let mark = self.diags.checkpoint();
-        let saved_moves = self.move_flags();
-        let saved_inits = self.init_flags();
-        let saved_vars = self.vars.clone();
-        let saved_generic = self.generic.clone();
-        let saved_locals = self.locals.len();
-        let typed = self.check_expr(iter, None).map(|value| value.ty);
-        let resolved = self.check_expr(&call, None).is_ok();
-        self.locals.truncate(saved_locals);
-        self.restore_move_flags(&saved_moves);
-        self.restore_init_flags(&saved_inits);
-        self.vars = saved_vars;
-        self.generic = saved_generic;
-        self.diags.rewind(mark);
+        // The calls are probed one at a time, each rolled back before the next: the
+        // receiver read moves the container, and a probe that left that behind would
+        // make the desugared call look like a use after a move of the same place.
+        let resolved = self.probe_rolled_back(|checked| checked.check_expr(&call, None).is_ok());
         if resolved {
             return self.for_over_iterator(binding, &call, body, span);
         }
-        // A container whose only walk is its own `impl IntoIterator`: rustc's prelude
-        // puts the trait in scope, so `bag.into_iter()` resolves with no `use` and the
-        // loop walks. This build declares the trait without the prelude's scope, so
-        // the call does not resolve — refused by name, where the surface below would
-        // say the container is not an iterator, which is not what is missing.
-        let Ok(typed) = typed else { return Ok(None) };
+        // A second probe for the container's type, so the refusal below names the
+        // container and not the call it failed to resolve.
+        let Ok(typed) = self.probe_rolled_back(|checked| checked.check_expr(iter, None).map(|value| value.ty)) else {
+            return Ok(None);
+        };
         let ty = self.representative(typed);
+        // A container whose only walk is its own `impl IntoIterator` that this build
+        // does not resolve — the trait declared by the crate rather than shipped —
+        // is refused by name, where the surface below would say the container is not
+        // an iterator, which is not what is missing.
         if let Some(into_iterator) = self.res.out_of_scope_trait(self.store, ty, "into_iter", self.module) {
             refusal(
                 self.diags,
@@ -14269,6 +14259,26 @@ self.is_place(base)
             return Err(());
         }
         Ok(None)
+    }
+
+    /// One expression read and thrown away: the diagnostics, the locals, the move and
+    /// init flags and the generic arguments all come back as they were, so a shape
+    /// that is only being *probed* leaves nothing for the next read to trip over.
+    fn probe_rolled_back<T>(&mut self, probe: impl FnOnce(&mut Self) -> T) -> T {
+        let mark = self.diags.checkpoint();
+        let saved_moves = self.move_flags();
+        let saved_inits = self.init_flags();
+        let saved_vars = self.vars.clone();
+        let saved_generic = self.generic.clone();
+        let saved_locals = self.locals.len();
+        let out = probe(self);
+        self.locals.truncate(saved_locals);
+        self.restore_move_flags(&saved_moves);
+        self.restore_init_flags(&saved_inits);
+        self.vars = saved_vars;
+        self.generic = saved_generic;
+        self.diags.rewind(mark);
+        out
     }
 
     /// `for x in o` over an `Option<T>`: rustc's `Option` is an `IntoIterator` of zero
