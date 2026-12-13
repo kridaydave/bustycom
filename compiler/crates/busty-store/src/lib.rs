@@ -45,6 +45,11 @@ pub enum BuiltinKind {
     /// separate allocation the std runtime makes. The value owns those nodes,
     /// which is why the kind exists: the end of a binding's scope is where they go.
     LinkedList,
+    /// `std::collections::VecDeque`: a ring a runtime owns, reached through the
+    /// compiler's own methods as `BTreeMap` is. Order — front to back — is the
+    /// whole contract, so the ring's wrap is the runtime's business and this
+    /// build's business is that every method reads it in logical order.
+    VecDeque,
 }
 
 /// One standard library type, template or instantiation. An instance carries the
@@ -470,6 +475,27 @@ pub enum Intrinsic {
     BTreeSetRemove,
     /// `BTreeSet::clear()`: the table keeps its buffer and forgets its length.
     BTreeClear,
+    /// `VecDeque::new`/`with_capacity`: the ring's block, from the C runtime.
+    /// The element's width and the initial capacity are the compiler's
+    /// arguments, since the runtime cannot read a type.
+    DequeNew,
+    /// `VecDeque::push_back(v)`: the element appended at the logical back.
+    DequePushBack,
+    /// `VecDeque::push_front(v)`: the element prepended at the logical front.
+    DequePushFront,
+    /// `VecDeque::pop_back()`: 1 and the element written out when there was one.
+    DequePopBack,
+    /// `VecDeque::pop_front()`: 1 and the element written out when there was one.
+    DequePopFront,
+    /// `VecDeque::clear()`: the length back to zero, the slots kept.
+    DequeClear,
+    /// `VecDeque::reserve(n)`: room for `n` more than the length.
+    DequeReserve,
+    /// `VecDeque::len()`.
+    DequeLen,
+    /// The element's address at the `i`th position in front-to-back order, or
+    /// null past the end.
+    DequeAt,
 }
 
 impl Intrinsic {
@@ -493,10 +519,27 @@ impl Intrinsic {
         )
     }
 
+    /// `VecDeque`'s runtime entry points, which is what decides whether a module
+    /// declares the ring's functions.
+    pub fn is_deque(self) -> bool {
+        matches!(
+            self,
+            Intrinsic::DequeNew
+                | Intrinsic::DequePushBack
+                | Intrinsic::DequePushFront
+                | Intrinsic::DequePopBack
+                | Intrinsic::DequePopFront
+                | Intrinsic::DequeClear
+                | Intrinsic::DequeReserve
+                | Intrinsic::DequeLen
+                | Intrinsic::DequeAt
+        )
+    }
+
     /// Whether this intrinsic is served by the C std runtime (`std_runtime.c`)
     /// rather than by code the module emits itself.
     pub fn is_std_runtime(self) -> bool {
-        matches!(self, Intrinsic::StrReplace | Intrinsic::CatchSet) || self.is_btree()
+        matches!(self, Intrinsic::StrReplace | Intrinsic::CatchSet) || self.is_btree() || self.is_deque()
     }
 
     /// The id a def row and a MIR callee carry.

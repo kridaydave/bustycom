@@ -1017,6 +1017,18 @@ pub mod std {
         fn __busty_list_not_built<T>() -> T {
             loop {}
         }
+
+        // `VecDeque`: a ring a runtime owns (`std_runtime.c`), reached through
+        // the compiler's own methods — `new`, `with_capacity`, `push_back`,
+        // `push_front`, `pop_back`, `pop_front`, `clear`, `reserve`, `len`,
+        // `is_empty` — so no body here is reached. The block rides as one
+        // pointer, exactly as the two maps' do. The element is the
+        // instantiation's argument and its width is what the runtime is told;
+        // order, front to back, is the contract every one of those methods
+        // keeps, wrap or no wrap.
+        pub struct VecDeque<T> {
+            p: __ptr<u8>,
+        }
     }
 
 "#),
@@ -1063,6 +1075,12 @@ pub mod std {
 
     pub mod borrow {
         pub use crate::std::alloc::borrow::Cow;
+        /// `std::borrow::ToOwned`: rustc's trait lives in `alloc::borrow` and is
+        /// re-exported here, which is where a crate that writes
+        /// `use std::borrow::ToOwned;` — serde_core does, at `de/impls.rs:1982` —
+        /// reaches it. The trait is declared once, in `alloc::borrow`, so
+        /// `std::borrow::ToOwned` and `alloc::borrow::ToOwned` are one trait.
+        pub use crate::__busty_alloc_crate::borrow::ToOwned;
     }
 
     /// `std::num`: rustc re-exports `core::num` here, and a crate reaches the
@@ -1815,9 +1833,11 @@ pub mod std {
         /// a loop constructing them proves rather than asserts.
         ///
         /// Two surfaces are the checker's rather than this text's: `as_bytes`
-        /// and `to_bytes` answer `&[u8]`, and a slice return is refused at
-        /// registration (`busty_typeck`'s `check_method_call` reads the two off
-        /// the field place, as it already does `OsStr::as_encoded_bytes`). The
+        /// and `to_bytes` answer `&[u8]` and are read by `busty_typeck`'s
+        /// `check_method_call` off the field place, as it already does
+        /// `OsStr::as_encoded_bytes` — the return type is a signature this front
+        /// end accepts now, but the body is not: no signature here views a
+        /// `Vec<u8>` field as a slice. The
         /// methods below that need a type this build cannot hand out — a `&CStr`,
         /// a `CString` rebuilt from a raw pointer — are declared and refused by
         /// name at the call site. `into_boxed_c_str` cannot be declared at all:
@@ -2953,6 +2973,25 @@ pub fn collect_words<'a>(text: &'a str, out: &mut std::collections::HashSet<&'a 
     }
 }
 
+/// Every word the crate's own files write, or `None` when one of their texts can
+/// no longer be read.
+///
+/// The demand rule's input, taken by file id: the ids `crate_files` holds are the
+/// files the crate is, whatever they are named and wherever they came from.
+pub fn crate_words<'a>(
+    sources: &'a busty_span::SourceMap,
+    crate_files: &[busty_span::FileId],
+) -> Option<std::collections::HashSet<&'a str>> {
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for file in crate_files {
+        let held = sources.get(*file)?;
+        if sources.text_dropped(*file) {
+            return None;
+        }
+        collect_words(&held.src, &mut words);
+    }
+    Some(words)
+}
 
 
 /// Parse the prelude and put it in front of the crate root's items.
@@ -2962,6 +3001,7 @@ pub fn collect_words<'a>(text: &'a str, out: &mut std::collections::HashSet<&'a 
 /// to shadow would be a crate whose meaning depended on where it was written.
 pub fn splice(
     sources: &mut busty_span::SourceMap,
+    crate_files: &[busty_span::FileId],
     frontend: &dyn Frontend,
     diags: &mut Diags,
     items: &mut Vec<ItemTree>,
@@ -2974,20 +3014,30 @@ pub fn splice(
     // What the crate reaches, read from the crate's own text before the surface
     // joins the map: a module the program never names is text this compile does
     // not have to parse, and the parse is where the peak is.
-    let demanded = {
-        let mut words: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        // The crate's own files only. A synthesised source is named in angle
-        // brackets, and the floor's own re-exports name half the modules this
-        // rule would otherwise be deciding about — reading them would make every
-        // crate demand everything, which is how the first version reclaimed 1.9 kB.
-        for held in sources.iter().filter(|held| !held.name.starts_with('<')) {
-            collect_words(&held.src, &mut words);
+    //
+    // The files are named by id and not by a filter over the map's names. The map
+    // holds files no crate wrote — the floor's own fragments, the test harness —
+    // and a crate's root has no name to be recognised by: one read from stdin is
+    // `<stdin>`, so a scan that skipped names starting with `<` read nothing at all
+    // for it, kept only the modules the floor names, and refused a program that
+    // wrote `std::path` or `std::rc` however the same bytes from a file compiled.
+    // `crate_files` is the walk's own answer to "which files are the crate", so the
+    // decision cannot depend on a path existing.
+    let demanded = match crate_words(sources, crate_files) {
+        // A file whose text is no longer held cannot be scanned, and a fragment it
+        // named would be left out of a crate that reaches it. Splicing every
+        // fragment is a superset: it costs the text back and never refuses a
+        // program the crate's own words would have kept. Nothing drops a crate
+        // file's text before this point, so the arm is the invariant, not a path.
+        None => DEMANDED.to_vec(),
+        Some(words) => {
+            // The floor is spliced whether or not a module is demanded, so the
+            // modules its own text names are demanded by it:
+            // `crate::std::sync::atomic::{..}` is a re-export the floor cannot do
+            // without, and a closure that ignored the floor dropped `sync` and
+            // failed every case's resolution.
+            demanded_by(&words, floor)
         }
-        // The floor is spliced whether or not a module is demanded, so the modules
-        // its own text names are demanded by it: `crate::std::sync::atomic::{..}`
-        // is a re-export the floor cannot do without, and a closure that ignored
-        // the floor dropped `sync` and failed every case's resolution.
-        demanded_by(&words, floor)
     };
     let Some(file) = sources.add(FILE_NAME, "") else {
         diags.error(busty_diag::Code::UNSUPPORTED, busty_span::Span::DUMMY, "more than 65,535 source files");
@@ -3422,6 +3472,27 @@ mod tests {
         // A crate is every file it pulled in, not only its root.
         assert!(names_rc(["fn main() {}", "fn g() -> Weak<u8> { todo!() }"].into_iter()));
         assert!(!names_rc(Vec::new().into_iter()));
+    }
+
+    /// The demand scan's input is the crate's own files, taken by id. A root read
+    /// from stdin is named `<stdin>`, so a rule that filtered the map's names — or
+    /// that read a path — saw no text for such a crate and kept only the modules
+    /// the floor names. The two files here are the whole question: one named in
+    /// angle brackets, one a path, and both are the crate.
+    #[test]
+    fn crate_words_reads_every_file_the_crate_is_named_by_id() {
+        let mut sources = busty_span::SourceMap::new();
+        let stdin = sources.add("<stdin>", "use std::path::Path;\nfn main() { let _ = Path::new(\"x\"); }\n").expect("one file");
+        let module = sources.add("shapes.rs", "pub struct Weak<T>(T);\n").expect("two files");
+        let words = crate_words(&sources, &[stdin, module]).expect("both texts are held");
+        assert!(words.contains("Path"), "the stdin root's words are missing: {words:?}");
+        assert!(words.contains("Weak"), "the mod file's words are missing: {words:?}");
+        let demanded = demanded_by(&words, "");
+        assert!(demanded.contains(&"path"), "`std::path` was not demanded by a crate that wrote `Path`");
+        // A crate file whose text the map no longer holds cannot be scanned, and the
+        // caller splices the superset rather than a subset that would refuse.
+        sources.drop_text(stdin);
+        assert!(crate_words(&sources, &[stdin, module]).is_none());
     }
 
     /// A name in the demand list that no fragment answers would silently splice
