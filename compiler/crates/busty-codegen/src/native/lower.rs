@@ -906,8 +906,11 @@ fn parse_value_str(s: &str, ty: &Ty) -> Result<Operand, String> {
     if matches!(ty, Ty::Float|Ty::Double) {
         if let Some(hex) = tok.strip_prefix("0x") {
             if let Ok(bits) = u64::from_str_radix(hex, 16) {
-                // LLVM hex float is the bit pattern of the double
-                let v = if *ty==Ty::Float { f32::from_bits(bits as u32) as f64 } else { f64::from_bits(bits) };
+                // LLVM's hex float is the bit pattern of the *double* the constant
+                // was written as, whatever the destination type: narrowing it to
+                // `f32` here is what makes `1.5f32` come out as `1.5f32` instead of
+                // as the low half of its double.
+                let v = if *ty==Ty::Float { (f64::from_bits(bits) as f32) as f64 } else { f64::from_bits(bits) };
                 return Ok(Operand::Float(v));
             }
         }
