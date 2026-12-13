@@ -45,13 +45,23 @@ permissions:
 jobs:
   derive:
     # A dispatch is the rehearsal door, and it measures the tree it names; everything else
-    # is a successful master push and nothing else. A pull request's run of `busty` never
-    # reaches the writer.
+    # is a master push and nothing else. A pull request's run of `busty` never reaches the
+    # writer.
+    #
+    # The guard deliberately does not read `workflow_run.conclusion` for success. `busty`'s lanes
+    # are not one gate: `memory` judges a ratio this writer does not publish, and a run
+    # whose `hello` row reads 9.9x concludes `failure` while `build` and `selftest` both
+    # passed. Requiring the whole run would make a sub-bar memory row stall the writer --
+    # the coupling the job's `needs: [build, selftest]` existed to avoid. What the writer
+    # needs is that *those two* jobs passed, and the step below asks for exactly that. A
+    # cancelled run is the one case the payload can settle for free -- a landing cancels the
+    # push before it, and there is no tree under it to ask about -- so it is skipped here
+    # rather than starting a job whose first step could only refuse.
     if: |
       github.event_name == 'workflow_dispatch' ||
-      (github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.event == 'push' &&
-       github.event.workflow_run.head_branch == 'master')
+      (github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'master' &&
+       github.event.workflow_run.conclusion != 'cancelled')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -65,10 +75,15 @@ jobs:
           ref: ${{ github.event.workflow_run.head_sha || inputs.sha || 'master' }}
           fetch-depth: 0
 
-      - name: Name the run that built this tree
+      - name: Name the run that built this tree, and require its gate
         # The build is the main workflow's artifact for this tree, not a second compile:
-        # the writer has to measure with the binary the gate just tested. A `workflow_run`
-        # knows that run; a rehearsal looks it up by sha and refuses if there is none.
+        # the writer has to measure with the binary `selftest` just ran. A `workflow_run`
+        # names that run; a rehearsal looks it up by sha.
+        #
+        # Then the two jobs that are this writer's precondition, asked of the run by name
+        # rather than inherited from its conclusion: `build` (which uploaded the artifact)
+        # and `selftest` (which tested the tree with it). A cancelled run, a red `selftest`
+        # and a failure before `build` all refuse here; a red `memory` row does not.
         id: source
         env:
           GH_TOKEN: ${{ github.token }}
@@ -85,9 +100,17 @@ jobs:
             echo "::error::no successful busty run built $sha, so there is no build to measure it with"
             exit 2
           fi
+          for job in build selftest; do
+            conclusion="$(gh run view "$run" --json jobs \
+                          --jq ".jobs[] | select(.name == \"$job\") | .conclusion")"
+            if [ "$conclusion" != "success" ]; then
+              echo "::error::run $run's $job concluded '${conclusion:-missing}', so this tree's gate did not pass"
+              exit 2
+            fi
+          done
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "run=$run" >> "$GITHUB_OUTPUT"
-          echo "measuring $sha with the build from run $run"
+          echo "measuring $sha with the build from run $run, whose build and selftest passed"
 
       - uses: ./.github/actions/rust-env
         with:

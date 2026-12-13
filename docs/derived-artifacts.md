@@ -80,8 +80,11 @@ artifact (`gate.slack`) and in the sentence the README publishes.
 
 **The scoreboard, its block and the rungs have one writer, and a green master push
 starts it.** The `derive` workflow (`.github/workflows/derive.yml`) listens for the
-`completed` event of a `busty` run and runs only when that run was a push to master that
-concluded `success`. It checks out *that run's head sha* — never `master` as it stands
+`completed` event of a `busty` run and runs only when that run was a push to master whose
+`build` and `selftest` jobs passed — asked of the run by name, not inherited from its
+conclusion: `memory` judges a ratio this writer does not publish, and a run whose `hello`
+row reads 9.9x concludes `failure` with both of the writer's preconditions green. It
+checks out *that run's head sha* — never `master` as it stands
 when the job starts, because the numbers must describe the tree whose `selftest` passed —
 takes the build that run uploaded rather than compiling a second time, runs the
 corpus, raises both floors, writes `conformance/scoreboard.json`, re-renders the

@@ -840,14 +840,26 @@ class WriterWorkflowTest(unittest.TestCase):
         self.assertIn("workflows: [busty]", trigger, "the writer is not watching the main workflow")
         self.assertIn("types: [completed]", trigger, "the writer is not waiting for the run to finish")
 
-    def test_only_a_successful_master_push_reaches_it(self):
+    def test_only_a_master_push_whose_gate_passed_reaches_it(self):
         guard = self.section(self.read("derive.yml"), "    if: |", "    runs-on:")
-        for condition in ("workflow_run.conclusion == 'success'",
-                          "workflow_run.event == 'push'",
-                          "workflow_run.head_branch == 'master'"):
+        for condition in ("workflow_run.event == 'push'",
+                          "workflow_run.head_branch == 'master'",
+                          "workflow_run.conclusion != 'cancelled'"):
             self.assertIn(condition, guard, "the writer no longer requires %s" % condition)
+        self.assertNotIn("workflow_run.conclusion == 'success'", guard,
+                         "the writer is gated on the whole run again, so a sub-bar memory row stalls it")
         self.assertIn("github.event_name == 'workflow_dispatch'", guard,
                       "the rehearsal door is not the one other way in")
+
+    def test_its_precondition_is_the_two_jobs_and_not_the_whole_run(self):
+        # `needs: [build, selftest]` was the old coupling: the writer measures with the
+        # binary `selftest` ran, and nothing else in the run judges it. Asked of the
+        # triggering run by name, the same two jobs are the whole precondition.
+        text = self.read("derive.yml")
+        self.assertIn("for job in build selftest; do", text,
+                      "the writer does not ask the triggering run for build and selftest")
+        self.assertIn('if [ "$conclusion" != "success" ]; then', text,
+                      "the writer does not refuse a triggering run whose gate did not pass")
 
     def test_the_tree_it_measures_is_the_run_whose_gate_passed(self):
         text = self.read("derive.yml")
