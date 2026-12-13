@@ -4129,7 +4129,7 @@ impl<'a> Checker<'a> {
     fn unsettled_element(&self, ty: Ty) -> bool {
         match self.representative(ty) {
             Ty::Vec { elem } | Ty::Slice { elem, .. } | Ty::Array { elem, .. } | Ty::Option { elem } => {
-                matches!(elem, ElemTy::Param(_))
+                matches!(elem, ElemTy::Param(_) | ElemTy::GenVar(_))
             }
             Ty::RefTo { pointee, .. } => {
                 self.store.pointee_of(pointee).is_some_and(|inner| self.unsettled_element(inner))

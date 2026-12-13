@@ -2334,18 +2334,11 @@ impl LlvmBackend {
                     Statement::Store { place, value } => {
                         let (pointer, ty) = place_address(item, place, &mut temps, &mut ir)?;
                         let (written, _) = value_of(item, value, &mut temps, &mut ir)?;
-                        // The place held a value and this write replaces it: what it
-                        // held goes back before the new value lands, exactly as an
-                        // index write releases the element it overwrites.
-                        //
-                        // A value read out of the same local it is written back into
-                        // (`s.name = s.name`) is a copy of that very holder: releasing
-                        // the slot would free the buffer the write is about to store.
-                        // The read is taken before the release for every other source.
-                        let self_source = matches!(*value, Operand::Copy(source) if source == place.local);
-                        if needs_glue(item, ty) && !self_source {
-                            emit_drop(item, ty, pointer.clone(), &mut temps, &mut ir, &mut glues)?;
-                        }
+                        // A write that replaces what a place held releases the old
+                        // value in MIR, which reads it out into a temporary before the
+                        // store and drops that, so the release survives a `Drop::drop`
+                        // that panics mid-write. Releasing the slot again here would
+                        // run the old value's glue a second time.
                         if item.llvm(ty) != "void" {
                             ir.push_str(&format!("  store {} {written}, ptr {pointer}\n", item.llvm(ty)));
                         }

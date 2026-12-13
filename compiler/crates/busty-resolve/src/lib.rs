@@ -5061,6 +5061,10 @@ fn comparable_shape(store: &Store, res: &Resolution, ty: Ty) -> bool {
         // `Option<Self::Item>` in a trait signature: the binding the impl supplies
         // is what makes it `Option<u8>`, and that selection is not done here.
         ElemTy::Assoc(_) | ElemTy::Param(_) | ElemTy::IntVar(_) | ElemTy::FloatVar(_) => false,
+        // A container's element still standing as a generic variable is comparable:
+        // substituting it is `Vec<T>`'s work, and the coercion that would have to
+        // select it refuses by name when it cannot.
+        ElemTy::GenVar(_) => true,
     };
     match ty {
         Ty::Param(_) | Ty::ParamRef { .. } | Ty::GenVar(_) | Ty::GenRef { .. } => false,

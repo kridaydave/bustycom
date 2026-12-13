@@ -2066,7 +2066,10 @@ impl Builder<'_> {
                 // assignment wrote. Dropping in place instead would let the
                 // enclosing value's glue release the old value a second time as the
                 // panic unwinds, which is a drop of memory that is already gone.
-                if owns_something(self.store, value_ty) {
+                if owns_something(self.store, value_ty)
+                    || owns_buffer(value_ty)
+                    || option_owns(self.store, value_ty)
+                {
                     let old = self.temp(value_ty);
                     self.assign(old, Rvalue::Read(place.clone()));
                     self.emit(Statement::Store { place, value });
