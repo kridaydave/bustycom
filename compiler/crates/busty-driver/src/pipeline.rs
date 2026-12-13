@@ -1901,6 +1901,16 @@ const CORE_PRELUDE_TAIL: &str = r#"
             }
         }
 
+        /// `impl ToOwned for String`: rustc's answer is `Self`, and the value it
+        /// writes is this build's `String` copy — which is what a `String` already
+        /// is, one owned buffer.
+        impl ToOwned for String {
+            type Owned = String;
+            fn to_owned(&self) -> String {
+                self.clone()
+            }
+        }
+
     }
 
     /// `alloc::alloc`: the raw allocator a crate that manages its own bytes calls.
@@ -2317,6 +2327,15 @@ pub trait Linker {
     fn archive_packed(&mut self, pack: busty_codegen::native::ar::PackWriter, out: &Path) -> Result<(), String> {
         pack.finish_into(out).map_err(|e| format!("could not write {}: {e}", out.display()))
     }
+    /// Merge objects into one relocatable object: what `--emit=obj -o <path>`
+    /// asks for, since one path holds one object and the objects that go in it
+    /// are this crate's own items. A relocatable link, not a concatenation —
+    /// two items each name their literals `.str.0`, so the symbols have to keep
+    /// their identity rather than their spelling.
+    fn merge_relocatable(&mut self, objects: &[Object], out: &Path, inv: &Invocation) -> Result<(), String> {
+        let _ = (objects, out, inv);
+        Err("this linker cannot merge objects into one relocatable object".to_owned())
+    }
 }
 
 /// The system C compiler, which is what rustc uses on this host too.
@@ -2412,6 +2431,40 @@ impl CcLinker {
                 }
             }
             Err(e) => Err(format!("could not run `{cc}`: {e}")),
+        }
+    }
+
+    /// `cc -r`: the driver's relocatable link, the operation that puts several
+    /// objects in one file without resolving anything across crates. `-C linker`
+    /// names the driver, as it does for the final link, so a project that pins
+    /// one keeps it here too.
+    fn merge_relocatable(&mut self, objects: &[Object], out: &Path, inv: &Invocation) -> Result<(), String> {
+        let cc = inv.codegen.linker.clone().unwrap_or_else(|| "cc".to_owned());
+        let mut cmd = std::process::Command::new(&cc);
+        cmd.arg("-r");
+        for object in objects {
+            cmd.arg(&object.name);
+        }
+        cmd.arg("-o").arg(out);
+        match cmd.output() {
+            Ok(output) if output.status.success() => Ok(()),
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                let why = match stderr.is_empty() {
+                    true => format!("`{cc} -r` exited with {} and said nothing", output.status),
+                    false => stderr,
+                };
+                Err(format!(
+                    "`--emit=obj -o {}` needs the crate's objects merged into one file, and `{cc} -r` \
+could not do it: {why}. `--emit=obj --out-dir <dir>` writes one object per item and needs no linker.",
+                    out.display()
+                ))
+            }
+            Err(e) => Err(format!(
+                "`--emit=obj -o {}` needs the crate's objects merged into one file, and `{cc} -r` could \
+not run: {e}. `--emit=obj --out-dir <dir>` writes one object per item and needs no linker.",
+                out.display()
+            )),
         }
     }
 }
@@ -2613,6 +2666,11 @@ pub struct Session {
     /// them as files: decided at session creation from the crate types and
     /// the emit set, never mid-pass.
     pub stream_archive: bool,
+    /// The scratch directory `--emit=obj -o <path>` writes the crate's objects
+    /// through, merged into the named path by `one_object_at` and removed whole
+    /// by `finish`. `None` for every other build, which writes the store's own
+    /// per-item files where a link line can name them.
+    pub single_object_dir: Option<PathBuf>,
     /// One lowered body per body row, in `bodies` order. A body is *taken* by the
     /// item pass and dropped with its object, which is the residency rule the
     /// measured per-body cost is a statement about; `None` is a body already
@@ -2733,6 +2791,7 @@ pub struct NativeLinker;
 impl Linker for NativeLinker {
     fn link(&mut self, objects: &[Object], out: &Path, inv: &Invocation) -> Result<(), String> { CcLinker.link(objects, out, inv) }
     fn link_shared(&mut self, objects: &[Object], out: &Path, inv: &Invocation) -> Result<(), String> { CcLinker.link_shared(objects, out, inv) }
+    fn merge_relocatable(&mut self, objects: &[Object], out: &Path, inv: &Invocation) -> Result<(), String> { CcLinker.merge_relocatable(objects, out, inv) }
     fn archive(&mut self, objects: &[Object], out: &Path) -> Result<(), String> {
         // write_object empties Object.bytes and leaves the bytes in the .o file
         // named by Object.name. The archive streams those files straight to
@@ -2803,6 +2862,7 @@ impl Session {
             written: Vec::new(),
             pack: None,
             stream_archive: matches!(Artifact::of(inv), Artifact::Archive | Artifact::StaticArchive) && !inv.emit.obj,
+            single_object_dir: None,
             bodies: Vec::new(),
             hoisted: Vec::new(),
             stop_request: std::env::var("BUSTY_STOP_AFTER").ok(),
@@ -3133,7 +3193,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // which is what this conditional takes away. What the conditional must not do
         // is decide from a file's name — the stdin root is `<stdin>`, and a scan that
         // filtered names read no text at all for a crate piped in.
-        let floor = core_prelude(crate::prelude::names_rc(crate_texts(s).into_iter()));
+        let floor = core_prelude(crate_texts(s).map_or(true, |texts| crate::prelude::names_rc(texts.into_iter())));
         if let Some(prelude_file) = s.sources.add("<core>".to_owned(), floor.clone()) {
             s.core_file = Some(prelude_file);
             let before_prelude = crate::accounting::live();
@@ -3168,11 +3228,14 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // by the same front end, so a program's `use std::fs::File` resolves like any
         // other path. It goes in front of the crate root's items, because a program
         // that named a `mod std` of its own would otherwise shadow it.
+        // The crate's files, by id, travel with the map: the splice's demand scan
+        // reads them, and its ids say which files are the crate where a name cannot.
+        let crate_files = s.crate_files.clone();
         let Session { sources, frontend, diags, .. } = s;
         // The standard surface is this compiler's source too, so it is outside the
         // census for the same reason the prelude is: the rows are about the crate.
         busty_syntax::census::pause();
-        let spliced = crate::prelude::splice(sources, &**frontend, diags, &mut parsed.items, &floor);
+        let spliced = crate::prelude::splice(sources, &crate_files, &**frontend, diags, &mut parsed.items, &floor);
         busty_syntax::census::resume();
         match spliced {
             Some((file, asked)) => {
@@ -4002,6 +4065,15 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         s.diags.error(Code::NOT_BUILT, Span::DUMMY, "a body was lowered and never emitted");
         return finish(s, inv, input_path.as_deref());
     }
+    if !s.diags.has_errors() {
+        // `--emit=obj -o <path>`: the crate's objects become the one file the
+        // caller named. The merge runs here because the pass is the only place
+        // that knows how many objects a crate has — an instantiation is one the
+        // pass creates as it goes.
+        if let Err(message) = one_object_at(s, inv) {
+            s.diags.error(Code::UNSUPPORTED, Span::DUMMY, message);
+        }
+    }
 
     if s.diags.has_errors() {
         return finish(s, inv, input_path.as_deref());
@@ -4309,13 +4381,38 @@ fn read_externs(inv: &Invocation, diags: &mut Diags) -> Option<busty_resolve::Ex
     ok.then_some(busty_resolve::Externs { crates })
 }
 
+/// The shape that keeps a public item out of the image: a generic item's
+/// signature names its own type parameters, which the image has no spelling for,
+/// while any other refusal is a type only the crate that wrote it can name.
+fn withheld_shape(res: &busty_resolve::Resolution, def: DefId) -> busty_meta::MetaShape {
+    match res.params(def).is_empty() {
+        true => busty_meta::MetaShape::Unspellable,
+        false => busty_meta::MetaShape::Generic,
+    }
+}
+
+/// Whether a def belongs to the compiler's own shipped surface rather than the
+/// crate being compiled: the splice's prelude files, and the rows synthesised with
+/// a dummy file.
+fn shipped_def(store: &Store, preludes: &[FileId], def: DefId) -> bool {
+    store
+        .defs
+        .get(def as usize)
+        .map(|row| preludes.contains(&row.file) || row.file == FileId::DUMMY)
+        .unwrap_or(false)
+}
+
 /// The public surface this crate's metadata image carries: its public functions
-/// with their signatures and symbols, and the public structs and enums those
-/// signatures mention.
+/// with their signatures and symbols, the public structs and enums those
+/// signatures mention, the modules a dependent's path passes through, the public
+/// traits by name and method, the `#[macro_export]` names, and the public
+/// re-exports under both spellings.
 ///
 /// The symbol is the one codegen will emit (`busty_<stem>_<def>`); a dependent
 /// cannot derive it, because the def id is this compilation's. Anything whose
-/// type this image cannot spell is left out rather than written wrong.
+/// type this image cannot spell is left out rather than written wrong, and its
+/// name is recorded as withheld with the shape that stopped it, so a dependent
+/// that reaches for it is told why instead of "cannot find".
 fn metadata_image(
     inv: &Invocation,
     store: &mut Store,
@@ -4362,16 +4459,9 @@ fn metadata_image(
     // The crate's own surface only: the shipped floor is the compiler's (a
     // dependent has its own), and a def from another crate's image is not
     // something this crate re-exports.
-    let shipped = |def: DefId| {
-        store
-            .defs
-            .get(def as usize)
-            .map(|row| preludes.contains(&row.file) || row.file == FileId::DUMMY)
-            .unwrap_or(false)
-    };
     let mut adt_paths: Vec<(DefId, String)> = Vec::new();
     for (id, _) in res.adts.iter() {
-        if shipped(*id) {
+        if shipped_def(store, preludes, *id) {
             continue;
         }
         let module = res.module_of(*id);
@@ -4455,12 +4545,17 @@ fn metadata_image(
             .filter(|extern_crate| !extern_crate.is_proc_macro())
             .filter_map(|extern_crate| link_name(&extern_crate.path))
             .collect(),
+        ..busty_meta::MetaIndex::default()
     };
     // A public item the image withholds is said out loud: a dependent that names
     // it gets "cannot find", and the crate's own build should say why before that
     // becomes a puzzle.
     for (def, path) in &candidates {
         if !kept.iter().any(|(kept_def, _)| kept_def == def) {
+            // The dependent's own diagnostic names this: a public type the image
+            // withholds is one a crate exports, so "cannot find type" would claim
+            // the export is not there.
+            index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: withheld_shape(res, *def) });
             let why = match aligned_beyond_natural(*def) {
                 true => "it carries a `#[repr(align(N))]` larger than its members' and this build's metadata image has no field to carry an alignment, so a dependent would lay it out with its natural alignment",
                 false => "a field's type is not a type this image can spell (only local, carried types are)",
@@ -4474,42 +4569,7 @@ fn metadata_image(
     }
     // Structs first: a function's signature is encoded against this list.
     for (def, path) in &kept {
-        let Some(adt) = res.adt(*def) else { continue };
-        let mut structure = busty_meta::MetaStruct {
-            path: path.clone(),
-            kind: match adt.kind {
-                busty_store::AdtKind::Struct => busty_meta::MetaKind::Struct,
-                busty_store::AdtKind::Enum => busty_meta::MetaKind::Enum,
-            },
-            variants: Vec::new(),
-        };
-        let mut ok = true;
-        for variant in &adt.variants {
-            let mut fields = Vec::new();
-            for field in &variant.fields {
-                match ty_to_meta(field.ty, &adt_name) {
-                    Some(ty) => fields.push(busty_meta::MetaField {
-                        name: field.name.clone().unwrap_or_default(),
-                        ty,
-                        public: matches!(field.vis, busty_store::FieldVis::Public),
-                    }),
-                    None => {
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-            if !ok {
-                break;
-            }
-            structure.variants.push(busty_meta::MetaVariant {
-                name: variant.name.clone(),
-                tuple: variant.tuple,
-                named: variant.named,
-                fields,
-            });
-        }
-        if ok {
+        if let Some(structure) = meta_struct_of(res, *def, path, &adt_name) {
             index.structs.push(structure);
         }
     }
@@ -4525,11 +4585,11 @@ fn metadata_image(
             continue;
         }
         for entry in &module.values {
-            if !matches!(entry.vis, busty_syntax::Vis::Public) {
+            if !matches!(entry.vis, busty_syntax::Vis::Public) || entry.imported {
                 continue;
             }
             let def = entry.def;
-            if shipped(def) {
+            if shipped_def(store, preludes, def) {
                 continue;
             }
             if store.defs.get(def as usize).map(|row| row.kind) != Some(busty_store::def_kind::FN) {
@@ -4541,6 +4601,7 @@ fn metadata_image(
             item_path.push(name.to_owned());
             let path = item_path.join("::");
             let Some(params) = sig.params.iter().map(|ty| ty_to_meta(*ty, &published_name)).collect::<Option<Vec<_>>>() else {
+                index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: withheld_shape(res, def) });
                 diags.push(busty_diag::Diagnostic::warning(
                     None,
                     Span::DUMMY,
@@ -4551,6 +4612,7 @@ fn metadata_image(
                 continue;
             };
             let Some(ret) = ty_to_meta(sig.ret, &published_name) else {
+                index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: withheld_shape(res, def) });
                 diags.push(busty_diag::Diagnostic::warning(
                     None,
                     Span::DUMMY,
@@ -4581,28 +4643,35 @@ fn metadata_image(
             continue;
         }
         for entry in &module.values {
-            if !matches!(entry.vis, busty_syntax::Vis::Public) {
+            if !matches!(entry.vis, busty_syntax::Vis::Public) || entry.imported {
                 continue;
             }
             let def = entry.def;
-            if shipped(def) {
+            if shipped_def(store, preludes, def) {
                 continue;
             }
             if store.defs.get(def as usize).map(|row| row.kind) != Some(busty_store::def_kind::CONST) {
                 continue;
             }
             let Some(item) = res.value_item(def).cloned() else { continue };
-            if item.is_static {
-                continue;
-            }
             let Some(name) = store.get_str(entry.name) else { continue };
             let mut item_path = module_path.clone();
             item_path.push(name.to_owned());
-            const_candidates.push((item_path.join("::"), item));
+            let path = item_path.join("::");
+            // A `static` is a place, not a value: the constant record carries a
+            // folded value, so a dependent could not read the storage the other
+            // crate owns. Withheld by name rather than skipped, because the crate
+            // does export it.
+            if item.is_static {
+                index.opaque.push(busty_meta::MetaOpaque { path, shape: busty_meta::MetaShape::Static });
+                continue;
+            }
+            const_candidates.push((path, item));
         }
     }
     for (path, item) in &const_candidates {
         let Some(ty) = ty_to_meta(item.ty, &published_name) else {
+            index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: busty_meta::MetaShape::Unspellable });
             diags.push(busty_diag::Diagnostic::warning(
                 None,
                 Span::DUMMY,
@@ -4617,6 +4686,7 @@ fn metadata_image(
             busty_resolve::ScalarFold::Bool(value) => busty_meta::MetaConstVal::Bool(value),
             busty_resolve::ScalarFold::Unit => busty_meta::MetaConstVal::Unit,
             busty_resolve::ScalarFold::Waiting => {
+                index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: busty_meta::MetaShape::Unspellable });
                 diags.push(busty_diag::Diagnostic::warning(
                     None,
                     Span::DUMMY,
@@ -4627,6 +4697,7 @@ fn metadata_image(
                 continue;
             }
             busty_resolve::ScalarFold::Refused(_) => {
+                index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: busty_meta::MetaShape::Unspellable });
                 diags.push(busty_diag::Diagnostic::warning(
                     None,
                     Span::DUMMY,
@@ -4639,8 +4710,328 @@ fn metadata_image(
         };
         index.consts.push(busty_meta::MetaConst { path: path.clone(), ty, value });
     }
+    // The modules a dependent's path can pass through, and the traits it can name.
+    // Both are the same public-surface rule as an item's: a module is reachable
+    // when every `mod` on its chain is public, and a trait when it sits in one.
+    // Re-borrowed after the constant loop: that loop reads `res` mutably, so the
+    // borrow taken at the top of this function cannot still be live here.
+    let modules = &res.modules.modules;
+    for (id, (module, path)) in modules.iter().zip(module_paths.iter()).enumerate() {
+        let Some(module_path) = path else { continue };
+        if !public_module[id] {
+            continue;
+        }
+        // A module of the compiler's own splice is not this crate's surface: a
+        // dependent has its own `std`, and a path through this one would name a
+        // module the emitted crate does not contain.
+        let spliced = match module.def {
+            Some(def) => shipped_def(store, preludes, def),
+            None => id != 0,
+        };
+        if !spliced && id != 0 {
+            index.modules.push(busty_meta::MetaModule { path: module_path.join("::") });
+        }
+        for entry in &module.types {
+            if !matches!(entry.vis, busty_syntax::Vis::Public) || entry.imported || shipped_def(store, preludes, entry.def) {
+                continue;
+            }
+            let Some(name) = store.get_str(entry.name) else { continue };
+            let mut item_path = module_path.clone();
+            item_path.push(name.to_owned());
+            let kind = store.defs.get(entry.def as usize).map(|row| row.kind);
+            match kind {
+                Some(busty_store::def_kind::TRAIT) => {
+                    let methods = res
+                        .trait_of(entry.def)
+                        .map(|trait_def| {
+                            trait_def.methods.iter().map(|method| method.name.clone()).collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    index.traits.push(busty_meta::MetaTrait { path: item_path.join("::"), methods });
+                }
+                // A `type` alias is a name in the type namespace this image has no
+                // record for: carried as withheld, so a dependent that names one is
+                // told it is an alias rather than that it does not exist.
+                Some(busty_store::def_kind::ALIAS) => index.opaque.push(busty_meta::MetaOpaque {
+                    path: item_path.join("::"),
+                    shape: busty_meta::MetaShape::TypeAlias,
+                }),
+                _ => {}
+            }
+        }
+    }
+    // The macros `#[macro_export]` put at the crate root. Only the name: a macro's
+    // tokens are not a type or an item, and nothing here expands another crate's
+    // macro — the record is what lets a dependent's `use dep::m;` be refused as a
+    // macro rather than as a name that does not exist.
+    for (name, _, exported) in &res.macros {
+        if *exported {
+            index.macros.push(name.clone());
+        }
+    }
+    // The public re-exports: an item the crate re-exported answers to the path the
+    // `pub use` gave it as well as the module it was written in, and the image lists
+    // it under the latter. A re-export out of a **private** module is the case the
+    // canonical path cannot answer: the item is published under the public path
+    // instead, because a `reexport` record pointing at a path the image does not
+    // carry would hand a dependent a name that resolves to nothing.
+    publish_reexports(&mut index, store, res, &module_paths, &public_module, preludes, &prefix);
     index.touched_items = index.fns.len() + index.consts.len() + index.structs.len();
     index
+}
+
+/// Bind one crate's public re-exports into its own image.
+///
+/// A re-export answers to two paths: the one the `pub use` wrote, and the module
+/// the item was *declared* in. When the declaration is public both exist and the
+/// image records the alias; when the declaration is inside a private module the
+/// alias is the only public path there is, so the item is written **under it** —
+/// a `reexport` record pointing at a path the image does not carry would give a
+/// dependent a name that resolves to nothing, which is the failure this section
+/// exists to prevent. An item that cannot be spelled is withheld by name at the
+/// public path, with the shape that stopped it.
+#[allow(clippy::too_many_arguments)]
+fn publish_reexports(
+    index: &mut busty_meta::MetaIndex,
+    store: &mut Store,
+    res: &mut busty_resolve::Resolution,
+    module_paths: &[Option<Vec<String>>],
+    public_module: &[bool],
+    preludes: &[FileId],
+    prefix: &str,
+) {
+    // Collected before anything is written: resolving a re-export borrows the
+    // resolver, and publishing to it borrows the store mutably.
+    let mut written: Vec<(Vec<String>, busty_resolve::Reexport)> = Vec::new();
+    {
+        let modules = &res.modules.modules;
+        for (id, module) in modules.iter().enumerate() {
+            let Some(module_path) = module_paths.get(id).cloned().flatten() else { continue };
+            // A re-export written in the compiler's own splice (`std` re-exporting
+            // `core::fmt`) is not this crate's surface: the dependent has its own.
+            let spliced = match module.def {
+                Some(def) => shipped_def(store, preludes, def),
+                None => id != 0,
+            };
+            if !public_module[id] || spliced {
+                continue;
+            }
+            for reexport in res.public_reexports(store, id as busty_resolve::ModuleId) {
+                written.push((module_path.clone(), reexport));
+            }
+        }
+    }
+    // The paths this image already answers to, and the ones published here. A
+    // function's signature is encoded against the types the image carries, so the
+    // types go first in a pass of their own.
+    let mut published: Vec<(busty_store::DefId, String)> = Vec::new();
+    let mut new_structs: Vec<busty_meta::MetaStruct> = Vec::new();
+    let mut new_traits: Vec<busty_meta::MetaTrait> = Vec::new();
+    let mut new_fns: Vec<busty_meta::MetaFn> = Vec::new();
+    let mut new_consts: Vec<busty_meta::MetaConst> = Vec::new();
+    for kind_first in [true, false] {
+        for (module_path, reexport) in &written {
+            let mut path = module_path.clone();
+            path.push(reexport.name.clone());
+            let path = path.join("::");
+            // A re-exported module: the path the `pub use` gave it walks to the same
+            // module, so a dependent's `use dep::sub::…` reaches it — when that
+            // module is this crate's and published. A module of *another* crate's
+            // image has no path in this image (`leaf::sub` would name a module the
+            // emitted crate does not contain), and neither has one a `pub use`
+            // reached through a private module of this one; both are withheld.
+            if let Some(module) = reexport.module {
+                // Once, not once per publishing pass.
+                if kind_first {
+                    continue;
+                }
+                let inner = module_paths.get(module as usize).cloned().flatten();
+                let foreign = res.extern_image_of(module).is_some();
+                match inner.filter(|inner| !inner.is_empty() && public_module[module as usize] && !foreign) {
+                    Some(inner) => {
+                        index.reexports.push(busty_meta::MetaReexport { path: path.clone(), target: inner.join("::") })
+                    }
+                    None => index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: busty_meta::MetaShape::Module }),
+                }
+                continue;
+            }
+            for def in &reexport.defs {
+                // One copy per item: a `use a::{B, C}` re-exports two names through
+                // one leaf, and each record below owns the path it writes.
+                let path = path.clone();
+                let kind = store.defs.get(*def as usize).map(|row| row.kind).unwrap_or(busty_store::def_kind::OTHER);
+                let is_type = matches!(
+                    kind,
+                    busty_store::def_kind::STRUCT | busty_store::def_kind::ENUM | busty_store::def_kind::TRAIT
+                );
+                if is_type != kind_first {
+                    continue;
+                }
+                if shipped_def(store, preludes, *def) {
+                    // A `pub use` of **another crate's** item (or of the compiler's own
+                    // surface): the def row is foreign, so there is no declaration in
+                    // this crate to publish and no record in this image to point at.
+                    // Withheld by name, because the crate does export it — dropping it
+                    // left a dependent with `E0432` for a name rustc resolves.
+                    index.opaque.push(busty_meta::MetaOpaque { path, shape: busty_meta::MetaShape::Foreign });
+                    continue;
+                }
+                // The path the crate itself knows the item by, when that path is
+                // part of the published surface.
+                let declaration = {
+                    let module = res.module_of(*def);
+                    let name = store.defs.get(*def as usize).and_then(|row| store.get_str(row.name));
+                    match (module_paths.get(module as usize).cloned().flatten(), name) {
+                        (Some(mut inner), Some(name)) if public_module[module as usize] => {
+                            inner.push(name.to_owned());
+                            Some(inner.join("::"))
+                        }
+                        _ => None,
+                    }
+                };
+                let carried_at_declaration = declaration.as_deref().is_some_and(|declaration| {
+                    index.fns.iter().any(|item| item.path == declaration)
+                        || index.consts.iter().any(|item| item.path == declaration)
+                        || index.structs.iter().any(|item| item.path == declaration)
+                        || index.traits.iter().any(|item| item.path == declaration)
+                });
+                if let Some(declaration) = declaration.filter(|_| carried_at_declaration) {
+                    index.reexports.push(busty_meta::MetaReexport { path: path.clone(), target: declaration });
+                    continue;
+                }
+                // Not reachable by its own path, so the re-export path is the one
+                // the item has to answer to.
+                let published_name = |def: busty_store::DefId| -> Option<String> {
+                    published.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone())
+                };
+                match kind {
+                    busty_store::def_kind::TRAIT => {
+                        let methods = res
+                            .trait_of(*def)
+                            .map(|trait_def| trait_def.methods.iter().map(|method| method.name.clone()).collect())
+                            .unwrap_or_default();
+                        new_traits.push(busty_meta::MetaTrait { path: path.clone(), methods });
+                        published.push((*def, path));
+                    }
+                    busty_store::def_kind::STRUCT | busty_store::def_kind::ENUM => {
+                        match meta_struct_of(res, *def, &path, &published_name) {
+                            Some(structure) => {
+                                published.push((*def, path));
+                                new_structs.push(structure);
+                            }
+                            None => index
+                                .opaque
+                                .push(busty_meta::MetaOpaque { path, shape: withheld_shape(res, *def) }),
+                        }
+                    }
+                    busty_store::def_kind::ALIAS => {
+                        index.opaque.push(busty_meta::MetaOpaque { path, shape: busty_meta::MetaShape::TypeAlias })
+                    }
+                    busty_store::def_kind::FN => match res.sig(*def) {
+                        Some(sig) => {
+                            let params = sig
+                                .params
+                                .iter()
+                                .map(|ty| ty_to_meta(*ty, &published_name))
+                                .collect::<Option<Vec<_>>>();
+                            let ret = ty_to_meta(sig.ret, &published_name);
+                            match (params, ret) {
+                                (Some(params), Some(ret)) => {
+                                    new_fns.push(busty_meta::MetaFn {
+                                        path,
+                                        symbol: busty_codegen::item_symbol(prefix, *def),
+                                        params,
+                                        ret,
+                                    });
+                                }
+                                _ => index.opaque.push(busty_meta::MetaOpaque {
+                                    path,
+                                    shape: withheld_shape(res, *def),
+                                }),
+                            }
+                        }
+                        None => index.opaque.push(busty_meta::MetaOpaque { path, shape: withheld_shape(res, *def) }),
+                    },
+                    busty_store::def_kind::CONST => match res.value_item(*def).cloned() {
+                        Some(item) if !item.is_static => {
+                            let ty = ty_to_meta(item.ty, &published_name);
+                            let value = busty_resolve::const_scalar_value(store, res, item.module, &item.value);
+                            match (ty, value) {
+                                (Some(ty), busty_resolve::ScalarFold::Int(value)) => {
+                                    new_consts.push(busty_meta::MetaConst {
+                                        path,
+                                        ty,
+                                        value: busty_meta::MetaConstVal::Int(value),
+                                    });
+                                }
+                                (Some(ty), busty_resolve::ScalarFold::Bool(value)) => {
+                                    new_consts.push(busty_meta::MetaConst {
+                                        path,
+                                        ty,
+                                        value: busty_meta::MetaConstVal::Bool(value),
+                                    });
+                                }
+                                (Some(ty), busty_resolve::ScalarFold::Unit) => {
+                                    new_consts.push(busty_meta::MetaConst {
+                                        path,
+                                        ty,
+                                        value: busty_meta::MetaConstVal::Unit,
+                                    });
+                                }
+                                _ => index
+                                    .opaque
+                                    .push(busty_meta::MetaOpaque { path, shape: busty_meta::MetaShape::Unspellable }),
+                            }
+                        }
+                        Some(_) => index.opaque.push(busty_meta::MetaOpaque { path, shape: busty_meta::MetaShape::Static }),
+                        None => index.opaque.push(busty_meta::MetaOpaque { path, shape: withheld_shape(res, *def) }),
+                    },
+                    _ => index.opaque.push(busty_meta::MetaOpaque { path, shape: busty_meta::MetaShape::Unspellable }),
+                }
+            }
+        }
+    }
+    index.structs.extend(new_structs);
+    index.traits.extend(new_traits);
+    index.fns.extend(new_fns);
+    index.consts.extend(new_consts);
+}
+
+/// One struct or enum as the image spells it, under `path`. `None` is a type with
+/// a field the image cannot spell: the caller withholds it by name rather than
+/// writing down a shape the reader could not build.
+fn meta_struct_of<F: Fn(DefId) -> Option<String>>(
+    res: &busty_resolve::Resolution,
+    def: DefId,
+    path: &str,
+    adt_name: &F,
+) -> Option<busty_meta::MetaStruct> {
+    let adt = res.adt(def)?;
+    let mut structure = busty_meta::MetaStruct {
+        path: path.to_owned(),
+        kind: match adt.kind {
+            busty_store::AdtKind::Struct => busty_meta::MetaKind::Struct,
+            busty_store::AdtKind::Enum => busty_meta::MetaKind::Enum,
+        },
+        variants: Vec::new(),
+    };
+    for variant in &adt.variants {
+        let mut fields: Vec<busty_meta::MetaField> = Vec::new();
+        for field in &variant.fields {
+            fields.push(busty_meta::MetaField {
+                name: field.name.clone().unwrap_or_default(),
+                ty: ty_to_meta(field.ty, adt_name)?,
+                public: matches!(field.vis, busty_store::FieldVis::Public),
+            });
+        }
+        structure.variants.push(busty_meta::MetaVariant {
+            name: variant.name.clone(),
+            tuple: variant.tuple,
+            named: variant.named,
+            fields,
+        });
+    }
+    Some(structure)
 }
 
 /// One type as this compiler's metadata image spells it. `None` is a type the
@@ -5629,7 +6020,8 @@ fn compact_bounds(bounds: &mut Vec<busty_syntax::BoundTree>) {
                     compact_ty(ty);
                 }
             }
-            busty_syntax::BoundTree::Applied { name, args, bindings } => {
+            busty_syntax::BoundTree::Applied { name, args, bindings }
+            | busty_syntax::BoundTree::HigherRanked { name, args, bindings } => {
                 name.shrink_to_fit();
                 args.shrink_to_fit();
                 for argument in args.iter_mut() {
@@ -5935,12 +6327,19 @@ fn apply_inner_attrs(s: &mut Session, file: FileId, attrs: &[String], site: &str
 /// which is what `crate_files` names. Asked of the session rather than of the source
 /// map, because the map holds `sources` no crate wrote — and because a crate has no
 /// name to filter by: the stdin root is `<stdin>`.
-fn crate_texts(s: &Session) -> Vec<&str> {
-    s.crate_files.iter().filter_map(|file| s.sources.get(*file)).map(|file| file.src.as_str()).collect()
+///
+/// `None` when one of those texts is no longer held: a question about what the
+/// crate wrote cannot be answered from a subset of it, and every caller that asks
+/// one takes the superset answer rather than a refusal.
+fn crate_texts(s: &Session) -> Option<Vec<&str>> {
+    s.crate_files
+        .iter()
+        .map(|file| s.sources.get(*file).filter(|_| !s.sources.text_dropped(*file)).map(|file| file.src.as_str()))
+        .collect()
 }
 
 fn names_the_prelude(s: &Session) -> bool {
-    let files = crate_texts(s);
+    let Some(files) = crate_texts(s) else { return true };
     // The shapes are asked first because they cost nothing and the word list is a
     // few hundred kB of its own: a crate that writes a method call or a macro is
     // answered without building it.
@@ -6584,15 +6983,112 @@ fn record_object(s: &mut Session, inv: &Invocation, stem: &str, def: DefId, obje
         }
         return;
     }
-    let object_path = write_object(inv, stem, def, object, &mut s.diags);
-    wrote_object(s, &object_path);
+    // `--emit=obj -o <path>` names one file for the crate, and this compiler has
+    // one object per item. The items still go to disk one at a time — the
+    // residency rule — into a scratch directory, and `one_object_at` merges them
+    // into the named path once the pass is over. Not into the named path item by
+    // item: a path holds one object, so that overwrote the last writer and left a
+    // file carrying only the final item's symbols, which linked into a program
+    // with every other item's code missing.
+    let scratch = match object_only_output(inv) {
+        Some(_) => match single_object_dir(s, inv) {
+            Ok(dir) => Some(dir),
+            Err(message) => {
+                s.diags.error(Code::UNSUPPORTED, Span::DUMMY, message);
+                return;
+            }
+        },
+        None => None,
+    };
+    let object_path = write_object(inv, stem, def, object, scratch.as_deref(), &mut s.diags);
+    if scratch.is_none() {
+        wrote_object(s, &object_path);
+    }
 }
 
-fn write_object(inv: &Invocation, stem: &str, def: DefId, object: &Object, diags: &mut Diags) -> PathBuf {
+/// The one path `--emit=obj -o <path>` names for the crate's object: the shape
+/// where the invocation asked for objects alone, with no link to consume them.
+fn object_only_output(inv: &Invocation) -> Option<&Path> {
+    match (&inv.output, inv.emit.obj, inv.emit.link) {
+        (Some(path), true, false) => Some(path),
+        _ => None,
+    }
+}
+
+/// The directory this shape writes its per-item objects through, created on the
+/// first one. It is this run's scratch: `finish` removes it whole on every
+/// terminal path, so a refusal cannot leave a second copy of the crate's objects
+/// behind for a later link to find.
+fn single_object_dir(s: &mut Session, inv: &Invocation) -> Result<PathBuf, String> {
+    if let Some(dir) = &s.single_object_dir {
+        return Ok(dir.clone());
+    }
+    let dir = Path::new(&inv.out_dir).join(format!(".busty-one-object-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+    s.single_object_dir = Some(dir.clone());
+    Ok(dir)
+}
+
+/// The merged artifact `--emit=obj -o <path>` names: the crate's objects, in one
+/// file.
+///
+/// rustc answers this shape by collapsing the crate into a single codegen unit
+/// and warning that it reset `-C codegen-units`; the artifact it writes is one
+/// object holding every item. This compiler's objects are one per item and are
+/// merged here by a relocatable link (`cc -r`), which is the operation that gets
+/// this right: each item's IR names its own string literals `.str.0`, so
+/// concatenating the objects would resolve item B's relocations against item A's
+/// literals, while a partial link keeps item-local symbols distinct by identity.
+/// One object needs no link at all and is copied, so a crate of one item writes
+/// byte-for-byte what it wrote before this shape was merged.
+///
+/// A host whose linker is missing refuses the merged shape by name; `--emit=obj
+/// --out-dir` writes the objects and needs no linker, which is the alternative
+/// the message names.
+fn one_object_at(s: &mut Session, inv: &Invocation) -> Result<(), String> {
+    let Some(dir) = s.single_object_dir.as_ref() else {
+        // Not this shape, or no item produced an object (a crate of no items
+        // emits none, as rustc emits none for it).
+        return Ok(());
+    };
+    let Some(named) = object_only_output(inv) else { return Ok(()) };
+    let mut objects: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map_err(|e| format!("could not read {}: {e}", dir.display()))?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .collect();
+    objects.sort();
+    let written = match objects.len() {
+        0 => Ok(()),
+        1 => std::fs::copy(&objects[0], named)
+            .map(drop)
+            .map_err(|e| format!("could not write {}: {e}", named.display())),
+        _ => s.linker.merge_relocatable(&object_views(&objects), named, inv),
+    };
+    if let Some(dir) = s.single_object_dir.take() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    written?;
+    if !objects.is_empty() {
+        // A failure further down takes the artifact back with the rest of them.
+        s.written.push(named.to_path_buf());
+    }
+    Ok(())
+}
+
+fn write_object(
+    inv: &Invocation,
+    stem: &str,
+    def: DefId,
+    object: &Object,
+    scratch: Option<&Path>,
+    diags: &mut Diags,
+) -> PathBuf {
     // `-o` names the artifact rustc was asked for, and for an object-only build
     // that artifact is the object: `rustc --emit=obj -o x.o a.rs` writes `x.o`.
     // Ignoring it left the requested file unwritten and the object under the
-    // out-dir, which is the one thing `-o` exists to decide.
+    // out-dir, which is the one thing `-o` exists to decide. That shape writes
+    // through `scratch` instead, because one path cannot hold a crate's objects:
+    // `one_object_at` merges them into the path once they all exist.
     // One file per item in one directory is the crate's object store, and
     // ext4 create cost in a single directory grows with its entry count —
     // measured 9,037 files/s empty to 609/s at 40k files on this host, which
@@ -6600,9 +7096,9 @@ fn write_object(inv: &Invocation, stem: &str, def: DefId, object: &Object, diags
     // 1,461 -> 560 across the item pass). Sharding by def keeps every
     // directory at ~1/64th of the crate's objects; the archive's member
     // names are basenames, so the `.rlib` it writes is unchanged.
-    let path = match (&inv.output, inv.emit.obj && !inv.emit.link) {
-        (Some(output), true) => output.clone(),
-        _ => {
+    let path = match scratch {
+        Some(dir) => dir.join(format!("{stem}.{def}.o")),
+        None => {
             let shard = Path::new(&inv.out_dir).join(format!("{stem}.obj{}", def % 64));
             let _ = std::fs::create_dir_all(&shard);
             shard.join(format!("{stem}.{def}.o"))
@@ -6703,6 +7199,12 @@ reading is reported for `{}`",
     // terminal path, so no `.busty-pack-*` temp outlives the build.
     if let Some(pack) = s.pack.take() {
         pack.discard();
+    }
+    // The one-object shape's per-item objects are this run's scratch too: the
+    // merge that consumed them is the artifact, and a copy left beside it reads
+    // as objects a later link could name.
+    if let Some(dir) = s.single_object_dir.take() {
+        let _ = std::fs::remove_dir_all(&dir);
     }
     if s.diags.has_errors() {
         // A build that did not finish leaves nothing of its own behind: the objects
@@ -6943,6 +7445,12 @@ mod tests {
         fn archive_packed(&mut self, pack: busty_codegen::native::ar::PackWriter, _out: &Path) -> Result<(), String> {
             self.called += 1;
             self.objects = pack.member_count();
+            Ok(())
+        }
+
+        fn merge_relocatable(&mut self, objects: &[Object], _out: &Path, _inv: &Invocation) -> Result<(), String> {
+            self.called += 1;
+            self.objects = objects.len();
             Ok(())
         }
     }
@@ -7936,7 +8444,7 @@ mod tests {
         let file = s.sources.add("probe.rs".to_owned(), source.to_owned()).expect("one source");
         let mut parsed = s.frontend.parse_file(file, source, &mut s.diags).expect("the crate parses");
         let (_, demanded) =
-            crate::prelude::splice(&mut s.sources, &*s.frontend, &mut s.diags, &mut parsed.items, CORE_PRELUDE)
+            crate::prelude::splice(&mut s.sources, &[file], &*s.frontend, &mut s.diags, &mut parsed.items, CORE_PRELUDE)
                 .expect("the prelude splices");
         lower(s, &mut parsed.items);
         let mut res = busty_resolve::register(
