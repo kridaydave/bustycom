@@ -567,6 +567,17 @@ impl<'a> CodegenItem<'a> {
         for member in layout.members() {
             self.collect_adts_into(member, order, seen);
         }
+        // A `LinkedList`'s element is not one of its members — the value is three
+        // words (head, tail, len) — but it is a type this module names all the same:
+        // the slot a pop or a drain releases through is an `alloca` of it, and the
+        // element's glue is defined here beside the list's. A module that skipped it
+        // assembles under the native encoder, which needs only the width, and is
+        // rejected by clang as an `alloca` of a type the module never defines.
+        if self.builtin_kind(def) == Some(busty_store::BuiltinKind::LinkedList) {
+            if let Some(elem) = self.builtin_row(def).and_then(|row| row.args.first().copied()) {
+                self.collect_adts_into(elem, order, seen);
+            }
+        }
         order.push(def);
     }
 }
