@@ -10006,6 +10006,31 @@ fn marker_name(name: &str) -> &str {
     name.rsplit_once("::").map(|(_, bare)| bare).unwrap_or(name)
 }
 
+/// The names `marker_bound` lets by, in one place: a bound that resolved to the row
+/// the build materialises for one of them is the same marker bound as one that
+/// resolved to nothing.
+const MARKER_NAMES: [&str; 5] = ["Copy", "Send", "Sync", "Sized", "Unpin"];
+
+/// The marker a resolved bound *is*, when its trait is the row this build
+/// materialised for a marker.
+fn resolved_marker_name(res: &Resolution, def: DefId) -> Option<&'static str> {
+    MARKER_NAMES.into_iter().find(|name| res.builtin_trait_def(name) == Some(def))
+}
+
+/// Record a bound that resolved to a trait, and the marker name it stands for when
+/// that trait is one this build materialises a row for. `T: Copy` written before
+/// `Copy`'s row exists takes the marker-name path and records both the name and the
+/// row; the same bound written after it resolves here. Recording the name in both
+/// cases is what keeps the two registrations one thing — `Copy` is read by name
+/// where a body's copyability is decided, and a parameter that carries the
+/// obligation in `bounds` alone answers that its type copies nothing.
+fn push_resolved_bound(res: &Resolution, def: DefId, bounds: &mut Vec<DefId>, markers: &mut Vec<String>) {
+    bounds.push(def);
+    if let Some(name) = resolved_marker_name(res, def) {
+        markers.push(name.to_owned());
+    }
+}
+
 /// How many type parameters a trait declares, `Self` not counted: `trait Show`
 /// takes none and `trait Carrier<K>` takes one. `Self` is registered at position 0
 /// of every trait's parameter list, so the count is one less than the list's.
@@ -10416,7 +10441,7 @@ fn apply_bound(
                 // is one complaint rather than a second about a type the source
                 // did declare.
                 if trait_arity(res, def, 0, span, diags).is_some() {
-                    bounds.push(def);
+                    push_resolved_bound(res, def, bounds, markers);
                     // `T: Add` where the trait writes `trait Add<Rhs = Self>` is
                     // `T: Add<T>`: a bare name takes the parameter defaults, with the
                     // bounded type standing for `Self`. A trait whose parameters have
@@ -10501,7 +10526,7 @@ fn apply_bound(
                 // of an instantiation the bound never picked: rustc's E0107, from
                 // the same arity rule the bare and applied arms read.
                 if trait_arity(res, def, 0, span, diags).is_some() {
-                    bounds.push(def);
+                    push_resolved_bound(res, def, bounds, markers);
                     // `T: Add<Output = Self>` names no positional argument, so the
                     // trait's default supplies one: the bound is `Add<Self, Output = Self>`.
                     if trait_param_count(res, def) > 0 {
