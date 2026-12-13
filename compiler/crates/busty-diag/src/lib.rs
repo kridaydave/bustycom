@@ -230,6 +230,9 @@ impl Code {
     /// for (`true + 1`). rustc's operator-trait code, separate from `E0308`,
     /// where the two sides do not agree on a type at all.
     pub const ARITHMETIC_ON_TYPE: Code = Code("E0369");
+    /// rustc's "binary assignment operation `+=` cannot be applied to type `M`":
+    /// a compound assignment needs the compound trait, not the plain one.
+    pub const BINARY_ASSIGN_ON_TYPE: Code = Code("E0368");
     pub const MAIN_WRONG_TYPE: Code = Code("E0580");
     pub const MAIN_NOT_FOUND: Code = Code("E0601");
     /// A type name that no item declares. rustc reports it under `E0425` — the

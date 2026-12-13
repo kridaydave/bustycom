@@ -6751,6 +6751,107 @@ self.is_place(base)
         Some((callee, inst, shape, found))
     }
 
+    /// The call `a op= b` means when the crate implemented the compound trait:
+    /// `AddAssign::add_assign(&mut a, b)`, with the impl chosen by the right
+    /// operand's type where the receiver has more than one (`AddAssign<u8>` beside
+    /// `AddAssign<i64>`). `None` when the type has no such impl — a built-in
+    /// operator, which the desugared `a = a op b` already answers.
+    fn compound_assign_call(
+        &mut self,
+        op: BinOp,
+        place: &TPlace,
+        place_ty: Ty,
+        value: &ExprTree,
+        span: Span,
+    ) -> Result<Option<TExpr>, ()> {
+        let Some((trait_name, method)) = Self::operator_trait_of(op) else { return Ok(None) };
+        let assign_trait = format!("{trait_name}Assign");
+        let assign_method = format!("{method}_assign");
+        let Some(def) = self.res.ensure_operator_trait(&mut *self.store, &assign_trait) else { return Ok(None) };
+        let Some((first_callee, first_inst)) = self.res.impl_method(place_ty, def, &assign_method) else {
+            // A type the crate declared answers `a op= b` with the compound trait or
+            // not at all: rustc's `E0368`, not the desugared `a = a op b`, which
+            // would accept a type that implements only the plain operator. A
+            // built-in operand (`x += 1` on an `i64`) keeps the desugar, because its
+            // operator is the language's and has no impl row to find.
+            if matches!(place_ty, Ty::Adt(_)) {
+                self.diags.error(
+                    Code::BINARY_ASSIGN_ON_TYPE,
+                    span,
+                    format!(
+                        "binary assignment operation `{}={}` cannot be applied to type `{}`: it has no `{assign_trait}` impl",
+                        op.symbol(),
+                        "",
+                        self.shown(place_ty),
+                    ),
+                );
+                return Err(());
+            }
+            return Ok(None);
+        };
+        // Two impls at two right-hand types are told apart by the operand, and with
+        // nothing naming an unsuffixed integer's type it falls back to `i32` — the
+        // same rule a binary operator follows.
+        let by_operand = self.res.impl_count(place_ty, def) > 1;
+        let hint_row = match by_operand {
+            true => None,
+            false => self.res.methods.iter().find(|found| found.def == first_callee).cloned(),
+        };
+        let hint = match hint_row {
+            Some(row) => self.shape_of_sig(&row.sig, &first_inst).params.get(1).copied(),
+            None => None,
+        };
+        let value = self.check_expr(value, hint)?;
+        let value_ty = self.representative(value.ty);
+        let operand_ty = match value_ty {
+            Ty::IntVar(_) if by_operand => Ty::Int(IntTy::I32),
+            other => other,
+        };
+        let (callee, inst) = match by_operand {
+            true => match self.res.impl_method_for_operand(place_ty, def, &assign_method, operand_ty) {
+                Some(found) => found,
+                // The fallback named a right-hand type the crate does not implement:
+                // rustc's `E0277` on a program it refuses, never a picked impl.
+                None if operand_ty != value_ty => {
+                    self.diags.error(
+                        Code::BAD_OPERATOR_OPERAND,
+                        span,
+                        format!(
+                            "binary assignment operation `{}={}` cannot be applied to `{}`: an unsuffixed integer operand falls back to `i32`, and `{}` has no `{assign_trait}<i32>` impl (write the operand's type, e.g. `2i64`)",
+                            op.symbol(),
+                            "",
+                            self.shown(place_ty),
+                            self.shown(place_ty),
+                        ),
+                    );
+                    return Err(());
+                }
+                None => (first_callee, first_inst),
+            },
+            false => (first_callee, first_inst),
+        };
+        let Some(found) = self.res.methods.iter().find(|found| found.def == callee).cloned() else {
+            return Ok(None);
+        };
+        let shape = self.shape_of_sig(&found.sig, &inst);
+        let checked = match self.coerce(span, shape.params.get(1).copied().unwrap_or(value_ty), value) {
+            Ok(checked) => checked,
+            Err(()) => return Err(()),
+        };
+        let receiver = TExpr { ty: place_ty, span, kind: TExprKind::Read { place: place.clone() } };
+        Ok(Some(TExpr {
+            ty: Ty::Unit,
+            span,
+            kind: TExprKind::MethodCall {
+                callee,
+                inst,
+                receiver: Box::new(receiver),
+                autoref: Some(true),
+                args: vec![checked],
+            },
+        }))
+    }
+
     /// rustc's code and sentence for a bound whose associated type does not
     /// settle. Two cases, and rustc keeps them apart: a subject that does not
     /// implement the trait at all is `E0277` and says only that, while a subject
@@ -25452,7 +25553,7 @@ self.function_item_of(segments)
                 self.check_binary(*op, left, right, span, expected)?
             }
             ExprKind::Assign(payload) => {
-                let AssignExpr { place, value } = &**payload;
+                let AssignExpr { place, value, compound } = &**payload;
 {
                 // A binding declared with no type gets it from its first
                 // assignment: `let x;` and then `x = compute();` is how a build
@@ -25501,6 +25602,23 @@ self.function_item_of(segments)
                         let target_name = place.base.clone();
                         let (place, place_ty) = self.check_place_target(place)?;
                         let place_ty = self.representative(place_ty);
+                        // `a op= b` where the crate implemented the compound trait is
+                        // that trait's method: rustc calls `AddAssign::add_assign(&mut
+                        // a, b)`, which takes a place, and the desugared
+                        // `a = a + b` is a different program — it needs `Add`, which
+                        // such a type need not implement. A type with no compound impl
+                        // keeps the desugar, which is what a built-in operator means.
+                        if let Some(op) = compound {
+                            // Only the operand: the desugared `place op rhs` is a
+                            // program the type need not admit (`M` may implement
+                            // `AddAssign` and not `Add`), so checking it here would
+                            // report the wall this lowering exists to answer.
+                            if let ExprKind::Binary(_, _, rhs) = &value.kind {
+                                if let Some(made) = self.compound_assign_call(*op, &place, place_ty, rhs, span)? {
+                                    return Ok(made);
+                                }
+                            }
+                        }
                         let value = self.check_expr(value, Some(place_ty))?;
                         // `s.name = s.other` (and `s.name = s.name`): the write
                         // copies a value out of the very holder it writes into, so
