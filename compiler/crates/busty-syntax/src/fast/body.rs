@@ -1622,10 +1622,10 @@ impl<'a> Parser<'a> {
         let body = self.block_as_body()?;
         let span = self.span_from(start);
         let (binding, second) = match &pat {
-            PatTree::Binding { name, mutable, span } => (Some((name.clone(), *span, *mutable)), None),
+            PatTree::Binding { name, mutable, span, .. } => (Some((name.clone(), *span, *mutable)), None),
             PatTree::Variant { path, args, parens: true, .. } if path.len() == 2 && args.len() == 2 => {
                 let pair = |p: &PatTree| match p {
-                    PatTree::Binding { name, mutable, span } => Some((name.clone(), *span, *mutable)),
+                    PatTree::Binding { name, mutable, span, .. } => Some((name.clone(), *span, *mutable)),
                     _ => None,
                 };
                 match (pair(&args[0]), pair(&args[1])) {
@@ -1858,11 +1858,24 @@ impl<'a> Parser<'a> {
             self.bump();
             mutable = true;
         }
+        // `ref x` / `ref mut x`: the binding takes the place apart by reference
+        // rather than taking the value out of it. The flag is read after the
+        // optional `mut`, so `ref mut x` binds a mutable reference and `mut ref x`
+        // is the same binding rustc accepts.
+        let mut by_ref: Option<bool> = None;
         if self.at_kw("ref") {
-            let tok = self.cur();
             self.bump();
-            let _ = self.expect_ident()?;
-            return Ok(PatTree::Unsupported { what: "a `ref` binding".to_owned(), span: self.tok_span(tok) });
+            let mut borrow_mut = false;
+            if self.at_kw("mut") {
+                self.bump();
+                borrow_mut = true;
+                // `syn` reads `ref mut x` as `by_ref` plus its own `mutability`
+                // token, so the binding it hands over says both; a front end that
+                // said `ref` only would make the two trees disagree on the `mut`,
+                // which is the borrow's and not the binding's either way.
+                mutable = true;
+            }
+            by_ref = Some(borrow_mut);
         }
         let literal_start = self.pos;
         let tok = self.cur();
@@ -1963,7 +1976,7 @@ impl<'a> Parser<'a> {
                 let p = if self.eat_punct(":") {
                     self.pattern()?
                 } else {
-                    PatTree::Binding { name: fname.clone(), mutable: false, span: self.tok_span(fname_tok) }
+                    PatTree::Binding { name: fname.clone(), mutable: false, by_ref, span: self.tok_span(fname_tok) }
                 };
                 fields.push((fname, p));
                 if !self.eat_punct(",") {
@@ -1990,7 +2003,7 @@ impl<'a> Parser<'a> {
         }
         if segments.len() == 1 && !segments[0].contains("::") {
             let name = segments.into_iter().next().unwrap();
-            return Ok(PatTree::Binding { name, mutable, span: path_span });
+            return Ok(PatTree::Binding { name, mutable, by_ref, span: path_span });
         }
         Ok(PatTree::Variant { path: segments, path_span, args: Vec::new(), parens: false })
     }
@@ -2107,6 +2120,13 @@ impl<'a> Parser<'a> {
         if self.at_open(Delim::Bracket) {
             self.bump();
             let elem = self.ty()?;
+            // A bare `[T]` has no length, and the places one stands are a
+            // `&[T]`'s and a `Box<[T]>`'s pointee: both read the slice's own
+            // pair, which is the shape `syn` gives this spelling too.
+            if self.at_close(Delim::Bracket) {
+                self.bump();
+                return Ok(TySrc::Slice { mutable: false, of: Box::new(elem) });
+            }
             self.expect_punct(";")?;
             let len = self.array_len()?;
             self.expect_close(Delim::Bracket)?;
@@ -2248,7 +2268,7 @@ enum AssignOp {
 
 fn single_binding(pat: &PatTree) -> Option<(String, Span, bool)> {
     match pat {
-        PatTree::Binding { name, mutable, span } => Some((name.clone(), *span, *mutable)),
+        PatTree::Binding { name, mutable, span, .. } => Some((name.clone(), *span, *mutable)),
         _ => None,
     }
 }

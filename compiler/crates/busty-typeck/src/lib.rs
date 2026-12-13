@@ -9531,11 +9531,14 @@ self.is_place(base)
     /// reference where its signature promised the two-word view — `fn view(v:
     /// &Vec<u8>) -> &[u8] { v }` printed a length of 0 on master. This closes that
     /// hole for the one shape a slice view is built from: a borrowed container.
-    /// A `-> &str` body is a different view (`Ty::Str` is a text type here, not a
-    /// slice of bytes) and keeps whatever it did before.
+    /// A `-> &str` body is a different view — `Ty::Str` is a text type here, not a
+    /// slice of bytes — but it is built the same way, by the same `text_view` a call
+    /// argument uses. Without it, `fn first(s: &String) -> &str { s }` handed back
+    /// the one-word reference where the two-word view was promised and printed a
+    /// length of 0 on master.
     fn coerce_return(&mut self, span: Span, want: Ty, value: TExpr) -> Result<TExpr, ()> {
         let view = matches!(self.representative(value.ty), Ty::RefTo { .. })
-            && matches!(self.representative(want), Ty::Slice { .. });
+            && matches!(self.representative(want), Ty::Slice { .. } | Ty::Str);
         match view {
             true => self.coerce(span, want, value),
             false => Ok(value),
@@ -16131,7 +16134,7 @@ self.is_place(base)
         };
         let payload = match binding {
             Some((name, name_span, mutable)) => {
-                PatTree::Binding { name: name.clone(), mutable: *mutable, span: *name_span }
+                PatTree::Binding { name: name.clone(), mutable: *mutable, by_ref: None, span: *name_span }
             }
             // `for _ in c`: the turn's value is taken and dropped, as rustc's is.
             None => PatTree::Wild,
@@ -19679,6 +19682,20 @@ self.is_place(base)
                     return Err(());
                 }
             };
+            // An arm is a return position: the type the match promises is what the
+            // arm's value has to be, and no caller's `coerce` follows it. A
+            // container's borrow the arm hands back becomes the view here —
+            // `Imp::Owned(ref x) => x` answering a `-> &[u8]`.
+            let body = match expected.or(result_ty) {
+                Some(want) => match self.coerce_return(arm.body.span, want, body) {
+                    Ok(body) => body,
+                    Err(()) => {
+                        self.scopes.pop();
+                        return Err(());
+                    }
+                },
+                None => body,
+            };
             self.scopes.pop();
             let body_ty = self.representative(body.ty);
             let completes = !self.expr_diverges(&body);
@@ -19767,7 +19784,11 @@ self.is_place(base)
             TPat::Wild => false,
             TPat::Bind(local) => !self.is_copy(*local),
             TPat::Bool(_) | TPat::Int { .. } => false,
-            TPat::Variant { bindings, .. } => bindings.iter().any(|(_, local, _)| !self.is_copy(*local)),
+            // A binding written `ref` takes a borrow of the field and leaves the
+            // field its owner's, so the value is still there to be dropped.
+            TPat::Variant { bindings, .. } => {
+                bindings.iter().any(|(_, local, by_ref)| !*by_ref && !self.is_copy(*local))
+            }
             // A slice pattern's elements are scalars (anything else is refused
             // above), so binding one copies instead of moving.
             TPat::Slice { .. } => false,
@@ -19907,14 +19928,42 @@ self.is_place(base)
     /// shapes a borrow already takes; a payload with no such shape (a `String`,
     /// a `Vec`, a fat `&[T; N]`) keeps the refusal by name. Off a reference, and
     /// for every copied type, the binding is the payload by value, as before.
-    fn pattern_binding_ty(&mut self, ty: Ty, deref: bool, span: Span) -> Option<(Ty, bool)> {
+    fn pattern_binding_ty(&mut self, ty: Ty, deref: bool, explicit: Option<bool>, span: Span) -> Option<(Ty, bool)> {
+        match explicit {
+            // `ref mut x`: the binding is a `&mut` to the matched place, which is a
+            // write through a pattern this build does not give out.
+            Some(true) => {
+                refusal(self.diags, span, "a `ref mut` binding (a mutable borrow of a matched place)");
+                return None;
+            }
+            // `ref x`: a borrow whatever the payload is, including a payload this
+            // build copies — `ref n` on a `u8` is `&u8` in rustc.
+            Some(false) => return self.borrowed_payload_ty(ty, span),
+            None => {}
+        }
         if !deref || self.payload_copyable(ty) {
             return Some((ty, false));
         }
+        self.borrowed_payload_ty(ty, span)
+    }
+
+    /// The type a binding holds when it takes the payload *by reference*, and
+    /// whether MIR fills it with the payload's address. The shapes a borrow of a
+    /// payload has here are the ones a written `&place` has: a struct or an enum, an
+    /// open application, a builtin container with a pointee row, and a scalar.
+    /// Anything else keeps the refusal by name rather than a copy of a header out of
+    /// a borrow.
+    fn borrowed_payload_ty(&mut self, ty: Ty, span: Span) -> Option<(Ty, bool)> {
         let borrowed = match self.representative(ty) {
             Ty::Adt(def) => Ty::Ref { def, mutable: false },
             Ty::App(app) => Ty::AppRef { app, mutable: false },
-            Ty::Option { .. } => Ty::RefTo { pointee: self.store.intern_pointee(ty), mutable: false },
+            // `Option<T>`, and a boxed slice: a builtin container borrowed, whose
+            // name lives in the pointee row `Ty::RefTo` holds. Without the boxed
+            // slice here, `match self { Imp::Owned(ref x) => x }` — the shape
+            // `memchr`'s `cow.rs` writes — has no borrow to bind.
+            Ty::Option { .. } | Ty::BoxSlice { .. } => {
+                Ty::RefTo { pointee: self.store.intern_pointee(ty), mutable: false }
+            }
             other => match ElemTy::of(other) {
                 Some(elem) if !elem.is_open() && !matches!(elem, ElemTy::String) => Ty::PrimRef { elem, mutable: false },
                 _ => Ty::Unit,
@@ -19922,7 +19971,7 @@ self.is_place(base)
         };
         match borrowed {
             Ty::Unit => {
-                refusal(self.diags, span, "a payload bound through a reference");
+                refusal(self.diags, span, &format!("a payload bound through a reference (`{}`)", self.shown(ty)));
                 None
             }
             borrowed => Some((borrowed, true)),
@@ -19950,7 +19999,14 @@ self.is_place(base)
                 refusal(self.diags, *span, what);
                 Err(())
             }
-            PatTree::Binding { name, mutable, span } => {
+            PatTree::Binding { name, mutable, by_ref: written, span } => {
+                // `ref y` over the whole scrutinee is a borrow of the matched value
+                // itself rather than of a payload: the binding's place is the
+                // scrutinee's, and no arm's lowering gives one out.
+                if written.is_some() {
+                    refusal(self.diags, *span, "a `ref` binding of the whole matched value (`ref y =>`), not of a payload");
+                    return Err(());
+                }
                 // `None` against this build's `Option` names its empty tag: the
                 // parser reads a bare path as a binding, and rustc's answer is a
                 // pattern rather than a shadowing binding.
@@ -20143,7 +20199,11 @@ self.is_place(base)
                                 });
                                 (self.locals.len() - 1) as LocalId
                             }
-                            PatTree::Binding { name, mutable, span } => {
+                            PatTree::Binding { name, mutable, by_ref: written, span } => {
+                                if written.is_some() {
+                                    refusal(self.diags, *span, "a `ref` binding here (this build binds a payload by reference in a variant, a struct field and a tuple element)");
+                                    return Err(());
+                                }
                                 self.locals.push(LocalDecl {
                                     name: name.clone(),
                                     ty: payload,
@@ -20220,7 +20280,11 @@ self.is_place(base)
                                             });
                                             (self.locals.len() - 1) as LocalId
                                         }
-                                        PatTree::Binding { name, mutable, span } => {
+                                        PatTree::Binding { name, mutable, by_ref: written, span } => {
+                                            if written.is_some() {
+                                                refusal(self.diags, *span, "a `ref` binding here (this build binds a payload by reference in a variant, a struct field and a tuple element)");
+                                                return Err(());
+                                            }
                                             self.locals.push(LocalDecl {
                                                 name: name.clone(),
                                                 ty: *member_ty,
@@ -20528,13 +20592,14 @@ self.is_place(base)
                     let place = TPlace { local: scrutinee_local, projections };
                     match arg {
                         PatTree::Wild => {}
-                        PatTree::Binding { name, mutable, span } => {
+                        PatTree::Binding { name, mutable, by_ref: written, span } => {
                             // rustc binds a payload read through a `&` as a
                             // reference to the field; a copied type keeps the
                             // by-value binding scalars always had, and any other
                             // payload binds as `&payload` where a borrow of it
-                            // has a shape here (see `pattern_binding_ty`).
-                            let (bind_ty, by_ref) = self.pattern_binding_ty(ty, deref, *span).ok_or(())?;
+                            // has a shape here (see `pattern_binding_ty`). A written
+                            // `ref x` asks for that borrow whatever the payload is.
+                            let (bind_ty, by_ref) = self.pattern_binding_ty(ty, deref, *written, *span).ok_or(())?;
                             self.locals.push(LocalDecl {
                                 name: name.clone(),
                                 ty: bind_ty,
@@ -20646,8 +20711,8 @@ self.is_place(base)
                     let slot = layout.llvm_index(variant, index as u32).ok_or(())?;
                     match subpattern {
                         PatTree::Wild => {}
-                        PatTree::Binding { name, mutable, span } => {
-                            let (bind_ty, by_ref) = self.pattern_binding_ty(ty, deref, *span).ok_or(())?;
+                        PatTree::Binding { name, mutable, by_ref: written, span } => {
+                            let (bind_ty, by_ref) = self.pattern_binding_ty(ty, deref, *written, *span).ok_or(())?;
                             self.locals.push(LocalDecl {
                                 name: name.clone(),
                                 ty: bind_ty,
@@ -20725,8 +20790,8 @@ self.is_place(base)
                 for (index, (element, ty)) in elems.iter().zip(element_tys.iter().copied()).enumerate() {
                     match element {
                         PatTree::Wild => {}
-                        PatTree::Binding { name, mutable, span } => {
-                            let (bind_ty, by_ref) = self.pattern_binding_ty(ty, deref, *span).ok_or(())?;
+                        PatTree::Binding { name, mutable, by_ref: written, span } => {
+                            let (bind_ty, by_ref) = self.pattern_binding_ty(ty, deref, *written, *span).ok_or(())?;
                             self.locals.push(LocalDecl {
                                 name: name.clone(),
                                 ty: bind_ty,
@@ -20833,7 +20898,11 @@ self.is_place(base)
                 for (index, element) in elems.iter().enumerate() {
                     match element {
                         PatTree::Wild => {}
-                        PatTree::Binding { name, mutable, span } => {
+                        PatTree::Binding { name, mutable, by_ref: written, span } => {
+                            if written.is_some() {
+                                refusal(self.diags, *span, "a `ref` binding here (this build binds a payload by reference in a variant, a struct field and a tuple element)");
+                                return Err(());
+                            }
                             if deref && !self.payload_copyable(elem_ty) {
                                 refusal(self.diags, *span, "a payload bound through a reference");
                                 return Err(());

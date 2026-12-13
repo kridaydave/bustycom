@@ -872,24 +872,34 @@ fn option_owns(store: &Store, ty: Ty) -> bool {
     }
 }
 
-/// Whether a pattern takes the matched value over: a binding by value, of the
-/// whole scrutinee (`x => …`) or of one of its fields (`E::A(n) => …`). A `_`, a
-/// tag-only variant arm (`E::B => …`) and a literal read only, so the matched
-/// value stays where it is and the scope that owns it drops it.
+/// Whether a pattern takes the matched value over: some binding of it by value
+/// that owns something, of the whole scrutinee (`x => …`) or of one of its fields
+/// (`E::A(n) => …`). A `_`, a tag-only variant arm (`E::B => …`) and a literal
+/// read only, and so does every binding written `ref` — it holds the field's
+/// address, so the field keeps its owner and that owner still frees it — and a
+/// binding of a scalar owns nothing to release either way.
 ///
-/// `Some(_)` is not a read: the payload is bound either way, and only the shape of
-/// the pattern may be a wildcard, not the binding that carries it — which the type
-/// alone cannot tell, so an `Option` pattern counts as taking the value over.
-fn pattern_binds_value(pattern: &TPat) -> bool {
+/// This is what decides who releases the scrutinee: the pattern that takes the
+/// value over hands it to its bindings, and one that does not leaves it in the
+/// place it was read from. `Some(_)` is not a read when its payload owns
+/// something — the payload is bound either way, and only the shape of the pattern
+/// may be a wildcard, not the binding that carries it — which the type alone
+/// cannot tell, so an `Option` pattern counts as taking the value over.
+fn pattern_moves_owned(store: &Store, locals: &[Ty], pattern: &TPat) -> bool {
+    let owns = |local: &u32| {
+        let ty = locals.get(*local as usize).copied().unwrap_or(Ty::Unit);
+        owns_something(store, ty) || owns_buffer(ty)
+    };
     match pattern {
-        TPat::Bind(_) | TPat::OptionSome(_) | TPat::OptionTuple { .. } | TPat::OptionNested { .. } => true,
-        // A binding through a reference holds the field's address, not the field.
-        TPat::Variant { bindings, .. } => bindings.iter().any(|(_, _, by_ref)| !*by_ref),
-        TPat::Slice { bindings, .. } => !bindings.is_empty(),
-        TPat::Wild | TPat::Bool(_) | TPat::Int { .. } | TPat::OptionNone => false,
+        TPat::Bind(local) | TPat::OptionSome(local) => owns(local),
+        TPat::Variant { bindings, .. } => bindings.iter().any(|(_, local, by_ref)| !*by_ref && owns(local)),
+        TPat::Slice { bindings, .. } => bindings.iter().any(|(_, local)| owns(local)),
+        TPat::OptionTuple { payload, elements } => owns(payload) || elements.iter().any(owns),
+        TPat::OptionNested { payload, inner, .. } => owns(payload) || pattern_moves_owned(store, locals, inner),
         // Every alternative binds the same locals out of the same value, so an
         // or-pattern takes the value over when any alternative does.
-        TPat::Or(alternatives) => alternatives.iter().any(pattern_binds_value),
+        TPat::Or(alternatives) => alternatives.iter().any(|alternative| pattern_moves_owned(store, locals, alternative)),
+        TPat::Wild | TPat::Bool(_) | TPat::Int { .. } | TPat::OptionNone => false,
     }
 }
 
@@ -1710,13 +1720,23 @@ impl Builder<'_> {
                     }
                     // The value is read once and every binding comes out of that
                     // one place, the way a `match` reads its scrutinee.
-                    let scrutinee_local = match self.lower_expr(init)? {
-                        Operand::Copy(local) => local,
-                        value => {
-                            let temp = self.temp(init.ty);
-                            self.assign(temp, Rvalue::Use(value));
-                            temp
-                        }
+                    // A pattern that takes no owning value out by value reads the
+                    // initialiser's own place: lowering a bare local as a value is
+                    // a move, which clears the flag its owner needs to release it —
+                    // `let Sink { bytes: ref b, .. } = sink;` borrows the box, and
+                    // `sink` still frees it once.
+                    let reads_only = matches!(init.kind, TExprKind::Local(_))
+                        && !pattern_moves_owned(self.store, &self.mir.locals, pattern);
+                    let (scrutinee_local, own_temp) = match (&init.kind, reads_only) {
+                        (TExprKind::Local(local), true) => (Local(*local), false),
+                        _ => match self.lower_expr(init)? {
+                            Operand::Copy(local) => (local, true),
+                            value => {
+                                let temp = self.temp(init.ty);
+                                self.assign(temp, Rvalue::Use(value));
+                                (temp, true)
+                            }
+                        },
                     };
                     let through = match init.ty {
                         Ty::Ref { .. } | Ty::PrimRef { .. } => vec![Projection::Deref],
@@ -1739,6 +1759,15 @@ impl Builder<'_> {
                         self.terminate(Terminator::Unreachable);
                     }
                     self.switch_to(bound_bb);
+                    // A pattern that takes no owning value out by value leaves the
+                    // whole of it in the temporary this statement built, and the
+                    // temporary is the statement's to release: `let Sink { bytes:
+                    // ref b, .. } = sink;` borrows the box and still frees it once,
+                    // and `bytes: _` frees it without binding it at all.
+                    if own_temp && !pattern_moves_owned(self.store, &self.mir.locals, pattern) {
+                        self.set_flag(scrutinee_local, true);
+                        self.drop_local(scrutinee_local);
+                    }
                     if let Some(scope) = self.scopes.last_mut() {
                         scope.locals.extend(busty_typeck::pattern_locals(pattern).into_iter().map(Local));
                     }
@@ -5261,8 +5290,8 @@ impl Builder<'_> {
         // it is — rustc marks the value moved only for an arm that binds it by
         // value, and a wildcard or a tag-only arm leaves the owner's own scope to
         // drop it, in that scope's order.
-        let reads_only =
-            matches!(scrutinee.kind, TExprKind::Local(_)) && !arms.iter().any(|arm| pattern_binds_value(&arm.pattern));
+        let reads_only = matches!(scrutinee.kind, TExprKind::Local(_))
+            && !arms.iter().any(|arm| pattern_moves_owned(self.store, &self.mir.locals, &arm.pattern));
         let scrutinee_local = match (&scrutinee.kind, reads_only) {
             (TExprKind::Local(local), true) => Local(*local),
             _ => match self.lower_expr(scrutinee)? {
