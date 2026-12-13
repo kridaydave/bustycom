@@ -358,6 +358,21 @@ impl<'a> CodegenItem<'a> {
                         continue;
                     }
                     Statement::VecExtend { .. } | Statement::VecSort { .. } => continue,
+                    Statement::Reserve { additional, .. } => {
+                        if let Operand::FnAddr(def) = additional {
+                            addressed.push(*def);
+                        }
+                        continue;
+                    }
+                    Statement::Swap { i, j, .. } => {
+                        if let Operand::FnAddr(def) = i {
+                            addressed.push(*def);
+                        }
+                        if let Operand::FnAddr(def) = j {
+                            addressed.push(*def);
+                        }
+                        continue;
+                    }
                     Statement::Clear { .. }
                     | Statement::DropVec { .. }
                     | Statement::ReleaseVec { .. }
@@ -1584,6 +1599,7 @@ impl LlvmBackend {
                 let rvalue = match statement {
                     Statement::Assign(_, rvalue) => rvalue,
                     Statement::Push { .. }
+                    | Statement::Reserve { .. }
                     | Statement::VecExtend { .. }
                     | Statement::VecSort { .. }
                     | Statement::Clear { .. }
@@ -1592,7 +1608,7 @@ impl LlvmBackend {
                         needs_allocator = true;
                         continue;
                     }
-                    Statement::MoveVec { .. } => continue,
+                    Statement::MoveVec { .. } | Statement::Swap { .. } => continue,
                     Statement::Store { .. }
                     | Statement::Drop(_)
                     | Statement::Inert(_)
@@ -2425,6 +2441,39 @@ impl LlvmBackend {
                     }
                     Statement::Push { base, value } => {
                         emit_push(item, base, value, &mut temps, &mut ir)?;
+                        continue;
+                    }
+                    // `v.reserve(n)`: the length plus the ask, grown by the policy
+                    // `push` uses — the one place that knows the element's size.
+                    Statement::Reserve { base, additional } => {
+                        let (written, ty) = value_of(item, additional, &mut temps, &mut ir)?;
+                        let elem = match ty {
+                            ty => ElemTy::of(ty).unwrap_or(ElemTy::Int(IntTy::U8)),
+                        };
+                        let (_, len_slot, _, _) = vec_words(item, base, &mut temps, &mut ir)?;
+                        let len = temps.next();
+                        ir.push_str(&format!("  %{len} = load i64, ptr {len_slot}\n"));
+                        let asked = temps.next();
+                        ir.push_str(&format!("  %{asked} = add i64 %{len}, {written}\n"));
+                        emit_vec_ensure(item, base, &format!("%{asked}"), elem, &mut temps, &mut ir)?;
+                        continue;
+                    }
+                    // `v.swap(i, j)`: two bounds-checked element addresses and the
+                    // element's own bytes moved through a temporary.
+                    Statement::Swap { base, i, j } => {
+                        let (left, element_ty) = checked_element(item, base, i, &mut temps, &mut ir)?;
+                        let (right, _) = checked_element(item, base, j, &mut temps, &mut ir)?;
+                        let slot = temps.next();
+                        ir.push_str(&format!("  %{slot} = alloca {}\n", item.llvm(element_ty)));
+                        let held = temps.next();
+                        ir.push_str(&format!("  %{held} = load {}, ptr {left}\n", item.llvm(element_ty)));
+                        ir.push_str(&format!("  store {} %{held}, ptr %{slot}\n", item.llvm(element_ty)));
+                        let other = temps.next();
+                        ir.push_str(&format!("  %{other} = load {}, ptr {right}\n", item.llvm(element_ty)));
+                        ir.push_str(&format!("  store {} %{other}, ptr {left}\n", item.llvm(element_ty)));
+                        let back = temps.next();
+                        ir.push_str(&format!("  %{back} = load {}, ptr %{slot}\n", item.llvm(element_ty)));
+                        ir.push_str(&format!("  store {} %{back}, ptr {right}\n", item.llvm(element_ty)));
                         continue;
                     }
                     Statement::VecExtend { base, other } => {
@@ -4127,6 +4176,15 @@ fn const_dead_locals(item: &CodegenItem<'_>, assigns: &[Option<&Rvalue>]) -> Vec
                 Statement::Clear { base: place, from } | Statement::DropVec { base: place, from } => {
                     note_place(place, site, &mut uses);
                     note_operand(&Operand::Copy(*from), site, &mut uses);
+                }
+                Statement::Reserve { base, additional } => {
+                    note_place(base, site, &mut uses);
+                    note_operand(additional, site, &mut uses);
+                }
+                Statement::Swap { base, i, j } => {
+                    note_place(base, site, &mut uses);
+                    note_operand(i, site, &mut uses);
+                    note_operand(j, site, &mut uses);
                 }
                 Statement::StoreIndex { base, index, value } => {
                     note_place(base, site, &mut uses);
@@ -6936,6 +6994,54 @@ fn emit_array_element_drops(
 /// non-zero capacity for the element's size, whichever is larger, which is the
 /// growth `std` states: 8 elements when an element is one byte, 4 when it is at
 /// most 1,024 bytes, and 1 above that.
+/// Grow `v`'s buffer until it holds `needed` elements.
+///
+/// One policy for every caller that grows a vector — `push` for one more than the
+/// length, `reserve` for the length plus the ask. Doubling is the ask unless the
+/// ask is larger, and a fresh vector starts at the smallest non-zero capacity, so
+/// `push` and `reserve` cannot disagree about what growth means or which element
+/// size the bytes are counted in.
+fn emit_vec_ensure(
+    item: &CodegenItem<'_>,
+    base: &Place,
+    needed: &str,
+    elem: ElemTy,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let (_, _, cap_slot, ptr_slot) = vec_words(item, base, temps, ir)?;
+    let cap = temps.next();
+    ir.push_str(&format!("  %{cap} = load i64, ptr {cap_slot}\n"));
+    let enough = temps.next();
+    ir.push_str(&format!("  %{enough} = icmp uge i64 %{cap}, {needed}\n"));
+    let grow = temps.next();
+    let done = temps.next();
+    ir.push_str(&format!("  br i1 %{enough}, label %{done}, label %{grow}\n"));
+    ir.push_str(&format!("{grow}:\n"));
+    let doubled = temps.next();
+    ir.push_str(&format!("  %{doubled} = shl i64 %{cap}, 1\n"));
+    let smallest = temps.next();
+    let min = min_non_zero_cap(elem_bytes(item, elem));
+    ir.push_str(&format!("  %{smallest} = icmp ult i64 %{doubled}, {min}\n"));
+    let floored = temps.next();
+    ir.push_str(&format!("  %{floored} = select i1 %{smallest}, i64 {min}, i64 %{doubled}\n"));
+    let short = temps.next();
+    ir.push_str(&format!("  %{short} = icmp ult i64 %{floored}, {needed}\n"));
+    let want = temps.next();
+    ir.push_str(&format!("  %{want} = select i1 %{short}, i64 {needed}, i64 %{floored}\n"));
+    let bytes = allocation_bytes(item, &format!("%{want}"), elem, temps, ir);
+    let old = temps.next();
+    ir.push_str(&format!("  %{old} = load ptr, ptr {ptr_slot}\n"));
+    let buffer = temps.next();
+    ir.push_str(&format!("  %{buffer} = call ptr @realloc(ptr noundef %{old}, i64 noundef {bytes})\n"));
+    checked_allocation(&format!("%{buffer}"), temps, ir);
+    ir.push_str(&format!("  store ptr %{buffer}, ptr {ptr_slot}\n"));
+    ir.push_str(&format!("  store i64 %{want}, ptr {cap_slot}\n"));
+    ir.push_str(&format!("  br label %{done}\n"));
+    ir.push_str(&format!("{done}:\n"));
+    Ok(())
+}
+
 fn emit_push(
     item: &CodegenItem<'_>,
     base: &Place,
@@ -6948,34 +7054,13 @@ fn emit_push(
         Ty::Vec { .. } => return Err("pushing a vector into a vector".to_owned()),
         other => other,
     };
-    let (_, len_slot, cap_slot, ptr_slot) = vec_words(item, base, temps, ir)?;
+    let (_, len_slot, _, _) = vec_words(item, base, temps, ir)?;
     let len = temps.next();
     ir.push_str(&format!("  %{len} = load i64, ptr {len_slot}\n"));
-    let cap = temps.next();
-    ir.push_str(&format!("  %{cap} = load i64, ptr {cap_slot}\n"));
-    let full = temps.next();
-    ir.push_str(&format!("  %{full} = icmp eq i64 %{len}, %{cap}\n"));
-    let grow = temps.next();
-    let room = temps.next();
-    ir.push_str(&format!("  br i1 %{full}, label %{grow}, label %{room}\n"));
-    ir.push_str(&format!("{grow}:\n"));
-    let doubled = temps.next();
-    ir.push_str(&format!("  %{doubled} = shl i64 %{cap}, 1\n"));
-    let smallest = temps.next();
-    let min = min_non_zero_cap(elem_bytes(item, ElemTy::of(elem).unwrap_or(ElemTy::Int(IntTy::U8))));
-    ir.push_str(&format!("  %{smallest} = icmp ult i64 %{doubled}, {min}\n"));
-    let want = temps.next();
-    ir.push_str(&format!("  %{want} = select i1 %{smallest}, i64 {min}, i64 %{doubled}\n"));
-    let bytes = allocation_bytes(item, &format!("%{want}"), ElemTy::of(elem).expect("a vector element"), temps, ir);
-    let old = temps.next();
-    ir.push_str(&format!("  %{old} = load ptr, ptr {ptr_slot}\n"));
-    let buffer = temps.next();
-    ir.push_str(&format!("  %{buffer} = call ptr @realloc(ptr noundef %{old}, i64 noundef {bytes})\n"));
-    checked_allocation(&format!("%{buffer}"), temps, ir);
-    ir.push_str(&format!("  store ptr %{buffer}, ptr {ptr_slot}\n"));
-    ir.push_str(&format!("  store i64 %{want}, ptr {cap_slot}\n"));
-    ir.push_str(&format!("  br label %{room}\n"));
-    ir.push_str(&format!("{room}:\n"));
+    let needed = temps.next();
+    ir.push_str(&format!("  %{needed} = add i64 %{len}, 1\n"));
+    emit_vec_ensure(item, base, &format!("%{needed}"), ElemTy::of(elem).expect("a vector element"), temps, ir)?;
+    let (_, _, _, ptr_slot) = vec_words(item, base, temps, ir)?;
     let data = temps.next();
     ir.push_str(&format!("  %{data} = load ptr, ptr {ptr_slot}\n"));
     let at = temps.next();

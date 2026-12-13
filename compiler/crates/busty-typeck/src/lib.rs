@@ -160,7 +160,7 @@ const UNIMPLEMENTED_OPTION_METHODS: [&str; 18] = [
     "copied",
 ];
 
-const UNIMPLEMENTED_VEC_METHODS: [&str; 17] = [
+const UNIMPLEMENTED_VEC_METHODS: [&str; 16] = [
     "insert",
     "remove",
     "retain",
@@ -175,7 +175,6 @@ const UNIMPLEMENTED_VEC_METHODS: [&str; 17] = [
     "as_mut_slice",
     "sort_by",
     "reverse",
-    "swap",
     "contains",
     "dedup",
 ];
@@ -513,6 +512,12 @@ pub enum TExprKind {
     /// `v.clear()`: the live elements' glue, and the length set to 0. The buffer
     /// stays, so the next `push` reuses it.
     VecClear(TPlace),
+    /// `v.reserve(n)`: room for `n` more than the length, taken in one block.
+    /// The growth policy is codegen's, the same one `push` uses.
+    VecReserve { base: TPlace, additional: Box<TExpr> },
+    /// `v.swap(i, j)`: the two elements exchange places, both bounds-checked the
+    /// way an index read is.
+    VecSwap { base: TPlace, i: Box<TExpr>, j: Box<TExpr> },
     /// `Some(value)`: the tag set and the payload written.
     Some(Box<TExpr>),
     /// `None`: the tag alone. The payload's type is the option's.
@@ -1690,6 +1695,15 @@ fn shift_expr(expr: &mut TExpr) {
         }
         TExprKind::Capacity(inner) | TExprKind::VecPop(inner) => shift_expr(inner),
         TExprKind::VecClear(base) => shift_place(base),
+        TExprKind::VecReserve { base, additional } => {
+            shift_place(base);
+            shift_expr(additional);
+        }
+        TExprKind::VecSwap { base, i, j } => {
+            shift_place(base);
+            shift_expr(i);
+            shift_expr(j);
+        }
         TExprKind::OptionTag { value, .. } => shift_expr(value),
         TExprKind::StrSplit { value, sep } => {
             shift_expr(value);
@@ -11866,6 +11880,8 @@ self.is_place(base)
                 let arity = match name {
                     "push" => 1,
                     "len" | "capacity" | "pop" | "clear" | "is_empty" => 0,
+                    "reserve" => 1,
+                    "swap" => 2,
                     _ => usize::MAX,
                 };
                 if arity != usize::MAX && arity != args.len() {
@@ -11942,6 +11958,28 @@ self.is_place(base)
                         }
                         writer(self)?;
                         return Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::VecSort { base: place, elem } });
+                    }
+                    "reserve" => {
+                        writer(self)?;
+                        let additional = self.check_expr(&args[0], Some(Ty::Int(IntTy::Usize)))?;
+                        let additional = self.coerce(span, Ty::Int(IntTy::Usize), additional)?;
+                        return Ok(TExpr {
+                            ty: Ty::Unit,
+                            span,
+                            kind: TExprKind::VecReserve { base: place, additional: Box::new(additional) },
+                        });
+                    }
+                    "swap" => {
+                        writer(self)?;
+                        let i = self.check_expr(&args[0], Some(Ty::Int(IntTy::Usize)))?;
+                        let i = self.coerce(span, Ty::Int(IntTy::Usize), i)?;
+                        let j = self.check_expr(&args[1], Some(Ty::Int(IntTy::Usize)))?;
+                        let j = self.coerce(span, Ty::Int(IntTy::Usize), j)?;
+                        return Ok(TExpr {
+                            ty: Ty::Unit,
+                            span,
+                            kind: TExprKind::VecSwap { base: place, i: Box::new(i), j: Box::new(j) },
+                        });
                     }
                     name if UNIMPLEMENTED_VEC_METHODS.contains(&name) => {
                         refusal(self.diags, span, &format!("a `Vec` method this build does not implement (`{name}`)"));
@@ -25981,6 +26019,11 @@ impl Finalize<'_> {
                 self.expr(right, false);
             }
             TExprKind::VecClear(_) | TExprKind::Char(_) | TExprKind::Str(_) | TExprKind::None { .. } => {}
+            TExprKind::VecReserve { additional, .. } => self.expr(additional, false),
+            TExprKind::VecSwap { i, j, .. } => {
+                self.expr(i, false);
+                self.expr(j, false);
+            }
             TExprKind::DequeNew { capacity, .. } => {
                 if let Some(capacity) = capacity.as_mut() {
                     self.expr(capacity, false);
