@@ -4262,10 +4262,13 @@ fn emit_refcount_release(
     ir.push_str(&format!("  br i1 %{last}, label %{dropped}, label %{done}\n"));
     ir.push_str(&format!("{dropped}:\n"));
     // The value's own glue, at the block's address, once: the last strong
-    // handle is the owner, and rustc runs it here too. A buffer is freed by the
-    // statement that owns it rather than by glue, so an `Rc<String>` frees its
-    // text here for the same reason a `let` binding does.
-    if matches!(value_ty, Ty::Vec { .. } | Ty::String) {
+    // handle is the owner, and rustc runs it here too. A `String`'s text is the one
+    // buffer with no glue of its own — `needs_glue` answers false for a `String`, so
+    // the statement that owns it frees it — and an `Rc<String>` frees its text here
+    // for the same reason a `let` binding does. A `Vec` is not that shape: it owns
+    // its buffer *and*, one element at a time, the glue of the elements still in it,
+    // so its own glue releases it and this load-and-free would drop the elements.
+    if matches!(value_ty, Ty::String) {
         let data = temps.next();
         ir.push_str(&format!("  %{data} = load ptr, ptr %{block}\n"));
         ir.push_str(&format!("  call void @free(ptr noundef %{data})\n"));
@@ -4319,8 +4322,11 @@ fn emit_arc_release(
     ir.push_str(&format!("  br i1 %{last}, label %{dropped}, label %{done}\n"));
     ir.push_str(&format!("{dropped}:\n"));
     // The value's own glue runs before the block goes back: rustc drops the value
-    // at the last strong handle, and an `Arc<String>` frees its text here.
-    if matches!(value_ty, Ty::Vec { .. } | Ty::String) {
+    // at the last strong handle. `String` is the one payload with no glue of its
+    // own (`needs_glue` answers false for it), so an `Arc<String>` frees its text
+    // here; a `Vec` payload goes through its glue, which frees the buffer *and* the
+    // elements still in it.
+    if matches!(value_ty, Ty::String) {
         let data = temps.next();
         ir.push_str(&format!("  %{data} = load ptr, ptr %{block}\n"));
         ir.push_str(&format!("  call void @free(ptr noundef %{data})\n"));
