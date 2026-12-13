@@ -403,6 +403,29 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+      - name: Say where master's memory row comes from
+        # On a landing this job's summary is where a reader looks first, so the sentence
+        # that says "this push published no ratio" belongs here rather than in a job of
+        # its own: `memory-ladder-row` was a whole runner slot per landing to print one
+        # ::notice::, and a slot per landing is what the pool is short of.
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -o pipefail
+          row=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/busty.yml/runs?event=schedule&status=success&per_page=1" \
+                  --jq '.workflow_runs[0] | "\(.head_sha[0:8]) at \(.updated_at[0:10]) \(.updated_at[11:16]) UTC"' 2>/dev/null || true)
+          case "$row" in
+            ""|"null at null") row="none yet: the nightly runs at 20:30 UTC" ;;
+          esac
+          echo "::notice::memory: this push publishes no ratio. Master's memory row comes from the nightly ladder, and the last one that completed measured $row. A dispatch with -f tiers= asks for the full ladder on the current tip."
+          {
+            echo "### memory"
+            echo ""
+            echo "This push measured no ratio. Master's row comes from the nightly ladder; the last completed one measured $row."
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Remove this job's scratch
         # Two workers share one 237 GB disk, so a job that walks away from its
         # object files and staged crates fills it. `always()` because a red job
@@ -496,6 +519,34 @@ jobs:
             *) echo "present=no" >> "$GITHUB_OUTPUT" ;;
           esac
 
+      - name: Key the LLVM 23 package cache to the pin
+        id: apt-key
+        # The cache key is the pin itself — the suite, and the packages this lane
+        # installs — not a hash of this file: a change to any other step has no reason
+        # to throw away 250 MB of packages that are still the right ones, and a change
+        # to the suite or the package list must.
+        if: steps.llvm.outputs.present != 'yes'
+        shell: bash
+        run: |
+          pin="suite=llvm-toolchain-noble-23; packages=llvm-23-dev,libpolly-23-dev,libzstd-dev,zlib1g-dev,valgrind"
+          echo "key=llvm-23-apt-${{ runner.os }}-$(printf '%s' "$pin" | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          echo "cache key for: $pin"
+
+      - name: Restore the LLVM 23 packages and their lists
+        id: apt-cache
+        # The lists and the `.debs` together, because the point is a run that does not
+        # need the mirror at all: with both restored, `apt-get update` is skipped and
+        # `apt-get install` resolves and unpacks from the runner's own disk. A mirror
+        # that answers 403 then costs this lane its install and this lane keeps a
+        # verdict — `packages.microsoft.com` and `apt.llvm.org` have each done that to
+        # a pull request in this repository.
+        if: steps.llvm.outputs.present != 'yes'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/apt-lists
+            ${{ runner.temp }}/apt-archives
+          key: ${{ steps.apt-key.outputs.key }}
       - name: Install LLVM 23 development headers
         if: steps.llvm.outputs.present != 'yes'
         # `llvm-sys 231` builds only against LLVM 23 and the hosted image ships
@@ -610,30 +661,54 @@ jobs:
           empty="$RUNNER_TEMP/apt-scope-empty.list"
           : > "$empty"
           echo "apt scope: $(cd "$scope" && ls | tr '\n' ' ')— llvm-23 plus this distribution's, and nothing else the image carries"
+          # The lists and the archives live under `$RUNNER_TEMP` rather than in
+          # `/var/lib/apt` and `/var/cache/apt`: those are root's, `actions/cache`
+          # cannot restore into them, and a run that has both does not have to ask the
+          # mirror anything.
+          lists="$RUNNER_TEMP/apt-lists"
+          archives="$RUNNER_TEMP/apt-archives"
+          mkdir -p "$lists/partial" "$archives/partial"
           scoped() {
             sudo apt-get "$@" -o Dir::Etc::sourcelist="$empty" -o Dir::Etc::sourceparts="$scope" \
-              -o Acquire::Retries=3
+              -o Dir::State::lists="$lists" -o Dir::Cache::archives="$archives" \
+              -o APT::Keep-Downloaded-Packages=true -o Acquire::Retries=3
           }
           # Three attempts each, because the mirror is a third party: the failover is
           # about the network, and the message when it is exhausted says so by name so
           # nobody reads a mirror outage as a defect in the change being gated.
           attempts=3
-          attempt=1
-          while [ "$attempt" -le "$attempts" ]; do
-            echo "attempt $attempt/$attempts: apt-get update, scoped"
-            scoped update -q && break
-            attempt=$((attempt + 1))
-            sleep $((attempt * 5))
-          done
-          if [ "$attempt" -gt "$attempts" ]; then
+          updated=no
+          update_once() {
+            [ "$updated" = "yes" ] && return 0
+            attempt=1
+            while [ "$attempt" -le "$attempts" ]; do
+              echo "attempt $attempt/$attempts: apt-get update, scoped"
+              if scoped update -q; then
+                updated=yes
+                return 0
+              fi
+              attempt=$((attempt + 1))
+              sleep $((attempt * 5))
+            done
+            return 1
+          }
+          if [ "${{ steps.apt-cache.outputs.cache-hit }}" = "true" ] && ls "$lists"/*_Packages >/dev/null 2>&1; then
+            echo "the lists and this suite's .debs came from the cache: the mirror is not on this step's path"
+          elif ! update_once; then
             echo "::error::apt-get update over the scoped lists (llvm-23 plus this distribution's) failed after $attempts attempts; the errors above say what answered. If they name apt.llvm.org, this is the MIRROR, not your change: nothing in the repository can make a third party answer, and a re-run is the fix."
             exit 1
           fi
           attempt=1
           while [ "$attempt" -le "$attempts" ]; do
             echo "attempt $attempt/$attempts: apt-get install llvm-23-dev"
-            scoped install -y --no-install-recommends \
-              llvm-23-dev libpolly-23-dev libzstd-dev zlib1g-dev valgrind && break
+            if scoped install -y --no-install-recommends \
+                llvm-23-dev libpolly-23-dev libzstd-dev zlib1g-dev valgrind; then
+              break
+            fi
+            # A cached list can be older than the mirror that serves it, and a package
+            # that moved is a retry of the update rather than an outage: ask once, then
+            # count the attempts.
+            update_once || true
             attempt=$((attempt + 1))
             sleep $((attempt * 5))
           done
@@ -2339,9 +2414,15 @@ jobs:
     # On a pull request it runs only when the pull request asked for `heavy`, which is
     # the label `memory`'s ladder already reads: a lane no merge depends on must not
     # take a runner from a lane a merge blocks on, and at ~60 s and one job this was
-    # the fifth runner a default pull request held. It still runs on every landing,
-    # nightly and dispatch — the series it keeps is from every head master has.
-    if: github.event_name != 'merge_group' && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'heavy'))
+    # the fifth runner a default pull request held.
+    #
+    # Not on a push: a landing's verification is `build` and the corpus gate, and this
+    # measurement is advisory wherever it runs. It keeps its place in the nightly and on
+    # a `heavy` pull request, which is where a reviewer asks for it, and a landing pays
+    # no runner slot for a row nothing is gated on. What that leaves is the nightly and
+    # the dispatches, which is where the series gets its points: `docs/tree-distance.md`
+    # says so, so a reader of the page knows which heads it measured.
+    if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'heavy'))
     runs-on: ubuntu-24.04
     needs: build
     timeout-minutes: 30
@@ -2379,31 +2460,6 @@ jobs:
             distance-run.json
             distance.txt
           retention-days: 90
-
-  memory-ladder-row:
-    # A landing publishes no ratio, and says so where a reader of the run looks
-    # first. Silence would read as a green row that happens not to be printed; the
-    # nightly's sha and date are the row, and naming the last one that completed is
-    # the difference between "not measured here" and "not measured".
-    if: github.event_name == 'push'
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Say where master's memory row comes from
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -o pipefail
-          row=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/busty.yml/runs?event=schedule&status=success&per_page=1" \
-                  --jq '.workflow_runs[0] | "\(.head_sha[0:8]) at \(.updated_at[0:10]) \(.updated_at[11:16]) UTC"' 2>/dev/null || true)
-          case "$row" in
-            ""|"null at null") row="none yet: the nightly runs at 20:30 UTC" ;;
-          esac
-          echo "::notice::memory: this push publishes no ratio. Master's memory row comes from the nightly ladder, and the last one that completed measured $row. A dispatch with -f tiers= asks for the full ladder on the current tip."
-          {
-            echo "### memory"
-            echo ""
-            echo "This push measured no ratio. Master's row comes from the nightly ladder; the last completed one measured $row."
-          } >> "$GITHUB_STEP_SUMMARY"
 
   refuse-freshness:
     # A `refuse` row is a claim about the build that is on master *now*: "this

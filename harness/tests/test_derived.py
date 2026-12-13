@@ -1680,6 +1680,42 @@ class MergeQueueTest(unittest.TestCase):
                                   needs={"settle": {"verify": "yes"}}))
         self.assertTrue(self.runs(self.condition(build, "build"), "pull_request"),
                         "a pull request stopped building, which is not this gate's business")
+    def test_a_landing_pays_for_the_build_and_the_corpus_gate_and_nothing_else(self):
+        """A push to master is where the queue's depth comes from, so its cost is a rule.
+
+        Every merge starts a full-lane `master` run, and on a busy hour the landing that
+        arrives behind it cancels it mid-`selftest`: 30 landings spent 141 runner-minutes
+        and 17 of them were cancelled after holding one to three runners for 20-480 s.
+        What a landing actually has to prove is that the tree the squash made builds and
+        passes the corpus gate — the lanes that keep a series (`distance`) and the lanes
+        that only report (`memory`'s row) buy nothing there, and the nightly measures
+        them. So the set is pinned: a new job that runs on `push` has to be argued for
+        here, in runner slots, and not added in passing.
+        """
+        jobs = self.jobs(self.read("busty.yml"))
+        # The landing that owns the tip: `settle` verified and let `build` through.
+        ran = sorted(name for name, job in jobs.items()
+                     if self.runs(self.condition(job, name), "push",
+                                  needs={"settle": {"verify": "yes"}}))
+        self.assertEqual(ran, ["build", "selftest", "settle"],
+                         "a landing runs %s: a push is the gate (`settle`) plus the two lanes it "
+                         "lets through (`build` and the corpus gate `selftest`), and everything else "
+                         "waits for the nightly" % ", ".join(ran))
+        # The landing a newer push superseded: the gate stands it down, and `selftest` cannot
+        # outlive the build it reads (a job whose `needs` was skipped is skipped), so the
+        # whole landing costs one short job.
+        superseded = sorted(name for name, job in jobs.items()
+                            if self.runs(self.condition(job, name), "push",
+                                         needs={"settle": {"verify": "no"}}))
+        self.assertEqual(superseded, ["selftest", "settle"],
+                         "a superseded landing starts %s: `settle` runs, and nothing behind it may "
+                         "start on a tip that moved" % ", ".join(superseded))
+        self.assertFalse(self.runs(self.condition(jobs["build"], "build"), "push",
+                                   needs={"settle": {"verify": "no"}}),
+                         "a superseded landing still builds")
+        self.assertIn("build", self.needs(jobs["selftest"]),
+                      "`selftest` does not need the build, so it can run for a landing whose build "
+                      "the gate stood down and read an artifact that was never made")
 
     def test_a_merge_queue_entry_measures_the_pull_request_ladder(self):
         memory = self.jobs(self.read("busty.yml"))["memory"]
