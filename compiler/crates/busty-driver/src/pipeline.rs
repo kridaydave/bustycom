@@ -3082,9 +3082,16 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // The floor's `alloc::rc` re-export names `crate::std::rc`, so it is spliced
         // exactly when this crate reaches `std::rc` — the same word scan that keeps
         // the `"rc"` fragment. Both or neither: an always-present `pub use` of a
-        // module that was demanded away is an import no program wrote, and it fails
-        // resolution for every crate that never names `Rc`.
-        let floor = core_prelude(crate::prelude::names_rc(&s.sources));
+        // module that was demanded away is an import no program wrote, and resolution
+        // refuses it.
+        //
+        // Before this, the re-export was always there and `demanded_by` keeps a module
+        // the floor names, so `std::rc` was kept for every crate: no crate refused,
+        // and no crate elided it either. The 124 lines were spliced into every parse,
+        // which is what this conditional takes away. What the conditional must not do
+        // is decide from a file's name — the stdin root is `<stdin>`, and a scan that
+        // filtered names read no text at all for a crate piped in.
+        let floor = core_prelude(crate::prelude::names_rc(crate_texts(s).into_iter()));
         if let Some(prelude_file) = s.sources.add("<core>".to_owned(), floor.clone()) {
             s.core_file = Some(prelude_file);
             let before_prelude = crate::accounting::live();
@@ -5882,13 +5889,16 @@ fn apply_inner_attrs(s: &mut Session, file: FileId, attrs: &[String], site: &str
 /// crate the answer is `false` for names no prelude item in any way, and every
 /// phase that would need one refuses by name (`Store::prelude` is `None`), so a
 /// missing shape can be a wrong refusal but never a program compiled unchecked.
+/// The crate's own files, by text: the root and every `mod` file a walk pulled in,
+/// which is what `crate_files` names. Asked of the session rather than of the source
+/// map, because the map holds `sources` no crate wrote — and because a crate has no
+/// name to filter by: the stdin root is `<stdin>`.
+fn crate_texts(s: &Session) -> Vec<&str> {
+    s.crate_files.iter().filter_map(|file| s.sources.get(*file)).map(|file| file.src.as_str()).collect()
+}
+
 fn names_the_prelude(s: &Session) -> bool {
-    let files: Vec<&str> = s
-        .crate_files
-        .iter()
-        .filter_map(|file| s.sources.get(*file))
-        .map(|file| file.src.as_str())
-        .collect();
+    let files = crate_texts(s);
     // The shapes are asked first because they cost nothing and the word list is a
     // few hundred kB of its own: a crate that writes a method call or a macro is
     // answered without building it.
@@ -5955,7 +5965,9 @@ fn prelude_words() -> &'static std::collections::HashSet<&'static str> {
     static WORDS: std::sync::OnceLock<std::collections::HashSet<&'static str>> = std::sync::OnceLock::new();
     WORDS.get_or_init(|| {
         let mut words = std::collections::HashSet::new();
-        let surface = std::iter::once(CORE_PRELUDE).chain(crate::prelude::every_fragment());
+        let surface = std::iter::once(CORE_PRELUDE)
+            .chain(std::iter::once(CORE_PRELUDE_TAIL))
+            .chain(crate::prelude::every_fragment());
         for source in surface {
             let bytes = source.as_bytes();
             let mut index = 0;
@@ -6791,6 +6803,56 @@ mod tests {
     use crate::Status;
     use busty_codegen::{Backend, CodegenItem, Object};
     use std::ffi::OsString;
+
+    /// The floor's `alloc::rc` re-export and the `"rc"` fragment are one decision.
+    /// The re-export names `crate::std::rc`, so a crate handed the re-export must
+    /// keep the module it names, and a crate that names neither pays for neither.
+    #[test]
+    fn the_rc_re_export_and_the_rc_module_are_spliced_together() {
+        let with = core_prelude(true);
+        let without = core_prelude(false);
+        assert!(with.contains("pub use crate::std::rc::Rc"), "the demanded floor lacks the `alloc::rc` re-export");
+        assert!(!without.contains("crate::std::rc"), "the elided floor still names `std::rc`");
+
+        // proc-macro2's spelling: the crate reaches `Rc` through `alloc::rc` and
+        // nothing else. One scan has to keep both halves for it.
+        let crate_text = "use alloc::rc::Rc;\nfn main() { let _r = Rc::new(1u64); }\n";
+        assert!(crate::prelude::names_rc(std::iter::once(crate_text)), "`alloc::rc::Rc` is not seen by the `rc` scan");
+        let mut words = std::collections::HashSet::new();
+        crate::prelude::collect_words(crate_text, &mut words);
+        assert!(
+            crate::prelude::demanded_by(&words, &core_prelude(true)).contains(&"rc"),
+            "the floor re-exports `crate::std::rc` but `rc` was demanded away"
+        );
+
+        // And the other side: a crate that names neither keeps neither.
+        let plain = "fn main() { println!(\"hi\"); }\n";
+        assert!(!crate::prelude::names_rc(std::iter::once(plain)));
+        let mut none = std::collections::HashSet::new();
+        crate::prelude::collect_words(plain, &mut none);
+        assert!(!crate::prelude::demanded_by(&none, &core_prelude(false)).contains(&"rc"));
+    }
+
+    /// The word list is what a program's identifiers are matched against, and a name
+    /// this build declares is a name a program may write: the floor's tail — `fmt`,
+    /// `borrow::ToOwned` and the rest, spliced after the demand-only `rc` module —
+    /// declares as much of the surface as the head does, and the scan read the head
+    /// alone for one landing.
+    #[test]
+    fn the_word_scan_reads_the_whole_floor_including_the_tail() {
+        let mut in_head = std::collections::HashSet::new();
+        for text in std::iter::once(CORE_PRELUDE).chain(crate::prelude::every_fragment()) {
+            crate::prelude::collect_words(text, &mut in_head);
+        }
+        let mut in_tail = std::collections::HashSet::new();
+        crate::prelude::collect_words(CORE_PRELUDE_TAIL, &mut in_tail);
+        let only_tail: Vec<&&str> = in_tail.difference(&in_head).collect();
+        assert!(only_tail.len() >= 10, "the tail declares only {} words the head and fragments do not", only_tail.len());
+        let words = prelude_words();
+        for word in &only_tail {
+            assert!(words.contains(*word), "`{word}` is declared after the `rc` module and the scan does not read it");
+        }
+    }
 
     /// `--print=busty-backend` answers with `SelectedBackend::describe`; the phase
     /// itself names its backend with `Backend::name`. The two strings are the same
