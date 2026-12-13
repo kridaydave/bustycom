@@ -1,18 +1,30 @@
 // kind = "pass"
-// stdout = "x y 1\n"
+// stdout = "AAAA y 1\n"
 // exit = 0
 //
 // `std::borrow::ToOwned`: rustc declares the trait in `alloc::borrow` and
 // re-exports it here, and the import is the wall serde_core reached at
 // `de/impls.rs:1982` (`T: ?Sized + ToOwned`). The two impls this build writes are
-// the ones a text surface needs: `str` owns a `String`, and a `String` owns itself
-// by copy. A slice's `impl<T> ToOwned for [T]` is refused by name in this build —
-// a `&self` receiver on a generic slice — so no case here claims it.
+// the ones a text surface needs: `str` owns a `String`, and a `String` owns itself.
+//
+// The owned copy is read **after** the source's scope has ended and its buffer has
+// been handed back to the allocator for another `String` to take, so a `to_owned`
+// that answered a view of its receiver would print the reused buffer instead of
+// `AAAA` — or crash. A `to_owned` that copied cannot notice either.
 // ---
 use std::borrow::ToOwned;
 
 fn main() {
-    let s: String = String::from("x");
-    let owned: String = s.to_owned();
-    println!("{} {} {}", owned, "y".to_owned(), s.len());
+    let s: String = String::from("y");
+    let owned: String = {
+        let source: String = String::from("AAAA");
+        source.to_owned()
+    };
+    let mut reused = 0;
+    while reused < 30 {
+        let stolen: String = String::from("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        let _ = stolen.len();
+        reused += 1;
+    }
+    println!("{} {} {}", owned, s.to_owned(), s.len());
 }
