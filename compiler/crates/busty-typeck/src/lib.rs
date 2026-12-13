@@ -211,6 +211,12 @@ pub struct CheckedBody {
     /// retries the body once the owner settles rather than compiling this
     /// attempt.
     pub opaque_needed: bool,
+    /// For a `main` whose return type is `Result<(), E>`: the instantiation of
+    /// `std::termination::report` this body's returned value is handed to. Every
+    /// path out of the body returns through it, which is what makes `return` and
+    /// `?` leave the same way the end of the body does — MIR reads this field
+    /// where it terminates a return.
+    pub report: Option<DefId>,
 }
 
 #[derive(Clone, Debug)]
@@ -646,6 +652,15 @@ pub enum TExprKind {
     /// `for (k, v) in &btree` / `btree.iter()`: the same pair bindings as
     /// `ForMap`, walked in key order over the runtime's sorted array.
     ForBTree { key_var: LocalId, value_var: LocalId, map: Box<TExpr>, body: TBlock },
+    /// `for item in &list`: one turn per node, front to back. The iterable is the
+    /// borrow the loop reads through, and the item is `&T` — the value where the
+    /// node holds it, never a copy.
+    ForList { var: LocalId, list: Box<TExpr>, body: TBlock },
+    /// `list.pop_front()` / `list.pop_back()`: the value at that end and the node
+    /// it came from, or `None` when the list is empty. The checker builds this
+    /// rather than a declared body, because an `Option` of a type parameter is not
+    /// a type a declaration can spell.
+    ListPop { list: TPlace, elem: Ty, from_front: bool },
     /// `m.iter()`: a borrow of the map, which is what a `for` loop walks and the
     /// only shape a `HashMap`'s iterator takes here (there is no `Iter` type).
     MapIter { map: TPlace, map_ty: Ty },
@@ -1558,6 +1573,11 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(map);
             shift_block(body);
         }
+        TExprKind::ForList { var, list, body } => {
+            shift_local(var);
+            shift_expr(list);
+            shift_block(body);
+        }
         TExprKind::Some(value) => shift_expr(value),
         TExprKind::OptionUnwrapOr { option, default } => {
             shift_expr(option);
@@ -1609,6 +1629,7 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(key);
         }
         TExprKind::BTreeLen(inner) => shift_expr(inner),
+        TExprKind::ListPop { list, .. } => shift_place(list),
         TExprKind::BTreeEntryNew { map, key, .. } => {
             shift_place(map);
             shift_expr(key);
@@ -2370,6 +2391,47 @@ struct CaptureAccess {
     by_ref: bool,
 }
 
+/// The `E` of a `main`'s return type when rustc ends a program with it here:
+/// `Result<(), E>`, the `()` arm of `impl<E: Debug> Termination for Result<(), E>`.
+/// `E`'s own `Debug` bound is the report call's to check, at the `main` that wrote
+/// the type, so this answers only the shape.
+fn result_main(res: &Resolution, ret: Ty) -> Option<Ty> {
+    let Ty::Adt(def) = ret else { return None };
+    match res.builtin_kind(def) {
+        Some((busty_store::BuiltinKind::Result, args)) if args.len() == 2 && matches!(args[0], Ty::Unit) => {
+            Some(args[1])
+        }
+        _ => None,
+    }
+}
+
+/// The prelude routine a `main`'s `Result` is reported through. It is what rustc's
+/// `Termination` is for this build — `Error: {e:?}` on stderr, then exit 1 — and
+/// it lives in the always-spliced surface, so no crate has to name it.
+fn termination_report(store: &Store, res: &Resolution) -> Option<DefId> {
+    let std_mod = res.child_module(store, res.root(), "std")?;
+    let termination = res.child_module(store, std_mod, "termination")?;
+    res.lookup_value(store, termination, "report")
+}
+
+/// rustc's sentence for a `main` return type nothing ends a program with, plus the
+/// two types this build does implement `Termination` for. A `Result` whose payload
+/// is not `()` gets rustc's own bound wording, because that is the arm it names.
+fn invalid_main_return(res: &Resolution, ret: Ty) -> String {
+    let name = res.ty_name(ret);
+    if let Ty::Adt(def) = ret {
+        if let Some((busty_store::BuiltinKind::Result, args)) = res.builtin_kind(def) {
+            if let Some(payload) = args.first().filter(|payload: &&Ty| !matches!(payload, Ty::Unit)) {
+                return format!(
+                    "`main` has invalid return type `{name}`: the trait bound `{}: Termination` is not satisfied, and this build ends a `main` only through `Result<(), E>`",
+                    res.ty_name(*payload)
+                );
+            }
+        }
+    }
+    format!("`main` has invalid return type `{name}`: `main` can only return types that implement `Termination`, and this build implements it for `()` and `Result<(), E>`")
+}
+
 /// Check one body against the complete registration. Returns `None` when the body
 /// is not checkable, with a coded diagnostic: a deferral is an error, never an
 /// acceptance.
@@ -2446,7 +2508,12 @@ pub fn check_body(
     }
 
     // `main`'s shape is rustc's, with rustc's codes: parameters are E0580 and a
-    // return type that is not `()` is E0277.
+    // return type rustc cannot end a program with is E0277. What rustc ends one
+    // with is a `Termination` — in this build the `Result<(), E>` whose payload is
+    // `Debug`, which the body's value is handed to once it is checked:
+    // `std::termination::report` prints `Error: {e:?}` and exits 1, exactly as
+    // rustc's `impl<E: Debug> Termination for Result<(), E>` does.
+    let mut reported = None;
     if res.main == Some(row.owner) {
         if !sig.params.is_empty() {
             diags.error(
@@ -2457,12 +2524,13 @@ pub fn check_body(
             return None;
         }
         if sig.ret != Ty::Unit {
-            diags.error(
-                Code::INVALID_MAIN_RETURN,
-                item_span,
-                format!("`main` has invalid return type `{}`: `main` can only return `()` in this build", res.ty_name(sig.ret)),
-            );
-            return None;
+            match result_main(res, sig.ret) {
+                Some(error) => reported = Some(error),
+                None => {
+                    diags.error(Code::INVALID_MAIN_RETURN, item_span, invalid_main_return(res, sig.ret));
+                    return None;
+                }
+            }
         }
     }
 
@@ -2504,6 +2572,31 @@ pub fn check_body(
     if checker.diags.has_errors() {
         return None;
     }
+    let mut block = block;
+    let mut report = None;
+    if let Some(error) = reported {
+        // What the body produced is what `main` reports: the instantiation is
+        // settled here, and its `E: Debug` bound is checked at the `main` that
+        // wrote the type, the way a call the program wrote would be.
+        let Some(template) = termination_report(checker.store, checker.res) else {
+            checker.diags.error(
+                Code::NOT_BUILT,
+                item_span,
+                "the prelude's `termination::report`, which did not register",
+            );
+            return None;
+        };
+        if !checker.report_broken_bounds(template, &[error], item_span) {
+            return None;
+        }
+        match checker.res.instantiate(&mut *checker.store, template, &[error]) {
+            Some(instance) => report = Some(instance),
+            None => {
+                busty_resolve::report_instantiation_failure(checker.store, checker.res, template, item_span, checker.diags);
+                return None;
+            }
+        }
+    }
     // The signature was read before this body settled an opaque return it
     // owns: the tail unify settled it during the check, so the checked
     // signature now carries the concrete type MIR and codegen lay out.
@@ -2528,6 +2621,7 @@ pub fn check_body(
         block,
         closures: Vec::new(),
         opaque_needed: checker.opaque_needed,
+        report,
     };
     // Everything downstream of here reads concrete types: the inference variables
     // are resolved (with rustc's `i32`/`f64` fallback), every literal is checked
@@ -3558,15 +3652,22 @@ impl<'a> Checker<'a> {
                 if left != right || left_args.len() != right_args.len() {
                     return None;
                 }
+                let mut joined = Vec::with_capacity(left_args.len());
                 for (one, other) in left_args.iter().zip(right_args.iter()) {
-                    self.unify(*one, *other)?;
+                    joined.push(self.unify(*one, *other)?);
                 }
                 // The specialised def is the spelling the rest of the checker
                 // substitutes through, so it is the answer: an applied row keeps
                 // its arguments too, but nothing rewrites through it, and
                 // answering it left `make::<T>`'s payload holding the parameter
-                // it was supposed to have replaced.
-                Some(Ty::Adt(a))
+                // it was supposed to have replaced. It is the def **at the joined
+                // arguments**, not the def as it was handed: the applied side may
+                // have settled arguments the specialised def was built before
+                // (`Wrap<?0>` beside `Wrap<i64>`), and answering `Wrap<?0>` is
+                // what made an `i64` literal be built into a four-byte field —
+                // a wrong value, since the enclosing type names `Wrap<i64>` while
+                // the value built into it names the open clone.
+                self.reinstantiate(left, a, &joined)
             }
             // Two tuples agree when their members do, and the joined tuple is a
             // row of the joined members: a member spelled two ways — `Result`
@@ -11986,6 +12087,42 @@ self.is_place(base)
             _ => {}
         }
 
+        // What a `LinkedList<T>` can hold, refused at the first method the value
+        // meets: a node copies the element's own bytes, so anything the checker
+        // cannot bind as `&T` — or that owns a buffer behind those bytes — is a
+        // list the model cannot answer for. Element-glue is the same wall, named
+        // the same way, as a `BTreeMap`'s value.
+        if let Some(elem) = self.list_element_of(receiver_expr.ty) {
+            if let Some(held) = self.settled_element(elem) {
+                let owns = match held {
+                    Ty::Adt(def) => self.adt_owns_a_buffer(def),
+                    Ty::String | Ty::Vec { .. } | Ty::Box(_) => true,
+                    _ => false,
+                };
+                if owns {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!(
+                            "a `LinkedList` of `{}` elements (a node copies the element's bytes, and a value that owns a buffer needs element glue this build does not have)",
+                            self.shown(elem)
+                        ),
+                    );
+                    return Err(());
+                }
+                if ElemTy::of(held).is_none() {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!(
+                            "a `LinkedList` of `{}` elements (an element the walk binds is a number, a bool, a char, a struct or an enum here)",
+                            self.shown(elem)
+                        ),
+                    );
+                    return Err(());
+                }
+            }
+        }
         // A `HashMap`'s methods are the compiler's, exactly as a vector's are: the
         // table is a runtime's, and every answer it gives is a reference or an
         // `Option` over one, which a declared method could not name for a key and
@@ -11997,6 +12134,9 @@ self.is_place(base)
             return checked;
         }
         if let Some(checked) = self.check_btreeset_method(receiver_expr.clone(), name, args, span) {
+            return checked;
+        }
+        if let Some(checked) = self.check_list_method(receiver_expr.clone(), name, args, span) {
             return checked;
         }
         if let Some(checked) = self.check_cow_method(receiver_expr.clone(), name, args, span) {
@@ -12730,6 +12870,33 @@ self.is_place(base)
             }
         }
         Some(elem)
+    }
+
+    /// The instance a template names at the arguments two sides of a unification
+    /// agreed on. `def` is an instance the checker already holds — a signature's
+    /// `Option<Wrap<T>>` at the arguments a call supplied, or a field type
+    /// substituted while those arguments were still open — and the arguments in
+    /// its row may be the inference variables they later settled from. Answering
+    /// with `def` as it stands leaves a body naming an instance that is still
+    /// open: the value built at the settled width is written into the field
+    /// laid out at the fallback width, and the program prints a different number.
+    ///
+    /// So the arguments are settled first and the answer is the interned instance
+    /// at the arguments the two sides now name — the same `def` when nothing
+    /// settled, since instantiations are interned by their template and arguments.
+    fn reinstantiate(&mut self, template: DefId, def: DefId, args: &[Ty]) -> Option<Ty> {
+        let settled: Vec<Ty> = args.iter().map(|arg| self.representative(*arg)).collect();
+        // The row's own argument list is what every later phase lays out, so an
+        // instance whose arguments have settled *into* other types still names the
+        // variables it was built with: it is a different instance, not this one.
+        let already = self
+            .res
+            .instance(def)
+            .is_some_and(|row: &busty_resolve::InstRow| row.template == template && row.args.iter().copied().eq(settled.iter().copied()));
+        if already {
+            return Some(Ty::Adt(def));
+        }
+        self.res.instantiate(self.store, template, &settled).map(Ty::Adt)
     }
 
     /// Unify two array or slice elements, binding an open one to what it meets.
@@ -14695,6 +14862,100 @@ self.is_place(base)
         }))
     }
 
+    /// The element type behind a `LinkedList<T>`, when `ty` is one or a borrow of
+    /// one — `None` for every other type, so a caller can ask this of any receiver.
+    /// A `&list` is a reference this build spells three ways while an instantiation
+    /// is still open (`Ref` once the value's type is settled, `AppRef`/`RefTo`
+    /// before), and the application is decomposed rather than expected to be an
+    /// `Adt`.
+    fn list_element_of(&self, ty: Ty) -> Option<Ty> {
+        let pointee = match self.representative(ty) {
+            Ty::Ref { def, .. } => Ty::Adt(def),
+            Ty::AppRef { app, .. } => Ty::App(app),
+            Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee)?,
+            other => other,
+        };
+        let (template, args) = self.res.decompose(pointee)?;
+        match self.res.builtin_kind(template) {
+            Some((busty_store::BuiltinKind::LinkedList, _)) => args.first().copied(),
+            _ => None,
+        }
+    }
+
+    /// The element type as far as it is decided here, or `None` while it is still
+    /// open: `let mut l = LinkedList::new();` leaves the element an inference
+    /// variable until the first push names it, and nothing about it is known then —
+    /// the loop and the pops refuse an element they cannot bind by name at the point
+    /// where it is decided. An application this build has not instantiated is read
+    /// as its template, which is what the buffer question is asked of.
+    fn settled_element(&self, elem: Ty) -> Option<Ty> {
+        match self.representative(elem) {
+            Ty::Param(_) | Ty::IntVar(_) | Ty::FloatVar(_) | Ty::GenVar(_) => None,
+            Ty::App(app) => Some(self.res.decompose(Ty::App(app)).map(|(template, _)| Ty::Adt(template)).unwrap_or(Ty::App(app))),
+            settled => Some(settled),
+        }
+    }
+
+    /// `for item in &list`: the one `LinkedList` walk this build has. The item is
+    /// `&T`, as rustc's `IntoIterator for &LinkedList<T>` yields, and the loop
+    /// reads each node where it is rather than copying the value out.
+    ///
+    /// The other two spellings refuse by name rather than answering a walk they
+    /// cannot match: `for item in &mut list` would have to hand out `&mut T` past
+    /// a node whose successor is only known through the node itself, and
+    /// `for item in list` would have to move every value out and leave the list
+    /// empty, which is a `drain` this build does not lower.
+    fn for_over_list_value(
+        &mut self,
+        binding: &Option<(String, Span, bool)>,
+        value: &TExpr,
+        span: Span,
+    ) -> Result<Option<TExpr>, ()> {
+        let ty = self.representative(value.ty);
+        let by_ref = matches!(ty, Ty::Ref { .. } | Ty::AppRef { .. } | Ty::RefTo { .. });
+        let mutable = matches!(
+            ty,
+            Ty::Ref { mutable: true, .. } | Ty::AppRef { mutable: true, .. } | Ty::RefTo { mutable: true, .. }
+        );
+        let Some(elem) = self.list_element_of(ty) else { return Ok(None) };
+        if !by_ref {
+            refusal(
+                self.diags,
+                span,
+                "a `for` loop over a `LinkedList` by value (this build walks `&list`; the by-value walk moves every element out and leaves the list empty, which is a `drain` it does not lower)",
+            );
+            return Err(());
+        }
+        if mutable {
+            refusal(
+                self.diags,
+                span,
+                "a `for` loop over a `&mut LinkedList<T>` (this build walks the list through `&list`; a mutable walk would hand out `&mut T` for a node the loop has already stepped past)",
+            );
+            return Err(());
+        }
+        let var_ty = match self.representative(elem) {
+            Ty::Adt(def) => Ty::Ref { def, mutable: false },
+            other => match ElemTy::of(other) {
+                Some(elem) => Ty::PrimRef { elem, mutable: false },
+                None => {
+                    refusal(self.diags, span, &format!("a `for` loop over a `LinkedList` of `{}`", self.shown(other)));
+                    return Err(());
+                }
+            },
+        };
+        let var = self.open_loop_binding(binding, var_ty, span, true);
+        Ok(Some(TExpr {
+            ty: Ty::Unit,
+            span,
+            kind: TExprKind::ForList {
+                var,
+                list: Box::new(value.clone()),
+                body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false },
+            },
+        }))
+    }
+
     /// `for x in arr` over an array by value. rustc moves the array and hands the
     /// loop its elements, so a `Copy` element is the same value either way and the
     /// loop binds it by value. An element that is not `Copy` would have to be *moved*
@@ -15181,6 +15442,8 @@ self.is_place(base)
                     walk.kind
                 } else if let Some(walk) = self.for_over_array_value(binding, &slice, span)? {
                     walk.kind
+                } else if let Some(walk) = self.for_over_list_value(binding, &slice, span)? {
+                    walk.kind
                 } else if let Some((result, ok, err)) = self.read_dir_result(self.representative(slice.ty)) {
                     // A directory is consumed by its loop, once: the iterator is
                     // moved before the first turn rather than borrowed, so what the
@@ -15291,6 +15554,14 @@ self.is_place(base)
                 TExprKind::BTreeSetIter { set, .. } => Some(set.clone()),
                 _ => None,
             },
+            // A list walked by its loop is borrowed for the body's check: a
+            // `push_back` inside the body would free no node the walk holds, but
+            // it can reallocate, and rustc refuses the write outright (E0502)
+            // rather than promise what a later turn sees.
+            TExprKind::ForList { list, .. } => match &list.kind {
+                TExprKind::Borrow { place, .. } => Some(place.clone()),
+                _ => None,
+            },
             TExprKind::ForSlice { slice, .. } => match &slice.kind {
                 TExprKind::MakeSlice { place, .. } | TExprKind::SliceRange { base: place, .. } => {
                     let mut ty = self.locals[place.local as usize].ty;
@@ -15351,6 +15622,10 @@ self.is_place(base)
                 rebound.extend([*key_var, *value_var]);
             }
             TExprKind::ForBTreeSet { body, var, .. } => {
+                *body = checked;
+                rebound.push(*var);
+            }
+            TExprKind::ForList { body, var, .. } => {
                 *body = checked;
                 rebound.push(*var);
             }
@@ -16105,6 +16380,7 @@ self.is_place(base)
             block: checked_block,
             closures: inner.into_iter().map(|closure| closure.body).collect(),
             opaque_needed: false,
+            report: None,
         };
         // The body is *not* finalised here. Its types are written in the creating
         // body's variable space — `|| n` returns whatever `n` turns out to be — and
@@ -16608,7 +16884,29 @@ self.is_place(base)
             return Err(());
         };
         let value = self.check_expr(&args[0], Some(elem.ty()))?;
+        // The payload is the value's own type. `elem` is the expected element,
+        // and an expected element can be an instance the enclosing type was
+        // substituted with before this value settled its arguments — `Wrap<?0>`
+        // for a field declared `Wrap<U>`. Recording that instance while the value
+        // is a `Wrap<i64>` builds one into the other.
+        let elem = self.payload_at_value(elem, value.ty);
         Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::Some(Box::new(value)) })
+    }
+
+    /// The option payload a checked value actually is: the expected element when
+    /// the two name different templates, and the instance at the value's own
+    /// arguments when they name the same one.
+    fn payload_at_value(&mut self, elem: ElemTy, value: Ty) -> ElemTy {
+        let ElemTy::Adt(def) = elem else { return elem };
+        let Some(template) = self.res.instance(def).map(|row| row.template) else { return elem };
+        let Some((named, args)) = self.res.decompose(self.representative(value)) else { return elem };
+        if named != template {
+            return elem;
+        }
+        match self.reinstantiate(template, def, &args) {
+            Some(Ty::Adt(clone)) => ElemTy::Adt(clone),
+            _ => elem,
+        }
     }
 
     /// `None`: its payload's type is the expected option's.
@@ -19418,6 +19716,56 @@ self.is_place(base)
             ty: Ty::Str,
             span,
             kind: TExprKind::CowView { value: Box::new(receiver_expr) },
+        }))
+    }
+
+    /// A `LinkedList`'s two pops, beside `check_btree_method`: the answer is the
+    /// element and an `Option` over it, and an `Option<T>` for a *type parameter*
+    /// is not a type this build can name in a declaration — so the checker builds
+    /// the instantiation at the call site where the element is concrete, exactly
+    /// as `BTreeMap::remove`'s answer is built.
+    ///
+    /// Every other list method is a body in the prelude's `impl` (or a name it
+    /// does not carry), so nothing else is answered here.
+    fn check_list_method(
+        &mut self,
+        receiver_expr: TExpr,
+        name: &str,
+        args: &[ExprTree],
+        span: Span,
+    ) -> Option<Result<TExpr, ()>> {
+        if !matches!(name, "pop_front" | "pop_back") {
+            return None;
+        }
+        // The receiver as a place a write can land in: `pop_front` takes
+        // `&mut self`, so the list is read through whatever borrow the call
+        // implies and written where it lives.
+        let ty = self.representative(receiver_expr.ty);
+        let by_ref = matches!(ty, Ty::Ref { .. } | Ty::AppRef { .. } | Ty::RefTo { .. });
+        let mut place = match &receiver_expr.kind {
+            TExprKind::Local(local) => TPlace { local: *local, projections: Vec::new() },
+            TExprKind::Read { place } => place.clone(),
+            _ => return None,
+        };
+        if by_ref {
+            place.projections.push(TProjection::Deref);
+        }
+        let Some(elem) = self.list_element_of(ty) else { return None };
+        if !args.is_empty() {
+            self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this method takes 0 arguments but {} were supplied", args.len()));
+            return Some(Err(()));
+        }
+        if self.check_place_can_write(&place, span, false).is_err() {
+            return Some(Err(()));
+        }
+        let Some(elem_ty) = ElemTy::of(self.representative(elem)) else {
+            refusal(self.diags, span, &format!("a `LinkedList` of `{}` elements (an `Option`'s payload is a number, a bool, a struct or an enum)", self.shown(elem)));
+            return Some(Err(()));
+        };
+        Some(Ok(TExpr {
+            ty: Ty::Option { elem: elem_ty },
+            span,
+            kind: TExprKind::ListPop { list: place, elem, from_front: name == "pop_front" },
         }))
     }
 
@@ -23041,16 +23389,30 @@ impl Finalize<'_> {
     /// the operation then wraps or traps at run time, which is what this build
     /// does with a value it cannot fold.
     fn lint(&mut self, level: busty_diag::LintLevel, code: Code, span: Span, message: String) {
-        match level {
+        self.lint_with_label(level, code, span, message, String::new())
+    }
+
+    /// [`Checker::lint`] carrying rustc's label as well as its sentence.
+    ///
+    /// rustc puts the file, line and column under the sentence and the operand that
+    /// decided the verdict in the label beside the snippet — `attempt to divide
+    /// `1_i64` by zero`. This build prints no snippet, so a label's text is printed
+    /// as `= label: …`, which is the only place the operand can appear once the
+    /// message itself is rustc's own sentence rather than that sentence plus an
+    /// explanation of it.
+    fn lint_with_label(&mut self, level: busty_diag::LintLevel, code: Code, span: Span, message: String, label: String) {
+        let mut diagnostic = match level {
             busty_diag::LintLevel::Deny | busty_diag::LintLevel::Forbid => {
-                self.diags.error(code, span, message);
                 self.ok = false;
+                busty_diag::Diagnostic::error(code, span, message)
             }
-            busty_diag::LintLevel::Warn => {
-                self.diags.push(busty_diag::Diagnostic::warning(Some(code), span, message))
-            }
-            busty_diag::LintLevel::Allow => {}
+            busty_diag::LintLevel::Warn => busty_diag::Diagnostic::warning(Some(code), span, message),
+            busty_diag::LintLevel::Allow => return,
+        };
+        if let Some(first) = diagnostic.labels.first_mut() {
+            first.message = label;
         }
+        self.diags.push(diagnostic);
     }
 
     /// Whether a block cannot complete: one of its statements cannot complete, or
@@ -23609,23 +23971,42 @@ impl Finalize<'_> {
                             }
                             BinOp::Div | BinOp::Rem => {
                                 let Ty::Int(int) = expr.ty else { unreachable!() };
+                                // rustc's sentence and rustc's label, measured on
+                                // 1.99: the message is the same for every operand and
+                                // the label is where the operand is named.
+                                let panic_sentence = "this operation will panic at runtime".to_owned();
                                 if rhs == 0 {
-                                    self.lint(
+                                    let label = match op {
+                                        BinOp::Rem => format!(
+                                            "attempt to calculate the remainder of `{lhs}_{}` with a divisor of zero",
+                                            int.name()
+                                        ),
+                                        _ => format!("attempt to divide `{lhs}_{}` by zero", int.name()),
+                                    };
+                                    self.lint_with_label(
                                         self.lints.unconditional_panic,
                                         Code::LITERAL_OUT_OF_RANGE,
                                         expr.span,
-                                        "this operation will panic at runtime: a constant is divided by zero".to_owned(),
+                                        panic_sentence,
+                                        label,
                                     );
                                 } else if lhs == int.min() && rhs == -1 {
                                     // The one quotient and remainder that do not
                                     // fit: rustc's `unconditional_panic`, and
                                     // here the CPU's SIGFPE at run time.
-                                    let message = format!(
-                                        "this operation will panic at runtime: `{}::MIN {} -1` overflows",
+                                    let label = format!(
+                                        "attempt to compute `{}::MIN {} -1_{}`, which would overflow",
                                         int.name(),
-                                        op.symbol()
+                                        op.symbol(),
+                                        int.name()
                                     );
-                                    self.lint(self.lints.unconditional_panic, Code::LITERAL_OUT_OF_RANGE, expr.span, message);
+                                    self.lint_with_label(
+                                        self.lints.unconditional_panic,
+                                        Code::LITERAL_OUT_OF_RANGE,
+                                        expr.span,
+                                        panic_sentence,
+                                        label,
+                                    );
                                 }
                             }
                             _ => {}
@@ -23793,6 +24174,7 @@ impl Finalize<'_> {
                 self.expr(key, false);
             }
             TExprKind::BTreeLen(inner) => self.expr(inner, false),
+            TExprKind::ListPop { .. } => {}
             TExprKind::BTreeEntryNew { map, key, .. } => {
                 // the map place itself carries no expression to finalize
                 self.expr(key, false);
@@ -23846,6 +24228,10 @@ impl Finalize<'_> {
             }
             TExprKind::ForBTree { map, body, .. } => {
                 self.expr(map, false);
+                self.block(body);
+            }
+            TExprKind::ForList { list, body, .. } => {
+                self.expr(list, false);
                 self.block(body);
             }
             TExprKind::BTreeNew { key, value } => {
