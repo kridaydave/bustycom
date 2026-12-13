@@ -8741,6 +8741,34 @@ impl BuiltinExpansion {
                     return keep(ExprKind::Unsupported(kind_name(&expr.kind)));
                     }
                 }
+                // A prelude macro is built from the invocation's own tokens rather
+                // than from the parsed argument list below (`matches!` takes a
+                // pattern, which is not an expression), and the trees it builds are
+                // walked here, so a macro written inside one of its arguments is
+                // expanded too: `assert_eq!(format!(…).len(), 1)`,
+                // `vec![concat!("a", "b")]`, `assert!(matches!(…))`. The arguments
+                // are not expanded first — that would expand the same invocation
+                // twice, once here and once in the walk, and `assert!(assert!(…))`
+                // would then cost 2^depth expansions instead of one per level.
+                //
+                // `panic!` is the exception: a message that is formatted rather than
+                // static falls through to the formatter below, whose arguments are
+                // the expanded ones.
+                if !*leading_colon && path.len() == 1 && PRELUDE_MACROS.contains(&path[0].as_str()) {
+                    if let Some(kind) = builtin_prelude_macro(&path[0], tokens, expr.span, diags) {
+                        return match self.expand_fragment(&path[0], keep(kind), diags, failed, depth) {
+                            Some(tree) => tree,
+                            None => {
+                                *failed = true;
+                                keep(ExprKind::Unsupported(kind_name(&expr.kind)))
+                            }
+                        };
+                    }
+                    if diags.has_errors() || path[0] != "panic" {
+                        *failed = true;
+                        return keep(ExprKind::Unsupported(kind_name(&expr.kind)));
+                    }
+                }
                 // The leading expression of a writer macro is expanded like any
                 // other argument: `write!(make(), "…")` may hold a macro call.
                 let first = first.as_ref().map(|first| self.expr(first, diags, failed, depth));
@@ -8943,6 +8971,43 @@ impl BuiltinExpansion {
             // pieces a `Fmt` holds are already final.
             ExprKind::Fmt(_) => keep(expr.kind.clone()),
         }
+    }
+
+    /// Walk what a prelude macro built from its own tokens, so a macro written
+    /// inside one of its arguments is expanded too. The walk is the same one every
+    /// expansion gets, and it carries the same bound: a fragment whose calls expand
+    /// to themselves is refused at [`macro_rules::RECURSION_LIMIT`] with an error
+    /// naming the macro, never walked without end.
+    fn expand_fragment(
+        &mut self,
+        name: &str,
+        tree: ExprTree,
+        diags: &mut Diags,
+        failed: &mut bool,
+        depth: usize,
+    ) -> Option<ExprTree> {
+        if self.halted {
+            return None;
+        }
+        if depth >= macro_rules::RECURSION_LIMIT {
+            self.halted = true;
+            diags.error(
+                busty_diag::Code::MACRO_FAILED,
+                tree.span,
+                format!(
+                    "the macro `{name}!` reached this build's expansion depth of {}: refusing rather than expanding without a bound",
+                    macro_rules::RECURSION_LIMIT
+                ),
+            );
+            return None;
+        }
+        let mut nested = false;
+        let walked = self.expr(&tree, diags, &mut nested, depth + 1);
+        if nested {
+            *failed = true;
+            return None;
+        }
+        Some(walked)
     }
 
     /// Expand one expression-position invocation and parse the result as an
@@ -9590,21 +9655,6 @@ fn expand_macro(
                 && path[2] == "asm"))
     {
         return builtin_asm_macro(tokens, span, diags);
-    }
-    // The prelude's other macros. Each is expanded from its own tokens rather than
-    // from the expression list, because one of them (`matches!`) takes a pattern,
-    // which is not an expression this layer reads.
-    if !leading_colon && path.len() == 1 && PRELUDE_MACROS.contains(&path[0].as_str()) {
-        if let Some(kind) = builtin_prelude_macro(&path[0], tokens, span, diags) {
-            return Some(kind);
-        }
-        // A `panic!` whose message is formatted rather than static falls through
-        // to the formatter below: the text is written through the same sink
-        // `println!` writes to and the program then exits 101, which is what
-        // `panic!("bad {}", code)` needs. A refusal already reported ends here.
-        if diags.has_errors() || path[0] != "panic" {
-            return None;
-        }
     }
     // `cfg!(predicate)` is a `bool` literal, decided before the program runs:
     // rustc's expansion is `true` or `false` in place of the invocation, and a
@@ -11941,6 +11991,43 @@ mod tests {
         let (items, diags) = expand_all("macro_rules! seven { () => { 7 } }\nfn main() { let x = seven!(); }\n");
         assert!(!diags.has_errors(), "{:?}", diags.items());
         assert_eq!(init_int(&body_of(&items, "main"), 0), 7);
+    }
+
+    /// The prelude macros are built from the invocation's own tokens, so an
+    /// invocation written inside one of their arguments used to survive the walk
+    /// and reach the checker, which reads a surviving invocation as a bug in this
+    /// compiler (`BUSTY001`). Every shape below is one the fragment walk covers,
+    /// and a `Macro` node left anywhere in the expanded body is the defect back.
+    #[test]
+    fn a_std_macro_inside_a_prelude_macro_is_expanded_before_the_checker_sees_it() {
+        let (items, diags) = expand_all(
+            "fn main() {\n\
+             \x20   assert_eq!(format!(\"{}\", 1 + 1).len(), 1);\n\
+             \x20   assert!(matches!(1, 1));\n\
+             \x20   let v = vec![concat!(\"a\", \"b\")];\n\
+             }\n",
+        );
+        assert!(!diags.has_errors(), "{:?}", diags.items());
+        let body = body_of(&items, "main");
+        let written = format!("{body:?}");
+        assert!(!written.contains("Macro("), "an invocation survived the walk: {written}");
+        assert!(written.contains("Fmt("), "the nested `format!` was not expanded: {written}");
+    }
+
+    /// A prelude macro that expands to itself is refused at the depth bound with a
+    /// diagnostic naming it, never walked without end. The bound is reachable
+    /// without `macro_rules!` because the fragment walk itself is bounded.
+    #[test]
+    fn a_prelude_macro_that_expands_to_itself_stops_at_the_bound() {
+        let depth = macro_rules::RECURSION_LIMIT + 72;
+        let src = format!(
+            "fn main() {{\n    {}\n}}\n",
+            format!("{}true{}", "assert!(".repeat(depth), ")".repeat(depth))
+        );
+        let diags = expand_on_a_worker_stack(Box::leak(src.into_boxed_str()));
+        let message = diags.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>().join("\n");
+        assert!(message.contains("the macro `assert!` reached this build's expansion depth"), "{message}");
+        assert_eq!(diags[0].0, Some(busty_diag::Code::MACRO_FAILED));
     }
 
     #[test]
