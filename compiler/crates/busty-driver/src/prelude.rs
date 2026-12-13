@@ -940,6 +940,34 @@ pub mod std {
             key: K,
         }
 
+        // `btree_map::Entry`, `VacantEntry` and `OccupiedEntry`: rustc's two
+        // variants over the same block-and-key payload `BTreeEntry` carries, so
+        // the shapes are one model with a tag rather than two models. They are
+        // declared here and re-exported under rustc's names by `btree_map`
+        // below, for the reason `BTreeEntry` is: a type declared inside a nested
+        // module of this prelude registers no layout, and an instantiation of one
+        // is refused as "declared without a layout this build can build".
+        //
+        // `Vacant` is the first variant and therefore tag 0, `Occupied` tag 1 —
+        // the value `busty-codegen` writes comes from `busty_btree_contains`, so
+        // the discriminant is a fact about the table, not a guess at the call
+        // site. Both payload slots are written by the same instruction sequence,
+        // so a read of either is a value rather than whatever was on the stack.
+        pub struct BTreeMapVacantEntry<K, V> {
+            map: __ptr<u8>,
+            key: K,
+        }
+
+        pub struct BTreeMapOccupiedEntry<K, V> {
+            map: __ptr<u8>,
+            key: K,
+        }
+
+        pub enum BTreeMapEntry<K, V> {
+            Vacant(BTreeMapVacantEntry<K, V>),
+            Occupied(BTreeMapOccupiedEntry<K, V>),
+        }
+
         // `BTreeSet`: the same sorted table with no value column, which is
         // what makes a set's iteration order its key order. The block is the
         // map runtime's (`std_runtime.c`), created at value width 0, and every
@@ -952,6 +980,9 @@ pub mod std {
 
         pub mod btree_map {
             pub use crate::std::collections::BTreeEntry;
+            pub use crate::std::collections::BTreeMapEntry as Entry;
+            pub use crate::std::collections::BTreeMapVacantEntry as VacantEntry;
+            pub use crate::std::collections::BTreeMapOccupiedEntry as OccupiedEntry;
         }
 
         /// `std::collections::LinkedList`: order is the type's definition, so the
