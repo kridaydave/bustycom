@@ -857,11 +857,15 @@ because they are runtime behaviour this layer deliberately does not implement:
   takes 2.8 s and laid out one element per line it takes 80 ms, so a generated table
   belongs one element per line. Within the bound codegen's cost does not grow with
   the length: the array is filled element by element into its stack slot, a repeat in
-  a loop. A `&[T]` is a field only where a reference is not: a slice field is
-  still refused by name (`E0106`), because a slice is a fat pointer this build has
-  no storage for — the lifetime a field would also need is erased (`p53_lifetimes`),
-  the length is what this layer does not keep. A slice as a *return* type is refused
-  with the other reference returns.
+  a loop. A `&[T]` is a field the same way a `&str` is: the two words `{ptr, i64}`
+  are `size_of`'s 16 for a slice already, the length is the second word a place
+  reads, and the lifetime is erased with every other one (`p53_lifetimes`), so
+  `struct S<'a> { r: &'a [u8] }` stores and reads its slice like any other field —
+  `memchr`'s `enum Imp<'a> { Borrowed(&'a [u8]) }` is the shape, and
+  `conformance/corpus/slice/field_slice.rs` pins the length surviving a store into
+  a struct, an enum and an array, a write through a `&mut [u8]` field, and a
+  subslice read back out. A slice as a *return* type is still refused with the
+  other reference returns.
 - **`for` and `[v; N]` name what they refuse.** The loop's binding is `&T` for a
   struct element, exactly as rustc's is, so `for p in &ps { p.x = 1 }` is the same
   `E0594` here. A scalar element has no `&T` type in this build, so its binding is
