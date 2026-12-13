@@ -1,14 +1,13 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = "1\n"
 // exit = 0
 //
 // This build models `AtomicBool`, `AtomicUsize`, `AtomicU64`, `AtomicIsize`,
-// `AtomicI64` and `Ordering`; the other integer widths are absent. It is the
-// width that is refused, not the module: `AtomicU64` resolves through the same
-// path.
-// The `stdout` and `exit` lines are what rustc does with this program; bustc stops at
-// the import and never reaches it, which is what a `refuse` case records.
+// `AtomicI64` and, since the six sub-word widths landed, `AtomicU8`, `AtomicU16`,
+// `AtomicU32`, `AtomicI8`, `AtomicI16` and `AtomicI32`. This case was a refusal
+// until then: the import of `AtomicU32` was the wall, so the program never ran.
+// It is rustc's program and rustc's stdout now, through the `core` path, which
+// is the module `std::sync::atomic` re-exports.
 // ---
 use core::sync::atomic::AtomicU32;
 
