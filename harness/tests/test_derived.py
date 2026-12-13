@@ -1526,28 +1526,27 @@ class DirectRunTest(unittest.TestCase):
 
 
 class SelfHostedLaneTest(unittest.TestCase):
-    """Pull requests run on the worker; master, the queue and the nightly stay hosted.
+    """Every pull-request lane runs on a hosted runner, and the worker is one edit away.
 
-    A hosted minute is the scarce thing: jobs were accepted and never assigned from 17:39Z
-    while 56 sat queued and the status page stayed clean. The worker is a warm disk and no
-    queue, and it needed one thing to be usable — a toolchain step that installs what the
-    box lacks instead of dying at step one with `rustup: command not found`.
+    The box was the cheap answer and it became the fragile one: when `poopmachine`'s runner
+    went offline, `build`, `in-process` and the required `memory` went with it, so nothing
+    could merge and the repair could not get its last lane either. A worker lane is a lane
+    the whole repository depends on, so it needs a fallback before it needs to be cheap —
+    and the way back is one anchor (`PR_LANE_RUNNER`), not four selectors to re-derive.
 
-    Two properties are read out of the workflow rather than trusted: which lanes a pull
-    request puts on the worker, and that nothing a landing runs went with them. A third
-    is read out of the composite: that the toolchain step installs rustup when it is
-    absent, and does nothing when the box already answers.
+    Two lanes were never right for the box on their own merits, and both reasons live in
+    the workflow rather than in a run's history: `selftest` reads the allocator through
+    valgrind and the box has neither valgrind nor passwordless sudo, and `memory` grades the
+    10x block, where a ratio measured on a laptop is a different claim from one measured on
+    the graded class.
+
+    What is read out of the workflow here: the lanes point at the one anchor, nothing else
+    names a self-hosted label, and the composite still installs rustup on a box that lacks
+    it — so the way back is honest when someone takes it.
     """
 
     LANES = ("build", "in-process", "memory", "refuse-freshness")
-
-    # `selftest` came back to hosted after the first worker run, and the reason belongs in
-    # the workflow rather than in that run's history: it reads the allocator through
-    # valgrind, and the box has neither valgrind nor passwordless sudo to install one. It
-    # failed there with `::error::valgrind is not on this runner and it has no passwordless
-    # sudo to install it` — a named failure, and a lane that needs a root package is not a
-    # lane a laptop can host. It moves when the box has the tool.
-    HOSTED = ("selftest",)
+    ANCHOR = "pr-lane-runner"
 
     def read(self, path):
         with open(os.path.join(ROOT, path), encoding="utf-8") as f:
@@ -1564,39 +1563,63 @@ class SelfHostedLaneTest(unittest.TestCase):
         found = re.search(r"(?m)^    %s: (.+)$" % key, job)
         return found.group(1).strip() if found else None
 
-    def test_a_pull_request_lane_runs_on_the_worker(self):
+    def test_every_pull_request_lane_takes_its_host_from_one_place(self):
+        """One anchor, four aliases. Four copies of a selector is four places to forget.
+
+        `PR_LANE_RUNNER` is where a pull-request lane runs. While it is a hosted image an
+        offline box cannot block a merge; restoring the worker form is one edit to that
+        line, and this test is what keeps it one edit — an inlined selector in a fifth job
+        would put the box back as a dependency without anyone deciding to.
+        """
+        text = self.read(".github/workflows/busty.yml")
+        self.assertIn("PR_LANE_RUNNER: &%s" % self.ANCHOR, text,
+                      "the workflow no longer defines the lane-runner anchor, so the host is "
+                      "decided in more than one place again")
         jobs = self.jobs()
         for name in self.LANES:
             self.assertIn(name, jobs, "the workflow no longer has a `%s` job" % name)
             selector = self.value(jobs[name], "runs-on") or ""
-            self.assertIn("self-hosted", selector,
-                          "`%s` does not run on the worker for a pull request, so it takes a hosted "
-                          "minute for work a paid-for box could do" % name)
-            self.assertIn("poopmachine", selector,
-                          "`%s` names no worker label, so a second self-hosted runner could take a "
-                          "job the box's warm disk was meant for" % name)
-            self.assertIn("github.event_name == 'pull_request'", selector,
-                          "`%s` runs on the worker for events that are not pull requests" % name)
+            self.assertEqual(selector, "*%s" % self.ANCHOR,
+                             "`%s` names its runner inline instead of the one anchor, so the next "
+                             "host move is four edits and one of them will be missed" % name)
+        selectors = re.findall(r"(?m)^    runs-on: (.+)$", text.split("jobs:")[1])
+        self.assertFalse([s for s in selectors if "self-hosted" in s],
+                         "a job still selects a self-hosted label inline: with the box offline that "
+                         "lane, or the one that needs it, cannot go green")
 
-    def test_the_lane_the_box_cannot_carry_stays_hosted(self):
-        """`selftest` reads the allocator through valgrind, and the box cannot install one.
-
-        It was on the worker for the first run and failed at that step, by name: `valgrind is
-        not on this runner and it has no passwordless sudo to install it`. The other four
-        lanes ran there — `memory` finished its row in 614 s — so the split is one lane, and
-        it is the lane whose gate cannot run on the box rather than a retreat from the box.
-        """
+    def test_the_anchor_is_a_hosted_image_while_the_box_is_down(self):
         jobs = self.jobs()
-        for name in self.HOSTED:
-            self.assertIn(name, jobs, "the workflow no longer has a `%s` job" % name)
-            selector = self.value(jobs[name], "runs-on") or ""
-            self.assertEqual(selector, "ubuntu-24.04",
-                             "`%s` runs on the worker, where valgrind cannot be installed and "
-                             "its allocator check cannot run" % name)
-        self.assertNotIn("selftest", self.LANES)
-        self.assertIn("memory", self.LANES,
-                      "`memory` finished its row on the worker in 614 s; a lane that runs there "
-                      "is a hosted minute nobody has to queue for")
+        for name in self.LANES:
+            self.assertEqual(self.value(jobs[name], "runs-on"), "*%s" % self.ANCHOR)
+        # `selftest` is deliberately not on the anchor: it needs valgrind, so it must never
+        # follow a lane-runner that goes back to the box.
+        self.assertEqual(self.value(jobs["selftest"], "runs-on"), "ubuntu-24.04",
+                         "`selftest` follows the lane-runner anchor, so restoring the worker would "
+                         "put the valgrind lane back on a box that cannot install it")
+        text = self.read(".github/workflows/busty.yml")
+        found = re.search(r"(?m)^  PR_LANE_RUNNER: &%s (.+)$" % self.ANCHOR, text)
+        self.assertIsNotNone(found, "the anchor has no value")
+        self.assertEqual(found.group(1).strip(), "ubuntu-24.04",
+                         "the lanes resolve to something other than the hosted image: a worker "
+                         "lane blocks every merge while its runner is offline, and tonight that "
+                         "was the whole repository")
+
+    def test_the_two_lanes_the_box_was_never_right_for_are_named(self):
+        """`selftest` needs a root package; `memory` grades a number.
+
+        Both reasons are in the workflow, not in a run's history. `selftest` failed on the box
+        with `valgrind is not on this runner and it has no passwordless sudo to install it`.
+        `memory` ran there — 503-614 s — and the row it produced is the problem: the 10x block
+        is a claim about a host class, and the same binary read 9.82x on a busy box and 10.46x
+        on a quiet one. Those minutes bought a weaker number, which is worse than no number.
+        """
+        text = self.read(".github/workflows/busty.yml")
+        self.assertIn("valgrind", text,
+                      "the workflow no longer says why `selftest` cannot run on a box without "
+                      "valgrind")
+        self.assertIn("graded class", text,
+                      "the workflow no longer says why `memory` is not a candidate for the box: "
+                      "a ratio measured on a laptop is a different claim")
 
     def test_a_landing_and_the_nightly_stay_on_hosted(self):
         """A landing is two jobs and the worker is not in them: it is a pull-request lane."""
