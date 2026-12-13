@@ -7606,7 +7606,11 @@ pub fn register(
                     continue;
                 }
             };
-            let found = match res.trait_path(store, *module, name) {
+            // The same entry point a parameter's bound uses: a supertrait list is a
+            // bound written after a colon, and `trait W: core::ops::Add<Output = Self>`
+            // has to reach the row an impl header materialises exactly as
+            // `T: core::ops::Add` does.
+            let found = match bound_trait(store, &mut res, *module, name) {
                 Some(def) => def,
                 None if marker_bound(name) => continue,
                 // A prelude trait that no `impl` or import has materialised yet gets
@@ -9064,6 +9068,21 @@ fn strip_binder(bound: &BoundTree) -> Option<BoundTree> {
 /// Fold one written bound into the parameter it constrains. A parameter list and a
 /// `where` clause write the same bound set — `fn f<T: Clone>` and
 /// `fn f<T>() where T: Clone` are the same function — so both come through here.
+/// The trait a bound names: the ordinary path lookup first, then the traits this
+/// build materialises on first use. `core::ops::Add` has no row in the floor — an
+/// operator trait is synthesised at its first use — and until now the only use that
+/// materialised it was an impl head, so `impl<T: core::ops::Add> Add for W<T>`
+/// refused its own bound with `E0405` while the identical path resolved in the `for`
+/// that follows it. rustc lets a generic wrapper promise `T: Add<Output = T>` (every
+/// arithmetic wrapper in the ecosystem does), so both positions have to reach the
+/// same row.
+fn bound_trait(store: &mut Store, res: &mut Resolution, module: ModuleId, name: &str) -> Option<DefId> {
+    match res.trait_path(store, module, name) {
+        Some(def) => Some(def),
+        None => prelude_trait(store, res, name),
+    }
+}
+
 fn apply_bound(
     store: &mut Store,
     res: &mut Resolution,
@@ -9102,7 +9121,7 @@ fn apply_bound(
                 higher_ranked.push(*def);
             }
         }
-        BoundTree::Trait(name) => match res.trait_path(store, module, name) {
+        BoundTree::Trait(name) => match bound_trait(store, res, module, name) {
             Some(def) => {
                 bounds.push(def);
                 // `T: Add` where the trait writes `trait Add<Rhs = Self>` is
@@ -9175,7 +9194,7 @@ fn apply_bound(
         // `I: IntoIterator<Item = Comparator>`: the trait bound is the ordinary one,
         // and each written argument is a fact about the instantiation's associated
         // type, resolved here in the scope that holds every parameter of the item.
-        BoundTree::Assoc { name, bindings } => match res.trait_path(store, module, name) {
+        BoundTree::Assoc { name, bindings } => match bound_trait(store, res, module, name) {
             // As in the bare-trait arm: a prelude trait named with a binding
             // (`T: Iterator<Item = u8>` shape) materialises its row first.
             None if materialisable_builtin_bound(name) => {
@@ -9216,7 +9235,7 @@ fn apply_bound(
         // arguments are half of what the bound asks — `Carrier<u8>` and
         // `Carrier<i64>` are different promises — so they are resolved here in the
         // scope of the whole parameter list and carried beside the trait.
-        BoundTree::Applied { name, args, bindings } => match res.trait_path(store, module, name) {
+        BoundTree::Applied { name, args, bindings } => match bound_trait(store, res, module, name) {
             // A prelude trait applied to its argument (`T: Into<U>`,
             // `T: AsRef<str>`) is read exactly as a declared trait's applied
             // bound is: the materialised row carries the parameters, the
@@ -12513,7 +12532,7 @@ fn register_trait(
                 }
                 // `type Buffer: for<'a> Tr<'a>`: the binder is erased with the
                 // lifetime it binds, and the trait is the promise that is left.
-                BoundTree::Trait(name) | BoundTree::HigherRanked { name, .. } => match res.trait_path(store, module, name) {
+                BoundTree::Trait(name) | BoundTree::HigherRanked { name, .. } => match bound_trait(store, res, module, name) {
                     Some(def) => bounds.push(def),
                     None if marker_bound(name) => {}
                     None => {
@@ -12955,7 +12974,18 @@ fn register_impl(
                 }
             }
             if complete {
-                trait_args = resolved;
+                // An operator trait declares its own parameters — `Self`, and
+                // `Rhs = Self` — so an impl that writes none of them still names
+                // one instantiation: `impl Add for M` is `impl Add<M> for M`. Left
+                // argument-less, the header could not answer `M: Add<M>`, which is
+                // why a supertrait naming `Add` refused the very impl that
+                // implements it. A materialised trait that declares no parameters
+                // (`From`, `Display`, the comparison traits) keeps the row it had:
+                // its arity is the prelude's business.
+                trait_args = match fill_trait_args(res, store, def, resolved, self_ty) {
+                    Some(filled) => filled,
+                    None => trait_args,
+                };
             }
         }
         if !materialised {
