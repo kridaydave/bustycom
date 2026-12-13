@@ -7523,7 +7523,11 @@ pub fn register(
                     continue;
                 }
             };
-            let found = match res.trait_path(store, *module, name) {
+            // The same entry point a parameter's bound uses: a supertrait list is a
+            // bound written after a colon, and `trait W: core::ops::Add<Output = Self>`
+            // has to reach the row an impl header materialises exactly as
+            // `T: core::ops::Add` does.
+            let found = match bound_trait(store, &mut res, *module, name) {
                 Some(def) => def,
                 None if marker_bound(name) => continue,
                 // A prelude trait that no `impl` or import has materialised yet gets
@@ -12659,7 +12663,18 @@ fn register_impl(
                 }
             }
             if complete {
-                trait_args = resolved;
+                // An operator trait declares its own parameters — `Self`, and
+                // `Rhs = Self` — so an impl that writes none of them still names
+                // one instantiation: `impl Add for M` is `impl Add<M> for M`. Left
+                // argument-less, the header could not answer `M: Add<M>`, which is
+                // why a supertrait naming `Add` refused the very impl that
+                // implements it. A materialised trait that declares no parameters
+                // (`From`, `Display`, the comparison traits) keeps the row it had:
+                // its arity is the prelude's business.
+                trait_args = match fill_trait_args(res, store, def, resolved, self_ty) {
+                    Some(filled) => filled,
+                    None => trait_args,
+                };
             }
         }
         if !materialised {
