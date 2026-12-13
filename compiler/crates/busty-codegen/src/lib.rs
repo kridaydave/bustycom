@@ -54,6 +54,7 @@ use busty_syntax::{BinOp, UnOp};
 
 mod btree;
 mod hashmap;
+mod list;
 mod os;
 pub mod native;
 pub use native::NativeBackend;
@@ -438,6 +439,8 @@ impl<'a> CodegenItem<'a> {
                     | Rvalue::BTreeLen(_)
                     | Rvalue::BTreeNext { .. }
                     | Rvalue::BTreeClear(_)
+                    | Rvalue::ListStep { .. }
+                    | Rvalue::ListPop { .. }
                     | Rvalue::OptionNone { .. } => Vec::new(),
                 };
                 for operand in operands {
@@ -1473,6 +1476,14 @@ impl LlvmBackend {
         // `for c in s.chars()` decodes UTF-8, and the decoder is one function of
         // this module's, emitted below when a turn of a loop uses it.
         let used_str_trim = item.mir.blocks.iter().any(|block| block.statements.iter().any(|s| matches!(s, Statement::Assign(_, Rvalue::StrTrim(_)))));
+        // A `LinkedList` module: a body that walks one (`for item in &list`) or
+        // calls one of the model's leaves names the runtime's declarations.
+        let mut uses_list = item.mir.blocks.iter().any(|block| {
+            block
+                .statements
+                .iter()
+                .any(|s| matches!(s, Statement::Assign(_, Rvalue::ListStep { .. } | Rvalue::ListPop { .. })))
+        });
         let used_str_test = item.mir.blocks.iter().any(|block| block.statements.iter().any(|s| matches!(s, Statement::Assign(_, Rvalue::StrTest { .. }))));
         let uses_char_decode = item.mir.blocks.iter().any(|block| {
             block.statements.iter().any(|statement| matches!(statement, Statement::Assign(_, Rvalue::StrCharStep { .. })))
@@ -1527,6 +1538,9 @@ impl LlvmBackend {
                 }
                 if name == "__busty_panic" {
                     needs_panic_intrinsic = true;
+                }
+                if list::is_list_name(name) {
+                    uses_list = true;
                 }
             }
         }
@@ -1902,6 +1916,12 @@ impl LlvmBackend {
             || glue_defs.iter().any(|def| btree::is_btree_adt(item, *def))
         {
             for declaration in btree::DECLARATIONS {
+                declares.push_str(declaration);
+                declares.push('\n');
+            }
+        }
+        if uses_list || glue_defs.iter().any(|def| list::is_list_adt(item, *def)) {
+            for declaration in list::DECLARATIONS {
                 declares.push_str(declaration);
                 declares.push('\n');
             }
@@ -2648,6 +2668,14 @@ impl LlvmBackend {
                     Rvalue::BTreeNext { map, index } => {
                         let _ = (map, index);
                         return Err("a `BTreeMap` iteration step reached codegen outside its loop".to_owned());
+                    }
+                    // A turn of `for item in &list`: the node at the cursor as the
+                    // loop's reference, and the cursor moved to the next node.
+                    Rvalue::ListStep { cursor } => {
+                        list::emit_step(item, *cursor, *dest, dest_ty, &mut temps, &mut ir)?;
+                    }
+                    Rvalue::ListPop { list: list_place, elem, from_front } => {
+                        list::emit_pop(item, list_place, *elem, *from_front, *dest, &mut temps, &mut ir)?;
                     }
                     Rvalue::BTreeSetInsert { set, elem } => {
                         btree::emit(item, Intrinsic::BTreeSetInsert, Some(set), &[elem.clone()], *dest, dest_ty, &mut temps, &mut ir)?;
@@ -4683,7 +4711,7 @@ fn moves_bytes(item: &CodegenItem<'_>, ty: Ty) -> bool {
 /// The LLVM type and alignment a load or a store of `ty` is written with, and
 /// `None` for a value with no bytes: an `i8`-less `void` is not a type LLVM will
 /// load, and a zero-sized value has nothing to move.
-fn sized_llvm(item: &CodegenItem<'_>, ty: Ty) -> Option<(String, u64)> {
+pub(crate) fn sized_llvm(item: &CodegenItem<'_>, ty: Ty) -> Option<(String, u64)> {
     let text = item.llvm(ty);
     match text.as_str() {
         "void" => None,
@@ -5435,6 +5463,11 @@ fn intrinsic_call(
             ir.push_str(&format!("  %{slot} = getelementptr {adt_ty}, ptr {this}, i32 0, i32 0\n"));
             ir.push_str(&format!("  store {text} {value}, ptr %{slot}, align {align}\n"));
         }
+        // The `LinkedList` model's leaves: the node list is `std_runtime.c`, and
+        // `list` owns what each entry point's argument shapes are.
+        name if list::is_list_name(name) => {
+            return list::emit(item, name, args, dest, temps, ir);
+        }
         // A name the splice declares and this backend does not implement is a
         // **surface** this build has not built, not an internal invariant: the
         // `refused: ` prefix is what makes it `BUSTY002` rather than `BUSTY001`.
@@ -5489,6 +5522,11 @@ fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
                 return true;
             }
             if matches!(item.builtin_kind(def), Some(busty_store::BuiltinKind::BTreeMap | busty_store::BuiltinKind::BTreeSet)) {
+                return true;
+            }
+            // A list owns every node it holds, whatever they contain: the three
+            // words are the head and tail of a chain the allocator lent it.
+            if item.builtin_kind(def) == Some(busty_store::BuiltinKind::LinkedList) {
                 return true;
             }
             // A counted handle owns the block its count lives in, so the end of
@@ -6159,6 +6197,11 @@ fn emit_adt_glue(
         let block = temps.next();
         ir.push_str(&format!("  %{block} = load ptr, ptr {pointer}\n"));
         ir.push_str(&format!("  call void @busty_btree_free(ptr noundef %{block})\n"));
+    }
+    // A list's glue frees its nodes, and only its nodes: the three words are the
+    // program's own value, and `clear` empties them.
+    if item.builtin_kind(def) == Some(busty_store::BuiltinKind::LinkedList) {
+        list::emit_glue(item, def, pointer, ir);
     }
     // An `Rc` and a `Weak` are one counted handle: the block they name is the
     // allocation, and the count that comes off here is the handle's.

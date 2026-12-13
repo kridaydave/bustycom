@@ -732,11 +732,12 @@ fn list(dir: &Path) -> Vec<String> {
 }
 
 /// `include_bytes!` carries a file's bytes exactly, including bytes at or above
-/// 0x80. The corpus blob is all below 0x80 and `check_derived` keeps the corpus
-/// valid UTF-8, so a change that routed the fold through a `&str` — corrupting a
-/// high byte or changing the length — would pass every other gate silently. This
-/// stages the bytes outside the corpus and compares the literal values rustc
-/// prints for the same file.
+/// 0x80. The corpus pins the shape now — `conformance/corpus/macros/
+/// include_bytes_binary/` ships `80 ff 41` and the gate compares what the program
+/// prints — but a fold that routed the bytes through a `&str` could still corrupt a
+/// byte this case does not reach. This stages a blob with `0x9f` and a `0xff` tail in
+/// it outside the corpus and compares the literal values rustc prints for the same
+/// file, which is the boundary the corpus case cannot state without a second blob.
 #[test]
 fn include_bytes_carries_high_bytes_exactly() {
     let dir = scratch("include-bytes-high");
@@ -845,9 +846,10 @@ fn include_bytes_initialises_a_static_and_a_const() {
 }
 
 /// `include_str!` refuses a file that is not valid UTF-8 by name: the bytes
-/// `hello` then `0xff 0xfe`. Nothing in the corpus can hold those bytes (it must
-/// stay valid UTF-8), so without this a fold that accepted non-UTF-8 text would go
-/// unnoticed.
+/// `hello` then `0xff 0xfe`. `conformance/corpus/macros/include_str_non_utf8/` pins
+/// the same refusal through cargo, and a corpus case can only say "both refused" —
+/// rustc's diagnostic carries no code — so the phrase is held here: the code, the
+/// file it read, and the reason.
 #[test]
 fn include_str_refuses_non_utf8() {
     let dir = scratch("include-str-non-utf8");
@@ -863,6 +865,7 @@ fn include_str_refuses_non_utf8() {
     let text = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "a non-UTF-8 file is refused: {text}");
     assert!(text.contains("BUSTY002"), "refused by name (BUSTY002): {text}");
+    assert!(text.contains("bad.txt"), "the refusal names the file it read: {text}");
     assert!(text.contains("not valid UTF-8"), "the reason names the encoding: {text}");
     let _ = std::fs::remove_dir_all(&dir);
 }
