@@ -13452,13 +13452,25 @@ self.is_place(base)
         let Some(layout) = self.res.layout(def) else { return false };
         for member in layout.members() {
             match member {
-                // A `String`'s text is a buffer a struct's drop has to give back,
-                // and the map runtimes walk neither an element's nor a value's
-                // glue — so a value holding one is refused by name exactly where a
-                // value holding a `Vec` already is.
-                Ty::Vec { .. } | Ty::Option { .. } | Ty::String => return true,
-                Ty::Adt(inner) if self.adt_owns_a_buffer_at(inner, depth + 1) => return true,
-                _ => {}
+                // The nested type's own walk, with the depth guard: its members
+                // may be a chain of structs rather than one field.
+                Ty::Adt(inner) => {
+                    if self.adt_owns_a_buffer_at(inner, depth + 1) {
+                        return true;
+                    }
+                }
+                // Everything else asks the one recursive predicate, so a buffer
+                // inside a tuple, an array, an `Option`, a box or a map's table
+                // reaches this answer without a container variant being listed
+                // here. A `String`'s text is a buffer a struct's drop has to give
+                // back, and the map runtimes walk neither an element's nor a
+                // value's glue — so a value holding one is refused by name exactly
+                // where a value holding a `Vec` already is.
+                other => {
+                    if self.holds_a_buffer(other) {
+                        return true;
+                    }
+                }
             }
         }
         false
