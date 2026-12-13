@@ -114,7 +114,7 @@ MOD_AHEAD = re.compile(r"\bmod\s+([A-Za-z_][A-Za-z0-9_]*)")
 # An item-level `include!` with the two arguments a case directory can satisfy: one
 # string literal, or a `concat!` of them.
 INCLUDE = re.compile(r'\binclude!\s*\(\s*(?:"((?:[^"\\]|\\.)*)"|concat!\(([^()]*)\))\s*\)')
-CASE_KEYS = ("kind", "stdout", "exit", "code", "rustc_code", "notes")
+CASE_KEYS = ("kind", "stdout", "exit", "code", "rustc_code", "phrase", "notes")
 VERDICTS = ("passed", "refused", "failed")
 # A diagnostic a build system can classify: rustc's `E0xxx`, or one of ours.
 CODED = re.compile(r"^(?:BUSTY\d{3}|E\d{4})$")
@@ -647,6 +647,16 @@ def parse_case(path):
     if kind == "pass" and "code" in header:
         raise CaseError("%s: `code` belongs to a `refuse` or `error` case, and a `pass` case is compared on "
                         "stdout and exit" % os.path.relpath(root, ROOT))
+    # A refusal's sentence is part of its contract: the code says which class of the
+    # compiler declined the program, and the phrase says which construct it named.
+    # An `error` case is compared on rustc's code, and a `pass` case never refuses,
+    # so the key means nothing there.
+    if "phrase" in header:
+        if kind != "refuse":
+            raise CaseError("%s: `phrase` pins a refusal's sentence, and this case is %r"
+                            % (os.path.relpath(root, ROOT), kind))
+        if not isinstance(header["phrase"], str) or not header["phrase"].strip():
+            raise CaseError("%s: `phrase` must be a non-empty quoted string" % os.path.relpath(root, ROOT))
     # The header is part of the contract too: a case whose declared code moved is a
     # changed case, even when the source under it did not. A case directory's digest
     # covers every file, named, so moving a line between two files changes it.
@@ -665,6 +675,7 @@ def parse_case(path):
         "name": os.path.splitext(os.path.basename(path))[0],
         "kind": kind,
         "expect_code": header.get("code"),
+        "expect_phrase": header.get("phrase"),
         "rustc_code": rustc_code if kind == "error" else header.get("code"),
         "expect_stdout": header.get("stdout"),
         "expect_exit": header.get("exit"),
@@ -955,7 +966,7 @@ def stage(case, root):
 # --- the verdict ------------------------------------------------------------
 
 
-def classify(kind, expect_code, expect_stdout, expect_exit, rustc_obs, busty_obs, rustc_code=None):
+def classify(kind, expect_code, expect_stdout, expect_exit, rustc_obs, busty_obs, rustc_code=None, expect_phrase=None):
     """What conformance says about one case, from the two observations alone.
 
     Pure and total: every path returns one of the three verdicts with a reason, so
@@ -1025,7 +1036,16 @@ def classify(kind, expect_code, expect_stdout, expect_exit, rustc_obs, busty_obs
                 return "failed", {"reason": "wrong-code",
                                   "detail": "busty refused with %r; the corpus expects %r"
                                             % (busty_obs.get("code"), expect_code)}
-            return "refused", {"code": busty_obs["code"]}
+            # A case that names the sentence it refuses with is a case no rewording
+            # can pass: the code says a surface is unimplemented, the phrase says
+            # which construct the compiler met, and a build that renamed the
+            # diagnostic while keeping the code would otherwise read as coverage.
+            message = busty_obs.get("message") or ""
+            if expect_phrase and expect_phrase not in message:
+                return "failed", {"reason": "wrong-phrase",
+                                  "detail": "busty refused with a sentence that does not carry %r: %r"
+                                            % (expect_phrase, message), "message": message}
+            return "refused", {"code": busty_obs["code"], "message": message}
         if busty_obs["status"] == "ran":
             # A refusal the compiler has outgrown. Not a pass — the corpus is stale
             # and the case wants promoting — but not a failure either.
@@ -1064,7 +1084,8 @@ def run_case(case, work, bustc):
     rustc_obs = observe(crate_dir, crate_name(case), None)
     busty_obs = observe(crate_dir, crate_name(case), bustc)
     verdict, extra = classify(case["kind"], case["expect_code"], case["expect_stdout"],
-                              case["expect_exit"], rustc_obs, busty_obs, case["rustc_code"])
+                              case["expect_exit"], rustc_obs, busty_obs, case["rustc_code"],
+                              case["expect_phrase"])
     row = {
         "case": case["path"],
         "category": case["category"],

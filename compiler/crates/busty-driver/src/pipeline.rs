@@ -3250,6 +3250,11 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     s.trace.push(Phase::Resolve);
     let mut resolution =
         busty_resolve::register(&mut s.store, std::slice::from_ref(&parsed), const_fns, &externs, &s.hoisted, &mut s.diags);
+    // The modules the splice left out, recorded against the resolver before any
+    // phase asks about one: a demand-only module the crate does not need has a node
+    // in the surface table and no text in the crate, and a path through it must not
+    // answer as though the emitted crate contained it.
+    resolution.mark_unspliced(&crate::prelude::omitted(&demanded));
     // A `--test` build's entry point is the generated harness, not the crate's
     // `main`: the crate's function stays callable, and the harness gets the `main`
     // symbol. Registration found the crate's `main` first, so it is replaced here.
@@ -3272,7 +3277,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // `Store::prelude`, which is `None`.
     if !s.diags.has_errors()
         && !s.preludes().is_empty()
-        && !crate::prelude::classify(&mut s.store, &mut resolution, &mut s.diags, &demanded)
+        && !crate::prelude::classify(&mut s.store, &mut resolution, &mut s.diags)
     {
         return stop_at(s, inv, Phase::Resolve, input_path.as_deref());
     }
@@ -7752,6 +7757,81 @@ mod tests {
         let first = first_error(&s);
         assert_eq!(first.code, Some(Code::UNSUPPORTED), "{}", first.message);
         assert!(first.message.contains("core::hint::spin_loop"), "{}", first.message);
+    }
+
+    /// A module the surface *declares* and this crate's splice left out is not a
+    /// module this crate has, and it must not answer like one: the floor table holds
+    /// a node for it either way, which is what makes the two states easy to confuse
+    /// and what this test keeps apart.
+    ///
+    /// The states it pins, on the real prelude and the real demand rule: spliced
+    /// (`HashMap` written, so `collections` came with the surface), declared and left
+    /// out (the same module in a crate that never names it), never declared at all
+    /// (`std::nosuchmod`, whose answer is the ordinary `E0433`), and a shipped name
+    /// no fragment declares (`std::net`, which the floor answers as the surface this
+    /// build owes so a crate is told the truth about a typo).
+    #[test]
+    fn a_module_the_splice_left_out_does_not_resolve() {
+        let inv = inv_for(&write_crate("fn main() {}\n"), "--emit=metadata");
+        let mut s = session_with(&inv);
+        let res = registered(&mut s, "fn main() {}\n");
+        let left_out = path(&s.store, &res, &["std", "collections"]).expect_err("no `collections` text in this crate");
+        assert_eq!(left_out.code, Code::UNSUPPORTED, "{}", left_out.message);
+        assert_eq!(
+            left_out.message,
+            "`std::collections` is the module the `collections` fragment declares, and this crate's surface was spliced without that fragment",
+        );
+        // The node the answer is keyed on: present in the table, absent from the crate.
+        let std_mod = res.child_module(&s.store, res.root(), "std").expect("the splice puts `std` at the crate root");
+        assert!(res.is_unspliced(res.child_module(&s.store, std_mod, "collections").expect("the node exists")));
+        // Never declared: a different answer, and not a `BUSTY002` either.
+        let missing = path(&s.store, &res, &["std", "nosuchmod"]).expect_err("no such module anywhere");
+        assert_eq!(missing.code, Code::RESOLVE_FAILED, "{}", missing.message);
+        assert_eq!(missing.message, "could not find `nosuchmod` in `std`");
+        // A shipped name no fragment declares is still walkable: naming it is how a
+        // crate asks what this build has, and the answer is the surface it owes.
+        let owed = path(&s.store, &res, &["std", "net"]).expect("`net` is a surface this build owes");
+        assert_eq!(res.module_name(owed), "std::net");
+
+        // The same module in a crate that names it: one module, spliced, and the
+        // question above answers with it.
+        let mut s = session_with(&inv);
+        let res = registered(&mut s, "use std::collections::HashMap;\nfn main() {}\n");
+        let spliced = path(&s.store, &res, &["std", "collections"]).expect("`HashMap` demanded `collections`");
+        assert_eq!(res.module_name(spliced), "std::collections");
+        assert!(!res.is_unspliced(spliced));
+    }
+
+    /// A crate registered against the prelude the splice computed from it, and
+    /// nothing after registration: the crate's own text beside the surface, lowered
+    /// so every item has a def, registered, and the modules the splice left out
+    /// recorded against the resolver exactly as `compile` records them.
+    fn registered(s: &mut Session, source: &str) -> busty_resolve::Resolution {
+        let file = s.sources.add("probe.rs".to_owned(), source.to_owned()).expect("one source");
+        let mut parsed = s.frontend.parse_file(file, source, &mut s.diags).expect("the crate parses");
+        let (_, demanded) =
+            crate::prelude::splice(&mut s.sources, &*s.frontend, &mut s.diags, &mut parsed.items, CORE_PRELUDE)
+                .expect("the prelude splices");
+        lower(s, &mut parsed.items);
+        let mut res = busty_resolve::register(
+            &mut s.store,
+            std::slice::from_ref(&parsed),
+            Default::default(),
+            &Default::default(),
+            &[],
+            &mut s.diags,
+        );
+        res.mark_unspliced(&crate::prelude::omitted(&demanded));
+        res
+    }
+
+    fn path(
+        store: &busty_store::Store,
+        res: &busty_resolve::Resolution,
+        segments: &[&str],
+    ) -> Result<busty_resolve::ModuleId, busty_resolve::PathError> {
+        let segments: Vec<String> = segments.iter().map(|segment| (*segment).to_owned()).collect();
+        res.module_path(store, res.root(), &segments, false, busty_span::Span::DUMMY)
     }
 
     /// `use core::…` and `use std::…` resolve against the modules this compiler
