@@ -1012,6 +1012,20 @@ pub struct Resolution {
     /// splices `core` and `std`, so the root recorded here is the spliced module
     /// and the floor adds only the children it does not have.
     pub floor_roots: Vec<(String, ModuleId)>,
+    /// The modules this crate's spliced surface left out, each with the fragment
+    /// that declares it: `std::collections` in a crate whose splice carried no
+    /// `collections` fragment.
+    ///
+    /// The floor table stands a module node up for every name a shipped crate
+    /// could declare, so a path through one answers with the surface this build
+    /// owes instead of a bare `E0433`. That is the right answer for a name *no*
+    /// fragment declares (`std::net`, `core::task`). It is the wrong answer for a
+    /// module a fragment does declare and this crate's splice omitted: the text
+    /// exists in this build and not in the crate, so an answer here names a module
+    /// the emitted crate does not contain. The two states are kept apart by
+    /// [`Resolution::is_unspliced`], so a path's answer is keyed on what the
+    /// splice carried rather than on what the table declares.
+    pub unspliced: Vec<(ModuleId, &'static str)>,
     /// Every def this crate names from a dependency's metadata, and the linker
     /// symbol the dependency exported it under. The symbol cannot be derived
     /// here — it was chosen when the dependency was compiled, from that crate's
@@ -1269,6 +1283,42 @@ impl Resolution {
     /// yet, not a typo in the crate.
     pub fn is_floor(&self, module: ModuleId) -> bool {
         self.floor.contains(&module)
+    }
+
+    /// Record that this crate's spliced surface left `omitted` out: each entry is a
+    /// module the surface declares and the fragment that declares it.
+    ///
+    /// A name is recorded only where the tree has no text for it — a module the
+    /// splice carried is never in here, whatever the caller says — so the record
+    /// cannot turn a spliced module into a missing one. A name the surface table
+    /// never stood up is not recorded either: the floor table is what makes a
+    /// shipped name answerable at all. Only a shipped root's own children are
+    /// read, which is where every demand-only fragment declares its module; a
+    /// module below one is refused with the parent it hangs from.
+    pub fn mark_unspliced(&mut self, omitted: &[(&str, &'static str)]) {
+        let roots: Vec<ModuleId> = self.floor_roots.iter().map(|(_, root)| *root).collect();
+        let mut marked: Vec<(ModuleId, &'static str)> = Vec::new();
+        for root in roots {
+            for child in &self.module(root).children {
+                let scope = self.module(child.module);
+                let Some((_, fragment)) = omitted.iter().find(|(name, _)| *name == scope.name.as_str()) else { continue };
+                if scope.def.is_none() {
+                    marked.push((child.module, *fragment));
+                }
+            }
+        }
+        for entry in marked {
+            if !self.unspliced.contains(&entry) {
+                self.unspliced.push(entry);
+            }
+        }
+    }
+
+    /// Whether this crate's surface carries no text for `module`: a module whose
+    /// fragment the splice left out. Distinct from a module no fragment declares,
+    /// which the floor table answers as the surface this build owes.
+    pub fn is_unspliced(&self, module: ModuleId) -> bool {
+        self.unspliced.iter().any(|(id, _)| *id == module)
     }
 
     /// The module an item was declared in. An item this table does not know (a
@@ -1699,6 +1749,20 @@ impl Resolution {
                     message: format!("module `{segment}` is private"),
                 });
             }
+            // A module the surface declares and this crate's splice left out is not
+            // a module the crate has: the answer names the fragment that owes it
+            // rather than resolving into a module the emitted crate does not
+            // contain, which would leave the disagreement to surface wherever the
+            // path is used.
+            if let Some((_, fragment)) = self.unspliced.iter().find(|(id, _)| *id == child.module) {
+                return Err(PathError {
+                    code: Code::UNSUPPORTED,
+                    message: format!(
+                        "`{}` is the module the `{fragment}` fragment declares, and this crate's surface was spliced without that fragment",
+                        self.module_name(child.module)
+                    ),
+                });
+            }
             module = child.module;
         }
         Ok(module)
@@ -1775,6 +1839,10 @@ impl Resolution {
     /// The caller wants to know whether a prefix is a real module path at all —
     /// a struct literal asks this to tell `m::Missing` (a module that exists, no
     /// struct in it) from `nosuch::Missing` (no module either).
+    ///
+    /// `Ok` is a module this crate's surface carries the text for: a module a
+    /// fragment declares and the splice left out is refused by fragment name, so
+    /// the answer cannot name a module the emitted crate does not contain.
     pub fn module_path(
         &self,
         store: &Store,
@@ -4225,6 +4293,7 @@ impl Footprint for Resolution {
                 })
                 .sum::<u64>()
             + busty_span::vec_capacity_bytes(&self.places)
+            + busty_span::vec_capacity_bytes(&self.unspliced)
             + self.sigs.capacity_bytes()
             + self.sigs.iter().map(|(_, sig)| busty_span::vec_capacity_bytes(&sig.params)).sum::<u64>()
             + self.adts.capacity_bytes()
@@ -7219,6 +7288,7 @@ pub fn register(
         }] },
         floor: Vec::new(),
         floor_roots: Vec::new(),
+        unspliced: Vec::new(),
         main: None,
         sigs: Table::new(),
         adts: Table::new(),
