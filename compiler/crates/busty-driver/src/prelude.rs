@@ -1365,6 +1365,18 @@ pub mod std {
             p: __ptr<u8>,
         }
 
+        // `HashSet`: `HashMap`'s table at value width 0 — the same
+        // open-addressing runtime (`hashmap_runtime.c`) with the same FNV-1a
+        // hash, so a set's iteration order is its table's layout and nothing a
+        // program may depend on. Every method a program calls is the compiler's
+        // — `new`, `insert`, `contains`, `len`, `remove`, `clear` — so no body
+        // here is reached. A set rides as one pointer, as a map does, and the
+        // element is the key: the table owns a `String` element's buffer and
+        // gives it back when the element is replaced, removed, cleared or freed.
+        pub struct HashSet<T> {
+            p: __ptr<u8>,
+        }
+
         pub mod btree_map {
             pub use crate::std::collections::BTreeEntry;
         }

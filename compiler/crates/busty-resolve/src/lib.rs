@@ -737,6 +737,8 @@ pub struct Builtins {
     /// without a value column.
     pub btreemap: Option<DefId>,
     pub btreeset: Option<DefId>,
+    /// `std::collections::HashSet`: `HashMap`'s table without a value column.
+    pub hashset: Option<DefId>,
     /// `std::collections::LinkedList`.
     pub linkedlist: Option<DefId>,
     /// `std::collections::VecDeque`.
@@ -769,7 +771,7 @@ pub struct Builtins {
 
 impl Builtins {
     /// The template defs, paired with what each one is.
-    pub fn templates(&self) -> [(Option<DefId>, BuiltinKind); 16] {
+    pub fn templates(&self) -> [(Option<DefId>, BuiltinKind); 17] {
         [
             (self.ordering, BuiltinKind::Ordering),
             (self.arc, BuiltinKind::Arc),
@@ -785,6 +787,7 @@ impl Builtins {
             (self.map_entry, BuiltinKind::MapEntry),
             (self.btreemap, BuiltinKind::BTreeMap),
             (self.btreeset, BuiltinKind::BTreeSet),
+            (self.hashset, BuiltinKind::HashSet),
             (self.linkedlist, BuiltinKind::LinkedList),
             (self.vecdeque, BuiltinKind::VecDeque),
         ]
@@ -9579,6 +9582,7 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     let map_entry = lookup(res, &["std", "collections", "Entry"]);
     let btreemap = lookup(res, &["std", "collections", "BTreeMap"]);
     let btreeset = lookup(res, &["std", "collections", "BTreeSet"]);
+    let hashset = lookup(res, &["std", "collections", "HashSet"]);
     let linkedlist = lookup(res, &["std", "collections", "LinkedList"]);
     let vecdeque = lookup(res, &["std", "collections", "VecDeque"]);
     let cow = lookup(res, &["std", "alloc", "borrow", "Cow"]);
@@ -9603,6 +9607,7 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     res.builtins.map_entry = map_entry;
     res.builtins.btreemap = btreemap;
     res.builtins.btreeset = btreeset;
+    res.builtins.hashset = hashset;
     res.builtins.linkedlist = linkedlist;
     res.builtins.vecdeque = vecdeque;
     res.builtins.cow = cow;

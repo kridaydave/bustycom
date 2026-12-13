@@ -25,8 +25,8 @@ use crate::{align_of, size_of, value_of, CodegenItem, TempCounter};
 /// The runtime functions a module that names a map declares. Every one is defined
 /// in `hashmap_runtime.c` and linked into every binary, because a dependency's
 /// archived calls are only resolvable at the binary's own link.
-pub const DECLARATIONS: [&'static str; 11] = [
-    "declare ptr @busty_map_new(i64 noundef, i64 noundef, i64 noundef)",
+pub const DECLARATIONS: [&'static str; 12] = [
+    "declare ptr @busty_map_new(i64 noundef, i64 noundef, i64 noundef, i32 noundef)",
     "declare i32 @busty_map_insert(ptr noundef, ptr noundef, ptr noundef, ptr noundef)",
     "declare ptr @busty_map_get(ptr noundef, ptr noundef)",
     "declare i32 @busty_map_contains(ptr noundef, ptr noundef)",
@@ -37,6 +37,7 @@ pub const DECLARATIONS: [&'static str; 11] = [
     "declare ptr @busty_map_key_at(ptr noundef, i64 noundef)",
     "declare ptr @busty_map_val_at(ptr noundef, i64 noundef)",
     "declare void @busty_map_free(ptr noundef)",
+    "declare void @busty_map_clear(ptr noundef)",
 ];
 
 /// Whether an intrinsic is one of the table's.
@@ -44,9 +45,27 @@ pub fn is_map(intrinsic: Intrinsic) -> bool {
     intrinsic.is_map()
 }
 
-/// Whether a type is the prelude's `HashMap`.
+/// Whether a type is the prelude's `HashMap` or its `HashSet`.
 pub fn is_map_adt(item: &CodegenItem<'_>, def: busty_store::DefId) -> bool {
-    item.builtin_row(def).is_some_and(|row| row.kind == BuiltinKind::HashMap)
+    item.builtin_row(def).is_some_and(|row| matches!(row.kind, BuiltinKind::HashMap | BuiltinKind::HashSet))
+}
+
+/// The element behind a `HashSet<T>`: the table's key, with no value column.
+fn set_elem(item: &CodegenItem<'_>, ty: Ty) -> Result<Ty, String> {
+    let Ty::Adt(def) = ty else {
+        return Err(format!("a set operation over `{}`, which is not a set", ty.name()));
+    };
+    let row = item.builtin_row(def).filter(|row| row.kind == BuiltinKind::HashSet);
+    let Some(row) = row else {
+        return Err("a set operation over a type that is not the prelude's `HashSet`".to_owned());
+    };
+    row.args.first().copied().ok_or_else(|| "a set instantiation with no element".to_owned())
+}
+
+/// Whether the table owns the buffer an element's words point at: of the
+/// elements the checker admits, only a `String` owns one.
+fn elem_is_owned(elem: Ty) -> bool {
+    elem == Ty::String
 }
 
 /// The key's and the value's types behind a `HashMap<K, V>`.
@@ -184,8 +203,11 @@ pub fn emit(
             let (_, kind) = key_shape(key)?;
             let held = temps.next();
             let called = temps.next();
+            // A map owns no key buffer: an `Entry<K, V>` carries the key the
+            // program moved in, and that copy is the one the struct's glue gives
+            // back — a table that freed the same buffer would free it twice.
             ir.push_str(&format!(
-                "  %{called} = call ptr @busty_map_new(i64 noundef {}, i64 noundef {}, i64 noundef {kind})\n",
+                "  %{called} = call ptr @busty_map_new(i64 noundef {}, i64 noundef {}, i64 noundef {kind}, i32 noundef 0)\n",
                 size_of(item, key),
                 size_of(item, value)
             ));
@@ -360,6 +382,77 @@ pub fn emit(
                     ir.push_str(&format!("  store ptr %{address}, ptr %l{}\n", dest.0));
                 }
             }
+        }
+        // A set is this table at value width 0: the element is the key, and every
+        // answer is a `bool` or a count where a map's is an option over a value.
+        Intrinsic::SetNew => {
+            arity(0)?;
+            let elem = set_elem(item, dest_ty)?;
+            let (ksize, kind) = key_shape(elem)?;
+            // A `String` element's buffer is the table's, given back when the
+            // element is replaced, removed, cleared or freed; a `&str` element
+            // borrows what someone else owns and a scalar holds nothing.
+            let owned = i32::from(elem_is_owned(elem));
+            let called = temps.next();
+            ir.push_str(&format!(
+                "  %{called} = call ptr @busty_map_new(i64 noundef {ksize}, i64 noundef 0, i64 noundef {kind}, i32 noundef {owned})\n"
+            ));
+            let held = temps.next();
+            ir.push_str(&format!("  %{held} = insertvalue {} undef, ptr %{called}, 0\n", item.llvm(dest_ty)));
+            ir.push_str(&format!("  store {} %{held}, ptr %l{}\n", item.llvm(dest_ty), dest.0));
+        }
+        Intrinsic::SetInsert => {
+            arity(2)?;
+            let (set, set_ty) = argument(0, temps, ir)?;
+            let block = block_of(item, &set, set_ty, temps, ir);
+            let key_ptr = key_address(item, &args[1], temps, ir)?;
+            let status = temps.next();
+            // The value column is zero bytes wide, so the key's own address stands
+            // in for it: nothing is read from it and nothing is written.
+            ir.push_str(&format!(
+                "  %{status} = call i32 @busty_map_insert(ptr noundef %{block}, ptr noundef {key_ptr}, ptr noundef {key_ptr}, ptr null)\n"
+            ));
+            let fresh = temps.next();
+            ir.push_str(&format!("  %{fresh} = icmp eq i32 %{status}, 0\n"));
+            ir.push_str(&format!("  store i1 %{fresh}, ptr %l{}\n", dest.0));
+        }
+        Intrinsic::SetContains => {
+            arity(2)?;
+            let (set, set_ty) = argument(0, temps, ir)?;
+            let block = block_of(item, &set, set_ty, temps, ir);
+            let key_ptr = key_address(item, &args[1], temps, ir)?;
+            let status = temps.next();
+            let flag = temps.next();
+            ir.push_str(&format!("  %{status} = call i32 @busty_map_contains(ptr noundef %{block}, ptr noundef {key_ptr})\n"));
+            ir.push_str(&format!("  %{flag} = icmp ne i32 %{status}, 0\n"));
+            ir.push_str(&format!("  store i1 %{flag}, ptr %l{}\n", dest.0));
+        }
+        Intrinsic::SetRemove => {
+            arity(2)?;
+            let (set, set_ty) = argument(0, temps, ir)?;
+            let block = block_of(item, &set, set_ty, temps, ir);
+            let key_ptr = key_address(item, &args[1], temps, ir)?;
+            let status = temps.next();
+            let taken = temps.next();
+            ir.push_str(&format!(
+                "  %{status} = call i32 @busty_map_remove(ptr noundef %{block}, ptr noundef {key_ptr}, ptr null)\n"
+            ));
+            ir.push_str(&format!("  %{taken} = icmp ne i32 %{status}, 0\n"));
+            ir.push_str(&format!("  store i1 %{taken}, ptr %l{}\n", dest.0));
+        }
+        Intrinsic::SetLen => {
+            arity(1)?;
+            let (set, set_ty) = argument(0, temps, ir)?;
+            let block = block_of(item, &set, set_ty, temps, ir);
+            let len = temps.next();
+            ir.push_str(&format!("  %{len} = call i64 @busty_map_len(ptr noundef %{block})\n"));
+            ir.push_str(&format!("  store i64 %{len}, ptr %l{}\n", dest.0));
+        }
+        Intrinsic::SetClear => {
+            arity(1)?;
+            let (set, set_ty) = argument(0, temps, ir)?;
+            let block = block_of(item, &set, set_ty, temps, ir);
+            ir.push_str(&format!("  call void @busty_map_clear(ptr noundef %{block})\n"));
         }
         other => return Err(format!("`{other:?}` is not a map operation")),
     }
