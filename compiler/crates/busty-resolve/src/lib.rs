@@ -2059,6 +2059,11 @@ impl Resolution {
 
     /// How a diagnostic names a module: `crate` for the root, and the full path
     /// below it otherwise.
+    ///
+    /// The root segment of the shipped surface is spelled the way a crate spells
+    /// it, not the way this compiler keeps it: the `alloc` crate is a module of the
+    /// crate root named `__busty_alloc_crate`, and a refusal that said so would name
+    /// an internal symbol at a program that wrote `use alloc::…`.
     pub fn module_name(&self, module: ModuleId) -> String {
         let mut parts: Vec<String> = Vec::new();
         let mut cursor = Some(module);
@@ -2075,7 +2080,11 @@ impl Resolution {
             return "the crate root".to_owned();
         }
         parts.reverse();
-        parts.join("::")
+        let mut out = parts.join("::");
+        if let Some(rest) = out.strip_prefix("__busty_alloc_crate") {
+            out = format!("alloc{rest}");
+        }
+        out
     }
 
     /// Resolve a path whose last segment names an item in `ns`, from the module
@@ -7396,9 +7405,9 @@ pub fn arch_intrinsic_message(name: &str) -> String {
 fn builtin_type_import(res: &Resolution, module: ModuleId, last: &str) -> bool {
     let module_name = res.module_name(module);
     match last {
-        "Vec" => module_name == "std::vec" || module_name == "__busty_alloc_crate::vec",
-        "String" => module_name == "std::string" || module_name == "__busty_alloc_crate::string",
-        "Box" => module_name == "std::boxed" || module_name == "__busty_alloc_crate::boxed",
+        "Vec" => module_name == "std::vec" || module_name == "alloc::vec",
+        "String" => module_name == "std::string" || module_name == "alloc::string",
+        "Box" => module_name == "std::boxed" || module_name == "alloc::boxed",
         _ => false,
     }
 }
