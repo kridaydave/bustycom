@@ -43,7 +43,7 @@ use busty_store::{
 use busty_syntax::{
     AssignExpr, ArmTree, BinOp, BodyTree, CallExpr, CastExpr, ClosureExpr, ExprKind, ExprTree, FieldExpr, FmtExpr,
     FmtKind, FmtPiece, FmtSpec, FmtTarget, ForExpr, IfExpr, LetPatStmt, LetStmt, LoopExpr, MacroExpr, MatchExpr,
-    MethodCallExpr, PatTree,
+    MethodCallExpr, PatTree, PlaceTree,
     PathExpr, QualifiedPathExpr, StmtForm, StmtTree, StructLitExpr, TySrc, UnOp, Vis, WhileExpr,
 };
 
@@ -437,7 +437,7 @@ pub enum TExprKind {
     /// `[1, 2][0]` — rather than a place. The value takes a temporary place for the
     /// length of the statement, which is the same slot `Len` materialises its
     /// receiver into, and the statement releases it where it ends.
-    IndexTemporary { base: Box<TExpr>, index: Box<TExpr> },
+    IndexTemporary { base: Box<TExpr>, index: Box<TExpr>, deref: bool },
     /// `base[index] = value`: the same bounds check, then the write.
     IndexAssign { base: TPlace, index: Box<TExpr>, value: Box<TExpr> },
     /// `arr.len()` / `slice.len()`: the length as a `usize`, of the receiver's
@@ -1528,7 +1528,7 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(value);
         }
         TExprKind::ReadField { base, .. } | TExprKind::DerefRead { base, .. } => shift_expr(base),
-        TExprKind::IndexTemporary { base, index } => {
+        TExprKind::IndexTemporary { base, index, .. } => {
             shift_expr(base);
             shift_expr(index);
         }
@@ -6749,6 +6749,107 @@ self.is_place(base)
         let found = self.res.methods.iter().find(|found| found.def == callee).cloned()?;
         let shape = self.shape_of_sig(&found.sig, &inst);
         Some((callee, inst, shape, found))
+    }
+
+    /// The call `a op= b` means when the crate implemented the compound trait:
+    /// `AddAssign::add_assign(&mut a, b)`, with the impl chosen by the right
+    /// operand's type where the receiver has more than one (`AddAssign<u8>` beside
+    /// `AddAssign<i64>`). `None` when the type has no such impl — a built-in
+    /// operator, which the desugared `a = a op b` already answers.
+    fn compound_assign_call(
+        &mut self,
+        op: BinOp,
+        place: &TPlace,
+        place_ty: Ty,
+        value: &ExprTree,
+        span: Span,
+    ) -> Result<Option<TExpr>, ()> {
+        let Some((trait_name, method)) = Self::operator_trait_of(op) else { return Ok(None) };
+        let assign_trait = format!("{trait_name}Assign");
+        let assign_method = format!("{method}_assign");
+        let Some(def) = self.res.ensure_operator_trait(&mut *self.store, &assign_trait) else { return Ok(None) };
+        let Some((first_callee, first_inst)) = self.res.impl_method(place_ty, def, &assign_method) else {
+            // A type the crate declared answers `a op= b` with the compound trait or
+            // not at all: rustc's `E0368`, not the desugared `a = a op b`, which
+            // would accept a type that implements only the plain operator. A
+            // built-in operand (`x += 1` on an `i64`) keeps the desugar, because its
+            // operator is the language's and has no impl row to find.
+            if matches!(place_ty, Ty::Adt(_)) {
+                self.diags.error(
+                    Code::BINARY_ASSIGN_ON_TYPE,
+                    span,
+                    format!(
+                        "binary assignment operation `{}={}` cannot be applied to type `{}`: it has no `{assign_trait}` impl",
+                        op.symbol(),
+                        "",
+                        self.shown(place_ty),
+                    ),
+                );
+                return Err(());
+            }
+            return Ok(None);
+        };
+        // Two impls at two right-hand types are told apart by the operand, and with
+        // nothing naming an unsuffixed integer's type it falls back to `i32` — the
+        // same rule a binary operator follows.
+        let by_operand = self.res.impl_count(place_ty, def) > 1;
+        let hint_row = match by_operand {
+            true => None,
+            false => self.res.methods.iter().find(|found| found.def == first_callee).cloned(),
+        };
+        let hint = match hint_row {
+            Some(row) => self.shape_of_sig(&row.sig, &first_inst).params.get(1).copied(),
+            None => None,
+        };
+        let value = self.check_expr(value, hint)?;
+        let value_ty = self.representative(value.ty);
+        let operand_ty = match value_ty {
+            Ty::IntVar(_) if by_operand => Ty::Int(IntTy::I32),
+            other => other,
+        };
+        let (callee, inst) = match by_operand {
+            true => match self.res.impl_method_for_operand(place_ty, def, &assign_method, operand_ty) {
+                Some(found) => found,
+                // The fallback named a right-hand type the crate does not implement:
+                // rustc's `E0277` on a program it refuses, never a picked impl.
+                None if operand_ty != value_ty => {
+                    self.diags.error(
+                        Code::BAD_OPERATOR_OPERAND,
+                        span,
+                        format!(
+                            "binary assignment operation `{}={}` cannot be applied to `{}`: an unsuffixed integer operand falls back to `i32`, and `{}` has no `{assign_trait}<i32>` impl (write the operand's type, e.g. `2i64`)",
+                            op.symbol(),
+                            "",
+                            self.shown(place_ty),
+                            self.shown(place_ty),
+                        ),
+                    );
+                    return Err(());
+                }
+                None => (first_callee, first_inst),
+            },
+            false => (first_callee, first_inst),
+        };
+        let Some(found) = self.res.methods.iter().find(|found| found.def == callee).cloned() else {
+            return Ok(None);
+        };
+        let shape = self.shape_of_sig(&found.sig, &inst);
+        let checked = match self.coerce(span, shape.params.get(1).copied().unwrap_or(value_ty), value) {
+            Ok(checked) => checked,
+            Err(()) => return Err(()),
+        };
+        let receiver = TExpr { ty: place_ty, span, kind: TExprKind::Read { place: place.clone() } };
+        Ok(Some(TExpr {
+            ty: Ty::Unit,
+            span,
+            kind: TExprKind::MethodCall {
+                callee,
+                inst,
+                receiver: Box::new(receiver),
+                autoref: Some(true),
+                args: vec![checked],
+            },
+        }))
     }
 
     /// rustc's code and sentence for a bound whose associated type does not
@@ -14774,7 +14875,16 @@ self.is_place(base)
     /// array and E0507 for a vector or a slice — because this read copies the element.
     fn check_index_of_temporary(&mut self, base: &ExprTree, index: &ExprTree, span: Span) -> Result<TExpr, ()> {
         let receiver = self.check_expr(base, None)?;
-        let sequence = self.representative(receiver.ty);
+        // `(&[10, 20, 30])[1]`: the base is a reference, and an index reads through
+        // it exactly as `(&a)[1]` reads through a place's reference.
+        let mut sequence = self.representative(receiver.ty);
+        let mut deref = false;
+        if let Ty::RefTo { pointee, .. } = sequence {
+            if let Some(inner @ (Ty::Array { .. } | Ty::Slice { .. } | Ty::Vec { .. })) = self.store.pointee_of(pointee) {
+                sequence = inner;
+                deref = true;
+            }
+        }
         let elem = match sequence {
             Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Vec { elem } => elem,
             other => {
@@ -14805,7 +14915,7 @@ self.is_place(base)
         Ok(TExpr {
             ty: elem.ty(self.store),
             span,
-            kind: TExprKind::IndexTemporary { base: Box::new(receiver), index: Box::new(index) },
+            kind: TExprKind::IndexTemporary { base: Box::new(receiver), index: Box::new(index), deref },
         })
     }
 
@@ -16553,6 +16663,167 @@ self.is_place(base)
         Ok(Some(self.check_expr(&desugared, Some(Ty::Unit))?))
     }
 
+    /// `for (i, x) in it.enumerate()` where `it` is a value with its own `impl
+    /// Iterator`: rustc's `Enumerate` hands out each item with the count taken
+    /// before it, and this build has no adapter value to hold that pair, so the
+    /// pair is built where the loop reads it. The desugaring is rustc's, spelled
+    /// out — the count held before the increment, and the body run after it, so a
+    /// `continue` in the body cannot skip a number:
+    ///
+    /// ```text
+    /// {
+    ///     let mut <iter> = it;
+    ///     let mut <n> = 0;
+    ///     loop {
+    ///         match <iter>.next() {
+    ///             Some(<item>) => { let <a> = <n>; <n> = <n> + 1; let <b> = <item>; body }
+    ///             _ => break,
+    ///         }
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// One name in the pattern takes the pair whole, as the tuple it is. The tree
+    /// is checked as source, so `next` is the user's own impl — `&mut self` and
+    /// all — and the element type is the one its `type Item` binding names, with
+    /// no builtin iterator path to fall back on.
+    ///
+    /// `Ok(None)` for anything that is not `.enumerate()` on such a value, with the
+    /// probe's state put back, so every other loop shape still answers below.
+    fn for_over_enumerate_value(
+        &mut self,
+        binding: &Option<(String, Span, bool)>,
+        second: Option<&(String, Span, bool)>,
+        iter: &ExprTree,
+        body: &BodyTree,
+        span: Span,
+    ) -> Result<Option<TExpr>, ()> {
+        let ExprKind::MethodCall(call) = &iter.kind else { return Ok(None) };
+        if call.name != "enumerate" || !call.args.is_empty() || !call.type_args.is_empty() {
+            return Ok(None);
+        }
+        let Some(iterator) = self.iterator_trait() else { return Ok(None) };
+        let probed = self.probe_rolled_back(|checker| match checker.is_place(&call.receiver) {
+            true => checker.check_place(&call.receiver).map(|(_, ty)| ty),
+            false => checker.check_expr(&call.receiver, None).map(|value| value.ty),
+        });
+        let Ok(probed) = probed else { return Ok(None) };
+        let source = self.representative(probed);
+        if !matches!(source, Ty::Adt(_) | Ty::App(_)) || self.res.impl_method(source, iterator, "next").is_none() {
+            return Ok(None);
+        }
+        // The element is the impl's own `Item`; one whose binding does not resolve
+        // is refused where it is written, and one that never resolves has no
+        // element type to bind here.
+        if self.assoc_binding_in(source, iterator, "Item", span).is_none() {
+            return Ok(None);
+        }
+        let iter_name = "<the iterator of this for loop>";
+        let count_name = "<the count of this for loop>";
+        let item_name = "<the item of this for loop>";
+        let read = |name: &str| ExprTree {
+            span,
+            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], span })),
+        };
+        let next_call = ExprTree {
+            span,
+            kind: ExprKind::MethodCall(Box::new(MethodCallExpr {
+                receiver: Box::new(read(iter_name)),
+                name: "next".to_owned(),
+                name_span: span,
+                type_args: Vec::new(),
+                args: Vec::new(),
+            })),
+        };
+        let bind = |name: &str, at: Span, mutable: bool, init: ExprTree| StmtTree {
+            span: at,
+            form: StmtForm::Let(Box::new(LetStmt { name: name.to_owned(), name_span: at, mutable, ty: None, init: Some(init) })),
+        };
+        let mut stmts = Vec::new();
+        match (binding, second) {
+            // `for p in it.enumerate()`: the pair is the tuple rustc's adapter
+            // would have carried, and the binding owns it.
+            (Some((name, at, mutable)), None) => {
+                let pair = ExprTree {
+                    span,
+                    kind: ExprKind::Tuple(vec![read(count_name), read(item_name)]),
+                };
+                stmts.push(bind(name, *at, *mutable, pair));
+            }
+            (first, second) => {
+                if let Some((name, at, mutable)) = first {
+                    stmts.push(bind(name, *at, *mutable, read(count_name)));
+                }
+                if let Some((name, at, mutable)) = second {
+                    stmts.push(bind(name, *at, *mutable, read(item_name)));
+                }
+            }
+        }
+        // The count moves on before the body runs, so a `continue` in a crate's
+        // loop cannot make two turns share a number.
+        stmts.push(StmtTree {
+            span,
+            form: StmtForm::Expr(ExprTree {
+                span,
+                kind: ExprKind::Assign(Box::new(AssignExpr {
+                    place: PlaceTree { base: count_name.to_owned(), base_span: span, derefs: 0, fields: Vec::new(), span },
+                    // The count's step is the desugaring's own `n = n + 1`, not a
+                    // written `+=`: there is no operator for a checker to call.
+                    compound: None,
+                    value: Box::new(ExprTree {
+                        span,
+                        kind: ExprKind::Binary(
+                            BinOp::Add,
+                            Box::new(read(count_name)),
+                            Box::new(ExprTree { span, kind: ExprKind::Int { value: 1i128.into(), suffix: Some(IntTy::Usize) } }),
+                        ),
+                    }),
+                })),
+            }),
+        });
+        let arm_body = ExprTree {
+            span,
+            kind: ExprKind::Block(Box::new(BodyTree {
+                stmts,
+                tail: Some(Box::new(ExprTree { span, kind: ExprKind::Block(Box::new(body.clone())) })),
+            })),
+        };
+        let arms = vec![
+            ArmTree {
+                pattern: PatTree::Variant {
+                    path: vec!["Some".to_owned()],
+                    path_span: span,
+                    args: vec![PatTree::Binding { name: item_name.to_owned(), mutable: false, span }],
+                    parens: true,
+                },
+                guard: None,
+                body: arm_body,
+                span,
+            },
+            ArmTree { pattern: PatTree::Wild, guard: None, body: ExprTree { span, kind: ExprKind::Break }, span },
+        ];
+        let turn = ExprTree {
+            span,
+            kind: ExprKind::Match(Box::new(MatchExpr { scrutinee: Box::new(next_call), arms })),
+        };
+        let desugared = ExprTree {
+            span,
+            kind: ExprKind::Block(Box::new(BodyTree {
+                stmts: vec![
+                    bind(iter_name, span, true, (*call.receiver).clone()),
+                    bind(count_name, span, true, ExprTree { span, kind: ExprKind::Int { value: 0i128.into(), suffix: Some(IntTy::Usize) } }),
+                ],
+                tail: Some(Box::new(ExprTree {
+                    span,
+                    kind: ExprKind::Loop(Box::new(LoopExpr {
+                        body: BodyTree { stmts: Vec::new(), tail: Some(Box::new(turn)) },
+                    })),
+                })),
+            })),
+        };
+        Ok(Some(self.check_expr(&desugared, Some(Ty::Unit))?))
+    }
+
     /// `for x in bag` over a container with its own `impl IntoIterator`: the loop is
     /// the `into_iter` call desugared, and the iterator it answers is walked by the
     /// user's own `next`. `None` when the container has no such impl at all, so the
@@ -17090,6 +17361,13 @@ self.is_place(base)
         body: &BodyTree,
         span: Span,
     ) -> Result<TExpr, ()> {
+        // `for (i, x) in it.enumerate()` over a value with its own `impl Iterator`:
+        // there is no adapter value to hold the pair, so the loop is the pair built
+        // where it reads it. Answered before any builtin shape, because the receiver
+        // is the user's iterator and not a sequence this build walks.
+        if let Some(loop_expr) = self.for_over_enumerate_value(binding, second.as_ref(), iter, body, span)? {
+            return Ok(loop_expr);
+        }
         let mut before = self.move_flags();
         let item_views_before = self.item_views.len();
         let mut destructure: Vec<TStmt> = Vec::new();
@@ -17123,6 +17401,28 @@ self.is_place(base)
                 },
                 TExprKind::BTreeIter { map, .. } => match self.representative(iterable.ty) {
                     Ty::Adt(def) | Ty::Ref { def, .. } => (map.clone(), def),
+                    other => {
+                        refusal(self.diags, span, &format!("a `for` loop over a pair in `{}`", self.shown(other)));
+                        return Err(());
+                    }
+                },
+                // `let it = map.iter(); for (k, v) in it`: the iterable was bound
+                // to a local first, so what the loop holds is the borrow `iter()`
+                // answered rather than the call. The table is read through it, which
+                // is one dereference this place names explicitly.
+                TExprKind::Local(local) => match self.representative(iterable.ty) {
+                    Ty::Ref { def, .. } => (TPlace { local: *local, projections: vec![TProjection::Deref] }, def),
+                    other => {
+                        refusal(self.diags, span, &format!("a `for` loop over a pair in `{}`", self.shown(other)));
+                        return Err(());
+                    }
+                },
+                TExprKind::Read { place } => match self.representative(iterable.ty) {
+                    Ty::Ref { def, .. } => {
+                        let mut place = place.clone();
+                        place.projections.push(TProjection::Deref);
+                        (place, def)
+                    }
                     other => {
                         refusal(self.diags, span, &format!("a `for` loop over a pair in `{}`", self.shown(other)));
                         return Err(());
@@ -22372,8 +22672,11 @@ self.is_place(base)
                 if !arity(0, self) {
                     return Some(Err(()));
                 }
-                let ty = Ty::Ref { def, mutable: false };
-                Some(Ok(TExpr { ty, span, kind: TExprKind::BTreeIter { map: place, map_ty: Ty::Adt(def), index: 0 } }))
+                // The borrow the loop walks, as a reference a program can bind:
+                // `let it = map.iter();` keeps the table alive and `for (k, v) in
+                // it` reads through it. Answering the block instead would make the
+                // local's declared type a lie and the loop over it empty.
+                Some(Ok(TExpr { ty: Ty::Ref { def, mutable: false }, span, kind: TExprKind::Borrow { place, mutable: false } }))
             }
             other => {
                 refusal(self.diags, span, &format!("a `BTreeMap` method this build does not implement (`{other}`)"));
@@ -24615,11 +24918,15 @@ self.function_item_of(segments)
                     // for `f(x: &[i64])`, and `let s: &[i64] = &[3, 9, 4];` — takes
                     // a slot like a literal does and is retyped as the slice, which
                     // `TempRef`'s lowering turns into the view's two words.
-                    let array = matches!(inner.kind, ExprKind::Array { .. } | ExprKind::Repeat { .. })
-                        && expected.is_some_and(|want| match self.representative(want) {
-                            Ty::Slice { elem, .. } => !self.owns_a_read_value(elem.ty(self.store)),
-                            _ => false,
-                        });
+                    // An array literal or a repeat gets the slot whether or not the
+                    // position names a slice: `&[10, 20, 30]` bound to a `let` is
+                    // rustc's temporary-lifetime extension, and `(&arr)[1]` reads it
+                    // inside the statement. What the slot may hold is the ownership
+                    // question the arm below asks, not the shape of the position —
+                    // an array of inert elements releases nothing, so nothing is lost
+                    // by the slot never being dropped, which is the whole reason the
+                    // gate is ownership and not depth.
+                    let array = matches!(inner.kind, ExprKind::Array { .. } | ExprKind::Repeat { .. });
                     let call_borrow = matches!(inner.kind, ExprKind::Call(_) | ExprKind::MethodCall(_))
                         && expected.is_some_and(|e| matches!(self.representative(e), Ty::Ref { .. } | Ty::AppRef { .. } | Ty::Dyn { .. } | Ty::RefTo { .. } | Ty::PrimRef { .. }));
                     if (self.temp_ref_ok || (!*mutable && (literal || array)) || matches!(inner.kind, ExprKind::StructLit { .. }) || call_borrow) && !through_read {
@@ -24663,7 +24970,15 @@ self.function_item_of(segments)
                             // predicate's, not this arm's.
                             Ty::Array { elem, .. } => match self.owns_a_read_value(elem.ty(self.store)) {
                                 true => None,
-                                false => Some(Ty::Slice { elem, mutable: *mutable }),
+                                // A position that names a slice gets the slice; any
+                                // other gets the array's own reference, which is the
+                                // shape `&a` of a place already produces and the one
+                                // `sequence_parts` reads a length and an element
+                                // through.
+                                false => Some(match expected.map(|want| self.representative(want)) {
+                                    Some(Ty::Slice { .. }) => Ty::Slice { elem, mutable: *mutable },
+                                    _ => Ty::RefTo { pointee: self.store.intern_pointee(referent), mutable: *mutable },
+                                }),
                             },
                             other => match ElemTy::of(self.store, other) {
                                 // `&y` where nothing has settled `y`'s width: rustc's
@@ -25042,6 +25357,14 @@ self.function_item_of(segments)
                     return self.check_index_of_temporary(base, index, span);
                 }
                 let (base, elem, sequence) = self.check_index_base(base, span)?;
+                // An element that is the body's own parameter is not an element the
+                // body can take by copy: rustc reads it by copy only where the
+                // parameter declares `Copy`, and refuses the rest with `E0507`
+                // against the vector's element. Answered here rather than left to
+                // the read below, which would copy a value whose size and owner it
+                // cannot know and report the mismatch as a type error naming the
+                // parameter the program never wrote.
+                let open_element = matches!(elem, ElemTy::Param(index) if !self.param_copies(index));
                 // An index reads *through* the sequence, so an element that owns
                 // an allocation is not this read's to take: rustc refuses it, with
                 // E0507 for a vector or a slice and E0508 for an array, and this
@@ -25054,7 +25377,7 @@ self.function_item_of(segments)
                 // rustc's `&v[0]`, and with an element that owns a buffer a copy
                 // would be two owners of one allocation. The flag is consumed so
                 // that one borrow is one site.
-                if self.owns_a_read_value(elem.ty(self.store)) && self.place_base == 0 && std::mem::take(&mut self.borrow_element) {
+                if (self.owns_a_read_value(elem.ty(self.store)) || open_element) && self.place_base == 0 && std::mem::take(&mut self.borrow_element) {
                     let index = self.check_expr(index, Some(Ty::Int(IntTy::Usize)))?;
                     let Some(elem) = ElemTy::of(self.store, elem.ty(self.store)) else {
                         refusal(self.diags, span, "an element this build cannot address");
@@ -25066,7 +25389,31 @@ self.function_item_of(segments)
                         kind: TExprKind::IndexRef { base, index: Box::new(index), mutable: false },
                     });
                 }
-                if self.owns_a_read_value(elem.ty(self.store)) {
+                if let ElemTy::Param(binder) = elem {
+                    if self.place_base == 0 {
+                        if !self.param_copies(binder) {
+                            self.diags.error(
+                                Code::MOVE_OUT_OF_REF,
+                                span,
+                                format!("cannot move out of index of `{}`", self.shown(self.fmt_subject(sequence))),
+                            );
+                            return Err(());
+                        }
+                        // The parameter declares `Copy`, so rustc reads the element
+                        // by copy and runs: a codegen path for an element read out
+                        // of a slot whose own type is a binder is what this build
+                        // does not have, so the shape is refused by name rather
+                        // than reported as a type error against a type the program
+                        // never wrote.
+                        refusal(
+                            self.diags,
+                            span,
+                            "reading an element whose type is the body's own parameter",
+                        );
+                        return Err(());
+                    }
+                }
+                if self.owns_a_read_value(elem.ty(self.store)) || open_element {
                     if self.place_base > 0 {
                         refusal(
                             self.diags,
@@ -25085,10 +25432,13 @@ self.function_item_of(segments)
                             span,
                             format!("cannot move out of type `{}`, a non-copy array", self.shown(sequence)),
                         ),
+                        // rustc names the sequence, not the reference to it:
+                        // `cannot move out of index of `Vec<T>``, and the pointee
+                        // is what a read through a `&Vec<T>` is indexing.
                         other => self.diags.error(
                             Code::MOVE_OUT_OF_REF,
                             span,
-                            format!("cannot move out of index of `{}`", self.shown(other)),
+                            format!("cannot move out of index of `{}`", self.shown(self.fmt_subject(other))),
                         ),
                     }
                     return Err(());
@@ -25458,7 +25808,7 @@ self.function_item_of(segments)
                 self.check_binary(*op, left, right, span, expected)?
             }
             ExprKind::Assign(payload) => {
-                let AssignExpr { place, value } = &**payload;
+                let AssignExpr { place, value, compound } = &**payload;
 {
                 // A binding declared with no type gets it from its first
                 // assignment: `let x;` and then `x = compute();` is how a build
@@ -25507,6 +25857,23 @@ self.function_item_of(segments)
                         let target_name = place.base.clone();
                         let (place, place_ty) = self.check_place_target(place)?;
                         let place_ty = self.representative(place_ty);
+                        // `a op= b` where the crate implemented the compound trait is
+                        // that trait's method: rustc calls `AddAssign::add_assign(&mut
+                        // a, b)`, which takes a place, and the desugared
+                        // `a = a + b` is a different program — it needs `Add`, which
+                        // such a type need not implement. A type with no compound impl
+                        // keeps the desugar, which is what a built-in operator means.
+                        if let Some(op) = compound {
+                            // Only the operand: the desugared `place op rhs` is a
+                            // program the type need not admit (`M` may implement
+                            // `AddAssign` and not `Add`), so checking it here would
+                            // report the wall this lowering exists to answer.
+                            if let ExprKind::Binary(_, _, rhs) = &value.kind {
+                                if let Some(made) = self.compound_assign_call(*op, &place, place_ty, rhs, span)? {
+                                    return Ok(made);
+                                }
+                            }
+                        }
                         let value = self.check_expr(value, Some(place_ty))?;
                         // `s.name = s.other` (and `s.name = s.name`): the write
                         // copies a value out of the very holder it writes into, so
@@ -26935,7 +27302,7 @@ impl Finalize<'_> {
         }
         match &mut expr.kind {
             TExprKind::Str(_) | TExprKind::Unit => {}
-            TExprKind::IndexTemporary { base, index } => {
+            TExprKind::IndexTemporary { base, index, .. } => {
                 self.expr(base, false);
                 self.expr(index, false);
             }

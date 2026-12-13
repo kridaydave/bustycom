@@ -3333,6 +3333,18 @@ impl Resolution {
         matched.then_some(binds)
     }
 
+    /// The row for an operator trait, materialised when the crate never named it.
+    ///
+    /// `m += 1` asks about `AddAssign` whether or not the source spells the trait,
+    /// and the answer is "no impl" (`E0368`) rather than "no such trait": a row that
+    /// does not exist yet is the same empty list as one nothing implements.
+    pub fn ensure_operator_trait(&mut self, store: &mut Store, name: &str) -> Option<DefId> {
+        if let Some(found) = self.builtin_trait_def(name) {
+            return Some(found);
+        }
+        operator_trait(store, self, name)
+    }
+
     /// [`impl_method`] with the arguments a *provided* body is instantiated with.
     ///
     /// An impl's own method is one body per instantiation of the impl, so its
