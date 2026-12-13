@@ -163,10 +163,14 @@ p43_user_into_iterator	a `for` over a container whose walk is its own `impl Into
 format_spec	a placeholder's flags reach the runtime leaf: `{:x}`, `{:#06x}` and the three alignments of a width, which this program pinned as a refusal until the record was laid
 p_struct_literal_turbofish	a struct literal with a turbofish on its template (`Wrap::<i64> { v: 5 }`), which both front ends used to fold into the type name
 char_spec	a `char` at a placeholder's flags: a width with a fill and each alignment, and a precision that truncates the scalar — the program that took the question `refusals/char_width.rs` used to answer
+p_struct_field_release	a struct owning a `String` releases it when the struct drops, and the destructors run in rustc's order: a value's own `Drop::drop` first, then its fields in declaration order
 p_ref_mut_string	a `&mut String` borrowed with no expected type, passed to a `&mut String` parameter
 p_ref_container_for_loop	a `for` loop over `&Vec<T>`, walking the vector's slice
 generic_ref_builtin	`&U` at `String`, `Vec<u8>` and a struct by turbofish — a reference to a builtin argument
 p_vec_of_strings	`Vec<String>` — the reader, the writer, `join`, vector equality, `pop`/`clear`/`extend`, an array of `String`s, and a vector in a struct, with every element buffer released
 sync_atomic_widths	the six atomic widths below eight bytes: their layout, a store/load at each, and fetch_add/fetch_sub/compare_exchange at both signs
 p42_into_through_generic	the caller's expectation settling a call's own generic parameter — `id("x".into())`, a bounded `T: From<u8>`, a struct field, a `Result` payload and an `Option` payload, each converted at the type the position names
+p_vec_of_vec	a `Vec<Vec<i64>>` and a `Vec<Vec<String>>`: a push of a literal and of a built inner vector, `extend` from another outer vector, a walk by reference reading each row's own length, an inner row's length read through the outer index, an element that owns a buffer of its own (`String`), and every inner block released where the outer gives it up
+p_system_time_shape	`SystemTime`'s shape with no clock reading: its width, `UNIX_EPOCH` at zero, five seconds added and read back, and both directions of a distance
 p_vec_len_temporary	a vector temporary answering `len`/`is_empty`, released where the statement ends
+p_saturating_shape	`Saturating<T>`: rustc's tuple-struct layout for `u8`/`u32`/`u64`, the field reached through a blanket impl over the parameter, and `std::num`/`core::num` proven to be one type

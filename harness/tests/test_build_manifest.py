@@ -18,6 +18,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import tempfile
 import time
 import unittest
@@ -145,6 +146,72 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(code, 2, "a manifest that records no binary proves nothing about the one a lane runs")
         self.assertIn("no `--binary` was named", out.getvalue())
         self.assertFalse(os.path.exists(self.manifest), "a refused write left a manifest behind")
+
+
+class HandoffUnpackTest(unittest.TestCase):
+    """The unpack step puts the archive where the lane's next step looks for it.
+
+    The archive holds one root named after the *producer's* target directory, and the
+    consumer's target is not always that name: on `poopmachine-3` the producer's is
+    `busty-target-<run>` in the worker's scratch and `memory` takes the default
+    `$GITHUB_WORKSPACE/compiler/target`, so the tree landed one directory away from the
+    manifest the next step wanted — a 100 MB download followed by "no such file". This
+    runs the step's own shell against an archive rooted the way the worker's is.
+    """
+
+    WORKFLOW = os.path.join(ROOT, ".github", "actions", "take-build", "action.yml")
+
+    def unpack_step(self):
+        with open(self.WORKFLOW, encoding="utf-8") as f:
+            text = f.read()
+        start = text.index("- name: Unpack this run's build")
+        end = text.index("- name: Hold the unpacked tree to the manifest")
+        block = text[start:end]
+        run = block[block.index("      run: |") + len("      run: |"):]
+        return "\n".join(line[8:] if line.startswith(" " * 8) else line
+                         for line in run.splitlines() if line.strip())
+
+    def unpack(self, root_name, target_name):
+        area = tempfile.mkdtemp(prefix="handoff-")
+        self.addCleanup(shutil.rmtree, area, ignore_errors=True)
+        produced = os.path.join(area, "produced", root_name)
+        os.makedirs(os.path.join(produced, "release"))
+        with open(os.path.join(produced, "build-manifest.json"), "w") as f:
+            f.write("{}\n")
+        with open(os.path.join(produced, "release", "bustc"), "w") as f:
+            f.write("#!/bin/sh\n")
+        handoff = os.path.join(area, "busty-build-1.tar")
+        subprocess.run(["tar", "-cf", handoff, "-C", os.path.dirname(produced), root_name], check=True)
+        runner_temp = os.path.join(area, "temp")
+        os.makedirs(os.path.join(runner_temp, "busty-build"))
+        shutil.copy(handoff, os.path.join(runner_temp, "busty-build", os.path.basename(handoff)))
+        workspace = os.path.join(area, "ws")
+        target = os.path.join(workspace, "compiler", target_name)
+        github_env = os.path.join(area, "github_env")
+        open(github_env, "w").close()
+        script = os.path.join(area, "unpack.sh")
+        with open(script, "w") as f:
+            f.write(self.unpack_step())
+        done = subprocess.run(["bash", script], capture_output=True, text=True, cwd=area,
+                              env=dict(os.environ, RUNNER_TEMP=runner_temp, GITHUB_WORKSPACE=workspace,
+                                       GITHUB_ENV=github_env, TARGET=""))
+        return done, target, area
+
+    def test_an_archive_rooted_elsewhere_lands_on_the_target(self):
+        done, target, _ = self.unpack("busty-target-99", "target")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertTrue(os.path.isfile(os.path.join(target, "build-manifest.json")),
+                        "the unpacked tree is not at %s, so the manifest check has nothing to read: %s"
+                        % (target, done.stdout))
+        self.assertTrue(os.path.isfile(os.path.join(target, "release", "bustc")))
+        self.assertFalse(os.path.exists(os.path.join(os.path.dirname(target), "busty-target-99")),
+                         "the archive's own root was left beside the target")
+
+    def test_a_matching_root_is_unpacked_where_it_already_was(self):
+        done, target, _ = self.unpack("target", "target")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertTrue(os.path.isfile(os.path.join(target, "build-manifest.json")))
+        self.assertIn("unpacked", done.stdout)
 
 
 if __name__ == "__main__":

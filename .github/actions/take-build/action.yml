@@ -44,10 +44,26 @@ runs:
         handoff="$(ls "$RUNNER_TEMP"/busty-build/*.tar)"
         target="${TARGET:-$GITHUB_WORKSPACE/compiler/target}"
         du -h "$handoff"
+        # The archive holds one root, and its name is the *producer's* target directory:
+        # `compiler/target` on a hosted runner, `busty-target-<run>` in a worker's
+        # scratch. A lane that names its target gets the same name back; a lane that
+        # takes the default on a worker gets an archive rooted somewhere else, and
+        # unpacking it as-is puts the manifest one directory away from where the next
+        # step looks for it. That is a 100 MB download followed by "no such file", which
+        # is what `memory` did on `poopmachine-3` on its first worker run, so the root
+        # is reconciled here rather than in each caller.
+        listing="$RUNNER_TEMP/busty-build-entries.txt"
+        tar -tf "$handoff" > "$listing"
+        root="$(head -1 "$listing" | cut -d/ -f1)"
         rm -rf "$target"
         mkdir -p "$(dirname "$target")"
         tar -xf "$handoff" -C "$(dirname "$target")"
-        echo "unpacked $(tar -tf "$handoff" | wc -l) entries into $target"
+        if [ "$root" != "$(basename "$target")" ] && [ -d "$(dirname "$target")/$root" ]; then
+          echo "the archive is rooted at '$root' and this lane's target is '$target': moving it into place"
+          rm -rf "$target"
+          mv "$(dirname "$target")/$root" "$target"
+        fi
+        echo "unpacked $(wc -l < "$listing") entries into $target"
         du -sh "$target"
         echo "BUSTY_BUILD_TAR=$handoff" >> "$GITHUB_ENV"
         echo "BUSTY_BUILD_TARGET=$target" >> "$GITHUB_ENV"

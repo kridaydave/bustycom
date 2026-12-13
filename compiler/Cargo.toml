@@ -57,16 +57,38 @@ panic = "abort"
 
 # The hot per-item crates run at `opt-level = 2` while the driver and the
 # `syn` front end stay at `opt-level = "z"`: the size floor is the cold code's,
-# and the wall time on a large crate is these three crates' loops. Opt-level 2
+# and the wall time on a large crate is these crates' loops. Opt-level 2
 # measured against both the all-`z` profile and these crates at 3 on
 # tier:10k/100k (`/usr/bin/time -v`, wave-4B report): faster than 3 there, at
 # the same peaks, and the `empty` floor does not move.
+#
+# `busty-typeck` is the one crate where that trade is not worth its price at 2,
+# and the price is not uniform across the three. Measured on `015b3df`, one
+# quiet host, `.text` and the `hello` own page peak (5 reps, `smaps_rollup.Rss`)
+# beside min user+sys over interleaved pinned rounds:
+#
+#   shipped, all three at 2   3,904,798 B   8,104 kB own page   1.00  1.00
+#   typeck at `s`             3,668,734 B   7,944 kB own page   1.01  1.02
+#   typeck at `z`             3,597,582 B          --           1.02  1.09
+#   typeck+codegen at `s`     3,502,494 B   7,820 kB own page   1.17  1.18
+#   all three at `s`          3,423,246 B   7,892 kB own page   1.14  1.16
+#   the tier:10k and tier:100k CPU ratios are the last two columns
+#
+# The three crates' byte savings add almost exactly (236 + 85 + 162 = 483 kB),
+# but their costs do not: `typeck` gives 236 kB for about 2% of the big rung,
+# `codegen` gives 162 kB for about 14%. So `typeck` alone runs at `s`, which is
+# 2.0% off the `hello` row (10.37x -> 10.59x paired against the same rustc) for
+# 2.4-2.9% of `tier:100k` CPU and nothing measurable on `hello`, `workload` or
+# `tier:10k`. The remaining 245 kB is on the table for ~15% wall and is not
+# taken; a run that only holds its own text can see the difference (own text at
+# the `hello` peak falls 3,372 -> 3,204 kB and the anonymous class does not
+# move at all).
 [profile.release.package.busty-codegen]
 opt-level = 2
 [profile.release.package.busty-mir]
 opt-level = 2
 [profile.release.package.busty-typeck]
-opt-level = 2
+opt-level = "s"
 
 [workspace.package]
 version = "0.1.0"

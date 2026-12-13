@@ -1,29 +1,47 @@
-// kind = "refuse"
-// code = "BUSTY002"
-// stdout = "255 0\n"
+// kind = "pass"
+// stdout = "1 4 8\n250 250\n7\n"
 // exit = 0
 //
-// `core::num::Saturating` is a value type whose whole usable surface is operator
-// impls on its instantiations -- rustc has no `new` and no `get`, so a program
-// builds `Saturating(250u8) + Saturating(10u8)` and reads `.0`. Both impl shapes
-// std uses are out of reach here. A per-primitive `impl Add for Saturating<u8>` is
-// a concrete impl on an instantiated generic type, which this build registers as
-// `W<{generic}>` and cannot dispatch -- the same program by hand is `E0369 cannot
-// add W<{generic}> to W<{generic}>`. A generic impl whose parameter is bounded by
-// `core::ops::Add` with its `Output` binding cannot resolve that bound at all, while
-// the same trait in an impl head resolves. And the one shape that does dispatch, an
-// unbound impl adding the two payloads, prints `4` for this program where rustc
-// prints `255` -- a saturating add that wraps, which is the wrong answer at exactly
-// the bound the name exists for. Refused by name until operator dispatch reaches a
-// concrete impl on an instantiated type.
+// `Saturating<T>` promoted in place: the type exists now, so the question this case
+// asks changed from "is the name refused" to "is the wrapper rustc's". It is a tuple
+// struct over its integer — `Saturating<u8>`/`<u32>`/`<u64>` are 1/4/8 bytes — the
+// value is read through `.0`, and a blanket `impl<T: Readable> Readable for
+// Saturating<T>` reaches that field, which is the one shape `serde_core` needs
+// (`impl<T: Serialize> Serialize for Saturating<T>` reads `self.0`). The last line
+// passes a `std::num::Saturating` where a `core::num::Saturating` is expected, so the
+// two paths are proven to be one type.
 //
-// The `stdout` and `exit` lines are what rustc does with this program; bustc stops at
-// the import and never reaches it.
+// What this case no longer covers, on purpose: the saturating arithmetic. `Add`/`Sub`
+// on the wrapper are not declared, so `Saturating(250u8) + Saturating(10u8)` is an
+// ordinary `E0369` rather than a refusal this corpus can pin — the operator wall moved
+// from the type to dispatch on an instantiated generic, and a `refuse` row cannot
+// state a structural error rustc does not make.
 // ---
-use core::num::Saturating;
+use std::num::Saturating;
+
+trait Readable {
+    fn read(&self) -> u8;
+}
+
+impl Readable for u8 {
+    fn read(&self) -> u8 {
+        *self
+    }
+}
+
+impl<T: Readable> Readable for Saturating<T> {
+    fn read(&self) -> u8 {
+        self.0.read()
+    }
+}
+
+fn take_core_spelling(value: core::num::Saturating<u16>) -> u16 {
+    value.0
+}
 
 fn main() {
-    let sum = Saturating(250u8) + Saturating(10u8);
-    let floor = Saturating(3u8) - Saturating(5u8);
-    println!("{} {}", sum.0, floor.0);
+    println!("{} {} {}", core::mem::size_of::<Saturating<u8>>(), core::mem::size_of::<Saturating<u32>>(), core::mem::size_of::<Saturating<u64>>());
+    let a = Saturating(250u8);
+    println!("{} {}", a.0, a.read());
+    println!("{}", take_core_spelling(Saturating(7u16)));
 }

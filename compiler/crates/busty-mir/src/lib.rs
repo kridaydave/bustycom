@@ -199,6 +199,12 @@ pub enum Statement {
     /// `v.clear()`: the live elements' glue, then the length set to 0. The buffer
     /// stays, which is what makes a `clear`-then-`push` reuse it.
     Clear { base: Place, from: Local },
+    /// `v.reserve(n)`: capacity for `n` more than the length. It grows through
+    /// the same policy `push` does, which is the only place that knows the
+    /// element's size.
+    Reserve { base: Place, additional: Operand },
+    /// `v.swap(i, j)`: the two elements exchange places, both bounds-checked.
+    Swap { base: Place, i: Operand, j: Operand },
     /// The end of a `Vec`'s life: the live elements' glue, then the buffer back to
     /// the allocator as it stands.
     DropVec { base: Place, from: Local },
@@ -286,6 +292,10 @@ pub enum Rvalue {
     SliceDataPtr(Operand),
     /// The length of an array or a slice, as a `usize`.
     Len(Place),
+    /// The length of the vector an element address names, as a `usize`: `v[i].len()`
+    /// on a `Vec<Vec<T>>` reads the second word of the element it borrowed, which
+    /// is what makes a nested read work without copying the inner header out.
+    ElementLen { base: Place, index: Operand },
     /// `&str` from the bytes of a slice: the same two words, read as text.
     MakeStr(Place),
     /// `for c in s.chars()`'s decode step: the Unicode scalar value at byte offset
@@ -554,6 +564,7 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         | Rvalue::Discriminant(_)
         | Rvalue::MakeSlice { .. }
         | Rvalue::Len(_)
+        | Rvalue::ElementLen { .. }
         | Rvalue::StrLit { .. }
         | Rvalue::BytesLit { .. }
         | Rvalue::StrCharStep { .. }
@@ -593,6 +604,8 @@ pub fn callees(mir: &MirBody) -> Vec<DefId> {
                 },
                 Statement::Store { value, .. } | Statement::StoreIndex { value, .. } => vec![value],
                 Statement::Push { value, .. } => vec![value],
+                Statement::Reserve { additional, .. } => vec![additional],
+                Statement::Swap { i, j, .. } => vec![i, j],
                 Statement::VecExtend { .. } | Statement::VecSort { .. } => Vec::new(),
                 Statement::Clear { .. }
                 | Statement::DropVec { .. }
@@ -831,6 +844,17 @@ struct LoopTarget {
 /// that puts a `Drop` where one might be needed.
 /// Whether a value of `ty` owns anything a drop releases. The tuple table is the
 /// store's because a tuple has no def to look its elements up by.
+impl<'a> Builder<'a> {
+    /// The element a type is, interning a container's row through the store this
+    /// body was built with.
+    fn elem_of(&self, ty: Ty) -> Option<ElemTy> {
+        match ty {
+            Ty::Vec { .. } => self.store.pointee_row(ty).map(ElemTy::Vec),
+            other => ElemTy::inline_of(other),
+        }
+    }
+}
+
 fn owns_something(store: &Store, ty: Ty) -> bool {
     match ty {
         Ty::Box(_) | Ty::BoxSlice { .. } | Ty::Adt(_) | Ty::Array { .. } | Ty::Dyn { owned: true, .. } => true,
@@ -865,7 +889,7 @@ fn owns_buffer(ty: Ty) -> bool {
 fn option_owns(store: &Store, ty: Ty) -> bool {
     match ty {
         Ty::Option { elem } => {
-            let payload = elem.ty();
+            let payload = elem.inline_ty().unwrap_or(Ty::Unit);
             owns_something(store, payload) || owns_buffer(payload)
         }
         _ => false,
@@ -1165,7 +1189,7 @@ impl Builder<'_> {
                     let (payload_ty, borrowed) = match value.ty {
                         Ty::OptRef { elem: ElemTy::Adt(def), mutable } => (Ty::Ref { def, mutable }, true),
                         Ty::OptRef { elem, mutable } => (Ty::PrimRef { elem, mutable }, true),
-                        _ => (elem.ty(), false),
+                        _ => (elem.ty(self.store), false),
                     };
                     let payload = self.temp(payload_ty);
                     self.assign(payload, Rvalue::OptionPayload(Operand::Copy(held)));
@@ -1180,13 +1204,13 @@ impl Builder<'_> {
                         _ => {
                             let payload = match borrowed {
                                 true => {
-                                    let read = self.temp(elem.ty());
+                                    let read = self.temp(elem.ty(self.store));
                                     self.assign(read, Rvalue::Deref(Operand::Copy(payload)));
                                     read
                                 }
                                 false => payload,
                             };
-                            self.write_debug_payload(formatter, Operand::Copy(payload), elem.ty())?;
+                            self.write_debug_payload(formatter, Operand::Copy(payload), elem.ty(self.store))?;
                         }
                     }
                     self.append_lit(formatter, ")");
@@ -1261,13 +1285,37 @@ impl Builder<'_> {
                 // the bytes are out. Reading a binding through the move-clearing
                 // path here cleared its drop flag and leaked the value.
                 TFmtPart::Call { callee, expr: value, ret, .. } => {
-                    let (operand, holder) = self.lower_fmt_argument(value)?;
-                    let reference = self.borrow_adt(operand, value.ty)?;
+                    // A reference formats as its pointee (`&&str` is a `&str`), and
+                    // the pointee is read through the reference before it is
+                    // formatted. `fmt` borrows its receiver, so when the reference
+                    // names a place the borrow takes the pointee's own address:
+                    // copying the pointee out first would hand `fmt` a second owner
+                    // of whatever the pointee holds, and the statement's release of
+                    // that copy would free what the original still owns.
+                    let reference = match (&value.kind, value.ty) {
+                        (TExprKind::Deref(inner), Ty::Adt(def)) if self.is_place_expr(inner) => {
+                            let mut place = self.receiver_place(inner)?.0;
+                            place.projections.push(Projection::Deref);
+                            let reference = self.temp(Ty::Ref { def, mutable: false });
+                            self.assign(reference, Rvalue::Borrow(place));
+                            Operand::Copy(reference)
+                        }
+                        (TExprKind::Read { place }, Ty::Adt(def)) => {
+                            let place = self.place(place);
+                            let reference = self.temp(Ty::Ref { def, mutable: false });
+                            self.assign(reference, Rvalue::Borrow(place));
+                            Operand::Copy(reference)
+                        }
+                        _ => {
+                            let (operand, holder) = self.lower_fmt_argument(value)?;
+                            if let Some(local) = holder {
+                                pending.push(PendingDrop::Value(local));
+                            }
+                            self.borrow_adt(operand, value.ty)?
+                        }
+                    };
                     let result = self.temp(*ret);
                     self.assign(result, Rvalue::Call { callee: Callee::Func(*callee), args: vec![reference, formatter] });
-                    if let Some(local) = holder {
-                        pending.push(PendingDrop::Value(local));
-                    }
                 }
             }
         }
@@ -1351,6 +1399,20 @@ impl Builder<'_> {
                 let operand = self.lower_expr(expr)?;
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Use(operand));
+                // **A value read out of storage is not this statement's to
+                // release.** `{:?}` of a `&` lowers to a deref of the borrow, and
+                // the deref's copy carries the pointee's words — for a `Vec`, an
+                // `Option<String>` or a tuple holding a `String`, the words of the
+                // buffer the storage still owns. Registering that copy emptied the
+                // storage when the print finished: `println!("{:?}", &v)` printed
+                // the list and then aborted with `free(): double free detected in
+                // tcache 2`, and the `&Option<String>` and `&(String, i32)` shapes
+                // the same way. The copy is read-only here and its flag says so,
+                // exactly as the tuple payload arm's copy does.
+                if self.place_of_expr(expr).is_some() {
+                    self.set_flag(temp, false);
+                    return Ok((Operand::Copy(temp), None));
+                }
                 Ok((Operand::Copy(temp), Some(temp)))
             }
         }
@@ -1469,9 +1531,9 @@ impl Builder<'_> {
                     self.append_lit(formatter, ", ");
                     self.terminate(Terminator::Goto(write_bb));
                     self.switch_to(write_bb);
-                    let element = self.temp(elem.ty());
+                    let element = self.temp(elem.ty(self.store));
                     self.assign(element, Rvalue::Index { base: place.clone(), index: Operand::Copy(idx) });
-                    self.write_debug_payload(formatter, Operand::Copy(element), elem.ty())?;
+                    self.write_debug_payload(formatter, Operand::Copy(element), elem.ty(self.store))?;
                     let next = self.temp(Ty::Int(IntTy::Usize));
                     self.assign(next, Rvalue::Binary(BinOp::Add, Operand::Copy(idx), Operand::Int(1, Ty::Int(IntTy::Usize))));
                     self.assign(idx, Rvalue::Use(Operand::Copy(next)));
@@ -1546,9 +1608,22 @@ impl Builder<'_> {
             Ty::Tuple(index) => {
                 // A tuple payload's Debug: `(a, b, c)` with each element read
                 // out of the value and written by its own shape.
+                //
+                // **A payload printer borrows; it never copies as an owner.** The
+                // reads here are of values the caller already holds and none of
+                // the temporaries is registered for release, so nothing on this
+                // path is a second owner of what a member holds. An element this
+                // shape cannot read without taking ownership is refused by name
+                // rather than copied: a copy of an owning value is a second owner,
+                // and every statement now releases what it owns.
                 let members: Vec<Ty> = self.store.tuple_of(index).map(|row| row.to_vec()).unwrap_or_default();
+                // The value is read here, not owned: a copy of a tuple whose
+                // members hold buffers shares them with the binding, so this
+                // local must never be the one that releases them — the binding's
+                // own drop is. The flag says so at the copy's own scope end.
                 let held = self.temp(ty);
                 self.assign(held, Rvalue::Use(operand));
+                self.set_flag(held, false);
                 self.append_lit(formatter, "(");
                 for (at, member) in members.iter().enumerate() {
                     if at > 0 {
@@ -1556,6 +1631,7 @@ impl Builder<'_> {
                     }
                     let element = self.temp(*member);
                     self.assign(element, Rvalue::Read(Place { local: held, projections: vec![Projection::Field(at as u32)] }));
+                    self.set_flag(element, false);
                     self.write_debug_payload(formatter, Operand::Copy(element), *member)?;
                 }
                 if members.len() == 1 {
@@ -1947,7 +2023,7 @@ impl Builder<'_> {
         // there for the tag that says so: the drop is the payload's, taken out
         // from behind the tag rather than the option's own (it has no glue).
         if let Ty::Option { elem } = ty {
-            let payload = elem.ty();
+            let payload = elem.ty(self.store);
             if !owns_something(self.store, payload) && !owns_buffer(payload) {
                 return;
             }
@@ -1970,7 +2046,7 @@ impl Builder<'_> {
         if !self.open {
             return;
         }
-        let payload_ty = elem.ty();
+        let payload_ty = elem.ty(self.store);
         let some_bb = self.new_block();
         let join_bb = self.new_block();
         self.terminate(Terminator::Switch { cond: Operand::Copy(flag), then_bb: some_bb, else_bb: join_bb });
@@ -2046,7 +2122,10 @@ impl Builder<'_> {
             TExprKind::Index { base, index } => {
                 let place = self.place(base);
                 let index = self.lower_expr(index)?;
-                let elem = match ElemTy::of(expr.ty) {
+                // The element of an indexed place, read out of the store's row: a
+                // container element is that row, so `v[0]` on a `Vec<Vec<T>>` is a
+                // reference to the inner vector.
+                let elem = match self.elem_of(expr.ty) {
                     Some(elem) if !elem.is_open() => elem,
                     _ => return Err(()),
                 };
@@ -2073,13 +2152,47 @@ impl Builder<'_> {
         if !matches!(expr.ty, Ty::Vec { .. } | Ty::String) {
             return None;
         }
+        // A move out of a field is its own statement pair — the read, then the cut
+        // that empties the slot it came from — so it is not a place a `MoveVec`
+        // could take; the `let` that lowered it writes the binding from the copy
+        // the pair left. Everything else that names storage is that storage, and
+        // printing reads it where it lives.
+        self.place_of_expr(expr)
+    }
+
+    /// The storage an expression names, or `None` when it builds a value.
+    ///
+    /// A `String` printed as a field of a tuple or a struct is read **through**
+    /// this place rather than copied out of it: a copy is a second owner of the
+    /// buffer, and the statement's release of that copy frees what the tuple or
+    /// struct still owns. `let t = ("z".to_string(), 9); println!("{:?}", t);`
+    /// aborted with `free(): double free` for exactly that reason, and the nested
+    /// tuple `(("z".to_string(), 9), 5)` needs the walk to recurse through the
+    /// field read that names the inner one.
+    fn place_of_expr(&self, expr: &TExpr) -> Option<Place> {
         match &expr.kind {
             TExprKind::Local(local) => Some(Place { local: Local(*local), projections: Vec::new() }),
             TExprKind::Read { place } => Some(self.place(place)),
-            // A move out of a field is its own statement pair — the read, then the
-            // cut that empties the slot it came from — so it is not a place a
-            // `MoveVec` could take; the `let` that lowered it writes the binding
-            // from the copy the pair left.
+            TExprKind::ReadField { base, deref, index } => {
+                let mut place = self.place_of_expr(base)?;
+                if *deref {
+                    place.projections.push(Projection::Deref);
+                }
+                place.projections.push(Projection::Field(*index));
+                Some(place)
+            }
+            // `*(&v)` is `v`: the borrow's place is the storage, not a value of
+            // its own, so a deref of one names that storage directly. Anything
+            // else a deref reads through — a `&Vec` parameter, a `Box` — is its
+            // base's place walked through the pointer.
+            TExprKind::Deref(inner) => {
+                if let TExprKind::Borrow { place, .. } = &inner.kind {
+                    return Some(self.place(place));
+                }
+                let mut place = self.place_of_expr(inner)?;
+                place.projections.push(Projection::Deref);
+                Some(place)
+            }
             _ => None,
         }
     }
@@ -2244,7 +2357,10 @@ impl Builder<'_> {
                 // assignment wrote. Dropping in place instead would let the
                 // enclosing value's glue release the old value a second time as the
                 // panic unwinds, which is a drop of memory that is already gone.
-                if owns_something(self.store, value_ty) {
+                if owns_something(self.store, value_ty)
+                    || owns_buffer(value_ty)
+                    || option_owns(self.store, value_ty)
+                {
                     let old = self.temp(value_ty);
                     self.assign(old, Rvalue::Read(place.clone()));
                     self.emit(Statement::Store { place, value });
@@ -2341,6 +2457,29 @@ impl Builder<'_> {
                 self.assign(temp, Rvalue::StringView(place));
                 Ok(Operand::Copy(temp))
             }
+            // `String::from("abc").as_bytes()`: the string takes a temporary place and
+            // the statement releases it, so the view is read inside the window the
+            // string lives. The value here is always one the statement built, which is
+            // the only shape the checker builds this for.
+            TExprKind::StringViewTemporary { value, bytes: _ } => {
+                let lowered = self.lower_expr(value)?;
+                let held = self.temp(Ty::String);
+                self.assign(held, Rvalue::Use(lowered));
+                self.set_flag(held, true);
+                // The string lives to the end of the enclosing block, not to the end of
+                // the statement: a view may be bound (`let v = s.as_bytes();`) and outlive
+                // the statement, and a view over a freed buffer is a use-after-free —
+                // rustc refuses that spelling with E0716, and this build keeps the string
+                // alive instead of implementing the error. Stated in the PR, not hidden.
+                if let Some(scope) = self.scopes.last_mut() {
+                    scope.locals.push(held);
+                } else {
+                    self.temps.push(held);
+                }
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::StringView(Place { local: held, projections: Vec::new() }));
+                Ok(Operand::Copy(temp))
+            }
             // `a + b`: the left side's buffer grown by the right side's bytes. The
             // left side is moved in, so the copy that comes back is the only owner
             // of the buffer the two spellings share.
@@ -2376,6 +2515,19 @@ impl Builder<'_> {
                 let place = self.place(base);
                 let from = self.release_from(&place, None);
                 self.emit(Statement::Clear { base: place, from });
+                Ok(Operand::Unit)
+            }
+            TExprKind::VecReserve { base, additional } => {
+                let place = self.place(base);
+                let additional = self.lower_expr(additional)?;
+                self.emit(Statement::Reserve { base: place, additional });
+                Ok(Operand::Unit)
+            }
+            TExprKind::VecSwap { base, i, j } => {
+                let place = self.place(base);
+                let i = self.lower_expr(i)?;
+                let j = self.lower_expr(j)?;
+                self.emit(Statement::Swap { base: place, i, j });
                 Ok(Operand::Unit)
             }
             TExprKind::OptionTag { value, negated } => {
@@ -2561,6 +2713,14 @@ impl Builder<'_> {
                 self.assign(unit, Rvalue::ListClear { list: self.place(list), elem: *elem });
                 Ok(Operand::Copy(unit))
             }
+            TExprKind::Len(receiver) if matches!(receiver.kind, TExprKind::IndexRef { .. }) => {
+                let TExprKind::IndexRef { base, index, .. } = &receiver.kind else { unreachable!() };
+                let base = self.place(base);
+                let index = self.lower_expr(index)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::ElementLen { base, index });
+                Ok(Operand::Copy(temp))
+            }
             TExprKind::Len(receiver) => {
                 let place = match &receiver.kind {
                     TExprKind::Local(local) => Place { local: Local(*local), projections: Vec::new() },
@@ -2634,6 +2794,36 @@ impl Builder<'_> {
                 let index = self.lower_expr(index)?;
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Index { base: self.place(base), index });
+                Ok(Operand::Copy(temp))
+            }
+            // `vec![1, 2][0]`: the base is a value, so it takes a temporary place for
+            // the statement — the same slot `Len` materialises its receiver into — and
+            // the read is the one an index of a place already is.
+            TExprKind::IndexTemporary { base, index, deref } => {
+                let value = self.lower_expr(base)?;
+                let held = self.temp(base.ty);
+                self.assign(held, Rvalue::Use(value));
+                // Only a value the statement built is released here: a read of storage is
+                // a copy of that storage's words, and releasing a copy frees what the
+                // storage still owns.
+                let from_storage = matches!(
+                    base.kind,
+                    TExprKind::Local(_)
+                        | TExprKind::Read { .. }
+                        | TExprKind::ReadField { .. }
+                        | TExprKind::DerefRead { .. }
+                        | TExprKind::BoxTake { .. }
+                );
+                if !from_storage && (owns_something(self.store, base.ty) || owns_buffer(base.ty) || option_owns(self.store, base.ty)) {
+                    self.set_flag(held, true);
+                    self.temps.push(held);
+                }
+                let index = self.lower_expr(index)?;
+                // `(&[10, 20, 30])[1]`: the slot holds a reference, so the index
+                // walks the word it names and the element is read through it.
+                let projections = if *deref { vec![Projection::Deref] } else { Vec::new() };
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Index { base: Place { local: held, projections }, index });
                 Ok(Operand::Copy(temp))
             }
             TExprKind::IndexAssign { base, index, value } => {
@@ -2826,6 +3016,28 @@ impl Builder<'_> {
                 Ok(Operand::Copy(dest))
             }
             TExprKind::ReadField { base, deref, index } => {
+                // **A payload printer borrows; it never copies.** `{:?}` of a
+                // tuple is lowered as one field read per member, and reading a
+                // field off a *place* reads through that place — a copy of the
+                // base first would be a second owner of everything the base
+                // holds, and the statement's release of that copy frees what the
+                // binding still owns. `let t = ("z".to_string(), 9);
+                // println!("{:?}", t);` aborted with `free(): double free` from
+                // exactly that: the copy's `String` freed at the statement's end
+                // and the binding's tuple glue freeing the same bytes after.
+                //
+                // Clearing the copy's drop flag does not help — the release on
+                // this path is not consulting it — so the copy is not made at
+                // all when the base can be named as a place.
+                if let Some(mut place) = self.place_of_expr(base) {
+                    if *deref {
+                        place.projections.push(Projection::Deref);
+                    }
+                    place.projections.push(Projection::Field(*index));
+                    let dest = self.temp(expr.ty);
+                    self.assign(dest, Rvalue::Read(place));
+                    return Ok(Operand::Copy(dest));
+                }
                 let value = self.lower_expr(base)?;
                 let temp = self.temp(base.ty);
                 self.assign(temp, Rvalue::Use(value));
@@ -2913,7 +3125,7 @@ impl Builder<'_> {
                 self.assign(tag, Rvalue::OptionTag { value: Operand::Copy(held), negated: false });
                 self.terminate(Terminator::Switch { cond: Operand::Copy(tag), then_bb: some_bb, else_bb: none_bb });
                 self.switch_to(some_bb);
-                let payload = self.temp(elem.ty());
+                let payload = self.temp(elem.ty(self.store));
                 self.assign(payload, Rvalue::OptionPayload(Operand::Copy(held)));
                 let borrowed_ty = match elem {
                     busty_store::ElemTy::Adt(def) => Ty::Ref { def, mutable: false },
@@ -3113,7 +3325,7 @@ impl Builder<'_> {
                 self.assign(tag, Rvalue::OptionTag { value: Operand::Copy(held), negated: false });
                 self.terminate(Terminator::Switch { cond: Operand::Copy(tag), then_bb: some_bb, else_bb: join });
                 self.switch_to(some_bb);
-                let payload = self.temp(elem.ty());
+                let payload = self.temp(elem.ty(self.store));
                 self.assign(payload, Rvalue::OptionPayload(Operand::Copy(held)));
                 self.emit(Statement::Push { base: Place { local: dest, projections: Vec::new() }, value: Operand::Copy(payload) });
                 self.terminate(Terminator::Goto(join));
@@ -3408,7 +3620,7 @@ impl Builder<'_> {
                                 }
                                 _ => return Err(()),
                             },
-                            other => match ElemTy::of(other) {
+                            other => match self.elem_of(other) {
                                 Some(elem) if !elem.is_open() => Ty::PrimRef { elem, mutable },
                                 // `impl Mk for String` with `fn mk(&self)`: the
                                 // borrow of a container is the `RefTo` row the
@@ -3807,7 +4019,7 @@ impl Builder<'_> {
 
         self.switch_to(some_bb);
         let Ty::Option { elem } = expr.ty else { return Err(()) };
-        let payload = self.temp(elem.ty());
+        let payload = self.temp(elem.ty(self.store));
         self.assign(payload, Rvalue::Read(Place { local, projections: vec![Projection::Field(slot)] }));
         self.assign(dest, Rvalue::OptionSome(Operand::Copy(payload)));
         self.terminate(Terminator::Goto(join));
@@ -3949,7 +4161,7 @@ impl Builder<'_> {
         self.terminate(Terminator::Goto(join));
 
         self.switch_to(payload_bb);
-        let payload_ty = elem.ty();
+        let payload_ty = elem.ty(self.store);
         let left_payload = self.temp(payload_ty);
         self.assign(left_payload, Rvalue::OptionPayload(Operand::Copy(left_local)));
         let right_payload = self.temp(payload_ty);
@@ -4012,7 +4224,7 @@ impl Builder<'_> {
         self.assign(tag, Rvalue::OptionTag { value: Operand::Copy(held), negated: false });
         self.terminate(Terminator::Switch { cond: Operand::Copy(tag), then_bb: some_bb, else_bb: none_bb });
         self.switch_to(some_bb);
-        let payload = self.temp(elem.ty());
+        let payload = self.temp(elem.ty(self.store));
         self.assign(payload, Rvalue::OptionPayload(Operand::Copy(held)));
         let callee_kind = self.callable_callee(callee, callee_ty)?;
         self.assign(dest, Rvalue::Call { callee: callee_kind, args: vec![Operand::Copy(payload)] });
@@ -4038,7 +4250,7 @@ impl Builder<'_> {
         self.assign(tag, Rvalue::OptionTag { value: Operand::Copy(held), negated: false });
         self.terminate(Terminator::Switch { cond: Operand::Copy(tag), then_bb: ok_bb, else_bb: err_bb });
         self.switch_to(ok_bb);
-        let payload = self.temp(elem.ty());
+        let payload = self.temp(elem.ty(self.store));
         self.assign(payload, Rvalue::OptionPayload(Operand::Copy(held)));
         self.assign(dest, Rvalue::Aggregate { variant: Some(prelude.ok), fields: vec![Operand::Copy(payload)] });
         self.terminate(Terminator::Goto(join));
@@ -4188,13 +4400,13 @@ impl Builder<'_> {
             other => Ty::PrimRef { elem: other, mutable },
         };
         let (elem, payload_ty) = match option.ty {
-            Ty::Option { elem } => (elem, elem.ty()),
+            Ty::Option { elem } => (elem, elem.ty(self.store)),
             Ty::OptRef { elem, mutable } => (elem, ref_ty(elem, mutable)),
             _ => return Err(()),
         };
         let _ = elem;
         let (out_elem, mapped_ty) = match expr.ty {
-            Ty::Option { elem } => (elem, elem.ty()),
+            Ty::Option { elem } => (elem, elem.ty(self.store)),
             Ty::OptRef { elem, mutable } => (elem, ref_ty(elem, mutable)),
             _ => return Err(()),
         };
@@ -4828,7 +5040,7 @@ impl Builder<'_> {
             self.assign(cond, Rvalue::Binary(BinOp::Lt, Operand::Copy(index), Operand::Copy(len)));
             self.terminate(Terminator::Switch { cond: Operand::Copy(cond), then_bb: body, else_bb: exit });
             self.switch_to(body);
-            let element = self.temp(elem.ty());
+            let element = self.temp(elem.ty(self.store));
             self.assign(element, Rvalue::Index { base: source, index: Operand::Copy(index) });
             self.emit(Statement::Push { base: dest_place.clone(), value: Operand::Copy(element) });
             self.terminate(Terminator::Goto(step));
@@ -5721,6 +5933,10 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                             }
                         }
                         Rvalue::SliceDataPtr(operand) => read.extend(operand_local(operand)),
+                        Rvalue::ElementLen { base, index } => {
+                            read.push(base.local);
+                            read.extend(operand_local(index));
+                        }
                         Rvalue::OptionSome(operand) | Rvalue::OptionPayload(operand) => {
                             read.extend(operand_local(operand))
                         }
@@ -5881,6 +6097,15 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                     read.push(other.local);
                 }
                 Statement::VecSort { base, .. } => read.push(base.local),
+                Statement::Reserve { base, additional } => {
+                    read.push(base.local);
+                    read.extend(operand_local(additional));
+                }
+                Statement::Swap { base, i, j } => {
+                    read.push(base.local);
+                    read.extend(operand_local(i));
+                    read.extend(operand_local(j));
+                }
             }
             for local in read {
                 if local.0 >= locals {
