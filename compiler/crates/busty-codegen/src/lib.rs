@@ -4709,6 +4709,30 @@ pub(crate) fn sized_llvm(item: &CodegenItem<'_>, ty: Ty) -> Option<(String, u64)
     }
 }
 
+/// The sub-word atomic family: `AtomicU8`/`I8`, `AtomicU16`/`I16` and
+/// `AtomicU32`/`I32`, whose five operations are the eight-byte family's at the
+/// width's own type and alignment. Returns the operation, the LLVM type and the
+/// alignment that width is allowed to assume, and `None` for every other name, so
+/// the match arm that reads it cannot swallow a name it does not lower.
+fn sub_word_atomic(name: &str) -> Option<(&'static str, &'static str, u64)> {
+    let (operation, width) = name.strip_prefix("__busty_atomic_")?.rsplit_once('_')?;
+    let (llvm, align) = match width {
+        "u8" | "i8" => ("i8", 1),
+        "u16" | "i16" => ("i16", 2),
+        "u32" | "i32" => ("i32", 4),
+        _ => return None,
+    };
+    let operation = match operation {
+        "load" => "load",
+        "store" => "store",
+        "add" => "add",
+        "sub" => "sub",
+        "compare_exchange" => "compare_exchange",
+        _ => return None,
+    };
+    Some((operation, llvm, align))
+}
+
 /// Whether the type a `size_of`/`align_of` instantiation names has no size *by
 /// its def* — the shipped `core::ffi::CStr`, or any `AdtLayout` the driver marks
 /// `no_size`. The type checker refuses these as `E0277`; this is the invariant
@@ -4775,6 +4799,42 @@ fn intrinsic_call(
             let third = temps.next();
             ir.push_str(&format!("  %{third} = insertvalue {adt_ty} %{second}, {{ ptr, i64, i64 }} {value}, {owned_at}\n"));
             store_result(ir, &adt_ty, &format!("%{third}"));
+        }
+        // The widths below eight bytes (`AtomicU8`/`I8`, `U16`/`I16`, `U32`/`I32`):
+        // the same five operations the eight-byte family lowers, at the width's own
+        // LLVM type and alignment. The alignment is not decoration — an `i32` atomic
+        // at `align 8` is text LLVM's verifier rejects, and rustc lays these types
+        // out at 1, 2 and 4 — and the width is the type's, not a machine word's, so
+        // a `load` of an `AtomicU16` moves two bytes.
+        other if sub_word_atomic(other).is_some() => {
+            let (operation, llvm, align) = sub_word_atomic(other).unwrap_or(("", "i8", 1));
+            let (pointer, _) = argument(0, temps, ir)?;
+            match operation {
+                "load" => {
+                    let value = temps.next();
+                    ir.push_str(&format!("  %{value} = load atomic {llvm}, ptr {pointer} seq_cst, align {align}\n"));
+                    store_result(ir, llvm, &format!("%{value}"));
+                }
+                "store" => {
+                    let (value, _) = argument(1, temps, ir)?;
+                    ir.push_str(&format!("  store atomic {llvm} {value}, ptr {pointer} seq_cst, align {align}\n"));
+                }
+                "add" | "sub" => {
+                    let (value, _) = argument(1, temps, ir)?;
+                    let previous = temps.next();
+                    ir.push_str(&format!("  %{previous} = atomicrmw {operation} ptr {pointer}, {llvm} {value} seq_cst\n"));
+                    store_result(ir, llvm, &format!("%{previous}"));
+                }
+                _ => {
+                    let (current, _) = argument(1, temps, ir)?;
+                    let (new, _) = argument(2, temps, ir)?;
+                    let pair = temps.next();
+                    let observed = temps.next();
+                    ir.push_str(&format!("  %{pair} = cmpxchg ptr {pointer}, {llvm} {current}, {llvm} {new} seq_cst seq_cst\n"));
+                    ir.push_str(&format!("  %{observed} = extractvalue {{ {llvm}, i1 }} %{pair}, 0\n"));
+                    store_result(ir, llvm, &format!("%{observed}"));
+                }
+            }
         }
         "__busty_atomic_load_usize" | "__busty_atomic_load_u64" | "__busty_atomic_load_isize" | "__busty_atomic_load_i64" => {
             let (pointer, _) = argument(0, temps, ir)?;

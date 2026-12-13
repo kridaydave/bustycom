@@ -1510,6 +1510,18 @@ because they are runtime behaviour this layer deliberately does not implement:
     the byte the flag occupies. Every `Ordering` is accepted and every operation is
     emitted `seq_cst`: the strongest ordering is a legal implementation of each of
     the five, and this build does not claim a weaker one it has not measured.
+  - **The widths below eight bytes** — `AtomicU8`, `AtomicI8`, `AtomicU16`,
+    `AtomicI16`, `AtomicU32`, `AtomicI32` — are the same five operations at the
+    width's own LLVM type and alignment: `load atomic i8|i16|i32` at `align 1|2|4`,
+    `store atomic` at the same, `atomicrmw add|sub` and `cmpxchg` at the width's
+    integer type. The alignment is not decoration — an `i32` atomic written at
+    `align 8` is text LLVM's verifier refuses — and the width is the type's, not a
+    machine word's, so a load of an `AtomicU16` moves two bytes and a `fetch_add`
+    on an `AtomicU8` wraps at 256 the way rustc's does. `sync_atomic_widths` pins
+    the layout and all five operations for the six, and
+    `conformance/corpus/items/atomic_widths_shape.rs` is the same claim at the
+    conformance floor. `swap` is absent at every width, as it is for the 8-byte
+    family: rustc's is `atomicrmw xchg`, and this build has no arm for it.
   - `Arc<T>` is one pointer to a heap block laid out `{ value: T, strong: i64 }`,
     so `*arc` is one load. `Arc::new` allocates, `Arc::clone` adds to a real atomic
     count, and `std::mem::drop` subtracts and frees at zero; `strong_count` and
