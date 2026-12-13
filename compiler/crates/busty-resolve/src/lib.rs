@@ -1149,6 +1149,10 @@ pub struct Resolution {
     /// The template whose instantiation turned out to be infinitely deep, once one
     /// has: the type a caller reports as `E0072`.
     pub infinite: Option<DefId>,
+    /// An instantiation whose field is a projection over a parameter that its
+    /// arguments left bound to nothing: the template has no size there, and the
+    /// layout is refused by name rather than laid out as zero bytes.
+    pub stuck_projection: Option<DefId>,
     /// The standard library items this build implements itself, by the path the
     /// prelude declares them at.
     pub builtin: Builtins,
@@ -4073,6 +4077,16 @@ impl Resolution {
                         fields.push(FieldDef { ty: self.subst_ty(store, field.ty, args)?, ..field.clone() });
                     }
                     variants.push(VariantDef { fields, ..variant.clone() });
+                }
+                // Every argument is settled here, so a field that still names a
+                // projection is one nothing binds: laying it out would give it a
+                // size of zero, which is a guess rather than a layout. The
+                // template stays declared and the instantiation is refused where
+                // it was asked for.
+                let settled_args = args.iter().all(|arg| self.is_closed(*arg));
+                if settled_args && variants.iter().any(|variant| variant.fields.iter().any(|field| names_projection(store, self, field.ty))) {
+                    self.stuck_projection = Some(template);
+                    return None;
                 }
                 let def = store.add_def(DefRow { sig: 0, ..row });
                 let adt = AdtDef { variants, ..adt };
@@ -7175,6 +7189,7 @@ pub fn register(
         reported_assoc: None,
         building: Vec::new(),
         infinite: None,
+        stuck_projection: None,
         builtin: Builtins::default(),
         extern_symbols: Vec::new(),
         ambiguous: Vec::new(),
@@ -10849,6 +10864,17 @@ pub fn report_instantiation_failure(store: &Store, res: &mut Resolution, templat
         return;
     }
     res.reported_instantiation = Some(template);
+    if let Some(stuck) = res.stuck_projection.take() {
+        let name = res.adt_name(stuck).map(str::to_owned).unwrap_or_else(|| "this type".to_owned());
+        diags.error(
+            Code::UNSUPPORTED,
+            span,
+            format!(
+                "an instantiation of `{name}` whose field is an associated type nothing binds: its layout is only known once the projection is settled, and this build refuses rather than size it at zero"
+            ),
+        );
+        return;
+    }
     if let Some(inner) = res.infinite {
         let name = res.adt_name(inner).map(str::to_owned).unwrap_or_else(|| {
             store.get_str(store.defs.get(inner as usize).map(|row| row.name).unwrap_or(0)).unwrap_or("this type").to_owned()

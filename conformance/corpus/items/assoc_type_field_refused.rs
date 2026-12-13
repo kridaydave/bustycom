@@ -1,21 +1,16 @@
-// kind = "refuse"
+// kind = "pass"
 // stdout = "7 3\n"
 // exit = 0
-// code = "BUSTY002"
 //
-// A field whose type is an associated type of a *parameter*: `Holder<u8>` is eight
-// bytes and `Holder<u32>` is one, so the field type moves into the instantiation
-// and no single layout answers for the template. rustc accepts the declaration and
-// runs it; this build refuses it by name, before any read of the field, which is
-// the honest half of a wall the layout cannot yet express.
+// A field whose type is an associated type of a *parameter*: `Holder<u8>` holds a
+// `u64` and `Holder<u32>` a `u8`, so the two instantiations differ in size and no
+// single layout answers for the template. The instantiation is what is laid out,
+// from fields substituted through the projection, which is the wall this case
+// used to pin: a refusal the compiler outgrew, promoted in place.
 //
 // `zmij` writes the same shape at `src/lib.rs:1132` — `struct DecDigits<Float:
 // FloatTraits> { digits: Float::DecDigitsType, … }` — with two instantiations,
-// `f32` and `f64`. The fix is a per-instantiation `AdtLayout` computed in resolve
-// by substituting the template's field types through `subst_shape` (which already
-// normalises a projection) and lifting the refusal in `fields_of` last. When that
-// lands this case compiles, and the rig will demand it be promoted to `pass` in
-// the same commit — a tripwire, not a promise.
+// `f32` and `f64`.
 // ---
 trait Sealed {
     type Buffer;
